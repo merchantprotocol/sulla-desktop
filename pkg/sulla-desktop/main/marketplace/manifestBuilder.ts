@@ -435,6 +435,54 @@ function buildFunctionManifest(opts: BuildOptions): Record<string, unknown> {
 }
 
 /**
+ * Reads the published (host-side) ports out of a Compose `services.*.ports`
+ * list. Accepts the forms Compose allows:
+ *   - `"8080"`, `"8080/tcp"`            → 8080 (bare port, protocol optional)
+ *   - `"30180:80"`, `"30180:80/udp"`    → 30180
+ *   - `"127.0.0.1:30180:80"`            → 30180 (host-IP bound)
+ *   - `"30000-30002:80"`                → 30000, 30001, 30002 (host range)
+ *   - `"127.0.0.1:30000-30002:80"`      → 30000, 30001, 30002
+ *   - `":80"`, `"127.0.0.1::80"` (no host port) → nothing
+ * Long-syntax objects contribute their `published` value through the same rules.
+ */
+class ComposePortParser {
+  private static readonly PROTOCOL_SUFFIX = /\/[a-z]+$/i;
+  private static readonly PORT_OR_RANGE = /^(\d+)(?:-(\d+))?$/;
+
+  publishedPorts(entries: unknown[]): number[] {
+    const found: number[] = [];
+    for (const entry of entries) {
+      found.push(...this.publishedPortsOf(this.entryText(entry)));
+    }
+    return found;
+  }
+
+  private entryText(entry: unknown): string {
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object') return `${ (entry as any).published ?? '' }`;
+    return String(entry);
+  }
+
+  private publishedPortsOf(text: string): number[] {
+    const bare = text.trim().replace(ComposePortParser.PROTOCOL_SUFFIX, '');
+    const segments = bare.split(':');
+    // With host IP (`ip:host:container`) the host port is the middle segment;
+    // otherwise it is the first (`host:container`, or a bare port).
+    const hostPart = segments.length >= 3 ? segments[segments.length - 2] : segments[0];
+    const match = ComposePortParser.PORT_OR_RANGE.exec(hostPart.trim());
+    if (!match) return [];
+
+    const start = Number(match[1]);
+    const end = match[2] !== undefined ? Number(match[2]) : start;
+    if (end < start) return [];
+
+    const range: number[] = [];
+    for (let port = start; port <= end; port++) range.push(port);
+    return range;
+  }
+}
+
+/**
  * Recipe manifest builder. Reads installation.yaml (required) +
  * docker-compose.yml (required) + optional manifest.yaml + README.md.
  * Derives image + ports from the Compose file.
@@ -487,16 +535,11 @@ function buildRecipeManifest(opts: BuildOptions): Record<string, unknown> {
   const firstService = Object.values(services)[0];
   const image: string | undefined = firstService?.image ? String(firstService.image) : undefined;
 
+  const portParser = new ComposePortParser();
   const ports: number[] = [];
   for (const svc of Object.values(services)) {
     const portList = Array.isArray((svc)?.ports) ? (svc).ports : [];
-    for (const p of portList) {
-      const str = typeof p === 'string' ? p : typeof p === 'object' ? `${ p?.published ?? '' }` : String(p);
-      const portSegments = String(str).split(':');
-      const firstSegment = portSegments[0];
-      const publishedPort = /^\d+$/.test(firstSegment) ? firstSegment : portSegments[1];
-      if (publishedPort && /^\d+$/.test(publishedPort)) ports.push(Number(publishedPort));
-    }
+    ports.push(...portParser.publishedPorts(portList));
   }
 
   const configKeys: string[] = [];
