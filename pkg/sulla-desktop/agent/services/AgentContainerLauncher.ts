@@ -54,7 +54,6 @@ import { VaultLocked } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
 import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { onSteer, steerText } from '../utils/steerChannel';
-import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveMemorySeedDir } from '../utils/sullaPaths';
 
 import { ensureOnDemandService, setOnDemandServiceDemand } from '@pkg/backend/onDemandServices';
@@ -78,6 +77,8 @@ import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 
 import type { BaseThreadState } from '../nodes/Graph';
+import { ContainerReplyStream } from './ContainerReplyStream';
+import { StreamSegmentPolicy } from './StreamSegmentPolicy';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
 const log = Logging.background;
@@ -1834,9 +1835,6 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       });
       let output = '';
       let providerBuffer = '';
-      let streamText = '';
-      let replyStreamId = crypto.randomUUID();
-      let lastStreamFlush = 0;
       let settled = false;
       let abortForceTimer: ReturnType<typeof setTimeout> | undefined;
       const pendingSteers = new Set<string>();
@@ -1897,7 +1895,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           reject(new AggregateError(error ? [error, cleanupError] : [cleanupError], 'Agent container cleanup remains pending'));
           return;
         }
-        closeStreamingSegment();
+        replyStream.close();
         emitProvider('', 'thinking_complete').catch(() => {});
         if (error) {
           if (cleanupReceipt.recoveryWorkspacePath) {
@@ -1912,7 +1910,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           recoveryWorkspacePath: cleanupReceipt.recoveryWorkspacePath,
         });
       };
-      const emitProvider = async(content: string, kind: string) => {
+      const emitProvider = async(content: string, kind: string, replyStreamId?: string) => {
         const metadata = run.state.metadata as any;
         const channel = metadata.parentWsChannel || metadata.wsChannel;
         const threadId = metadata.parentConversationId || metadata.threadId;
@@ -1921,28 +1919,15 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           type: 'assistant_message',
           data: {
             content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now(),
-            ...(kind === 'streaming' || kind === 'streaming_complete' ? { replyStreamId } : {}),
+            ...(replyStreamId ? { replyStreamId } : {}),
           },
         }).catch(() => {});
       };
-      const flushStream = (force = false) => {
-        const now = Date.now();
-        if (!force && now - lastStreamFlush < 50) return;
-        lastStreamFlush = now;
-        const content = stripProtocolTagsStreaming(streamText);
-        if (content.trim()) emitProvider(content, 'streaming').catch(() => {});
-      };
-      const closeStreamingSegment = () => {
-        flushStream(true);
-        if (streamText.trim()) emitProvider('', 'streaming_complete').catch(() => {});
-        streamText = '';
-        replyStreamId = crypto.randomUUID();
-      };
-      const activity = (message: string) => {
-        if (!message) return;
-        closeStreamingSegment();
-        emitProvider(message, 'thinking').catch(() => {});
-      };
+      // Same segment rules as BaseNode: one bubble per continuous reply, one id per bubble.
+      const replyStream = new ContainerReplyStream(
+        (content, kind, replyStreamId) => { emitProvider(content, kind, replyStreamId).catch(() => {}) },
+        new StreamSegmentPolicy(() => crypto.randomUUID()),
+      );
       const processProviderLine = (line: string) => {
         let event: any;
         try { event = JSON.parse(line) } catch { return }
@@ -1950,7 +1935,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           if (pendingSteers.delete(event.id)) RunActivity.touch(run.state.metadata);
           return;
         }
-        if (event.type === 'thread.started') activity('Session started — calling model');
+        replyStream.handleProviderEvent(event);
         if ((event.type === 'item.started' || event.type === 'item.completed') && event.item) {
           const item = event.item;
           const kind = item.item_type ?? item.type;
@@ -1959,27 +1944,9 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
             if (event.type === 'item.started') runTools.started(run.state.metadata, item.id, kind === 'command_execution' ? 'a command' : String(item.tool ?? kind));
             else runTools.finished(run.state.metadata, item.id);
           }
-          if (kind === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string') {
-            streamText += `${ streamText.trim() ? '\n\n' : '' }${ item.text }`;
-            closeStreamingSegment();
-          } else if (event.type === 'item.started') {
-            if (kind === 'command_execution') activity(typeof item.command === 'string' ? `$ ${ item.command.slice(0, 120) }` : 'Running a shell command');
-            else if (kind === 'file_change') activity('Editing files');
-            else if (kind === 'mcp_tool_call') activity(`Using ${ item.tool ?? 'a tool' }`);
-            else if (kind === 'web_search') activity(`Searching web${ item.query ? `: ${ String(item.query).slice(0, 100) }` : '' }`);
-          }
         }
         const nested = event.event;
-        if (nested?.type === 'content_block_delta' && nested.delta?.type === 'text_delta' && typeof nested.delta.text === 'string') {
-          streamText += nested.delta.text;
-          flushStream();
-        }
-        if (nested?.type === 'content_block_delta' && nested.delta?.type === 'thinking_delta' && typeof nested.delta.thinking === 'string') {
-          activity(`💭 ${ nested.delta.thinking.replace(/\s+/g, ' ').trim().slice(0, 220) }`);
-        }
-        if (nested?.type === 'message_stop') closeStreamingSegment();
         if (nested?.type === 'content_block_start' && nested.content_block?.type === 'tool_use') {
-          activity(`Using ${ nested.content_block.name ?? 'a tool' }`);
           // Claude Code: in flight until its tool_result comes back in a user message.
           if (typeof nested.content_block.id === 'string') runTools.started(run.state.metadata, nested.content_block.id, nested.content_block.name === 'Bash' ? 'a command' : String(nested.content_block.name ?? 'a tool'));
         }

@@ -48,7 +48,7 @@ const log = Logging.background;
 const failureDiagnostics = new CodexFailureDiagnostics(line => log.warn(line));
 const perf = Logging.perf;
 
-/** Bridges Codex's deltas and completed agent_message items into reply segments. */
+/** Bridges Codex's deltas and completed agent_message items into provider message boundaries within one reply. */
 export class CodexAssistantMessageStream {
   private collectedText = '';
   private awaitingCompletedMessage = false;

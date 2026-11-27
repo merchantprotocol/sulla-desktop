@@ -58,7 +58,7 @@ import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
 
-/** Turns Claude stream-json message stops into assistant segment boundaries. */
+/** Turns Claude stream-json message starts/stops into provider message boundaries (paragraph breaks, not new bubbles). */
 export class ClaudeAssistantMessageStream {
   private hasText = false;
 
