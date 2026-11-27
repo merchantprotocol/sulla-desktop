@@ -38,6 +38,8 @@ export interface ToolResponse {
   errorCode?:     ToolResult['errorCode'];
   /** Optional structured payload; BaseTool exposes it without double encoding. */
   result?: unknown;
+  status?: number;
+  retryAfter?: string;
 }
 
 export interface ToolRegistration {
