@@ -126,9 +126,9 @@
 </template>
 
 <script setup lang="ts">
-import ChatFileDownload from './ChatFileDownload.vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import ChatFileDownload from './ChatFileDownload.vue';
 import FileGlyph from './FileGlyph.vue';
 import FileStatusIcon from './FileStatusIcon.vue';
 import { useChatController } from '../../controller/useChatController';

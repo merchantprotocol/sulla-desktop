@@ -51,9 +51,9 @@
 </template>
 
 <script setup lang="ts">
-import ChatFileDownload from './ChatFileDownload.vue';
 import { computed, ref } from 'vue';
 
+import ChatFileDownload from './ChatFileDownload.vue';
 import FileGlyph from './FileGlyph.vue';
 import FileStatusIcon from './FileStatusIcon.vue';
 

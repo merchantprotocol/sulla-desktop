@@ -34,7 +34,14 @@
       <header class="lightbox-header">
         <strong>{{ name }}</strong>
         <span class="lightbox-spacer" />
-        <button type="button" :aria-label="'Download ' + name" :disabled="downloadBusy" @click="emit('download')">Download</button>
+        <button
+          type="button"
+          :aria-label="'Download ' + name"
+          :disabled="downloadBusy"
+          @click="emit('download')"
+        >
+          Download
+        </button>
         <button type="button" @click="openInTab">Open in tab</button>
         <button type="button" aria-label="Close preview" @click="closeFullscreen">Close</button>
       </header>
@@ -64,8 +71,8 @@ import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
 import { InlineHtmlPreviewDocument, type InlineFileActionReference } from './inlineFilePreview';
 
 const props = defineProps<{
-  fileId: string;
-  downloadBusy?: boolean;
+  fileId:         string;
+  downloadBusy?:  boolean;
   downloadError?: string;
   name: string;
   path: string;
@@ -75,7 +82,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  download: [];
+  download:      [];
   'open-in-tab': [reference: InlineFileActionReference];
 }>();
 
