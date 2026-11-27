@@ -5,9 +5,12 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { ref } from 'vue';
 
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
+import { BaseLanguageModel, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
 import { ClaudeAssistantMessageStream } from '@pkg/agent/languagemodels/ClaudeCodeService';
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
 import { AgentNode } from '@pkg/agent/nodes/AgentNode';
+import { ContainerReplyStream } from '@pkg/agent/services/ContainerReplyStream';
+import { StreamSegmentPolicy } from '@pkg/agent/services/StreamSegmentPolicy';
 import { BaseNode } from '@pkg/agent/nodes/BaseNode';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
@@ -22,7 +25,8 @@ vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
 type Event =
   | { type: 'token'; text: string }
-  | { type: 'activity'; text: string }
+  | { type: 'activity'; text: string; reportingActivity?: 'status' | 'tool' }
+  | { type: 'message-start' }
   | { type: 'message-boundary' };
 
 class ScriptedProvider {
@@ -37,10 +41,37 @@ class ScriptedProvider {
         callbacks.onToken(event.text);
         assistantMessages.noteText();
       }
-      else if (event.type === 'activity') callbacks.onActivity(event.text, 'tool');
-      else assistantMessages.onStreamEvent('message_stop');
+      else if (event.type === 'activity') callbacks.onActivity(event.text, event.reportingActivity ?? 'tool');
+      else assistantMessages.onStreamEvent(event.type === 'message-start' ? 'message_start' : 'message_stop');
     }
     return { content: this.responseText, metadata: { model: 'fixture-model' } };
+  }
+}
+
+class DefaultApiStreamingProvider extends BaseLanguageModel {
+  constructor() {
+    super({ id: 'fixture-api', model: 'fixture-model', baseUrl: 'https://fixture.invalid' });
+  }
+
+  protected async healthCheck(): Promise<boolean> { return true; }
+
+  // No integration account: the fixture never reaches the vault-backed IntegrationService.
+  async getAccountId(): Promise<string | undefined> { return undefined; }
+
+  protected async sendStreamRequest(): Promise<Response | null> {
+    return { body: {} } as Response;
+  }
+
+  protected async parseStreamResponse(_response: Response, callbacks: any): Promise<NormalizedResponse> {
+    callbacks.onToken('Default ');
+    callbacks.onToken('API ');
+    callbacks.onActivity('Thinking through the next part…', 'status');
+    callbacks.onToken('stream ');
+    callbacks.onToken('continues.');
+    return {
+      content: 'Default API stream continues.',
+      metadata: { tokens_used: 0, time_spent: 0, model: 'fixture-model' },
+    };
   }
 }
 
@@ -155,10 +186,10 @@ class TranscriptFixture {
     expect(infoReplies).toEqual(expected);
     expect(detailedReplies).toEqual(expected);
     const rawSegments = this.context.messages.filter(message => message.kind === 'streaming');
-    const segmentIds = rawSegments.map(message => message.replyStreamId);
+    const segmentKeys = rawSegments.map(message => `${ message.replyStreamId ?? '' }:${ message.replySegment ?? 0 }`);
     expect(rawSegments.map(message => message.content.trim())).toEqual(expected);
-    expect(segmentIds.every(id => typeof id === 'string' && id.length > 0)).toBe(true);
-    expect(new Set(segmentIds).size).toBe(1);
+    expect(rawSegments.every(message => typeof message.replyStreamId === 'string' && message.replyStreamId.length > 0)).toBe(true);
+    expect(new Set(segmentKeys).size).toBe(rawSegments.length);
     // DetailedTraceProjection is additive: it must anchor supplemental rows to Standard entries
     // without replacing or combining the reply entries rendered alongside them.
     const trace = new DetailedTraceProjection().project(this.chat.messages.value, info);
@@ -199,6 +230,104 @@ it('keeps container-style streaming segments separate when reply IDs rotate at m
   expect(fixture.replyTexts()).toEqual(['Container message one.', 'Container message two.']);
 });
 
+class ContainerReplayFixture {
+  private ids = 0;
+  private clock = 0;
+  readonly stream: ContainerReplyStream;
+
+  constructor(private readonly transcript: TranscriptFixture) {
+    this.stream = new ContainerReplyStream(
+      (content, kind, replyStreamId) => this.transcript.emit({ content, role: 'assistant', kind, thread_id: 'fixture-thread', ...(replyStreamId ? { replyStreamId } : {}) }),
+      new StreamSegmentPolicy(() => `container-segment-${ ++this.ids }`),
+      () => (this.clock += 100),
+    );
+  }
+
+  replay(events: unknown[]): void {
+    for (const event of events) this.stream.handleProviderEvent(event);
+    this.stream.close();
+  }
+}
+
+const claudeText = (text: string) => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
+const claudeThinking = (thinking: string) => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking } } });
+const claudeMessage = (type: 'message_start' | 'message_stop') => ({ type: 'stream_event', event: { type } });
+const claudeToolUse = (id: string) => ({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id, name: 'Read' } } });
+const claudeToolResult = (id: string) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id }] } });
+const codexMessage = (text: string) => ({ type: 'item.completed', item: { id: `msg-${ text.length }`, type: 'agent_message', text } });
+const codexCommand = (id: string) => ({ type: 'item.started', item: { id, type: 'command_execution', command: 'ls' } });
+
+// risk: data accuracy — sub-agent tab forwarding follows the same bubble rules as the main chat.
+it('keeps a container Claude reply in one bubble across message_stop and thinking, splitting only at tool work', () => {
+  const fixture = new TranscriptFixture();
+  new ContainerReplayFixture(fixture).replay([
+    claudeMessage('message_start'), claudeText('First '), claudeText('message.'), claudeMessage('message_stop'),
+    claudeThinking('Considering the next part'),
+    claudeMessage('message_start'), claudeText('Second message.'), claudeMessage('message_stop'),
+    claudeToolUse('tool-1'), claudeToolResult('tool-1'),
+    claudeMessage('message_start'), claudeText('Answer after the tool.'), claudeMessage('message_stop'),
+  ]);
+
+  const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
+  expect(segments.map(message => message.content)).toEqual(['First message.\n\nSecond message.', 'Answer after the tool.']);
+  expect(new Set(segments.map(message => message.replyStreamId)).size).toBe(2);
+  expect(fixture.emitted.filter(message => message.kind === 'streaming_complete')).toHaveLength(2);
+  expect(fixture.replyTexts()).toEqual(['First message.\n\nSecond message.', 'Answer after the tool.']);
+});
+
+// risk: data accuracy — container Codex agent_message items without tools are one reply; tools split it.
+it('keeps container Codex agent_message items in one bubble and splits only at a command', () => {
+  const fixture = new TranscriptFixture();
+  new ContainerReplayFixture(fixture).replay([
+    { type: 'thread.started' },
+    codexMessage('First Codex message.'), codexMessage('Second Codex message.'),
+    codexCommand('cmd-1'), codexCommand('cmd-2'),
+    codexMessage('After the commands.'),
+  ]);
+
+  expect(fixture.replyTexts()).toEqual(['First Codex message.\n\nSecond Codex message.', 'After the commands.']);
+  expect(fixture.emitted.filter(message => message.kind === 'streaming_complete')).toHaveLength(2);
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming' && !message.content.trim())).toHaveLength(0);
+});
+
+// risk: data accuracy — a stopped container run completes its partial bubble once, without empty bubbles.
+it('completes a partial container bubble once on stop and creates none for tool-only runs', () => {
+  const fixture = new TranscriptFixture();
+  const container = new ContainerReplayFixture(fixture);
+  container.replay([claudeToolUse('tool-1'), claudeToolResult('tool-1'), claudeText('Partial before stop.')]);
+  container.stream.close();
+
+  expect(fixture.replyTexts()).toEqual(['Partial before stop.']);
+  expect(fixture.emitted.filter(message => message.kind === 'streaming_complete')).toHaveLength(1);
+});
+
+// risk: data accuracy — final model attribution reaches every bubble of one provider call.
+it('applies the final reported model to every segment of a split provider call', async() => {
+  const fixture = new TranscriptFixture();
+  await fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken('Before the tool.');
+      callbacks.onToolStarted({ toolUseId: 'tool-1', toolName: 'Read' });
+      callbacks.onToken('After the tool.');
+      return { content: 'Before the tool.After the tool.', metadata: { model: 'reported-model' } };
+    },
+  });
+
+  const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
+  expect(segments.map(message => message.content)).toEqual(['Before the tool.', 'After the tool.']);
+  expect(new Set(segments.map(message => message.replyStreamId)).size).toBe(1);
+  expect(segments.map(message => message.replySegment)).toEqual([0, 1]);
+  const final = fixture.emitted.filter(message => message.kind === 'streaming_complete').at(-1)!;
+  expect(final).toMatchObject({ replyStreamId: segments[1].replyStreamId });
+  expect(final).not.toHaveProperty('priorReplyStreamIds');
+
+  // The stable call id lets the final sentinel attribute the model to every numbered segment.
+  fixture.emit({ kind: 'streaming_complete', role: 'assistant', replyStreamId: final.replyStreamId, reportedModel: 'reported-model' });
+  expect(segments.map(message => fixture.context.messages.find(item => item.id === message.id)?.replyAttribution?.model))
+    .toEqual(['reported-model', 'reported-model']);
+});
+
 // risk: reporting accuracy — DONE/BLOCKED keeps all segments visible but classifies only the last.
 it('classifies only the last DONE segment while keeping every reply visible in all views', async() => {
   const fixture = new TranscriptFixture();
@@ -209,7 +338,7 @@ it('classifies only the last DONE segment while keeping every reply visible in a
     getModel: () => 'fixture-model',
     async chatStream(_messages, callbacks) {
       callbacks.onToken(first);
-      callbacks.onMessageBoundary();
+      callbacks.onActivity('Checking the result', 'tool');
       callbacks.onToken(last);
       callbacks.onMessageBoundary();
       return { content: reply, metadata: { model: 'fixture-model' } };
@@ -242,7 +371,7 @@ it('classifies only the last CONTINUE segment as Standard', async() => {
     getModel: () => 'fixture-model',
     async chatStream(_messages, callbacks) {
       callbacks.onToken(first);
-      callbacks.onMessageBoundary();
+      callbacks.onActivity('Checking the first item', 'tool');
       callbacks.onToken(last);
       callbacks.onMessageBoundary();
       return { content: reply, metadata: { model: 'fixture-model' } };
@@ -283,6 +412,7 @@ it('keeps pre-tool CONTINUE narration in Brief and hides only the last segment',
   const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
   expect(segments.map(message => message.agentReporting)).toEqual([undefined, 'standard']);
   expect(new Set(segments.map(message => message.replyStreamId)).size).toBe(1);
+  expect(segments.map(message => message.replySegment)).toEqual([0, 1]);
   const repliesAt = (level: 'fatal' | 'info' | 'debug') => fixture.reporting.entries(fixture.chat.messages.value, level)
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
     .map(entry => entry.message.text);
@@ -304,29 +434,46 @@ it('keeps every assistant segment around interleaved tool activity as a separate
   fixture.expectVisibleReplies(['First answer.', 'Second answer.', 'Third answer.']);
 });
 
-// risk: data accuracy — adjacent provider messages without a tool event must not collapse into one reply.
-it('splits adjacent provider assistant messages at explicit message boundaries', async() => {
+// risk: data accuracy — provider message/thinking events must not split continuous assistant prose.
+it('keeps Claude message_start/message_stop pairs and thinking in one paragraph-spaced reply', async() => {
   const fixture = new TranscriptFixture();
+  const first = 'First assistant message.';
+  const second = 'Second assistant message.';
+  const third = 'Third assistant message.';
   await fixture.replay([
-    { type: 'token', text: 'First assistant ' },
-    { type: 'token', text: 'message.' },
+    { type: 'message-start' },
+    { type: 'token', text: first },
     { type: 'message-boundary' },
-    { type: 'token', text: 'Second assistant ' },
-    { type: 'token', text: 'message.' },
+    { type: 'token', text: '\n\n' },
+    { type: 'activity', text: 'Thinking about the next message…', reportingActivity: 'status' },
+    { type: 'message-start' },
+    { type: 'token', text: second },
     { type: 'message-boundary' },
-  ], 'First assistant message. Second assistant message.');
-  fixture.expectVisibleReplies(['First assistant message.', 'Second assistant message.']);
+    { type: 'activity', text: 'Considering the final point…', reportingActivity: 'status' },
+    { type: 'message-start' },
+    { type: 'token', text: third },
+    { type: 'message-boundary' },
+  ], `${ first }\n\n${ second }\n\n${ third }`);
+  fixture.expectVisibleReplies([`${ first }\n\n${ second }\n\n${ third }`]);
+});
+
+// risk: data accuracy — OpenAI-compatible API deltas and status activity stay in one streamed reply.
+it('keeps default/API streaming deltas in one bubble across status activity', async() => {
+  const fixture = new TranscriptFixture();
+  const { reply } = await fixture.replayProvider(new DefaultApiStreamingProvider());
+
+  expect(reply.content).toBe('Default API stream continues.');
+  fixture.expectVisibleReplies(['Default API stream continues.']);
 });
 
 // risk: transcript continuity — segments in one reply need paragraph spacing without
 // adding a gap before a distinct reply from a later provider call.
-it('keeps paragraph spacing within one provider call but not across calls', async() => {
+it('keeps provider message boundaries in one paragraph-spaced bubble but separates later calls', async() => {
   const fixture = new TranscriptFixture();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
   onTestFinished(() => clock.mockRestore());
   const first = 'First assistant message.';
   const second = 'Second assistant message.';
-  let sameCallContinuation = false;
   await fixture.replayProvider({
     getModel: () => 'fixture-model',
     async chatStream(_messages, callbacks) {
@@ -334,18 +481,15 @@ it('keeps paragraph spacing within one provider call but not across calls', asyn
       callbacks.onMessageBoundary();
       clock.mockReturnValue(1100);
       callbacks.onToken(second);
-      const entries = fixture.reporting.entries(fixture.chat.messages.value, 'info');
-      const secondIndex = entries.findIndex(entry => entry.kind === 'card' && entry.message.kind === 'streaming' && entry.message.text === second);
-      sameCallContinuation = fixture.reporting.isStreamingContinuation(entries, secondIndex);
-      return { content: `${ first } ${ second }`, metadata: { model: 'fixture-model' } };
+      return { content: `${ first }\n\n${ second }`, metadata: { model: 'fixture-model' } };
     },
   });
 
   const sameCall = fixture.context.messages.filter(message => message.kind === 'streaming');
-  expect(sameCall.map(message => message.content)).toEqual([first, second]);
+  expect(sameCall.map(message => message.content)).toEqual([`${ first }\n\n${ second }`]);
   expect(sameCall.every(message => typeof message.replyStreamId === 'string' && message.replyStreamId.length > 0)).toBe(true);
   expect(new Set(sameCall.map(message => message.replyStreamId)).size).toBe(1);
-  expect(sameCallContinuation).toBe(true);
+  expect(fixture.replyTexts()).toEqual([`${ first }\n\n${ second }`]);
 
   const nextCall = 'A separate provider reply.';
   clock.mockReturnValue(1200);
@@ -361,7 +505,7 @@ it('keeps paragraph spacing within one provider call but not across calls', asyn
     },
   });
   const allSegments = fixture.context.messages.filter(message => message.kind === 'streaming');
-  expect(allSegments[2].replyStreamId).not.toBe(allSegments[1].replyStreamId);
+  expect(allSegments[1].replyStreamId).not.toBe(allSegments[0].replyStreamId);
   expect(laterCallContinuation).toBe(false);
 });
 
@@ -376,8 +520,8 @@ it('keeps a later segment that starts with an earlier reply’s words as a new r
   fixture.expectVisibleReplies(['The answer begins', 'The answer begins with the second thought.']);
 });
 
-// risk: data accuracy — Codex deltas and completed agent_message items must preserve each assistant message.
-it('keeps each Codex agent_message item as its own reply through both transcript projections', async() => {
+// risk: data accuracy — Codex item completions without tools are provider boundaries, not bubble boundaries.
+it('keeps multiple Codex agent_message items in one paragraph-spaced reply', async() => {
   const fixture = new TranscriptFixture();
   await fixture.replayProvider({
     getModel: () => 'fixture-model',
@@ -385,12 +529,56 @@ it('keeps each Codex agent_message item as its own reply through both transcript
       const stream = new CodexAssistantMessageStream(callbacks);
       stream.appendDelta('First Codex message.');
       stream.completeAgentMessage('First Codex message.', () => {});
+      stream.appendDelta('Second Codex message.');
       stream.completeAgentMessage('Second Codex message.', () => {});
-      expect(stream.text).toBe('First Codex message.\n\nSecond Codex message.');
+      stream.appendDelta('Third Codex message.');
+      stream.completeAgentMessage('Third Codex message.', () => {});
+      expect(stream.text).toBe('First Codex message.\n\nSecond Codex message.\n\nThird Codex message.');
       return { content: stream.text, metadata: { model: 'fixture-model' } };
     },
   });
-  fixture.expectVisibleReplies(['First Codex message.', 'Second Codex message.']);
+  fixture.expectVisibleReplies(['First Codex message.\n\nSecond Codex message.\n\nThird Codex message.']);
+});
+
+// risk: data accuracy — repeated tool activity with no narration must not create empty streamed replies.
+it('does not create empty reply bubbles or completion sentinels for rapid tool calls', async() => {
+  const fixture = new TranscriptFixture();
+  await fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onActivity('Using the first tool', 'tool');
+      callbacks.onToolStarted({ toolUseId: 'tool-1', toolName: 'Read' });
+      callbacks.onToolEvent({ toolUseId: 'tool-1', toolName: 'Read', result: 'ok', resultChars: 2 });
+      callbacks.onActivity('Using the second tool', 'tool');
+      callbacks.onToolStarted({ toolUseId: 'tool-2', toolName: 'Search' });
+      callbacks.onToolEvent({ toolUseId: 'tool-2', toolName: 'Search', result: 'ok', resultChars: 2 });
+      return { content: '', metadata: { model: 'fixture-model' } };
+    },
+  });
+
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming')).toHaveLength(0);
+  expect(fixture.emitted.filter(message => message.kind === 'streaming_complete')).toHaveLength(0);
+  expect(fixture.replyTexts()).toEqual([]);
+});
+
+// risk: data accuracy — a provider error/stop closes the partial visible reply once without replay.
+it('completes a partial streamed bubble exactly once when the provider errors mid-stream', async() => {
+  const fixture = new TranscriptFixture();
+  await expect(fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken('Partial answer before stop.');
+      throw new Error('fixture provider stopped');
+    },
+  })).rejects.toThrow('fixture provider stopped');
+
+  const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
+  const completions = fixture.emitted.filter(message => message.kind === 'streaming_complete');
+  expect(segments).toHaveLength(1);
+  expect(segments[0]).toMatchObject({ content: 'Partial answer before stop.', _completed: true });
+  expect(completions).toHaveLength(1);
+  expect(completions[0].replyStreamId).toBe(segments[0].replyStreamId);
+  expect(fixture.replyTexts()).toEqual(['Partial answer before stop.']);
 });
 
 // risk: data accuracy — Claude delta buffers must reset at activity boundaries instead of replaying prior text.
