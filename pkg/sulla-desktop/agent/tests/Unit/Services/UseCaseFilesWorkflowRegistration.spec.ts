@@ -87,7 +87,7 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }
 
-const workflow = async() => (await f.db.query('SELECT id,name,status,enabled,definition,source_kind,use_case_file_id,use_case_version_id FROM workflows WHERE id=$1', [SLUG])).rows[0];
+const workflow = async() => (await f.db.query('SELECT id,name,status,enabled,definition,source_kind,location,owner_issuer,owner_subject,authority_id,organization_id,use_case_file_id,use_case_version_id FROM workflows WHERE id=$1', [SLUG])).rows[0];
 const allWorkflows = async() => (await f.db.query('SELECT * FROM workflows ORDER BY id')).rows;
 const completeMigration = () => f.db.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW()');
 
