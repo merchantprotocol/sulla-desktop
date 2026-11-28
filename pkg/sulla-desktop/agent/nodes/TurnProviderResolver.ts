@@ -22,12 +22,25 @@ export class TurnProviderResolver {
     const memoized = turnProviderMemo.get(state);
     if (memoized) return { provider: memoized.provider, candidates: [...memoized.candidates] };
 
+    let inheritedResumeFallback = false;
     if (state.metadata.inheritedResumeModel && !(state.metadata as any).workerModelChatOverride) {
-      const { modelRouter } = await import('../languagemodels/modelRouter');
-      const candidate = await modelRouter.checkInheritedResume(state.metadata.inheritedResumeModel);
-      const provider = await getServiceByProvider(candidate.provider, candidate.model, candidate.effort);
-      turnProviderMemo.set(state, provider, [candidate]);
-      return { provider, candidates: [candidate] };
+      const { InheritedModelUnavailableError, modelRouter } = await import('../languagemodels/modelRouter');
+      try {
+        const candidate = await modelRouter.checkInheritedResume(state.metadata.inheritedResumeModel);
+        const provider = await getServiceByProvider(candidate.provider, candidate.model, candidate.effort);
+        turnProviderMemo.set(state, provider, [candidate]);
+        return { provider, candidates: [candidate] };
+      } catch (error) {
+        if (!(error instanceof InheritedModelUnavailableError)) throw error;
+        const previous = state.metadata.inheritedResumeModel;
+        const reason = `Inherited model ${ previous.provider }/${ previous.model } is ${ error.reason }; resumed using the current shared route.`;
+        const decision = (state.metadata as any).modelDecision;
+        (state.metadata as any).modelDecision = {
+          ...(decision ?? { requested: null, ran: null, step: 'category' }),
+          reason: [decision?.reason, reason].filter(Boolean).join('; '),
+        };
+        inheritedResumeFallback = true;
+      }
     }
     const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious' : 'agents';
     const explicitProvider = String((state.metadata as any).agent?.provider || '').trim();
@@ -39,6 +52,10 @@ export class TurnProviderResolver {
     const routed = await modelRouteService.resolve(target, choice);
     const candidates = routed ? [...routed.candidates] : [];
     const provider = routed?.service ?? (target === 'subconscious' ? await getSubconsciousService() : await getPrimaryService());
+    if (inheritedResumeFallback && state.metadata.inheritedResumeModel) {
+      const selected = candidates[0];
+      if (selected) state.metadata.inheritedResumeModel = { ...selected };
+    }
     turnProviderMemo.set(state, provider, candidates);
     return { provider, candidates };
   }
