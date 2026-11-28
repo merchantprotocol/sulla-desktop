@@ -99,6 +99,15 @@ export class DecisionService {
     cleanup: () => void;
   }>();
 
+  /** Keep approval persistence and transcript-time waiter reconciliation in one order. */
+  private approvalLifecycle: Promise<void> = Promise.resolve();
+
+  private withApprovalLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const pending = this.approvalLifecycle.then(operation);
+    this.approvalLifecycle = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
   private questionWrites = Promise.resolve();
   private blockerWrites = Promise.resolve();
 
@@ -226,17 +235,21 @@ export class DecisionService {
       ...input, relatedConversationIds,
       id: randomUUID(), status: 'pending', attention: 'active', createdAt: now, expiresAt: now + timeoutMs,
     };
-    await this.decisions.insert(record, this.session);
-    await this.parentFyiNotifier.notify(record);
     let settle!: (value: DecisionOutcome) => void;
     const result = new Promise<DecisionOutcome>(resolve => { settle = resolve });
-    const timer = setTimeout(() => { this.expire(record.id) }, timeoutMs);
-    timer.unref?.();
     const abort = () => { this.expire(record.id) };
-    this.waiting.set(record.id, { record, settle, timer, busy: false, cleanup: () => signal?.removeEventListener('abort', abort) });
-    signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
-    else this.changed(record);
+    const register = async() => {
+      await this.decisions.insert(record, this.session);
+      await this.parentFyiNotifier.notify(record);
+      const timer = setTimeout(() => { this.expire(record.id) }, timeoutMs);
+      timer.unref?.();
+      this.waiting.set(record.id, { record, settle, timer, busy: false, cleanup: () => signal?.removeEventListener('abort', abort) });
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      else this.changed(record);
+    };
+    if (input.kind === 'approval' && !input.payload?.filesPublishRequestId) await this.withApprovalLifecycle(register);
+    else await register();
     return { record, result };
   }
 
@@ -244,7 +257,7 @@ export class DecisionService {
     if (!conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
     await this.reconcileExpired();
     await this.pendingDecisions.preserveAncestry(conversationId);
-    return this.pendingDecisions.listForConversation(conversationId, before);
+    return this.reconcileVisibleApprovals(await this.pendingDecisions.listForConversation(conversationId, before));
   }
 
   async listTranscriptDecisions(conversationId: string, ids: string[]): Promise<DecisionRecord[]> {
@@ -252,7 +265,21 @@ export class DecisionService {
         !Array.isArray(ids) || ids.length > 500 || ids.some(id => typeof id !== 'string' || !id || id.length > 300)) {
       throw new Error('A conversation and valid request IDs are required.');
     }
-    return this.pendingDecisions.listTranscriptDecisions(conversationId, ids);
+    // Resolve ownership first. Caller-supplied IDs must not expire records outside this transcript.
+    return this.reconcileVisibleApprovals(await this.pendingDecisions.listTranscriptDecisions(conversationId, ids));
+  }
+
+  private async reconcileVisibleApprovals(records: DecisionRecord[]): Promise<DecisionRecord[]> {
+    const approvals = records.filter(record => record.kind === 'approval' && !record.payload?.filesPublishRequestId &&
+      ['pending', 'deferred'].includes(record.status));
+    if (approvals.length === 0) return records;
+    return this.withApprovalLifecycle(async() => {
+      const expired = await this.decisions.expireUnavailableApprovals(this.session, approvals.map(record => record.id), [...this.waiting.keys()]);
+      if (expired.length === 0) return records;
+      const expiredById = new Map(expired.map(record => [record.id, record]));
+      for (const record of expired) this.changed(record);
+      return records.map(record => expiredById.get(record.id) ?? record);
+    });
   }
 
   async dismiss(id: string, conversationId: string): Promise<{ settled: boolean }> {
@@ -333,18 +360,14 @@ export class DecisionService {
       } finally { if (entry) entry.busy = false }
     }
     if (!entry) {
-      // A generic approval authorizes one live operation, not a future operation
-      // that happens to reuse the durable record. If its waiter disappeared
-      // (for example, the worker stopped or the backend restarted), close the
-      // request before returning so the projected card cannot remain actionable.
-      // Files publish requests are the exception: their durable gate is designed
-      // to remain decidable without an in-memory waiter.
+      // Generic approvals authorize one live operation. A durable row without its waiter is history, not authority.
+      // Files publish approvals are intentionally durable and remain decidable without an in-memory waiter.
       if (record.kind === 'approval' && actor.kind === 'human' && !record.payload?.filesPublishRequestId &&
           ['pending', 'deferred'].includes(record.status)) {
         const unavailable = await this.decisions.expirePending(record.id);
         if (unavailable) {
           this.changed(unavailable);
-          return { settled: false, conversationId: record.conversationId, reason: 'The original operation is no longer waiting. Ask it to create a fresh approval.' };
+          return { settled: false, reason: 'Request is no longer waiting.' };
         }
       }
       if (record.kind === 'question' && (record.status === 'expired' || record.payload?.answerRoute === 'inbox') && response.action === 'answered') {
