@@ -26,8 +26,9 @@ import { stripProtocolTagsForUi, stripProtocolTagsStreaming } from '@pkg/agent/u
 import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
+import type { A2aInboundEnvelope } from '@pkg/shared/conversationServerA2a';
 
-import type { ChatMessage, AgentPersonaRegistry } from '../registry/AgentPersonaRegistry';
+import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata, RemoteA2aStopMetadata } from '../registry/AgentPersonaRegistry';
 import type { Ref } from 'vue';
 
 const MAX_THINKING_CHARS    = 10_000;
@@ -111,16 +112,88 @@ export type MessageHandler = (
   msg: WebSocketMessage,
 ) => void;
 
+type RemoteA2aMetadataRead =
+  | { kind: 'none' }
+  | { kind: 'invalid' }
+  | { kind: 'valid'; metadata: RemoteA2aMessageMetadata };
+
+/** Reads only listener-authored remote A2A provenance from a backend message record. */
+class RemoteA2aMetadataReader {
+  read(payload: unknown): RemoteA2aMetadataRead {
+    const data = this.asRecord(payload);
+    const rawMetadata = this.asRecord(data?.metadata);
+    if (!rawMetadata) return { kind: 'none' };
+
+    const hasRemoteA2a = Object.prototype.hasOwnProperty.call(rawMetadata, 'remoteA2a');
+    const hasRemoteA2aStop = Object.prototype.hasOwnProperty.call(rawMetadata, 'remoteA2aStop');
+    if (!hasRemoteA2a && !hasRemoteA2aStop) return { kind: 'none' };
+
+    const remoteA2a = rawMetadata.remoteA2a;
+    const remoteA2aStop = rawMetadata.remoteA2aStop;
+    if ((hasRemoteA2a && !this.isInboundEnvelope(remoteA2a)) ||
+      (hasRemoteA2aStop && !this.isStop(remoteA2aStop))) return { kind: 'invalid' };
+
+    return {
+      kind: 'valid',
+      metadata: {
+        ...(hasRemoteA2a ? { remoteA2a: remoteA2a as A2aInboundEnvelope } : {}),
+        ...(hasRemoteA2aStop ? { remoteA2aStop: remoteA2aStop as RemoteA2aStopMetadata } : {}),
+      },
+    };
+  }
+
+  private isInboundEnvelope(value: unknown): value is A2aInboundEnvelope {
+    const envelope = this.asRecord(value);
+    const sender = this.asRecord(envelope?.sender);
+    if (!envelope || !sender) return false;
+
+    return typeof envelope.cloudMessageId === 'string' && !!envelope.cloudMessageId &&
+      typeof envelope.serverId === 'string' && typeof envelope.channelId === 'string' &&
+      typeof envelope.threadRootId === 'string' && Number.isInteger(envelope.seq) &&
+      typeof envelope.body === 'string' && Number.isInteger(envelope.hopCount) &&
+      typeof sender.registrationId === 'string' && typeof sender.displayName === 'string' &&
+      typeof sender.ownerDisplayName === 'string' && typeof sender.deviceId === 'string' &&
+      (sender.deviceLabel === null || typeof sender.deviceLabel === 'string') &&
+      typeof envelope.recipientRegistrationId === 'string' &&
+      typeof envelope.recipientLocalAgentId === 'string' && typeof envelope.receivedAt === 'string';
+  }
+
+  private isStop(value: unknown): value is RemoteA2aStopMetadata {
+    const stop = this.asRecord(value);
+    return !!stop && typeof stop.serverId === 'string' && typeof stop.channelId === 'string' &&
+      typeof stop.threadRootId === 'string' && Number.isInteger(stop.maxHops) &&
+      typeof stop.cloudMessageId === 'string' && !!stop.cloudMessageId;
+  }
+
+  private asRecord(value: unknown): Record<string, unknown> | undefined {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : undefined;
+  }
+}
+
 // ─── Dispatcher ─────────────────────────────────────────────────
 
 export class MessageDispatcher {
   private readonly handlers = new Map<string, MessageHandler>();
+
+  constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
 
   register(type: string, handler: MessageHandler): void {
     this.handlers.set(type, handler);
   }
 
   dispatch(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage): void {
+    const remoteA2a = this.remoteA2aMetadataReader.read(msg.data);
+    if (remoteA2a.kind === 'invalid') {
+      console.warn('[MessageDispatcher] Invalid remote A2A message metadata dropped');
+      return;
+    }
+    if (remoteA2a.kind === 'valid') {
+      this.appendRemoteA2aMessage(ctx, agentId, threadId, remoteA2a.metadata);
+      return;
+    }
+
     const handler = this.handlers.get(msg.type);
     if (handler) {
       handler(ctx, agentId, threadId, msg);
@@ -134,6 +207,28 @@ export class MessageDispatcher {
     } else {
       console.log('[MessageDispatcher] Unhandled message type:', msg.type);
     }
+  }
+
+  private appendRemoteA2aMessage(
+    ctx: DispatchContext,
+    agentId: string,
+    threadId: string,
+    metadata: RemoteA2aMessageMetadata,
+  ): void {
+    const cloudMessageId = metadata.remoteA2a?.cloudMessageId ?? metadata.remoteA2aStop?.cloudMessageId;
+    if (!cloudMessageId) return;
+
+    const id = `remote_a2a_${encodeURIComponent(cloudMessageId)}`;
+    if (ctx.messages.some(message => message.id === id)) return;
+    ctx.messages.push({
+      id,
+      channelId: agentId,
+      threadId,
+      role: 'assistant',
+      kind: 'text',
+      content: '',
+      metadata,
+    });
   }
 }
 

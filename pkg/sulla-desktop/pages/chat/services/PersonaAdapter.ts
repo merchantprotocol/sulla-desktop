@@ -889,7 +889,17 @@ export class PersonaAdapter {
       ? `${ b.workflowNode.status }|${ b.workflowNode.output?.length ?? -1 }|${ b.workflowNode.error ?? '' }|${ b.workflowNode.nodeIndex }|${ b.workflowNode.totalNodes }`
       : '';
     const fileReferences = Array.isArray(b.fileReferences) ? b.fileReferences.map((item:any) => `${ item.fileId }:${ item.versionId }`).join(',') : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }`;
+    const remoteA2a = b.metadata?.remoteA2a;
+    const remoteA2aSignature = remoteA2a ? JSON.stringify([
+      remoteA2a.cloudMessageId, remoteA2a.body.length, remoteA2a.sender.registrationId,
+      remoteA2a.sender.ownerDisplayName, remoteA2a.sender.displayName,
+      remoteA2a.sender.deviceId, remoteA2a.sender.deviceLabel,
+    ]) : '';
+    const remoteA2aStop = b.metadata?.remoteA2aStop;
+    const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
+      remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
+    ]) : '';
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
   }
 
   private syncRunState(running: boolean): void {
@@ -910,6 +920,23 @@ export class PersonaAdapter {
   private mapBackendMessage(b: BackendMessage): Message | null {
     const id = asMessageId(b.id);
     const createdAt = this.stableCreatedAt(b.id);
+
+    if (b.metadata?.remoteA2a) {
+      const envelope = b.metadata.remoteA2a;
+      return {
+        id,
+        kind: 'channel',
+        createdAt,
+        agent: envelope.sender.displayName,
+        channel: envelope.channelId,
+        text: '',
+        metadata: b.metadata,
+      } satisfies ChannelMessage;
+    }
+
+    if (b.metadata?.remoteA2aStop) {
+      return { id, kind: 'notice', createdAt, text: '', metadata: b.metadata } satisfies NoticeMessage;
+    }
 
     if (b.kind === 'a2a_delivery_status' && b.a2aDeliveryStatus) {
       this.pendingA2aStatuses.set(b.a2aDeliveryStatus.messageId, b.a2aDeliveryStatus);
