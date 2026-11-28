@@ -1,20 +1,29 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
 import { ConversationServersLiveEventBridge } from '../ConversationServersLiveEventBridge';
 
 describe('ConversationServersLiveEventBridge', () => {
-  it('publishes only channel-scoped changed invalidations without message content', () => {
-    // risk: tenant/data privacy; event transport must stay body-free and only refresh the identified channel
+  it('preserves renderer refreshes and forwards only changed conversation channel ids', () => { // risk: missed remote A2A wake or regression to existing window refreshes
     const publish = vi.fn();
+    const changed = vi.fn();
     const bridge = new ConversationServersLiveEventBridge(publish);
-    bridge.dispatch({ type: 'changed', topic: 'conversations', id: 'channel-7' });
-    bridge.dispatch({ type: 'message', topic: 'conversations', id: 'channel-8' });
-    bridge.dispatch({ type: 'changed', topic: 'conversations' });
-    bridge.dispatch({ type: 'changed', topic: 'files', id: 'collection-1' });
+    const unsubscribe = bridge.onChannelChanged(changed);
+
+    bridge.dispatch({ type: 'changed', topic: 'conversations', id: 'channel-1' });
+    bridge.dispatch({ type: 'event', topic: 'conversations', id: 'channel-2' });
+    bridge.dispatch({ type: 'changed', topic: 'files', id: 'files-1' });
+
     expect(publish).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledWith('channel-7');
+    expect(publish).toHaveBeenCalledWith('channel-1');
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed).toHaveBeenCalledWith('channel-1');
+
+    unsubscribe();
+    bridge.dispatch({ type: 'changed', topic: 'conversations', id: 'channel-3' });
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(changed).toHaveBeenCalledTimes(1);
   });
 });

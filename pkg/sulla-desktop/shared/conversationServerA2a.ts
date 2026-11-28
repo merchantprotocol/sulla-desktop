@@ -33,13 +33,24 @@ export interface A2aSender {
   deviceLabel: string | null;
 }
 
+/** Cloud's ChannelMessageDto `agentCard` shape (display names may be SQL NULL). */
+export interface ConversationA2aAgentCard {
+  registrationId: string;
+  displayName: string | null;
+  ownerDisplayName: string | null;
+  deviceId: string;
+  deviceLabel: string | null;
+}
+
 export type ConversationA2aMessage = ConversationChannelMessage & {
   recipientAgentId: string;
   originDeviceId: string;
   clientMessageId: string;
   a2aHopCount: number;
-  sender?: A2aSender;
+  agentCard?: ConversationA2aAgentCard;
   recipient?: { registrationId: string; displayName: string };
+  systemKind?: string | null;
+  maxHops?: number | null;
 };
 
 export interface A2aPostRequest {
@@ -74,6 +85,7 @@ export interface A2aInboundEnvelope {
   serverId: string;
   channelId: string;
   threadRootId: string;
+  localThreadId: string;
   seq: number;
   body: string;
   hopCount: number;
@@ -81,6 +93,25 @@ export interface A2aInboundEnvelope {
   recipientRegistrationId: string;
   recipientLocalAgentId: string;
   receivedAt: string;
+}
+
+export interface RemoteA2aStopMetadata {
+  serverId: string;
+  channelId: string;
+  threadRootId: string;
+  maxHops: number;
+  cloudMessageId: string;
+}
+
+export interface RemoteA2aSkipNotice {
+  cloudMessageId: string;
+  serverId: string;
+  channelId: string;
+  threadRootId: string;
+  localThreadId: string;
+  localAgentId: string;
+  seq: number;
+  reason: string;
 }
 
 export const A2A_MAX_BODY = 4000;
