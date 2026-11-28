@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import '../../Support/TestHomeEnv';
 import { LaunchPreviewSession } from '../../../services/ModelLaunchPreview';
 import { workerModelRouting } from '../../../services/WorkerModelRouting';
 import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';

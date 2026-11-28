@@ -2,6 +2,7 @@
 /* Async mocks mirror production interfaces without network or database effects. */
 /* eslint-disable @typescript-eslint/require-await */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import '../../Support/TestHomeEnv';
 
 import { ModelRoutingIpcController } from '../../../../main/modelRoutingIpc';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
