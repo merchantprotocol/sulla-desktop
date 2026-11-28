@@ -39,7 +39,7 @@ describe('existing agent editor uses its actual execution selection', () => {
     expect(binding.candidates[0].effort).toBe('max');
     expect(editor.change(shown, state)).toEqual({
       slug: owner.slug, agentId: owner.id, expectedRevision: 3, expectedToken: 'opened',
-      modelTiers: { version: 1, crossCompanyFallback: true, allowLaunchOverride: 'listed', tiers: shown.tiers },
+      modelTiers: { version: 1, crossCompanyFallback: true, allowLaunchOverride: 'any', tiers: shown.tiers },
     });
   });
 

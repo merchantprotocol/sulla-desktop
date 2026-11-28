@@ -7,7 +7,7 @@ const primary = { provider: 'claude-code', model: 'opus' };
 const second = { provider: 'codex', model: 'sol', effort: 'high' };
 const third = { provider: 'grok', model: 'review' };
 const tiers = [{ candidates: [primary, second] }, { candidates: [third] }];
-const config = cleanAgentModelTiers({ version: 1, tiers });
+const config = cleanAgentModelTiers({ version: 1, tiers, allowLaunchOverride: 'listed' });
 const entries = tierEntries(config);
 const providers = [primary, second, third].map(row => ({
   id: row.provider, connected: true, models: [{ id: row.model, efforts: [{ id: 'high' }] }],

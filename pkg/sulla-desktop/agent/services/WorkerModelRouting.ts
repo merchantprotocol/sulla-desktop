@@ -397,12 +397,17 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
       const backoff = new Set(providers.filter(row => row.status === 'cooling' || row.status === 'error').map(row => row.id));
       let entries = orderTierEntries(route.modelTiers, backoff);
       if (request && (request.provider || request.model || request.effort)) {
-        if (!request.model) throw new Error(slug + ' requires an exact model for a launch request.');
-        const matching = new Set(entries.filter(row => row.candidate.model === request.model).map(row => row.candidate.provider));
-        if (!request.provider && matching.size > 1) throw new Error('Choose the provider for this model.');
-        const provider = request.provider || [...matching][0] || providerForModelId(request.model);
-        if (!provider || !route.connections?.[provider]) throw new Error(slug + ' has no approved subscription for the requested provider.');
-        const exact = exactTierRequest(slug, route.modelTiers, entries, { provider, model: request.model, ...(request.effort ? { effort: request.effort } : {}) });
+        let exact: ReturnType<typeof exactTierRequest>;
+        if (!request.model && request.provider) {
+          exact = this.providerOnlyTierRequest(slug, route, entries, request.provider, request.effort, providers);
+        } else {
+          if (!request.model) throw new Error(slug + ' requires an exact model for a launch request.');
+          const matching = new Set(entries.filter(row => row.candidate.model === request.model).map(row => row.candidate.provider));
+          if (!request.provider && matching.size > 1) throw new Error('Choose the provider for this model.');
+          const provider = request.provider || [...matching][0] || providerForModelId(request.model);
+          if (!provider || !route.connections?.[provider]) throw new Error(slug + ' has no approved subscription for the requested provider.');
+          exact = exactTierRequest(slug, route.modelTiers, entries, { provider, model: request.model, ...(request.effort ? { effort: request.effort } : {}) });
+        }
         entries = [exact];
         route.requestedModel = { ...exact.candidate };
       }
@@ -413,6 +418,30 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
       route.candidates = await modelRouter.workerLaunchCandidates(route.candidates, Boolean(previewProviders));
     }
     return route;
+  }
+
+  private providerOnlyTierRequest(
+    slug: string,
+    route: WorkerModelRoute,
+    entries: ReturnType<typeof orderTierEntries>,
+    provider: string,
+    effort: string | undefined,
+    providers: RoutingProviderInfo[],
+  ): ReturnType<typeof exactTierRequest> {
+    const config = route.modelTiers!;
+    if ((config.allowLaunchOverride ?? 'any') === 'never') throw new Error(`${ slug } doesn't accept launch-time model choices.`);
+    if (!route.connections?.[provider]) throw new Error(slug + ' has no approved subscription for the requested provider.');
+    const listed = entries.find(entry => entry.candidate.provider === provider);
+    if (listed) {
+      return exactTierRequest(slug, config, entries, {
+        ...listed.candidate,
+        ...(effort ? { effort } : {}),
+      });
+    }
+    if ((config.allowLaunchOverride ?? 'any') !== 'any') throw new Error(`${ slug } doesn't list a model for provider ${ provider }.`);
+    const automatic = providers.find(row => row.id === provider)?.models.find(model => model.selectionMode === 'automatic' && !model.unverified);
+    if (!automatic) throw new Error(`${ slug } has no automatic default model for provider ${ provider }.`);
+    return exactTierRequest(slug, config, entries, { provider, model: automatic.id, ...(effort ? { effort } : {}) });
   }
 
   /** A delegated request cannot displace the owner's chat-specific first choice or use its fallbacks implicitly. */
