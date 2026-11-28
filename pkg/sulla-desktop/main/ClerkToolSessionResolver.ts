@@ -146,7 +146,7 @@ export class ClerkToolSessionResolver {
       if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
       // Check the server's origin on every use, including after approval and rebind.
       if (session.executionContext || session.clerk !== 'local') throw new ClerkError(403, CLERK_CONTAINER_DENIAL);
-      const metadata = session.state?.metadata as Record<string, unknown> | undefined;
+      const metadata = (session.state?.metadata ?? {}) as Record<string, unknown>;
       const allowed = metadata?.allowedToolNames;
       if (!Array.isArray(allowed) || allowed.length === 0 || !sessionAllowsTool(allowed, name, metadata, this.awarenessPolicy)) {
         throw new ClerkError(403, 'This tool session is not authorized for Clerk.');
@@ -236,7 +236,7 @@ export class ClerkToolSessionResolver {
       this.denyForwarded();
     }
 
-    const metadata = session.state?.metadata as Record<string, unknown> | undefined;
+    const metadata = (session.state?.metadata ?? {}) as Record<string, unknown>;
     const allowed = metadata?.allowedToolNames;
     if (!Array.isArray(allowed) || allowed.length === 0 || !sessionAllowsTool(allowed, name, metadata, this.awarenessPolicy)) {
       this.denyForwarded();
