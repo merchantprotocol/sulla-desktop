@@ -2096,16 +2096,10 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           const item = event.item;
           const kind = item.item_type ?? item.type;
           const isTool = ['command_execution', 'mcp_tool_call', 'file_change', 'web_search'].includes(kind);
-          if (kind === 'reasoning') void activeStepRecorder.recordCodexItem(event.type, item);
           // Codex: a command or tool call is in flight from started to completed.
           if (typeof item.id === 'string' && isTool) {
-            if (event.type === 'item.started') {
-              void activeStepRecorder.recordCodexItem(event.type, item);
-              runTools.started(run.state.metadata, item.id, kind === 'command_execution' ? 'a command' : String(item.tool ?? kind));
-            } else {
-              void activeStepRecorder.recordCodexItem(event.type, item);
-              runTools.finished(run.state.metadata, item.id);
-            }
+            if (event.type === 'item.started') runTools.started(run.state.metadata, item.id, kind === 'command_execution' ? 'a command' : String(item.tool ?? kind));
+            else runTools.finished(run.state.metadata, item.id);
           }
           if (kind === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string') {
             streamText += `${ streamText.trim() ? '\n\n' : '' }${ item.text }`;
@@ -2116,6 +2110,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
             else if (kind === 'mcp_tool_call') activity(`Using ${ item.tool ?? 'a tool' }`);
             else if (kind === 'web_search') activity(`Searching web${ item.query ? `: ${ String(item.query).slice(0, 100) }` : '' }`);
           }
+          if (kind === 'reasoning') void activeStepRecorder.recordCodexItem(event.type, item);
+          if (typeof item.id === 'string' && isTool) void activeStepRecorder.recordCodexItem(event.type, item);
         }
         const nested = event.event;
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'text_delta' && typeof nested.delta.text === 'string') {
@@ -2135,9 +2131,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         if (nested?.type === 'content_block_start' && nested.content_block?.type === 'tool_use') {
           activity(`Using ${ nested.content_block.name ?? 'a tool' }`);
           // Claude Code: in flight until its tool_result comes back in a user message.
-          if (typeof nested.content_block.id === 'string') {
-            runTools.started(run.state.metadata, nested.content_block.id, nested.content_block.name === 'Bash' ? 'a command' : String(nested.content_block.name ?? 'a tool'));
-          }
+          if (typeof nested.content_block.id === 'string') runTools.started(run.state.metadata, nested.content_block.id, nested.content_block.name === 'Bash' ? 'a command' : String(nested.content_block.name ?? 'a tool'));
         }
         if (nested?.type === 'content_block_stop' && nested.content_block?.type === 'tool_use' &&
           typeof nested.content_block.id === 'string' && !startedClaudeToolIds.has(nested.content_block.id)) {
@@ -2156,10 +2150,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         }
         if (event.type === 'user' && Array.isArray(event.message?.content)) {
           for (const block of event.message.content) {
-            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-              activeStepRecorder.recordClaudeToolResult(block.tool_use_id, block.is_error === true);
-              runTools.finished(run.state.metadata, block.tool_use_id);
-            }
+            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') runTools.finished(run.state.metadata, block.tool_use_id);
+            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') activeStepRecorder.recordClaudeToolResult(block.tool_use_id, block.is_error === true);
           }
         }
       };

@@ -1646,18 +1646,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               if (!firstContentAt) firstContentAt = Date.now();
               const name = ev.content_block.name ?? 'tool';
               noteIfNativeAsk(name);
-              return;
-            }
-
-            // Tool use block starting → emit a short activity message. Input
-            // isn't filled in yet here for partial streaming, so the message
-            // starts generic and content_block_stop below refines it.
-            if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
-              toolSinceText = true;
-              stopHeartbeat();
-              if (!firstContentAt) firstContentAt = Date.now();
-              const name = ev.content_block.name ?? 'tool';
-              noteIfNativeAsk(name);
               emitToolActivity(ev.content_block.id, name, ev.content_block.input);
               return;
             }
@@ -1687,9 +1675,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // Thinking block finished → flush whatever reasoning remains so the
             // last thought isn't stranded below the boundary/throttle gates.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'thinking') {
+              flushThinking(true);
               const spanId = String(ev.index ?? 'claude-thinking');
               try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_end', spanId }) } catch { /* timing observer */ }
-              flushThinking(true);
               return;
             }
           }
