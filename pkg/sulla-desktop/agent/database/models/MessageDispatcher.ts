@@ -885,17 +885,6 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
     // Every tool call stays structured so the renderer can retain its exact
     // arguments, status, result and error in the saved transcript.
 
-    const allowedProviders = new Set(['codex', 'claude', 'api', 'native']);
-    const allowedSources = new Set(['native', 'codex_cli', 'claude_cli', 'mcp']);
-    const step = typeof data?.stepId === 'string' && data.stepId && typeof data?.runId === 'string' && data.runId &&
-      typeof data?.safeLabel === 'string' && data.safeLabel && Number.isFinite(data?.startedAt) &&
-      allowedProviders.has(data?.provider) && allowedSources.has(data?.source)
-      ? {
-        stepId: data.stepId, runId: data.runId, provider: data.provider, source: data.source,
-        safeLabel: data.safeLabel, startedAt: data.startedAt,
-      }
-      : undefined;
-
     if (toolRunId) {
       const existingId = ctx.toolRunIdToMessageId.get(toolRunId);
       if (existingId && ctx.messages.some(message => message.id === existingId && message.threadId === msgThreadId)) return;
@@ -917,14 +906,13 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
           description,
           status:       'running',
           args:         argsRecord,
-          label:        step?.safeLabel ?? display.label,
-          summary:      step?.safeLabel ?? display.summary,
+          label:        display.label,
+          summary:      display.summary,
           input:        fullInput,
           inputIsFull:  true,
           outputFormat: display.outputFormat,
         },
       };
-      if (step) (message as any).meta = { step };
       ctx.messages.push(message);
       ctx.toolRunIdToMessageId.set(toolRunId, messageId);
     }
@@ -939,13 +927,6 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
         const message = ctx.messages.find(m => m.id === messageId);
         if (message?.toolCard) new ToolResultCardProjector(formatToolResult, TOOL_PAYLOAD_POINTER_THRESHOLD)
           .project(message.toolCard, data, msgThreadId);
-        const step = (message as any)?.meta?.step;
-        if (step && typeof data?.stepId === 'string' && data.stepId === step.stepId &&
-          Number.isFinite(data?.endedAt) && Number.isFinite(data?.durationMs) && data.durationMs >= 0 && typeof data?.ok === 'boolean') {
-          (message as any).meta = { ...(message as any).meta, step: {
-            ...step, endedAt: data.endedAt, durationMs: data.durationMs, ok: data.ok,
-          } };
-        }
         ctx.toolRunIdToMessageId.delete(toolRunId);
       }
     }

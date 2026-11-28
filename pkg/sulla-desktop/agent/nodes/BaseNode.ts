@@ -49,7 +49,7 @@ import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 
 import type { BaseThreadState, NodeResult } from './Graph';
 import type { ModelDecision } from '../languagemodels/modelPrecedence';
-import { SafeToolLabel, type TurnTiming } from '../services/TurnTiming';
+import type { TurnTiming } from '../services/TurnTiming';
 import type { StreamContext } from '../controllers/Extractor';
 import { turnAgentDefinitionMemo } from './turnAgentDefinitionMemo';
 import { turnProviderResolver } from './TurnProviderResolver';
@@ -1888,29 +1888,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       toolStepRecorder = new ToolStepRecorder({
         runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing: turnTiming,
         signal: metadata.options?.abort?.signal,
-        emitter: {
-          emitCall: (event: any) => this.toolExecutor.emitToolCallEvent(state, event.toolRunId, event.toolName, event.args, event.kind, event.step),
-          emitResult: (event: any) => this.toolExecutor.emitToolResultEvent(state, event.toolRunId, event.success, event.error, event.result, undefined, event.step),
-        },
       });
       metadata.toolStepRecorder = toolStepRecorder;
     }
 
     // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
     const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),
-      (toolRunId, toolName, input, kind) => {
-        const source = toolName.startsWith('mcp__') || toolName.includes('/') ? 'mcp'
-          : stepProvider === 'codex' ? 'codex_cli' : stepProvider === 'claude' ? 'claude_cli' : 'native';
-        const command = toolName === 'Bash'
-          ? input && typeof input === 'object' && typeof (input as any).command === 'string' ? (input as any).command : 'shell'
-          : toolName === 'command_execution' && input && typeof input === 'object' && typeof (input as any).command === 'string'
-            ? (input as any).command : undefined;
-        return toolStepRecorder.startToolStep({
-          toolRunId, toolName, args: input, source, provider: stepProvider, kind,
-          ...(command !== undefined ? { command } : {}),
-        });
-      },
-      (toolRunId, success, error, result) => toolStepRecorder.finishToolStep(toolRunId, success, error, result),
+      (toolRunId, toolName, input, kind) => this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, input, kind),
+      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result),
       (name, input, result, toolCallId) => this.logConversationToolCall(state, name, input, result, toolCallId), (message, error) => console.warn(`[${ this.name }] ${ message }`, error)));
     const onContextCompaction = (event: { provider: string; at: number; source: string }): void => {
       const meta = state.metadata as any;
@@ -1934,11 +1919,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       providerToolStarted = true;
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
-      providerTools.finished({ ...event, toolName: SafeToolLabel.forNamedTool(event.toolName) });
+      providerTools.finished({ ...event, toolName: ToolStepRecorder.safeTranscriptToolName(event.toolName) });
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
-      const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
+      const safeToolName = ToolStepRecorder.safeTranscriptToolName(event?.toolName);
       toolActivity.started(event?.toolUseId, safeToolName);
       new TurnOutputCounter(state.metadata as any).record();
       if (event?.toolUseId) providerTools.started({ ...event, toolName: safeToolName });

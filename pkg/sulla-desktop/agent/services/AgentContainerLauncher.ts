@@ -1947,44 +1947,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       // local recorder even if the parent turn has one: closing this process
       // must not fail the parent's still-running native tool call.
       const activeStepRecorder = new ToolStepRecorder({
-          runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing, signal: run.signal,
-          emitter: {
-            emitCall: async(event: any) => {
-              const step = event.step;
-              const threadId = metadata.parentConversationId || metadata.threadId;
-              const channel = metadata.parentWsChannel || metadata.wsChannel;
-              if (!threadId || !channel) return false;
-              await getWebSocketClientService().send(channel, {
-                type: 'progress',
-                data: {
-                  modelStatus: metadata.resolvedModelStatus, phase: 'tool_call', toolRunId: event.toolRunId,
-                  toolName: event.toolName, args: event.args, kind: event.kind,
-                  stepId: step.stepId, runId: step.runId, provider: step.provider, source: step.source,
-                  safeLabel: step.safeLabel, startedAt: step.startedAt, thread_id: threadId,
-                },
-                timestamp: Date.now(),
-              }).catch(() => {});
-              return true;
-            },
-            emitResult: async(event: any) => {
-              const threadId = metadata.parentConversationId || metadata.threadId;
-              const channel = metadata.parentWsChannel || metadata.wsChannel;
-              if (!threadId || !channel) return false;
-              await getWebSocketClientService().send(channel, {
-                type: 'progress',
-                data: {
-                  phase: 'tool_result', toolRunId: event.toolRunId, success: event.success,
-                  ...(event.error !== undefined ? { error: event.error } : {}),
-                  ...(event.result !== undefined ? { result: event.result } : {}),
-                  stepId: event.step.stepId, endedAt: event.step.endedAt,
-                  durationMs: event.step.durationMs, ok: event.step.ok, thread_id: threadId,
-                },
-                timestamp: Date.now(),
-              }).catch(() => {});
-              return true;
-            },
-          },
-        });
+        runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing, signal: run.signal,
+      });
       const startedClaudeToolIds = new Set<string>();
       proc.once('close', () => { void activeStepRecorder.closeOpenSteps() });
       const flushStream = (force = false) => {
@@ -2080,7 +2044,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         if (event.type === 'user' && Array.isArray(event.message?.content)) {
           for (const block of event.message.content) {
             if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-              void activeStepRecorder.recordClaudeToolResult(block.tool_use_id, block.content, block.is_error === true);
+              activeStepRecorder.recordClaudeToolResult(block.tool_use_id, block.is_error === true);
               runTools.finished(run.state.metadata, block.tool_use_id);
             }
           }

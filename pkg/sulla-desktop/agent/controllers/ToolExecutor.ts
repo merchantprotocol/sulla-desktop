@@ -31,7 +31,7 @@ import { stripProtocolTags } from '../utils/stripProtocolTags';
 
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
-import { ToolStepRecorder, type ToolStepMetadata, type ToolStepProvider, type ToolStepSource, type ToolStepTimingSink } from '../services/ToolStepRecorder';
+import { ToolStepRecorder, type ToolStepProvider, type ToolStepSource, type ToolStepTimingSink } from '../services/ToolStepRecorder';
 import type { NodeRunContext } from '../nodes/BaseNode';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ToolResult } from '../types';
@@ -575,24 +575,16 @@ export class ToolExecutor {
     toolName: string,
     args: unknown,
     kind?: string,
-    step?: ToolStepMetadata,
   ): Promise<boolean> {
-    RunActivity.recordActionForMetadata(state.metadata, 'tool_start', toolName, toolRunId);
-    if (!step) {
-      const recorder = this.toolStepRecorderFor(state);
-      if (recorder) {
-        const provider = this.toolStepProvider(state);
-        const source = this.toolStepSource(provider, toolName, kind);
-        return recorder.startToolStep({
-          toolRunId, toolName, args, kind, source,
-          provider,
-        });
-      }
+    const transcriptToolName = kind === 'provider' ? ToolStepRecorder.safeTranscriptToolName(toolName) : toolName;
+    const recorder = this.toolStepRecorderFor(state);
+    if (recorder) {
+      const provider = this.toolStepProvider(state);
+      const source = this.toolStepSource(provider, toolName, kind);
+      const started = recorder.startToolStep({ toolRunId, toolName, args, source });
+      if (!started) return recorder.hasOpenToolStep(toolRunId) || recorder.hasCompletedToolStep(toolRunId);
     }
-    const stepFields = step ? {
-      stepId: step.stepId, runId: step.runId, provider: step.provider, source: step.source,
-      safeLabel: step.safeLabel, startedAt: step.startedAt,
-    } : {};
+    RunActivity.recordActionForMetadata(state.metadata, 'tool_start', transcriptToolName, toolRunId);
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;
     const sent = await this.dispatchToWebSocket(connectionId, {
       type: 'progress',
@@ -600,10 +592,9 @@ export class ToolExecutor {
         modelStatus: (state.metadata as any).resolvedModelStatus,
         phase:       'tool_call',
         toolRunId,
-        toolName,
+        toolName: transcriptToolName,
         args,
         kind,
-        ...stepFields,
         thread_id:   state.metadata.threadId,
       },
       timestamp: Date.now(),
@@ -619,10 +610,9 @@ export class ToolExecutor {
           modelStatus: (state.metadata as any).resolvedModelStatus,
           phase:       'tool_call',
           toolRunId,
-          toolName,
+          toolName: transcriptToolName,
           args,
           kind,
-          ...stepFields,
           thread_id:   parentThreadId, payloadThreadId: state.metadata.threadId,
         },
         timestamp: Date.now(),
@@ -643,7 +633,7 @@ export class ToolExecutor {
           type:      'node_tool_call',
           nodeId:    workflowNodeId,
           toolRunId,
-          toolName,
+          toolName: transcriptToolName,
           args,
           timestamp: new Date().toISOString(),
         },
@@ -679,17 +669,11 @@ export class ToolExecutor {
     error?: string,
     result?: any,
     payloadThreadId?: string,
-    step?: Required<Pick<ToolStepMetadata, 'stepId' | 'endedAt' | 'durationMs' | 'ok'>>,
   ): Promise<boolean> {
+    const recorder = this.toolStepRecorderFor(state);
+    if (recorder?.hasCompletedToolStep(toolRunId)) return true;
+    if (recorder?.hasOpenToolStep(toolRunId)) recorder.finishToolStep(toolRunId, success);
     RunActivity.recordActionForMetadata(state.metadata, 'tool_end', 'tool', toolRunId);
-    if (!step) {
-      const recorder = this.toolStepRecorderFor(state);
-      if (recorder?.hasOpenToolStep(toolRunId)) return recorder.finishToolStep(toolRunId, success, error, result);
-      if (recorder?.hasCompletedToolStep(toolRunId)) return true;
-    }
-    const stepFields = step ? {
-      stepId: step.stepId, endedAt: step.endedAt, durationMs: step.durationMs, ok: step.ok,
-    } : {};
     (state.metadata as any).lastAgentActivityAt = Date.now();
     RunActivity.touch(state.metadata);
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;
@@ -701,7 +685,6 @@ export class ToolExecutor {
         success,
         error,
         result,
-        ...stepFields,
         thread_id: state.metadata.threadId,
         ...(payloadThreadId ? { payloadThreadId, payloadPersisted: true } : {}),
       },
@@ -718,7 +701,6 @@ export class ToolExecutor {
           phase:     'tool_result',
           toolRunId,
           success,
-          ...stepFields,
           thread_id: parentThreadId,
           ...(payloadThreadId
             ? { payloadThreadId, payloadPersisted: true }
@@ -771,10 +753,6 @@ export class ToolExecutor {
       clock: this.clock,
       timing,
       signal: metadata.options?.abort?.signal,
-      emitter: {
-        emitCall: event => this.emitToolCallEvent(state, event.toolRunId, event.toolName, event.args, event.kind, event.step),
-        emitResult: event => this.emitToolResultEvent(state, event.toolRunId, event.success, event.error, event.result, undefined, event.step),
-      },
     });
     metadata.toolStepRecorder = recorder;
     return recorder;

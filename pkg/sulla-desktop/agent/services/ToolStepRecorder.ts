@@ -9,42 +9,6 @@ import { SafeToolLabel } from './TurnTiming';
 
 export type ToolStepProvider = 'codex' | 'claude' | 'api' | 'native';
 export type ToolStepSource = 'native' | 'codex_cli' | 'claude_cli' | 'mcp';
-export type ToolStepCommandPhase = 'tool_call' | 'tool_result';
-
-export interface ToolStepMetadata {
-  stepId: string;
-  runId: string;
-  provider: ToolStepProvider;
-  source: ToolStepSource;
-  safeLabel: string;
-  startedAt: number;
-  endedAt?: number;
-  durationMs?: number;
-  ok?: boolean;
-}
-
-export interface ToolStepCallEvent {
-  phase: 'tool_call';
-  toolRunId: string;
-  toolName: string;
-  args: unknown;
-  kind?: string;
-  step: ToolStepMetadata;
-}
-
-export interface ToolStepResultEvent {
-  phase: 'tool_result';
-  toolRunId: string;
-  success: boolean;
-  error?: string;
-  result?: unknown;
-  step: Required<Pick<ToolStepMetadata, 'stepId' | 'endedAt' | 'durationMs' | 'ok'>>;
-}
-
-export interface ToolStepEventEmitter {
-  emitCall(event: ToolStepCallEvent): boolean | Promise<boolean>;
-  emitResult(event: ToolStepResultEvent): boolean | Promise<boolean>;
-}
 
 /** The T1 sink accepts absolute timestamps so chat and perf use the same sample. */
 export interface ToolStepTimingSink {
@@ -58,7 +22,6 @@ export interface ToolStepRecorderOptions {
   provider: ToolStepProvider;
   clock: { now(): number };
   timing?: ToolStepTimingSink | null;
-  emitter: ToolStepEventEmitter;
   signal?: AbortSignal;
   createStepId?: () => string;
 }
@@ -67,19 +30,16 @@ export interface StartToolStepInput {
   toolRunId: string;
   toolName: string;
   args?: unknown;
-  kind?: string;
   source: ToolStepSource;
-  provider?: ToolStepProvider;
   /** The executable string for shell tools; named tools use toolName. */
   command?: string;
 }
 
 interface OpenToolStep {
-  call: ToolStepCallEvent;
-  emitted: Promise<boolean>;
+  stepId: string;
 }
 
-/** One run-scoped source of step IDs, labels, timestamps, events and timing. */
+/** One run-scoped source of safe labels, timestamps and timing. */
 export class ToolStepRecorder {
   private readonly openSteps = new Map<string, OpenToolStep>();
   private readonly completedToolRuns = new Set<string>();
@@ -107,6 +67,16 @@ export class ToolStepRecorder {
     return SafeToolLabel.from(namedTool);
   }
 
+  /** Strip provider/server identity from names that reach the existing transcript event. */
+  static safeTranscriptToolName(name: unknown): string {
+    if (typeof name !== 'string') return 'tool';
+    if (name.startsWith('mcp__') || name.includes('/')) {
+      const toolName = name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name.slice(name.indexOf('/') + 1);
+      return `mcp__${ SafeToolLabel.forNamedTool(this.safeLabelForName(toolName)) }`;
+    }
+    return SafeToolLabel.forNamedTool(name);
+  }
+
   static safeLabelForCommand(command: string): string {
     return SafeToolLabel.from(this.isAmbiguousShellCommand(command) ? 'shell' : command);
   }
@@ -114,64 +84,42 @@ export class ToolStepRecorder {
   static safeLabelForCodexItem(item: any, kind: string): string {
     if (kind === 'command_execution') return typeof item?.command === 'string' ? this.safeLabelForCommand(item.command) : this.safeLabelForCommand('');
     if (kind === 'mcp_tool_call') {
-      const server = typeof item?.server === 'string' && item.server ? `${ item.server }/` : '';
       const tool = typeof item?.tool === 'string' && item.tool ? item.tool : kind;
-      return this.safeLabelForName(`${ server }${ tool }`);
+      // Never persist the provider/server identifier; only the safe tool label
+      // belongs in timing telemetry.
+      return this.safeLabelForName(tool);
     }
     return this.safeLabelForName(kind);
   }
 
-  /** Records the call before emission so an immediate result can be paired safely. */
-  startToolStep(input: StartToolStepInput): Promise<boolean> {
-    if (this.aborted) return Promise.resolve(false);
+  /** Records only the safe label and timestamp; tool payloads stay out of timing telemetry. */
+  startToolStep(input: StartToolStepInput): boolean {
+    if (this.aborted) return false;
     const existing = this.openSteps.get(input.toolRunId);
-    if (existing) return existing.emitted;
-    if (this.completedToolRuns.has(input.toolRunId)) return Promise.resolve(false);
+    if (existing) return false;
+    if (this.completedToolRuns.has(input.toolRunId)) return false;
 
     const startedAt = this.options.clock.now();
     const command = input.command ?? this.commandFor(input.toolName, input.args, input.source);
     const safeLabel = command === undefined
       ? ToolStepRecorder.safeLabelForName(input.toolName)
       : ToolStepRecorder.safeLabelForCommand(command);
-    const step: ToolStepMetadata = {
-      stepId: this.createStepId(),
-      runId: this.options.runId,
-      provider: input.provider ?? this.options.provider,
-      source: input.source,
-      safeLabel,
-      startedAt,
-    };
-    const call: ToolStepCallEvent = {
-      phase: 'tool_call', toolRunId: input.toolRunId, toolName: input.toolName,
-      args: input.args ?? {}, ...(input.kind ? { kind: input.kind } : {}), step,
-    };
-
-    this.options.timing?.beginToolStep(step.stepId, step.safeLabel, step.source, startedAt);
-    const emitted = Promise.resolve().then(() => this.options.emitter.emitCall(call)).then(Boolean).catch(() => false);
-    this.openSteps.set(input.toolRunId, { call, emitted });
-    return emitted;
+    const stepId = this.createStepId();
+    this.options.timing?.beginToolStep(stepId, safeLabel, input.source, startedAt);
+    this.openSteps.set(input.toolRunId, { stepId });
+    return true;
   }
 
-  /** Completes exactly one open step using a single timestamp for both outputs. */
-  async finishToolStep(toolRunId: string, ok: boolean, error?: string, result?: unknown): Promise<boolean> {
+  /** Completes exactly one open timing step without retaining tool output or error text. */
+  finishToolStep(toolRunId: string, ok: boolean): boolean {
     const open = this.openSteps.get(toolRunId);
     if (!open) return false;
     this.openSteps.delete(toolRunId);
     this.completedToolRuns.add(toolRunId);
 
     const endedAt = this.options.clock.now();
-    const durationMs = Math.max(0, endedAt - open.call.step.startedAt);
-    this.options.timing?.endToolStep(open.call.step.stepId, ok, endedAt);
-    await open.emitted;
-    try {
-      return Boolean(await this.options.emitter.emitResult({
-        phase: 'tool_result', toolRunId, success: ok,
-        ...(error !== undefined ? { error } : {}), ...(result !== undefined ? { result } : {}),
-        step: { stepId: open.call.step.stepId, endedAt, durationMs, ok },
-      }));
-    } catch {
-      return false;
-    }
+    this.options.timing?.endToolStep(open.stepId, ok, endedAt);
+    return true;
   }
 
   startReasoningSpan(spanId: string): void {
@@ -200,7 +148,7 @@ export class ToolStepRecorder {
   async closeOpenSteps(): Promise<void> {
     const pending = [...this.openSteps.keys()];
     for (const spanId of [...this.reasoningStarts.keys()]) this.finishReasoningSpan(spanId);
-    await Promise.all(pending.map(toolRunId => this.finishToolStep(toolRunId, false, 'interrupted')));
+    for (const toolRunId of pending) this.finishToolStep(toolRunId, false);
   }
 
   /** Normalizes the Codex JSON event path used by AgentContainerLauncher. */
@@ -218,20 +166,16 @@ export class ToolStepRecorder {
     const toolSource: ToolStepSource = kind === 'mcp_tool_call' ? 'mcp' : 'codex_cli';
     if (eventType === 'item.started') {
       if (!['command_execution', 'mcp_tool_call', 'web_search', 'file_change'].includes(kind)) return false;
-      const toolName = this.codexToolName(item, kind);
+      const toolName = ToolStepRecorder.safeLabelForCodexItem(item, kind);
       return this.startToolStep({
-        toolRunId, toolName, source: toolSource, provider: 'codex',
-        args: this.codexInput(item, kind),
+        toolRunId, toolName, source: toolSource,
         ...(kind === 'command_execution' ? { command: typeof item.command === 'string' ? item.command : 'shell' } : {}),
-        kind: 'provider',
       });
     }
     if (eventType === 'item.completed') {
       const failed = item?.status === 'failed' || item?.status === 'error' || item?.error !== undefined ||
         (typeof item?.exit_code === 'number' && item.exit_code !== 0);
-      const result = item?.aggregated_output ?? item?.output ?? item?.result ?? item?.changes;
-      const error = typeof item?.error === 'string' ? item.error : (failed && typeof item?.stderr === 'string' ? item.stderr : undefined);
-      return this.finishToolStep(toolRunId, !failed, error, result);
+      return this.finishToolStep(toolRunId, !failed);
     }
     return false;
   }
@@ -242,13 +186,12 @@ export class ToolStepRecorder {
     const command = toolName === 'Bash'
       ? input && typeof input === 'object' && typeof (input as any).command === 'string' ? (input as any).command as string : ''
       : undefined;
-    return this.startToolStep({ toolRunId: scopedId, toolName, args: input, source, provider: 'claude', ...(command !== undefined ? { command } : {}), kind: 'provider' });
+    return this.startToolStep({ toolRunId: scopedId, toolName, args: input, source, ...(command !== undefined ? { command } : {}) });
   }
 
-  async recordClaudeToolResult(toolRunId: string, result: unknown, isError: boolean): Promise<boolean> {
+  recordClaudeToolResult(toolRunId: string, isError: boolean): boolean {
     const scopedId = `${ this.options.runId }-${ this.recorderId }-${ toolRunId }`;
-    const error = isError ? (typeof result === 'string' ? result : JSON.stringify(result) ?? String(result)) : undefined;
-    return this.finishToolStep(scopedId, !isError, error, isError ? undefined : result);
+    return this.finishToolStep(scopedId, !isError);
   }
 
   private commandFor(toolName: string, args: unknown, source: ToolStepSource): string | undefined {
@@ -256,21 +199,6 @@ export class ToolStepRecorder {
     if (!['bash', 'command_execution', 'exec', 'shell', 'run_command'].includes(toolName.toLowerCase())) return undefined;
     const command = (args as any).command;
     return typeof command === 'string' ? command : 'shell';
-  }
-
-  private codexToolName(item: any, kind: string): string {
-    if (kind === 'mcp_tool_call') {
-      const server = typeof item.server === 'string' && item.server ? `${ item.server }/` : '';
-      return `${ server }${ typeof item.tool === 'string' && item.tool ? item.tool : kind }`;
-    }
-    return kind;
-  }
-
-  private codexInput(item: any, kind: string): unknown {
-    if (kind === 'command_execution') return { command: item.command, cwd: item.cwd };
-    if (kind === 'mcp_tool_call') return item.arguments ?? item.input ?? {};
-    if (kind === 'web_search') return { query: item.query };
-    return { changes: item.changes };
   }
 
   private static isAmbiguousShellCommand(command: string): boolean {
