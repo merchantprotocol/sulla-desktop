@@ -333,6 +333,20 @@ export class DecisionService {
       } finally { if (entry) entry.busy = false }
     }
     if (!entry) {
+      // A generic approval authorizes one live operation, not a future operation
+      // that happens to reuse the durable record. If its waiter disappeared
+      // (for example, the worker stopped or the backend restarted), close the
+      // request before returning so the projected card cannot remain actionable.
+      // Files publish requests are the exception: their durable gate is designed
+      // to remain decidable without an in-memory waiter.
+      if (record.kind === 'approval' && actor.kind === 'human' && !record.payload?.filesPublishRequestId &&
+          ['pending', 'deferred'].includes(record.status)) {
+        const unavailable = await this.decisions.expirePending(record.id);
+        if (unavailable) {
+          this.changed(unavailable);
+          return { settled: false, conversationId: record.conversationId, reason: 'The original operation is no longer waiting. Ask it to create a fresh approval.' };
+        }
+      }
       if (record.kind === 'question' && (record.status === 'expired' || record.payload?.answerRoute === 'inbox') && response.action === 'answered') {
         const receipt = await this.lateAnswerHandler.handle({ ...record, answeredBy: actor }, response);
         const updated = await this.pendingDecisions.findById(record.id);

@@ -50,6 +50,112 @@ describe('DecisionService', () => {
     expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'approved' })]);
   });
 
+  it('keeps a generic approval live across a renderer refresh while its original waiter remains', async() => {
+    // risk: irreversible side effects — a normal renderer reload must not invalidate the still-running operation or drop its live approval.
+    let stored: any;
+    const decisions = {
+      insert: vi.fn(async(record: any) => { stored = record }),
+      settle: vi.fn(async(_id: string, _status: string, next: any) => { stored = next; return true }),
+      expirePending: vi.fn(async() => undefined),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => ['root-thread']),
+      expireOpenDecisions: vi.fn(async() => []),
+      preserveAncestry: vi.fn(async() => undefined),
+      listForConversation: vi.fn(async() => stored ? [stored] : []),
+      findById: vi.fn(async() => stored),
+    };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+      escalation: { reconcile: vi.fn(async() => undefined) } as any,
+    });
+    const { record, result } = await service.request({
+      kind: 'approval', title: 'Run the migration?', toolName: 'run_migration', conversationId: 'root-thread', channel: 'chat',
+    } as any, 60_000);
+
+    await expect(service.listForConversation('root-thread')).resolves.toEqual([record]);
+    await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+    await expect(result).resolves.toMatchObject({ status: 'approved' });
+    expect(pendingDecisions.expireOpenDecisions).toHaveBeenCalledWith(expect.any(String), expect.any(Number));
+    expect(decisions.expirePending).not.toHaveBeenCalled();
+  });
+
+  it('expires a generic approval from a previous backend session before projecting it as history', async() => {
+    // risk: irreversible side effects — an approval from a dead backend cannot authorize work after restart.
+    let stored: any;
+    let ownerSession = '';
+    const decisions = {
+      insert: vi.fn(async(record: any, session: string) => { stored = record; ownerSession = session }),
+      listRecent: vi.fn(async() => stored ? [stored] : []),
+      settle: vi.fn(async() => true),
+      expirePending: vi.fn(async() => undefined),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => ['root-thread']),
+      expireOpenDecisions: vi.fn(async(session: string) => {
+        if (stored && ownerSession !== session && ['pending', 'deferred'].includes(stored.status)) {
+          stored = { ...stored, status: 'expired' };
+          return [stored];
+        }
+        return [];
+      }),
+      preserveAncestry: vi.fn(async() => undefined),
+      listForConversation: vi.fn(async() => stored ? [stored] : []),
+      findById: vi.fn(async() => stored),
+    };
+    const dependencies = {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+      escalation: { reconcile: vi.fn(async() => undefined) } as any,
+    };
+    const originalBackend = new DecisionService(undefined, dependencies);
+    const { record } = await originalBackend.request({
+      kind: 'approval', title: 'Run the migration?', toolName: 'run_migration', conversationId: 'root-thread', channel: 'chat',
+    } as any, 60_000);
+    const restartedBackend = new DecisionService(undefined, dependencies);
+    const changed: any[] = [];
+    restartedBackend.subscribe(next => changed.push(next));
+
+    await expect(restartedBackend.listForConversation('root-thread')).resolves.toEqual([{ ...record, status: 'expired' }]);
+    await expect(restartedBackend.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: false });
+    expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'expired' })]);
+    expect(decisions.settle).not.toHaveBeenCalled();
+  });
+
+  it('marks a no-waiter generic approval unavailable instead of leaving a dead action', async() => {
+    // risk: irreversible side effects — a stale projected button must never approve work after its specific operation has disappeared.
+    const record = {
+      id: 'approval-without-waiter', conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active',
+      createdAt: Date.now(), expiresAt: Date.now() + 60_000, payload: { operation: 'publish' },
+    } as any;
+    let stored = record;
+    const decisions = {
+      expirePending: vi.fn(async(id: string) => {
+        if (id !== stored.id || !['pending', 'deferred'].includes(stored.status)) return undefined;
+        stored = { ...stored, status: 'expired' };
+        return stored;
+      }),
+      settle: vi.fn(async() => true),
+      settleDurablePublish: vi.fn(async() => true),
+    };
+    const pendingDecisions = { findById: vi.fn(async() => stored) };
+    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: pendingDecisions as any });
+    const changed: any[] = [];
+    service.subscribe(next => changed.push(next));
+
+    await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: false, reason: 'The original operation is no longer waiting. Ask it to create a fresh approval.' });
+    expect(stored.status).toBe('expired');
+    expect(decisions.expirePending).toHaveBeenCalledOnce();
+    expect(decisions.settle).not.toHaveBeenCalled();
+    expect(decisions.settleDurablePublish).not.toHaveBeenCalled();
+    expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'expired' })]);
+  });
+
   it('loads a child approval into the root transcript and resolves the child record using its stored owner', async() => {
     // risk: authorization — a root-chat card must settle the exact persisted child decision without changing its conversation owner.
     const record = {
@@ -201,6 +307,43 @@ describe('DecisionService', () => {
     expect(changed).toEqual([expired]);
     expect(deliver).toHaveBeenCalledWith(expired, 'Publish expired.');
     coordinator.dispose();
+  });
+});
+
+describe('generic approval waiters during worker shutdown', () => {
+  it('expires the approval when its operation is aborted and rejects any later answer', async() => {
+    // risk: irreversible side effects — a stopped operation must not be resumed by a stale approval after its waiter was cancelled.
+    let stored: any;
+    const decisions = {
+      insert: vi.fn(async(record: any) => { stored = record }),
+      expirePending: vi.fn(async(id: string) => {
+        if (id !== stored?.id || !['pending', 'deferred'].includes(stored.status)) return undefined;
+        stored = { ...stored, status: 'expired' };
+        return stored;
+      }),
+      settle: vi.fn(async() => true),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => ['child-thread', 'root-thread']),
+      findById: vi.fn(async() => stored),
+    };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+    });
+    const stopped = new AbortController();
+    const { record, result } = await service.request({
+      kind: 'approval', title: 'Run the task?', toolName: 'write', conversationId: 'child-thread', channel: 'worker',
+    } as any, 60_000, stopped.signal);
+
+    stopped.abort();
+    await expect(result).resolves.toMatchObject({ status: 'expired' });
+    await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: false });
+    expect(stored.status).toBe('expired');
+    expect(decisions.expirePending).toHaveBeenCalledOnce();
+    expect(decisions.settle).not.toHaveBeenCalled();
   });
 });
 
