@@ -448,6 +448,9 @@ function buildFunctionManifest(opts: BuildOptions): Record<string, unknown> {
 class ComposePortParser {
   private static readonly PROTOCOL_SUFFIX = /\/[a-z]+$/i;
   private static readonly PORT_OR_RANGE = /^(\d+)(?:-(\d+))?$/;
+  private static readonly MIN_PORT = 1;
+  private static readonly MAX_PORT = 65535;
+  private static readonly MAX_RANGE_SIZE = 1000;
 
   publishedPorts(entries: unknown[]): number[] {
     const found: number[] = [];
@@ -474,7 +477,11 @@ class ComposePortParser {
 
     const start = Number(match[1]);
     const end = match[2] !== undefined ? Number(match[2]) : start;
-    if (end < start) return [];
+    if (
+      start < ComposePortParser.MIN_PORT || start > ComposePortParser.MAX_PORT
+      || end < ComposePortParser.MIN_PORT || end > ComposePortParser.MAX_PORT
+      || end < start || end - start + 1 > ComposePortParser.MAX_RANGE_SIZE
+    ) return [];
 
     const range: number[] = [];
     for (let port = start; port <= end; port++) range.push(port);
