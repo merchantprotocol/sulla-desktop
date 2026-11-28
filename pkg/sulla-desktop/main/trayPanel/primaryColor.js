@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+// Tray pages load classic scripts into one global scope; keep this bridge's names private.
+(() => {
 const { ipcRenderer } = require('electron');
 
 const PRIMARY_COLOR_SETTING_KEY = 'primaryColor';
@@ -178,3 +180,4 @@ class TrayPrimaryColorBridge {
 }
 
 new TrayPrimaryColorBridge(document.documentElement, ipcRenderer).start();
+})();
