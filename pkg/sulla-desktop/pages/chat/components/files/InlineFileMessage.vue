@@ -6,9 +6,32 @@
 -->
 <template>
   <InlineFileCard :file="file" :pdf-document-loader="pdfDocumentLoader" @open-in-tab="openInTab" @show-in-files="showInFiles" @download="download">
+    <template #actions>
+      <button
+        v-if="textKind === 'markdown' && textPreviewComponent?.canEditMarkdown && !textPreviewComponent.isEditing"
+        class="file-action"
+        type="button"
+        aria-label="Edit Markdown"
+        title="Edit"
+        @click="textPreviewComponent.beginEdit()"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13l.6-2.6 7-7 2 2-7 7zM9.5 4.5l2 2" /></svg><span>Edit</span>
+      </button>
+      <button
+        v-if="textKind === 'code' && textPreviewComponent"
+        class="file-action"
+        type="button"
+        :aria-label="textPreviewComponent.copyLabel"
+        :title="textPreviewComponent.copyLabel"
+        @click="textPreviewComponent.copyCode()"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" /><path d="M10.5 3.5v-1h-8v8h1" /></svg><span>{{ textPreviewComponent.copyLabel }}</span>
+      </button>
+    </template>
     <template #preview="{ file: previewFile }">
       <InlineTextPreview
         v-if="textKind"
+        ref="textPreviewComponent"
         :kind="textKind"
         :content="String(previewFile.preview?.kind === 'custom' ? content : '')"
         :file-name="previewFile.name"
@@ -54,6 +77,7 @@ const openFileAction = new ChatFileOpenAction(new FilesOpenDestinationRouter(), 
 });
 const requestId = crypto.randomUUID();
 const pdfDocumentLoader = ref<InlinePdfDocumentLoader>();
+const textPreviewComponent = ref<InstanceType<typeof InlineTextPreview> | null>(null);
 const file = ref<InlineFileCardViewModel>({ fileId: props.reference.fileId, name: 'File', path: '', status: 'loading' });
 const content = ref('');
 const versionId = ref('');

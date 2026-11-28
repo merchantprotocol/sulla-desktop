@@ -7,23 +7,14 @@
 <template>
   <section class="inline-text-preview" :data-kind="kind">
     <template v-if="kind === 'markdown'">
-      <div class="inline-preview-tools" aria-label="Markdown preview actions">
+      <div v-if="editState.editing" class="inline-preview-tools" aria-label="Markdown preview actions">
         <button
-          v-if="!editState.editing && canEditMarkdown"
           type="button"
-          class="inline-preview-action"
-          aria-label="Edit Markdown"
-          @click="beginEdit"
-        >Edit</button>
-        <template v-if="editState.editing">
-          <button
-            type="button"
-            class="inline-preview-action is-primary"
-            :disabled="!editState.canSave"
-            @click="requestSave"
-          >{{ editState.saveStatus === 'saving' ? 'Saving…' : 'Save' }}</button>
-          <button type="button" class="inline-preview-action" @click="discardDraft">{{ editState.externalChange ? 'Discard draft and reload' : 'Discard draft' }}</button>
-        </template>
+          class="inline-preview-action is-primary"
+          :disabled="!editState.canSave"
+          @click="requestSave"
+        >{{ editState.saveStatus === 'saving' ? 'Saving…' : 'Save' }}</button>
+        <button type="button" class="inline-preview-action" @click="discardDraft">{{ editState.externalChange ? 'Discard draft and reload' : 'Discard draft' }}</button>
       </div>
 
       <p v-if="editState.message" class="inline-preview-message" :class="`is-${editState.saveStatus}`" role="status">
@@ -55,9 +46,8 @@
     </template>
 
     <template v-else-if="kind === 'code'">
-      <div class="inline-preview-tools">
-        <button type="button" class="inline-preview-action" @click="copyCode">{{ copyLabel }}</button>
-        <span v-if="copyStatus" class="inline-preview-copy-status" role="status">{{ copyStatus }}</span>
+      <div v-if="copyStatus" class="inline-preview-tools">
+        <span class="inline-preview-copy-status" role="status">{{ copyStatus }}</span>
       </div>
       <div
         class="inline-code-body"
@@ -186,6 +176,7 @@ const markdownCanExpand = computed(() => displayedContent.value.length > 900 || 
 const codePreview = computed(() => codeHighlighter.highlight(displayedContent.value, props.language || props.fileName));
 const codeCanExpand = computed(() => codePreview.value.truncated || codePreview.value.lines.length > 14);
 const copyLabel = computed(() => codePreview.value.truncated ? 'Copy preview' : 'Copy');
+const isEditing = computed(() => editState.value.editing);
 
 const csvPreview = computed(() => csvParser.parse(displayedContent.value, { sourceComplete: props.complete }));
 const csvFootnote = computed(() => {
@@ -233,6 +224,8 @@ async function copyCode(): Promise<void> {
   }
   copyStatusTimer = setTimeout(() => { copyStatus.value = ''; }, 1600);
 }
+
+defineExpose({ beginEdit, copyCode, canEditMarkdown, isEditing, copyLabel });
 
 onUnmounted(() => {
   if (copyStatusTimer) clearTimeout(copyStatusTimer);
