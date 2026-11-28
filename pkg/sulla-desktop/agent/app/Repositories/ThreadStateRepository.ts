@@ -39,6 +39,9 @@ export interface ThreadStateLogger {
 export const THREAD_STATE_TTL_SECONDS = 3600;
 const CHECKPOINT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_REDIS_CHECKPOINT_BYTES = 1024 * 1024;
+const MAX_RUNTIME_CHECKPOINT_SWEEP_FILES = 64;
+const MAX_RUNTIME_CHECKPOINT_SWEEP_FOLDERS = 8;
+const RUNTIME_CHECKPOINT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
 export class MemoryThreadStateRepository extends Service implements ThreadStateRepository {
   private readonly states = new Map<string, BaseThreadState>();
@@ -77,6 +80,11 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
   async save(state: BaseThreadState): Promise<void> {
     const thread = state.metadata.threadId;
     const json = JSON.stringify(state);
+    const client = this.clientSource.getClient();
+    // Only remove the exact head observed before this publication. A concurrent
+    // process may win SETEX after this read; sweeping the whole folder could
+    // then unlink that process's live payload.
+    const replacedId = await this.currentFileId(thread, client);
     let id: string | undefined;
     if (Buffer.byteLength(json) > MAX_REDIS_CHECKPOINT_BYTES) {
       try {
@@ -86,21 +94,22 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
         this.logger.error('[ThreadStateStore] Payload write failed; using an expiring memory checkpoint');
         const memoryId = randomUUID();
 
-        const publication = this.clientSource.getClient().setex(this.key(thread), this.ttlSeconds, JSON.stringify({ sullaCheckpointMemory: 1, id: memoryId }));
+        const publication = client.setex(this.key(thread), this.ttlSeconds, JSON.stringify({ sullaCheckpointMemory: 1, id: memoryId }));
         this.evictExpiredMemoryHeads();
         await publication;
         // Measured after SETEX returns, so the Redis pointer always expires first.
         this.memoryHeads.set(thread, { id: memoryId, state: JSON.parse(json), expiresAt: this.now() + this.ttlSeconds * 1000 });
+        await this.files?.published(thread, undefined, replacedId, this.ttlSeconds);
         return;
       }
     }
     // SETEX is the only publication point. Never discover a head from disk.
-    const publication = this.clientSource.getClient().setex(this.key(thread), this.ttlSeconds,
+    const publication = client.setex(this.key(thread), this.ttlSeconds,
       id ? JSON.stringify({ sullaCheckpointFile: 1, id }) : json);
     this.evictExpiredMemoryHeads();
     await publication;
     this.memoryHeads.delete(thread);
-    await this.files?.published(thread, id);
+    await this.files?.published(thread, id, replacedId, this.ttlSeconds);
   }
 
   async load(threadId: string): Promise<BaseThreadState | null> {
@@ -120,8 +129,14 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
   }
 
   async delete(threadId: string): Promise<void> {
-    await this.clientSource.getClient().del(this.key(threadId));
+    const client = this.clientSource.getClient();
+    const replacedId = await this.currentFileId(threadId, client);
+    const removed = await client.del(this.key(threadId));
     this.memoryHeads.delete(threadId);
+    // DEL's integer reply is the confirmation boundary. Remove only the UUID
+    // read before DEL; if another process publishes concurrently its fresh UUID
+    // is never part of this cleanup set.
+    if (Number(removed) > 0) await this.files?.remove(threadId, replacedId);
   }
 
   // Idle threads are never loaded again, so any thread's save or load checks expired copies. Redis expiry is
@@ -170,14 +185,35 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
   }
 
   private key(threadId: string): string { return RedisThreadStateRepository.KEY_PREFIX + threadId }
+
+  private async currentFileId(thread: string, client: RedisThreadStateClient): Promise<string | undefined> {
+    if (!this.files) return;
+    try {
+      const json = await client.get(this.key(thread));
+      const value = json ? JSON.parse(json) as Record<string, unknown> : null;
+      return this.pointerKind(value) === 'file' ? value.id as string : undefined;
+    } catch {
+      // GC is best-effort; a failed read must never prevent the foreground SETEX/DEL.
+      return;
+    }
+  }
 }
 
 /** Immutable payloads. A pathname is never evidence that a checkpoint is current. */
 export class FileThreadCheckpointRepository {
+  private lastRuntimeSweepAt = Number.NEGATIVE_INFINITY;
+  private sweepTask?: Promise<void>;
+  private startupSweepTask?: Promise<void>;
+  private runtimeSweepFolder = '';
+  private readonly runtimeSweepFiles = new Map<string, string>();
+
   constructor(
     private readonly directory: () => string,
     private readonly now: () => number = Date.now,
     private readonly logger: ThreadStateLogger = console,
+    private readonly monotonicNow: () => number = () => performance.now(),
+    private readonly scheduleRuntimeSweep: (sweep: () => Promise<void>) => Promise<void> =
+      sweep => new Promise<void>(resolve => setImmediate(resolve)).then(sweep),
   ) {}
 
   private folder(thread: string): string {
@@ -207,18 +243,27 @@ export class FileThreadCheckpointRepository {
   }
 
   // Called only after SETEX succeeds, in the same per-thread queue as saves and loads.
-  async published(thread: string, id?: string): Promise<void> {
+  async published(thread: string, id?: string, replacedId?: string, ttlSeconds = THREAD_STATE_TTL_SECONDS): Promise<void> {
+    const folder = this.folder(thread);
     try {
-      const folder = this.folder(thread);
       if (id) {
         const time = new Date(this.now());
         await fs.promises.utimes(path.join(folder, id + '.json'), time, time);
       }
-      for (const name of await fs.promises.readdir(folder)) {
-        if (name !== id + '.json' && name.endsWith('.json') && CHECKPOINT_ID.test(name.slice(0, -5))) {
-          await fs.promises.rm(path.join(folder, name), { force: true });
-        }
+    } catch (err) {
+      if (!['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) {
+        this.logger.error('[ThreadStateStore] Published checkpoint housekeeping failed');
       }
+    }
+
+    if (replacedId && replacedId !== id) await this.remove(thread, replacedId);
+    this.opportunisticSweep(ttlSeconds);
+  }
+
+  async remove(thread: string, id?: string): Promise<void> {
+    if (!id || !CHECKPOINT_ID.test(id)) return;
+    try {
+      await fs.promises.unlink(path.join(this.folder(thread), id + '.json'));
     } catch (err) {
       if (!['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) {
         this.logger.error('[ThreadStateStore] Published checkpoint housekeeping failed');
@@ -227,10 +272,121 @@ export class FileThreadCheckpointRepository {
   }
 
   async sweep(ttlSeconds: number): Promise<void> {
+    if (this.startupSweepTask) return this.startupSweepTask;
+    const pendingSweep = this.sweepTask;
+    const task = (async() => {
+      if (pendingSweep) await pendingSweep;
+      await this.runStartupSweep(ttlSeconds);
+    })();
+    this.startupSweepTask = task;
+    this.sweepTask = task;
+    try { await task } finally {
+      if (this.startupSweepTask === task) this.startupSweepTask = undefined;
+      if (this.sweepTask === task) this.sweepTask = undefined;
+    }
+  }
+
+  private async runStartupSweep(ttlSeconds: number): Promise<void> {
     const cutoff = this.now() - 2 * ttlSeconds * 1000;
     try {
       await this.sweepDirectory(this.directory(), cutoff, true);
     } catch (err) { this.logSweepFailure(err) }
+  }
+
+  private opportunisticSweep(ttlSeconds: number): void {
+    const now = this.monotonicNow();
+    if (this.sweepTask || now - this.lastRuntimeSweepAt < RUNTIME_CHECKPOINT_SWEEP_INTERVAL_MS) return;
+
+    let task: Promise<void>;
+    try {
+      task = this.scheduleRuntimeSweep(() => this.runRuntimeSweep(ttlSeconds));
+    } catch (err) {
+      try { this.logSweepFailure(err) } catch { /* Housekeeping must not affect publication. */ }
+      return;
+    }
+    this.lastRuntimeSweepAt = now;
+    this.sweepTask = task;
+    void task.then(
+      () => this.finishRuntimeSweep(task),
+      err => this.finishRuntimeSweep(task, err),
+    ).catch(() => this.finishRuntimeSweep(task));
+  }
+
+  private finishRuntimeSweep(task: Promise<void>, err?: unknown): void {
+    if (err !== undefined) {
+      try { this.logSweepFailure(err) } catch { /* Housekeeping must not affect publication. */ }
+    }
+    if (this.sweepTask === task) this.sweepTask = undefined;
+  }
+
+  /**
+   * A bounded, opportunistic pass revisits only a few thread folders/files per
+   * published checkpoint. The 2x-TTL age gate keeps any Redis-live head (whose
+   * mtime is refreshed after SETEX) out of the deletion window.
+   */
+  private async runRuntimeSweep(ttlSeconds: number): Promise<void> {
+    const cutoff = this.now() - 2 * ttlSeconds * 1000;
+    const root = this.directory();
+    try {
+      const folders = (await fs.promises.readdir(root, { withFileTypes: true }))
+        .filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
+        .map(entry => entry.name)
+        .sort();
+      if (folders.length === 0) {
+        this.runtimeSweepFolder = '';
+        this.runtimeSweepFiles.clear();
+        return;
+      }
+
+      const currentFolders = new Set(folders);
+      for (const folder of this.runtimeSweepFiles.keys()) {
+        if (!currentFolders.has(folder)) this.runtimeSweepFiles.delete(folder);
+      }
+
+      const nextFolder = folders.findIndex(name => name > this.runtimeSweepFolder);
+      let folderIndex = nextFolder < 0 ? 0 : nextFolder;
+      let visitedFolders = 0;
+      let visitedFiles = 0;
+
+      while (visitedFolders < folders.length && visitedFolders < MAX_RUNTIME_CHECKPOINT_SWEEP_FOLDERS && visitedFiles < MAX_RUNTIME_CHECKPOINT_SWEEP_FILES) {
+        const folderName = folders[folderIndex];
+        const entries = (await fs.promises.readdir(path.join(root, folderName), { withFileTypes: true }))
+          .filter(entry => entry.isFile() && this.isPayloadOrTemporaryFile(entry.name))
+          .map(entry => entry.name)
+          .sort();
+        const lastFile = this.runtimeSweepFiles.get(folderName);
+        const nextFile = lastFile ? entries.findIndex(name => name > lastFile) : 0;
+        let fileIndex = nextFile < 0 ? entries.length : nextFile;
+
+        for (; fileIndex < entries.length && visitedFiles < MAX_RUNTIME_CHECKPOINT_SWEEP_FILES; fileIndex++, visitedFiles++) {
+          const name = entries[fileIndex];
+          this.runtimeSweepFiles.set(folderName, name);
+          const file = path.join(root, folderName, name);
+          try {
+            if ((await fs.promises.lstat(file)).mtimeMs < cutoff) await fs.promises.unlink(file);
+          } catch (err) { this.logSweepFailure(err) }
+        }
+
+        if (fileIndex < entries.length) {
+          this.runtimeSweepFolder = folderName;
+          return;
+        }
+        this.runtimeSweepFiles.delete(folderName);
+        folderIndex = (folderIndex + 1) % folders.length;
+        visitedFolders++;
+        this.runtimeSweepFolder = folderName;
+      }
+
+      if (visitedFolders >= folders.length) {
+        this.runtimeSweepFolder = '';
+        this.runtimeSweepFiles.clear();
+      }
+    } catch (err) { this.logSweepFailure(err) }
+  }
+
+  private isPayloadOrTemporaryFile(name: string): boolean {
+    const id = name.endsWith('.json.tmp') ? name.slice(0, -9) : name.endsWith('.json') ? name.slice(0, -5) : '';
+    return Boolean(id && CHECKPOINT_ID.test(id));
   }
 
   private async sweepDirectory(dir: string, cutoff: number, root: boolean): Promise<void> {
@@ -242,7 +398,7 @@ export class FileThreadCheckpointRepository {
         } else if (entry.isFile()) {
           const owned = root
             ? /^[a-f0-9]{64}\.json(?:\.[a-f0-9-]{36}\.tmp)?$/.test(entry.name)
-            : CHECKPOINT_ID.test(entry.name.replace(/\.json(?:\.tmp)?$/, '')) && entry.name.includes('.json');
+            : this.isPayloadOrTemporaryFile(entry.name);
           if (owned && (await fs.promises.lstat(file)).mtimeMs < cutoff) await fs.promises.unlink(file);
         }
       } catch (err) { this.logSweepFailure(err) }

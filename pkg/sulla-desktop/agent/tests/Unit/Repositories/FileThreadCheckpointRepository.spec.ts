@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,7 +52,10 @@ describe('large thread checkpoints', () => {
   });
 
   const logger = { log: vi.fn(), error: vi.fn() };
-  const files = () => new FileThreadCheckpointRepository(() => directory);
+  // Keep incidental sweeps out of unrelated lifecycle tests; the GC tests drive queued work explicitly.
+  const files = () => new FileThreadCheckpointRepository(
+    () => directory, Date.now, logger, () => performance.now(), () => Promise.resolve(),
+  );
   const boot = (client: ReturnType<typeof redisClient>, recovery = new MemoryThreadStateRepository()) =>
     new FallbackThreadStateRepository(
       new RedisThreadStateRepository({ getClient: () => client }, 3600, files()),
@@ -86,7 +90,7 @@ describe('large thread checkpoints', () => {
     expect(await boot(client).load('inline')).toEqual(saved);
   });
 
-  it('replaces old payloads only after successful publication and shrinks back to inline Redis', async() => {
+  it('cleans the observed old head only after successful publication and shrinks back to inline Redis', async() => {
     const client = redisClient();
     const repo = boot(client);
     await repo.save(state('growing', big));
@@ -96,12 +100,14 @@ describe('large thread checkpoints', () => {
     client.setex.mockRejectedValueOnce(new Error('unavailable'));
     await repo.save(state('growing', 'unpublished' + big));
     expect(fs.existsSync(path.join(folder, old))).toBe(true);
+    // The rejected SETEX might have been accepted remotely; leave that unobserved UUID for age-based GC.
     expect((await boot(client).load('growing'))?.messages[0].content === big).toBe(true);
     await repo.save(state('growing', big + 'again'));
-    expect(await fs.promises.readdir(folder)).toHaveLength(1);
     expect(fs.existsSync(path.join(folder, old))).toBe(false);
+    const currentPointer = JSON.parse(client.values.get('sulla:threadstate:growing')!);
+    expect(await fs.promises.readdir(folder)).toContain(currentPointer.id + '.json');
     await repo.save(state('growing', 'small'));
-    expect(await fs.promises.readdir(folder)).toEqual([]);
+    expect(fs.existsSync(path.join(folder, currentPointer.id + '.json'))).toBe(false);
     expect(JSON.parse(client.values.get('sulla:threadstate:growing')!)).toEqual(state('growing', 'small'));
     expect((await boot(client).load('growing'))?.messages[0].content).toBe('small');
   });
@@ -110,13 +116,64 @@ describe('large thread checkpoints', () => {
     const client = redisClient();
     const repo = boot(client);
     await repo.save(state('raced', big));
+    const pointer = JSON.parse(client.values.get('sulla:threadstate:raced')!);
+    const [folder] = await fs.promises.readdir(directory);
+    const payloadPath = path.join(directory, folder, pointer.id + '.json');
     client.del.mockRejectedValueOnce(new Error('disconnected'));
     await repo.delete('raced');
+    expect(fs.existsSync(payloadPath)).toBe(true);
     expect((await boot(client).load('raced'))?.messages[0].content === big).toBe(true);
     await Promise.all([repo.delete('raced'), repo.save(state('raced', 'after-delete'))]);
+    expect(fs.existsSync(payloadPath)).toBe(false);
     expect((await boot(client).load('raced'))?.messages[0].content).toBe('after-delete');
     await repo.delete('raced');
     expect(await boot(client).load('raced')).toBeNull();
+  });
+
+  it('keeps a concurrent process head when pruning only the pointer observed before SETEX', async() => {
+    const client = redisClient();
+    const checkpointFiles = files();
+    const redis = new RedisThreadStateRepository({ getClient: () => client }, 3600, checkpointFiles, logger);
+    const thread = 'shared-writer';
+    await redis.save(state(thread, big));
+    const initialPointer = JSON.parse(client.values.get(`sulla:threadstate:${ thread }`)!);
+    const [folder] = await fs.promises.readdir(directory);
+    const initialPath = path.join(directory, folder, initialPointer.id + '.json');
+    const concurrentHead = state(thread, 'concurrent writer' + big);
+    const concurrentId = await checkpointFiles.write(thread, JSON.stringify(concurrentHead));
+    const concurrentPointer = JSON.stringify({ sullaCheckpointFile: 1, id: concurrentId });
+
+    client.setex.mockImplementationOnce(async(key: string, _ttl: number, value: string) => {
+      client.values.set(key, value);
+      // Another process advances Redis after this writer's SETEX but before its cleanup.
+      client.values.set(key, concurrentPointer);
+      return 'OK';
+    });
+    await redis.save(state(thread, big + 'next'));
+
+    expect(fs.existsSync(initialPath)).toBe(false);
+    expect(client.values.get(`sulla:threadstate:${ thread }`)).toBe(concurrentPointer);
+    expect((await redis.load(thread))?.messages[0].content).toBe('concurrent writer' + big);
+  });
+
+  it('does not wait for opportunistic disk enumeration before publishing a checkpoint', async() => {
+    const client = redisClient();
+    let releaseSweep!: () => void;
+    const blockedSweep = new Promise<void>(resolve => { releaseSweep = resolve; });
+    const checkpointFiles = new FileThreadCheckpointRepository(
+      () => directory, Date.now, logger, () => performance.now(), () => blockedSweep,
+    );
+    const redis = new RedisThreadStateRepository({ getClient: () => client }, 3600, checkpointFiles, logger);
+    const save = redis.save(state('nonblocking-gc', big));
+    let timer!: ReturnType<typeof setTimeout>;
+    const outcome = await Promise.race([
+      save.then(() => 'saved'),
+      new Promise<string>(resolve => { timer = setTimeout(() => resolve('blocked'), 500); }),
+    ]);
+    clearTimeout(timer);
+    releaseSweep();
+    await save;
+    expect(outcome).toBe('saved');
   });
 
   it('keeps oversized writes in RAM during disk or Redis outages without logging the state', async() => {
@@ -351,9 +408,92 @@ describe('large thread checkpoints', () => {
     expect(JSON.stringify(logger.error.mock.calls)).not.toContain('private-body');
   });
 
-  it('ages published files from acknowledgement and sweeps only old payloads, temp files and legacy checkpoints', async() => {
+  it('opportunistically reclaims expired files in bounded batches without removing the live head', async() => {
     const now = Date.now();
-    const repo = new FileThreadCheckpointRepository(() => directory, () => now);
+    let monotonic = 0;
+    const sweeps: Array<() => Promise<void>> = [];
+    const checkpointFiles = new FileThreadCheckpointRepository(
+      () => directory, () => now, logger, () => monotonic,
+      sweep => { sweeps.push(sweep); return Promise.resolve(); },
+    );
+    const client = redisClient();
+    const repo = new FallbackThreadStateRepository(
+      new RedisThreadStateRepository({ getClient: () => client }, 3600, checkpointFiles, logger),
+      new MemoryThreadStateRepository(), new MemoryThreadStateRepository(), logger,
+    );
+    const staleIds: string[] = [];
+    for (let i = 0; i < 65; i++) staleIds.push(await checkpointFiles.write('gc-thread', JSON.stringify(state('gc-thread', `synthetic-${ i }`))));
+    const [folder] = await fs.promises.readdir(directory);
+    const stalePaths = staleIds.map(id => path.join(directory, folder, id + '.json'));
+    const aged = new Date(now - 2 * 3600 * 1000 - 1);
+    for (const file of stalePaths) await fs.promises.utimes(file, aged, aged);
+
+    await repo.save(state('gc-thread', big));
+    expect(sweeps).toHaveLength(1);
+    await sweeps.shift()!();
+    const livePointer = JSON.parse(client.values.get('sulla:threadstate:gc-thread')!);
+    const livePath = path.join(directory, folder, livePointer.id + '.json');
+    const afterFirstPass = stalePaths.filter(file => fs.existsSync(file));
+    expect(afterFirstPass.length).toBeGreaterThan(0);
+    expect(afterFirstPass.length).toBeLessThan(stalePaths.length);
+    expect(fs.existsSync(livePath)).toBe(true);
+
+    monotonic += 5 * 60 * 1000;
+    await repo.save(state('gc-thread', big + 'next'));
+    expect(sweeps).toHaveLength(1);
+    await sweeps.shift()!();
+    const nextPointer = JSON.parse(client.values.get('sulla:threadstate:gc-thread')!);
+    expect(stalePaths.some(file => fs.existsSync(file))).toBe(false);
+    expect(fs.existsSync(path.join(directory, folder, nextPointer.id + '.json'))).toBe(true);
+  });
+
+  it('resumes past a fresh prefix instead of starving older files in a busy thread folder', async() => {
+    const now = Date.now();
+    let monotonic = 0;
+    const sweeps: Array<() => Promise<void>> = [];
+    const checkpointFiles = new FileThreadCheckpointRepository(
+      () => directory, () => now, logger, () => monotonic,
+      sweep => { sweeps.push(sweep); return Promise.resolve(); },
+    );
+    const client = redisClient();
+    const repo = new FallbackThreadStateRepository(
+      new RedisThreadStateRepository({ getClient: () => client }, 3600, checkpointFiles, logger),
+      new MemoryThreadStateRepository(), new MemoryThreadStateRepository(), logger,
+    );
+    const thread = 'busy-thread';
+    const otherThread = 'other-thread';
+    const oldIds: string[] = [];
+    for (let i = 0; i < 128; i++) oldIds.push(await checkpointFiles.write(thread, `stale-${ i }`));
+    await checkpointFiles.write(otherThread, 'other checkpoint');
+
+    const folder = path.join(directory, createHash('sha256').update(thread).digest('hex'));
+    const sortedNames = oldIds.map(id => id + '.json').sort();
+    const freshPrefix = new Set(sortedNames.slice(0, 64));
+    const aged = new Date(now - 2 * 3600 * 1000 - 1);
+    for (const name of sortedNames) {
+      const time = freshPrefix.has(name) ? new Date(now) : aged;
+      const file = path.join(folder, name);
+      await fs.promises.utimes(file, time, time);
+    }
+    const stalePaths = sortedNames.filter(name => !freshPrefix.has(name)).map(name => path.join(folder, name));
+
+    await repo.save(state(thread, big));
+    expect(sweeps).toHaveLength(1);
+    await sweeps.shift()!();
+    expect(stalePaths.some(file => !fs.existsSync(file))).toBe(false);
+    monotonic += 5 * 60 * 1000;
+    await repo.save(state(otherThread, big));
+    expect(sweeps).toHaveLength(1);
+    await sweeps.shift()!();
+
+    expect(stalePaths.some(file => !fs.existsSync(file))).toBe(true);
+    const livePointer = JSON.parse(client.values.get(`sulla:threadstate:${ thread }`)!);
+    expect(fs.existsSync(path.join(folder, livePointer.id + '.json'))).toBe(true);
+  });
+
+  it('ages published files from acknowledgement and sweeps only old payloads, temp files and legacy checkpoints at startup', async() => {
+    const now = Date.now();
+    const repo = new FileThreadCheckpointRepository(() => directory, () => now, logger);
     const old = await repo.write('thread', '{}');
     const [hash] = await fs.promises.readdir(directory);
     const folder = path.join(directory, hash);
