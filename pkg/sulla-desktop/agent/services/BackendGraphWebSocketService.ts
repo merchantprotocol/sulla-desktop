@@ -20,7 +20,7 @@ import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryServi
 import { agentWaitProvider } from './AgentWaitServices';
 import { RunActivity } from './RunActivity';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
-import { parkedAgentRehydrator } from './ParkedAgentRehydrator';
+import { parkedAgentRehydrator, type RuntimeWakeRecoveryClaim } from './ParkedAgentRehydrator';
 import { ChatErrorDiagnostics } from './ChatErrorDiagnostics';
 import { getSchedulerService } from './SchedulerService';
 import { getWebSocketClientService, type WebSocketMessage } from './WebSocketClientService';
@@ -59,7 +59,7 @@ import { ConversationThreadStore } from '../database/models/ConversationThreadSt
 import { AgentTurnStopper } from './AgentTurnStopper';
 import { AbortSignalBridge } from '../app/Services/AbortSignalBridge';
 import { RecoveredAgentTaskDispatcher } from './RecoveredAgentTaskDispatcher';
-import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery } from './HiddenAgentWakeRecovery';
+import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery, type HiddenWorkerResumeResult } from './HiddenAgentWakeRecovery';
 import { AgentOrchestratorMessageFormatter } from './AgentOrchestratorMessageFormatter';
 import { AgentRunLocationResolver } from './AgentRunLocationResolver';
 import { DesktopOrgCloudSession } from './CloudOrgMessagingTransport';
@@ -156,7 +156,11 @@ export class BackendGraphWebSocketService {
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
   private readonly recoveryAbort = new AbortController();
-  private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({ list: () => agentJobProvider.jobs.jobsForList(1, false) }, new HiddenAgentRunInterrupter({ get: threadId => GraphRegistry.get(threadId)?.state }), (job, taskIndex) => this.resumeInterruptedTask(job, taskIndex));
+  private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({
+    list: () => agentJobProvider.jobs.jobsForList(1, false),
+    getJob: jobId => agentJobProvider.jobs.job(jobId),
+  }, new HiddenAgentRunInterrupter({ get: threadId => GraphRegistry.get(threadId)?.state }), (job, taskIndex, generation, threadId) =>
+    this.resumeInterruptedTask(job, taskIndex, { jobId: job.jobId, taskIndex, generation, threadId }));
   private recoveryStarted = false;
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
@@ -1236,22 +1240,32 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number): Promise<void> {
+  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<HiddenWorkerResumeResult> {
+    const claimedTask = job.tasks[taskIndex];
+    if (!claimedTask?.threadId) return Promise.resolve('stale');
+    const expected = { threadId: wakeClaim?.threadId ?? claimedTask.threadId, generation: wakeClaim?.generation ?? (claimedTask.generation ?? 1) };
+    let receipt: AgentInboxDeliveryReceipt = 'deferred';
     const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
       const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
+      if (task.threadId !== expected.threadId || (task.generation ?? 1) !== expected.generation || task.returnedAt || controller.signal.aborted || this.recoveryAbort.signal.aborted) {
+        receipt = 'failed';
+        return;
+      }
       const checkin = await this.restartResumeCheckin(current.jobId, index);
-      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) return;
-      const receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return }
+      receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
         agentRestartResumePacket(current, task, index, checkin),
         task.threadId, undefined, task.agentId, 'system', {
           source: 'runtime_restart_recovery', delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
+          ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
         }, undefined, controller);
       if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
     });
-    const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal));
+    const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal), expected);
     this.dispatchedRuns.add(run);
-    return run.then(() => undefined).catch(error => {
+    return run.then(dispatched => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch(error => {
       if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
+      return 'stale';
     }).finally(() => this.dispatchedRuns.delete(run));
   }
 
@@ -1872,7 +1886,8 @@ export class BackendGraphWebSocketService {
     };
 
     try {
-      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn);
+      const wakeClaim = restartTurn ? metadata?.runtimeWakeRecovery as RuntimeWakeRecoveryClaim | undefined : undefined;
+      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim);
       if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
         parkedIdentity.taskIndex !== metadata?.delegatedTaskIndex || (parkedIdentity.task.generation ?? 1) !== metadata?.generation ||
         parkedIdentity.task.status !== 'running' || parkedIdentity.task.returnedAt || await this.hasPendingDecision(threadId))) return 'deferred';

@@ -11,15 +11,18 @@ export interface RecoveredAgentTaskJobs {
 }
 
 export type RecoveredAgentTaskDispatch = (job: AgentJob, taskIndex: number, controller: AbortController) => Promise<unknown>;
+export interface RecoveredAgentTaskIdentity { threadId: string; generation: number }
 
 /** Revalidates a claimed snapshot and binds recovery to the ordinary stop signal. */
 export class RecoveredAgentTaskDispatcher {
   constructor(private readonly jobs: RecoveredAgentTaskJobs, private readonly dispatch: RecoveredAgentTaskDispatch) {}
 
-  async dispatchIfRunning(claimedJob: AgentJob, taskIndex: number, waitUntilReady: () => Promise<void>): Promise<boolean> {
+  async dispatchIfRunning(claimedJob: AgentJob, taskIndex: number, waitUntilReady: () => Promise<void>, expected?: RecoveredAgentTaskIdentity): Promise<boolean> {
     await waitUntilReady();
     const current = await this.jobs.getJob(claimedJob.jobId);
-    if (current?.status !== 'running' || current.tasks[taskIndex]?.status !== 'running') return false;
+    const task = current?.tasks[taskIndex];
+    if (current?.status !== 'running' || task?.status !== 'running' || (expected &&
+      (task.threadId !== expected.threadId || (task.generation ?? 1) !== expected.generation || !!task.returnedAt))) return false;
 
     const signal = this.jobs.ensureTaskAbortSignal(current.jobId, taskIndex);
     if (signal.aborted) return false;
