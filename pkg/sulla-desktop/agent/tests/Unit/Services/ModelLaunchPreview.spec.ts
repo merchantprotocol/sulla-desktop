@@ -52,7 +52,7 @@ describe('preview of the next launch', () => {
     const original = JSON.stringify(settings.workerBindings);
     const draft = { version: 1 as const, tiers: [{ candidates: [b,c] }, { candidates: [a] }], crossCompanyFallback: false };
     const result = await session.preview({ slug: 'tester', agentId: 'def', modelTiers: draft });
-    expect(result).toMatchObject({ status: 'ready', candidates: [b], reasons: [{ code: 'source-draft-model-tiers' }] });
+    expect(result).toMatchObject({ status: 'ready', candidates: [b], reasons: [{ code: 'source-draft-model-tiers' }, { code: 'choices-skipped', args: { count: 2 } }] });
     expect(result.skipped?.map(item => item.reasonCode)).toEqual(['different-company','different-company']);
     const resolve = vi.spyOn(modelRouter, 'resolve').mockResolvedValue([c]);
     const inherited = await session.preview({ slug: 'tester', agentId: 'def', modelTiers: null, choice: { mode: 'class', class: 'coding' } });
