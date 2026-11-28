@@ -164,12 +164,12 @@ defineExpose({ openFullscreen });
 
 <style scoped>
 .inline-html-preview { min-width: 0; }
-.html-stage { display: flex; justify-content: center; min-height: 0; background: var(--bg-surface-alt); }
+.html-stage { display: flex; justify-content: center; min-height: 400px; background: var(--bg-surface-alt); }
 .html-stage webview { display: block; width: 100%; height: 400px; border: 0; background: #fff; }
 .preview-error { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-top: 1px solid var(--border-subtle); color: var(--status-error); font-size: 12px; }
 .preview-error button { padding: 4px 9px; border: 1px solid var(--border-default); border-radius: 6px; background: var(--bg-surface); color: var(--text-primary); cursor: pointer; font: inherit; }
 .preview-error button:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
-.html-stage.view-phone { padding: 16px 0; }
+.html-stage.view-phone { min-height: 560px; padding: 16px 0; }
 .html-stage.view-phone webview { width: 375px; max-width: 100%; height: 560px; box-shadow: 0 0 0 1px var(--border-default); }
 .html-lightbox:not([open]) { display: none; }
 .html-lightbox { position: fixed; inset: 3vh 3vw; width: 94vw; max-width: none; height: 94vh; max-height: none; overflow: hidden; padding: 0; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--elev-float); }
