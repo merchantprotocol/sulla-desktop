@@ -29,11 +29,21 @@
 </template>
 
 <script setup lang="ts">
-import { FileDownloadAction } from '@pkg/pages/files/FileDownloadAction';
+import { FileDownloadAction, type ResolvedFileDownloadTarget } from '@pkg/pages/files/FileDownloadAction';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-const props = defineProps<{ fileId: string | (() => Promise<string>); name: string; versionId?: string; iconOnly?: boolean }>();
-const action = FileDownloadAction.forIpc(ipcRenderer, () => typeof props.fileId === 'string' ? props.fileId : props.fileId());
+const props = defineProps<{ fileId?: string | (() => Promise<string>); name: string; versionId?: string; resolveTarget?: () => Promise<ResolvedFileDownloadTarget>; iconOnly?: boolean }>();
+const action = props.resolveTarget
+  ? FileDownloadAction.forResolvedIpc(ipcRenderer, () => {
+    const resolveTarget = props.resolveTarget;
+    if (!resolveTarget) throw new Error('A file to download was not provided.');
+    return resolveTarget();
+  })
+  : FileDownloadAction.forIpc(ipcRenderer, async() => {
+    if (typeof props.fileId === 'string') return props.fileId;
+    if (props.fileId) return props.fileId();
+    throw new Error('A file to download was not provided.');
+  });
 </script>
 
 <style scoped>

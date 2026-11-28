@@ -48,8 +48,8 @@
       <ChatFileDownload
         v-if="!resolver.webUrl(source)"
         :key="source.origin"
-        :file-id="() => reportFile(source).then(file => file.fileId)"
-        :name="source.origin.split(/[\\/]/).at(-1) || source.title"
+        :name="source.title"
+        :resolve-target="() => resolver.downloadTarget(source)"
       />
     </li>
   </ul>

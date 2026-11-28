@@ -8,6 +8,8 @@ interface DownloadIpc {
   invoke(channel: 'files-ui:download-file', input: { fileId: string; name: string; versionId?: string }): Promise<boolean>;
 }
 
+export interface ResolvedFileDownloadTarget { fileId: string; name: string; versionId?: string; }
+
 /** One save dialog per action, including while a cited path is being resolved. */
 export class FileDownloadAction {
   readonly state = reactive({ busy: false, error: '' });
@@ -18,6 +20,11 @@ export class FileDownloadAction {
     return new FileDownloadAction(async(name, versionId) => ipc.invoke('files-ui:download-file', {
       fileId: await fileId(), name, versionId,
     }));
+  }
+
+  /** Resolve authorization and display metadata together, while the action's single-flight lock is held. */
+  static forResolvedIpc(ipc: DownloadIpc, target: () => Promise<ResolvedFileDownloadTarget>): FileDownloadAction {
+    return new FileDownloadAction(async() => ipc.invoke('files-ui:download-file', await target()));
   }
 
   async download(name: string, versionId?: string): Promise<void> {

@@ -23,6 +23,28 @@ describe('FileDownloadAction', () => {
     expect(action.state).toEqual({ busy: false, error: '' });
   });
 
+  // risk: data accuracy — citation downloads must pass the exact resolver-selected file, name, and version to IPC.
+  it('resolves the authorized file name and version once while a citation download is in flight', async() => {
+    let finish!: (target: { fileId: string; name: string; versionId: string }) => void;
+    const ipc = { invoke: vi.fn().mockResolvedValue(true) };
+    const resolvedTarget = new Promise<{ fileId: string; name: string; versionId: string }>(resolve => { finish = resolve });
+    const resolveTarget = vi.fn(() => resolvedTarget);
+    const action = FileDownloadAction.forResolvedIpc(ipc, resolveTarget);
+    const pending = action.download('citation title', 'latest');
+
+    expect(action.state.busy).toBe(true);
+    const duplicate = action.download('second title', 'newer');
+    expect(ipc.invoke).not.toHaveBeenCalled();
+    finish({ fileId: 'resolved-file', name: 'actual-report.md', versionId: 'citation-version' });
+    await Promise.all([pending, duplicate]);
+
+    expect(resolveTarget).toHaveBeenCalledExactlyOnceWith();
+    expect(ipc.invoke).toHaveBeenCalledExactlyOnceWith('files-ui:download-file', {
+      fileId: 'resolved-file', name: 'actual-report.md', versionId: 'citation-version',
+    });
+    expect(action.state).toEqual({ busy: false, error: '' });
+  });
+
   it('reports a failure, clears it at the start of a retry, and allows the retry to finish', async() => {
     const invoke = vi.fn().mockRejectedValueOnce(new Error('IPC failed')).mockResolvedValueOnce(true);
     const action = new FileDownloadAction(invoke);
