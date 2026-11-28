@@ -12,6 +12,8 @@ const electron = vi.hoisted(() => ({
 vi.mock('electron', () => ({
   app: { isPackaged: false, getAppPath: () => '/qa' },
   ipcMain: { on: (channel: string, handler: (...args: any[]) => unknown) => electron.handlers.set(channel, handler) },
+  // Main's context menu clamps its bounds to the display work area.
+  screen: { getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) },
   BrowserWindow: class {
     visible = false;
     events = new Map<string, () => void>();
