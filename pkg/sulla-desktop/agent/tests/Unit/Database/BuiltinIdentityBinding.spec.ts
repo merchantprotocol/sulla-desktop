@@ -243,6 +243,21 @@ it('replaces an orphaned destination owner only with the renamed definition’s 
 });
 
 // risk: user data loss
+it('reverses owned seed markers at PostgreSQL microsecond precision without removing a later marker', async() => {
+  await db.exec(`ALTER TABLE agent_builtin_seed_ledger ALTER COLUMN first_seen_at
+    SET DEFAULT '2026-11-28T20:00:00.123456Z'::timestamptz`);
+  try {
+    await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('haiku-worker')");
+    await migrate();
+    await db.query("UPDATE agent_builtin_seed_ledger SET first_seen_at = '2026-11-28T20:00:00.123457Z' WHERE slug = 'lookup'");
+    await rollback();
+    expect((await db.query<{ slug: string }>('SELECT slug FROM agent_builtin_seed_ledger ORDER BY slug')).rows.map(row => row.slug))
+      .toEqual(['haiku-worker', 'lookup', 'sonnet-worker']);
+  } finally {
+    await db.exec('ALTER TABLE agent_builtin_seed_ledger ALTER COLUMN first_seen_at SET DEFAULT now()');
+  }
+});
+
 it('preserves existing destination rows/markers and rolls back only changes 0174 owns', async() => {
   await setMaps({});
   await db.query("INSERT INTO agent_definitions (id,slug,name,is_builtin,can_call,builtin_hash) VALUES ('destination','advisor','Custom Advisor',false,'{opus-worker}',null)");

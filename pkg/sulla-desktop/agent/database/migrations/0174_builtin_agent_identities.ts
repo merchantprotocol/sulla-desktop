@@ -90,14 +90,14 @@ export class BuiltinAgentIdentitiesMigration {
     // Preserve source tombstones. Record only rows the INSERT really creates;
     // an existing destination marker belongs to the earlier install/user.
     for (const [oldSlug, slug] of BUILTIN_AGENT_RENAMES) {
-      const inserted = await client.query<{ slug: string; first_seen_at: Date | string | null }>(`INSERT INTO agent_builtin_seed_ledger (slug)
+      const inserted = await client.query<{ slug: string; first_seen_at: string | null }>(`INSERT INTO agent_builtin_seed_ledger (slug)
         SELECT $2 FROM agent_builtin_seed_ledger WHERE slug = $1 UNION SELECT $2 WHERE $3::boolean
         ON CONFLICT (slug) DO NOTHING
         RETURNING slug, to_jsonb(agent_builtin_seed_ledger)->>'first_seen_at' AS first_seen_at`, [oldSlug, slug, deferred.has(oldSlug)]);
       for (const marker of inserted.rows) {
         await BuiltinAgentIdentitiesMigration.record(client, 'seed-ledger', marker.slug, null, {
           slug: marker.slug,
-          first_seen_at: BuiltinAgentIdentitiesMigration.timestamp(marker.first_seen_at),
+          first_seen_at: marker.first_seen_at,
         });
       }
     }
@@ -273,14 +273,14 @@ export class BuiltinAgentIdentitiesMigration {
       settingRestores.push({ property: record.entity_key, value: before.value });
     }
 
-    const seedRows = (await client.query<{ slug: string; first_seen_at: Date | string | null }>(
+    const seedRows = (await client.query<{ slug: string; first_seen_at: string | null }>(
       "SELECT slug, to_jsonb(agent_builtin_seed_ledger)->>'first_seen_at' AS first_seen_at FROM agent_builtin_seed_ledger FOR UPDATE",
     )).rows;
     const removableSeedMarkers: string[] = [];
     for (const record of seedMarkers) {
       const after = BuiltinAgentIdentitiesMigration.asObject(record.after_state);
       const current = seedRows.find(marker => marker.slug === record.entity_key);
-      if (!current || after.first_seen_at === null || BuiltinAgentIdentitiesMigration.timestamp(current.first_seen_at) !== after.first_seen_at) continue;
+      if (!current || after.first_seen_at === null || current.first_seen_at !== after.first_seen_at) continue;
       const owner = bySlug.get(record.entity_key);
       const movedOwnerId = movedIdentityIds.get(record.entity_key);
       // If a new/custom row now owns a formerly-moved slug, its marker is no
@@ -341,12 +341,6 @@ export class BuiltinAgentIdentitiesMigration {
     if (typeof value === 'string') return JSON.parse(value);
     if (value && typeof value === 'object' && !Array.isArray(value)) return value;
     return {};
-  }
-
-  private static timestamp(value: Date | string | null): string | null {
-    if (value === null) return null;
-    const date = value instanceof Date ? value : new Date(value);
-    return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
   }
 
   private static parseSetting(value: string | undefined): Record<string, any> | undefined {
