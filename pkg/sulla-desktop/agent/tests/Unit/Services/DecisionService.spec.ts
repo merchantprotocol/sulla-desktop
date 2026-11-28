@@ -67,6 +67,7 @@ describe('DecisionService', () => {
       listTranscriptDecisions: (...args: [string, string[]]) => pendingRepository.listTranscriptDecisions(...args),
     };
     const decisions = {
+      expireUnavailableApprovals: vi.fn(async() => []),
       settleDurablePublish: vi.fn(async(_id: string, action: string, next: any) => { stored = next; return action === 'approved' }),
     };
     const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: pendingDecisions as any });
@@ -75,7 +76,112 @@ describe('DecisionService', () => {
     expect(cards).toEqual([record]);
     await expect(service.resolve({ id: cards[0].id, conversationId: cards[0].conversationId, action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
     expect(decisions.settleDurablePublish).toHaveBeenCalledWith(record.id, 'approved', expect.objectContaining({ conversationId: 'child-thread', status: 'approved' }), expect.any(Number));
+    expect(decisions.expireUnavailableApprovals).not.toHaveBeenCalled();
     expect(stored.status).toBe('approved');
+  });
+
+  it('expires a generic approval without a waiter during transcript read', async() => {
+    // risk: irreversible side effects — a projected action without its original operation must be non-actionable before the human can click it.
+    const record = {
+      id: 'approval-without-waiter', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      kind: 'approval', status: 'pending', attention: 'active', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      payload: { operation: 'run' },
+    } as any;
+    let stored = record;
+    const decisions = {
+      expireUnavailableApprovals: vi.fn(async(_session: string, ids: string[], waiterIds: string[]) => {
+        expect(ids).toEqual([record.id]);
+        expect(waiterIds).not.toContain(record.id);
+        stored = { ...stored, status: 'expired' };
+        return [stored];
+      }),
+      settle: vi.fn(),
+    };
+    const pendingDecisions = { listTranscriptDecisions: vi.fn(async() => [stored]) };
+    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: pendingDecisions as any });
+    const changed: any[] = [];
+    service.subscribe(next => changed.push(next));
+
+    await expect(service.listTranscriptDecisions('root-thread', [record.id])).resolves.toEqual([{ ...record, status: 'expired' }]);
+    expect(decisions.expireUnavailableApprovals).toHaveBeenCalledOnce();
+    expect(decisions.settle).not.toHaveBeenCalled();
+    expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'expired' })]);
+  });
+
+  it('keeps a live waiter through a concurrent transcript refresh while it is registering', async() => {
+    // risk: irreversible side effects — an in-flight approval must not expire between persistence and waiter registration during renderer reload/concurrent read.
+    let releaseNotify!: () => void;
+    let notifyStarted!: () => void;
+    const notifyGate = new Promise<void>(resolve => { releaseNotify = resolve });
+    const notificationStarted = new Promise<void>(resolve => { notifyStarted = resolve });
+    let stored: any;
+    const decisions = {
+      insert: vi.fn(async(record: any) => { stored = record; }),
+      expireUnavailableApprovals: vi.fn(async(_session: string, ids: string[], waiterIds: string[]) => {
+        if (stored && ids.includes(stored.id) && !waiterIds.includes(stored.id)) {
+          stored = { ...stored, status: 'expired' };
+          return [stored];
+        }
+        return [];
+      }),
+      settle: vi.fn(async(_id: string, _status: string, next: any) => { stored = next; return true; }),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => []),
+      listTranscriptDecisions: vi.fn(async(_conversationId: string, ids: string[]) => stored && ids.includes(stored.id) ? [stored] : []),
+    };
+    const parentFyiNotifier = { notify: vi.fn(async() => { notifyStarted(); await notifyGate }) };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: parentFyiNotifier as any,
+      escalation: { reconcile: vi.fn(async() => undefined) } as any,
+    });
+    const requesting = service.request({ kind: 'approval', title: 'Run?', toolName: 'write', conversationId: 'root-thread', channel: 'chat' }, 60_000);
+    await notificationStarted;
+    const id = stored.id;
+    const listing = service.listTranscriptDecisions('root-thread', [id]);
+    await Promise.resolve();
+    expect(pendingDecisions.listTranscriptDecisions).toHaveBeenCalledOnce();
+    expect(decisions.expireUnavailableApprovals).not.toHaveBeenCalled();
+
+    releaseNotify();
+    const { record, result } = await requesting;
+    const rows = await listing;
+    expect(rows).toEqual([record]);
+    expect(decisions.expireUnavailableApprovals).toHaveBeenCalledWith(expect.any(String), [id], expect.arrayContaining([id]));
+    await expect(service.resolve({ id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+    await expect(result).resolves.toMatchObject({ status: 'approved' });
+  });
+
+  it('expires a no-waiter generic approval on click without approving its operation', async() => {
+    // risk: irreversible side effects — a stale action can never transfer approval to an operation whose waiter is gone.
+    const record = {
+      id: 'stale-approval', conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active',
+      createdAt: Date.now(), expiresAt: Date.now() + 60_000, payload: { operation: 'write' },
+    } as any;
+    let stored = record;
+    const decisions = {
+      expirePending: vi.fn(async(id: string) => {
+        if (id !== stored.id || !['pending', 'deferred'].includes(stored.status)) return undefined;
+        stored = { ...stored, status: 'expired' };
+        return stored;
+      }),
+      settle: vi.fn(),
+    };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: { findById: vi.fn(async() => stored) } as any,
+    });
+    const changed: any[] = [];
+    service.subscribe(next => changed.push(next));
+
+    await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: false, reason: 'The original operation is no longer waiting. Ask it to create a fresh approval.' });
+    expect(stored.status).toBe('expired');
+    expect(decisions.expirePending).toHaveBeenCalledOnce();
+    expect(decisions.settle).not.toHaveBeenCalled();
+    expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'expired' })]);
   });
 
   it('emits expired persisted publish decisions during reconciliation', async() => {
