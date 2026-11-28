@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { BUILTIN_AGENT_RENAMES, findAgentBySlug } from '../../shared/agentJobNames';
-import { createHash } from 'node:crypto';
-
 import { randomUUID } from 'node:crypto';
 
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
@@ -9,6 +7,7 @@ import { SpawnKeyMutex } from '../app/Services/SpawnDedupeGuard';
 import { ConversationThreadStore } from '../database/models/ConversationThreadStore';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { ProductOwnerWorkflowHistory, isWorkflowThreadId } from './ProductOwnerWorkflowHistory';
+import { ProductOwnerWorkflowImplementationLookup } from './ProductOwnerWorkflowImplementationLookup';
 import { LaunchPreviewSession } from './ModelLaunchPreview';
 import { effectiveModelChoice, isAgentModelChoice } from '../languagemodels/threadModelChoice';
 import { modelRouter } from '../languagemodels/modelRouter';
@@ -29,7 +28,6 @@ import { isProductOwnerStep, PRODUCT_OWNER, WORKFLOW_STEPS, workflowCompany } fr
 
 import type { ChatModelPickerSelection, DelegatedWorkflowStep, ProductOwnerStep, WorkflowChoice, WorkflowPlan, WorkflowSaveInput } from '../../shared/productOwnerWorkflow';
 import type { AgentDefinition } from '../database/models/AgentDefinitionModel';
-import type { AgentJob } from '../tools/agents/jobRegistry';
 import type { ModelCandidate } from '../languagemodels/modelRouter';
 import type { ResultReference } from '../../shared/agentResults/AgentResultCard';
 
@@ -57,6 +55,7 @@ async function findWorkflowTask(threadId: string) {
   return taskIndex >= 0 ? { job, taskIndex } : undefined;
 }
 const lineage = new JobLineageRootChatThreadFinder(findWorkflowTask);
+const implementationLookup = new ProductOwnerWorkflowImplementationLookup(agentJobProvider.jobs, lineage);
 const choiceKey = (threadId: string, step: ProductOwnerStep) => `${ WORKFLOW_SETTINGS_PREFIX }${ threadId }.${ step }`;
 
 async function read(threadId: string, step: ProductOwnerStep): Promise<StoredChoice | null> {
@@ -134,40 +133,6 @@ function cleanChoice(input: WorkflowChoice): WorkflowChoice {
 async function approvedRoute(slug: string, id: string, saved: StoredChoice, candidates: ModelCandidate[]): Promise<WorkerModelRoute | undefined> {
   if (!saved.binding) return undefined;
   return captureWorkerRoute(slug, id, { [slug]: { ...saved.binding, agentId: id, candidates: await modelRouter.workerLaunchCandidates(candidates) } });
-}
-
-function namedInlineSource(value: unknown): string | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const fields = Object.entries(value).filter(([key, field]) =>
-    ['source', 'code', 'function', 'html'].includes(key) && typeof field === 'string' && field.trim());
-  if (!fields.length) return undefined;
-  return fields.length === 1 ? fields[0][1] : JSON.stringify(Object.fromEntries(fields));
-}
-
-function savedInlineImplementation(job: AgentJob, threadId: string) {
-  const saved = job.results?.find(result => result?.threadId === threadId && result.status === 'completed')?.result;
-  const output = (saved as { output?: unknown } | undefined)?.output;
-  // With a custom result schema, return_result stores the result fields directly.
-  const artifact = namedInlineSource(output) ?? namedInlineSource(saved)
-    ?? (typeof output === 'string' && output.trim() ? output : undefined)
-    ?? (typeof saved === 'string' && saved.trim() ? saved : undefined);
-  if (!artifact) return undefined;
-  const bytes = Buffer.byteLength(artifact, 'utf8');
-  if (bytes > 64 * 1024) return undefined;
-  return {
-    digest: createHash('sha256').update(artifact, 'utf8').digest('hex'),
-    bytes,
-    artifact,
-  };
-}
-
-async function completedImplementation(ref: ResultReference | undefined, root: string) {
-  if (!ref || !isWorkflowThreadId(ref.jobId) || !Number.isInteger(ref.taskIndex) || ref.taskIndex < 0) return undefined;
-  const job = await agentJobProvider.jobs.job(ref.jobId);
-  const task = job?.tasks[ref.taskIndex];
-  if (!job || !task?.threadId || task.workflowStep !== 'implementation' || task.status !== 'completed'
-      || await lineage.findRootChatThreadId(task.threadId) !== root) return undefined;
-  return { task, inline: savedInlineImplementation(job, task.threadId) };
 }
 
 interface WorkflowDelegationScope {
@@ -325,7 +290,7 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
     if (!source) return undefined;
     const root = await lineage.findRootChatThreadId(threadId);
     if (!root || root === threadId) return undefined;
-    const implementation = (await completedImplementation(source, root))?.inline;
+    const implementation = (await implementationLookup.completedImplementation(source, root))?.inline;
     if (!implementation || implementation.digest !== source.digest) return undefined;
     return {
       sourceBase64: Buffer.from(implementation.artifact, 'utf8').toString('base64'),
@@ -354,7 +319,7 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
     let inlineAcceptance: { bytes: number; digest: string; source: ResultReference } | undefined;
     if (implementationSource !== undefined) {
       if (step !== 'acceptance') throw new Error('implementationSource is only for acceptance testing.');
-      const original = await completedImplementation(implementationSource, scope.root);
+      const original = await implementationLookup.completedImplementation(implementationSource, scope.root);
       if (!original?.inline) throw new Error('Acceptance needs a completed implementation with saved inline source in this chat. Use its exact jobId and taskIndex.');
       inlineAcceptance = { bytes: original.inline.bytes, digest: original.inline.digest, source: { jobId: implementationSource.jobId, taskIndex: implementationSource.taskIndex } };
     }
@@ -372,7 +337,7 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
     let inlineReview: { bytes: number; digest: string } | undefined;
     if (saved.independentReview) {
       // The explicit follow-up must point to an implementation job in this exact chat.
-      const original = await completedImplementation(followUpOf, scope.root);
+      const original = await implementationLookup.completedImplementation(followUpOf, scope.root);
       if (!original) {
         throw new Error('Independent review needs the exact completed implementation task in this chat. Pass its jobId and taskIndex as followUpOf.');
       }
