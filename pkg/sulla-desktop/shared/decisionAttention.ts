@@ -32,8 +32,19 @@ export class DecisionAttention {
     return ['pending', 'deferred'].includes(record.status) && record.expiresAt > now;
   }
 
+  /** A human can act only when an any-authority request is not currently held by an agent. */
+  static heldByAgent(record: DecisionRecord, now = Date.now()): boolean {
+    if (!this.active(record, now) || record.route?.authority !== 'any') return false;
+    return record.route.chain[record.route.holderIndex]?.kind === 'agent';
+  }
+
+  static humanActionable(record: DecisionRecord, now = Date.now()): boolean {
+    return this.active(record, now) && !this.heldByAgent(record, now);
+  }
+
   static label(record: DecisionRecord, now = Date.now()): string {
     if (record.supersededBy) return 'Duplicate request';
+    if (this.heldByAgent(record, now)) return 'With an agent';
     if (record.status === 'approved') return 'Approved';
     if (record.status === 'denied') return 'Denied';
     if (record.answerDelivery === 'interrupted') return 'Answer delivery interrupted';

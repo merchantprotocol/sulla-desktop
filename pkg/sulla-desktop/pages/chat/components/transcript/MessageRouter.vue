@@ -136,10 +136,11 @@ const descendantContextRecord = computed(() => {
 const checking = computed(() => !!((mainDecisionTranscript.value || props.msg.kind === 'tool_approval') && decisionId.value && decisions.checkingInline(decisionId.value)));
 const decisionCardKey = computed(() => inlineRecord.value ? 'saved' : checking.value ? 'loading' : 'original');
 const blocked = computed(() => checking.value || !!(inlineRecord.value && decisions.busy(inlineRecord.value.id)));
-const active = computed(() => !!inlineRecord.value && DecisionAttention.active(inlineRecord.value, decisions.now.value));
+const active = computed(() => !!inlineRecord.value && DecisionAttention.humanActionable(inlineRecord.value, decisions.now.value));
 const decisionLabel = computed(() => {
   const record = inlineRecord.value;
   if (!record) return undefined;
+  if (DecisionAttention.heldByAgent(record, decisions.now.value)) return 'Waiting on agent';
   if (record.kind === 'approval' && (record.status === 'expired' || record.expiresAt <= decisions.now.value)) return 'Expired';
   // Keep the original Done/Replied or Answered state for a finished answer.
   if (record.status === 'answered' || record.answerDelivery === 'delivered') return undefined;

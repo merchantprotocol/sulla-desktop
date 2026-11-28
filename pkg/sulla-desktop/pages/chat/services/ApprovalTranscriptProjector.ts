@@ -61,7 +61,7 @@ export class ApprovalTranscriptProjector {
     const descendantCards = descendantDecisions.flatMap(record => {
       if (record.kind === 'approval') {
         if (existingApprovals.has(record.id)) return [];
-        const active = DecisionAttention.active(record);
+        const active = DecisionAttention.humanActionable(record);
         const decision: ToolApprovalMessage['decision'] = record.status === 'approved' || record.status === 'denied'
           ? record.status
           : record.status === 'expired' || !active ? 'timed_out' : 'pending';
@@ -84,7 +84,7 @@ export class ApprovalTranscriptProjector {
       const answered = record.status === 'answered' || record.attention === 'answered' || !!record.answers?.length;
       const status: ToolQuestionMessage['status'] = answered
         ? 'answered'
-        : record.status === 'expired' || !DecisionAttention.active(record) ? 'timed_out' : 'pending';
+        : record.status === 'expired' || !DecisionAttention.humanActionable(record) ? 'timed_out' : 'pending';
       return [{
         id: asMessageId(`decision-question-${ record.id }`),
         kind: 'tool_question',

@@ -71,4 +71,16 @@ describe('For You requests', () => {
   it('keeps task Done, Copy and Reply controls on the shared durable answer route', async() => {
     f.records = [question('task', { questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] })]; const v = await fixture(); expect(v.wrapper.find('.tk-copy').text()).toBe('Copy'); expect(v.wrapper.find('.tk-f').text()).toContain('Reply'); await v.wrapper.find('.tk-pri').trigger('click'); await flushPromises(); expect(f.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ answers: [{ question: 'Finish signing in', selected: ['Done'] }] }));
   });
+  it('keeps agent-held tasks out of For You actions and labels them as with an agent', async() => {
+    f.records = [question('held-task', { route: { authority: 'any', holderIndex: 0, chain: [
+      { threadId: 'agent-thread', channel: 'channel', agentId: 'worker', kind: 'agent' },
+      { threadId: 'a', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+    ] } })];
+    const v = await fixture();
+
+    expect(v.store.openCount.value).toBe(0);
+    expect(v.wrapper.text()).toContain('With an agent');
+    expect(v.wrapper.find('.tk-pri').exists()).toBe(false);
+    expect(v.wrapper.find('.fy-primary').exists()).toBe(false);
+  });
 });

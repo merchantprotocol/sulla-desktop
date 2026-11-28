@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, ref } from 'vue';
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTranscriptProjector';
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>() }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({
@@ -68,6 +69,80 @@ describe('ChatDecisions invalidation', () => {
 
     expect(reads).toBe(2);
     expect(store!.decisions.value).toEqual([child]);
+  });
+
+  it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {
+    vi.useFakeTimers();
+    const history = Array.from({ length: 125 }, (_, index) => ({
+      id: `settled-child-${index}`, conversationId: `child-${index % 4}`, relatedConversationIds: [`child-${index % 4}`, 'root-thread'],
+      channel: 'worker', kind: 'approval', status: 'approved', title: `Approval ${index}`, createdAt: index + 1, expiresAt: 10_000,
+    } as DecisionRecord));
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([]);
+      if (channel === 'decisions:transcript-history') return Promise.resolve([...history.slice().reverse(), history[0]]);
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'), undefined, ref(true));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    expect(ipc.invoke.mock.calls.filter(([channel]) => channel === 'decisions:transcript-history')).toEqual([
+      ['decisions:transcript-history', 'root-thread'],
+    ]);
+    expect(store.decisions.value).toHaveLength(125);
+    const cards = new ApprovalTranscriptProjector().project([], store.decisions.value, 'root-thread', true);
+    expect(cards).toHaveLength(125);
+    expect(cards[0]).toMatchObject({ approvalId: 'settled-child-0', createdAt: 1 });
+    expect(cards.at(-1)).toMatchObject({ approvalId: 'settled-child-124', createdAt: 125 });
+
+    await store.refresh();
+    await flushPromises();
+    expect(ipc.invoke.mock.calls.filter(([channel]) => channel === 'decisions:transcript-history')).toHaveLength(1);
+  });
+
+  it('keeps root-owned pagination reachable when the bounded descendant history is older', async() => {
+    // risk: data accuracy — loading descendant history must not advance the separate inbox cursor past root-owned outcomes.
+    vi.useFakeTimers();
+    const firstPage = Array.from({ length: 100 }, (_, index) => {
+      const createdAt = 2_000 - index;
+      return { id: `first-page-${createdAt}`, conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+        channel: 'worker', kind: 'approval', status: 'approved', title: `Recent ${createdAt}`, createdAt, expiresAt: 10_000 } as DecisionRecord;
+    });
+    const history = Array.from({ length: 1_000 }, (_, index) => {
+      const createdAt = 1_000 - index;
+      return { id: `history-${createdAt}`, conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+        channel: 'worker', kind: 'approval', status: 'approved', title: `Old ${createdAt}`, createdAt, expiresAt: 10_000 } as DecisionRecord;
+    });
+    const rootPast = { id: 'root-past', conversationId: 'root-thread', channel: 'sulla-desktop', kind: 'question', status: 'answered',
+      attention: 'answered', title: 'Root-owned outcome', createdAt: 1_500, expiresAt: 10_000 } as DecisionRecord;
+    const pageCursors: unknown[] = [];
+    ipc.invoke.mockImplementation((channel: string, _owner: string, before?: { at: number; id: string }) => {
+      if (channel === 'decisions:conversation') {
+        pageCursors.push(before);
+        return Promise.resolve(before?.at === 1_901 ? [rootPast] : firstPage);
+      }
+      if (channel === 'decisions:transcript-history') return Promise.resolve(history);
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'), undefined, ref(true));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    await store.loadMore();
+    await flushPromises();
+
+    expect(pageCursors).toEqual([undefined, { at: 1_901, id: 'first-page-1901' }]);
+    expect(store.decisions.value).toContainEqual(rootPast);
   });
 
   it('sends one trusted settlement when two card actions race in the same view', async() => {
