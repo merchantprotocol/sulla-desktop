@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../../Support/TestHomeEnv';
 
 const f = vi.hoisted(() => ({
@@ -70,6 +70,8 @@ class Probe extends BaseNode {
   resolve(state: BaseThreadState) { return this.resolveLoopProvider(state) }
 }
 
+afterEach(() => vi.restoreAllMocks());
+
 const inherited = { provider: 'codex', model: 'codex-old' };
 const current = { provider: 'claude-code', model: 'claude-current' };
 
@@ -86,11 +88,18 @@ describe('parked inherited model fallback', () => {
     vi.spyOn(modelRouter, 'checkInheritedResume').mockImplementation(candidate => provider.checkInheritedResume(candidate));
     vi.spyOn(modelRouter, 'resolve').mockImplementation((target, choice, preview) => provider.resolve(target, choice, preview));
 
-    for (const scenario of ['blocked', 'disconnected'] as const) {
+    for (const scenario of ['blocked', 'disconnected', 'removed-model', 'removed-effort'] as const) {
+      const candidate = scenario === 'removed-effort' ? { ...inherited, effort: 'high' } : inherited;
       f.available = scenario === 'blocked'
         ? [{ id: 'codex', connected: true }, { id: 'claude-code', connected: true }]
-        : [{ id: 'claude-code', connected: true }];
-      f.catalogs = { codex: [{ id: inherited.model }], 'claude-code': [{ id: current.model }] };
+        : scenario === 'disconnected' ? [{ id: 'claude-code', connected: true }]
+          : [{ id: 'codex', connected: true }, { id: 'claude-code', connected: true }];
+      f.catalogs = {
+        codex: scenario === 'removed-model' ? [{ id: 'codex-replacement' }]
+          : scenario === 'removed-effort' ? [{ id: inherited.model, efforts: [{ id: 'low' }] }]
+            : [{ id: inherited.model }],
+        'claude-code': [{ id: current.model }],
+      };
       f.settings = {
         ...recommended,
         agentsList: [{ provider: 'claude-code', class: 'frontier', enabled: true }],
@@ -103,8 +112,8 @@ describe('parked inherited model fallback', () => {
       const threadId = `thread-${scenario}`;
       const job = {
         jobId, status: 'parked', createdAt: 1, finishedAt: null, taskCount: 1, results: [],
-        tasks: [{ agentId: 'tester', threadId, generation: 1, status: 'parked', inheritedModel: inherited,
-          modelDecision: { requested: null, ran: inherited, step: 'category' } }],
+        tasks: [{ agentId: 'tester', threadId, generation: 1, status: 'parked', inheritedModel: candidate,
+          modelDecision: { requested: null, ran: candidate, step: 'category' } }],
       };
       f.jobs.set(jobId, job);
       const rehydrator = new ParkedAgentRehydrator(
@@ -123,6 +132,25 @@ describe('parked inherited model fallback', () => {
         reason: expect.stringMatching(/inherited model/i),
       });
       expect((f.jobs.get(jobId).tasks[0] as any).inheritedModel).toEqual(current);
+    }
+  });
+
+  it('keeps inherited routes when catalog or effort metadata is empty rather than authoritative', async() => {
+    // risk: a catalog outage or incomplete metadata needlessly reroutes a resumed job.
+    f.jobs.clear();
+    const provider = new ModelRouter(() => ({
+      getAvailableProviders: async() => [{ id: 'codex', connected: true }],
+      getModelsForProvider: async() => f.catalogs.codex ?? [],
+    }));
+    vi.spyOn(modelRouter, 'getEditableState').mockImplementation(() => provider.getEditableState());
+    vi.spyOn(modelRouter, 'checkInheritedResume').mockImplementation(candidate => provider.checkInheritedResume(candidate));
+    const recommended = recommendedState(['codex', 'claude-code']);
+    f.settings = { ...recommended };
+
+    for (const catalog of [[], [{ id: inherited.model }], [{ id: 'stale-model', unverified: true }]]) {
+      f.catalogs = { codex: catalog };
+      provider.invalidateLiveProviders();
+      await expect(provider.checkInheritedResume({ ...inherited, effort: 'high' })).resolves.toEqual({ ...inherited, effort: 'high' });
     }
   });
 });

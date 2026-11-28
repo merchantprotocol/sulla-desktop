@@ -29,7 +29,7 @@ export class ProductOwnerWorkflowHistory {
     if (!isWorkflowThreadId(threadId) || !isWorkflowThreadId(conversationId)) throw new Error('Invalid chat.');
     const [jobs, transcript] = await Promise.all([
       agentJobProvider.jobs.lineageForParentThread(threadId, 100, true),
-      ConversationThreadStore.loadReportMessages(conversationId),
+      ConversationThreadStore.loadReportMessagesForThread(threadId, conversationId),
     ]);
     const history = this.workflowRows(threadId, jobs);
     const included = new Set(history.map(row => row.key));

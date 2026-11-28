@@ -412,6 +412,33 @@ export async function loadReportMessagesWith(db: Queryable, idOrThreadId: string
     .map(item => ({ item, messageId: row.message_id || undefined })));
 }
 
+/** Reads report cards only when the requested header is persisted as this thread's conversation. */
+export async function loadReportMessagesForThreadWith(db: Queryable, threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
+  const result = await db.query(`
+    WITH requested_header AS (
+      SELECT h.id
+      FROM conversation_history h
+      WHERE (h.id = $2 OR h.thread_id = $2)
+        AND (h.id = $1 OR h.thread_id = $1
+          OR h.thread_state->'thread'->>'id' = $1
+          OR h.thread_state->'thread'->>'backendThreadId' = $1)
+        AND h.type = 'chat'
+      ORDER BY (h.id = $2) DESC, (h.source IS DISTINCT FROM 'thread-placeholder') DESC,
+               h.last_active_at DESC NULLS LAST
+      LIMIT 1
+    )
+    SELECT m.payload->>'id' AS message_id, m.payload#>'{result,items}' AS items
+    FROM conversation_messages m
+    JOIN requested_header h ON h.id = m.conversation_id
+    WHERE m.kind = 'proactive' AND m.deleted_at IS NULL
+      AND jsonb_typeof(m.payload#>'{result,items}') = 'array'
+    ORDER BY m.position, m.seq
+  `, [threadId, conversationId]);
+  return result.rows.flatMap(row => (row.items as AgentResultItem[])
+    .filter(item => item && typeof item.jobId === 'string' && Number.isInteger(item.taskIndex) && typeof item.report === 'string')
+    .map(item => ({ item, messageId: row.message_id || undefined })));
+}
+
 export async function loadMessagesBeforeWith(db: Queryable, idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId || !beforeMessageId) return [];
@@ -519,6 +546,10 @@ export class ConversationThreadStore {
 
   static loadReportMessages(idOrThreadId: string): Promise<SavedOutcomeReport[]> {
     return postgresClient.transaction(client => loadReportMessagesWith(client, idOrThreadId));
+  }
+
+  static loadReportMessagesForThread(threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
+    return postgresClient.transaction(client => loadReportMessagesForThreadWith(client, threadId, conversationId));
   }
 
   static loadMessagesBefore(idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {

@@ -22,7 +22,7 @@ export interface ModelCandidate { provider: string; model: string; effort?: stri
 export type EditableState = EditableRoutingState;
 
 export class InheritedModelUnavailableError extends Error {
-  constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked') {
+  constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked' | 'model-unavailable' | 'effort-unavailable') {
     super(`The parked worker’s inherited model is ${ reason }: ${ candidate.provider }/${ candidate.model }.`);
     this.name = 'InheritedModelUnavailableError';
   }
@@ -500,6 +500,17 @@ export class ModelRouter {
     const provider = live.get(candidate.provider);
     if (!provider?.connected && !provider?.connectionUnknown) throw new InheritedModelUnavailableError(candidate, 'disconnected');
     if (isPairBlocked(settings.neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, provider?.models ?? []))) throw new InheritedModelUnavailableError(candidate, 'blocked');
+    // Empty and unverified lists are not evidence that an inherited selection was
+    // removed: they can mean discovery is temporarily unavailable. Only a
+    // connected provider with validated catalog entries can disprove the old route.
+    const catalogConfirmed = provider?.connected === true && provider.models.some(model => !model.unverified);
+    if (catalogConfirmed) {
+      const advertised = provider.models.find(model => model.id === candidate.model);
+      if (!advertised) throw new InheritedModelUnavailableError(candidate, 'model-unavailable');
+      if (!advertised.unverified && candidate.effort && advertised.efforts?.length && !advertised.efforts.some(effort => effort.id === candidate.effort)) {
+        throw new InheritedModelUnavailableError(candidate, 'effort-unavailable');
+      }
+    }
     return candidate;
   }
 

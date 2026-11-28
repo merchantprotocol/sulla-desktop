@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const f = vi.hoisted(() => ({
   settings: new Map<string, unknown>(), states: new Map<string, any>(), jobs: [] as any[],
   definitions: [] as any[], validate: vi.fn(), writes: vi.fn(),
-  live: new Map<string, any>(), savedAgent: vi.fn(), resolve: vi.fn(),
+  live: new Map<string, any>(), savedAgent: vi.fn(), resolve: vi.fn(), reportMessages: vi.fn(),
   editable: { workerBindings: {} } as any,
 }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({
@@ -26,6 +26,7 @@ vi.mock('../../../database/models/ConversationThreadStore', () => ({
   ConversationThreadStore: {
     findSelectedAgent: (id: string, chatId?: string) => f.savedAgent(id, chatId),
     loadReportMessages: async() => [],
+    loadReportMessagesForThread: (...args: unknown[]) => f.reportMessages(...args),
   },
 }));
 vi.mock('../../../services/AgentDefinitionService', () => ({
@@ -70,6 +71,7 @@ beforeEach(() => {
   f.resolve.mockReset().mockResolvedValue([]);
   f.writes.mockClear();
   f.validate.mockReset().mockResolvedValue({ codex: 'existing-codex', 'claude-code': 'existing-claude' });
+  f.reportMessages.mockReset().mockResolvedValue([]);
   f.editable = { workerBindings: {} };
   f.states.set(root, { metadata: { agentId: 'account-manager' } });
   f.states.set('chat-b', { metadata: { agentId: 'account-manager' } });
@@ -451,5 +453,11 @@ describe('Product Owner chat routing', () => {
     expect(history).toContainEqual(expect.objectContaining({ jobId: 'legacy', taskIndex: 1, label: 'Recovered review' }));
     expect(history).not.toContainEqual(expect.objectContaining({ jobId: 'legacy', taskIndex: 0 }));
     await expect(productOwnerWorkflow.readChatOutcomes(root, root)).resolves.toMatchObject({ history });
+  });
+
+  it('asks the transcript store to verify both the owning thread and conversation header', async() => {
+    // risk: an unrelated persisted conversation transcript is exposed with this chat's outcomes.
+    await productOwnerWorkflow.readChatOutcomes(root, 'conversation-root');
+    expect(f.reportMessages).toHaveBeenCalledWith(root, 'conversation-root');
   });
 });
