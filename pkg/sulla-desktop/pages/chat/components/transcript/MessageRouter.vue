@@ -37,6 +37,12 @@
     <button v-if="checking && decisions.inlineReadFailed.value" type="button" @click="decisions.refreshInline">Retry loading request</button>
   </div>
   <div v-else-if="decisionId && (mainDecisionTranscript || msg.kind === 'tool_approval') && (!inboxRecord || inlineRecord) && (msg.kind === 'tool_approval' || msg.kind === 'tool_question')">
+    <DecisionRequestContext
+      v-if="descendantContextRecord"
+      :record="descendantContextRecord"
+      :task="msg.kind === 'tool_question' && TaskAsks.isTask(msg)"
+      :now="decisions.now.value"
+    />
     <ToolApproval
       v-if="msg.kind === 'tool_approval'"
       :msg="approvalMessage(msg)" :now="decisions.now.value" :blocked="blocked"
@@ -81,6 +87,7 @@
 import { computed, inject, ref } from 'vue';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import DecisionReference from './DecisionReference.vue';
+import DecisionRequestContext from '../tool/DecisionRequestContext.vue';
 import InlineReplyBody from './InlineReplyBody.vue';
 import InlineFileMessage from '../files/InlineFileMessage.vue';
 import ErrorCard       from './ErrorCard.vue';
@@ -118,6 +125,13 @@ const inlineRecord = computed(() => {
   const canInline = mainDecisionTranscript.value || props.msg.kind === 'tool_approval';
   const record = canInline && decisionId.value ? decisions.inlineRecord(decisionId.value, kind) : undefined;
   return record?.kind === kind ? record : undefined;
+});
+const descendantContextRecord = computed(() => {
+  if (!mainDecisionTranscript.value || !inlineRecord.value) return undefined;
+  const conversationId = controller.thread.value.backendThreadId ?? controller.thread.value.id;
+  const record = inlineRecord.value;
+  return record.conversationId !== conversationId && record.relatedConversationIds?.includes(conversationId) &&
+    !record.payload?.filesPublishRequestId ? record : undefined;
 });
 const checking = computed(() => !!((mainDecisionTranscript.value || props.msg.kind === 'tool_approval') && decisionId.value && decisions.checkingInline(decisionId.value)));
 const decisionCardKey = computed(() => inlineRecord.value ? 'saved' : checking.value ? 'loading' : 'original');

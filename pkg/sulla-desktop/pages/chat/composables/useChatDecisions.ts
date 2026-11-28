@@ -41,7 +41,7 @@ const KEY: InjectionKey<ChatDecisionStore> = Symbol('ChatDecisionStore');
 function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<string[]>): ChatDecisionStore {
   const decisions = ref<DecisionRecord[]>([]); const error = ref(''); const loading = ref(false); const hasMore = ref(false); const now = ref(Date.now());
   const open = ref(false); const openVersion = ref(0); const selectedId = ref<string>(); const drafts = reactive(new Map<string, DecisionDraft>());
-  let cursor: { at: number; id: string } | undefined; let generation = 0; let requestVersion = 0; let eventVersion = 0; const changedAt = new Map<string, number>(); let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let cursor: { at: number; id: string } | undefined; let generation = 0; let requestVersion = 0; let eventVersion = 0; const changedAt = new Map<string, number>(); let refreshTimer: ReturnType<typeof setTimeout> | undefined; let refreshRequested = false;
   function put(record: DecisionRecord, readAt?: number): void {
     if (readAt !== undefined && (changedAt.get(record.id) ?? 0) > readAt) return;
     if (readAt === undefined) changedAt.set(record.id, ++eventVersion);
@@ -138,6 +138,20 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
     }
     return draft;
   }
+  function scheduleRequestedRefresh(): void {
+    if (!refreshRequested || loading.value) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
+      if (!refreshRequested || loading.value) return;
+      refreshRequested = false;
+      void read(false);
+    }, 150);
+  }
+  function requestRefresh(): void {
+    refreshRequested = true;
+    scheduleRequestedRefresh();
+  }
   async function run(record: DecisionRecord, operation: () => Promise<void>): Promise<void> {
     const current = inlineRecords.value.get(record.id) ?? record;
     if (inFlight.has(record.id) || unverified.has(record.id) || !DecisionAttention.active(current, now.value)) throw new Error('This request is no longer available or is already being saved.');
@@ -159,6 +173,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
   async function read(more: boolean, attempt = 0, revalidate = false): Promise<void> {
     clearTimeout(reconnectTimer);
     const owner = threadId.value; if (!owner || (more && loading.value)) return;
+    if (!more) { refreshRequested = false; clearTimeout(refreshTimer); refreshTimer = undefined; }
     const version = generation; const request = ++requestVersion; const events = eventVersion; loading.value = true; error.value = '';
     try {
       const records = await ipcRenderer.invoke('decisions:conversation', owner, more ? cursor : undefined) as DecisionRecord[];
@@ -184,7 +199,12 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       } else {
         error.value = transient ? 'Questions are temporarily unavailable. Saved answers are kept. Please retry.' : message;
       }
-    } finally { if (version === generation && request === requestVersion) loading.value = false; }
+    } finally {
+      if (version === generation && request === requestVersion) {
+        loading.value = false;
+        scheduleRequestedRefresh();
+      }
+    }
   }
   const refresh = () => {
     // Keep a history-only action disabled from the start of recovery, not just once its exact read starts.
@@ -198,10 +218,10 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       unverified.delete(record.id);
     }
     // A newly delegated thread may not be present in the currently loaded records.
-    clearTimeout(refreshTimer); refreshTimer = setTimeout(() => { if (!loading.value) void read(false); }, 150);
+    requestRefresh();
   }
   watch(threadId, () => {
-    generation++; clearTimeout(reconnectTimer);
+    generation++; clearTimeout(reconnectTimer); clearTimeout(refreshTimer); refreshTimer = undefined; refreshRequested = false;
     decisions.value = []; cursor = undefined; hasMore.value = false; open.value = false; selectedId.value = undefined;
     history.clear(); checked.clear(); checking.clear(); unverified.clear(); changedAt.clear(); inFlight.clear(); actionErrors.clear();
     firstPageLoaded.value = false; inlineReadFailed.value = false;
@@ -212,7 +232,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
   const clock = setInterval(() => { now.value = Date.now() }, 1000);
   const focus = () => { void refresh(); };
   onMounted(() => window.addEventListener('focus', focus));
-  onBeforeUnmount(() => { generation++; clearTimeout(reconnectTimer); clearInterval(clock); clearTimeout(refreshTimer); ipcRenderer.removeListener('decisions:changed', onChanged); window.removeEventListener('focus', focus) });
+  onBeforeUnmount(() => { generation++; refreshRequested = false; clearTimeout(reconnectTimer); clearInterval(clock); clearTimeout(refreshTimer); ipcRenderer.removeListener('decisions:changed', onChanged); window.removeEventListener('focus', focus) });
   return {
     selectedId,
     inlineRecord(id, kind) {
