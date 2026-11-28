@@ -29,19 +29,12 @@ import { BaseTool } from '../tools/base';
 import { toolRegistry } from '../tools/registry';
 import { stripProtocolTags } from '../utils/stripProtocolTags';
 
-import Logging from '@pkg/utils/logging';
-
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
+import { ToolStepRecorder, type ToolStepProvider, type ToolStepSource, type ToolStepTimingSink } from '../services/ToolStepRecorder';
 import type { NodeRunContext } from '../nodes/BaseNode';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ToolResult } from '../types';
-
-// Dedicated perf-timing log (perf.log). Times every IN-PROCESS tool.invoke —
-// this is the path the qwen subconscious recall/observation agents run through
-// (their file_search/search_conversations/read_file don't go through the
-// claude CLI), so this is where the "recall hang" is actually measured.
-const perf = Logging.perf;
 
 // ============================================================================
 // Constants
@@ -96,6 +89,7 @@ export class ToolExecutor {
   constructor(
     private readonly ctx: ToolExecutorContext,
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly clock: { now(): number } = { now: () => Date.now() },
   ) {}
 
   // --------------------------------------------------------------------------
@@ -243,26 +237,12 @@ export class ToolExecutor {
             };
           }
 
-          const invokeStart = Date.now();
           // A long tool (a build, a wait) is the agent working, not a silent agent.
           const toolActivity = new TurnToolActivity(state.metadata);
           toolActivity.started(toolRunId, toolName);
           const result = await Promise.resolve()
             .then(() => tool.invoke(args, state))
             .finally(() => toolActivity.finished(toolRunId));
-          const invokeMs = Date.now() - invokeStart;
-          // Perf: how long this in-process tool actually took to run. node=
-          // tells subconscious recall (SubconsciousAgentNode) apart from the
-          // primary agent. argHint surfaces the query/path so a slow file_search
-          // is identifiable. Compare the sum of these against [SubconsciousTiming]
-          // totalMs — if tools dominate, it's the search; if not, it's the model.
-          let argHint = '';
-          try {
-            const a = args as any;
-            const raw = a?.query ?? a?.pattern ?? a?.path ?? a?.file_path ?? a?.slug ?? '';
-            argHint = String(raw).slice(0, 80);
-          } catch { /* best-effort */ }
-          perf.log(`[InProcToolTiming] node=${ this.ctx.nodeName } tool=${ toolName } ms=${ invokeMs } success=${ result?.success === true } arg="${ argHint }"`);
           // Long-running tools (scrape, LLM-heavy sub-calls) can take a
           // while — bump activity on return so the watchdog doesn't
           // mistake legitimate tool wait for an idle agent.
@@ -431,17 +411,8 @@ export class ToolExecutor {
     for (const entry of launched) {
       const { toolRunId, toolName, args } = entry;
       const settled = await entry.outcome;
-      const invokeMs = Date.now() - entry.started;
-
       if (settled.result !== undefined) {
         const result = settled.result;
-        let argHint = '';
-        try {
-          const a = args as any;
-          const raw = a?.query ?? a?.pattern ?? a?.path ?? a?.file_path ?? a?.slug ?? '';
-          argHint = String(raw).slice(0, 80);
-        } catch { /* best-effort */ }
-        perf.log(`[InProcToolTiming] node=${ this.ctx.nodeName } tool=${ toolName } ms=${ invokeMs } success=${ result?.success === true } parallel=true arg="${ argHint }"`);
         state.metadata.lastActivityMs = Date.now();
         RunActivity.touch(state.metadata);
 
@@ -605,6 +576,13 @@ export class ToolExecutor {
     args: unknown,
     kind?: string,
   ): Promise<boolean> {
+    const recorder = this.toolStepRecorderFor(state);
+    if (recorder) {
+      const provider = this.toolStepProvider(state);
+      const source = this.toolStepSource(provider, toolName, kind);
+      const started = recorder.startToolStep({ toolRunId, toolName, args, source });
+      if (!started) return recorder.hasOpenToolStep(toolRunId) || recorder.hasCompletedToolStep(toolRunId);
+    }
     RunActivity.recordActionForMetadata(state.metadata, 'tool_start', toolName, toolRunId);
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;
     const sent = await this.dispatchToWebSocket(connectionId, {
@@ -691,6 +669,9 @@ export class ToolExecutor {
     result?: any,
     payloadThreadId?: string,
   ): Promise<boolean> {
+    const recorder = this.toolStepRecorderFor(state);
+    if (recorder?.hasCompletedToolStep(toolRunId)) return true;
+    if (recorder?.hasOpenToolStep(toolRunId)) recorder.finishToolStep(toolRunId, success);
     RunActivity.recordActionForMetadata(state.metadata, 'tool_end', 'tool', toolRunId);
     (state.metadata as any).lastAgentActivityAt = Date.now();
     RunActivity.touch(state.metadata);
@@ -752,6 +733,46 @@ export class ToolExecutor {
     }
 
     return sent;
+  }
+
+  private toolStepRecorderFor(state: BaseThreadState): ToolStepRecorder | null {
+    const metadata = state.metadata as any;
+    const timing = ((state as any).__turnTiming ?? metadata.turnTiming) as ToolStepTimingSink | undefined;
+    const runId = typeof (timing as any)?.runId === 'string'
+      ? (timing as any).runId as string
+      : typeof metadata.runId === 'string' ? metadata.runId : undefined;
+    if (!runId) return null;
+    const provider = this.toolStepProvider(state);
+    if (metadata.toolStepRecorder instanceof ToolStepRecorder &&
+      metadata.toolStepRecorder.runId === runId && metadata.toolStepRecorder.provider === provider) return metadata.toolStepRecorder;
+
+    const recorder = new ToolStepRecorder({
+      runId,
+      provider,
+      clock: this.clock,
+      timing,
+      signal: metadata.options?.abort?.signal,
+    });
+    metadata.toolStepRecorder = recorder;
+    return recorder;
+  }
+
+  private toolStepProvider(state: BaseThreadState): ToolStepProvider {
+    const metadata = state.metadata as any;
+    const value = String(metadata.toolStepProvider ?? metadata.resolvedModelStatus?.provider ?? metadata.provider ?? '').toLowerCase();
+    if (value.includes('codex')) return 'codex';
+    if (value.includes('claude')) return 'claude';
+    if (value.includes('api') || value.includes('openai') || value.includes('anthropic')) return 'api';
+    return 'native';
+  }
+
+  private toolStepSource(provider: ToolStepProvider, toolName: string, kind?: string): ToolStepSource {
+    if (kind === 'provider') {
+      if (toolName.startsWith('mcp__') || toolName.includes('/')) return 'mcp';
+      if (provider === 'claude') return 'claude_cli';
+      if (provider === 'codex') return 'codex_cli';
+    }
+    return toolName.startsWith('mcp__') ? 'mcp' : 'native';
   }
 
   // --------------------------------------------------------------------------
