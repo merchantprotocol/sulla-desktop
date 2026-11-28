@@ -307,9 +307,14 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
         message.kind === 'streaming' && message.channelId === agentId && message.threadId === msgThreadId &&
         message.replyStreamId === replyStreamId) : undefined;
       if (closing) closing.agentReporting = agentReporting;
+      // Each segment has its own id; the final sentinel names the earlier
+      // segments of the same provider call so they get the reported model too.
+      const priorIds = Array.isArray(data.priorReplyStreamIds)
+        ? data.priorReplyStreamIds.filter((id: unknown): id is string => typeof id === 'string' && !!id) : [];
+      const replyIds = new Set<string>([replyStreamId, ...priorIds]);
       for (const message of ctx.messages) {
         if (message.kind !== 'streaming' || message.channelId !== agentId || message.threadId !== msgThreadId ||
-          message.replyStreamId !== replyStreamId) continue;
+          !message.replyStreamId || !replyIds.has(message.replyStreamId)) continue;
         (message as ChatMessage & { _completed?: boolean })._completed = true;
         if (reportedModel) message.replyAttribution = { ...message.replyAttribution, model: reportedModel };
       }
@@ -653,6 +658,13 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     if (existingIdx !== -1) {
       ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      // Text resumed in the same bubble after thinking: that thinking is over.
+      for (let i = existingIdx + 1; i < ctx.messages.length; i++) {
+        const m = ctx.messages[i];
+        if (m.kind === 'thinking' && m.role === 'assistant' && m.threadId === msgThreadId && !(m as any)._completed) {
+          (ctx.messages[i] as any)._completed = true;
+        }
+      }
       return;
     }
 
