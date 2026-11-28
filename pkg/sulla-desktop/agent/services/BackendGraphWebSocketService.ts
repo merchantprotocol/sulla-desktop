@@ -634,7 +634,9 @@ export class BackendGraphWebSocketService {
     // Never resolve a bare agent name here: that can pick the human's current chat.
     const target: AgentInboxTarget = { channel: localAgentId, threadId: localThreadId, agentId: localAgentId };
     const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
-    const messageId = `${ stop ? 'cloud-a2a-stop' : 'cloud-a2a' }:${ cloudMessageId }`;
+    const messageId = stop
+      ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
+      : `cloud-a2a:${ cloudMessageId }`;
     const inboxEnvelope = stop
       ? {
         from: 'remote-a2a-system',
@@ -668,7 +670,7 @@ export class BackendGraphWebSocketService {
   async surfaceRemoteA2aSkipNotice(notice: RemoteA2aSkipNotice): Promise<void> {
     const value = this.validateRemoteA2aSkipNotice(notice);
     const target: AgentInboxTarget = { channel: value.localAgentId, threadId: value.localThreadId, agentId: value.localAgentId };
-    const messageId = `cloud-a2a-skip:${ value.cloudMessageId }`;
+    const messageId = `cloud-a2a-skip:${ encodeURIComponent(value.serverId) }:${ encodeURIComponent(value.channelId) }:${ encodeURIComponent(value.cloudMessageId) }:${ encodeURIComponent(value.localAgentId) }`;
     await this.agentInbox.receive({
       target,
       envelope: {
@@ -676,7 +678,7 @@ export class BackendGraphWebSocketService {
         kind: 'peer',
         senderLabel: 'A2A delivery',
         body: `Remote A2A message at Cloud sequence ${ value.seq } was skipped so later messages could continue. Reason: ${ value.reason }`,
-        ids: { messageId },
+        ids: { messageId, remoteA2aSkip: value },
       },
     }, { returnAfterDurableEnqueue: true });
   }
@@ -810,9 +812,9 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
-    if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop)) {
+    if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip)) {
       for (const entry of entries) {
-        const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop;
+        const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip;
         const receipt = remote
           ? await this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true)
           : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
@@ -837,6 +839,7 @@ export class BackendGraphWebSocketService {
       inboxMessageIds: [inboxMessageId],
       ...(entry.envelope.ids.remoteA2a ? { remoteA2a: entry.envelope.ids.remoteA2a } : {}),
       ...(entry.envelope.ids.remoteA2aStop ? { remoteA2aStop: entry.envelope.ids.remoteA2aStop } : {}),
+      ...(entry.envelope.ids.remoteA2aSkip ? { remoteA2aSkip: entry.envelope.ids.remoteA2aSkip } : {}),
     };
     const content = this.agentInbox.render([entry]);
     if (activeThreadRun && threadId) {

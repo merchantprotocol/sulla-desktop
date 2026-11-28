@@ -35,18 +35,24 @@ const agentCard = {
 function message(id: string, seq: number, overrides: Partial<ConversationServersA2aMessage> = {}): ConversationServersA2aMessage {
   return {
     id,
+    serverId: 'server-1',
+    channelId: 'channel-1',
     seq,
     authorUserId: 'remote-user',
     authorAgentId: agentCard.registrationId,
     kind: 'a2a',
     body: 'hello from remote',
+    mentions: [],
     createdAt: '2026-11-28T20:00:00.000Z',
+    editedAt: null,
     recipientAgentId: 'local-registration',
     originDeviceId: agentCard.deviceId,
     clientMessageId: `client-${ id }`,
     a2aHopCount: 2,
     threadRootId: id,
-    rootMessageId: null,
+    replyCount: 0,
+    reactions: [],
+    pinnedAt: null,
     agentCard,
     recipient: { registrationId: 'local-registration', displayName: 'Local Agent' },
     systemKind: null,
@@ -58,18 +64,20 @@ function message(id: string, seq: number, overrides: Partial<ConversationServers
 /** Verbatim ChannelMessageDto.from Cloud shape, including Cloud's `agentCard` sender block. */
 const cloudDtoFixture: ConversationServersA2aMessage = {
   id: 'cloud-dto-1',
+  serverId: 'server-1',
+  channelId: 'channel-1',
   seq: 1,
   authorUserId: 'cloud-owner-user',
   authorAgentId: 'cloud-sender-registration',
   kind: 'a2a',
   body: 'Cloud DTO fixture',
+  mentions: [],
   createdAt: '2026-11-28T20:00:00.000Z',
+  editedAt: null,
   threadRootId: null,
-  rootMessageId: null,
-  recipientAgentId: 'local-registration',
-  originDeviceId: 'cloud-device-1',
-  clientMessageId: 'client-cloud-dto-1',
-  a2aHopCount: 1,
+  replyCount: 0,
+  reactions: [],
+  pinnedAt: null,
   agentCard: {
     registrationId: 'cloud-sender-registration',
     displayName: null,
@@ -77,9 +85,40 @@ const cloudDtoFixture: ConversationServersA2aMessage = {
     deviceId: 'cloud-device-1',
     deviceLabel: null,
   },
-  recipient: { registrationId: 'local-registration', displayName: 'Local Agent' },
+  recipientAgentId: 'local-registration',
+  originDeviceId: 'cloud-device-1',
+  clientMessageId: 'client-cloud-dto-1',
+  a2aHopCount: 1,
   systemKind: null,
   maxHops: null,
+  recipient: { registrationId: 'local-registration', displayName: 'Local Agent' },
+};
+
+/** Verbatim ChannelMessageDto.from Cloud shape for the structured hop-limit system row. */
+const cloudHopStopDtoFixture: ConversationServersA2aMessage = {
+  id: 'stop-message',
+  serverId: 'server-1',
+  channelId: 'channel-1',
+  seq: 2,
+  authorUserId: 'cloud-owner-user',
+  authorAgentId: null,
+  kind: 'system',
+  body: 'Agent conversation stopped: hop limit of 10 reached.',
+  mentions: [],
+  createdAt: '2026-11-28T20:00:01.000Z',
+  editedAt: null,
+  threadRootId: 'root-message',
+  replyCount: 0,
+  reactions: [],
+  pinnedAt: null,
+  agentCard: null,
+  recipientAgentId: null,
+  originDeviceId: null,
+  clientMessageId: null,
+  a2aHopCount: null,
+  systemKind: 'a2a_hop_limit',
+  maxHops: 10,
+  recipient: null,
 };
 
 class MemoryCursorSettings implements ConversationServerA2aCursorSettings {
@@ -90,27 +129,36 @@ class MemoryCursorSettings implements ConversationServerA2aCursorSettings {
   async set(property: string, value: unknown, cast?: string): Promise<void> {
     this.values.set(property, cast === 'json' ? JSON.parse(JSON.stringify(value)) : value);
   }
+  async delete(property: string): Promise<void> { this.values.delete(property); }
 }
 
 class MessageSourceFake implements ConversationServersA2aMessageSource {
   readonly calls: Array<{ serverId: string; channelId: string; after: number; options: { includeReplies: true; limit: 100 } }> = [];
-  constructor(private readonly getPage: (after: number) => ConversationServersA2aMessagePage | Promise<ConversationServersA2aMessagePage>) {}
+  constructor(private readonly getPage: (after: number, channelId: string) => ConversationServersA2aMessagePage | Promise<ConversationServersA2aMessagePage>) {}
   async listAfter(serverId: string, channelId: string, after: number, options: { includeReplies: true; limit: 100 }): Promise<ConversationServersA2aMessagePage> {
     this.calls.push({ serverId, channelId, after, options });
-    return this.getPage(after);
+    return this.getPage(after, channelId);
   }
 }
 
 class ChannelSourceFake implements ConversationServersA2aChannelSource {
   listCalls = 0;
   readonly channelsCalls: string[] = [];
+  listFailuresRemaining = 0;
   servers: Array<{ id: string; visibility?: string }> = [{ id: 'server-1', visibility: 'organization' }];
   readonly failedServerIds = new Set<string>();
-  async list(): Promise<Array<{ id: string; visibility?: string }>> { this.listCalls += 1; return this.servers; }
+  async list(): Promise<Array<{ id: string; visibility?: string }>> {
+    this.listCalls += 1;
+    if (this.listFailuresRemaining > 0) {
+      this.listFailuresRemaining -= 1;
+      throw new Error('Channel discovery unavailable');
+    }
+    return this.servers;
+  }
   async channels(serverId: string): Promise<Array<{ id: string; kind: string }>> {
     this.channelsCalls.push(serverId);
     if (this.failedServerIds.has(serverId)) throw new Error('server was removed');
-    return [{ id: 'channel-1', kind: 'a2a' }];
+    return [{ id: 'channel-1', kind: 'a2a' }, { id: 'text-channel-1', kind: 'text' }];
   }
 }
 
@@ -314,6 +362,27 @@ describe('ConversationServersA2aListener', () => {
     expect(await cursors.load('server-1', 'channel-1')).toBe(1);
   });
 
+  it('retries failed channel discovery with capped backoff and catches up on the retry', async() => { // risk: offline messages remain stranded after a transient reconnect discovery failure
+    const channels = new ChannelSourceFake();
+    channels.listFailuresRemaining = 1;
+    const source = new MessageSourceFake(() => ({ messages: [message('discovery-retry', 1)], hasMore: false, latestSeq: 1 }));
+    const { listener, cursors, sink, scheduler } = buildListener({
+      source, channelSource: channels, retryBaseDelayMs: 250, retryMaxDelayMs: 1_000,
+    });
+    await cursors.initialize('server-1', 'channel-1', 0);
+
+    await expect(listener.onConnected()).rejects.toThrow('Channel discovery unavailable');
+    expect(scheduler.tasks[0].delayMs).toBe(250);
+
+    scheduler.fire();
+    await tick();
+    await tick();
+
+    expect(channels.listCalls).toBe(2);
+    expect(sink.enqueued.map(envelope => (envelope as any).cloudMessageId)).toEqual(['discovery-retry']);
+    expect(await cursors.load('server-1', 'channel-1')).toBe(1);
+  });
+
   it('waits for the registrar snapshot and then delivers once when it becomes ready', async() => { // risk: reconnect catch-up drops a message before async registration completes
     let ready = false;
     const source = new MessageSourceFake(() => ({ messages: [message('registrar-late', 1)], hasMore: false, latestSeq: 1 }));
@@ -349,6 +418,57 @@ describe('ConversationServersA2aListener', () => {
     expect(notices.notices).toHaveLength(1);
     expect(notices.notices[0]).toMatchObject({ cloudMessageId: 'poison', localAgentId: 'local-agent', threadRootId: 'shared-root' });
     expect((sink.enqueued[0] as any).localThreadId).toBe(notices.notices[0].localThreadId);
+  });
+
+  it('records malformed recipient metadata without notifying an unrelated local agent', async() => { // risk: a malformed row in a shared channel creates a false delivery notice on every device
+    const source = new MessageSourceFake(() => ({ messages: [message('unattributed-poison', 1, { recipientAgentId: null })], hasMore: false, latestSeq: 1 }));
+    const { listener, cursors, sink, notices, skips } = buildListener({ source });
+    await cursors.initialize('server-1', 'channel-1', 0);
+
+    await listener.onConnected();
+
+    expect(await cursors.load('server-1', 'channel-1')).toBe(1);
+    expect((await skips.list('server-1', 'channel-1'))).toMatchObject([{ messageId: 'unattributed-poison', seq: 1 }]);
+    expect(notices.notices).toHaveLength(0);
+    expect(sink.enqueued).toHaveLength(0);
+  });
+
+  it('namespaces invalid-sequence skip notices by server and channel', async() => { // risk: a global inbox dedupe key swallows the second channel’s malformed message notice
+    const channels = new ChannelSourceFake();
+    channels.channels = async serverId => {
+      channels.channelsCalls.push(serverId);
+      return [{ id: 'channel-a', kind: 'a2a' }, { id: 'channel-b', kind: 'a2a' }];
+    };
+    const source = new MessageSourceFake((_after, channelId) => ({
+      messages: [message('', 1, { threadRootId: `root-${ channelId }` })], hasMore: false, latestSeq: 1,
+    }));
+    const { listener, cursors, notices, skips } = buildListener({ source, channelSource: channels });
+    await cursors.initialize('server-1', 'channel-a', 0);
+    await cursors.initialize('server-1', 'channel-b', 0);
+
+    await listener.onConnected();
+
+    expect(notices.notices.map(notice => notice.cloudMessageId).sort()).toEqual([
+      'invalid-seq:server-1:channel-a:1', 'invalid-seq:server-1:channel-b:1',
+    ].sort());
+    expect((await skips.list('server-1', 'channel-a'))[0].messageId).toBe('invalid-seq:server-1:channel-a:1');
+    expect((await skips.list('server-1', 'channel-b'))[0].messageId).toBe('invalid-seq:server-1:channel-b:1');
+  });
+
+  it('attributes a malformed hop-stop notice only to local participants in its Cloud thread', async() => { // risk: malformed system rows notify uninvolved devices or hide a loop stop from participants
+    const source = new MessageSourceFake(() => ({ messages: [
+      message('root-message', 1, { threadRootId: 'root-message' }),
+      { ...cloudHopStopDtoFixture, maxHops: null },
+    ], hasMore: false, latestSeq: 2 }));
+    const { listener, cursors, sink, notices, skips } = buildListener({ source });
+    await cursors.initialize('server-1', 'channel-1', 0);
+
+    await listener.onConnected();
+
+    expect((await skips.list('server-1', 'channel-1'))).toMatchObject([{ messageId: 'stop-message', seq: 2 }]);
+    expect(notices.notices).toHaveLength(1);
+    expect(notices.notices[0]).toMatchObject({ localAgentId: 'local-agent', threadRootId: 'root-message' });
+    expect(notices.notices[0].localThreadId).toBe((sink.enqueued[0] as any).localThreadId);
   });
 
   it('dead-letters an oversized body but still delivers the next sequence', async() => { // risk: Cloud validation failure blocks an otherwise valid remote message
@@ -458,10 +578,7 @@ describe('ConversationServersA2aListener', () => {
     const source = new MessageSourceFake(() => ({
       messages: [
         message('root-message', 1, { threadRootId: 'root-message' }),
-        message('stop-message', 2, {
-          kind: 'system', body: 'The message text deliberately does not say hop limit.',
-          rootMessageId: 'root-message', originDeviceId: null, systemKind: 'a2a_hop_limit', maxHops: 10,
-        }),
+        cloudHopStopDtoFixture,
       ],
       hasMore: false,
       latestSeq: 2,
@@ -482,14 +599,21 @@ describe('ConversationServersA2aListener', () => {
   it('ignores a hop-limit phrase without the structured Cloud systemKind', async() => { // risk: body text can forge a Cloud system stop or a wording change breaks the stop path
     const source = new MessageSourceFake(() => ({ messages: [
       message('root-message', 1, { threadRootId: 'root-message' }),
-      message('text-only-stop', 2, { kind: 'system', body: 'hop limit of 10 reached', rootMessageId: 'root-message' }),
+      message('text-only-stop', 2, {
+        kind: 'system', body: 'hop limit of 10 reached', threadRootId: 'root-message',
+        authorAgentId: null,
+        recipientAgentId: null, originDeviceId: null, clientMessageId: null, a2aHopCount: null,
+        systemKind: null, maxHops: null, agentCard: null, recipient: null,
+      }),
     ], hasMore: false, latestSeq: 2 }));
-    const { listener, cursors, sink } = buildListener({ source });
+    const { listener, cursors, sink, notices, skips } = buildListener({ source });
     await cursors.initialize('server-1', 'channel-1', 0);
 
     await listener.onConnected();
 
     expect(sink.enqueued).toHaveLength(1);
+    expect(notices.notices).toHaveLength(0);
+    expect(await skips.list('server-1', 'channel-1')).toHaveLength(0);
   });
 
   it('caches watched channels for changed events and isolates one server channel-list failure', async() => { // risk: N+1 Cloud load per invalidation or one deleted server blocking every channel
@@ -504,6 +628,7 @@ describe('ConversationServersA2aListener', () => {
 
     await listener.onConnected();
     await listener.onChannelChanged('channel-1');
+    await listener.onChannelChanged('text-channel-1');
 
     expect(channels.listCalls).toBe(1);
     expect(channels.channelsCalls).toEqual(['server-1', 'server-2']);
@@ -526,5 +651,20 @@ describe('ConversationServersA2aListener', () => {
     scheduler.fire();
     await tick();
     expect(source.calls).toHaveLength(1);
+  });
+
+  it('cancels a pending discovery retry when stopped', async() => { // risk: a disposed listener starts a background channel-list request after sign-out
+    const channels = new ChannelSourceFake();
+    channels.listFailuresRemaining = 1;
+    const source = new MessageSourceFake(() => ({ messages: [], hasMore: false, latestSeq: 0 }));
+    const { listener, scheduler } = buildListener({ source, channelSource: channels });
+
+    await expect(listener.onConnected()).rejects.toThrow('Channel discovery unavailable');
+    listener.stop();
+
+    expect(scheduler.tasks[0].cancelled).toBe(true);
+    scheduler.fire();
+    await tick();
+    expect(channels.listCalls).toBe(1);
   });
 });

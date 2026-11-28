@@ -20,6 +20,11 @@ class MemoryCursorSettings implements ConversationServerA2aCursorSettings {
     if (cast === 'json') this.values.set(property, JSON.parse(JSON.stringify(value)));
     else this.values.set(property, value);
   }
+  async delete(property: string): Promise<void> { this.values.delete(property); }
+  async getByPattern(pattern: string): Promise<Record<string, unknown>> {
+    const prefix = pattern.split('*')[0];
+    return Object.fromEntries([...this.values.entries()].filter(([key]) => key.startsWith(prefix)));
+  }
 }
 
 describe('durable A2A repositories', () => {
@@ -60,18 +65,35 @@ describe('durable A2A repositories', () => {
       { messageId: 'poison-2', seq: 5, reason: 'invalid body', recordedAt: '2026-11-28T20:00:01.000Z' },
       { messageId: 'poison-3', seq: 6, reason: 'oversized metadata', recordedAt: '2026-11-28T20:00:02.000Z' },
     ]);
-    expect([...settings.values.keys()].filter(key => key.includes('channel-a'))).toHaveLength(4);
+    expect([...settings.values.keys()].filter(key => key.includes('channel-a'))).toHaveLength(5);
   });
 
-  it('keeps one local thread id per agent/root even if later binding attempts provide another chat', async() => { // risk: Cloud replies scatter across chats or enter the human's active thread
+  it('keeps a separate local thread id per agent/root even if later binding attempts provide another chat', async() => { // risk: Cloud replies scatter across chats or enter the human's active thread
     const settings = new MemoryCursorSettings();
     let nextId = 0;
     const threads = new ConversationServerA2aThreadLedgerRepository(settings, () => `remote-thread-${ ++nextId }`);
 
     await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'cloud-root', 'agent-a')).resolves.toBe('remote-thread-1');
     await expect(threads.bindLocalThreadId('server-1', 'channel-1', 'cloud-root', 'agent-a', 'human-current-chat')).resolves.toBe('remote-thread-1');
-    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'cloud-root', 'agent-b')).resolves.toBe('remote-thread-1');
+    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'cloud-root', 'agent-b')).resolves.toBe('remote-thread-2');
     await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'another-root', 'agent-b')).resolves.toBe('remote-thread-3');
+  });
+
+  it('prunes the least-recently-used Cloud thread roots within each channel bound', async() => { // risk: unbounded A2A conversation metadata growth over time
+    const settings = new MemoryCursorSettings();
+    const legacyRootKey = 'conversationServersA2aThread:server-1:channel-1:legacy-root';
+    await settings.set(legacyRootKey, { participants: [], localThreadIds: { 'agent-a': 'legacy-thread' } }, 'json');
+    let nextId = 0;
+    const threads = new ConversationServerA2aThreadLedgerRepository(settings, () => `bounded-thread-${ ++nextId }`, 2);
+
+    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-a', 'agent-a')).resolves.toBe('bounded-thread-1');
+    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-b', 'agent-a')).resolves.toBe('bounded-thread-2');
+    expect(settings.values.has(legacyRootKey)).toBe(false);
+    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-a', 'agent-a')).resolves.toBe('bounded-thread-1');
+    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-c', 'agent-a')).resolves.toBe('bounded-thread-3');
+
+    expect(await threads.localThreadParticipants('server-1', 'channel-1', 'root-b')).toEqual([]);
+    await expect(threads.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-b', 'agent-a')).resolves.toBe('bounded-thread-4');
   });
 
   it('serializes concurrent thread creation and returns the same durable local thread id', async() => { // risk: a sender echo and catch-up race creates two chat threads for one Cloud conversation

@@ -8,6 +8,8 @@ import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 export interface ConversationServerA2aCursorSettings {
   get(property: string, defaultValue?: unknown): Promise<unknown>;
   set(property: string, value: unknown, cast?: string): Promise<void>;
+  delete(property: string): Promise<void>;
+  getByPattern?(pattern: string): Promise<Record<string, unknown>>;
 }
 
 export interface ConversationServerA2aThreadParticipant {
@@ -30,6 +32,7 @@ const THREAD_PREFIX = 'conversationServersA2aThread';
 const SKIP_PREFIX = 'conversationServersA2aSkipped';
 const DEFAULT_MAX_PROCESSED_IDS = 2048;
 const DEFAULT_MAX_SKIPPED_MESSAGES = 256;
+const DEFAULT_MAX_THREAD_ROOTS_PER_CHANNEL = 512;
 
 /** Persists only the highest durably handled Cloud sequence for each channel. */
 export class ConversationServerA2aCursorRepository {
@@ -112,26 +115,28 @@ interface ConversationServerA2aThreadState {
   localThreadIds: Record<string, string>;
 }
 
-/** Persists one local thread per Cloud root/local agent and its participating registrations. */
+/** Persists one local thread per Cloud root/local agent with a bounded per-channel LRU. */
 export class ConversationServerA2aThreadLedgerRepository {
   private readonly writeQueues = new Map<string, Promise<void>>();
 
   constructor(
     private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel,
     private readonly createThreadId: () => string = randomUUID,
+    private readonly maxThreadRootsPerChannel = DEFAULT_MAX_THREAD_ROOTS_PER_CHANNEL,
   ) {}
 
   async getOrCreateLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string> {
     this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
-    const key = this.key(serverId, channelId, threadRootId);
-    return this.withLock(key, async() => {
+    return this.withLock(this.channelLockKey(serverId, channelId), async() => {
       const state = await this.load(serverId, channelId, threadRootId);
       const existing = state.localThreadIds[localAgentId];
-      if (existing) return existing;
-      const localThreadId = this.createThreadId();
+      const localThreadId = existing ?? this.createThreadId();
       if (!localThreadId) throw new Error('A2A local thread id generator returned an empty id');
-      state.localThreadIds[localAgentId] = localThreadId;
-      await this.write(serverId, channelId, threadRootId, state);
+      if (!existing) {
+        state.localThreadIds[localAgentId] = localThreadId;
+        await this.write(serverId, channelId, threadRootId, state);
+      }
+      await this.touchRoot(serverId, channelId, threadRootId);
       return localThreadId;
     });
   }
@@ -140,13 +145,16 @@ export class ConversationServerA2aThreadLedgerRepository {
   async bindLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string, localThreadId: string): Promise<string> {
     this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
     if (!localThreadId) throw new Error('A2A local thread id is required');
-    const key = this.key(serverId, channelId, threadRootId);
-    return this.withLock(key, async() => {
+    return this.withLock(this.channelLockKey(serverId, channelId), async() => {
       const state = await this.load(serverId, channelId, threadRootId);
       const existing = state.localThreadIds[localAgentId];
-      if (existing) return existing;
+      if (existing) {
+        await this.touchRoot(serverId, channelId, threadRootId);
+        return existing;
+      }
       state.localThreadIds[localAgentId] = localThreadId;
       await this.write(serverId, channelId, threadRootId, state);
+      await this.touchRoot(serverId, channelId, threadRootId);
       return localThreadId;
     });
   }
@@ -160,8 +168,7 @@ export class ConversationServerA2aThreadLedgerRepository {
     if (!participant.registrationId || !participant.localThreadId) {
       throw new Error('A2A thread participation requires a registration and local thread id');
     }
-    const key = this.key(serverId, channelId, participant.threadRootId);
-    await this.withLock(key, async() => {
+    await this.withLock(this.channelLockKey(serverId, channelId), async() => {
       const state = await this.load(serverId, channelId, participant.threadRootId);
       const existingThreadId = state.localThreadIds[participant.localAgentId];
       if (existingThreadId && existingThreadId !== participant.localThreadId) {
@@ -171,12 +178,16 @@ export class ConversationServerA2aThreadLedgerRepository {
       const participants = state.participants.filter(item => item.registrationId !== participant.registrationId || item.localAgentId !== participant.localAgentId);
       participants.push({ ...participant });
       await this.write(serverId, channelId, participant.threadRootId, { ...state, participants });
+      await this.touchRoot(serverId, channelId, participant.threadRootId);
     });
   }
 
   async localThreadParticipants(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServerA2aThreadParticipant[]> {
-    const key = this.key(serverId, channelId, threadRootId);
-    return this.withLock(key, async() => (await this.load(serverId, channelId, threadRootId)).participants.map(item => ({ ...item })));
+    return this.withLock(this.channelLockKey(serverId, channelId), async() => {
+      const state = await this.load(serverId, channelId, threadRootId);
+      if (state.participants.length || Object.keys(state.localThreadIds).length) await this.touchRoot(serverId, channelId, threadRootId);
+      return state.participants.map(item => ({ ...item }));
+    });
   }
 
   private async load(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServerA2aThreadState> {
@@ -204,6 +215,47 @@ export class ConversationServerA2aThreadLedgerRepository {
     await this.settings.set(this.key(serverId, channelId, threadRootId), state, 'json');
   }
 
+  private async touchRoot(serverId: string, channelId: string, threadRootId: string): Promise<void> {
+    const indexKey = this.indexKey(serverId, channelId);
+    const raw = await this.settings.get(indexKey, null);
+    let value: unknown = raw;
+    if (typeof value === 'string') {
+      try { value = JSON.parse(value); } catch { throw new Error('Invalid persisted A2A thread LRU'); }
+    }
+    let roots: string[];
+    if (value === null || value === undefined) roots = await this.loadExistingThreadRoots(serverId, channelId);
+    else if (Array.isArray(value)) roots = value.filter((root): root is string => typeof root === 'string' && !!root);
+    else throw new Error('Invalid persisted A2A thread LRU');
+    const limit = this.threadRootLimit();
+    const recentRoots = [...roots.filter(root => root !== threadRootId), threadRootId].slice(-limit);
+    const retained = new Set(recentRoots);
+    for (const oldRoot of roots) {
+      if (!retained.has(oldRoot)) await this.settings.delete(this.key(serverId, channelId, oldRoot));
+    }
+    await this.settings.set(indexKey, recentRoots, 'json');
+  }
+
+  private async loadExistingThreadRoots(serverId: string, channelId: string): Promise<string[]> {
+    if (!this.settings.getByPattern) return [];
+    const prefix = `${ THREAD_PREFIX }:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }:`;
+    const existing = await this.settings.getByPattern(`${ prefix }*`);
+    return Object.keys(existing).filter(key => key.startsWith(prefix)).map(key => {
+      try { return decodeURIComponent(key.slice(prefix.length)); } catch { return ''; }
+    }).filter(Boolean);
+  }
+
+  private threadRootLimit(): number { return Math.max(1, Math.floor(this.maxThreadRootsPerChannel)); }
+
+  private indexKey(serverId: string, channelId: string): string {
+    if (!serverId || !channelId) throw new Error('A2A thread ledger index requires server and channel ids');
+    return `${ THREAD_PREFIX }:index:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }`;
+  }
+
+  private channelLockKey(serverId: string, channelId: string): string {
+    if (!serverId || !channelId) throw new Error('A2A thread ledger lock requires server and channel ids');
+    return `${ THREAD_PREFIX }:lock:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }`;
+  }
+
   private key(serverId: string, channelId: string, threadRootId: string): string {
     if (!serverId || !channelId || !threadRootId) throw new Error('A2A thread ledger requires server, channel, and thread root ids');
     return `${ THREAD_PREFIX }:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }:${ encodeURIComponent(threadRootId) }`;
@@ -213,7 +265,7 @@ export class ConversationServerA2aThreadLedgerRepository {
     if (!serverId || !channelId || !threadRootId || !localAgentId) throw new Error('A2A thread mapping requires server, channel, root, and local agent ids');
   }
 
-  /** One main-process repository instance serializes settings read/modify/write across listener and sender wiring. */
+  /** One shared main-process repository serializes per-channel LRU and read/modify/write across listener and sender wiring. */
   private async withLock<T>(key: string, action: () => Promise<T>): Promise<T> {
     const previous = this.writeQueues.get(key) ?? Promise.resolve();
     let release!: () => void;

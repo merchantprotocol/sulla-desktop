@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
-import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
+import type { A2aInboundEnvelope, RemoteA2aSkipNotice, RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
@@ -32,6 +32,7 @@ export interface AgentMessageEnvelope {
     relayed?: boolean;
     remoteA2a?: A2aInboundEnvelope;
     remoteA2aStop?: RemoteA2aStopNoticeMetadata;
+    remoteA2aSkip?: RemoteA2aSkipNotice;
   };
 }
 export interface AgentInboxTarget { channel: string; threadId?: string; agentId?: string; jobId?: string; label?: string }
@@ -182,6 +183,7 @@ export class AgentInbox {
     return entries.map(({ envelope }) => {
       if (envelope.ids.remoteA2a) return this.renderRemoteA2a(envelope.ids.remoteA2a);
       if (envelope.ids.remoteA2aStop) return this.renderRemoteA2aStop(envelope.ids.remoteA2aStop);
+      if (envelope.ids.remoteA2aSkip) return this.renderRemoteA2aSkip(envelope.ids.remoteA2aSkip);
       const provenance = [envelope.senderChannel, envelope.senderThreadId, envelope.senderJobId].filter(Boolean).join(' · ');
       const label = envelope.kind === 'peer'
         ? `Peer message from ${ envelope.senderLabel || envelope.from }${ provenance ? ` (${ provenance })` : '' }`
@@ -225,15 +227,27 @@ export class AgentInbox {
     ].join('\n');
   }
 
+  private renderRemoteA2aSkip(skip: RemoteA2aSkipNotice): string {
+    return [
+      '[REMOTE A2A DELIVERY NOTICE]',
+      'A malformed Cloud message was skipped so later messages in this thread could continue.',
+      'Cloud sequence: ' + String(skip.seq),
+      'Reason: ' + this.escapeRemoteSingleLine(skip.reason),
+      'Reply coordinates: serverId=' + this.escapeRemoteSingleLine(skip.serverId)
+        + ', channelId=' + this.escapeRemoteSingleLine(skip.channelId)
+        + ', threadRootId=' + this.escapeRemoteSingleLine(skip.threadRootId),
+    ].join('\n');
+  }
+
   private quoteRemoteBody(value: unknown): string {
     const body = String(value ?? '')
       .replace(/\r\n?/g, '\n')
-      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, ' ');
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/g, ' ');
     return body.split('\n').map(line => '> ' + this.escapeRemoteText(line)).join('\n');
   }
 
   private escapeRemoteSingleLine(value: unknown): string {
-    const singleLine = String(value ?? '').replace(/[\u0000-\u001F\u007F-\u009F]+/g, ' ').trim();
+    const singleLine = String(value ?? '').replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ').trim();
     return this.escapeRemoteText(singleLine);
   }
 

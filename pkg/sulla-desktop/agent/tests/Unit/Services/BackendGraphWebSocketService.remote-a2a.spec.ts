@@ -143,12 +143,20 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
       maxHops: 10, cloudMessageId: 'cloud-stop-1', localAgentId: 'local-agent',
     });
 
-    const stored = repository.rows.get('cloud-a2a-stop:cloud-stop-1')!;
+    const stored = repository.rows.get('cloud-a2a-stop:cloud-stop-1:local-agent')!;
     expect(stored.entry.target).toMatchObject({ channel: 'local-agent', threadId: 'remote-thread-1' });
     expect(stored.entry.envelope.ids.remoteA2aStop).toEqual({
       serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', maxHops: 10, cloudMessageId: 'cloud-stop-1',
     });
-    expect(stored.entry.envelope.ids.messageId).toBe('cloud-a2a-stop:cloud-stop-1');
+    expect(stored.entry.envelope.ids.messageId).toBe('cloud-a2a-stop:cloud-stop-1:local-agent');
+
+    await service.receiveRemoteA2a({
+      serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', localThreadId: 'remote-thread-2',
+      maxHops: 10, cloudMessageId: 'cloud-stop-1', localAgentId: 'local-agent-b',
+    });
+    expect(repository.rows.get('cloud-a2a-stop:cloud-stop-1:local-agent-b')?.entry.target).toMatchObject({
+      channel: 'local-agent-b', threadId: 'remote-thread-2',
+    });
   });
 
   it('surfaces a permanent skip as a durable local inbox notice in the explicit A2A thread', async() => { // risk: poison-message skips advance silently with no visible local explanation
@@ -159,10 +167,18 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
       localThreadId: 'remote-thread-1', localAgentId: 'local-agent', seq: 7, reason: 'Remote sender metadata was malformed.',
     });
 
-    const stored = repository.rows.get('cloud-a2a-skip:poison-1')!;
+    const stored = repository.rows.get('cloud-a2a-skip:server-1:channel-1:poison-1:local-agent')!;
     expect(stored.entry.target).toMatchObject({ channel: 'local-agent', threadId: 'remote-thread-1' });
     expect(stored.entry.envelope.body).toContain('sequence 7 was skipped');
     expect(stored.entry.envelope.body).toContain('Remote sender metadata was malformed.');
+
+    await service.surfaceRemoteA2aSkipNotice({
+      cloudMessageId: 'poison-1', serverId: 'server-1', channelId: 'channel-2', threadRootId: 'root-2',
+      localThreadId: 'remote-thread-2', localAgentId: 'local-agent', seq: 7, reason: 'same Cloud id in another channel',
+    });
+    expect(repository.rows.get('cloud-a2a-skip:server-1:channel-2:poison-1:local-agent')?.entry.target).toMatchObject({
+      channel: 'local-agent', threadId: 'remote-thread-2',
+    });
   });
 
   it('drives receiveRemoteA2a through AgentInbox.flush and dispatches an idle agent despite its own reservation', async() => { // risk: reserved inboxRunGuard makes remote delivery defer forever
@@ -178,5 +194,26 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect(dispatchToAgent.mock.calls[0][3]).toBe('remote-thread-1');
     expect(dispatchToAgent.mock.calls[0][5]).toBe('local-agent');
     expect(repository.rows.get('cloud-a2a:cloud-id-1')?.delivered).toBe(true);
+  });
+
+  it('dispatches a poison skip notice and the next remote message from one idle-thread flush', async() => { // risk: a skip notice blocks later messages in the same Cloud thread
+    const { service, repository, dispatchToAgent } = createIdleDispatchService();
+    const target: AgentInboxTarget = { channel: 'local-agent', threadId: 'remote-thread-1', agentId: 'local-agent' };
+
+    await service.surfaceRemoteA2aSkipNotice({
+      cloudMessageId: 'poison-1', serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1',
+      localThreadId: 'remote-thread-1', localAgentId: 'local-agent', seq: 7, reason: 'invalid sender metadata',
+    });
+    await service.receiveRemoteA2a(inbound('valid-after-poison'));
+
+    expect(await service.agentInbox.flush(target)).toBe(2);
+
+    expect(dispatchToAgent).toHaveBeenCalledTimes(2);
+    expect(dispatchToAgent.mock.calls[0][3]).toBe('remote-thread-1');
+    expect(dispatchToAgent.mock.calls[0][2]).toContain('REMOTE A2A DELIVERY NOTICE');
+    expect(dispatchToAgent.mock.calls[1][3]).toBe('remote-thread-1');
+    expect(dispatchToAgent.mock.calls[1][2]).toContain('valid-after-poison');
+    expect(repository.rows.get('cloud-a2a-skip:server-1:channel-1:poison-1:local-agent')?.delivered).toBe(true);
+    expect(repository.rows.get('cloud-a2a:valid-after-poison')?.delivered).toBe(true);
   });
 });
