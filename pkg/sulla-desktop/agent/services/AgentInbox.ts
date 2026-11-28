@@ -9,7 +9,7 @@ export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
 export interface AgentMessageEnvelope { from: string; kind: AgentMessageKind; body: string; senderChannel?: string; senderThreadId?: string; senderJobId?: string; senderLabel?: string; targetId?: string; replyToThreadId?: string; ids: { messageId: string; remoteMessageId?: string; orgId?: string; orgName?: string; jobId?: string; taskIndex?: number; threadId?: string; hostSeq?: number; relayed?: boolean } }
 export interface AgentInboxTarget { channel: string; threadId?: string; agentId?: string; jobId?: string; label?: string }
-export interface AgentInboxEntry { envelope: AgentMessageEnvelope; target: AgentInboxTarget }
+export interface AgentInboxEntry { envelope: AgentMessageEnvelope; target: AgentInboxTarget; queuedAtMs?: number }
 export interface AgentInboxClaim { owner: string; target: AgentInboxTarget; entries: AgentInboxEntry[] }
 export interface AgentInboxRepository {
   enqueue(entry: AgentInboxEntry): Promise<boolean>;
@@ -41,10 +41,34 @@ export class AgentInbox {
   ) {}
 
   async receive(entry: AgentInboxEntry): Promise<'duplicate' | 'queued' | 'delivered'> {
-    const inserted = await this.repository.enqueue(entry);
+    const queuedEntry = entry.queuedAtMs === undefined ? { ...entry, queuedAtMs: Date.now() } : entry;
+    const inserted = await this.repository.enqueue(queuedEntry);
     if (!inserted) return 'duplicate';
-    if (this.delivery.isRunning(entry.target)) return 'queued';
-    return await this.flush(entry.target) > 0 ? 'delivered' : 'queued';
+    if (this.delivery.isRunning(queuedEntry.target)) {
+      // Human and decision answers retain their existing queued/ownership
+      // policy. Eligible system messages may steer the existing graph, but
+      // stay durable until that graph confirms the provider boundary.
+      if (queuedEntry.envelope.kind !== 'human' && queuedEntry.envelope.kind !== 'decision' && queuedEntry.target.threadId) {
+        const receipt = await this.delivery.wake(queuedEntry.target, this.render([queuedEntry]), [queuedEntry]).catch(() => 'failed' as const);
+        if (receipt === 'accepted') {
+          await this.acknowledgeEntries(queuedEntry.target, [queuedEntry.envelope.ids.messageId]);
+          return 'delivered';
+        }
+      }
+      return 'queued';
+    }
+    return await this.flush(queuedEntry.target) > 0 ? 'delivered' : 'queued';
+  }
+
+  /** Acknowledge only IDs whose active-run steer reached a provider boundary. */
+  async acknowledgeEntries(target: AgentInboxTarget, messageIds: string[]): Promise<void> {
+    const wanted = new Set(messageIds);
+    if (!wanted.size) return;
+    const claim = await this.repository.claim(target, randomUUID());
+    const delivered = claim.entries.filter(entry => wanted.has(entry.envelope.ids.messageId));
+    const remaining = claim.entries.filter(entry => !wanted.has(entry.envelope.ids.messageId));
+    if (delivered.length) await this.repository.acknowledge({ ...claim, entries: delivered });
+    if (remaining.length) await this.repository.release({ ...claim, entries: remaining });
   }
 
   /** Claims across processes and rechecks after each accepted turn so late arrivals cannot strand. */

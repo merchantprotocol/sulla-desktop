@@ -5,6 +5,7 @@
 import { DeferredStallInput } from './DeferredStallInput';
 import { CompletionKey } from './CompletionKey';
 import type { PendingCompletion } from './AgentCompletionInboxService';
+import { ParentInputWaitRecorder } from '../../services/ParentInputWaitRecorder';
 
 export interface DelegatedThreadState { messages: any[]; metadata?: Record<string, any> }
 export interface DelegatedCompletionInbox {
@@ -48,9 +49,11 @@ export class DelegatedCompletionHandoff {
     private readonly inbox: DelegatedCompletionInbox,
     private readonly lifecycle: DelegatedRunLifecycle,
     private readonly marks: DelegatedCompletionDeliveryMarks,
-    private readonly inject: (state: DelegatedThreadState, message: any) => void,
+    private readonly inject: (state: DelegatedThreadState, message: any, options?: { onConsumed?: () => Promise<void> | void; recorder?: ParentInputWaitRecorder }) => void,
     private readonly nextId: () => string,
     private readonly clock: () => number = Date.now,
+    private readonly waitRecorder = new ParentInputWaitRecorder(),
+    private readonly completionConsumed: (channel: string, threadId: string, entries: PendingCompletion[]) => void = () => undefined,
   ) {}
 
   /** True when this thread is owned by a live in-process runner (the caller must not dispatch a new turn). */
@@ -75,21 +78,35 @@ export class DelegatedCompletionHandoff {
     DelegatedCompletionHandoff.recordWakeEntries(state, entries);
     const stalls = entries.filter(entry => CompletionKey.isStall(entry));
     const regular = entries.filter(entry => !CompletionKey.isStall(entry));
+    const deliveredAtMs = this.clock();
+    const runId = typeof state.metadata?.runId === 'string' ? state.metadata.runId : undefined;
     if (stalls.length) this.inject(state, {
       id: this.nextId(), role: 'user', content: '', timestamp: this.clock(),
       metadata: DeferredStallInput.metadata(channel, threadId, stalls),
     });
-    if (regular.length) this.inject(state, {
-      id:        this.nextId(),
-      role:      'user',
-      content:   this.inbox.format(regular),
-      timestamp: this.clock(),
-      metadata:  { source: 'sub_agent_completion', inputSource: 'system', completionEntries: regular },
-    });
-    for (const entry of entries) {
-      if (CompletionKey.isTaskCompletion(entry)) await this.marks.firstDelivered(entry);
-      await this.marks.acknowledge(entry);
+    if (regular.length) {
+      const parentInputWait = regular.map(entry => this.waitRecorder.deferred({
+        kind: 'completion', threadId, inputId: CompletionKey.of(entry),
+        queuedAtMs: entry.queuedAtMs ?? deliveredAtMs, deferredAtMs: deliveredAtMs,
+        ...(runId ? { runId } : {}),
+      }));
+      this.inject(state, {
+        id:        this.nextId(),
+        role:      'user',
+        content:   this.inbox.format(regular),
+        timestamp: deliveredAtMs,
+        metadata:  { source: 'sub_agent_completion', inputSource: 'system', completionEntries: regular, parentInputWait },
+      }, { onConsumed: async() => {
+        for (const entry of regular) {
+          if (CompletionKey.isTaskCompletion(entry)) await this.marks.firstDelivered(entry);
+          await this.marks.acknowledge(entry);
+        }
+        this.completionConsumed(channel, threadId, regular);
+      }, recorder: this.waitRecorder });
     }
+    // Stall notices retain their existing validation/acknowledgement policy;
+    // they are advisory records rather than a helper completion payload.
+    for (const entry of stalls) await this.marks.acknowledge(entry);
     this.lifecycle.wake(threadId);
     return true;
   }

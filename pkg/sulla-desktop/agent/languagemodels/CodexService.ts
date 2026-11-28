@@ -35,7 +35,7 @@ import { normalizeCodexLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } f
 import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecutionAuth';
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
-import { markSteerPending, onSteer } from '../utils/steerChannel';
+import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
 import { UsageRecorder } from './UsageRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -912,10 +912,17 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // Feed the prompt through stdin instead of the command line. Guard
       // against EPIPE in case codex exits before we finish.
       proc.stdin.on('error', () => { /* EPIPE — codex already gone, non-fatal */ });
+      let promptAccepted = false;
       try {
         proc.stdin.write(prompt);
+        promptAccepted = true;
         proc.stdin.end();
       } catch { /* stdin already closed */ }
+      if (promptAccepted && messages.some(message => message.role === 'user' && message.content === STEER_RESUME_NOTE)) {
+        for (const message of messages) {
+          if (message.metadata?.steerPending === true && Array.isArray(message.metadata?.parentInputWait)) markSteerDelivered(message, 'codex_resume');
+        }
+      }
 
       const activityReporter = new ProviderToolActivityReporter(callbacks.onActivity);
       const emitActivity = (msg: string, reportingActivity?: 'status' | 'tool') => activityReporter.report(msg, reportingActivity);
