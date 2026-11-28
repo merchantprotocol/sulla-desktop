@@ -3,17 +3,9 @@
 import { BUILTIN_AGENT_RENAMES } from '../../../shared/agentJobNames';
 import { BuiltinAgentHasher } from '../../builtinAgents';
 import { rowToDefinition } from '../models/AgentDefinitionModel';
+import { BuiltinAgentIdentityRollback, type BuiltinAgentIdentityState } from './BuiltinAgentIdentityRollback';
 
 import type { PoolClient } from 'pg';
-
-type DefinitionState = {
-  id: string;
-  slug: string;
-  name: string;
-  is_builtin: boolean;
-  can_call: string[];
-  builtin_hash: string | null;
-};
 
 type ProvenanceRow = {
   operation: string;
@@ -120,10 +112,10 @@ export class BuiltinAgentIdentitiesMigration {
       // Re-stamp only rows whose stored managed hash proves they were not edited.
       const hash = row.is_builtin && (row.builtin_hash === BuiltinAgentHasher.hashManagedContent(row) || row.builtin_hash === BuiltinAgentHasher.hashManagedContentBeforeAgentAwareness(row))
         ? BuiltinAgentHasher.hashManagedContent({ ...row, name, can_call: canCall }) : row.builtin_hash;
-      const before = BuiltinAgentIdentitiesMigration.definitionState(row);
+      const before = BuiltinAgentIdentityRollback.definitionState(row);
       const updated = await client.query('UPDATE agent_definitions SET slug = $2, name = $3, can_call = $4, builtin_hash = $5 WHERE id = $1 RETURNING *',
         [row.id, slug, name, canCall, hash]);
-      const after = BuiltinAgentIdentitiesMigration.definitionState(rowToDefinition(updated.rows[0]));
+      const after = BuiltinAgentIdentityRollback.definitionState(rowToDefinition(updated.rows[0]));
       await BuiltinAgentIdentitiesMigration.record(client, 'definition', row.id, before, after);
     }
 
@@ -228,15 +220,15 @@ export class BuiltinAgentIdentitiesMigration {
     const definitionRows = (await client.query('SELECT * FROM agent_definitions FOR UPDATE')).rows.map(rowToDefinition);
     const byId = new Map(definitionRows.map(row => [row.id, row]));
     const bySlug = new Map(definitionRows.map(row => [row.slug, row]));
-    const definitionRestores: Array<{ before: DefinitionState; current: DefinitionState }> = [];
+    const definitionRestores: Array<{ before: BuiltinAgentIdentityState; builtinHash: string | null }> = [];
     const deletedBuiltins: string[] = [];
     const movedIdentityIds = new Map<string, string>();
 
     // Validate every row before changing any row. A changed or reoccupied
     // destination is a hard conflict; the savepoint makes failure atomic.
     for (const record of definitions) {
-      const before = BuiltinAgentIdentitiesMigration.asObject(record.before_state) as DefinitionState;
-      const after = BuiltinAgentIdentitiesMigration.asObject(record.after_state) as DefinitionState;
+      const before = BuiltinAgentIdentitiesMigration.asObject(record.before_state) as BuiltinAgentIdentityState;
+      const after = BuiltinAgentIdentitiesMigration.asObject(record.after_state) as BuiltinAgentIdentityState;
       if (before.slug !== after.slug && before.is_builtin) movedIdentityIds.set(after.slug, before.id);
       const currentRow = byId.get(record.entity_key);
       const previousSlugOwner = bySlug.get(before.slug);
@@ -247,9 +239,14 @@ export class BuiltinAgentIdentitiesMigration {
         if (before.slug !== after.slug && before.is_builtin) deletedBuiltins.push(before.slug);
         continue;
       }
-      const current = BuiltinAgentIdentitiesMigration.definitionState(currentRow);
-      if (!BuiltinAgentIdentitiesMigration.sameDefinitionState(current, after)) {
-        throw new Error(`0174 rollback conflict: definition ${ record.entity_key } changed after the migration.`);
+      const currentDefinition = rowToDefinition(currentRow);
+      const current = BuiltinAgentIdentityRollback.definitionState(currentDefinition);
+      let builtinHash = before.builtin_hash;
+      if (!BuiltinAgentIdentityRollback.sameDefinitionState(current, after)) {
+        if (!BuiltinAgentIdentityRollback.isCurrentShippedRefresh(currentDefinition, record.entity_key, after.slug)) {
+          throw new Error(`0174 rollback conflict: definition ${ record.entity_key } changed after the migration.`);
+        }
+        builtinHash = BuiltinAgentIdentityRollback.hashUnderPreviousIdentity(currentDefinition, before);
       }
       if (before.slug !== after.slug) {
         const destinationOwner = bySlug.get(after.slug);
@@ -257,7 +254,7 @@ export class BuiltinAgentIdentitiesMigration {
           throw new Error(`0174 rollback conflict: ${ after.slug } is now owned by another definition.`);
         }
       }
-      definitionRestores.push({ before, current });
+      definitionRestores.push({ before, builtinHash });
     }
 
     const settingRows = (await client.query<{ property: string; value: string }>(
@@ -297,10 +294,10 @@ export class BuiltinAgentIdentitiesMigration {
     for (const slug of deletedBuiltins) {
       await client.query('INSERT INTO agent_builtin_seed_ledger (slug) VALUES ($1) ON CONFLICT (slug) DO NOTHING', [slug]);
     }
-    for (const { before } of definitionRestores) {
+    for (const { before, builtinHash } of definitionRestores) {
       await client.query(`UPDATE agent_definitions
         SET slug = $2, name = $3, can_call = $4, builtin_hash = $5
-        WHERE id = $1`, [before.id, before.slug, before.name, before.can_call, before.builtin_hash]);
+        WHERE id = $1`, [before.id, before.slug, before.name, before.can_call, builtinHash]);
     }
     for (const { property, value } of settingRestores) {
       await client.query('UPDATE sulla_settings SET value = $2 WHERE property = $1', [property, value]);
@@ -338,23 +335,6 @@ export class BuiltinAgentIdentitiesMigration {
     await client.query(`INSERT INTO ${ BuiltinAgentIdentitiesMigration.PROVENANCE_TABLE }
       (operation, entity_key, before_state, after_state)
       VALUES ($1, $2, $3::jsonb, $4::jsonb)`, [operation, key, before === null ? null : JSON.stringify(before), JSON.stringify(after)]);
-  }
-
-  private static definitionState(row: ReturnType<typeof rowToDefinition>): DefinitionState {
-    return {
-      id: row.id,
-      slug: row.slug,
-      name: row.name,
-      is_builtin: row.is_builtin,
-      can_call: [...row.can_call],
-      builtin_hash: row.builtin_hash,
-    };
-  }
-
-  private static sameDefinitionState(left: DefinitionState, right: DefinitionState): boolean {
-    return left.id === right.id && left.slug === right.slug && left.name === right.name &&
-      left.is_builtin === right.is_builtin && left.builtin_hash === right.builtin_hash &&
-      JSON.stringify(left.can_call) === JSON.stringify(right.can_call);
   }
 
   private static asObject(value: Record<string, any> | string | null): Record<string, any> {
