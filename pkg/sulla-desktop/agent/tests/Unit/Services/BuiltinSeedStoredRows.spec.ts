@@ -126,6 +126,14 @@ describe('seeding built-ins against stored rows', () => {
     }
   });
 
+  it('resolves fresh Builder and Quick Fixer installs to their shipped capability classes', async() => {
+    // risk: a fresh install dispatches code workers to the wrong model class after slug heuristics change.
+    const result = await seedBuiltinAgents(getBuiltinAgentSpecs());
+    expect(result.errors).toEqual([]);
+    expect(await AgentDefinitionModel.findBySlug('quick-fixer')).toMatchObject({ model_choice: { mode: 'class', class: 'fast' } });
+    expect(await AgentDefinitionModel.findBySlug('builder')).toMatchObject({ model_choice: { mode: 'class', class: 'coding' } });
+  });
+
   it('sees every shipped built-in as unchanged on the boot after it was installed', async() => {
     const shipped = getBuiltinAgentSpecs();
     const first = await seedBuiltinAgents(shipped);
