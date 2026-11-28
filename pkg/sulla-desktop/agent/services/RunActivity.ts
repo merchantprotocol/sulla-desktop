@@ -11,8 +11,9 @@
  * elapsed silence alone is not a reason to terminate a worker.
  */
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
-import type { AgentJobLivenessPolicy } from './AgentJobLivenessPolicy';
+import { AgentJobLivenessPolicy } from './AgentJobLivenessPolicy';
 import { runActivityClock, runTools, type ToolInFlight } from './RunToolTracker';
+import { LONG_TOOL_CEILING_MS, describeHungTool, toolHoldsRunAlive } from './RunLivenessClock';
 
 export type RunActivityAction = 'request_start' | 'tool_start' | 'tool_end';
 export interface RunActionSnapshot { kind: 'model' | 'tool'; label: string; at: string }
@@ -245,20 +246,66 @@ export class RunActivityTracker implements RunActivityChangeSource {
 
 export const RunActivity = new RunActivityTracker();
 
-/** Historical stop reasons remain readable for persisted job records. */
+export const DEAD_RUN_CHECK_MS = 60_000;
+/** After a dead run is aborted, how long to wait for it to return before letting go. */
+export const DEAD_RUN_GRACE_MS = 180_000;
+const DEFAULT_DEAD_RUN_MINUTES = 30;
+
+/** Minutes of tree-wide silence before a run counts as dead (legacy setting key taskDispatcherDeadRunMinutes, kept so saved values still apply). */
+export async function deadRunMinutes(): Promise<number> {
+  const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+  const value = Number(await SullaSettingsModel.get('taskDispatcherDeadRunMinutes', DEFAULT_DEAD_RUN_MINUTES));
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_DEAD_RUN_MINUTES;
+}
+
 export type DeadRunKind = 'idle' | 'tool_hung';
 
 /**
- * Compatibility surface for integrations on the worker-restart branch.
- * Activity silence is not evidence that a worker is dead, so no timer or stop
- * callback is installed. The agent-work sleep service owns live-run holds.
+ * Watch a run's activity clock and call `onDead` once its WHOLE loop has been
+ * silent past the dead-run threshold. Compare all timestamps in the suspend-
+ * aware clock domain so sleeping does not count as provider silence.
  */
 export function watchForDeadRun(
-  _key: string,
-  _onDead: (reason: string, kind: DeadRunKind) => void | Promise<void>,
-  _stillAlive: () => Promise<boolean> = async() => false,
-  _liveness: { createdAt: number; hasCheckin: () => Promise<boolean> } = { createdAt: Date.now(), hasCheckin: async() => false },
-  _policy?: AgentJobLivenessPolicy,
+  key: string,
+  onDead: (reason: string, kind: DeadRunKind) => void | Promise<void>,
+  stillAlive: () => Promise<boolean> = async() => false,
+  liveness: { createdAt: number; hasCheckin: () => Promise<boolean> } = { createdAt: Date.now(), hasCheckin: async() => false },
+  policy = new AgentJobLivenessPolicy(),
 ): () => void {
-  return () => {};
+  RunActivity.begin(key);
+  let fired = false;
+  const timer = setInterval(() => {
+    void (async() => {
+      if (fired) return;
+      const minutes = await deadRunMinutes();
+      const now = runActivityClock.now();
+      // A tool still running (a long shell command emits nothing until it ends) is
+      // activity, up to the ceiling; a wait on the human (approval, question) always is.
+      const tool = runTools.inFlight(key, now);
+      if (toolHoldsRunAlive(tool, now)) return;
+      const createdAt = runActivityClock.toLogicalTime(liveness.createdAt);
+      const activityAtWall = RunActivity.lastActivityAt(key);
+      const clock = {
+        createdAt,
+        startedAt: createdAt,
+        // Keep the creation timestamp as a fallback if activity telemetry is absent.
+        lastActivityAt: activityAtWall === undefined ? createdAt : runActivityClock.toLogicalTime(activityAtWall),
+        now,
+      };
+      if (!policy.isStalled({ ...clock, hasCheckin: await liveness.hasCheckin(), stallMs: minutes * 60_000 })) return;
+      // A live graph is authoritative when activity telemetry has a gap.
+      if (await stillAlive()) return;
+      fired = true;
+      const idleMinutes = Math.floor(policy.idleMs(clock) / 60_000);
+      if (tool) {
+        await onDead(`${ describeHungTool(tool, now) } (tool ceiling ${ Math.round(LONG_TOOL_CEILING_MS / 60_000) }m), no other agent activity for ${ idleMinutes } minute(s)`, 'tool_hung');
+        return;
+      }
+      await onDead(`no agent activity for ${ idleMinutes } minute(s) (limit ${ minutes })`, 'idle');
+    })().catch(err => console.warn(`[RunActivity] dead-run check failed for ${ key }:`, err));
+  }, DEAD_RUN_CHECK_MS);
+  return () => {
+    clearInterval(timer);
+    RunActivity.end(key);
+  };
 }

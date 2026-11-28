@@ -6,7 +6,7 @@ import type { AgentJob } from '../tools/agents/jobRegistry';
 
 export interface HiddenWorkerGraphStore { get(threadId: string): { metadata: any } | undefined }
 export interface ActiveAgentJobs { list(): Promise<AgentJob[]> }
-export type HiddenWorkerResume = (job: AgentJob, taskIndex: number) => void;
+export type HiddenWorkerResume = (job: AgentJob, taskIndex: number) => void | Promise<void>;
 
 /** Marks and aborts only a live hidden task so its durable running row can be resumed on wake. */
 export class HiddenAgentRunInterrupter {
@@ -24,6 +24,7 @@ export class HiddenAgentRunInterrupter {
 /** Snapshots running hidden tasks at suspend, interrupts their dead streams, then re-dispatches on wake. */
 export class HiddenAgentWakeRecovery {
   private suspendedTasks?: Promise<Array<{ job: AgentJob; taskIndex: number }>>;
+  private readonly resumesByThread = new Map<string, Promise<void>>();
 
   constructor(
     private readonly jobs: ActiveAgentJobs,
@@ -37,7 +38,19 @@ export class HiddenAgentWakeRecovery {
     const suspended = this.suspendedTasks;
     this.suspendedTasks = undefined;
     if (!suspended) return;
-    for (const { job, taskIndex } of await suspended) this.resumeTask(job, taskIndex);
+    await Promise.all((await suspended).map(({ job, taskIndex }) => this.resumeSerialized(job, taskIndex)));
+  }
+
+  private resumeSerialized(job: AgentJob, taskIndex: number): Promise<void> {
+    const threadId = job.tasks[taskIndex]?.threadId || `${ job.jobId }#${ taskIndex }`;
+    const previous = this.resumesByThread.get(threadId);
+    const current = (previous ?? Promise.resolve()).catch(() => undefined).then(async() => {
+      await this.resumeTask(job, taskIndex);
+    });
+    this.resumesByThread.set(threadId, current);
+    return current.finally(() => {
+      if (this.resumesByThread.get(threadId) === current) this.resumesByThread.delete(threadId);
+    });
   }
 
   private async captureInterruptedTasks(): Promise<Array<{ job: AgentJob; taskIndex: number }>> {
