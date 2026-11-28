@@ -28,6 +28,7 @@ import { LONG_TOOL_CEILING_MS, RunLivenessClock, describeHungTool, type RunToolI
 import { CodexFailureDiagnostics } from './codexFailureDiagnostics';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
+import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -1153,19 +1154,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const kind = item?.item_type ?? item?.type;
         switch (kind) {
         case 'command_execution':
-          if (typeof item.command === 'string') return `$ ${ item.command }`;
-          return 'Running a shell command';
-        case 'file_change': {
-          const first = Array.isArray(item.changes) ? item.changes[0] : null;
-          if (first?.path) return `Editing ${ String(first.path) }`;
-          return 'Editing files';
-        }
         case 'web_search':
-          if (typeof item.query === 'string') return `Searching web: ${ item.query }`;
-          return 'Searching the web';
         case 'mcp_tool_call':
-          if (typeof item.tool === 'string') return `Using ${ item.tool }`;
-          return 'Calling a tool';
+        case 'file_change':
+          return `Using ${ ToolStepRecorder.safeLabelForCodexItem(item, kind) }`;
         case 'reasoning':
           return ''; // thinking — no activity line needed
         default:
@@ -1204,6 +1196,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const kind = item.item_type ?? item.type;
             const itemId = typeof item.id === 'string' ? item.id : typeof item.call_id === 'string' ? item.call_id : '';
             const isTool = ['command_execution', 'mcp_tool_call', 'web_search', 'file_change'].includes(kind);
+            if (kind === 'reasoning' && itemId) {
+              const reportReasoning = callbacks.onLiveness as (event?: { type: string; spanId: string }) => void;
+              try {
+                if (parsed.type === 'item.started') reportReasoning?.({ type: 'reasoning_start', spanId: itemId });
+                else reportReasoning?.({ type: 'reasoning_end', spanId: itemId });
+              } catch { /* timing observer */ }
+            }
             if (isTool && itemId) {
               if (parsed.type === 'item.started') {
                 const call = this.toolEventEmitter.started(item);
@@ -1285,7 +1284,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           break;
         case 'exec_command_begin': {
           const cmd = Array.isArray(msg.command) ? msg.command.join(' ') : String(msg.command ?? '');
-          emitActivity(cmd ? `$ ${ cmd }` : 'Running a shell command', 'tool');
+          emitActivity(`Using ${ ToolStepRecorder.safeLabelForCommand(cmd) }`, 'tool');
           break;
         }
         case 'token_count':
