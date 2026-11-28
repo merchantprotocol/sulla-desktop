@@ -472,10 +472,17 @@ export class ModelRouter {
       const connected = available.get(id)?.connected === true;
       const connectionUnknown = available.get(id)?.connectionUnknown === true;
       let models: RoutingModelInfo[] = [];
+      const confirmedModelIds = new Set<string>();
       let discoveryReason: string | undefined;
       if (connected && mps?.getModelsForProvider) {
         try {
-          models = (await mps.getModelsForProvider(id)).map((model: any) => ({
+          const catalog = await mps.getModelsForProvider(id);
+          for (const model of catalog) {
+            if (!model.unverified && (model.catalog ? model.catalog.state === 'fresh' : model.source !== 'shared-model-catalog')) {
+              confirmedModelIds.add(String(model.id));
+            }
+          }
+          models = catalog.map((model: any) => ({
             id:    String(model.id),
             label: String(model.name || model.label || model.id),
             ...(Array.isArray(model.efforts) ? { efforts: model.efforts } : {}),
@@ -489,7 +496,7 @@ export class ModelRouter {
           if (!models.length) discoveryReason = 'No validated Cloud catalog models available (or private endpoint unavailable)';
         } catch { discoveryReason = 'model discovery failed'; }
       }
-      return [id, { connected, connectionUnknown, accessMethod: available.get(id)?.accessMethod, accessLabel: available.get(id)?.accessLabel, models, discoveryReason }] as const;
+      return [id, { connected, connectionUnknown, accessMethod: available.get(id)?.accessMethod, accessLabel: available.get(id)?.accessLabel, models, confirmedModelIds, discoveryReason }] as const;
     }));
     return new Map(entries);
   }
@@ -503,11 +510,11 @@ export class ModelRouter {
     // Empty and unverified lists are not evidence that an inherited selection was
     // removed: they can mean discovery is temporarily unavailable. Only a
     // connected provider with validated catalog entries can disprove the old route.
-    const catalogConfirmed = provider?.connected === true && provider.models.some(model => !model.unverified);
+    const catalogConfirmed = provider?.connected === true && provider.confirmedModelIds.size > 0;
     if (catalogConfirmed) {
       const advertised = provider.models.find(model => model.id === candidate.model);
       if (!advertised) throw new InheritedModelUnavailableError(candidate, 'model-unavailable');
-      if (!advertised.unverified && candidate.effort && advertised.efforts && !advertised.efforts.some(effort => effort.id === candidate.effort)) {
+      if (provider.confirmedModelIds.has(advertised.id) && candidate.effort && advertised.efforts && !advertised.efforts.some(effort => effort.id === candidate.effort)) {
         throw new InheritedModelUnavailableError(candidate, 'effort-unavailable');
       }
     }

@@ -148,7 +148,13 @@ describe('parked inherited model fallback', () => {
     const recommended = recommendedState(['codex', 'claude-code']);
     f.settings = { ...recommended };
 
-    for (const catalog of [[], [{ id: inherited.model }], [{ id: 'stale-model', unverified: true }]]) {
+    for (const catalog of [
+      [],
+      [{ id: inherited.model }],
+      [{ id: 'stale-model', unverified: true }],
+      [{ id: 'stale-model', source: 'shared-model-catalog', catalog: { state: 'stale' } }],
+      [{ id: inherited.model, efforts: [], source: 'shared-model-catalog', catalog: { state: 'stale' } }],
+    ]) {
       f.catalogs = { codex: catalog };
       provider.invalidateLiveProviders();
       await expect(provider.checkInheritedResume({ ...inherited, effort: 'high' })).resolves.toEqual({ ...inherited, effort: 'high' });
