@@ -291,11 +291,11 @@ it('previews only the latest draft, reloads the stored grouping and ignores repl
   expect(requests[1].input.modelTiers).toMatchObject({
     tiers: [{ candidates: [{ effort: 'high' }] }, { candidates: [{ model: 'sonnet' }] }],
   });
-  requests[1].reply.resolve({ status: 'ready', reason: 'Current draft ordering', candidates: [{ provider: 'claude-code', model: 'sonnet' }] });
-  requests[0].reply.resolve({ status: 'ready', reason: 'Outdated stored ordering', candidates: [] });
+  requests[1].reply.resolve({ status: 'ready', reasons: [{ code: 'source-draft-model-tiers' }], candidates: [{ provider: 'claude-code', model: 'sonnet' }] });
+  requests[0].reply.resolve({ status: 'ready', reasons: [{ code: 'source-saved-model-tiers' }], candidates: [] });
   await flushPromises();
   expect(wrapper.get('[aria-label="Next launch"]').text()).toContain('Current draft ordering');
-  expect(wrapper.text()).not.toContain('Outdated stored ordering');
+  expect(wrapper.text()).not.toContain('Saved model tiers');
 
   await wrapper.findAll('button').find(button => button.text() === 'Reload')!.trigger('click');
   await flushPromises();
@@ -303,7 +303,7 @@ it('previews only the latest draft, reloads the stored grouping and ignores repl
   await vi.advanceTimersByTimeAsync(200);
   expect(requests[2].input).not.toHaveProperty('modelTiers');
   await wrapper.findAll('button').find(button => button.text() === 'Cancel')!.trigger('click');
-  requests[2].reply.resolve({ status: 'ready', reason: 'Closed editor result', candidates: [] });
+  requests[2].reply.resolve({ status: 'ready', reasons: [{ code: 'route-unavailable' }], candidates: [] });
   await flushPromises();
   expect(wrapper.find('[aria-label="Next launch"]').exists()).toBe(false);
   expect(f.invoke.mock.calls.some(call => ['model-routing:worker-set', 'agent-definitions:update'].includes(call[0]))).toBe(false);

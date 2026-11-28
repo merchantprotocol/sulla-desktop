@@ -2,7 +2,7 @@
 <template>
   <section class="launch-preview" aria-label="Next launch">
     <strong>{{ heading }}</strong>
-    <p>{{ preview.reason }}</p>
+    <p v-for="reason in preview.reasons" :key="reason.code">{{ previewReason(reason) }}</p>
     <ol v-if="preview.candidates.length">
       <li v-for="(candidate, index) in preview.candidates" :key="JSON.stringify(candidate)">
         <small>{{ index ? 'Fallback ' + index : preview.status === 'deferred' ? 'First eligible' : 'First choice' }}</small>
@@ -11,17 +11,18 @@
       </li>
     </ol>
     <small v-if="preview.candidates.length === 1">No other eligible fallback.</small>
-    <small v-if="preview.launchRequestPolicy">{{ preview.launchRequestPolicy }}</small>
+    <small v-if="preview.launchRequestPolicy">{{ previewPolicy(preview.launchRequestPolicy) }}</small>
     <details v-if="preview.skipped?.length">
       <summary>Skipped choices · {{ preview.skipped.length }}</summary>
-      <ul><li v-for="row in preview.skipped" :key="JSON.stringify(row.candidate)">{{ row.candidate.model }} · {{ row.reason }}</li></ul>
+      <ul><li v-for="row in preview.skipped" :key="JSON.stringify(row.candidate)">{{ row.candidate.model }} · {{ skippedReason[row.reasonCode] }}</li></ul>
     </details>
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { previewEffort, type ModelLaunchPreview } from '../shared/modelLaunchPreview';
+import { previewEffort, previewPolicy, previewReason, skippedReason } from './ModelLaunchPreviewCopy';
+import type { ModelLaunchPreview } from '../shared/modelLaunchPreview';
 import type { RoutingProviderInfo } from '../agent/languagemodels/modelRoutingTypes';
 
 const props = defineProps<{ preview: ModelLaunchPreview; providers?: RoutingProviderInfo[] }>();

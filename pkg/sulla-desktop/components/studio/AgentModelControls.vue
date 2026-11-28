@@ -6,7 +6,7 @@ import type { AgentModelTiers, ModelTier } from '@pkg/agent/languagemodels/agent
 import { incompleteTierRow } from './AgentModelConfiguration';
 import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
 import { MODEL_CLASSES, type AgentModelChoice, type ModelClass, type ModelRoutingState, type RoutingProviderInfo } from '@pkg/agent/languagemodels/modelRoutingTypes';
-import { previewEffort } from '@pkg/shared/modelLaunchPreview';
+import { previewEffort } from '../ModelLaunchPreviewCopy';
 import { isSubscriptionAccess } from '@pkg/shared/providerAccess';
 import { AGENT_EDITOR_WORKER_PROVIDERS } from '@pkg/shared/agentEditor';
 import { CLASS_LABELS, choiceLabel } from '../settings/sections/modelRouting/routingLogic';

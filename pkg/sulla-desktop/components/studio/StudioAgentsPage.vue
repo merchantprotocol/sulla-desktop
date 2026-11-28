@@ -230,7 +230,7 @@ async function readDetails(list: Agent[], includeManifests = true, routingStatus
     return null;
   });
   const pairs = includeManifests
-    ? await Promise.all(list.map(async a => [a.slug, await ipcRenderer.invoke('agent-definitions:export', a.slug)] as const).map(p => p.catch(() => null)))
+    ? await Promise.all(list.map(async a => [a.slug, await ipcRenderer.invoke('agent-definitions:export', a.slug, { includeModelTiers: true })] as const).map(p => p.catch(() => null)))
     : [];
   return { nextRouting, routingStatusVersion, nextManifests: includeManifests ? new Map(pairs.filter((x): x is readonly [string, Manifest] => x !== null)) : undefined };
 }
@@ -429,7 +429,7 @@ watch(previewKey, (key, _, onCleanup) => {
     } catch {
       if (current) {
         previewFailed.value = true;
-        launchPreview.value = { status: 'waiting', reason: 'Model preview is temporarily unavailable.', candidates: [] };
+        launchPreview.value = { status: 'waiting', reasons: [{ code: 'route-unavailable' }], candidates: [] };
       }
     }
   }, 200);
@@ -591,7 +591,7 @@ async function importAgent(event: Event) {
     } catch {
       throw new Error('Could not read this agent JSON file.');
     }
-    const imported = await ipcRenderer.invoke('agent-definitions:import', manifest);
+    const imported = await ipcRenderer.invoke('agent-definitions:import', manifest, { includeModelTiers: true });
     const refreshed = await load(true);
     const agent = refreshed && agents.value.find(row => row.id === imported.id && row.slug === imported.slug);
     if (agent && generation === editorGeneration && !active.value && !directoryDetail.value) {
@@ -609,7 +609,7 @@ async function importAgent(event: Event) {
     importing.value = false;
   }
 }
-async function exportAgent() { if (!active.value) return; const manifest = await ipcRenderer.invoke('agent-definitions:export', active.value.slug); const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `${ active.value.slug }.json`; a.click(); URL.revokeObjectURL(url); }
+async function exportAgent() { if (!active.value) return; const manifest = await ipcRenderer.invoke('agent-definitions:export', active.value.slug, { includeModelTiers: true }); const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `${ active.value.slug }.json`; a.click(); URL.revokeObjectURL(url); }
 async function publishAgent() { if (!active.value) return; publishing.value = true; const check = await ipcRenderer.invoke('agent-definitions:publish-check', active.value.slug); if ('error' in check) { detailError.value = true; detailMessage.value = check.error; publishing.value = false; return; } if (check.warnings.length && !window.confirm(`${ check.warnings.join('\n') }\n\nPublish anyway?`)) { publishing.value = false; return; } const res = await ipcRenderer.invoke('agent-definitions:publish', active.value.slug); publishing.value = false; detailError.value = 'error' in res; detailMessage.value = 'error' in res ? res.error : `Submitted as ${ res.templateId }.`; }
 async function deleteAgent() {
   const agent = active.value;
