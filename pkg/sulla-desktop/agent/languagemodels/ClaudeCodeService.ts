@@ -32,6 +32,7 @@ import {
 import { legacyProviderFailure, VaultLocked } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
+import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { SupportSessionPolicy } from '../services/SupportSessionPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
@@ -1247,9 +1248,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             liveness.toolFinished(event.toolUseId);
             callbacks.onToolEvent?.(event);
           },
-        }, Date.now, (name, ms, resultChars) => {
-          perf.log(`[ToolTiming] tool=${ name } ms=${ ms } resultChars=${ resultChars } convId=${ convId }`);
-        });
+        }, Date.now);
         let firstTokenAt = 0;
         const runStartedAt = Date.now();
         let spawnedAt = 0;
@@ -1337,45 +1336,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // Start the heartbeat + stall watchdog once the process has spawned.
         proc.once('spawn', () => { spawnedAt = Date.now(); onSpawned() });
 
-        /**
-       * Summarise a tool_use block for the activity line. The structured
-       * tool event separately carries the complete input and result.
-       */
+        /** Keep activity text limited to the shared safe executable/tool label. */
         const activityForToolUse = (name: string, input: any): string => {
-          if (!input || typeof input !== 'object') return `Using ${ name }`;
-          switch (name) {
-          case 'Bash':
-            if (typeof input.command === 'string') return `$ ${ input.command }`;
-            return 'Running a shell command';
-          case 'Read':
-            if (typeof input.file_path === 'string') return `Reading ${ input.file_path }`;
-            return 'Reading a file';
-          case 'Edit':
-          case 'Write':
-            if (typeof input.file_path === 'string') return `${ name === 'Write' ? 'Writing' : 'Editing' } ${ input.file_path }`;
-            return `${ name === 'Write' ? 'Writing' : 'Editing' } a file`;
-          case 'Glob':
-            if (typeof input.pattern === 'string') return `Searching for ${ input.pattern }`;
-            return 'Searching files';
-          case 'Grep':
-            if (typeof input.pattern === 'string') return `Grepping ${ input.pattern }`;
-            return 'Grepping';
-          case 'WebFetch':
-          case 'WebSearch':
-            if (typeof input.url === 'string') return `Fetching ${ input.url }`;
-            if (typeof input.query === 'string') return `Searching web: ${ input.query }`;
-            return `${ name } request`;
-          case 'Task':
-            if (typeof input.description === 'string') return `Task: ${ input.description }`;
-            return 'Spawning sub-task';
-          case 'AskUserQuestion':
-          case 'mcp__sulla-native__ask_user_question':
-          // The MCP twin emits its own interactive card via the WS bus; this
-          // is just the heartbeat line shown while the user is deciding.
-            return 'Asking you a question…';
-          default:
-            return `Using ${ name }`;
-          }
+          if (name === 'AskUserQuestion' || name === 'mcp__sulla-native__ask_user_question') return 'Asking you a question…';
+          const command = name === 'Bash' && typeof input?.command === 'string' ? input.command : undefined;
+          const label = name === 'Bash'
+            ? ToolStepRecorder.safeLabelForCommand(command ?? '')
+            : ToolStepRecorder.safeLabelForName(name);
+          return `Using ${ label }`;
         };
 
         // Claude's native AskUserQuestion is disallowed on the CLI so it routes
@@ -1645,12 +1613,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               if (!firstContentAt) firstContentAt = Date.now();
               const name = ev.content_block.name ?? 'tool';
               noteIfNativeAsk(name);
-              emitToolActivity(ev.content_block.id, name, ev.content_block.input);
               return;
             }
 
-            // Tool use complete — input is fully populated now, emit the
-            // refined "Running Bash: ls" style message.
+            // Tool use complete — input is fully populated now and the tool
+            // is about to run, so start its safe-labeled step here.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'tool_use') {
               stopHeartbeat();
               const name = ev.content_block.name ?? 'tool';
@@ -1666,12 +1633,16 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
               stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
+              const spanId = String(ev.index ?? 'claude-thinking');
+              try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_start', spanId }) } catch { /* timing observer */ }
               return;
             }
 
             // Thinking block finished → flush whatever reasoning remains so the
             // last thought isn't stranded below the boundary/throttle gates.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'thinking') {
+              const spanId = String(ev.index ?? 'claude-thinking');
+              try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_end', spanId }) } catch { /* timing observer */ }
               flushThinking(true);
               return;
             }
