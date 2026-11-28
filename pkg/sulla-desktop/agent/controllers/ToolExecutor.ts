@@ -576,7 +576,6 @@ export class ToolExecutor {
     args: unknown,
     kind?: string,
   ): Promise<boolean> {
-    const transcriptToolName = kind === 'provider' ? ToolStepRecorder.safeTranscriptToolName(toolName) : toolName;
     const recorder = this.toolStepRecorderFor(state);
     if (recorder) {
       const provider = this.toolStepProvider(state);
@@ -584,7 +583,7 @@ export class ToolExecutor {
       const started = recorder.startToolStep({ toolRunId, toolName, args, source });
       if (!started) return recorder.hasOpenToolStep(toolRunId) || recorder.hasCompletedToolStep(toolRunId);
     }
-    RunActivity.recordActionForMetadata(state.metadata, 'tool_start', transcriptToolName, toolRunId);
+    RunActivity.recordActionForMetadata(state.metadata, 'tool_start', toolName, toolRunId);
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;
     const sent = await this.dispatchToWebSocket(connectionId, {
       type: 'progress',
@@ -592,7 +591,7 @@ export class ToolExecutor {
         modelStatus: (state.metadata as any).resolvedModelStatus,
         phase:       'tool_call',
         toolRunId,
-        toolName: transcriptToolName,
+        toolName,
         args,
         kind,
         thread_id:   state.metadata.threadId,
@@ -610,7 +609,7 @@ export class ToolExecutor {
           modelStatus: (state.metadata as any).resolvedModelStatus,
           phase:       'tool_call',
           toolRunId,
-          toolName: transcriptToolName,
+          toolName,
           args,
           kind,
           thread_id:   parentThreadId, payloadThreadId: state.metadata.threadId,
@@ -633,7 +632,7 @@ export class ToolExecutor {
           type:      'node_tool_call',
           nodeId:    workflowNodeId,
           toolRunId,
-          toolName: transcriptToolName,
+          toolName,
           args,
           timestamp: new Date().toISOString(),
         },

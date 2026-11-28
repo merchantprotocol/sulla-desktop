@@ -49,7 +49,7 @@ import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 
 import type { BaseThreadState, NodeResult } from './Graph';
 import type { ModelDecision } from '../languagemodels/modelPrecedence';
-import type { TurnTiming } from '../services/TurnTiming';
+import { SafeToolLabel, type TurnTiming } from '../services/TurnTiming';
 import type { StreamContext } from '../controllers/Extractor';
 import { turnAgentDefinitionMemo } from './turnAgentDefinitionMemo';
 import { turnProviderResolver } from './TurnProviderResolver';
@@ -1940,11 +1940,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       providerToolStarted = true;
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
-      providerTools.finished({ ...event, toolName: ToolStepRecorder.safeTranscriptToolName(event.toolName) });
+      providerTools.finished({ ...event, toolName: SafeToolLabel.forNamedTool(event.toolName) });
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
-      const safeToolName = ToolStepRecorder.safeTranscriptToolName(event?.toolName);
+      const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
       toolActivity.started(event?.toolUseId, safeToolName);
       new TurnOutputCounter(state.metadata as any).record();
       if (event?.toolUseId) providerTools.started({ ...event, toolName: safeToolName });

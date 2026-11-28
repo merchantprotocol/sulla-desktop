@@ -32,7 +32,6 @@ import {
 import { legacyProviderFailure, VaultLocked } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
-import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { SupportSessionPolicy } from '../services/SupportSessionPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
@@ -1339,14 +1338,45 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // Start the heartbeat + stall watchdog once the process has spawned.
         proc.once('spawn', () => { spawnedAt = Date.now(); onSpawned() });
 
-        /** Keep activity text limited to the shared safe executable/tool label. */
+        /**
+       * Summarise a tool_use block for the activity line. The structured
+       * tool event separately carries the complete input and result.
+       */
         const activityForToolUse = (name: string, input: any): string => {
-          if (name === 'AskUserQuestion' || name === 'mcp__sulla-native__ask_user_question') return 'Asking you a question…';
-          const command = name === 'Bash' && typeof input?.command === 'string' ? input.command : undefined;
-          const label = name === 'Bash'
-            ? ToolStepRecorder.safeLabelForCommand(command ?? '')
-            : ToolStepRecorder.safeLabelForName(name);
-          return `Using ${ label }`;
+          if (!input || typeof input !== 'object') return `Using ${ name }`;
+          switch (name) {
+          case 'Bash':
+            if (typeof input.command === 'string') return `$ ${ input.command }`;
+            return 'Running a shell command';
+          case 'Read':
+            if (typeof input.file_path === 'string') return `Reading ${ input.file_path }`;
+            return 'Reading a file';
+          case 'Edit':
+          case 'Write':
+            if (typeof input.file_path === 'string') return `${ name === 'Write' ? 'Writing' : 'Editing' } ${ input.file_path }`;
+            return `${ name === 'Write' ? 'Writing' : 'Editing' } a file`;
+          case 'Glob':
+            if (typeof input.pattern === 'string') return `Searching for ${ input.pattern }`;
+            return 'Searching files';
+          case 'Grep':
+            if (typeof input.pattern === 'string') return `Grepping ${ input.pattern }`;
+            return 'Grepping';
+          case 'WebFetch':
+          case 'WebSearch':
+            if (typeof input.url === 'string') return `Fetching ${ input.url }`;
+            if (typeof input.query === 'string') return `Searching web: ${ input.query }`;
+            return `${ name } request`;
+          case 'Task':
+            if (typeof input.description === 'string') return `Task: ${ input.description }`;
+            return 'Spawning sub-task';
+          case 'AskUserQuestion':
+          case 'mcp__sulla-native__ask_user_question':
+          // The MCP twin emits its own interactive card via the WS bus; this
+          // is just the heartbeat line shown while the user is deciding.
+            return 'Asking you a question…';
+          default:
+            return `Using ${ name }`;
+          }
         };
 
         // Claude's native AskUserQuestion is disallowed on the CLI so it routes
@@ -1619,8 +1649,21 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               return;
             }
 
-            // Tool use complete — input is fully populated now and the tool
-            // is about to run, so start its safe-labeled step here.
+            // Tool use block starting → emit a short activity message. Input
+            // isn't filled in yet here for partial streaming, so the message
+            // starts generic and content_block_stop below refines it.
+            if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+              toolSinceText = true;
+              stopHeartbeat();
+              if (!firstContentAt) firstContentAt = Date.now();
+              const name = ev.content_block.name ?? 'tool';
+              noteIfNativeAsk(name);
+              emitToolActivity(ev.content_block.id, name, ev.content_block.input);
+              return;
+            }
+
+            // Tool use complete — input is fully populated now, emit the
+            // refined "Running Bash: ls" style message.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'tool_use') {
               stopHeartbeat();
               const name = ev.content_block.name ?? 'tool';

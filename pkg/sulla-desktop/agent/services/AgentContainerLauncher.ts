@@ -2101,8 +2101,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           if (typeof item.id === 'string' && isTool) {
             if (event.type === 'item.started') {
               void activeStepRecorder.recordCodexItem(event.type, item);
-              const safeName = ToolStepRecorder.safeLabelForCodexItem(item, kind);
-              runTools.started(run.state.metadata, item.id, safeName);
+              runTools.started(run.state.metadata, item.id, kind === 'command_execution' ? 'a command' : String(item.tool ?? kind));
             } else {
               void activeStepRecorder.recordCodexItem(event.type, item);
               runTools.finished(run.state.metadata, item.id);
@@ -2112,7 +2111,10 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
             streamText += `${ streamText.trim() ? '\n\n' : '' }${ item.text }`;
             closeStreamingSegment();
           } else if (event.type === 'item.started') {
-            if (isTool) activity(`Using ${ ToolStepRecorder.safeLabelForCodexItem(item, kind) }`);
+            if (kind === 'command_execution') activity(typeof item.command === 'string' ? `$ ${ item.command.slice(0, 120) }` : 'Running a shell command');
+            else if (kind === 'file_change') activity('Editing files');
+            else if (kind === 'mcp_tool_call') activity(`Using ${ item.tool ?? 'a tool' }`);
+            else if (kind === 'web_search') activity(`Searching web${ item.query ? `: ${ String(item.query).slice(0, 100) }` : '' }`);
           }
         }
         const nested = event.event;
@@ -2130,29 +2132,26 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           activeStepRecorder.finishReasoningSpan(`claude-${ String(nested.index ?? 'thinking') }`);
         }
         if (nested?.type === 'message_stop') closeStreamingSegment();
+        if (nested?.type === 'content_block_start' && nested.content_block?.type === 'tool_use') {
+          activity(`Using ${ nested.content_block.name ?? 'a tool' }`);
+          // Claude Code: in flight until its tool_result comes back in a user message.
+          if (typeof nested.content_block.id === 'string') {
+            runTools.started(run.state.metadata, nested.content_block.id, nested.content_block.name === 'Bash' ? 'a command' : String(nested.content_block.name ?? 'a tool'));
+          }
+        }
         if (nested?.type === 'content_block_stop' && nested.content_block?.type === 'tool_use' &&
           typeof nested.content_block.id === 'string' && !startedClaudeToolIds.has(nested.content_block.id)) {
           const { id, name, input } = nested.content_block;
           const toolName = String(name ?? 'tool');
-          const safeLabel = toolName === 'Bash'
-            ? ToolStepRecorder.safeLabelForCommand(typeof input?.command === 'string' ? input.command : '')
-            : ToolStepRecorder.safeLabelForName(toolName);
           startedClaudeToolIds.add(id);
-          activity(`Using ${ safeLabel }`);
           void activeStepRecorder.recordClaudeToolStart(id, toolName, input);
-          runTools.started(run.state.metadata, id, safeLabel);
         }
         if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
           for (const block of event.message.content) {
             if (block?.type !== 'tool_use' || typeof block.id !== 'string' || startedClaudeToolIds.has(block.id)) continue;
             const name = String(block.name ?? 'tool');
-            const safeLabel = name === 'Bash'
-              ? ToolStepRecorder.safeLabelForCommand(typeof block.input?.command === 'string' ? block.input.command : '')
-              : ToolStepRecorder.safeLabelForName(name);
             startedClaudeToolIds.add(block.id);
-            activity(`Using ${ safeLabel }`);
             void activeStepRecorder.recordClaudeToolStart(block.id, name, block.input);
-            runTools.started(run.state.metadata, block.id, safeLabel);
           }
         }
         if (event.type === 'user' && Array.isArray(event.message?.content)) {

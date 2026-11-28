@@ -20,7 +20,7 @@ class TestClock {
   advance(ms: number): void { this.value += ms }
 }
 
-// risk: timing persistence and transcript compatibility — safe numeric timings must persist without changing the existing call/result event payloads.
+// risk: timing persistence and transcript compatibility — safe timings must persist while provider MCP names and call/result payloads remain unchanged in the transcript.
 it('persists per-turn tool timing while preserving the existing transcript event shape', async() => {
   const clock = new TestClock();
   const turnLog: string[] = [];
@@ -75,9 +75,8 @@ it('persists per-turn tool timing while preserving the existing transcript event
 
   expect(progressEvents).toHaveLength(4);
   expect(progressEvents[2].data).toMatchObject({
-    phase: 'tool_call', toolName: 'mcp__files_search', args: mcpArgs, kind: 'provider',
+    phase: 'tool_call', toolName: 'mcp__private-server__files_search', args: mcpArgs, kind: 'provider',
   });
-  expect(progressEvents[2].data.toolName).not.toContain('private-server');
   expect(progressEvents[3].data).toMatchObject({
     phase: 'tool_result', toolRunId: 'provider-mcp-step', result: { value: 'SYNTHETIC_PRIVATE_RESULT' },
   });
@@ -87,7 +86,7 @@ it('persists per-turn tool timing while preserving the existing transcript event
   expect(messages[0].toolCard?.args).toEqual(args);
   expect(JSON.parse(String(messages[0].toolCard?.output))).toEqual({ stdout: 'clean' });
   expect((messages[0] as any).meta?.step).toBeUndefined();
-  expect(messages[1].toolCard?.toolName).toBe('mcp__files_search');
+  expect(messages[1].toolCard?.toolName).toBe('mcp__private-server__files_search');
   expect(messages[1].toolCard?.args).toEqual(mcpArgs);
   expect(JSON.parse(String(messages[1].toolCard?.output))).toEqual({ value: 'SYNTHETIC_PRIVATE_RESULT' });
 

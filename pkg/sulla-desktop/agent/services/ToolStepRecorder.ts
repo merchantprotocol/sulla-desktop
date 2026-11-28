@@ -67,16 +67,6 @@ export class ToolStepRecorder {
     return SafeToolLabel.from(namedTool);
   }
 
-  /** Strip provider/server identity from names that reach the existing transcript event. */
-  static safeTranscriptToolName(name: unknown): string {
-    if (typeof name !== 'string') return 'tool';
-    if (name.startsWith('mcp__') || name.includes('/')) {
-      const toolName = name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name.slice(name.indexOf('/') + 1);
-      return `mcp__${ SafeToolLabel.forNamedTool(this.safeLabelForName(toolName)) }`;
-    }
-    return SafeToolLabel.forNamedTool(name);
-  }
-
   static safeLabelForCommand(command: string): string {
     return SafeToolLabel.from(this.isAmbiguousShellCommand(command) ? 'shell' : command);
   }
@@ -105,7 +95,7 @@ export class ToolStepRecorder {
       ? ToolStepRecorder.safeLabelForName(input.toolName)
       : ToolStepRecorder.safeLabelForCommand(command);
     const stepId = this.createStepId();
-    this.options.timing?.beginToolStep(stepId, safeLabel, input.source, startedAt);
+    try { this.options.timing?.beginToolStep(stepId, safeLabel, input.source, startedAt) } catch { /* fail open; timing is observational */ }
     this.openSteps.set(input.toolRunId, { stepId });
     return true;
   }
@@ -118,7 +108,7 @@ export class ToolStepRecorder {
     this.completedToolRuns.add(toolRunId);
 
     const endedAt = this.options.clock.now();
-    this.options.timing?.endToolStep(open.stepId, ok, endedAt);
+    try { this.options.timing?.endToolStep(open.stepId, ok, endedAt) } catch { /* fail open; timing is observational */ }
     return true;
   }
 
@@ -132,7 +122,7 @@ export class ToolStepRecorder {
     if (startedAt === undefined) return null;
     this.reasoningStarts.delete(spanId);
     const durationMs = Math.max(0, this.options.clock.now() - startedAt);
-    this.options.timing?.addReasoning(durationMs);
+    try { this.options.timing?.addReasoning(durationMs) } catch { /* fail open; timing is observational */ }
     return durationMs;
   }
 

@@ -28,7 +28,6 @@ import { LONG_TOOL_CEILING_MS, RunLivenessClock, describeHungTool, type RunToolI
 import { CodexFailureDiagnostics } from './codexFailureDiagnostics';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
-import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -1154,10 +1153,19 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const kind = item?.item_type ?? item?.type;
         switch (kind) {
         case 'command_execution':
+          if (typeof item.command === 'string') return `$ ${ item.command }`;
+          return 'Running a shell command';
+        case 'file_change': {
+          const first = Array.isArray(item.changes) ? item.changes[0] : null;
+          if (first?.path) return `Editing ${ String(first.path) }`;
+          return 'Editing files';
+        }
         case 'web_search':
+          if (typeof item.query === 'string') return `Searching web: ${ item.query }`;
+          return 'Searching the web';
         case 'mcp_tool_call':
-        case 'file_change':
-          return `Using ${ ToolStepRecorder.safeLabelForCodexItem(item, kind) }`;
+          if (typeof item.tool === 'string') return `Using ${ item.tool }`;
+          return 'Calling a tool';
         case 'reasoning':
           return ''; // thinking — no activity line needed
         default:
@@ -1284,7 +1292,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           break;
         case 'exec_command_begin': {
           const cmd = Array.isArray(msg.command) ? msg.command.join(' ') : String(msg.command ?? '');
-          emitActivity(`Using ${ ToolStepRecorder.safeLabelForCommand(cmd) }`, 'tool');
+          emitActivity(cmd ? `$ ${ cmd }` : 'Running a shell command', 'tool');
           break;
         }
         case 'token_count':

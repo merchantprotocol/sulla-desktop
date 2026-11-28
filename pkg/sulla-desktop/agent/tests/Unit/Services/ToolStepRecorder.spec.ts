@@ -181,7 +181,7 @@ it('closes outstanding steps as failed when the run is aborted', () => {
   expect(record.reasoningMs).toBe(17);
 });
 
-// risk: reasoning attribution — provider reasoning contributes elapsed time without persisting its text or id.
+// risk: reasoning attribution and fail-open timing — reasoning adds elapsed time without persisting its text/id, and a failed observer sink never aborts the tool callback.
 it('aggregates exposed Claude and Codex reasoning spans into the turn record', async() => {
   const fixture = new RecorderFixture();
   fixture.recorder.startReasoningSpan('claude-thinking-private-id');
@@ -194,6 +194,21 @@ it('aggregates exposed Claude and Codex reasoning spans into the turn record', a
   const record = fixture.finish();
   expect(record.reasoningMs).toBe(35);
   expect(fixture.log[0]).not.toMatch(/private-id/);
+
+  const failingTiming = {
+    beginToolStep() { throw new Error('synthetic telemetry failure') },
+    endToolStep() { throw new Error('synthetic telemetry failure') },
+    addReasoning() { throw new Error('synthetic telemetry failure') },
+  };
+  const failOpenRecorder = new ToolStepRecorder({
+    runId: 'run-observer-fail-open', provider: 'claude', clock: fixture.clock, timing: failingTiming,
+  });
+  expect(failOpenRecorder.startToolStep({ toolRunId: 'still-runs', toolName: 'Read', args: { file_path: '/private/path' }, source: 'claude_cli' })).toBe(true);
+  fixture.clock.advance(5);
+  expect(failOpenRecorder.finishToolStep('still-runs', true)).toBe(true);
+  failOpenRecorder.startReasoningSpan('still-counts');
+  fixture.clock.advance(3);
+  expect(failOpenRecorder.finishReasoningSpan('still-counts')).toBe(3);
 });
 
 // risk: sensitive command/path leakage — timing records and activity labels contain only conservative safe labels.
