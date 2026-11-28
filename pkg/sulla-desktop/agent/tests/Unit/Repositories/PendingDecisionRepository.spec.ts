@@ -204,6 +204,9 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       makeRecord('latest-settled', { conversationId: 'child-thread', kind: 'approval', status: 'approved', attention: 'answered', createdAt: 30 }),
       makeRecord('dismissed-question', { conversationId: 'child-thread', kind: 'question', status: 'pending', attention: 'dismissed', createdAt: 25,
         questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('task-true-question', { conversationId: 'child-thread', kind: 'question', status: 'answered', attention: 'answered', createdAt: 22,
+        questions: [{ question: 'Finish sign-in?', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }],
+        answers: [{ question: 'Finish sign-in?', selected: ['Done'] }] }),
       makeRecord('expired-approval', { conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active', createdAt: 20, expiresAt: now - 1 }),
       makeRecord('answered-question', { conversationId: 'child-thread', kind: 'question', status: 'answered', attention: 'answered', createdAt: 15,
         questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
@@ -225,8 +228,11 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
 
       const history = await repository.listDescendantTranscriptHistory('root-history-thread');
       expect(history.map(record => record.id)).toEqual([
-        `${prefix}-latest-settled`, `${prefix}-dismissed-question`, `${prefix}-expired-approval`, `${prefix}-answered-question`,
+        `${prefix}-latest-settled`, `${prefix}-dismissed-question`, `${prefix}-task-true-question`, `${prefix}-expired-approval`, `${prefix}-answered-question`,
       ]);
+      expect(history.find(record => record.id === `${prefix}-task-true-question`)?.questions?.[0].task).toBe(true);
+      const unrelatedRoot = await repository.listDescendantTranscriptHistory('other-root');
+      expect(unrelatedRoot.map(record => record.id)).not.toContain(`${prefix}-task-true-question`);
     } finally {
       await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
     }

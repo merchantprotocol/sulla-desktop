@@ -58,7 +58,7 @@ export class ApprovalTranscriptProjector {
     const descendantDecisions = rootTranscript
       ? [...this.projectedDescendantDecisions.values()].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       : [];
-    const descendantCards = descendantDecisions.flatMap(record => {
+    const descendantCards = descendantDecisions.flatMap<ToolApprovalMessage | ToolQuestionMessage>(record => {
       if (record.kind === 'approval') {
         if (existingApprovals.has(record.id)) return [];
         const active = DecisionAttention.humanActionable(record);

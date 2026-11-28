@@ -78,6 +78,32 @@ describe('ApprovalTranscriptProjector', () => {
     expect(new ApprovalTranscriptProjector().project([childMessage], [question], 'child-thread', false)).toEqual([childMessage]);
   });
 
+  it('deduplicates generic descendant approvals against their original card and retains settled outcomes', () => {
+    // risk: consent integrity — a non-Files approval must appear once in its exact root, and its final decision must remain visible.
+    const createdAt = Date.now();
+    const approval: DecisionRecord = {
+      id: 'generic-child-approval', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-sol-worker', kind: 'approval', status: 'pending', title: 'Run the migration?', toolName: 'run_migration',
+      createdAt, expiresAt: createdAt + 60_000, payload: { operation: 'migration' },
+    };
+    const projector = new ApprovalTranscriptProjector();
+    const projected = projector.project([], [approval], 'root-thread', true);
+
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: 'tool_approval', approvalId: approval.id, decision: 'pending' });
+
+    const original = { id: 'original-child-card', kind: 'tool_approval', approvalId: approval.id, createdAt } as any;
+    expect(projector.project([original], [approval], 'root-thread', true)).toEqual([original]);
+
+    const settled = projector.project([], [{ ...approval, status: 'approved', attention: 'answered' }], 'root-thread', true);
+    expect(settled).toHaveLength(1);
+    expect(settled[0].id).toBe(projected[0].id);
+    expect(settled[0]).toMatchObject({ kind: 'tool_approval', approvalId: approval.id, decision: 'approved' });
+    expect(projector.project([], [], 'root-thread', true)[0]).toMatchObject({ approvalId: approval.id, decision: 'approved' });
+
+    expect(new ApprovalTranscriptProjector().project([], [approval], 'other-root', true)).toEqual([]);
+  });
+
   it('keeps the same projected question card settled in place after its durable outcome changes', () => {
     // risk: user acknowledgement — completion must update the root card rather than remove it or duplicate its task.
     const pending: DecisionRecord = {

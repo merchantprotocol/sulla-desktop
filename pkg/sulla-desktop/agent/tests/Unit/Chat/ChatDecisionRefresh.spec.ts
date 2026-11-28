@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, ref } from 'vue';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTranscriptProjector';
+import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
+import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>() }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({
@@ -40,7 +42,7 @@ describe('ChatDecisions invalidation', () => {
     const firstRead = deferred<DecisionRecord[]>();
     const child: DecisionRecord = {
       id: 'new-grandchild-approval', conversationId: 'grandchild-thread', relatedConversationIds: ['grandchild-thread', 'child-thread', 'root-thread'],
-      channel: 'codex-sol-worker', kind: 'approval', status: 'pending', title: 'Approve?', createdAt: 100, expiresAt: Date.now() + 60_000,
+      channel: 'codex-sol-worker', kind: 'approval', status: 'pending', title: 'Approve the new migration?', createdAt: 100, expiresAt: Date.now() + 60_000,
     };
     let reads = 0;
     ipc.invoke.mockImplementation((channel: string) => {
@@ -52,9 +54,12 @@ describe('ChatDecisions invalidation', () => {
     wrapper = mount(defineComponent({
       setup() {
         store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
-        return () => h('div');
+        return () => h(ForYouPanel);
       },
-    }));
+    }), { global: { provide: {
+      [ChatControllerKey as symbol]: { thread: ref({ id: 'root-ui-thread' }), messages: ref([]) } as any,
+      'chat:activity-context': { backendThreadId: ref('root-thread') },
+    } } });
     await flushPromises();
     expect(reads).toBe(1);
 
@@ -69,6 +74,8 @@ describe('ChatDecisions invalidation', () => {
 
     expect(reads).toBe(2);
     expect(store!.decisions.value).toEqual([child]);
+    expect(wrapper!.find(`[data-decision-id="${child.id}"]`).exists()).toBe(true);
+    expect(wrapper!.text()).toContain('Approve the new migration?');
   });
 
   it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {
