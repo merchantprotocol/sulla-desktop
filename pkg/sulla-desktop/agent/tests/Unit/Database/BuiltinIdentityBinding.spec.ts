@@ -2,7 +2,9 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 
-import { up } from '@pkg/agent/database/migrations/0174_builtin_agent_identities';
+import { BuiltinAgentHasher } from '@pkg/agent/builtinAgents';
+import { down, up } from '@pkg/agent/database/migrations/0174_builtin_agent_identities';
+import { rowToDefinition } from '@pkg/agent/database/models/AgentDefinitionModel';
 import { captureWorkerRoute } from '@pkg/agent/languagemodels/workerModelBindings';
 
 import type { PoolClient } from 'pg';
@@ -36,10 +38,11 @@ beforeEach(async() => {
 });
 
 const migrate = () => db.transaction(tx => up(tx as unknown as PoolClient));
+const rollback = () => db.transaction(tx => down(tx as unknown as PoolClient));
 const setMaps = (maps: object) => db.query("INSERT INTO sulla_settings VALUES ('modelRouting',$1)", [JSON.stringify(maps)]);
 async function snapshot() {
-  const defs = (await db.query<{ id: string; slug: string; name: string; can_call: string[] }>(
-    'SELECT id,slug,name,can_call FROM agent_definitions ORDER BY id')).rows;
+  const defs = (await db.query<{ id: string; slug: string; name: string; can_call: string[]; builtin_hash: string | null }>(
+    'SELECT id,slug,name,can_call,builtin_hash FROM agent_definitions ORDER BY id')).rows;
   const settings = Object.fromEntries((await db.query<{ property: string; value: string }>('SELECT * FROM sulla_settings')).rows.map(r => [r.property, r.value]));
   const routing = JSON.parse(settings.modelRouting);
   const stable = defs.find(r => r.id === 'stable')!;
@@ -83,6 +86,38 @@ it('transfers the complete pin over its live same-owner mapping without taking f
   expect(after.routing).toEqual({ workerBindings: { advisor: owned }, workerInheritance: { 'opus-worker': other } });
   expect(after.settings.defaultAgentId).toBe('advisor');
   expect(JSON.parse(after.settings['productOwnerWorkflow.chat.mockup']).agentSlug).toBe('advisor');
+});
+
+it('restores 0174 identities, bindings, settings, and copied seed markers without changing the user agent', async() => {
+  const maps = {
+    workerBindings: { 'opus-worker': owned },
+    workerInheritance: { 'haiku-worker': inheritance },
+  };
+  await setMaps(maps);
+  await db.query("INSERT INTO agent_builtin_seed_ledger VALUES ('opus-worker'), ('haiku-worker')");
+  const stable = (await db.query('SELECT * FROM agent_definitions WHERE id = $1', ['stable'])).rows[0];
+  await db.query('UPDATE agent_definitions SET builtin_hash = $2 WHERE id = $1', ['stable', BuiltinAgentHasher.hashManagedContent(rowToDefinition(stable))]);
+  const before = await snapshot();
+
+  await migrate();
+  const migrated = await snapshot();
+  expect(migrated.stable.slug).toBe('advisor');
+  expect(migrated.stable.builtin_hash).not.toBe(before.stable.builtin_hash);
+  expect(migrated.route).toMatchObject({ ...owned, slug: 'advisor' });
+  expect(migrated.routing).toEqual({ workerBindings: { advisor: owned }, workerInheritance: { lookup: inheritance } });
+  expect(migrated.seen).toEqual(expect.arrayContaining(['advisor', 'lookup', 'generalist']));
+
+  await rollback();
+  const restored = await snapshot();
+  expect(restored.defs).toEqual(before.defs);
+  expect(restored.settings).toEqual(before.settings);
+  expect(restored.routing).toEqual(maps);
+  expect(restored.route).toMatchObject({ ...owned, slug: 'opus-worker' });
+  expect(restored.seen).toEqual(['haiku-worker', 'opus-worker', 'sonnet-worker']);
+  expect(restored.defs.find(row => row.id === 'other')).toEqual(before.defs.find(row => row.id === 'other'));
+
+  await rollback();
+  expect(await snapshot()).toEqual(restored);
 });
 
 it('replaces an orphaned destination owner only with the renamed definition’s complete pin', async() => {
