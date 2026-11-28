@@ -50,7 +50,13 @@ function formatSize(bytes: unknown): string | undefined {
 const props = defineProps<{ reference: Reference }>();
 const openFileAction = new ChatFileOpenAction(new FilesOpenDestinationRouter(), {
   openHtmlInEditor: request => openWorkspaceTab({ mode: 'paper', documentFile: request }),
-  openWithDefaultApp: request => ipcRenderer.invoke('files-ui:open-file', request),
+  openInFileManager: request => openWorkspaceTab({
+    mode: 'files', title: 'File Manager',
+    filesNavigation: {
+      fileId: request.fileId, path: request.path, section: 'detail', collectionId: request.collectionId,
+      ...(request.versionId ? { versionId: request.versionId } : {}),
+    },
+  }),
 });
 const requestId = crypto.randomUUID();
 const pdfDocumentLoader = ref<InlinePdfDocumentLoader>();
