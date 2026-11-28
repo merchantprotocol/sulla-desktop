@@ -85,6 +85,16 @@ it('transfers the complete pin over its live same-owner mapping without taking f
   expect(JSON.parse(after.settings['productOwnerWorkflow.chat.mockup']).agentSlug).toBe('advisor');
 });
 
+it('replaces an orphaned destination owner only with the renamed definition’s complete pin', async() => {
+  // risk: a stale owner id can block a built-in migration or donate its dormant pin to the wrong definition.
+  await setMaps({ workerBindings: { 'opus-worker': owned, advisor: { agentId: 'deleted' } }, workerInheritance: { 'opus-worker': other } });
+  await migrate();
+  const after = await snapshot();
+  expect(after.stable.slug).toBe('advisor');
+  expect(after.route).toMatchObject({ ...owned, slug: 'advisor' });
+  expect(after.routing).toEqual({ workerBindings: { advisor: owned }, workerInheritance: { 'opus-worker': other } });
+});
+
 it('leaves every row and marker unchanged after the exact Dev ledger entry', async() => {
   await setMaps({});
   await db.query("INSERT INTO sulla_migrations VALUES ('0170_builtin_agent_identities')");
