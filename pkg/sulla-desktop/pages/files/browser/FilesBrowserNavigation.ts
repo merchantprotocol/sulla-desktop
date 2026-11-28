@@ -4,8 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { DURABLE_FILE_ID_PATTERN } from '@pkg/shared/filesReferences';
+import { FilesOpenDestinationRouter } from '../FilesOpenDestinationRouter';
 
-import { supportsDocumentEditor } from '../editor/editorTypes';
 import { FilesBrowserState } from './FilesBrowserState';
 
 import type { FilesBrowserController } from './FilesBrowserController';
@@ -19,7 +19,7 @@ export class FilesBrowserNavigation {
   private requestGeneration = 0;
   private consumedNavigation?:FilesNavigationPayload;
 
-  constructor(private readonly browser:FilesBrowserController) {}
+  constructor(private readonly browser:FilesBrowserController, private readonly openDestinationRouter = new FilesOpenDestinationRouter()) {}
 
   private get state():FilesBrowserState { return this.browser.state }
 
@@ -79,7 +79,19 @@ export class FilesBrowserNavigation {
 
     if (entry.rootCollectionId) { void this.selectCollection(entry.rootCollectionId); return }
     if (state.section.value === 'trash') { state.selectedKeys.value = new Set([entry.key]); if (!entry.folder) this.selectEntry(entry); return }
-    if (entry.folder) this.openPath(entry.path); else if (supportsDocumentEditor(entry.path)) state.emit('open-editor', entry, state.snapshot.value?.collection.id); else this.selectEntry(entry);
+    this.openInSulla(entry);
+  };
+
+  /** Open a row inside Sulla using the shared Files routing decision. */
+  readonly openInSulla = (entry:DisplayEntry):void => {
+    const state = this.state;
+
+    if (state.busy.value || state.loading.value) return;
+    const decision = this.browser.openDecision.resolve(entry);
+
+    if (decision === 'folder') this.openPath(entry.path);
+    else if (decision === 'editor') state.emit('open-editor', entry, state.snapshot.value?.collection.id);
+    else this.selectEntry(entry);
   };
 
   readonly selectEntry = (entry:DisplayEntry):void => {
@@ -93,7 +105,7 @@ export class FilesBrowserNavigation {
     state.selected.value = entry; state.detailTab.value = this.browser.presenter.entrySync(entry) === 'conflict' ? 'versions' : 'details';
   };
 
-  readonly openDisplayEntry = (entry:DisplayEntry):void => { if (supportsDocumentEditor(entry.path)) this.state.emit('open-editor', entry, this.state.snapshot.value?.collection.id); else this.selectEntry(entry) };
+  readonly openDisplayEntry = (entry:DisplayEntry):void => { this.openInSulla(entry) };
 
   /** FileDetail's close button returns to the listing. */
   readonly closeDetail = ():void => { this.state.selected.value = null };
@@ -105,6 +117,7 @@ export class FilesBrowserNavigation {
   readonly openDetail = async():Promise<void> => {
     const { selected, detailVersion, navigationError } = this.state;
     if (!selected.value) return;
+    if (this.openDestinationRouter.isHtmlPath(selected.value.path)) { this.openDisplayEntry(selected.value); return }
     if (!detailVersion.value) { this.openDisplayEntry(selected.value); return }
     navigationError.value = '';
     try {
@@ -129,8 +142,8 @@ export class FilesBrowserNavigation {
   /** Resolve a viewer open by identity first, then through the authorized listing of its parent folder. */
   private async resolveOpenFile(fileId?:string, path?:string):Promise<FilesItem | null> {
     const state = this.state; const source = state.props.dataSource;
-    const cached = state.snapshot.value?.files.find(item => !item.deletedAt
-      && (fileId ? item.id === fileId : item.path === path));
+    const matchesReference = (item:FilesItem) => !item.deletedAt && (fileId ? item.id === fileId : item.path === path);
+    const cached = state.snapshot.value?.files.find(matchesReference);
     if (cached) return cached;
 
     if (fileId && source.filesByIds) {
@@ -145,13 +158,13 @@ export class FilesBrowserNavigation {
     const parent = slash < 0 ? '' : path.slice(0, slash);
     if (source.loadFolder) {
       try {
-        const file = (await source.loadFolder(parent)).find(item => item.path === path && !item.deletedAt);
+        const file = (await source.loadFolder(parent)).find(matchesReference);
         if (file) return file;
       } catch { /* Try the complete child listing when the first folder page fails. */ }
     }
     if (source.listFolderChildren) {
       try {
-        const file = (await source.listFolderChildren(parent)).find(item => item.path === path && !item.deletedAt);
+        const file = (await source.listFolderChildren(parent)).find(matchesReference);
         if (file) return file;
       } catch { /* The caller reports an actionable error if resolution remains unavailable. */ }
     }
@@ -169,7 +182,14 @@ export class FilesBrowserNavigation {
     state.navigationError.value = '';
     browser.sharing.closeShare();
 
-    if (detail.section === 'shared-by-me') { this.selectSection('sharedByMe'); return true }
+    if (detail.section === 'shared-by-me') {
+      if (detail.collectionId && detail.collectionId !== state.snapshot.value?.collection.id) {
+        await this.selectCollection(detail.collectionId);
+        if (!isCurrent()) return false;
+        if (detail.collectionId !== state.snapshot.value?.collection.id) return fail('This Files collection could not be opened. Check your access and try again.');
+      }
+      this.selectSection('sharedByMe'); return true;
+    }
     const isFileOpen = detail.openKind === 'file';
     if (isFileOpen) {
       if (detail.fileId !== undefined && !DURABLE_FILE_ID_PATTERN.test(detail.fileId)) return fail('This Files reference is invalid. Ask for a fresh reference.');
@@ -247,7 +267,7 @@ export class FilesBrowserNavigation {
 
       state.collectionsRoot.value = false;
       const entry = browser.factory.toDisplay(file);
-      if (!detail.section && !version && supportsDocumentEditor(file.path)) { state.emit('open-editor', entry, collectionId); return true }
+      if (!detail.section && !version) { this.openInSulla(entry); return true }
       this.selectEntry(entry);
       state.detailTab.value = detail.section === 'versions' ? 'versions' : 'details';
       if (detail.section === 'detail' || (!detail.section && version)) state.detailVersion.value = version;

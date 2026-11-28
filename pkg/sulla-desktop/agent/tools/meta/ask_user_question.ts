@@ -4,17 +4,14 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * ask_user_question — pause the agent and ask the user one or more
- * multiple-choice questions. The chat transcript renders an interactive
- * card in For You. The tool returns its saved receipt immediately; the
- * actual answer is delivered later through the existing durable chat inbox.
+ * ask_user_question — save one or more persistent decision questions. The
+ * chat transcript renders an interactive card in For You. Plain questions
+ * from delegated agents route to their parent first; the tool returns a
+ * receipt immediately and the answer arrives later through the durable inbox.
  *
- * This is the single "pause and ask the human" tool. Use it when you need
- * the user to *choose* between concrete options, supply a small piece of
- * information, or give a yes/no go-ahead (offer Approve / Deny options)
- * before you can proceed. It is sent to EVERY model — not the Sulla CLI
- * catalog — so any provider can call it, and claude-code reciprocates its
- * own native AskUserQuestion through the matching MCP tool.
+ * This is the single logical question tool exposed both as an in-process
+ * graph tool and through the Sulla CLI catalog. Its caller identity is the
+ * current graph/session, so a delegated child never asks as its root chat.
  */
 
 import { BaseTool, type InputSchemaDef, type ToolResponse } from '../base';
@@ -23,11 +20,12 @@ import { decisionService } from '@pkg/agent/services/DecisionService';
 import {
   formatQuestionReceipt,
   normalizeQuestions,
+  QuestionReceiptPolicy,
 } from './askUserQuestionShared';
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions in For You and return a receipt immediately. Questions remain until answered or dismissed. Their saved answers arrive through the original chat mailbox. End the current turn; do not infer consent or ask again while the decision is pending. Resume decision-dependent work only after the answer arrives. Independent work can continue separately.';
+  description = 'Save persistent questions in For You and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -68,12 +66,12 @@ export class AskUserQuestionWorker extends BaseTool {
       return { successBoolean: false, responseString: error };
     }
 
-    const { record, reused } = await decisionService.requestQuestion({
+    const { record, reused, parked } = await decisionService.requestQuestion({
       title: questions[0].question, questions,
       conversationId: this.state?.metadata?.threadId || '',
       channel: this.state?.metadata?.wsChannel || '',
     }, this.state?.metadata?.options?.abort?.signal);
     if (!reused) await this.emitMessage('', 'tool_question', { toolQuestion: { questionId: record.id, questions } });
-    return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? '')) };
+    return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), parked, new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }
 }

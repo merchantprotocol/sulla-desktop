@@ -7,6 +7,7 @@ import { ref, computed, onMounted, watch, type Ref } from 'vue';
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { startTypography } from '@pkg/composables/useTypography';
+import { setPrimaryColorMode, startPrimaryColor } from '@pkg/composables/usePrimaryColor';
 import { DEFAULT_THEME_ID } from '@pkg/config/theme';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -129,6 +130,21 @@ export class ThemeStore {
     }
   }
 
+  applyCachedTheme(): void {
+    this.currentTheme.value = this.cachedTheme();
+    this.applyThemeClass(this.currentTheme.value);
+  }
+
+  private cachedTheme(): ThemeName {
+    try {
+      const stored = localStorage.getItem(THEME_STORAGE_KEY);
+      if (ThemeStore.isValidTheme(stored)) return stored;
+      return ThemeStore.migrateLegacyTheme(stored) ?? DEFAULT_THEME;
+    } catch {
+      return DEFAULT_THEME;
+    }
+  }
+
   async loadThemeFromSettings(): Promise<ThemeName> {
     try {
       const saved = await this.settings.get(THEME_SETTING_KEY, null);
@@ -143,18 +159,7 @@ export class ThemeStore {
       // SullaSettingsModel not ready yet — fall through to localStorage
     }
 
-    // Fallback: check localStorage (legacy support)
-    const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    if (ThemeStore.isValidTheme(stored)) {
-      return stored;
-    }
-    const migratedStored = ThemeStore.migrateLegacyTheme(stored);
-    if (migratedStored) {
-      return migratedStored;
-    }
-
-    // Final fallback
-    return DEFAULT_THEME;
+    return this.cachedTheme();
   }
 
   async persistTheme(theme: ThemeName): Promise<void> {
@@ -226,6 +231,7 @@ export function useTheme() {
   // Apply theme class to document.documentElement whenever theme changes
   watch(currentTheme, (theme) => {
     store.applyThemeClass(theme);
+    setPrimaryColorMode(availableThemes.find(candidate => candidate.id === theme)?.isDark ? 'dark' : 'light');
   });
 
   onMounted(async() => {
@@ -235,6 +241,8 @@ export function useTheme() {
     }
     // Apply on mount in case the watch didn't fire (value unchanged)
     store.applyThemeClass(currentTheme.value);
+    // Each renderer applies its persisted primary override after the theme baseline.
+    startPrimaryColor(availableThemes.find(candidate => candidate.id === currentTheme.value)?.isDark ? 'dark' : 'light');
     // Every window mounts useTheme, so per-section typography loads here too.
     startTypography();
   });

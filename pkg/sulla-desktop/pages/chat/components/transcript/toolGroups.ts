@@ -4,9 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { ChatToolReporting } from '@pkg/agent/tools/ChatToolReporting';
+import type { AgentResultItem } from '@pkg/shared/agentResults/AgentResultCard';
 
-import { returnCoveredByCard } from '../../messages/handoffCover';
-import type { Message, ToolMessage } from '../../models/Message';
+import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
+import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
+import type { Message } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 
 export type CardMessage = Exclude<Message, { kind: 'thinking' | 'tool' }>;
@@ -26,7 +28,7 @@ const cards: Record<CardMessage['kind'], Classification> = {
   tool_approval:     { label: 'Approval', level: 'info', essential: true },
   tool_question:     { label: 'Question', level: 'info', essential: true },
   patch:             { label: 'Change', level: 'info' },
-  channel:           { label: 'Agent message', level: 'info', essential: true },
+  channel:           { label: 'Agent message', level: 'debug' },
   subagent:          { label: 'Agent status', level: 'info' },
   subagent_exchange: { label: 'Handoff', level: 'info' },
   citation:          { label: 'Evidence', level: 'info' },
@@ -40,50 +42,9 @@ const cards: Record<CardMessage['kind'], Classification> = {
   inline_file_reference: { label: 'File', level: 'info', essential: true },
 };
 
-// These are fixed, public progress strings emitted by the provider adapters.
-// Never read ThinkingMessage.summary: older adapters derived it from the
-// first line of an untyped reasoning/activity buffer.
-const statuses = new Set([
-  'Preparing your turn…',
-  'Wrapping up the previous background task…',
-  'Booting isolated environment…',
-  'Tools connected — calling model',
-  'Session started — calling model',
-  'Steering Claude with your message…',
-  'Steering Codex with your message…',
-  'Claude picked up your message',
-  'Asking you a question…',
-]);
-
-// Exact, payload-free messages from the provider adapters only.
-const safeCliActivity = new Set([
-  'Running a shell command', 'Searching files', 'Searching the web',
-  'WebFetch request', 'WebSearch request', 'Spawning sub-task', 'Calling a tool',
-]);
-
-// Audited literal summaries from toolCardStrategies, keyed by formatter label.
-// Match the entire recorded value; never admit a prefix, a template argument,
-// a fallback derived from an arbitrary tool name, or a formatter input/output.
-const safeToolSummaries: ReadonlyMap<string, readonly string[]> = new Map([
-  ['Agents', ['Listing available agents', 'Listing agent directory']],
-  ['Bash', ['Running command']],
-  ['Bridge', ['Notifying human', 'Sending rich message', 'Updating presence', 'Checking presence']],
-  ['Browser', ['Capturing page snapshot', 'Reading page text', 'Reading form values', 'Closing tab']],
-  ['Calendar', ['Listing events', 'Getting event details', 'Updating event', 'Cancelling event', 'Deleting event']],
-  ['Database', ['Running transaction']],
-  ['Docker', ['Building image', 'Listing containers', 'Listing all containers', 'Listing images', 'Listing all images',
-    'Reading container resource statistics', 'Inspecting container health', 'Reading Docker disk usage', 'Reading VM resource snapshot']],
-  ['Extensions', ['Listing installed extensions', 'Browsing extension catalog']],
-  ['Git', ['Checking status', 'Diffing staged changes', 'Comparing changes', 'Listing merge conflicts', 'Initializing repository']],
-  ['Host', ['Running on host']],
-  ['Integrations', ['Listing integrations']],
-  ['Memory', ['Remembering observation']],
-  ['Slack', ['Looking up user', 'Checking Slack connection']],
-  ['Vault', ['Rotating vault password']],
-]);
-
-// Fixed formatter labels for structured Sulla tool cards. Do not use the
-// original tool name, description, input, output, error or metadata.
+const toolStatuses = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);
+// Standard view retains the established friendly labels; Detailed view uses
+// recorded tool names and full payloads instead of this presentation map.
 const toolLabels = new Map([
   ['Agents', 'Agents'], ['Bash', 'Shell'], ['Bridge', 'Bridge'], ['Browser', 'Browser'],
   ['Calendar', 'Calendar'], ['Database', 'Database'], ['Docker', 'Docker'], ['Extensions', 'Extensions'],
@@ -91,21 +52,27 @@ const toolLabels = new Map([
   ['Integrations', 'Integrations'], ['Redis', 'Redis'], ['Search', 'Search'], ['Skills', 'Skills'],
   ['Slack', 'Slack'], ['Vault', 'Vault'], ['Workflow', 'Workflow'], ['Workspace', 'Workspace'],
 ]);
-const toolStatuses = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);
 
 export class TranscriptReporting {
+  constructor(private readonly agentMessages = new A2aCardMarkup()) {}
+
   /** Project one active thread, never reorder or change its retained messages. */
-  entries(messages: readonly Message[], level: ReportingLevel): TranscriptEntry[] {
+  entries(messages: readonly Message[], level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): TranscriptEntry[] {
     const entries: TranscriptEntry[] = [];
     const seen = new Set<string>();
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
-      for (const entry of this.project(message, messages, level)) {
+      for (const entry of this.project(message, level, needsHumanDecision)) {
         if (entry.essential || rank[entry.level] <= rank[level]) entries.push(entry);
       }
     }
     return entries;
+  }
+
+  /** Stable Standard projection shared by Standard and Detailed; Brief remains filtered. */
+  standardEntries(messages: readonly Message[], level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): TranscriptEntry[] {
+    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision);
   }
 
   /** Insert a paragraph gap before streamed text only when its nearest text
@@ -126,7 +93,7 @@ export class TranscriptReporting {
     return false;
   }
 
-  private *project(message: Message, messages: readonly Message[], level: ReportingLevel): Iterable<TranscriptEntry> {
+  private *project(message: Message, level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): Iterable<TranscriptEntry> {
     const base = { id: message.id, sourceId: message.id, createdAt: message.createdAt };
     if (message.kind === 'thinking') {
       if (message.chatToolActivity) {
@@ -135,22 +102,18 @@ export class TranscriptReporting {
         return;
       }
       if (!Array.isArray(message.thoughts)) return;
-      // Old untyped buffers can mix reasoning and activity. Only an exact,
-      // standalone public status survives; never pattern-match individual lines.
-      const line = message.thoughts.length === 1 ? message.thoughts[0] : undefined;
       const type = message.reportingActivity;
-      const verifiedStatus = typeof line === 'string' && statuses.has(line);
-      if (verifiedStatus || type === 'status' || type === 'tool') {
-        const safe = verifiedStatus || (type === 'tool' && typeof line === 'string' && safeCliActivity.has(line));
+      if (type === 'status' || type === 'tool') {
+        const activity = message.thoughts.join('\n');
+        if (!activity) return;
         yield { ...base, id: `activity:${ message.id }:0`, kind: 'activity',
-          label: type === 'tool' && !verifiedStatus ? 'Tool' : 'Status', level: 'debug',
-          text: safe && line !== undefined ? line : 'Details withheld' };
+          label: type === 'tool' ? 'Tool' : 'Status', level: 'debug', text: activity };
       }
       return;
     }
 
     if (message.kind === 'tool') {
-      if (ChatToolReporting.isBackgroundBrowse(message.recordedToolName ?? message.tool)) return;
+      if (level !== 'debug' && ChatToolReporting.isBackgroundBrowse(message.recordedToolName ?? message.tool)) return;
       const text = this.toolText(message, level);
       if (text) yield { ...base, kind: 'activity', label: 'Tool',
         level: message.status === 'running' || message.tool === 'Memory' || ChatToolReporting.isMemoryTool(message.recordedToolName) ? 'debug' : 'info', text };
@@ -173,13 +136,25 @@ export class TranscriptReporting {
         return;
       }
     }
-    if (message.kind === 'subagent_exchange' && returnCoveredByCard(message, messages)) return;
+    if (message.kind === 'subagent' || message.kind === 'subagent_exchange') return;
+    if (message.kind === 'proactive') {
+      if (message.result) {
+        // Preserve a path to child approvals/questions, but never keep unrelated
+        // tasks from the same result batch in the Standard transcript.
+        const items = message.result.items.filter(item => item.decisionIds?.length || needsHumanDecision?.(item));
+        if (items.length) yield { ...base, kind: 'card', label: 'Result', level: 'fatal',
+          message: { ...message, result: { ...message.result, items } } };
+        return;
+      }
+      if (LegacyAgentNotices.parseLegacyAgentNotice(message.headline, message.body)) return;
+    }
+    if ((message.kind === 'sulla' || message.kind === 'streaming') &&
+      message.text.includes('⟦SULLA_A2A:') && !this.agentMessages.strip(message.text).trim()) return;
     const report = Object.hasOwn(cards, message.kind) ? cards[message.kind] : undefined;
     if (!report) return;
-    const label = message.kind === 'proactive' && message.result ? 'Result' :
-      message.kind === 'user' && message.voiceIdentity ? 'Voice' : report.label;
+    const label = message.kind === 'user' && message.voiceIdentity ? 'Voice' : report.label;
     const classification = message.kind === 'sulla' || message.kind === 'streaming' ||
-      message.kind === 'html' || message.kind === 'channel' || message.kind === 'proactive'
+      message.kind === 'html' || message.kind === 'proactive'
       ? message.agentReporting : undefined;
     if (classification === 'brief' || classification === 'standard') {
       yield { ...base, label, kind: 'card', message, level: classification === 'brief' ? 'fatal' : 'info' };
@@ -190,21 +165,19 @@ export class TranscriptReporting {
   }
 
   private toolText(message: ToolMessage, level: ReportingLevel): string | undefined {
-    // Match the existing MessageDispatcher envelope on live and saved paths.
-    // Untyped legacy/demo cards and unsupported formatter labels fail closed.
+    if (level === 'debug') {
+      const toolName = message.recordedToolName || message.tool || 'unknown tool';
+      return `${ toolName } · ${ message.status || 'unknown' }`;
+    }
+
+    if (message.providerTool) return undefined;
+
+    // Preserve main's Standard projection: only typed tool envelopes with a
+    // known formatter label are shown, with their established friendly label.
     if (!/^\d+_tool_[\w.-]+$/.test(message.id)) return undefined;
     const isMemory = ChatToolReporting.isMemoryTool(message.recordedToolName);
     const label = isMemory ? 'Memory' : toolLabels.get(message.tool);
     const status = toolStatuses.get(message.status);
-    if (level !== 'debug') return label && status ? `${ label } · ${ status }` : undefined;
-
-    const safeSummary = label && safeToolSummaries.get(message.tool)?.includes(message.desc) ? message.desc : undefined;
-    const withheld = (message.desc && !safeSummary) || message.input || message.output || message.error || message.meta;
-    return [
-      isMemory ? 'Memory' : label ? message.tool : 'Tool name withheld',
-      status ? message.status : 'Status unavailable',
-      safeSummary,
-      withheld ? 'Details withheld' : undefined,
-    ].filter(Boolean).join(' · ');
+    return label && status ? `${ label } · ${ status }` : undefined;
   }
 }

@@ -8,6 +8,8 @@ import jwt from 'jsonwebtoken';
 import { containerRuntimeForExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 import { toolRegistry } from '@pkg/agent/tools';
+import { ToolSessionChatTransport } from '@pkg/agent/tools/ToolSessionChatTransport';
+import { ToolInputValidationError } from '@pkg/agent/tools/base';
 import { getChatCompletionsServer } from '@pkg/main/chatCompletionsServer';
 import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { getCurrentUserId } from '@pkg/main/sullaCloudAuth';
@@ -18,7 +20,7 @@ import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '@pkg
 import { loopbackOrigin } from '@pkg/utils/instance';
 
 const console = Logging.background;
-async function executeThroughRegistry(
+export async function executeThroughRegistry(
   ctx: RelayToolExecutionContext,
   category: string,
   toolName: string,
@@ -36,8 +38,9 @@ async function executeThroughRegistry(
   const tool = await toolRegistry.createTool(resolvedName);
   tool.approvalSignal = signal;
   tool.executionContext = ctx;
-  const executionTarget = toolRegistry.getExecutionTarget(resolvedName);
   const registered = ctx.thread_id ? GraphRegistry.get(ctx.thread_id)?.state : undefined;
+  new ToolSessionChatTransport().attachToVerifiedThread(tool, ctx.thread_id, registered);
+  const executionTarget = toolRegistry.getExecutionTarget(resolvedName);
   const isolatedState = {
     ...(registered ?? {}),
     toolExecutionContext: ctx,
@@ -54,19 +57,25 @@ async function executeThroughRegistry(
   };
   const containerRuntime = containerRuntimeForExecution(ctx, executionTarget);
   const state = containerRuntime ? isolatedState : (registered ?? isolatedState);
-  const result = containerRuntime
-    ? await withAgentContainerRuntime(containerRuntime, () => tool.invoke(args, state))
-    : await tool.invoke(args, state);
-
-  return result.success
-    ? { success: true, result: result.result }
-    : {
-      success: false,
-      error:   {
-        code:    'desktop_tool_failed',
-        message: result.error ?? (typeof result.result === 'string' ? result.result : 'Desktop tool failed'),
-      },
-    };
+  try {
+    const result = containerRuntime
+      ? await withAgentContainerRuntime(containerRuntime, () => tool.invoke(args, state))
+      : await tool.invoke(args, state);
+    return result.success
+      ? { success: true, result: result.result }
+      : {
+        success: false,
+        error:   {
+          code:    result.errorCode ?? 'desktop_tool_failed',
+          message: result.error ?? (typeof result.result === 'string' ? result.result : 'Desktop tool failed'),
+        },
+      };
+  } catch (error) {
+    if (error instanceof ToolInputValidationError) {
+      return { success: false, error: { code: 'invalid_tool_input', message: error.message } };
+    }
+    throw error;
+  }
 }
 
 let cloudTunnel: RelayToolTunnel | null = null;

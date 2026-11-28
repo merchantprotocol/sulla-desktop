@@ -7,6 +7,7 @@ export type ThreadAgentUrgency = 'normal' | 'needs-you' | 'failed';
 export type ThreadAgentScope = 'root' | 'child' | 'empty';
 
 export interface ObservedAgentCheckin { at: string; summary: string }
+export interface ObservedAgentActivity { at: number; count: number }
 export interface PresentedThreadAgent {
   row: AgentStateRow;
   agentId: string | null;
@@ -15,7 +16,7 @@ export interface PresentedThreadAgent {
   state: AgentRowState;
   urgency: ThreadAgentUrgency;
   checkins: readonly ObservedAgentCheckin[];
-  activity: readonly string[];
+  activity: readonly ObservedAgentActivity[];
 }
 export interface ThreadAgentActivityNode { agent: PresentedThreadAgent; depth: number; children: ThreadAgentActivityNode[] }
 export interface ThreadAgentActivityProjection {
@@ -29,16 +30,22 @@ export interface ThreadAgentActivityProjection {
 
 /** Projects the shared live-agent snapshot into only the current thread's proven tree. */
 export class ThreadAgentActivityPresenter {
-  static readonly activityWindowMs = 150_000;
+  static readonly activityWindowMs = 154_000;
   static readonly maxCheckinsPerAgent = 6;
-  static readonly maxActivityPerAgent = 30;
+
+  /** The marker the worker chart draws for an agent; the Detailed trace reuses it so both point at the same agent. */
+  static initials(agentId: string | null | undefined, fallback: string): string {
+    const stableName = agentId?.trim() || fallback;
+    return stableName.split(/[\s._/-]+/).filter(Boolean).slice(0, 2).map(part => part[0].toUpperCase()).join('') || 'S';
+  }
 
   private acceptedVersion = -1;
   private lastSnapshot?: AgentStateSnapshot;
   private activeThreadId?: string;
   private initialized = false;
   private checkins = new Map<string, ObservedAgentCheckin[]>();
-  private activity = new Map<string, string[]>();
+  private activity = new Map<string, ObservedAgentActivity[]>();
+  private actionCounts = new Map<string, number>();
   private current: ThreadAgentActivityProjection = { scope: 'empty', decisionIds: [], pendingDecisionIds: [], roots: [], agents: [] };
 
   project(snapshot: AgentStateSnapshot, threadId: string | undefined, now = Date.now(), decisions: readonly DecisionRecord[] = []): ThreadAgentActivityProjection {
@@ -48,6 +55,7 @@ export class ThreadAgentActivityPresenter {
       this.activeThreadId = threadId;
       this.checkins.clear();
       this.activity.clear();
+      this.actionCounts.clear();
       this.current = { threadId, scope: 'empty', decisionIds: [], pendingDecisionIds: [], roots: [], agents: [] };
     }
     if (!snapshot || snapshot.version < this.acceptedVersion ||
@@ -118,13 +126,14 @@ export class ThreadAgentActivityPresenter {
         this.checkins.set(row.key, history.slice(-ThreadAgentActivityPresenter.maxCheckinsPerAgent));
       }
     }
-    const activityAt = row.lastActivityAt;
-    if (activityAt && this.isRecent(activityAt, now, ThreadAgentActivityPresenter.activityWindowMs)) {
+    const count = Number.isFinite(row.actionCount) ? row.actionCount ?? 0 : 0;
+    const previous = this.actionCounts.get(row.key);
+    this.actionCounts.set(row.key, count);
+    const delta = previous !== undefined && count >= previous ? count - previous : 0;
+    if (delta > 0) {
       const history = this.activity.get(row.key) ?? [];
-      if (!history.includes(activityAt)) {
-        history.push(activityAt);
-        this.activity.set(row.key, history.slice(-ThreadAgentActivityPresenter.maxActivityPerAgent));
-      }
+      history.push({ at: now, count: delta });
+      this.activity.set(row.key, history);
     }
   }
 
@@ -134,14 +143,14 @@ export class ThreadAgentActivityPresenter {
       if (retained.length) this.checkins.set(key, retained); else this.checkins.delete(key);
     }
     for (const [key, entries] of this.activity) {
-      const retained = scopedKeys.has(key) ? entries.filter(at => this.isRecent(at, now, ThreadAgentActivityPresenter.activityWindowMs)).slice(-ThreadAgentActivityPresenter.maxActivityPerAgent) : [];
+      const retained = scopedKeys.has(key) ? entries.filter(sample => now >= sample.at && now - sample.at <= ThreadAgentActivityPresenter.activityWindowMs) : [];
       if (retained.length) this.activity.set(key, retained); else this.activity.delete(key);
     }
+    for (const key of this.actionCounts.keys()) if (!scopedKeys.has(key)) this.actionCounts.delete(key);
   }
 
   private present(row: AgentStateRow, hasPendingDecision: boolean): PresentedThreadAgent {
-    const stableName = row.agentId?.trim() || row.key;
-    const initials = stableName.split(/[\s._/-]+/).filter(Boolean).slice(0, 2).map(part => part[0].toUpperCase()).join('') || 'S';
+    const initials = ThreadAgentActivityPresenter.initials(row.agentId, row.key);
     const urgency: ThreadAgentUrgency = row.state === 'failed' ? 'failed' : row.state === 'blocked' || hasPendingDecision ? 'needs-you' : 'normal';
     return {
       row,
@@ -157,11 +166,6 @@ export class ThreadAgentActivityPresenter {
 
   private presentTree(node: AgentTreeNode, byKey: ReadonlyMap<string, PresentedThreadAgent>): ThreadAgentActivityNode {
     return { agent: byKey.get(node.row.key)!, depth: node.depth, children: node.children.map(child => this.presentTree(child, byKey)) };
-  }
-
-  private isRecent(value: string, now: number, windowMs: number): boolean {
-    const timestamp = Date.parse(value);
-    return Number.isFinite(timestamp) && timestamp <= now && now - timestamp <= windowMs;
   }
 
   private isValidNonFuture(value: string, now: number): boolean {

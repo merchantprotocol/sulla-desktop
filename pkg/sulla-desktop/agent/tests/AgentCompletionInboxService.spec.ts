@@ -4,6 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { AgentCompletionInboxService, type PendingCompletion } from '../app/Services/AgentCompletionInboxService';
+import { CompletionAcknowledgementService } from '../app/Services/CompletionAcknowledgementService';
 import { CompletionFormatter } from '../app/Services/CompletionFormatter';
 import { CompletionIdleDispatcher } from '../app/Services/CompletionIdleDispatcher';
 
@@ -13,9 +14,9 @@ const completion = (jobId: string, taskIndex: number): PendingCompletion => ({
   results: [{ label: `worker-${ taskIndex }`, status: 'completed', output: 'done', threadId: 'child' }],
 });
 
-const createInbox = () => {
+const createInbox = (clock: () => number = Date.now) => {
   const dispatcher = new CompletionIdleDispatcher();
-  const inbox = new AgentCompletionInboxService(dispatcher, new CompletionFormatter(8_000));
+  const inbox = new AgentCompletionInboxService(dispatcher, new CompletionFormatter(8_000), undefined, clock);
   return { dispatcher, inbox };
 };
 
@@ -32,6 +33,14 @@ describe('AgentCompletionInboxService', () => {
 
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(inbox.take('parent', 'thread').map(entry => entry.taskIndex)).toEqual([0, 1]);
+  });
+
+  it('stamps the original completion enqueue time used by parent wait measurement', () => {
+    // risk: parent-input dwell reports must use the real completion queue time.
+    const { inbox } = createInbox(() => 1234);
+    inbox.enqueue('parent', 'thread', completion('job-queued', 0));
+
+    expect(inbox.take('parent', 'thread')[0].queuedAtMs).toBe(1234);
   });
 
   it('holds stopped inboxes and offers every held task together when the run ends', () => {
@@ -80,5 +89,20 @@ describe('AgentCompletionInboxService', () => {
     inbox.acknowledge(oldest);
     for (let index = 0; index < 2048; index++) inbox.acknowledge(completion(`job-${ index }`, 0));
     expect(inbox.enqueue('parent', 'thread', oldest)).toBe(true);
+  });
+
+  it('acknowledges a decision notice without recording a child task completion', async() => {
+    // risk: lifecycle integrity — a parent decision notice must never mark its fake holder index as a finished child task.
+    const tasks = { markTaskCompletionDelivered: vi.fn(async() => undefined), releaseTaskCompletion: vi.fn(async() => undefined) };
+    const claims = { acknowledge: vi.fn() };
+    const acknowledgements = new CompletionAcknowledgementService(tasks, {} as any, claims);
+    const notice: PendingCompletion = { jobId: 'decision-7', taskIndex: 0, results: [], dedupeKey: 'decision:decision-7:0' };
+
+    await acknowledgements.acknowledge(notice);
+    await acknowledgements.release(notice);
+
+    expect(tasks.markTaskCompletionDelivered).not.toHaveBeenCalled();
+    expect(tasks.releaseTaskCompletion).not.toHaveBeenCalled();
+    expect(claims.acknowledge).toHaveBeenCalledWith(notice);
   });
 });

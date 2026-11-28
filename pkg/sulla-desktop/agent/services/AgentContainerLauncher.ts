@@ -39,6 +39,7 @@ import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
 import { getWebSocketClientService } from './WebSocketClientService';
 import { ProviderBridgeAuthorizeUnavailableError, ProviderCliBridgeService, usesContainerVaultAuthority, type ProviderCliAuthMode, type ProviderCliBridgeLease, configuredVaultBrokerProvider } from '../../vault-broker';
+import type { TurnTimingProviderRequestSink } from './TurnTiming';
 import { redisClient } from '../database/RedisClient';
 import {
   withProviderExecutionTransport,
@@ -1490,6 +1491,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     };
     const createBridge = (provider: ProviderName, _pinnedModel: string | undefined): Promise<ProviderCliBridgeLease> => {
       return (async() => {
+        const turnTiming = (run.state as any).__turnTiming as TurnTimingProviderRequestSink | undefined;
+        const runId = String((run.state.metadata as any).runId || turnTiming?.runId || crypto.randomUUID());
         let integrationId: 'anthropic' | 'claude-code' | 'codex' | 'openai';
         let accountId: string;
         let authMode: ProviderCliAuthMode | undefined;
@@ -1557,6 +1560,15 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           accountId,
           authMode,
           workspaceId,
+          runId,
+          turnTiming,
+          getTimingContext: () => {
+            const currentTurnTiming = (run.state as any).__turnTiming as TurnTimingProviderRequestSink | undefined;
+            return {
+              runId: String((run.state.metadata as any).runId || currentTurnTiming?.runId || runId),
+              turnTiming: currentTurnTiming,
+            };
+          },
           advertisedHost:   mcpUrl.hostname,
           advertisedOrigin: port => `http://${ HOST_RELAY_NAME }:${ HOST_RELAY_PORT }/_sulla/${ port }`,
           signal:         lifecycleAbort.signal,
@@ -1835,6 +1847,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       let output = '';
       let providerBuffer = '';
       let streamText = '';
+      let replyStreamId = crypto.randomUUID();
       let lastStreamFlush = 0;
       let settled = false;
       let abortForceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1896,7 +1909,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           reject(new AggregateError(error ? [error, cleanupError] : [cleanupError], 'Agent container cleanup remains pending'));
           return;
         }
-        emitProvider('', 'streaming_complete').catch(() => {});
+        closeStreamingSegment();
         emitProvider('', 'thinking_complete').catch(() => {});
         if (error) {
           if (cleanupReceipt.recoveryWorkspacePath) {
@@ -1918,7 +1931,10 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         if (!channel || !threadId) return;
         await getWebSocketClientService().send(channel, {
           type: 'assistant_message',
-          data: { content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now() },
+          data: {
+            content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now(),
+            ...(kind === 'streaming' || kind === 'streaming_complete' ? { replyStreamId } : {}),
+          },
         }).catch(() => {});
       };
       const flushStream = (force = false) => {
@@ -1928,16 +1944,21 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         const content = stripProtocolTagsStreaming(streamText);
         if (content.trim()) emitProvider(content, 'streaming').catch(() => {});
       };
-      const activity = (message: string) => {
-        if (!message) return;
+      const closeStreamingSegment = () => {
         flushStream(true);
         if (streamText.trim()) emitProvider('', 'streaming_complete').catch(() => {});
         streamText = '';
+        replyStreamId = crypto.randomUUID();
+      };
+      const activity = (message: string) => {
+        if (!message) return;
+        closeStreamingSegment();
         emitProvider(message, 'thinking').catch(() => {});
       };
       const processProviderLine = (line: string) => {
         let event: any;
         try { event = JSON.parse(line) } catch { return }
+        RunActivity.recordProviderStreamEvent(run.state.metadata, event);
         if (event.type === 'sulla.steer.ack' && typeof event.id === 'string') {
           if (pendingSteers.delete(event.id)) RunActivity.touch(run.state.metadata);
           return;
@@ -1953,7 +1974,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           }
           if (kind === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string') {
             streamText += `${ streamText.trim() ? '\n\n' : '' }${ item.text }`;
-            flushStream(true);
+            closeStreamingSegment();
           } else if (event.type === 'item.started') {
             if (kind === 'command_execution') activity(typeof item.command === 'string' ? `$ ${ item.command.slice(0, 120) }` : 'Running a shell command');
             else if (kind === 'file_change') activity('Editing files');
@@ -1969,6 +1990,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'thinking_delta' && typeof nested.delta.thinking === 'string') {
           activity(`💭 ${ nested.delta.thinking.replace(/\s+/g, ' ').trim().slice(0, 220) }`);
         }
+        if (nested?.type === 'message_stop') closeStreamingSegment();
         if (nested?.type === 'content_block_start' && nested.content_block?.type === 'tool_use') {
           activity(`Using ${ nested.content_block.name ?? 'a tool' }`);
           // Claude Code: in flight until its tool_result comes back in a user message.

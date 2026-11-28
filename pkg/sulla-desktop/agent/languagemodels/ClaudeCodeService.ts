@@ -24,11 +24,15 @@ import {
 } from './claudeBackgroundTasks';
 import { buildClaudeLaunchCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { ClaudeToolPolicy } from './claudeToolPolicy';
+import { ClaudeToolEventTracker } from './claudeToolEvents';
+import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
 import { legacyProviderFailure, VaultLocked } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
+import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
+import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { SupportSessionPolicy } from '../services/SupportSessionPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
@@ -43,15 +47,36 @@ import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeClaudeLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
-import { markSteerPending, onSteer } from '../utils/steerChannel';
+import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
+import { UsageRecorder } from './UsageRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
 import Logging from '@pkg/utils/logging';
 import { TurnHopTiming } from '../utils/turnHopTiming';
+import { LONG_TOOL_CEILING_MS, RunLivenessClock, describeHungTool, type RunToolInFlight } from '../services/RunLivenessClock';
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
+
+/** Turns Claude stream-json message stops into assistant segment boundaries. */
+export class ClaudeAssistantMessageStream {
+  private hasText = false;
+
+  constructor(private readonly callbacks: Partial<StreamCallbacks>) {}
+
+  noteText(): void { this.hasText = true; }
+
+  onStreamEvent(type: string): void {
+    if (type === 'message_start' || type === 'message_stop') this.finish();
+  }
+
+  finish(): void {
+    if (!this.hasText) return;
+    this.hasText = false;
+    try { this.callbacks.onMessageBoundary?.() } catch { /* observer callback */ }
+  }
+}
 
 function redactClaudeDiagnostic(value: unknown, messages: ChatMessage[]): string {
   const raw = value instanceof Error ? value.message : String(value ?? '');
@@ -251,12 +276,14 @@ export function resumeSessionUnusable(stderr: string): boolean {
 
 export class ClaudeCodeService extends BaseLanguageModel {
   private readonly toolPolicy: ClaudeToolPolicy;
+  private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   override managesOwnLoop(): boolean {
     return true;
   }
 
   // conversationId → Claude session_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
+  private readonly usageRecorder = new UsageRecorder(line => perf.log(line));
   private readonly recallDedupe = new RecallDedupe();
 
   // Routes background-task completions from held CLI processes back into
@@ -486,9 +513,10 @@ export class ClaudeCodeService extends BaseLanguageModel {
     return Promise.resolve(true);
   }
 
-  constructor(toolPolicy = new ClaudeToolPolicy()) {
+  constructor(toolPolicy = new ClaudeToolPolicy(), agentAwarenessPolicy = new AgentAwarenessPolicy()) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
+    this.agentAwarenessPolicy = agentAwarenessPolicy;
   }
 
   /** Non-streaming chat — buffers the whole response and returns it. */
@@ -744,6 +772,8 @@ export class ClaudeCodeService extends BaseLanguageModel {
     opts: { convId: string; isNewSession: boolean },
   ): Promise<string> {
     const stableParts: string[] = [];
+    const agentNetworkDirective = this.agentAwarenessPolicy.agentNetworkDirective(state?.metadata);
+    const agentBackgroundWorkDirective = this.agentAwarenessPolicy.agentBackgroundWorkDirective(state?.metadata);
 
     stableParts.push(`<platform_context>
 You are operating inside Sulla Desktop — an autonomous agentic platform built by Jonathon Byrdziak. You are not a chatbot or a brain being asked questions. You are an agent with real tools and real execution capability.
@@ -767,9 +797,9 @@ Rules that apply on every turn:
 - Browser → \`sulla browser/tab\` with action \`upsert\` or \`remove\` only
 - Recurring tasks become workflows, not one-off commands
 - Files: /mnt/sulla-files is your Human's own versioned file system, not your workspace. Save only finished work there, in the right existing folder, updated in place. Scratch goes in /mnt/worktrees/_scratch (or /tmp for throwaway files, which is on disk); the VM root and home don't survive a restart
-- You are part of a live multi-agent network — Heartbeat and other agents are active
-- Durable agent memory lives in Files under \`Memory/\` (provider-specific subfolders). Record durable facts there and ALSO call the observational-memory tool so recall stays current; never rely on the VM's ephemeral home directory.
-- Background work (Bash run_in_background, Monitor): if it finishes after your turn ends, Sulla wakes this conversation with the completion so you can act on it. Sub-agent and workflow-worker runs are NOT woken after they return — there, wait for the result inside the same turn (bounded loop) instead of promising to report back later
+${ agentNetworkDirective }
+- Durable agent memory lives in Files under \`Memory/\` (provider-specific subfolders). Record durable facts there; never rely on the VM's ephemeral home directory.
+${ agentBackgroundWorkDirective }
 </platform_context>`);
 
     stableParts.push(`<environment>
@@ -1003,7 +1033,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       purpose:       'system-prompt',
       suggestedName: `claude-system-${ crypto.randomUUID() }.md`,
       data:          new SupportSessionPolicy().appendSupportContext(
-        systemPromptFromMessages(messages) || await this.fallbackSystemPrompt(),
+        systemPromptFromMessages(messages) || await this.fallbackSystemPrompt(options.state),
         options.state?.metadata?.supportContext,
       ),
     });
@@ -1109,16 +1139,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Tool activities and model thinking will provide feedback
           }, 3000);
 
-          lastStreamActivityAt = Date.now();
+          liveness.start();
           stallTimer = setInterval(() => {
-            const silentMs = Date.now() - lastStreamActivityAt;
-            if (toolStarts.size > 0) {
-              const tools = [...toolStarts.values()];
-              if (tools.some(tool => /ask_user_question|approval|permission/i.test(tool.name) && Date.now() - tool.startedAt < 2 * 60 * 60_000)) return;
-              if (tools.every(tool => Date.now() - tool.startedAt < 30 * 60_000)) return;
+            const verdict = liveness.verdict();
+            if (verdict.kind === 'alive') return;
+            const silentMs = verdict.silentMs;
+            if (verdict.kind === 'tool_hung') {
               unresolvedTool = true;
+              hungTool = verdict.tool;
             }
-            if (silentMs < STALL_TIMEOUT_MS) return;
             stalled = true;
             stopStallWatchdog();
             cleanupMcp();
@@ -1127,7 +1156,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             scheduleForcedSettlement(() => new CliFaultError(
               'stall',
               unresolvedTool
-                ? 'Claude Code stopped reporting activity while a tool was unresolved. Recovery was not attempted because replay could duplicate side effects.'
+                ? hungToolMessage()
                 : `Claude Code stalled — no stream activity for ${ Math.round(STALL_TIMEOUT_MS / 60_000) } minutes, so the run was terminated.`,
               undefined,
               !unresolvedTool,
@@ -1139,6 +1168,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         let stdoutBuffer = '';
         let stderrBuffer = '';
         let textCollected = '';
+        const assistantMessages = new ClaudeAssistantMessageStream(callbacks);
+        // A tool call ran since the last text block; the next text block is a new paragraph.
+        let toolSinceText = false;
         let capturedSessionId: string | undefined = existingSession;
         let lastUsage: any;
         let errored = false;
@@ -1203,9 +1235,21 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // to time the gap between a tool_use block's input completing and its
         // matching tool_result arriving. Keyed by the tool_use id so parallel
         // tool calls are timed independently.
-        const toolStarts = new Map<string, { name: string; input?: unknown; startedAt: number }>();
         let unresolvedTool = false;
-        const toolTotals = new Map<string, { count: number; ms: number }>();
+        // Tool starts and results also drive the run's liveness clock, so a
+        // tool still running counts as activity for the stall detector.
+        const toolEvents = new ClaudeToolEventTracker({
+          onToolStarted: (event) => {
+            liveness.toolStarted(event.toolUseId, event.toolName);
+            callbacks.onToolStarted?.(event);
+          },
+          onToolEvent: (event) => {
+            liveness.toolFinished(event.toolUseId);
+            callbacks.onToolEvent?.(event);
+          },
+        }, Date.now, (name, ms, resultChars) => {
+          perf.log(`[ToolTiming] tool=${ name } ms=${ ms } resultChars=${ resultChars } convId=${ convId }`);
+        });
         let firstTokenAt = 0;
         const runStartedAt = Date.now();
         let spawnedAt = 0;
@@ -1220,29 +1264,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           const setupParts = Object.entries(runPhaseMarks).map(([key, ms]) => `${ key }Ms=${ ms }`).join(' ');
           perf.log(`[RunPhase] provider=claude-code convId=${ convId } setupMs=${ setupDoneAt - runPhaseStart } ${ setupParts } spawnMs=${ d(setupDoneAt, spawnedAt) } initMs=${ d(spawnedAt, initAt) } firstStreamMs=${ d(initAt || spawnedAt, firstStreamAt) } firstContentMs=${ d(firstStreamAt || initAt || spawnedAt, firstContentAt) } firstTextMs=${ d(firstContentAt || firstStreamAt || initAt || spawnedAt, firstTokenAt) } totalToTextMs=${ d(runPhaseStart, firstTokenAt) }`);
         };
-        const noteToolStart = (id?: string, name?: string, input?: unknown) => {
-          if (!id || toolStarts.has(id)) return;
-          toolStarts.set(id, { name: name ?? 'tool', input, startedAt: Date.now() });
-          callbacks.onToolStarted?.({ toolUseId: id, toolName: name ?? 'tool', input });
-        };
-        const noteToolResult = (id?: string, resultChars = 0, isError = false) => {
-          if (!id) return;
-          const started = toolStarts.get(id);
-          if (!started) return;
-          toolStarts.delete(id);
-          const ms = Date.now() - started.startedAt;
-          const agg = toolTotals.get(started.name) ?? { count: 0, ms: 0 };
-          agg.count += 1;
-          agg.ms += ms;
-          toolTotals.set(started.name, agg);
-          perf.log(`[ToolTiming] tool=${ started.name } ms=${ ms } resultChars=${ resultChars } convId=${ convId }`);
-          try {
-            callbacks.onToolEvent?.({
-              toolUseId: id, toolName: started.name, input: started.input, resultChars, isError,
-            });
-          } catch { /* ignore */ }
-        };
-
         // Kill THIS run's claude process inside the VM. Without a TTY, SSH
         // signal propagation isn't guaranteed — fire a follow-up kill so an
         // orphaned claude doesn't keep burning tokens after the user hits stop.
@@ -1279,12 +1300,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // from even delivering their prompt — the whole backend goes dark.
         // Watchdog scope is THIS CLI child process only, never agent-level
         // execution: recall agents and long runs are unbounded by design.
-        // Liveness = any stdout/stderr byte, so extended thinking and long
-        // in-CLI tool runs (10 min Bash default) reset the clock; only a
-        // completely dead stream trips the kill.
+        // Liveness is the whole loop (Jonathon, 2026-11-24): any stdout/stderr
+        // byte (stream-json events, thinking and text deltas), a steer, a
+        // tool_use starting, a tool_result arriving, and any tool_use still
+        // pending. A pending tool holds the run alive up to
+        // LONG_TOOL_CEILING_MS; past that it is reported as a hung tool.
         const STALL_TIMEOUT_MS = 15 * 60 * 1_000;
         const STALL_CHECK_MS = 30 * 1_000;
-        let lastStreamActivityAt = Date.now();
+        const liveness = new RunLivenessClock(STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS);
+        let hungTool: RunToolInFlight | undefined;
+        const hungToolMessage = () => hungTool
+          ? `Claude Code ${ describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
+          : 'Claude Code stopped reporting activity while a tool was unresolved. Recovery was not attempted because replay could duplicate side effects.';
         let stalled = false;
         let stallTimer: NodeJS.Timeout | null = null;
         const stopStallWatchdog = () => {
@@ -1311,37 +1338,35 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         proc.once('spawn', () => { spawnedAt = Date.now(); onSpawned() });
 
         /**
-       * Summarise a tool_use block into a short activity message like
-       * "Running Bash: ls /etc" or "Reading /etc/hosts". Keep it tight so
-       * the thinking bubble stays readable on mobile.
+       * Summarise a tool_use block for the activity line. The structured
+       * tool event separately carries the complete input and result.
        */
         const activityForToolUse = (name: string, input: any): string => {
-          const pretty = (s: string) => s.length > 80 ? `${ s.slice(0, 77) }…` : s;
           if (!input || typeof input !== 'object') return `Using ${ name }`;
           switch (name) {
           case 'Bash':
-            if (typeof input.command === 'string') return `$ ${ pretty(input.command) }`;
+            if (typeof input.command === 'string') return `$ ${ input.command }`;
             return 'Running a shell command';
           case 'Read':
-            if (typeof input.file_path === 'string') return `Reading ${ pretty(input.file_path) }`;
+            if (typeof input.file_path === 'string') return `Reading ${ input.file_path }`;
             return 'Reading a file';
           case 'Edit':
           case 'Write':
-            if (typeof input.file_path === 'string') return `${ name === 'Write' ? 'Writing' : 'Editing' } ${ pretty(input.file_path) }`;
+            if (typeof input.file_path === 'string') return `${ name === 'Write' ? 'Writing' : 'Editing' } ${ input.file_path }`;
             return `${ name === 'Write' ? 'Writing' : 'Editing' } a file`;
           case 'Glob':
-            if (typeof input.pattern === 'string') return `Searching for ${ pretty(input.pattern) }`;
+            if (typeof input.pattern === 'string') return `Searching for ${ input.pattern }`;
             return 'Searching files';
           case 'Grep':
-            if (typeof input.pattern === 'string') return `Grepping ${ pretty(input.pattern) }`;
+            if (typeof input.pattern === 'string') return `Grepping ${ input.pattern }`;
             return 'Grepping';
           case 'WebFetch':
           case 'WebSearch':
-            if (typeof input.url === 'string') return `Fetching ${ pretty(input.url) }`;
-            if (typeof input.query === 'string') return `Searching web: ${ pretty(input.query) }`;
+            if (typeof input.url === 'string') return `Fetching ${ input.url }`;
+            if (typeof input.query === 'string') return `Searching web: ${ input.query }`;
             return `${ name } request`;
           case 'Task':
-            if (typeof input.description === 'string') return `Task: ${ pretty(input.description) }`;
+            if (typeof input.description === 'string') return `Task: ${ input.description }`;
             return 'Spawning sub-task';
           case 'AskUserQuestion':
           case 'mcp__sulla-native__ask_user_question':
@@ -1364,10 +1389,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         };
 
         const reportedToolIds = new Set<string>();
-        const emitActivity = (msg: string, reportingActivity?: 'status' | 'tool') => {
-          if (!msg) return;
-          try { callbacks.onActivity?.(msg, reportingActivity) } catch { /* ignore */ }
-        };
+        const activityReporter = new ProviderToolActivityReporter(callbacks.onActivity);
+        const emitActivity = (msg: string, reportingActivity?: 'status' | 'tool') => activityReporter.report(msg, reportingActivity);
 
         const emitToolActivity = (id: string | undefined, name: string, input: unknown) => {
           if (id && reportedToolIds.has(id)) return;
@@ -1481,7 +1504,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return false;
           }
           steersInFlight.push({ content, message });
-          lastStreamActivityAt = Date.now();
+          liveness.touch();
           emitActivity('Steering Claude with your message…', 'status');
           log.log(`[ClaudeCodeService] steer written to running turn convId=${ convId } chars=${ content.length }`);
           return true;
@@ -1533,7 +1556,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               return;
             }
             if (idx >= 0) {
-              steersInFlight.splice(idx, 1);
+              const [consumed] = steersInFlight.splice(idx, 1);
+              if (consumed) markSteerDelivered(consumed.message, 'claude_replay');
               if (steerGraceTimer && !steersInFlight.length) { clearTimeout(steerGraceTimer); steerGraceTimer = null }
               emitActivity('Claude picked up your message', 'status');
             }
@@ -1567,7 +1591,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // tool_use block starts, thinking starts.
           const ev = parsed?.event;
           if (ev) {
-            if (!firstStreamAt && ev.type === 'message_start') firstStreamAt = Date.now();
+            if (ev.type === 'message_start') {
+              callbacks.onModelRequestStart?.();
+              assistantMessages.onStreamEvent(ev.type);
+              if (!firstStreamAt) firstStreamAt = Date.now();
+            }
+            if (ev.type === 'message_stop') {
+              assistantMessages.onStreamEvent(ev.type);
+              return;
+            }
           // Text chunks → stream to caller as content
             if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
               if (!promptConsumed) return;   // a CLI-initiated turn's text, not ours
@@ -1577,6 +1609,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               textDeltaCount++;
               if (!firstTextDeltaAt) firstTextDeltaAt = Date.now();
               textCollected += ev.delta.text;
+              assistantMessages.noteText();
               try { callbacks.onToken?.(ev.delta.text) } catch { /* ignore */ }
               return;
             }
@@ -1590,10 +1623,24 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               return;
             }
 
+            // A text block that follows a tool call is a new narration
+            // paragraph. Keep a paragraph break so the collected reply and
+            // any bubble that spans both don't read "…for Files:The cause…".
+            // Text blocks split for other reasons (citations, thinking) stay joined.
+            if (ev.type === 'content_block_start' && ev.content_block?.type === 'text') {
+              if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) {
+                textCollected += '\n\n';
+                try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
+              }
+              toolSinceText = false;
+              return;
+            }
+
             // Tool use block starting → emit a short activity message. Input
             // isn't filled in yet here for partial streaming, so the message
             // starts generic and content_block_stop below refines it.
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+              toolSinceText = true;
               stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               const name = ev.content_block.name ?? 'tool';
@@ -1609,7 +1656,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               const name = ev.content_block.name ?? 'tool';
               // Input is fully streamed → the CLI is about to RUN the tool. Start
               // the clock here so input-generation time isn't counted as tool time.
-              noteToolStart(ev.content_block.id, name, ev.content_block.input);
+              toolEvents.noteStart(ev.content_block.id, name, ev.content_block.input);
               emitToolActivity(ev.content_block.id, name, ev.content_block.input);
               emitFilePatch(name, ev.content_block.input);
               return;
@@ -1641,7 +1688,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 // Fallback start for CLI versions that batch the whole assistant
                 // message instead of emitting streamed content_block_stop events.
                 // Idempotent — won't override an earlier stream-path start.
-                noteToolStart(b.id, b.name, b.input);
+                toolSinceText = true;
+                toolEvents.noteStart(b.id, b.name, b.input);
                 emitToolActivity(b.id, b.name, b.input);
                 emitFilePatch(b.name, b.input);
               }
@@ -1655,13 +1703,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const blocks: any[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
             for (const b of blocks) {
               if (b?.type === 'tool_result') {
-                let chars = 0;
-                if (typeof b.content === 'string') {
-                  chars = b.content.length;
-                } else if (Array.isArray(b.content)) {
-                  chars = b.content.reduce((n: number, c: any) => n + (typeof c?.text === 'string' ? c.text.length : 0), 0);
-                }
-                noteToolResult(b.tool_use_id, chars, b.is_error === true);
+                toolEvents.noteResult(b.tool_use_id, b.content, b.is_error === true);
               }
             }
           }
@@ -1687,12 +1729,20 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             let toolMs = 0;
             let toolCount = 0;
             const breakdown: string[] = [];
-            toolTotals.forEach((agg, name) => {
+            toolEvents.totals.forEach((agg, name) => {
               toolMs += agg.ms;
               toolCount += agg.count;
               breakdown.push(`${ name }x${ agg.count }=${ agg.ms }ms`);
             });
             const ttft = firstTokenAt ? firstTokenAt - runStartedAt : -1;
+            this.usageRecorder.recordClaude(lastUsage, {
+              runId:       options.state?.metadata?.runId,
+              convId,
+              threadId:    capturedSessionId ?? existingSession,
+              model:       parsed.model ?? this.getModel(),
+              effort:      this.getEffort(),
+              sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
+            });
             perf.log(`[RunTiming] convId=${ convId } totalMs=${ totalMs } toolMs=${ toolMs } toolCount=${ toolCount } model+overheadMs=${ totalMs - toolMs } ttftMs=${ ttft } tools=[${ breakdown.join(', ') }]`);
 
             if (parsed.is_error) {
@@ -1703,11 +1753,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             } else {
               if (typeof parsed.result === 'string' && !textCollected) {
                 textCollected = parsed.result;
+                assistantMessages.noteText();
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
               recordUsage(parsed).catch(() => { /* ignore */ });
             }
+            assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
             // consumed yet — Claude runs it as a follow-up turn right after this
             // result. Keep the turn open for it. The grace timer covers a CLI
@@ -1747,7 +1799,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onStdoutData = (chunk: Buffer) => {
           if (settled && !holding) return;
-          lastStreamActivityAt = Date.now();
+          liveness.touch();
+          try { callbacks.onLiveness?.() } catch { /* liveness reporting is best-effort */ }
           stdoutBuffer += chunk.toString('utf-8');
           const lines = stdoutBuffer.split('\n');
           stdoutBuffer = lines.pop() ?? '';
@@ -1757,7 +1810,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onStderrData = (chunk: Buffer) => {
           if (settled) return;
-          lastStreamActivityAt = Date.now();
+          liveness.touch();
           const text = chunk.toString('utf-8');
           stderrBuffer += text;
           const trimmed = text.trim();
@@ -1780,7 +1833,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
           if (!settled) {
             settled = true;
-            const retrySafe = toolStarts.size === 0 && !unresolvedTool;
+            const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool;
             const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
             reject(handoffFault(new CliFaultError('spawn', `Claude Code process error: ${ err.message }.${ safety }`, err, retrySafe, !retrySafe)));
           }
@@ -1940,7 +1993,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             reject(new CliFaultError(
               'stall',
               unresolvedTool
-                ? 'Claude Code stopped reporting activity while a tool was unresolved. Recovery was not attempted because replay could duplicate side effects.'
+                ? hungToolMessage()
                 : `Claude Code stalled — no stream activity for ${ silentMin } minutes, so the run was terminated.`,
               undefined,
               !unresolvedTool,
@@ -1969,9 +2022,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             log.warn(`[ClaudeCodeService] runClaude errored: ${ msg.slice(0, 200) }`);
             const typedFailure = legacyProviderFailure('claude-code', msg, { exitCode: code });
             await handleClaudeAuthFailure(typedFailure);
-            reject(isPermanentCliFailure(typedFailure) && !(toolStarts.size > 0 || unresolvedTool)
+            reject(isPermanentCliFailure(typedFailure) && !(toolEvents.pendingCount > 0 || unresolvedTool)
               ? typedFailure
-              : new CliFaultError('process_exit', `Claude Code: ${ msg }`, typedFailure, !(toolStarts.size > 0 || unresolvedTool), Boolean(toolStarts.size > 0 || unresolvedTool)));
+              : new CliFaultError('process_exit', `Claude Code: ${ msg }`, typedFailure, !(toolEvents.pendingCount > 0 || unresolvedTool), Boolean(toolEvents.pendingCount > 0 || unresolvedTool)));
             return;
           }
 
@@ -1980,16 +2033,16 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             log.warn(`[ClaudeCodeService] runClaude exited nonzero (exitCode=${ code }; stderr=${ JSON.stringify(redactClaudeDiagnostic(stderrBuffer.trim(), messages)) })`);
             const typedFailure = legacyProviderFailure('claude-code', msg, { exitCode: code });
             await handleClaudeAuthFailure(typedFailure);
-            const retrySafe = toolStarts.size === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
+            const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
             const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
-            reject(!retrySafe && !(toolStarts.size > 0 || unresolvedTool)
+            reject(!retrySafe && !(toolEvents.pendingCount > 0 || unresolvedTool)
               ? typedFailure
-              : handoffFault(new CliFaultError('process_exit', `Claude Code: ${ msg }${ safety }`, typedFailure, retrySafe, !retrySafe && (toolStarts.size > 0 || unresolvedTool))));
+              : handoffFault(new CliFaultError('process_exit', `Claude Code: ${ msg }${ safety }`, typedFailure, retrySafe, !retrySafe && (toolEvents.pendingCount > 0 || unresolvedTool))));
             return;
           }
 
           if (!sawTerminalResult) {
-            const retrySafe = toolStarts.size === 0 && !unresolvedTool;
+            const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool;
             reject(handoffFault(new CliFaultError('protocol', 'Claude Code exited before emitting a terminal result event.', undefined, retrySafe, !retrySafe)));
             return;
           }
@@ -1999,11 +2052,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             log.warn(`[ClaudeCodeService] runClaude exited with no text (code=${ code }) stderr=${ stderrTail }`);
             const typedFailure = legacyProviderFailure('claude-code', stderrTail || 'Claude Code returned no output', { exitCode: code });
             await handleClaudeAuthFailure(typedFailure);
-            const retrySafe = toolStarts.size === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
+            const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
             const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
-            reject(!retrySafe && !(toolStarts.size > 0 || unresolvedTool)
+            reject(!retrySafe && !(toolEvents.pendingCount > 0 || unresolvedTool)
               ? typedFailure
-              : new CliFaultError('protocol', `Claude Code returned no output (exit code ${ code }). ${ stderrTail || 'Check credentials or VM status.' }${ safety }`, typedFailure, retrySafe, !retrySafe && (toolStarts.size > 0 || unresolvedTool)));
+              : new CliFaultError('protocol', `Claude Code returned no output (exit code ${ code }). ${ stderrTail || 'Check credentials or VM status.' }${ safety }`, typedFailure, retrySafe, !retrySafe && (toolEvents.pendingCount > 0 || unresolvedTool)));
             return;
           }
 
@@ -2019,10 +2072,16 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     }
   }
 
-  private async fallbackSystemPrompt(): Promise<string> {
+  private async fallbackSystemPrompt(state?: BaseThreadState): Promise<string> {
     try {
       const { buildFullSystemPrompt } = await import('../prompts/buildFullSystemPrompt');
-      return (await buildFullSystemPrompt({ provider: 'anthropic' })) || '';
+      return (await buildFullSystemPrompt({
+        provider: 'anthropic',
+        agentId: resolveAgentIdentity(state?.metadata ?? {} as any),
+        agentAwareness: typeof (state?.metadata as any)?.agentAwareness === 'boolean'
+          ? (state?.metadata as any).agentAwareness
+          : undefined,
+      })) || '';
     } catch {
       return '';
     }

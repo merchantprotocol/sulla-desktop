@@ -14,13 +14,14 @@
 // token batch "ticks" (110 ms, at most every 230 ms). Done settles once (420 ms) then fades.
 
 import { reactive, readonly } from 'vue';
+import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 export type ComposerGlowPulse = 'hit' | 'soft' | 'tick' | 'settle';
 
 export interface ComposerGlowState {
   /** A run is active: the glow sits at its activity level. Off fades it out. */
   active:    boolean;
-  /** 0-3, from the number of actions in the last 6 seconds. */
+  /** 0-3, from the number of actions in the last 6 seconds (level 0 is the active-run floor). */
   level:     0 | 1 | 2 | 3;
   streaming: boolean;
   /** A single tool call has been running for a while. */
@@ -50,6 +51,14 @@ export const browserGlowClock: ComposerGlowClock = {
 };
 
 export class ComposerGlow {
+  static isRunning(rootIsRunning: boolean, agents: readonly { state: AgentRowState }[]): boolean {
+    return rootIsRunning || agents.some(agent => agent.state === 'working');
+  }
+
+  static resolveColor(primaryColor: string | null | undefined, accent: string): string {
+    return primaryColor?.trim() || `var(--primary-color-override, ${ accent })`;
+  }
+
   static readonly windowMs = 6_000;
   static readonly deepAfterMs = 2_500;
   static readonly stalledAfterMs = 90_000;
@@ -119,12 +128,11 @@ export class ComposerGlow {
 
   toolFinished(id: string): void {
     const startedAt = this.runningTools.get(id);
-    if (startedAt === undefined) return;
+    if (startedAt === undefined) { this.action(); return; }
     this.runningTools.delete(id);
-    const wasDeep = this.mutable.deep;
     this.recompute();
-    // A long call ending is itself an event worth a hit; quick ones already hit on start.
-    if (wasDeep) this.action();
+    // Every result is a status-line event and gets the same hit as its start.
+    this.action();
   }
 
   /** One streamed batch of reply text. Throttled to the mockup's ~230 ms cadence. */

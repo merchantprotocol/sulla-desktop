@@ -86,7 +86,7 @@ export class ToolRegistry {
     applescript:        'Execute AppleScript to control macOS applications when Administrative Access is enabled.',
     meta:               'Tools for browsing available tools, installing skills, and meta management.',
     memory:             'Tools for the memory recall subconscious agent — Redis citation index lookup/store, tool discovery, and catalog browsing.',
-    observation:        'Observational memory tools for the subconscious observation curator agent.',
+    observation:        'Conversation keyword and log search tools, plus the restricted write_file tool.',
     bridge:             'Bidirectional communication bridge between the heartbeat (autonomous background agent) and the frontend (human-facing chat). Send messages, read messages, update and read human presence state.',
     bookmarks:          'Manage the app Bookmarks pane — save useful links and agent-owned items, search and list bookmarks, organize folders, move items, and remove them.',
     browser:            'Open/close tabs, read page content, click + fill forms, screenshot, exec JS, inspect cookies/history, background browsing, and desktop notifications. Open returns the page snapshot inline so you do not need a second call.',
@@ -406,9 +406,10 @@ export class ToolRegistry {
    * Minimal native tool set pushed to the primary agent in slim tool mode
    * (toolMode setting, default 'slim'). Everything else lives in the tool
    * catalog: discovered via browse_tools and invoked through exec with
-   * `sulla <category>/<tool> '<json>'`. ask_user_question stays native
-   * because it is a blocking, interactive card wired into the chat UI — it
-   * cannot render or pause the loop when run via the CLI.
+   * `sulla <category>/<tool> '<json>'`. ask_user_question is included natively
+   * for direct graph calls and in the CLI catalog as the same persistent,
+   * session-bound decision action; both paths render a card and return a
+   * receipt instead of blocking on the human.
    */
   static readonly SLIM_PRIMARY_TOOL_NAMES = [
     'browse_tools', 'exec', 'read_file', 'write_file', 'ask_user_question',

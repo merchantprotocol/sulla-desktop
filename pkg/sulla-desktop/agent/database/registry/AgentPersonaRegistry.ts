@@ -22,6 +22,8 @@ export interface ChatMessage {
   agentReporting?: 'brief' | 'standard';
   reportingActivity?: 'status' | 'tool';
   replyStreamId?: string;
+  /** Text segment of the reply stream; a closed bubble reopens only for its own segment. */
+  replySegment?: number;
   replyAttribution?: { agent?: string; model?: string };
   modelStatus?:      import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue;
   voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number };
@@ -37,16 +39,16 @@ export interface ChatMessage {
   };
   toolCard?: {
     toolRunId:     string;
-    toolName:      string;
+    toolName:      string; providerTool?: boolean; toolPayloadRef?: { threadId: string; toolRunId: string };
     description?:  string;
     status:        'running' | 'success' | 'failed';
     args?:         Record<string, unknown>;
     result?:       unknown;
     error?:        string | null;
-    /** Human-friendly display fields populated by toolCardFormatters */
-    label?:        string;
+    label?:        string; // label/summary: display fields from toolCardFormatters
     summary?:      string;
     input?:        string;
+    inputIsFull?:  boolean; // input is the complete serialized args, not a formatter summary
     output?:       string;
     outputFormat?: 'text' | 'code' | 'url' | 'json';
   };
@@ -122,7 +124,7 @@ export interface ChatMessage {
   toolApproval?: {
     approvalId: string;
     reason:     string;
-    command:    string;
+    command:    string; title?: string; expiresAt?: number;
     origin?:    { kind: string; [field: string]: unknown };
   };
   /** Multiple-choice question surfaced as an interactive ToolQuestion card.

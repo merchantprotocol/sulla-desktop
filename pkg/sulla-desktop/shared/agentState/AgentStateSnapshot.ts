@@ -39,6 +39,8 @@ export interface AgentStateRow extends ResultTracking {
  /** 0 = launched directly from the root chat. */
  depth: number;
  agentId: string | null;
+ /** True when this agent definition's live can_call policy permits delegation. */
+ canLaunchAgents?: boolean;
  /** Explicit existing Projects task assignment. */
  taskId?:            string;
  modelStatus?:       AgentModelStatusValue;
@@ -63,6 +65,10 @@ export interface AgentStateRow extends ResultTracking {
  endedAt: string | null;
  /** Latest task-scoped activity across start, check-in, model/tool turn, and settlement. */
  lastActivityAt: string;
+ /** Cumulative discrete provider-request/tool-step actions observed during this run. */
+ actionCount?: number;
+ /** Latest discrete action for live status text: kind and a safe label (tool name or "model call"), never arguments. */
+ lastAction?: { kind: 'model' | 'tool'; label: string; at: string } | null;
  lastCheckinAt: string | null;
  lastCheckinSummary: string | null;
  /** The oldest tool call the task is still running (e.g. a long shell command), when known. */

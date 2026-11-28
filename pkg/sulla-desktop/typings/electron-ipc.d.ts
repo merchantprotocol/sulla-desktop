@@ -14,6 +14,8 @@ import Electron from 'electron';
 import semver from 'semver';
 
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
+import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
+import type { TabContextMenuRequest, TabGroupPopoverChange, TabGroupPopoverRequest, TabHoverRequest } from '@pkg/shared/TabStripPopup';
 import type { UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
 import type { Direction, RecursivePartial } from '@pkg/utils/typeUtils';
 
@@ -77,11 +79,23 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
-  'internal-tab-view:chat-running': (tabId: string, running: boolean) => void;
+  'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:descriptor': (tabId: string) => void;
-  'tabs:drag-start': (payload: { tabId: string; descriptor: Record<string, unknown>; transient?: Record<string, unknown>; tabCount?: number }) => void;
+  'tabs:drag-start': (payload: {
+    tabId:        string;
+    descriptor:   Record<string, unknown>;
+    transient?:   Record<string, unknown>;
+    tabCount?:    number;
+    title?:       string;
+    favicon?:     string;
+    screenX?:     number;
+    screenY?:     number;
+    grabOffsetX?: number;
+    grabOffsetY?: number;
+  }) => void;
   'tabs:drag-end': (payload: { tabId: string; screenX: number; screenY: number; transient?: Record<string, unknown> }) => void;
+  'tabs:drag-cancel':               (payload: { tabId: string }) => void;
   'tabs:move-to-new-window': (payload: { tabId: string; descriptor: Record<string, unknown>; transient?: Record<string, unknown>; tabCount?: number }) => void;
   'tabs:transfer-released': (transferId: string, tabId: string) => void;
   'tabs:transfer-adopted': (transferId: string, tabId: string) => void;
@@ -201,7 +215,8 @@ export interface IpcMainEvents {
   // #region IPC Message Bus
   'message-bus:send': (channelId: string, message: any) => void;
   /** Content-free renderer send timing. */
-  'send-hop:log': (payload: { threadId: string; messageCount: number; marks: Record<string, number> }) => void;
+  'send-hop:log': (payload: { threadId: string; messageCount: number; route?: 'injected' | 'queued' | 'sent_fresh'; marks: Record<string, number> }) => void;
+  'human-send-wait:enqueued': (payload: { sendId: string; threadId: string; route: 'steer' | 'new_turn' | 'idle'; path?: 'injected' | 'queued' | 'sent_fresh'; enqueuedAtMs: number }) => void;
   // #endregion
 
   // #region Routine menu context (renderer → main)
@@ -235,14 +250,17 @@ export interface IpcMainEvents {
   // #endregion
 
   // #region Tab context menu (popup window)
-  'tab-context-menu:show': (payload: {
-    screenX: number;
-    screenY: number;
-    items:   string[];
-    tabData: Record<string, unknown>;
-  }) => void;
-  'tab-context-menu:action':  (action: string) => void;
-  'tab-context-menu:dismiss': () => void;
+  'tab-context-menu:show':    (payload: TabContextMenuRequest) => void;
+  'tab-context-menu:hide':    (id: string) => void;
+  'tab-hover:show':           (payload: TabHoverRequest) => void;
+  'tab-hover:hide':           (id: string) => void;
+  'tab-context-menu:action':  (requestId: string, action: string) => void;
+  'tab-context-menu:dismiss': (requestId: string) => void;
+  'tab-group-popover:show':   (payload: TabGroupPopoverRequest) => void;
+  'tab-group-popover:hide':   (requestId: string) => void;
+  'tab-group-popover:change': (requestId: string, change: TabGroupPopoverChange) => void;
+  'tab-group-popover:done':   (requestId: string) => void;
+  'tab-group-popover:dismiss': (requestId: string) => void;
   // #endregion
 
   // #region More menu (popup window)
@@ -264,7 +282,7 @@ export interface IpcMainInvokeEvents {
   'remote-chat:check-identity': () => void;
   'remote-chat:send': (frame: unknown) => boolean;
   'remote-chat:history': (thread: string, cursor: string, ids: string[], reconcileOnly: boolean) => unknown;
-  'chat:run-state': (channelId: string, threadId: string) => boolean;
+  'chat:run-state': (channelId: string, threadId: string) => boolean | null;
   'security:run-check': () => import('@pkg/main/security/types').SecurityCheckReport;
   'security:summary': () => import('@pkg/main/security/types').SecuritySummary;
   'security:lock-vault': () => { ok: boolean; error?: string };
@@ -505,6 +523,11 @@ export interface IpcMainInvokeEvents {
   'sulla-cloud:email-code-verify':     (email: string, code: string, name?: string) => { ok: boolean; error?: string; isNewUser?: boolean; needsPassword?: boolean; status: { signedIn: boolean; userId: string; activeContractorId: string; phone: string; name: string; contractorCount: number; lastError?: string } };
   'sulla-cloud:email-continue':        (email: string, password: string, name?: string) => { ok: boolean; error?: string; isNewUser?: boolean; accountExists?: boolean; retryAfter?: number; status: { signedIn: boolean; userId: string; activeContractorId: string; phone: string; name: string; contractorCount: number; lastError?: string } };
   'sulla-settings:wait-for-backends': (payload: { startupId: string; windowKey: string }) => void;
+  'vault:view-owned': (ownerId: string) => boolean;
+  'vault:view-open': (bounds: Electron.Rectangle, hint?: Record<string, unknown>) => { state: 'opened'; expiresAt: number } | { state: 'cancelled' };
+  'vault:view-theme': (ownerId: string, theme: import('@pkg/shared/vaultTheme').VaultTheme) => void;
+  'vault:view-bounds': (ownerId: string, bounds: Electron.Rectangle) => void;
+  'vault:view-hide': (ownerId: string) => void;
   'sulla-startup:stage': (payload: { startupId: string; windowKey: string; event: string; status: 'start' | 'end' | 'failure'; elapsedMs: number }) => boolean;
 
   // Settings → Sulla Cloud (see main/cloud/cloudLifecycle.ts). Status shape: CloudConnectionStatus.
@@ -695,7 +718,8 @@ export interface IpcMainInvokeEvents {
   'sulla-files:set-star':        (input: { starred: boolean; collectionId: string; fileId?: string; folderPath?: string }) => void;
   'sulla-files:operate':         (input: { action: 'move' | 'copy'; collectionId: string; items: { fileId?: string; folderPath?: string; targetPath: string }[] }) => void;
   'sulla-files:metadata':        (input: { fileId: string }) => any;
-  'sulla-files:preview-read':    (input: { fileId: string }) => import('@pkg/main/SullaFilesIpcPreviewReadService').SullaFilesPreviewReadResult;
+  'sulla-files:preview-read':    (input: { fileId: string; requestId: string }) => import('@pkg/main/SullaFilesIpcPreviewReadService').SullaFilesPreviewReadResult;
+  'sulla-files:preview-read-cancel': (input: { requestId: string }) => { cancelled: boolean };
   'sulla-files:live-join': (input:{fileId:string}) => import('@pkg/pages/files/liveTypes').FilesLiveJoin | {error:string};
   'sulla-files:live-start': (input:{peerId:string}) => {error?:string};
   'sulla-files:live-sync': (input:{peerId:string;message:string}) => {message?:string|null;error?:string};
@@ -751,6 +775,7 @@ export interface IpcMainInvokeEvents {
   'agents-list':                   () => { id: string; name: string; description: string; type: string; templateId: string; path: string }[];
   'agents:list':                   () => import('@pkg/main/agentsIpc').AgentsListResponse;
   'agents:result-tracking':          (ownerThread: string) => import('@pkg/shared/agentResults/AgentResultCard').ResultActivityRecord[];
+  'agents:trace-history':         (parentThreadId: string, jobId: string, taskIndex: number) => import('@pkg/agent/app/Services/AgentTraceHistory').AgentTraceHistoryData | null;
   'agents:state-snapshot':         () => import('@pkg/shared/agentState/AgentStateSnapshot').AgentStateSnapshot;
   'agents:message-job':            (jobId: string, taskIndex: number, message: string) => import('@pkg/shared/agentState/AgentStateSnapshot').AgentActionResult;
   'agents:stop-job':               (jobId: string) => import('@pkg/shared/agentState/AgentStateSnapshot').AgentActionResult;
@@ -791,8 +816,8 @@ export interface IpcMainInvokeEvents {
   'workflow-check-updated': (workflowId: string, editorUpdatedAt: string) => { changed: boolean; diskUpdatedAt: string };
 
   // DB-backed workflow reads (Phase 1 verification path for the Postgres cutover)
-  'workflow-db-list':     () => { id: string; name: string; description: string | null; status: import('@pkg/pages/editor/workflow/types').WorkflowStatus; updatedAt: string; nodeCount: number }[];
-  'workflow-db-get':      (workflowId: string) => any;
+  'workflow-db-list':     (options?: { strict?: boolean }) => { id: string; name: string; description: string | null; status: import('@pkg/pages/editor/workflow/types').WorkflowStatus; updatedAt: string; nodeCount: number }[];
+  'workflow-db-get':      (workflowId: string, options?: { strict?: boolean }) => any;
   'workflow-history-get': (workflowId: string, limit?: number) => { id: number; workflowId: string; changedBy: string | null; changeReason: string | null; createdAt: string; definitionBefore: unknown; definitionAfter: unknown }[];
   'workflow-run-summaries': () => import('@pkg/main/workflowRunSummaries').WorkflowRunSummaries;
   'workflow-run-detail':    (executionId: string) => import('@pkg/main/workflowRunSummaries').WorkflowRunDetail | null;
@@ -1285,7 +1310,7 @@ export interface IpcMainInvokeEvents {
 
   // #region Chat Messages (persistent storage with DB fallback)
   'chat-messages:save':          (id: string, state: any) => { success: boolean; error?: string };
-  'chat-messages:load':          (id: string) => { success: boolean; data?: any; error?: string };
+  'chat-messages:load':          (id: string) => { success: boolean; data?: any; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
   'chat-messages:load-before':   (input: { threadId: string; beforeMessageId: string; limit?: number }) => { success: boolean; data?: any[]; error?: string };
   'chat-messages:delete':        (id: string) => { success: boolean; error?: string };
   'chat-messages:delete-messages': (input: { threadId: string; messageIds: string[] }) => { success: boolean; error?: string };
@@ -1361,9 +1386,10 @@ export interface IpcMainInvokeEvents {
 export interface IpcRendererEvents {
   'remote-chat:frame': (frame: Record<string, unknown>) => void;
   'sulla:theme-changed': (theme: string) => void;
+  'sulla:primary-color-changed': (color: string | null) => void;
   'app:shutting-down': () => void;
   'internal-tab-view:crashed': (tabId: string) => void;
-  'internal-tab-view:chat-running': (tabId: string, running: boolean) => void;
+  'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
@@ -1401,7 +1427,11 @@ export interface IpcRendererEvents {
   'claude-oauth:result':            (result: import('@pkg/utils/claudeOAuthContract').ClaudeOAuthResult) => void;
   'desktop-relay:status-changed':   (status: { pairedUserId: string; connected: boolean; lastError?: string }) => void;
   'sulla-cloud-connection:status-changed': (status: Record<string, any>) => void;
-  'tab-context-menu:selected':      (action: string, tabData: Record<string, unknown>) => void;
+  'tab-context-menu:closed':        (requestId: string) => void;
+  'tab-context-menu:selected':      (requestId: string, action: string) => void;
+  'tab-group-popover:data':         (payload: TabGroupPopoverRequest) => void;
+  'tab-group-popover:changed':      (requestId: string, change: TabGroupPopoverChange) => void;
+  'tab-group-popover:closed':       (requestId: string) => void;
   'more-menu:selected':             (action: string, extra: Record<string, unknown> | null) => void;
   'more-menu:fetch-history':        () => void;
   'browser-context-menu:ai-action': (payload: {

@@ -14,10 +14,12 @@ vi.mock('electron', () => ({
       on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
       listeners: {} as Record<string, (...args: any[]) => void>,
       isDestroyed: () => false,
+      focus:       vi.fn(),
       close: vi.fn(),
       reload: vi.fn(),
     };
     setBounds = vi.fn();
+    setBackgroundColor = vi.fn();
   },
 }));
 
@@ -33,6 +35,64 @@ const ownerWindow = (id: number) => ({
 const manager = () => new (InternalTabViewManager as any)() as InternalTabViewManager;
 
 describe('InternalTabViewManager', () => {
+  it('forwards initial chat activity through owner readiness, transfer, and teardown', () => {
+    // risk: isolated chats lose Needs-you state while the shell is starting or after tear-off
+    const source = ownerWindow(205);
+    const target = ownerWindow(206);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+    instance.activate(source, 'chat-tab', 'main', bounds, { id: 'chat-tab', mode: 'chat' });
+    const tab = instance.tabs.get('chat-tab');
+    instance.setVisible(source, 'chat-tab', false);
+    instance.markChromeReady(source);
+    expect(source.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat-tab', false, {
+      state: 'idle', detail: 'nothing running or scheduled',
+    });
+
+    source.webContents.send.mockClear();
+    const attention = {
+      state:  'you',
+      detail: 'Approve deployment',
+    };
+    instance.notifyChatRunning(tab.view.webContents, 'chat-tab', false, attention);
+    expect(source.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat-tab', false, attention);
+
+    target.webContents.send.mockClear();
+    instance.moveToWindow('chat-tab', target);
+    expect(target.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat-tab', false, attention);
+    target.webContents.send.mockClear();
+    instance.markChromeReady(target);
+    expect(target.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat-tab', false, attention);
+
+    target.webContents.send.mockClear();
+    instance.destroy(target, 'chat-tab');
+    expect(target.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat-tab', false, {
+      state:  'idle',
+      detail: 'nothing running or scheduled',
+    });
+  });
+
+  it.each([true, false])('preserves rich activity across boolean events and transfer (legacy first: %s)', legacyFirst => {
+    const source = ownerWindow(215);
+    const target = ownerWindow(216);
+    const instance = manager() as any;
+    instance.activate(source, 'chat-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+    const sender = instance.tabs.get('chat-tab').view.webContents;
+    const working = { state: 'working', detail: 'Child agent is working' };
+    const attention = { state: 'you', detail: 'Reply requested' };
+    if (legacyFirst) instance.notifyChatRunning(sender, 'chat-tab', true);
+    instance.notifyChatRunning(sender, 'chat-tab', true, working);
+    instance.notifyChatRunning(sender, 'chat-tab', false);
+    expect(source.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat-tab', false, working);
+
+    instance.moveToWindow('chat-tab', target);
+    instance.markChromeReady(target);
+    expect(target.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat-tab', false, working);
+    instance.notifyChatRunning(sender, 'chat-tab', false, attention);
+    instance.notifyChatRunning(sender, 'chat-tab', true);
+    expect(target.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat-tab', true, attention);
+  });
+
   it('finds the single Capture Studio host by descriptor and focuses its owner', () => {
     // risk: duplicate studios could split media ownership and agent RPC state
     const owner = ownerWindow(201);
@@ -77,6 +137,7 @@ describe('InternalTabViewManager', () => {
     expect(instance.tabs.size).toBe(0);
     instance.activate(owner, 'one', 'main', bounds);
     const tab = instance.tabs.get('one');
+    expect(tab.view.setBackgroundColor).toHaveBeenCalledWith('#0d1117');
     expect(tab.view.webContents.loadURL).toHaveBeenCalledWith(expect.stringMatching(/^app:\/\/\.\/agent\.html\?tabHost=1&tabId=one&windowKey=main&startupId=/));
     expect(owner.contentView.addChildView).not.toHaveBeenCalled();
     instance.markChromeReady(owner);
@@ -86,6 +147,7 @@ describe('InternalTabViewManager', () => {
     instance.setBounds(owner, 'one', { ...bounds, width: 700 });
     instance.setVisible(owner, 'one', true);
     expect(tab.view.setBounds).toHaveBeenLastCalledWith({ ...bounds, width: 700 });
+    expect(tab.view.webContents.focus).not.toHaveBeenCalled();
   });
 
   it('keeps activated views detached until chrome readiness and attaches them together on signal', () => {
@@ -154,7 +216,7 @@ describe('InternalTabViewManager', () => {
     expect(owner.contentView.addChildView).not.toHaveBeenCalled();
   });
 
-  it('keeps child views with a background tab and notifies only when its host is disposed', () => {
+  it('reports native layout and tab switches without disposing the host', () => {
     // risk: switching tabs must hide a vault child without leaving it on top of the next tab
     const owner = ownerWindow(10);
     const instance = manager() as any;
@@ -165,9 +227,20 @@ describe('InternalTabViewManager', () => {
     const disposed = vi.fn();
     expect(instance.hostViewForSender(sender)).toBe(host);
     expect(instance.onHostDisposed(sender, disposed)).toEqual(expect.any(Function));
+    const layout = vi.fn();
+    const stop = instance.observeHostLayout(sender, layout);
+    expect(layout).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 20, height: 20 }, false);
     instance.setVisible(owner, 'vault-tab', false);
+    expect(layout).toHaveBeenLastCalledWith(null, false);
+    const moved = { x: 200, y: 60, width: 450, height: 340 };
+    instance.setBounds(owner, 'vault-tab', moved);
+    expect(layout).toHaveBeenLastCalledWith(null, false);
     expect(disposed).not.toHaveBeenCalled();
     instance.setVisible(owner, 'vault-tab', true);
+    expect(layout).toHaveBeenLastCalledWith(moved, true);
+    instance.beginShutdown();
+    expect(layout).toHaveBeenLastCalledWith(null, false);
+    stop();
     expect(disposed).not.toHaveBeenCalled();
     instance.destroy(owner, 'vault-tab');
     expect(disposed).toHaveBeenCalledOnce();
@@ -314,12 +387,12 @@ describe('InternalTabViewManager', () => {
     expect(owner.webContents.send).not.toHaveBeenCalled();
     instance.notifyChatRunning(chat, 'chat', true);
     instance.notifyChatRunning(chat, 'chat', true);
-    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('internal-tab-view:chat-running', 'chat', true);
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('internal-tab-view:chat-running', 'chat', true, expect.objectContaining({ state: 'working' }));
     instance.moveToWindow('chat', other);
-    expect(owner.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat', false);
-    expect(other.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat', true);
+    expect(owner.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat', false, expect.objectContaining({ state: 'idle' }));
+    expect(other.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat', true, expect.objectContaining({ state: 'working' }));
     chat.listeners['render-process-gone']();
-    expect(other.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat', false);
+    expect(other.webContents.send).toHaveBeenCalledWith('internal-tab-view:chat-running', 'chat', false, expect.objectContaining({ state: 'idle' }));
   });
 
   it('hands a tab its descriptor only through its own renderer', () => {

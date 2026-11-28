@@ -19,8 +19,8 @@
  */
 
 import type { WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
-import { ChatToolReporting } from '@pkg/agent/tools/ChatToolReporting';
-import { formatToolCard, formatToolResult, redactToolArgs } from '@pkg/agent/tools/toolCardFormatters';
+import { formatToolCard, formatToolResult, TOOL_PAYLOAD_POINTER_THRESHOLD } from '@pkg/agent/tools/toolCardFormatters';
+import { ToolResultCardProjector } from './ToolResultCardProjector';
 import { dispatchLogger as console } from '@pkg/agent/utils/agentLogger';
 import { stripProtocolTagsForUi, stripProtocolTagsStreaming } from '@pkg/agent/utils/stripProtocolTags';
 import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
@@ -30,20 +30,7 @@ import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
 import type { ChatMessage, AgentPersonaRegistry } from '../registry/AgentPersonaRegistry';
 import type { Ref } from 'vue';
 
-// ─── Display caps ───────────────────────────────────────────────
-// Renderer-side caps that stop a single tool result or a runaway
-// thinking bubble from blowing out the chat window's V8 heap,
-// localStorage quota, or DOM. Agent context is unaffected — these
-// caps apply only to what we store in reactive state for display.
-
-const MAX_TOOL_RESULT_CHARS = 20_000;
 const MAX_THINKING_CHARS    = 10_000;
-
-function capForDisplay(v: unknown, max = MAX_TOOL_RESULT_CHARS): unknown {
-  const s = typeof v === 'string' ? v : JSON.stringify(v ?? null);
-  if (s.length <= max) return v;
-  return `${ s.slice(0, max) }\n\n[truncated ${ s.length - max } chars]`;
-}
 
 function capText(s: string, max: number): string {
   return s.length <= max ? s : s.slice(s.length - max);
@@ -152,6 +139,46 @@ export class MessageDispatcher {
 
 // ─── Handler: chat / assistant / system messages ────────────────
 
+// Return the last bubble's content, or undefined if the final needs its own bubble.
+function reconcileStreamSegments(segments: string[], final: string, oneStream: boolean): string | undefined {
+  const last = segments[segments.length - 1];
+  if (segments.length === 1) {
+    // Main's exact-prefix rule counts Markdown padding. Only trim the edges
+    // for this extension check; the replacement is always the verbatim final.
+    const prefix = last.trim();
+    const incoming = final.trim();
+    if (incoming === prefix) return final; // same reply, only edge blank lines differ
+    if (incoming.length > prefix.length && prefix.length >= incoming.length * 0.6 && incoming.startsWith(prefix)) return final;
+  }
+  let rest = final;
+  for (const [index, segment] of segments.entries()) {
+    if (index > 0 && !rest.startsWith(segment) && !segment.startsWith(rest)) {
+      // Only a known segment boundary can supply a missing separator. After
+      // a line break leave the next line's indentation on the content itself.
+      rest = rest.replace(/^(?:[ \t]*\r?\n)+|^[ \t]+/, '');
+    }
+    if (segment.startsWith(rest)) return last; // the complete final is already visible
+    if (index === segments.length - 1 && oneStream) {
+      const unseen = rest.slice(segment.length);
+      const visibleLength = (text: string) => text.replace(/\s/g, '').length;
+      if (rest.startsWith(segment) && visibleLength(unseen) <= visibleLength(final) * 0.4) return rest;
+
+      // A single prose bubble can also gain a tail while its spacing is
+      // corrected. Use word boundaries to recognize an extension ONLY for
+      // replacement: never use this comparison to discard authoritative text.
+      if (segments.length === 1 && !rest.startsWith(segment)) {
+        const words = segment.split(/ +/);
+        const finalWords = rest.split(/ +/);
+        if (words.length < finalWords.length && words.every((word, i) => word === finalWords[i]) &&
+            visibleLength(segment) >= visibleLength(final) * 0.6) return final;
+      }
+    }
+    if (!rest.startsWith(segment)) break;
+    rest = rest.slice(segment.length);
+  }
+  return undefined;
+}
+
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
   if (msg.data && typeof msg.data === 'object' && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, msg.data as Record<string, unknown>)) return;
   const activity = msg.data as { kind?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity'] } | null;
@@ -177,7 +204,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
   if (activity?.kind === 'chat_tool_activity') {
     if (msg.type !== 'assistant_message' || !msgThreadId || activity.thread_id !== msgThreadId ||
-      !ChatToolReporting.describe(activity.chatToolActivity)) return;
+      typeof activity.chatToolActivity !== 'string') return;
     // IPC assigns an id and timestamp once per emitted event, not per
     // dispatch. Keep that identity in the saved message id, scoped to the
     // originating chat. Never collapse distinct events by their display text.
@@ -255,6 +282,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   const kindRaw = typeof data.kind === 'string' ? data.kind : undefined;
   const replyStreamId = msg.type === 'assistant_message' && typeof data.replyStreamId === 'string'
     ? data.replyStreamId : undefined;
+  const replySegment = replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
   const agentReporting = (msg.type === 'assistant_message' || msg.type === 'subconscious_message' || msg.type === 'chat_message') &&
     (data.role === undefined || data.role === 'assistant') &&
     (data.agentReporting === 'brief' || data.agentReporting === 'standard')
@@ -273,11 +301,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const target = kindRaw === 'streaming_complete' ? 'streaming' : 'thinking';
     if (target === 'streaming' && replyStreamId) {
       const reportedModel = typeof data.reportedModel === 'string' ? data.reportedModel.trim() : '';
-      // Only the segment being closed gets the producer's intent. Model attribution still
-      // updates all segments of this stream without reclassifying earlier narration.
+      // Final turn intent may arrive after the provider already closed this
+      // segment; apply it by ID to the completed bubble as well as the live one.
       const closing = agentReporting ? ctx.messages.findLast(message =>
         message.kind === 'streaming' && message.channelId === agentId && message.threadId === msgThreadId &&
-        message.replyStreamId === replyStreamId && !(message as ChatMessage & { _completed?: boolean })._completed) : undefined;
+        message.replyStreamId === replyStreamId) : undefined;
       if (closing) closing.agentReporting = agentReporting;
       for (const message of ctx.messages) {
         if (message.kind !== 'streaming' || message.channelId !== agentId || message.threadId !== msgThreadId ||
@@ -353,9 +381,13 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const reason = typeof ta?.reason === 'string' ? ta.reason.trim() : '';
     const command = typeof ta?.command === 'string' ? ta.command.trim() : '';
     if (!approvalId || !reason || !command) return;
+    if (ctx.messages.some(message => message.kind === 'tool_approval' && message.threadId === msgThreadId &&
+      message.toolApproval?.approvalId === approvalId)) return;
+    const title = typeof ta?.title === 'string' && ta.title.trim() ? ta.title.trim() : undefined;
+    const expiresAt = typeof ta?.expiresAt === 'number' && Number.isFinite(ta.expiresAt) ? ta.expiresAt : undefined;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_tool_approval_${ approvalId }`,
+      id:        `${ Number.isFinite(data?.timestamp) ? data.timestamp : Date.now() }_ws_tool_approval_${ approvalId }`,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -365,6 +397,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
         approvalId,
         reason,
         command,
+        ...(title ? { title } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
         origin: ta?.origin && typeof ta.origin === 'object' ? ta.origin : undefined,
       },
     });
@@ -566,7 +600,9 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   const belongsToReply = (message: ChatMessage) => message.channelId === agentId &&
     message.decisionFollowUpId === decisionFollowUpId &&
     message.agentReporting === agentReporting &&
-    (kind !== 'streaming' || message.replyStreamId === replyStreamId) &&
+    (kind !== 'streaming' || (replyStreamId === undefined
+      ? message.replyStreamId === undefined
+      : message.replyStreamId === replyStreamId)) &&
     message.replyAttribution?.agent === replyAttribution?.agent && message.replyAttribution?.model === replyAttribution?.model;
 
   if (kind === 'speak') {
@@ -607,40 +643,23 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
         break;
       }
     }
+    // A numbered chunk from a later segment never overwrites an open bubble
+    // from an earlier one (its close sentinel was lost or never sent): close
+    // that bubble and give the new segment its own.
+    const existingSegment = existingIdx !== -1 ? ctx.messages[existingIdx].replySegment : undefined;
+    if (existingIdx !== -1 && replySegment !== undefined && existingSegment !== undefined && existingSegment !== replySegment) {
+      (ctx.messages[existingIdx] as any)._completed = true;
+      existingIdx = -1;
+    }
     if (existingIdx !== -1) {
       ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
       return;
     }
 
-    // No open bubble. Before creating a new one, check whether this chunk is
-    // a continuation of a previously-sealed streaming bubble in the same turn
-    // (i.e. tool_call/thinking interjected mid-stream and sealed the bubble,
-    // and the next chunk arrived carrying the same prefix plus more text).
-    // Resurrect that bubble in place so the response keeps growing where the
-    // user was already reading it, instead of creating a duplicate below.
-    const trimmedIncoming = finalContent.trim();
-    let resurrectedIdx = -1;
-    for (let i = ctx.messages.length - 1; i >= 0; i--) {
-      const m = ctx.messages[i];
-      if (replyBoundary(m)) break;
-      if (m.role !== 'assistant') continue;
-      if (m.kind !== 'streaming' || m.threadId !== msgThreadId || !belongsToReply(m)) continue;
-      const prev = (m.content || '').trim();
-      if (!prev) continue;
-      if (trimmedIncoming.startsWith(prev) || prev.startsWith(trimmedIncoming)) {
-        resurrectedIdx = i;
-        break;
-      }
-    }
-    if (resurrectedIdx !== -1) {
-      const existing = ctx.messages[resurrectedIdx];
-      ctx.messages[resurrectedIdx] = { ...existing, content: finalContent, ...referenceUpdate };
-      (ctx.messages[resurrectedIdx] as any)._completed = false;
-      return;
-    }
-
-    // Fresh streaming segment with no prefix relationship to any prior bubble
-    // — collapse any open thinking bubble and start a new one.
+    // A streaming bubble belongs only to the provider segment identified by
+    // replyStreamId. Text similarity cannot reconnect a sealed segment: the
+    // next assistant message may legitimately start with the same words.
+    // Fresh streaming segment — collapse any open thinking bubble and start a new one.
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
       if (m.kind === 'thinking' && m.role === 'assistant' && !(m as any)._completed) {
@@ -661,6 +680,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ...(decisionFollowUpId ? { decisionFollowUpId } : {}),
       ...(replyAttribution ? { replyAttribution } : {}),
       ...(replyStreamId ? { replyStreamId } : {}),
+      ...(replySegment !== undefined ? { replySegment } : {}),
       ...referenceUpdate,
     });
     return;
@@ -712,7 +732,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       if (m.kind === 'streaming' && m.threadId === msgThreadId && belongsToReply(m)) recentStreamIndexes.push(i);
     }
 
-    if (!terminalRunError && recentStreamIndexes.length > 0) {
+    if (!terminalRunError && data?.standaloneReply !== true && recentStreamIndexes.length > 0) {
       // The user has already seen the streaming segments. NEVER wipe them
       // here — abort messages, error notices, and other status pings would
       // erase the actual response content (this is the bug where hitting
@@ -724,25 +744,16 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       //   2. Incoming content is something else (status, error, abort,
       //      separate follow-up). Let it through as a new bubble alongside
       //      the segments.
-      const streamedConcat = recentStreamIndexes
-        .slice()
-        .reverse()
-        .map(i => ctx.messages[i].content || '')
-        .join('');
-      const incoming = finalContent.trim();
-      const streamed = streamedConcat.trim();
-      const alreadyShown = streamed.length > 0 && (
-        streamed === incoming ||
-        (streamed.length >= Math.max(1, incoming.length * 0.6) && incoming.startsWith(streamed)) ||
-        streamed.startsWith(incoming)
-      );
-      if (alreadyShown) {
-        // A final dump can carry the last part of a formatted block after
-        // a throttled stream update. Keep it in the existing bubble.
-        const lastSegment = recentStreamIndexes[0];
-        if (recentStreamIndexes.length === 1 && incoming.length > streamed.length && incoming.startsWith(streamed)) {
-          ctx.messages[lastSegment] = { ...ctx.messages[lastSegment], content: finalContent };
-        }
+      const lastSegment = recentStreamIndexes[0];
+      // The final reply carries no stream id. Its extra text can only go into
+      // the last segment when every segment here provably belongs to one stream.
+      const lastStreamId = ctx.messages[lastSegment].replyStreamId;
+      const oneStream = recentStreamIndexes.length === 1 ||
+        (lastStreamId !== undefined && recentStreamIndexes.every(i => ctx.messages[i].replyStreamId === lastStreamId));
+      const segments = recentStreamIndexes.slice().reverse().map(i => ctx.messages[i].content);
+      const tail = reconcileStreamSegments(segments, finalContent, oneStream);
+      if (tail !== undefined) {
+        if (tail !== ctx.messages[lastSegment].content) ctx.messages[lastSegment] = { ...ctx.messages[lastSegment], content: tail };
         if (explicitReferences?.length) ctx.messages[lastSegment] = { ...ctx.messages[lastSegment], ...referenceUpdate };
         // Close any open thinking bubble and swallow the duplicate dump.
         for (let i = ctx.messages.length - 1; i >= 0; i--) {
@@ -849,7 +860,11 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
   if (phase === 'tool_call') {
     const toolRunId = typeof data?.toolRunId === 'string' ? data.toolRunId : null;
     const toolName = typeof data?.toolName === 'string' ? data.toolName : 'unknown';
-    const args = data?.args && typeof data.args === 'object' ? data.args : {};
+    const args = data?.args ?? {};
+    const argsRecord = args && typeof args === 'object' && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : { value: args };
+    const fullInput = typeof args === 'string' ? args : JSON.stringify(args, null, 2) ?? String(args);
 
     ctx.currentActivity.value = toolNameToVerb(toolName);
 
@@ -867,23 +882,16 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
       }
     }
 
-    // Hidden browser publishes its own payload-free lifecycle in the originating thread.
-    if (toolName === 'emit_chat_message' || toolName === 'emit_chat_image' || ChatToolReporting.isBackgroundBrowse(toolName)) {
-      return;
-    }
-
-    // Every tool call stays structured so the renderer can keep its status,
-    // input, and result inside the thinking bubble. The old allowlist turned
-    // selected calls into plain text and let generic CLI `exec` calls escape
-    // as separate transcript cards.
+    // Every tool call stays structured so the renderer can retain its exact
+    // arguments, status, result and error in the saved transcript.
 
     if (toolRunId) {
       const existingId = ctx.toolRunIdToMessageId.get(toolRunId);
       if (existingId && ctx.messages.some(message => message.id === existingId && message.threadId === msgThreadId)) return;
       const messageId = `${ Date.now() }_tool_${ toolRunId }`;
-      const safeArgs = redactToolArgs(toolName, args) as Record<string, unknown>;
-      const description = typeof safeArgs?.description === 'string' ? safeArgs.description : undefined;
-      const display = formatToolCard(toolName, safeArgs);
+      const rawDescription = (argsRecord as Record<string, unknown>).description;
+      const description = typeof rawDescription === 'string' ? rawDescription : undefined;
+      const display = formatToolCard(toolName, argsRecord);
       const message: ChatMessage = {
         id:        messageId,
         channelId: agentId,
@@ -894,12 +902,14 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
         toolCard:  {
           toolRunId,
           toolName,
+            providerTool: data?.kind === 'provider',
           description,
           status:       'running',
-          args:         safeArgs,
+          args:         argsRecord,
           label:        display.label,
           summary:      display.summary,
-          input:        display.input,
+          input:        fullInput,
+          inputIsFull:  true,
           outputFormat: display.outputFormat,
         },
       };
@@ -911,27 +921,12 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
   if (phase === 'tool_result') {
     ctx.currentActivity.value = 'Thinking';
     const toolRunId = typeof data?.toolRunId === 'string' ? data.toolRunId : null;
-    const success = data?.success === true;
-    const error = typeof data?.error === 'string' ? data.error : null;
-    const result = capForDisplay(data?.result);
-
     if (toolRunId) {
       const messageId = ctx.toolRunIdToMessageId.get(toolRunId);
       if (messageId) {
         const message = ctx.messages.find(m => m.id === messageId);
-        if (message?.toolCard) {
-          message.toolCard.status = success ? 'success' : 'failed';
-          message.toolCard.error = error;
-          message.toolCard.result = result;
-          const resultDisplay = formatToolResult(
-            message.toolCard.toolName,
-            message.toolCard.args ?? {},
-            result,
-            error,
-          );
-          if (resultDisplay.output) message.toolCard.output = capForDisplay(resultDisplay.output) as string;
-          if (resultDisplay.outputFormat) message.toolCard.outputFormat = resultDisplay.outputFormat;
-        }
+        if (message?.toolCard) new ToolResultCardProjector(formatToolResult, TOOL_PAYLOAD_POINTER_THRESHOLD)
+          .project(message.toolCard, data, msgThreadId);
         ctx.toolRunIdToMessageId.delete(toolRunId);
       }
     }
@@ -1285,9 +1280,6 @@ const TOOL_VERB_MAP: Record<string, string> = {
   calendar_list:               'Checking calendar',
   calendar_create:             'Creating event',
   calendar_list_upcoming:      'Checking schedule',
-  // Memory
-  add_observational_memory:    'Remembering',
-  remove_observational_memory: 'Forgetting',
   // Skills / Projects
   create_skill:                'Creating skill',
   // Channel
