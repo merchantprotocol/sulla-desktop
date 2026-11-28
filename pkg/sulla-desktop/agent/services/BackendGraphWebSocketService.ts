@@ -70,6 +70,7 @@ import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type
 import Logging from '@pkg/utils/logging';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle } from './TurnTiming';
 import type { TurnTimingOutcome, TurnTimingProvider } from './TurnTiming';
+import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
@@ -519,14 +520,7 @@ export class BackendGraphWebSocketService {
   }
 
   private async runInConversationContainer<T>(state: AgentGraphState, channelId: string, threadId: string, action: () => T, onProgress?: (message: string) => void, signal?: AbortSignal, assertOwner: () => void = () => {}): Promise<Awaited<T>> {
-    const { modelRouter } = await import('../languagemodels/modelRouter');
-    const routedAgentId = resolveAgentIdentity(state.metadata);
-    const definition = routedAgentId ? await agentDefinitionService.findBySlug(routedAgentId).catch(() => null) : null;
-    const { effectiveModelChoice } = await import('../languagemodels/threadModelChoice');
-    const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
-    const inherited = !(state.metadata as any).workerModelChatOverride && state.metadata.inheritedResumeModel;
-    const choice = workerRoute || inherited ? undefined : effectiveModelChoice({ provider: state.metadata.agent?.provider, model: state.metadata.agent?.model, effort: state.metadata.agent?.effort, metadata: state.metadata, agentChoice: definition?.model_choice });
-    const routed = (workerRoute ? await workerModelRouting.resolveRoute(workerRoute, signal) : inherited ? [await modelRouter.checkInheritedResume(inherited)] : await modelRouter.resolve('agents', choice))[0];
+    const routed = await this.resolveConversationContainerModel(state, signal);
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
     return executeWithContainerLifecycleRecovery(
@@ -534,6 +528,28 @@ export class BackendGraphWebSocketService {
       lost => { assertOwner(); return this.recoverConversationContainer(channelId, threadId, provider, state, lost) },
       action,
     );
+  }
+
+  private async resolveConversationContainerModel(state: AgentGraphState, signal?: AbortSignal): Promise<ModelCandidate | undefined> {
+    const { InheritedModelUnavailableError, modelRouter } = await import('../languagemodels/modelRouter');
+    const routedAgentId = resolveAgentIdentity(state.metadata);
+    const definition = routedAgentId ? await agentDefinitionService.findBySlug(routedAgentId).catch(() => null) : null;
+    const { effectiveModelChoice } = await import('../languagemodels/threadModelChoice');
+    const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
+    const inherited = !(state.metadata as any).workerModelChatOverride && state.metadata.inheritedResumeModel;
+    const choice = workerRoute ? undefined : effectiveModelChoice({ provider: state.metadata.agent?.provider, model: state.metadata.agent?.model, effort: state.metadata.agent?.effort, metadata: state.metadata, agentChoice: definition?.model_choice });
+    const { resolveModelSlot } = await import('../languagemodels/modelSlotRouting');
+    const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious' : 'agents';
+    let candidates: ModelCandidate[];
+    if (workerRoute) candidates = await workerModelRouting.resolveRoute(workerRoute, signal);
+    else if (inherited) {
+      try { candidates = [await modelRouter.checkInheritedResume(inherited)]; }
+      catch (error) {
+        if (!(error instanceof InheritedModelUnavailableError)) throw error;
+        candidates = await modelRouter.resolve(target, choice);
+      }
+    } else candidates = await modelRouter.resolve(target, choice);
+    return candidates[0];
   }
 
   constructor(private readonly turnPreparer = new DelegatedTurnPreparer(), dependencies: { inboxRepository?: AgentInboxRepository; inboxReceiverResolver?: AgentInboxReceiverResolver; inboxRunGuard?: ReceiverRunGuard } = {}) {
