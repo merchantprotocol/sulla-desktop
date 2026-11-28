@@ -13,16 +13,41 @@ export class WorkerModelSelection {
     if (!meta.delegatedJobId || !Number.isInteger(meta.delegatedTaskIndex) || meta.workerModelRoute || meta.workerModelChatOverride) return;
     const prior: ModelCandidate | undefined = meta.savedInheritedModel;
     if (prior?.provider === candidate.provider && prior.model === candidate.model && prior.effort === candidate.effort) return;
-    const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
-    const saved = await agentJobProvider.states.mutateJob(meta.delegatedJobId, job => {
-      const task = job.tasks[meta.delegatedTaskIndex];
-      if (!task || task.threadId !== meta.threadId || (task.generation ?? 1) !== (meta.delegatedGeneration ?? 1) ||
-          !['running', 'parked'].includes(job.status) || !['queued', 'running', 'parked'].includes(task.status) || task.workerModelRoute) {
-        throw new InfrastructureFailure('Inherited worker selection belongs to a different execution.');
-      }
-      return { ...job, tasks: job.tasks.map((item, index) => index === meta.delegatedTaskIndex ? { ...item, inheritedModel: { ...candidate } } : item) };
-    }, undefined, false);
-    if (!saved) throw new InfrastructureFailure('Cannot record model selection for the delegated job.');
+    let skipReason: string | undefined;
+    let liveOwnershipConflict = false;
+    let persisted = false;
+    try {
+      const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
+      const saved = await agentJobProvider.states.mutateJob(meta.delegatedJobId, job => {
+        if (!['running', 'parked'].includes(job.status)) {
+          skipReason = `job status is ${ job.status}`;
+          return undefined;
+        }
+        const task = job.tasks[meta.delegatedTaskIndex];
+        if (!task || !['queued', 'running', 'parked'].includes(task.status)) {
+          skipReason = 'task is no longer active';
+          return undefined;
+        }
+        if (task.threadId !== meta.threadId || (task.generation ?? 1) !== (meta.delegatedGeneration ?? 1)) {
+          liveOwnershipConflict = true;
+          throw new InfrastructureFailure('Inherited worker selection belongs to a different live execution.');
+        }
+        if (task.workerModelRoute) {
+          skipReason = 'task now has a saved worker model route';
+          return undefined;
+        }
+        return { ...job, tasks: job.tasks.map((item, index) => index === meta.delegatedTaskIndex ? { ...item, inheritedModel: { ...candidate } } : item) };
+      }, undefined, false);
+      persisted = Boolean(saved);
+    } catch (error) {
+      if (liveOwnershipConflict) throw error;
+      console.warn(`[WorkerModelSelection] could not persist inherited model selection for job=${ meta.delegatedJobId }; continuing with the resolved model.`, error);
+      return;
+    }
+    if (!persisted) {
+      console.info(`[WorkerModelSelection] skipped inherited model persistence for job=${ meta.delegatedJobId }: ${ skipReason ?? 'job no longer exists'}.`);
+      return;
+    }
     meta.savedInheritedModel = { ...candidate };
   }
 
