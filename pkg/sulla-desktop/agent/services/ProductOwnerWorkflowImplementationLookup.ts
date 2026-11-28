@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { createHash } from 'node:crypto';
 
-import { isWorkflowThreadId } from '../../shared/productOwnerWorkflow';
+import { isWorkflowThreadId } from './ProductOwnerWorkflowHistory';
 import type { ResultReference } from '../../shared/agentResults/AgentResultCard';
 import type { AgentJob } from '../tools/agents/jobRegistry';
 import type { JobLineageRootChatThreadFinder } from './TabVisibilityResolver';
