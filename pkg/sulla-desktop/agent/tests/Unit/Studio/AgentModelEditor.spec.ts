@@ -320,7 +320,7 @@ it('imports a local v3 agent JSON file and opens its freshly read profile', asyn
   };
   f.invoke.mockImplementation(async(channel, ...args) => {
     if (channel !== 'agent-definitions:import') return original(channel, ...args);
-    expect(args).toEqual([manifest]);
+    expect(args).toEqual([manifest, { includeModelTiers: true }]);
     f.agent = { ...f.agent, id: 'file-id', slug: 'file-reviewer', name: 'Imported agent' };
     f.state.workerBindings['file-reviewer'] = {
       agentId: 'file-id', revision: 1, editToken: 'file-owned',
