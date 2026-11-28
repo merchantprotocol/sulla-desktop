@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch, type Ref } from 'vue';
 import { ChatDecisions } from '../../composables/useChatDecisions';
+import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
 import { useChatController } from '../../controller/useChatController';
 import { AgentWorkTree, type AgentWorkNode } from '../../messages/AgentWorkTree';
 import { ThreadGoalProgress, type ThreadWorkstream } from '../../messages/ThreadGoalProgress';
+import { ActivityBinProjector, ActivityTrail } from '../../messages/sideDock';
 import { agentCountSummary, deriveThreadActivity, parkedActivity } from '../../messages/threadActivity';
 import { AgentActionController } from '@pkg/services/agentState/AgentActionController';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
@@ -31,7 +33,11 @@ export class AgentLanesBindings {
     const actions = new AgentActionController(ipcRenderer as any, client);
     const context = inject<{ backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 
-    const now = ref(Date.now());
+    // The thread's shared activity source owns the clock, trail and rows; the client is the fallback.
+    const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
+    const now = threadActivity?.snapshotClock ?? ref(Date.now());
+    const trail = threadActivity?.activityTrail ?? new ActivityTrail();
+    const activityBinProjector = new ActivityBinProjector();
     const messaging = reactive(new Set<string>());
     const drafts = reactive<Record<string, string>>({});
     const notice = reactive<Record<string, string>>({});
@@ -49,7 +55,8 @@ export class AgentLanesBindings {
       emit('show-for-you');
     }
     const threadId = context.backendThreadId;
-    const snapshot = computed(() => client.snapshot.value.rows);
+    const snapshot = computed(() => threadActivity?.projection.value.agents.map(agent => agent.row) ?? client.snapshot.value.rows);
+    if (!threadActivity) watch(() => snapshot.value, rows => trail.record(rows, now.value), { immediate: true });
     const scoped = computed(() => snapshot.value.filter(row => row.rootThreadId === threadId.value));
     const live = computed(() => scoped.value.filter(AgentWorkTree.live));
     const saved = ref<{ threadId?: string; rows: WorkflowRunRow[] }>({ rows: [] });
@@ -376,10 +383,24 @@ export class AgentLanesBindings {
       if (!opened) flash(row.key, 'Could not open it; it may have finished.');
     }
 
+    /** One 24-bar activity meter per job card, read from the shared trail. */
+    const activityMeters = computed(() => {
+      const meters = new Map<string, { values: number[]; max: number }>();
+      for (const node of sections.value.flatMap(section => section.nodes)) {
+        const values = activityBinProjector.values(trail.samples(node.row.key), now.value);
+        meters.set(node.row.key, { values, max: Math.max(0, ...values) });
+      }
+      return meters;
+    });
+    function meterBars(key: string): number[] {
+      const meter = activityMeters.value.get(key);
+      return meter ? meter.values.map(count => activityBinProjector.height(count, meter.max)) : [];
+    }
+
     let timer: ReturnType<typeof setInterval> | null = null;
     function clearConfirm(): void { confirmStop.value = '' }
     onMounted(() => {
-      timer = setInterval(() => { now.value = Date.now() }, 1000);
+      if (!threadActivity) timer = setInterval(() => { (now as Ref<number>).value = Date.now() }, 1000);
       window.addEventListener('click', clearConfirm);
     });
     onBeforeUnmount(() => {
@@ -393,6 +414,7 @@ export class AgentLanesBindings {
       recentOutcomes, focusedRecent, focusReport, showEarlier, visibleRecent, sectionOpen, rememberSection,
       revealJob, jobTitle, nodeFor, relationTitle, linkedQuestions, summary, jobState, responseFor,
       formatModel, selectionSource, modelCaption, resultMessageFor, jump, toggleMessage, send, stop, openAgent,
+      meterBars,
     };
   }
 }

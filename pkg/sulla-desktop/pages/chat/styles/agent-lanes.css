@@ -49,7 +49,7 @@
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
 }
 .ln-job {
-  display: grid; grid-template-columns: 9px minmax(0, 1fr) auto; gap: 2px 6px;
+  display: grid; grid-template-columns: 9px minmax(0, 1fr) auto auto; gap: 2px 6px;
   align-items: baseline; text-align: start; cursor: pointer;
   width: 100%; padding: 8px; border-radius: 7px;
   color: var(--text-primary); background: transparent; border: 0;
@@ -64,6 +64,8 @@
 .ln-job-title { min-width: 0; font-weight: 650; overflow-wrap: anywhere; line-height: 1.35; }
 .ln-job-meta { grid-column: 2 / -1; line-height: 1.35; color: var(--ln-ink-2); font-size: 11px; overflow-wrap: anywhere; }
 .ln-time time::before { content: ' · '; }
+.ln-meter { display: flex; flex: none; gap: 1.5px; align-items: flex-end; align-self: center; width: 52px; height: 12px; }
+.ln-meter i { flex: 1; border-radius: 1px; background: color-mix(in srgb, var(--accent) 55%, transparent); }
 .ln-job-state { color: var(--ln-ink-2); font-size: 10.5px; font-weight: 650; white-space: nowrap; }
 .ln-job-working, .ln-job-queued { color: var(--accent); }
 .ln-job-quiet, .ln-job-parked, .ln-job-blocked { color: var(--status-warning); }

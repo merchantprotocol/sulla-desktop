@@ -12,6 +12,7 @@ import AgentLanes from '@pkg/pages/chat/components/sidedock/AgentLanes.vue';
 import DecisionsPanel from '@pkg/pages/chat/components/sidedock/DecisionsPanel.vue';
 import SideDock from '@pkg/pages/chat/components/sidedock/SideDock.vue';
 import { DOCK_POSITION_KEY, DockPositions, SIDE_RATIO_DEFAULT, SIDE_RATIO_KEY } from '@pkg/pages/chat/composables/useDockPosition';
+import { THREAD_AGENT_ACTIVITY_KEY } from '@pkg/pages/chat/composables/useThreadAgentActivity';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { ActivityBinProjector, ActivityTrail, chatDecisions, ciStateOf, groupResults, laneStep } from '@pkg/pages/chat/messages/sideDock';
 import { deriveThreadActivity } from '@pkg/pages/chat/messages/threadActivity';
@@ -50,7 +51,7 @@ const row = (key: string, state: string, extra: Record<string, unknown> = {}): a
 const question = (id: string, status = 'pending'): any => ({ id, kind: 'tool_question', createdAt: NOW - 180_000, questionId: `q-${ id }`, status, questions: [{ question: '4 product decisions', options: [] }] });
 const result = (id: string, item: Record<string, unknown>): any => ({ id, kind: 'proactive', createdAt: NOW, headline: '', body: '', result: { items: [{ jobId: id, taskIndex: 0, label: id, status: 'completed', purpose: 'fix', verdict: 'Done', tone: 'ok', outcome: 'done', report: '', ...item }] } });
 
-function mountWith(component: any, { rows = [] as any[], messages = [] as any[], artifacts = 0, props = {} } = {}) {
+function mountWith(component: any, { rows = [] as any[], messages = [] as any[], artifacts = 0, props = {}, activity = undefined as unknown } = {}) {
   const controller = {
     messages:  computed(() => messages),
     isRunning: computed(() => false),
@@ -66,6 +67,7 @@ function mountWith(component: any, { rows = [] as any[], messages = [] as any[],
         [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ version: 1, generatedAt: '', rows }), apply: vi.fn() },
         'chat:activity-context':            { tabId: 'tab-1', backendThreadId: ref('thread-1') },
         'chat:open-subagent-conversation':  undefined,
+        ...(activity ? { [THREAD_AGENT_ACTIVITY_KEY as symbol]: activity } : {}),
       },
     },
   });
@@ -240,6 +242,35 @@ describe('agent lanes', () => {
     expect(label('unknown:0')).toBe('No progress'); // risk: "Quiet" here while the tab dot says stalled
     expect(label('unset:0')).toBe('No progress');
     expect(label('alive:0')).toBe('Quiet');
+  });
+
+  // risk: the new job cards dropped the per-job activity meter, or ran a second clock beside the thread's
+  it('draws each job card\'s meter from the shared activity trail and clock without its own timer', async() => {
+    const interval = vi.spyOn(globalThis, 'setInterval');
+    const rows = ref([row('busy:0', 'working', { actionCount: 0 }), row('idle:0', 'working', { actionCount: 0 })]);
+    const trail = new ActivityTrail();
+    trail.record(rows.value, NOW - 60_000);
+    rows.value = [row('busy:0', 'working', { actionCount: 5 }), row('idle:0', 'working', { actionCount: 0 })];
+    trail.record(rows.value, NOW - 30_000);
+    const clock = ref(NOW);
+    const activity = { projection: computed(() => ({ agents: rows.value.map(agentRow => ({ row: agentRow })) })), snapshotClock: clock, activityTrail: trail };
+    const lanes = mountWith(AgentLanes, { rows: [], activity });
+    await flushPromises();
+    const bars = (key: string) => lanes.get(`[data-job-key="${ key }"] .ln-meter`).findAll('i').map(bar => (bar.element as HTMLElement).style.height);
+    expect(bars('busy:0')).toHaveLength(24);
+    expect(bars('busy:0')).toContain('12px');
+    expect(bars('idle:0').every(height => height === '1px')).toBe(true);
+    clock.value = NOW + 11 * 60_000;
+    await flushPromises();
+    expect(bars('busy:0').every(height => height === '1px')).toBe(true);
+    // Decide keeps its own 1 s clock; only the client fallback adds the lanes' own.
+    const secondTimers = () => interval.mock.calls.filter(([, ms]) => ms === 1000).length;
+    const sharedMount = secondTimers();
+    mountWith(AgentLanes, { rows: rows.value }).unmount();
+    const fallbackMount = secondTimers() - sharedMount;
+    expect(fallbackMount).toBe(sharedMount + 1);
+    lanes.unmount();
+    interval.mockRestore();
   });
 
   it('asks before stopping an agent', async() => {

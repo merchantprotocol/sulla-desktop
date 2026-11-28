@@ -70,6 +70,11 @@
             >
               <span class="ln-chevron" aria-hidden="true" />
               <span class="ln-job-title" :title="node.row.label">{{ jobTitle(section, node) }}</span>
+              <span class="ln-meter" aria-hidden="true"><i
+                v-for="(height, index) in meterBars(node.row.key)"
+                :key="index"
+                :style="{ height: `${height}px` }"
+              /></span>
               <span class="ln-job-state" :class="`ln-job-${node.row.state}`">{{ jobState(node.row) }}</span>
               <span class="ln-job-meta">
                 {{ modelCaption(node.row) }}<span class="ln-time"><AgentActivityTime :row="node.row" /></span>
@@ -182,6 +187,7 @@ const {
   recentOutcomes, focusedRecent, focusReport, showEarlier, visibleRecent, sectionOpen, rememberSection,
   revealJob, jobTitle, nodeFor, relationTitle, linkedQuestions, summary, jobState, responseFor,
   formatModel, selectionSource, modelCaption, resultMessageFor, jump, toggleMessage, send, stop, openAgent,
+  meterBars,
 } = AgentLanesBindings.use(props, emit);
 </script>
 
