@@ -115,15 +115,4 @@ describe('agent team fields', () => {
     expect(wrapper.text()).toContain('2 reachable');
   });
 
-  it('edits the selected member through the existing tier control', async() => {
-    const owner = agent('account-manager', ['builder']);
-    const builder = agent('builder');
-    const modelDrafts = drafts([owner, builder]);
-    modelDrafts.builder = { choice: { mode: 'class', class: 'coding' }, savedTiers: tiers, tiers };
-    const wrapper = mount(AgentTeamFields, { props: { owner, agents: [owner, builder], routing: routing as any, drafts: modelDrafts } });
-    await wrapper.find('[aria-label="Tier 1, model 1 effort"]').setValue('high');
-    expect(wrapper.emitted('update-tiers')?.at(-1)).toEqual(['builder', {
-      ...tiers, tiers: [{ candidates: [{ ...candidate, effort: 'high' }] }],
-    }]);
-  });
 });

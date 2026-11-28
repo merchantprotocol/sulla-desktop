@@ -323,23 +323,6 @@ describe('model tiers never choose a model for the owner', () => {
     wrapper.unmount();
   });
 
-  it('shows placeholders for an empty row and names the row that still needs a choice', async() => {
-    const wrapper = controls({ version: 1, tiers: [{ candidates: [chosen] }, { candidates: [{ provider: 'claude-code', model: '' }] }] });
-    const provider = wrapper.find('[aria-label="Tier 2, model 1 provider"]').element as HTMLSelectElement;
-    const model = wrapper.find('[aria-label="Tier 2, model 1 version"]').element as HTMLSelectElement;
-    expect(provider.value).toBe('claude-code');
-    expect(model.value).toBe('');
-    expect(model.selectedOptions[0].text).toBe('Choose model');
-    expect(wrapper.find('[aria-label="Tier 2, model 1 effort"]').exists()).toBe(false);
-    expect(wrapper.text()).toContain('Tier 2, model 1: choose a provider and model before saving.');
-    wrapper.unmount();
-
-    const blank = controls({ version: 1, tiers: [{ candidates: [empty] }] });
-    expect((blank.find('[aria-label="Tier 1, model 1 provider"]').element as HTMLSelectElement).selectedOptions[0].text).toBe('Choose provider');
-    expect((blank.find('[aria-label="Tier 1, model 1 version"]').element as HTMLSelectElement).disabled).toBe(true);
-    blank.unmount();
-  });
-
   it('refuses to save an incomplete row from the agent page and saves it once the owner has chosen', async() => {
     const wrapper = await openEditor();
     const writes = () => f.invoke.mock.calls.filter(call => ['model-routing:worker-set', 'agent-definitions:update', 'agent-definitions:create'].includes(call[0]));

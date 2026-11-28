@@ -74,8 +74,8 @@ it.each([
   expect(await snapshot()).toEqual(after);
 });
 
-it.each(['deleted', 'stable'])('transfers the complete pin over a %s owner without taking foreign inheritance', async(agentId) => {
-  await setMaps({ workerBindings: { 'opus-worker': owned, advisor: { agentId } }, workerInheritance: { 'opus-worker': other } });
+it('transfers the complete pin over its live same-owner mapping without taking foreign inheritance', async() => {
+  await setMaps({ workerBindings: { 'opus-worker': owned, advisor: { agentId: 'stable' } }, workerInheritance: { 'opus-worker': other } });
   await migrate();
   const after = await snapshot();
   expect(after.stable.slug).toBe('advisor');

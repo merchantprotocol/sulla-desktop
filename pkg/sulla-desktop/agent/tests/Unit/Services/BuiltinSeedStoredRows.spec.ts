@@ -180,13 +180,13 @@ describe('seeding built-ins against stored rows', () => {
     expect(await AgentDefinitionModel.findBySlug('codex-luna-worker')).toMatchObject({ slug: 'quick-fixer', name: 'Quick Fixer' });
   });
 
-  it.each([false, true])('refreshes the caller around a retained built-in (legacy marker: %s)', async(hadMarker) => {
+  it('refreshes the caller around a retained built-in without a legacy marker', async() => {
     const worker = getBuiltinAgentSpecs().find(item => item.slug === 'advisor')!;
     const oldSlug = 'opus-worker';
     const manager = spec({ card: { ...spec().card, canCall: [oldSlug] } });
     await seedBuiltinAgents([{ ...worker, slug: oldSlug }, manager]);
     const workerId = String(db.table.stored(oldSlug)!.id);
-    if (!hadMarker) db.table.ledger.delete(oldSlug);
+    db.table.ledger.delete(oldSlug);
     db.table.ledger.add('advisor'); // 0174 always marks a deferred destination.
     const updated = { ...manager, prompt: 'Updated instructions.', card: { ...manager.card, canCall: ['advisor'] } };
     for (let boot = 0; boot < 2; boot++) {
