@@ -20,6 +20,14 @@ import type { PoolClient } from 'pg';
 
 export interface ModelCandidate { provider: string; model: string; effort?: string }
 export type EditableState = EditableRoutingState;
+
+export class InheritedModelUnavailableError extends Error {
+  constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked') {
+    super(`The parked worker’s inherited model is ${ reason }: ${ candidate.provider }/${ candidate.model }.`);
+    this.name = 'InheritedModelUnavailableError';
+  }
+}
+
 /**
  * Soft provider health. A provider is never removed from routing: failures only push it towards the back of
  * the line for a while. `failures` counts consecutive failed turns and resets on the first success.
@@ -490,12 +498,11 @@ export class ModelRouter {
   async checkInheritedResume(candidate: ModelCandidate): Promise<ModelCandidate> {
     const [settings, live] = await Promise.all([this.getEditableState(), this.liveProviders()]);
     const provider = live.get(candidate.provider);
-    if ((!provider?.connected && !provider?.connectionUnknown) ||
-        isPairBlocked(settings.neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, provider?.models ?? []))) {
-      throw new Error('The parked worker’s original model is unavailable or blocked: ' + candidate.provider + '/' + candidate.model);
-    }
+    if (!provider?.connected && !provider?.connectionUnknown) throw new InheritedModelUnavailableError(candidate, 'disconnected');
+    if (isPairBlocked(settings.neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, provider?.models ?? []))) throw new InheritedModelUnavailableError(candidate, 'blocked');
     return candidate;
   }
+
 
   /** Snapshot soft health once at launch; a resumed selection never jumps backwards. */
   async workerLaunchCandidates(candidates: ModelCandidate[], readOnly = false): Promise<ModelCandidate[]> {
