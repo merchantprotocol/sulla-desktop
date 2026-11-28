@@ -17,6 +17,8 @@ import { touchChatStorageScope } from './ChatStorageGc';
 
 import type { SpeakListener } from '@pkg/agent/database/models/MessageDispatcher';
 import { MessageWindow } from '../chat/messages/MessageWindow';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { newHumanSendId, type HumanSendDispatch, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
 
 export type ChatMessage = RegistryChatMessage;
 
@@ -40,7 +42,9 @@ export class ChatInterface {
   private readonly messagesStorageKey: string;
   private readonly messageQueue:       ChatMessageQueue;
   private readonly onTabClosed:        (event: Event) => void;
+  private readonly stopHumanSendReceipt: () => void;
   private readonly messageWindow = new MessageWindow();
+  private queueDrainSuspended = false;
 
   readonly query = ref('');
   readonly transcriptEl = ref<HTMLElement | null>(null);
@@ -78,6 +82,7 @@ export class ChatInterface {
 
     // Initialize message queue
     this.messageQueue = createMessageQueue();
+    this.stopHumanSendReceipt = this.persona.onHumanSendReceipt(receipt => this.handleHumanSendReceipt(receipt));
 
     // Restore threadId from localStorage so the next message reuses the same backend thread.
     // If none exists, generate one immediately so thread-ID filtering works from the start
@@ -103,7 +108,7 @@ export class ChatInterface {
 
     // Watch graphRunning to process next queued message when current one completes
     watch(() => this.persona.graphRunning.value, (isRunning) => {
-      if (!isRunning && this.messageQueue.hasPendingMessages.value) {
+      if (!this.queueDrainSuspended && !isRunning && this.messageQueue.hasPendingMessages.value) {
         console.log('[ChatInterface] Graph finished, processing next queued message');
         this.processNextQueuedMessage();
       }
@@ -111,7 +116,7 @@ export class ChatInterface {
 
     // Also watch loading state - when model finishes initializing, process queue
     watch(() => this.loading.value, (isLoading) => {
-      if (!isLoading && !this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) {
+      if (!this.queueDrainSuspended && !isLoading && !this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) {
         console.log('[ChatInterface] Model ready, processing next queued message');
         this.processNextQueuedMessage();
       }
@@ -254,6 +259,7 @@ export class ChatInterface {
 
   dispose(): void {
     window.removeEventListener('sulla:chat-tab-closed', this.onTabClosed);
+    this.stopHumanSendReceipt();
     // Flush any debounce-pending persist so the tail of the last response
     // isn't lost when the tab/component goes away inside the 500ms window.
     if (this.persistTimer) {
@@ -264,11 +270,16 @@ export class ChatInterface {
     this.persona.stopListening();
   }
 
-  stop(): void {
+  stop(cancelSendIds: string[] = []): void {
     const threadId = this.persona.getThreadId();
     console.log(`[ChatInterface:stop] channelId=${ this.channelId }, tabId=${ this.tabId ?? '(none)' }, threadId=${ threadId ?? '(none)' }, graphRunning was ${ this.persona.graphRunning.value }`);
+    this.queueDrainSuspended = true;
     if (threadId) {
-      this.persona.emitStopSignal(this.channelId);
+      const queuedSendIds = this.messageQueue.pendingMessages.value.map(message => String(message.metadata?.sendId || '')).filter(Boolean);
+      const sendIds = [...new Set([...cancelSendIds, ...queuedSendIds])];
+      for (const sendId of sendIds) this.updateLegacyQueuedSend(sendId, { deliveryStatus: 'pending', cancelledByStop: true });
+      const cancel = this.persona.cancelHumanSends(sendIds);
+      void cancel.finally(() => this.persona.emitStopSignal(this.channelId));
     } else {
       // Never emit an unscoped stop. Multiple tabs intentionally share one
       // channel, so a missing thread id must fail closed instead of risking a
@@ -276,9 +287,7 @@ export class ChatInterface {
       console.warn(`[ChatInterface:stop] ignored unscoped stop for channelId=${ this.channelId }, tabId=${ this.tabId ?? '(none)' }`);
     }
     this.persona.graphRunning.value = false;
-    // Clear the queue when stopping
-    this.messageQueue.clear();
-    console.log(`[ChatInterface:stop] graphRunning now ${ this.persona.graphRunning.value }, queue cleared`);
+    console.log(`[ChatInterface:stop] graphRunning now ${ this.persona.graphRunning.value }, queued messages retained for explicit retry`);
   }
 
   continueRun(): void {
@@ -294,30 +303,40 @@ export class ChatInterface {
   }
 
   /**
-   * Send a message. If the graph is currently running, the message will be
-   * queued and sent automatically when the current processing completes.
+   * Send a message. Running graphs accept ordinary input through the existing steer path.
+   * A visible legacy queue row remains until the backend receipt confirms acceptance.
    */
-  async send(metadata?: Record<string, unknown>, attachments?: { mediaType: string; base64: string }[]): Promise<void> {
-    if (!this.query.value.trim() && !attachments?.length) return;
+  async send(metadata?: Record<string, unknown>, attachments?: { mediaType: string; base64: string }[], humanSend?: HumanSendDispatch): Promise<void> {
+    if (!this.query.value.trim() && !attachments?.length && !(Array.isArray(metadata?.fileReferences) && metadata.fileReferences.length)) return;
 
     const text = this.query.value;
-
-    // If the graph for THIS tab is running, queue. We intentionally don't
-    // also gate on `this.loading.value` — `loading` lives on the shared
-    // registry agent entry (per channel, not per tab), so two tabs on the
-    // same channel would block each other: tab 2's first send silently
-    // queues until tab 1's reply arrives. `graphRunning` is per-tab (ref
-    // on AgentPersonaService, keyed per channel+tab), so this gate alone
-    // keeps per-tab queuing correct without cross-tab bleed.
-    if (this.persona.graphRunning.value) {
-      console.log(`[ChatInterface:send] Graph running, queuing message: ${ text.slice(0, 50) }...`);
-      this.messageQueue.enqueue(text, attachments as PendingAttachment[], metadata);
-      this.query.value = '';
-      return;
+    const running = this.persona.graphRunning.value;
+    const route: HumanSendRoute = humanSend?.route
+      ?? (running && (metadata?.agentId || metadata?.workflowId || metadata?.useCaseIntent) ? 'new_turn' : running ? 'steer' : 'idle');
+    const delivery = humanSend ?? {
+      sendId: newHumanSendId(), route,
+      enqueuedAtMs: Date.now(),
+    };
+    if (!humanSend) this.recordHumanSendEnqueued(delivery);
+    this.queueDrainSuspended = false;
+    const queued = running && !humanSend
+      ? this.messageQueue.enqueue(text, attachments?.map((attachment, index) => ({
+        name: `Attachment ${ index + 1 }`, mediaType: attachment.mediaType, base64: attachment.base64, preview: '',
+      })), {
+        ...metadata, sendId: delivery.sendId, route: delivery.route,
+        enqueuedAtMs: delivery.enqueuedAtMs, deliveryStatus: 'delivering',
+      })
+      : undefined;
+    try {
+      if (running && delivery.route === 'steer') {
+        await this.injectMessage(text, attachments, metadata, delivery);
+        return;
+      }
+      await this.sendMessageInternal(text, metadata, attachments, delivery);
+    } catch (error) {
+      if (queued) this.updateLegacyQueuedSend(delivery.sendId, { deliveryStatus: 'pending' });
+      throw error;
     }
-
-    // Send immediately
-    await this.sendMessageInternal(text, metadata, attachments);
   }
 
   /**
@@ -327,6 +346,7 @@ export class ChatInterface {
     text: string,
     metadata?: Record<string, unknown>,
     attachments?: { mediaType: string; base64: string }[],
+    humanSend?: HumanSendDispatch,
   ): Promise<void> {
     this.query.value = '';
 
@@ -347,13 +367,17 @@ export class ChatInterface {
       ? { ...metadata, attachments: attachments.map(a => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: a.mediaType, data: a.base64 } })) }
       : metadata;
 
-    await this.persona.addUserMessage('', text, sendMetadata);
+    if (humanSend) this.skipNextTranscriptTrim = true;
+    if (!await this.persona.addUserMessage('', text, sendMetadata, humanSend)) throw new Error('Message could not be delivered.');
+    this.schedulePersist();
   }
 
   /**
    * Process the next queued message when graph finishes
    */
   private async processNextQueuedMessage(): Promise<void> {
+    const firstMessage = this.messageQueue.peek();
+    if (firstMessage?.metadata?.deliveryStatus === 'delivering' || firstMessage?.metadata?.cancelledByStop === true) return;
     const nextMessage = this.messageQueue.shift();
     if (!nextMessage) return;
 
@@ -372,7 +396,7 @@ export class ChatInterface {
       }
     }
 
-    console.log(`[ChatInterface:processNextQueuedMessage] Sending queued message: ${ content.slice(0, 50) }...`);
+    console.log('[ChatInterface:processNextQueuedMessage] Dispatching queued message');
 
     const attachments = nextMessage.attachments?.map(a => ({
       mediaType: a.mediaType,
@@ -391,11 +415,18 @@ export class ChatInterface {
 
   /** Remove a specific message from the queue */
   removeQueuedMessage(messageId: string): boolean {
+    const queued = this.messageQueue.getById(messageId);
+    const sendId = queued?.metadata?.sendId;
+    if (typeof sendId === 'string') void this.persona.cancelHumanSends([sendId]);
     return this.messageQueue.dequeue(messageId);
   }
 
   /** Clear all pending messages */
   clearQueue(): void {
+    const sendIds = this.messageQueue.pendingMessages.value
+      .map(message => message.metadata?.sendId)
+      .filter((sendId): sendId is string => typeof sendId === 'string');
+    if (sendIds.length) void this.persona.cancelHumanSends(sendIds);
     this.messageQueue.clear();
   }
 
@@ -417,28 +448,55 @@ export class ChatInterface {
    */
   async injectQueuedMessage(messageId: string): Promise<void> {
     const msg = this.messageQueue.getById(messageId);
-    if (!msg) return;
+    if (!msg || msg.metadata?.deliveryStatus === 'delivering') return;
 
+    const attachments = msg.attachments?.map(a => ({ mediaType: a.mediaType, base64: a.base64 }));
+    const metadata: Record<string, unknown> = { ...msg.metadata };
+    const routeChanging = !!(metadata.agentId || metadata.workflowId || metadata.useCaseIntent);
+    const running = this.persona.graphRunning.value;
+    const humanSend: HumanSendDispatch = {
+      sendId: newHumanSendId(),
+      route: running ? routeChanging ? 'new_turn' : 'steer' : 'idle',
+      enqueuedAtMs: Date.now(),
+    };
+    Object.assign(metadata, humanSend, { deliveryStatus: 'delivering', cancelledByStop: false });
+    this.queueDrainSuspended = false;
     this.messageQueue.dequeue(messageId);
+    this.messageQueue.enqueue(msg.content, msg.attachments, metadata);
+    this.recordHumanSendEnqueued(humanSend);
 
-    const attachments = msg.attachments?.map(a => ({
-      mediaType: a.mediaType,
-      base64:    a.base64,
-    }));
-
-    const metadata = attachments?.length
-      ? { ...msg.metadata, attachments: attachments.map(a => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: a.mediaType, data: a.base64 } })) }
-      : msg.metadata;
-
-    if (this.persona.graphRunning.value) {
-      // Graph still running — inject without triggering execution
-      console.log(`[ChatInterface:injectQueuedMessage] Injecting into running graph: ${ msg.content.slice(0, 50) }...`);
-      await this.persona.injectMessage(msg.content, metadata);
-    } else {
-      // Graph already finished (race condition) — fall back to normal send
-      console.log(`[ChatInterface:injectQueuedMessage] Graph not running, falling back to normal send: ${ msg.content.slice(0, 50) }...`);
-      await this.sendMessageInternal(msg.content, metadata, attachments);
+    const sendMetadata = attachments?.length
+      ? { ...metadata, attachments: attachments.map(a => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: a.mediaType, data: a.base64 } })) }
+      : metadata;
+    try {
+      if (running && humanSend.route === 'steer') {
+        await this.injectMessage(msg.content, attachments, sendMetadata, humanSend);
+      } else {
+        await this.sendMessageInternal(msg.content, sendMetadata, attachments, humanSend);
+      }
+    } catch (error) {
+      this.updateLegacyQueuedSend(humanSend.sendId, { deliveryStatus: 'pending' });
+      throw error;
     }
+  }
+
+  private handleHumanSendReceipt(receipt: HumanSendReceipt): void {
+    const queued = this.messageQueue.pendingMessages.value.find(message => message.metadata?.sendId === receipt.sendId);
+    if (!queued) return;
+    if (receipt.status === 'accepted') {
+      this.messageQueue.dequeue(queued.id);
+      if (!this.queueDrainSuspended && !this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) {
+        void this.processNextQueuedMessage();
+      }
+      return;
+    }
+    this.updateLegacyQueuedSend(receipt.sendId, { deliveryStatus: 'pending', cancelledByStop: true });
+  }
+
+  private updateLegacyQueuedSend(sendId: string, patch: Record<string, unknown>): void {
+    const queued = this.messageQueue.pendingMessages.value.find(message => message.metadata?.sendId === sendId);
+    if (!queued) return;
+    queued.metadata = { ...queued.metadata, ...patch };
   }
 
   /**
@@ -456,20 +514,37 @@ export class ChatInterface {
     text: string,
     attachments?: { mediaType: string; base64: string }[],
     metadata?: Record<string, unknown>,
+    humanSend?: HumanSendDispatch,
   ): Promise<void> {
-    if (!text.trim() && !attachments?.length) return;
+    if (!text.trim() && !attachments?.length && !(Array.isArray(metadata?.fileReferences) && metadata.fileReferences.length)) return;
 
     const fullMetadata = attachments?.length
       ? { ...metadata, attachments: attachments.map(a => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: a.mediaType, data: a.base64 } })) }
       : metadata;
 
+    this.query.value = '';
     if (this.persona.graphRunning.value) {
-      console.log(`[ChatInterface:injectMessage] Injecting into running graph: ${ text.slice(0, 50) }...`);
-      await this.persona.injectMessage(text, fullMetadata);
+      console.log('[ChatInterface:injectMessage] Injecting into running graph');
+      if (!await this.persona.injectMessage(text, fullMetadata, humanSend)) throw new Error('Message could not be delivered.');
+      this.schedulePersist();
     } else {
-      console.log(`[ChatInterface:injectMessage] Graph idle, sending normally: ${ text.slice(0, 50) }...`);
-      await this.sendMessageInternal(text, fullMetadata, attachments);
+      console.log('[ChatInterface:injectMessage] Graph idle, sending normally');
+      await this.sendMessageInternal(text, fullMetadata, attachments, humanSend);
     }
+  }
+
+  private recordHumanSendEnqueued(send: HumanSendDispatch): void {
+    const threadId = this.persona.getThreadId();
+    if (!threadId) return;
+    ipcRenderer.send('human-send-wait:enqueued' as any, { ...send, threadId });
+  }
+
+  onHumanSendReceipt(listener: (receipt: import('@pkg/shared/HumanSend').HumanSendReceipt) => void): () => void {
+    return this.persona.onHumanSendReceipt(listener);
+  }
+
+  cancelHumanSends(sendIds: string[]): Promise<boolean> {
+    return this.persona.cancelHumanSends(sendIds);
   }
 
   /**

@@ -64,6 +64,8 @@ import type { MessageEnvelope } from '@sulla/domain';
 import { OrgContactRequestDecisionPrompter } from './OrgContactRequestDecisionPrompter';
 import { PostgresOrgMessagingStateRepository } from '../app/Repositories/PostgresOrgMessagingStateRepository';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendRoute } from '@pkg/shared/HumanSend';
+import Logging from '@pkg/utils/logging';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
@@ -134,6 +136,10 @@ export class BackendGraphWebSocketService {
   // run in parallel. Previously this was keyed by channelId alone, which
   // made every new tab message abort the prior tab's still-running graph.
   private activeAborts = new Map<string, AbortService>();
+  /** Bounded, per-service idempotency ledger for renderer human sends. */
+  private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute }>();
+  private readonly cancelledHumanSends = new Set<string>();
+  private readonly humanSendWaitRecorder = new HumanSendWaitRecorder(line => Logging.perf.log(line));
   private suspendedRuns = new Set<string>();
   private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
@@ -1101,12 +1107,94 @@ export class BackendGraphWebSocketService {
       return;
     }
 
+    // Human send receipt/cancellation protocol is scoped to one channel/thread.
+    // Dedupe state is keyed by opaque ids only; message content never enters the ledger or perf log.
+    const humanData = typeof msg.data === 'string' ? {} : (msg.data as any);
+    const humanThreadId = typeof humanData?.threadId === 'string' ? humanData.threadId : undefined;
+    const rawHumanSend = humanData?.humanSend as Partial<HumanSendDispatch> | undefined;
+    const sendId = typeof rawHumanSend?.sendId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(rawHumanSend.sendId)
+      ? rawHumanSend.sendId
+      : undefined;
+    const enqueuedAtMs = typeof rawHumanSend?.enqueuedAtMs === 'number' && Number.isFinite(rawHumanSend.enqueuedAtMs)
+      ? rawHumanSend.enqueuedAtMs
+      : Date.now();
+    const sendKey = sendId && humanThreadId ? `${ channelId }|${ humanThreadId }|${ sendId }` : undefined;
+    const sendReceipt = (status: 'accepted' | 'cancelled', route: HumanSendRoute): void => {
+      if (!sendId || !humanThreadId) return;
+      this.emitMessage(channelId, 'human_send_receipt', {
+        sendId, threadId: humanThreadId, thread_id: humanThreadId, route, enqueuedAtMs, status,
+      });
+    };
+    const acceptHumanSend = (route: HumanSendRoute): void => {
+      if (!sendId || !humanThreadId || !sendKey) return;
+      const existingReceipt = this.humanSendReceipts.get(sendKey);
+      if (existingReceipt) {
+        sendReceipt('accepted', existingReceipt.route);
+        return;
+      }
+      if (this.cancelledHumanSends.has(sendKey)) {
+        sendReceipt('cancelled', route);
+        return;
+      }
+      this.humanSendReceipts.set(sendKey, { threadId: humanThreadId, route });
+      if (this.humanSendReceipts.size > 2048) {
+        const oldest = this.humanSendReceipts.keys().next().value as string | undefined;
+        if (oldest) this.humanSendReceipts.delete(oldest);
+      }
+      this.cancelledHumanSends.delete(sendKey);
+      const accepted: HumanSendDispatch = { sendId, route, enqueuedAtMs };
+      this.humanSendWaitRecorder.accepted(accepted, humanThreadId);
+      sendReceipt('accepted', route);
+    };
+
+    if (msg.type === 'cancel_human_send') {
+      const threadId = humanThreadId;
+      const sendIds = Array.isArray(humanData?.sendIds) ? humanData.sendIds : [];
+      if (!threadId) return;
+      for (const rawId of sendIds) {
+        if (typeof rawId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawId)) continue;
+        const key = `${ channelId }|${ threadId }|${ rawId }`;
+        const accepted = this.humanSendReceipts.get(key);
+        if (accepted) {
+          this.emitMessage(channelId, 'human_send_receipt', {
+            sendId: rawId, threadId, thread_id: threadId, route: accepted.route, enqueuedAtMs, status: 'accepted',
+          });
+          continue;
+        }
+        this.cancelledHumanSends.add(key);
+        if (this.cancelledHumanSends.size > 2048) {
+          const oldest = this.cancelledHumanSends.values().next().value as string | undefined;
+          if (oldest) this.cancelledHumanSends.delete(oldest);
+        }
+        this.emitMessage(channelId, 'human_send_receipt', {
+          sendId: rawId, threadId, thread_id: threadId,
+          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
+          enqueuedAtMs, status: 'cancelled',
+        });
+      }
+      return;
+    }
+
+    if (sendId && sendKey) {
+      const existingReceipt = this.humanSendReceipts.get(sendKey);
+      if (existingReceipt) {
+        sendReceipt('accepted', existingReceipt.route);
+        return;
+      }
+      if (this.cancelledHumanSends.has(sendKey)) {
+        sendReceipt('cancelled', rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer');
+        return;
+      }
+    }
+
     // ── Inject message into running graph state (no execution trigger) ──
     if (msg.type === 'inject_message') {
       const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
       const content = (data?.content ?? '').trim();
       const threadId = data?.threadId as string | undefined;
-      if (!content || !threadId) return;
+      const hasAttachments = (Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0)
+        || (Array.isArray(data?.metadata?.fileReferences) && data.metadata.fileReferences.length > 0);
+      if ((!content && !hasAttachments) || !threadId) return;
       if (channelId === MOBILE_RELAY_CHANNEL_ID) {
         const run = this.relayRuns.get(threadId);
         if (!run || run.id !== data?.relayRunId || run.controller.signal.aborted) return;
@@ -1117,6 +1205,11 @@ export class BackendGraphWebSocketService {
       const existing = this.activeAborts.has(this.abortKey(channelId, threadId)) ? GraphRegistry.get(threadId) : undefined;
       if (existing) {
         await this.applySupportSessionCapability(existing.state, data?.metadata);
+        if (sendKey) {
+          const alreadyAccepted = this.humanSendReceipts.get(sendKey);
+          if (alreadyAccepted) { sendReceipt('accepted', alreadyAccepted.route); return; }
+          if (this.cancelledHumanSends.has(sendKey)) { sendReceipt('cancelled', 'steer'); return; }
+        }
         // Run in flight — steer it without starting a new execution
         const attachments = data?.metadata?.attachments as any[] | undefined;
         const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
@@ -1138,7 +1231,8 @@ export class BackendGraphWebSocketService {
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
         } as any);
-        console.log(`[BackendGraphWS] Steered running thread ${ threadId }: ${ content.slice(0, 50) }...`);
+        acceptHumanSend('steer');
+        console.log(`[BackendGraphWS] Steered running thread ${ threadId }`);
         return;
       }
 
@@ -1152,7 +1246,8 @@ export class BackendGraphWebSocketService {
 
     const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
     const content = (data?.content ?? '').trim();
-    const hasAttachments = Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0;
+    const hasAttachments = (Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0)
+      || (Array.isArray(data?.metadata?.fileReferences) && data.metadata.fileReferences.length > 0);
     if (!content && !hasAttachments) return;
 
     // A hidden sub-agent opened in a tab is still driven by its spawn_agent
@@ -1163,8 +1258,13 @@ export class BackendGraphWebSocketService {
     // turn's lifecycle the same way: inject and release its waiter instead of
     // falling through to a disconnected new dispatchToAgent turn below.
     const parkedWaiter = typeof data?.threadId === 'string' && agentJobLifecycle.hasLiveWaiter(data.threadId);
-    if (content && delegated && (parkedWaiter || (delegated.state.metadata as any)?.delegatedRunActive)) {
+    if ((content || hasAttachments) && delegated && (parkedWaiter || (delegated.state.metadata as any)?.delegatedRunActive)) {
       await this.applySupportSessionCapability(delegated.state, data?.metadata);
+      if (sendKey) {
+        const alreadyAccepted = this.humanSendReceipts.get(sendKey);
+        if (alreadyAccepted) { sendReceipt('accepted', alreadyAccepted.route); return; }
+        if (this.cancelledHumanSends.has(sendKey)) { sendReceipt('cancelled', 'steer'); return; }
+      }
       injectSteer(delegated.state, {
         id:        nextMessageId(),
         role:      'user',
@@ -1172,8 +1272,9 @@ export class BackendGraphWebSocketService {
         timestamp: Date.now(),
         metadata:  { ...data?.metadata, source: data?.metadata?.source || 'inject', inputSource: data?.metadata?.inputSource || 'keyboard' },
       } as any);
+      acceptHumanSend('steer');
       if (parkedWaiter) agentJobLifecycle.wake(data.threadId as string);
-      console.log(`[BackendGraphWS] Steered delegated run ${ data.threadId }: ${ content.slice(0, 50) }...`);
+      console.log(`[BackendGraphWS] Steered delegated run ${ data.threadId }`);
       return;
     }
 
@@ -1214,7 +1315,11 @@ export class BackendGraphWebSocketService {
       return;
     }
 
-    await this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, { ...metadata, workerMappingNewHumanTurn: isWorkerMappingHumanTurn(msg.type, channelId, metadata) });
+    const route: HumanSendRoute = threadIdFromMsg && this.activeAborts.has(this.abortKey(channelId, threadIdFromMsg)) ? 'new_turn' : 'idle';
+    const dispatch = this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, { ...metadata, workerMappingNewHumanTurn: isWorkerMappingHumanTurn(msg.type, channelId, metadata) });
+    // The intake has accepted ownership of the queued run before acknowledging it; do not wait for provider completion.
+    acceptHumanSend(route);
+    await dispatch;
   }
 
   private async applySupportSessionCapability(state: AgentGraphState, metadata?: Record<string, unknown>): Promise<void> {

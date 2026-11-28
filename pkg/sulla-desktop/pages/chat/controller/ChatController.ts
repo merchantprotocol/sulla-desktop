@@ -49,6 +49,7 @@ import type {
 } from '../models';
 
 import { defaultChatHeartbeatConfig, normalizeChatHeartbeatConfig, type ChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import { newHumanSendId, type HumanSendDispatch, type HumanSendRoute, type HumanSendReceipt } from '@pkg/shared/HumanSend';
 
 // ─── Defaults ─────────────────────────────────────────────────────
 const DEFAULT_MODEL: ModelDescriptor = {
@@ -85,6 +86,11 @@ export interface SendOptions {
   useCaseIntent?: UseCaseIntentMetadata;
   /** Route this one message to an agent (an "Ask <agent>" chip). */
   agentId?: string;
+  /** Internal idempotency and wait-correlation fields; composer callers omit these. */
+  sendId?: string;
+  route?: HumanSendRoute;
+  enqueuedAtMs?: number;
+  queueId?: string;
 }
 
 export type SendHandler = (
@@ -103,6 +109,7 @@ export type SendHandler = (
 export type InjectHandler = (
   text: string,
   attachments: Attachment[],
+  opts?: SendOptions,
 ) => void | Promise<void>;
 
 export interface ThreadPersister {
@@ -148,10 +155,18 @@ export class ChatController {
   private partialHistory = false;
   private readonly channelId:  string;
   private readonly tabId?:     string;
+  private messagePayloadUnits: number[] = [];
+  private messageUserIndices: number[] = [];
+  private messagePayloadTotal = 0;
+  private readonly messageIndexById = new Map<MessageId, number>();
+  private messageIndexOffset = 0;
+  private messageIndexDirty = false;
   private sendHandler?:        SendHandler;
   private injectHandler?:      InjectHandler;
-  private stopHandler?:        () => void;
+  private stopHandler?:        (sendIds: string[]) => void;
   private continueHandler?:    () => void;
+  private cancelSendHandler?:  (sendIds: string[]) => void;
+  private queuedSendDispatch:  Promise<void> = Promise.resolve();
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
@@ -169,11 +184,19 @@ export class ChatController {
     this.thread = ref(initialMessages.length === initial.thread.messages.length
       ? initial.thread
       : { ...initial.thread, messages: initialMessages });
+    this.rebuildMessageWindowMetrics(initialMessages);
+    this.rebuildMessageIndex(initialMessages);
     // Never resurrect a non-idle runState from a persisted snapshot (process
     // restart left it stuck on 'thinking' etc.). The backend drives
     // runState live; an idle start is always correct.
     this.runState = ref(runIdle());
-    this.queue = ref([...initial.queue]);
+    this.queue = ref(initial.queue.map(message => ({
+      ...message,
+      sendId: message.sendId ?? newHumanSendId(),
+      route: message.route ?? (message.useCaseIntent || message.agentId ? 'new_turn' : 'steer'),
+      deliveryStatus: message.deliveryStatus ?? 'pending',
+      enqueuedAtMs: message.enqueuedAtMs ?? message.queuedAt,
+    })));
     this.staged = ref([...initial.staged]);
     this.voice = ref(initial.voice);
     this.artifacts = ref(this.restoreArtifacts(initial));
@@ -209,6 +232,8 @@ export class ChatController {
     this.olderPagesLoaded = 0;
     this.partialHistory = false;
     this.thread.value = blank.thread;
+    this.rebuildMessageWindowMetrics(blank.thread.messages);
+    this.rebuildMessageIndex(blank.thread.messages);
     this.runState.value = blank.runState;
     this.queue.value = [];
     this.staged.value = [];
@@ -236,9 +261,19 @@ export class ChatController {
   send(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
     // Voice, queue, and other non-composer entry points must not reach the local graph.
     if (this.remoteDraftSelected || this.thread.value.remote) return;
-    if (isRunning(this.runState.value)) { this.queueMessage(text, attachments, opts); return }
+    if (isRunning(this.runState.value)) {
+      const queued = this.queueMessage(text, attachments, opts);
+      if (queued && (this.sendHandler || this.injectHandler)) this.enqueueQueuedDispatch(queued.id);
+      return;
+    }
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+    const send: HumanSendDispatch = {
+      sendId: opts.sendId ?? newHumanSendId(),
+      route: 'idle',
+      enqueuedAtMs: opts.enqueuedAtMs ?? Date.now(),
+    };
+    const sendOptions = { ...opts, ...send };
 
     // Delegation mode — the backend owns message creation & runState.
     // Clear local staging so the composer resets; everything else flows
@@ -249,7 +284,7 @@ export class ChatController {
       if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('sulla:send-hop-controller', { detail: performance.now() }));
       // Save the accepted title and cleared staging; otherwise a cached "New chat" wins at restart.
       this.persist();
-      this.sendHandler(trimmed || '(attached)', attachments, opts);
+      this.sendHandler(trimmed || '(attached)', attachments, sendOptions);
       return;
     }
 
@@ -284,15 +319,23 @@ export class ChatController {
     this.injectHandler = h;
   }
 
-  queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
+  queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): QueuedMessage | undefined {
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    if (!trimmed && attachments.length === 0) return undefined;
+    const queuedAt = Date.now();
+    const id = newQueuedId();
     const q: QueuedMessage = {
-      id:          newQueuedId(),
+      id,
+      sendId:      opts.sendId ?? newHumanSendId(),
+      route:       opts.route ?? (opts.useCaseIntent || opts.agentId ? 'new_turn' : 'steer'),
+      deliveryStatus: 'pending',
+      enqueuedAtMs: opts.enqueuedAtMs ?? queuedAt,
       text:        trimmed,
       attachments: [...attachments],
-      queuedAt:    Date.now(),
+      queuedAt,
       ...(opts.inputSource ? { inputSource: opts.inputSource } : {}),
+      ...(opts.voiceTurnId ? { voiceTurnId: opts.voiceTurnId } : {}),
+      ...(opts.voiceIdentity ? { voiceIdentity: opts.voiceIdentity } : {}),
       ...(opts.useCaseIntent ? { useCaseIntent: opts.useCaseIntent } : {}),
       ...(opts.agentId ? { agentId: opts.agentId } : {}),
     };
@@ -300,36 +343,22 @@ export class ChatController {
     const submitted = new Set(attachments.map(attachment => attachment.id));
     this.staged.value = this.staged.value.filter(attachment => !submitted.has(attachment.id));
     this.persist();
+    return q;
   }
 
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
     if (!q) return;
-
-    // The in-flight injection channel carries only text and attachments. A
-    // structured use-case intent or agent route must wait for a fresh send,
-    // otherwise those options are silently lost by injectHandler.
-    if (isRunning(this.runState.value) && (q.useCaseIntent || q.agentId)) return;
-
-    this.queue.value = this.queue.value.filter(m => m.id !== id);
-    this.persist();
-
-    // If the graph is running AND an adapter has registered an inject
-    // handler, route through it — the message is appended to the agent's
-    // state.messages mid-run and picked up on the next iteration without
-    // interrupting the current turn. Otherwise fall back to a normal
-    // send (which starts a fresh run if the graph is idle, or — if
-    // something raced into running between the click and here — the
-    // send path will just re-queue it cleanly).
-    if (!this.remoteDraftSelected && !this.thread.value.remote && this.injectHandler && isRunning(this.runState.value)) {
-      this.autoTitleFromFirstUserMessage(q.text);
-      this.injectHandler(q.text, [...q.attachments]);
-      return;
-    }
-    this.send(q.text, [...q.attachments], { inputSource: q.inputSource, useCaseIntent: q.useCaseIntent, agentId: q.agentId });
+    if (q.deliveryStatus === 'delivering') return;
+    this.updateQueuedMessage(id, q.cancelledByStop
+      ? { cancelledByStop: false, sendId: newHumanSendId(), enqueuedAtMs: Date.now(), queuedAt: Date.now() }
+      : { cancelledByStop: false });
+    this.enqueueQueuedDispatch(id);
   }
 
   removeQueuedMessage(id: QueuedId): void {
+    const removed = this.queue.value.find(m => m.id === id);
+    if (removed?.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId]);
     this.queue.value = this.queue.value.filter(m => m.id !== id);
     this.persist();
   }
@@ -346,6 +375,8 @@ export class ChatController {
   }
 
   clearQueue(): void {
+    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering').map(message => message.sendId);
+    if (inFlight.length) this.cancelSendHandler?.(inFlight);
     this.queue.value = [];
     this.persist();
   }
@@ -365,21 +396,23 @@ export class ChatController {
       return false;
     });
     if (hasPendingGate) return;
-    const [first, ...rest] = this.queue.value;
+    const first = this.queue.value.find(message => message.deliveryStatus === 'pending' && !message.cancelledByStop);
     if (!first) return;
-    this.queue.value = rest;
-    this.send(first.text, [...first.attachments], {
-      inputSource: first.inputSource,
-      ...(first.useCaseIntent ? { useCaseIntent: first.useCaseIntent } : {}),
-      ...(first.agentId ? { agentId: first.agentId } : {}),
-    });
+    this.injectQueuedMessage(first.id);
   }
 
   // ─── Run control ────────────────────────────────────────────────
   stop(): void {
     if (this.thread.value.remote) { this.remoteStop?.(); return }
     if (this.remoteDraftSelected) return;
-    this.stopHandler?.();
+    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering');
+    this.queue.value = this.queue.value.map(message => ({
+      ...message,
+      ...(message.deliveryStatus === 'delivering' ? { deliveryStatus: 'pending' as const } : {}),
+      cancelledByStop: true,
+    }));
+    this.persist();
+    this.stopHandler?.(inFlight.map(message => message.sendId));
     this.transitionRun({ type: 'stop' });
   }
 
@@ -390,9 +423,68 @@ export class ChatController {
   }
 
   /** Adapter hook — set after construction so backend stop/continue flow through. */
-  setRunHandlers(handlers: { onStop?: () => void; onContinue?: () => void }): void {
+  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void }): void {
     this.stopHandler = handlers.onStop;
     this.continueHandler = handlers.onContinue;
+    this.cancelSendHandler = handlers.onCancelSends;
+  }
+
+  /** Remove a pending queue row only after a correlated backend acceptance receipt. */
+  acknowledgeHumanSend(receipt: HumanSendReceipt): void {
+    const queued = this.queue.value.find(message => message.sendId === receipt.sendId);
+    if (!queued) return;
+    if (receipt.status === 'accepted') {
+      this.queue.value = this.queue.value.filter(message => message.sendId !== receipt.sendId);
+    } else {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true });
+    }
+    this.persist();
+  }
+
+  private updateQueuedMessage(id: QueuedId, patch: Partial<QueuedMessage>): void {
+    this.queue.value = this.queue.value.map(message => message.id === id ? { ...message, ...patch } : message);
+    this.persist();
+  }
+
+  private enqueueQueuedDispatch(id: QueuedId): void {
+    this.queuedSendDispatch = this.queuedSendDispatch
+      .catch(() => undefined)
+      .then(() => this.dispatchQueuedMessage(id));
+  }
+
+  private async dispatchQueuedMessage(id: QueuedId): Promise<void> {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued || queued.cancelledByStop || queued.deliveryStatus === 'delivering') return;
+    const running = isRunning(this.runState.value);
+    const route: HumanSendRoute = running
+      ? (queued.useCaseIntent || queued.agentId ? 'new_turn' : 'steer')
+      : 'idle';
+    const options: SendOptions = {
+      sendId: queued.sendId,
+      route,
+      enqueuedAtMs: queued.enqueuedAtMs,
+      queueId: String(queued.id),
+      ...(queued.inputSource ? { inputSource: queued.inputSource } : {}),
+      ...(queued.voiceTurnId ? { voiceTurnId: queued.voiceTurnId } : {}),
+      ...(queued.voiceIdentity ? { voiceIdentity: queued.voiceIdentity } : {}),
+      ...(queued.useCaseIntent ? { useCaseIntent: queued.useCaseIntent } : {}),
+      ...(queued.agentId ? { agentId: queued.agentId } : {}),
+    };
+    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route });
+    try {
+      if (route === 'steer' && this.injectHandler) {
+        this.autoTitleFromFirstUserMessage(queued.text);
+        await this.injectHandler(queued.text, [...queued.attachments], options);
+      } else if (this.sendHandler) {
+        this.autoTitleFromFirstUserMessage(queued.text);
+        await this.sendHandler(queued.text || '(attached)', [...queued.attachments], options);
+      } else {
+        this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+      }
+    } catch {
+      const latest = this.queue.value.find(message => message.id === id);
+      if (latest && !latest.cancelledByStop) this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+    }
   }
 
   private async deleteMessagesDurably(messageIds: MessageId[]): Promise<void> {
@@ -414,6 +506,8 @@ export class ChatController {
     if (!older.length) return;
     this.olderPagesLoaded++;
     this.thread.value = { ...this.thread.value, messages: [...older, ...this.thread.value.messages], updatedAt: Date.now() };
+    this.rebuildMessageWindowMetrics(this.thread.value.messages);
+    this.rebuildMessageIndex(this.thread.value.messages);
   }
 
   releaseOlderPages(): void {
@@ -421,11 +515,22 @@ export class ChatController {
     this.olderPagesLoaded = 0;
     const messages = new MessageWindow().trim(this.thread.value.messages);
     this.thread.value = { ...this.thread.value, messages };
+    this.rebuildMessageWindowMetrics(messages);
+    this.rebuildMessageIndex(messages);
   }
 
   appendMessage(m: Message): void {
     m = this.stampAuthor(m);
-    const messages = this.olderPagesLoaded ? [...this.thread.value.messages, m] : new MessageWindow().trim([...this.thread.value.messages, m]);
+    const messages = this.thread.value.messages;
+    if (this.messageIndexDirty) this.rebuildMessageIndex(messages);
+    const index = messages.length;
+    messages.push(m);
+    const units = this.messagePayloadUnitsOf(m);
+    this.messagePayloadUnits.push(units);
+    this.messagePayloadTotal += units;
+    if (this.isUserMessage(m)) this.messageUserIndices.push(index);
+    this.messageIndexById.set(m.id, this.messageIndexOffset + index);
+    if (!this.olderPagesLoaded) this.trimMessageWindowAfterAppend(messages);
     this.thread.value = {
       ...this.thread.value,
       messages,
@@ -488,12 +593,92 @@ export class ChatController {
     const messages = this.thread.value.messages;
     const idx = knownIndex !== undefined && messages[knownIndex]?.id === id
       ? knownIndex
-      : knownIndex === undefined ? messages.findIndex(m => m.id === id) : -1;
+      : knownIndex === undefined ? this.messageIndexOf(id) : -1;
     if (idx < 0) return;
-    const next = [...this.thread.value.messages];
-    next[idx] = { ...next[idx], ...patch } as Message;
-    this.thread.value = { ...this.thread.value, messages: next, updatedAt: Date.now() };
+    const previous = messages[idx];
+    const updated = { ...previous, ...patch } as Message;
+    messages[idx] = updated;
+    if (this.isUserMessage(previous) !== this.isUserMessage(updated)) {
+      this.rebuildMessageWindowMetrics(messages);
+    } else {
+      const units = this.messagePayloadUnitsOf(updated);
+      this.messagePayloadTotal += units - this.messagePayloadUnits[idx];
+      this.messagePayloadUnits[idx] = units;
+      this.trimMessageWindowAfterAppend(messages);
+    }
+    this.thread.value = { ...this.thread.value, messages, updatedAt: Date.now() };
     this.bus.emit({ kind: 'messageUpdated', threadId: this.thread.value.id, messageId: id, patch });
+  }
+
+  /** O(1) lookup used by renderer synchronization without rescanning long transcripts. */
+  messageIndexOf(id: MessageId): number | undefined {
+    const messages = this.thread.value.messages;
+    if (this.messageIndexDirty) this.rebuildMessageIndex(messages);
+    const absolute = this.messageIndexById.get(id);
+    if (absolute === undefined) return undefined;
+    const index = absolute - this.messageIndexOffset;
+    if (messages[index]?.id === id) return index;
+    this.rebuildMessageIndex(messages);
+    const rebuiltAbsolute = this.messageIndexById.get(id);
+    return rebuiltAbsolute === undefined ? undefined : rebuiltAbsolute - this.messageIndexOffset;
+  }
+
+  private rebuildMessageWindowMetrics(messages: readonly Message[]): void {
+    this.messagePayloadUnits = [];
+    this.messageUserIndices = [];
+    this.messagePayloadTotal = 0;
+    messages.forEach((message, index) => {
+      const units = this.messagePayloadUnitsOf(message);
+      this.messagePayloadUnits.push(units);
+      this.messagePayloadTotal += units;
+      if (this.isUserMessage(message)) this.messageUserIndices.push(index);
+    });
+  }
+
+  private rebuildMessageIndex(messages: readonly Message[]): void {
+    this.messageIndexById.clear();
+    messages.forEach((message, index) => this.messageIndexById.set(message.id, index));
+    this.messageIndexOffset = 0;
+    this.messageIndexDirty = false;
+  }
+
+  private isUserMessage(message: Message): boolean {
+    return message.kind === 'user';
+  }
+
+  private messagePayloadUnitsOf(message: Message): number {
+    let units = 0;
+    for (const [key, value] of Object.entries(message)) {
+      if (typeof value === 'string') units += key.length + value.length;
+      else if (value && typeof value === 'object') {
+        try { units += JSON.stringify(value).length; } catch { /* ignore malformed cyclic payloads */ }
+      }
+    }
+    return units;
+  }
+
+  /** Incremental counterpart to MessageWindow.trim for append/update hot paths. */
+  private trimMessageWindowAfterAppend(messages: Message[]): void {
+    if (this.messageUserIndices.length <= MessageWindow.MAX_TURNS
+        && this.messagePayloadTotal <= MessageWindow.MAX_PAYLOAD_UNITS) return;
+
+    let start = this.messageUserIndices.length > MessageWindow.MAX_TURNS
+      ? this.messageUserIndices[this.messageUserIndices.length - MessageWindow.MAX_TURNS]
+      : 0;
+    let remainingUnits = this.messagePayloadTotal;
+    for (let index = 0; index < start; index++) remainingUnits -= this.messagePayloadUnits[index] ?? 0;
+    while (remainingUnits > MessageWindow.MAX_PAYLOAD_UNITS && start < messages.length) {
+      remainingUnits -= this.messagePayloadUnits[start] ?? 0;
+      start++;
+    }
+    if (!start) return;
+
+    for (let index = 0; index < start; index++) this.messageIndexById.delete(messages[index].id);
+    messages.splice(0, start);
+    this.messagePayloadUnits.splice(0, start);
+    this.messageUserIndices = this.messageUserIndices.filter(index => index >= start).map(index => index - start);
+    this.messagePayloadTotal = Math.max(0, remainingUnits);
+    this.messageIndexOffset += start;
   }
 
   /**
@@ -506,6 +691,8 @@ export class ChatController {
     const unique = this.thread.value.messages.filter(m => !ids.has(m.id) && ids.add(m.id));
     if (unique.length === this.thread.value.messages.length) return;
     this.thread.value = { ...this.thread.value, messages: unique, updatedAt: Date.now() };
+    this.rebuildMessageWindowMetrics(unique);
+    this.rebuildMessageIndex(unique);
     this.persist();
   }
 
@@ -517,6 +704,8 @@ export class ChatController {
       messages:  this.thread.value.messages.filter(m => m.id !== id),
       updatedAt: Date.now(),
     };
+    this.rebuildMessageWindowMetrics(this.thread.value.messages);
+    this.rebuildMessageIndex(this.thread.value.messages);
     this.bus.emit({ kind: 'messageRemoved', threadId: this.thread.value.id, messageId: id });
   }
 
@@ -545,6 +734,8 @@ export class ChatController {
       messages:  msgs.slice(0, userIdx + 1),
       updatedAt: Date.now(),
     };
+    this.rebuildMessageWindowMetrics(this.thread.value.messages);
+    this.rebuildMessageIndex(this.thread.value.messages);
     this.transitionRun({ type: 'send', messageId: user.id });
     this.persist();
   }

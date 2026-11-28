@@ -56,7 +56,7 @@ export class ChatMessageQueue {
     };
 
     this.queue.value.push(message);
-    console.log(`[ChatMessageQueue] Enqueued message #${ this.queue.value.length }: ${ content.slice(0, 50) }...`);
+    console.log(`[ChatMessageQueue] Enqueued message #${ this.queue.value.length }`);
 
     return message;
   }
@@ -76,7 +76,7 @@ export class ChatMessageQueue {
     if (index === -1) return false;
 
     const removed = this.queue.value.splice(index, 1)[0];
-    console.log(`[ChatMessageQueue] Dequeued message: ${ removed.content.slice(0, 50) }...`);
+    console.log(`[ChatMessageQueue] Dequeued id=${ removed.id }`);
 
     return true;
   }
@@ -95,7 +95,7 @@ export class ChatMessageQueue {
     if (this.queue.value.length === 0) return null;
 
     const message = this.queue.value.shift()!;
-    console.log(`[ChatMessageQueue] Processing message: ${ message.content.slice(0, 50) }...`);
+    console.log(`[ChatMessageQueue] Processing id=${ message.id }`);
 
     return message;
   }

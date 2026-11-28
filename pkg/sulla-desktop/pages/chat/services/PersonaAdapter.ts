@@ -21,6 +21,7 @@
 
 import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
+import { newHumanSendId, type HumanSendDispatch } from '@pkg/shared/HumanSend';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
@@ -33,7 +34,7 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import { A2aCardMarkup } from '../messages/a2aCardMarkup';
 
-import type { ChatController } from '../controller/ChatController';
+import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
   Artifact, ArtifactStatus, WorkflowPayload, WorkflowNode, WorkflowEdge, WorkflowRuntimeState,
 } from '../models/Artifact';
@@ -139,12 +140,16 @@ export class PersonaAdapter {
     });
 
     // Tell the controller to delegate send/stop/continue to us.
-    this.controller.setSendHandler((text, attachments, opts) => this.send(text, attachments, opts?.inputSource, opts?.voiceTurnId, opts?.useCaseIntent, opts?.agentId, opts?.voiceIdentity));
-    this.controller.setInjectHandler((text, attachments) => this.inject(text, attachments));
+    this.controller.setSendHandler((text, attachments, opts) => this.send(text, attachments, opts?.inputSource, opts?.voiceTurnId, opts?.useCaseIntent, opts?.agentId, opts?.voiceIdentity, opts));
+    this.controller.setInjectHandler((text, attachments, opts) => this.inject(text, attachments, opts));
     this.controller.setRunHandlers({
-      onStop:     () => this.ci.stop(),
+      onStop:     (sendIds) => this.ci.stop(sendIds),
       onContinue: () => this.ci.continueRun(),
     });
+    this.stopWatchers.push(this.ci.onHumanSendReceipt(receipt => {
+      if (receipt.status === 'cancelled') this.controller.removeMessage(asMessageId(`user_${ receipt.sendId }`));
+      this.controller.acknowledgeHumanSend(receipt);
+    }));
     const onArtifactChanged = (_event: unknown, change: ChatArtifactChangedEvent) => {
       if (change?.threadId !== this.ci.threadId.value) return;
       this.applyPersistentArtifact(change.artifact, !!change.focus);
@@ -371,8 +376,17 @@ export class PersonaAdapter {
     this.supportOptions = { ...this.supportOptions, supportSessionId, supportSendBlocked, supportToolNames: [...supportToolNames] };
   }
 
-  async send(text: string, attachments: Attachment[], inputSource?: 'voice', voiceTurnId?: string, useCaseIntent?: UseCaseIntentMetadata, intentAgentId?: string, voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number }): Promise<void> {
-    if (this.supportOptions.supportSendBlocked) return;
+  async send(text: string, attachments: Attachment[], inputSource?: 'voice', voiceTurnId?: string, useCaseIntent?: UseCaseIntentMetadata, intentAgentId?: string, voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number }, sendOptions?: SendOptions): Promise<void> {
+    if (this.supportOptions.supportSendBlocked) {
+      if (sendOptions?.sendId) throw new Error('Remote support readiness has expired.');
+      return;
+    }
+    const humanSend: HumanSendDispatch = {
+      sendId: sendOptions?.sendId ?? newHumanSendId(),
+      route: sendOptions?.route ?? 'idle',
+      enqueuedAtMs: sendOptions?.enqueuedAtMs ?? Date.now(),
+    };
+    ipcRenderer.send('human-send-wait:enqueued' as any, { ...humanSend, threadId: this.controller.thread.value.id });
     // Optimistically render the user turn and thinking state before awaiting readiness IPC.
     const adapterStart = performance.now();
     const hopOrigin = this.lastSendHopKeydownAt ?? this.lastSendHopControllerAt ?? adapterStart;
@@ -384,7 +398,7 @@ export class PersonaAdapter {
     this.lastSendHopKeydownAt = undefined;
     this.lastSendHopControllerAt = undefined;
     const sendStartedAt = Date.now();
-    const optimistic = this.optimisticSendFeedback.show(text, attachments, sendStartedAt);
+    const optimistic = this.optimisticSendFeedback.show(text, attachments, sendStartedAt, asMessageId(`user_${ humanSend.sendId }`));
     const optimisticRunMessageId = optimistic.id;
     const optimisticText = optimistic.text;
     hopMarks.userBubblePushed = performance.now() - hopOrigin;
@@ -400,6 +414,7 @@ export class PersonaAdapter {
     if (!aiStatus.loading && !aiStatus.connected) {
       this.showDisconnectedFeedback(optimisticRunMessageId, optimisticText, text, attachments);
       this.writeSendHop(this.controller.thread.value.id, hopMarks);
+      if (sendOptions?.sendId) throw new Error('No connected AI provider accepted the message.');
       return;
     }
     const taggedText = inputSource === 'voice' && voiceIdentity
@@ -428,10 +443,17 @@ export class PersonaAdapter {
       ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
     };
     try {
+      if (this.isQueuedSendCancelled(sendOptions)) {
+        this.controller.removeMessage(optimisticRunMessageId);
+        const remainingIds = this.optimisticUserMessages.get(optimisticText)?.filter(id => id !== optimisticRunMessageId) ?? [];
+        if (remainingIds.length) this.optimisticUserMessages.set(optimisticText, remainingIds);
+        else this.optimisticUserMessages.delete(optimisticText);
+        return;
+      }
       hopMarks.ipcSendIssued = performance.now() - hopOrigin;
       this.pendingSendHop = { threadId: this.controller.thread.value.id, marks: hopMarks, origin: hopOrigin, messageCount: this.ci.messages.value.length };
       if (this.supportOptions.supportSendBlocked) throw new Error('Remote support readiness has expired.');
-      await this.ci.send(selection, resolved.length ? resolved : undefined);
+      await this.ci.send(selection, resolved.length ? resolved : undefined, humanSend);
     } catch (error) {
       this.pendingSendHop = undefined;
       this.controller.removeMessage(optimisticRunMessageId);
@@ -527,13 +549,13 @@ export class PersonaAdapter {
       for (const [text, ids] of this.optimisticUserMessages) {
         if (!ids.length || !(message.content === text || message.content.endsWith(text) || (text === '(attached)' && (!message.content || message.content === '(image attached)')))) continue;
         const optimisticId = ids.shift()!;
-        const existing = transcript.findIndex(item => item.id === optimisticId);
+        const existing = this.controller.messageIndexOf(optimisticId);
         const mapped = this.mapBackendMessage(message);
-        if (mapped && existing >= 0) {
+        if (mapped && existing !== undefined) {
           this.controller.updateMessage(optimisticId, mapped as Partial<Message>, existing);
           this.seen.add(message.id);
         }
-        else if (existing >= 0) this.controller.removeMessage(optimisticId);
+        else if (existing !== undefined) this.controller.removeMessage(optimisticId);
         if (!ids.length) this.optimisticUserMessages.delete(text);
         break;
       }
@@ -546,14 +568,42 @@ export class PersonaAdapter {
    * graph is still running) or sends normally (if it finished between
    * the user's click and this call).
    */
-  async inject(text: string, attachments: Attachment[]): Promise<void> {
+  async inject(text: string, attachments: Attachment[], sendOptions?: SendOptions): Promise<void> {
+    const humanSend: HumanSendDispatch = {
+      sendId: sendOptions?.sendId ?? newHumanSendId(),
+      route: sendOptions?.route ?? 'steer',
+      enqueuedAtMs: sendOptions?.enqueuedAtMs ?? Date.now(),
+    };
+    ipcRenderer.send('human-send-wait:enqueued' as any, { ...humanSend, threadId: this.controller.thread.value.id });
     const mapped = attachments
       .map(a => a.file ? fileToAttachmentInput(a.file) : a.fileRef?.mime.startsWith('image/') ? filesReferenceToAttachmentInput(a.fileRef) : null)
       .filter(Boolean) as Promise<{ mediaType: string; base64: string }>[];
 
     const resolved = await Promise.all(mapped);
-    const metadata = attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : undefined;
-    await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata);
+    if (this.isQueuedSendCancelled(sendOptions)) return;
+    const metadata = {
+      ...(sendOptions?.inputSource ? { inputSource: sendOptions.inputSource } : {}),
+      ...(sendOptions?.voiceTurnId ? { voiceTurnId: sendOptions.voiceTurnId } : {}),
+      ...(sendOptions?.voiceIdentity ? { voiceIdentity: sendOptions.voiceIdentity } : {}),
+      ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
+    };
+    const optimisticId = asMessageId(`user_${ humanSend.sendId }`);
+    if (this.controller.messageIndexOf(optimisticId) === undefined) {
+      this.controller.appendMessage({
+        id: optimisticId,
+        kind: 'user',
+        text: text.trim() || '(attached)',
+        attachments: attachments.map(attachment => ({ id: attachment.id, name: attachment.name, size: attachment.size, kind: attachment.kind, fileRef: attachment.fileRef })),
+        createdAt: humanSend.enqueuedAtMs,
+      } satisfies UserMessage);
+    }
+    await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata, humanSend);
+  }
+
+  private isQueuedSendCancelled(options?: SendOptions): boolean {
+    if (!options?.queueId) return false;
+    const queued = this.controller.queue.value.find(message => String(message.id) === options.queueId);
+    return !queued || queued.cancelledByStop === true;
   }
 
   stop(): void { this.ci.stop(); this.flushPendingSendHop() }
@@ -672,7 +722,6 @@ export class PersonaAdapter {
     this.reconcileOptimisticUserMessages();
     const backend = this.ci.messages.value;
     const transcript = this.controller.thread.value.messages;
-    const indexById = new Map(transcript.map((message, index) => [message.id, index]));
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
     for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
@@ -705,7 +754,7 @@ export class PersonaAdapter {
       }
       // Also update when the message was restored from the local save: appending
       // it again would create a duplicate card that updates can never reach.
-      const existingIndex = indexById.get(mapped.id);
+      const existingIndex = this.controller.messageIndexOf(mapped.id);
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
@@ -713,7 +762,6 @@ export class PersonaAdapter {
       } else {
         this.seen.add(b.id);
         this.controller.appendMessage(mapped);
-        indexById.set(mapped.id, this.controller.thread.value.messages.length - 1);
       }
     }
     this.applyPendingA2aStatuses();
