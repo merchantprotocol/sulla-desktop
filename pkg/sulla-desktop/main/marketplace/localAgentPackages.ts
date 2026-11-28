@@ -10,17 +10,35 @@ import { agentPackageModels, withAgentPackageModels } from './agentPackageManife
 
 const MAX_AGENT_IMPORT_BYTES = 1024 * 1024;
 
+export const AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED = 'AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED';
+
+export interface LocalAgentPackageOptions {
+  includeModelTiers?: boolean;
+}
+
+export class AgentPackageModelTierOptInRequiredError extends Error {
+  readonly code = AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED;
+
+  constructor() {
+    super(AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED);
+    this.name = 'AgentPackageModelTierOptInRequiredError';
+  }
+}
+
 export class LocalAgentPackageService {
-  static async exportLocalAgentPackage(slug: string): Promise<AgentMarketplaceManifest> {
+  static async exportLocalAgentPackage(slug: string, options: LocalAgentPackageOptions = {}): Promise<AgentMarketplaceManifest> {
     const agent = await agentDefinitionService.findBySlug(slug);
     if (!agent) throw new Error(`Agent not found: ${ slug }`);
     const manifest = agentDefinitionService.toManifest(agent);
     const binding = (await modelRouter.getEditableState()).workerBindings?.[agent.slug];
     if (binding?.agentId !== agent.id || binding.pendingPublication) return manifest;
+    if (options.includeModelTiers !== true && (binding.modelTiers || binding.candidates.length > 1)) {
+      throw new AgentPackageModelTierOptInRequiredError();
+    }
     return withAgentPackageModels(manifest, binding) as AgentMarketplaceManifest;
   }
 
-  static async importLocalAgentPackage(manifest: AgentMarketplaceManifest) {
+  static async importLocalAgentPackage(manifest: AgentMarketplaceManifest, options: LocalAgentPackageOptions = {}) {
     if (!manifest || Buffer.byteLength(JSON.stringify(manifest)) > MAX_AGENT_IMPORT_BYTES) throw new Error('Choose an agent package of 1 MiB or less.');
     if (manifest.apiVersion !== 'sulla/v3' || manifest.kind !== 'Agent' || manifest.manifestVersion !== 1 ||
         typeof manifest.metadata?.slug !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,99}$/.test(manifest.metadata.slug) ||
@@ -34,6 +52,7 @@ export class LocalAgentPackageService {
     const hasModel = typeof spec.model === 'string' && !!spec.model.trim();
     const hasLegacyHint = spec.models === undefined && spec.modelChoice?.mode !== 'pin' && hasProvider !== hasModel;
     const declared = hasLegacyHint ? undefined : agentPackageModels(manifest);
+    if (declared?.kind === 'tiers' && options.includeModelTiers !== true) throw new AgentPackageModelTierOptInRequiredError();
     const existing = await agentDefinitionService.findBySlug(slug);
     if (existing && existing.slug !== slug) throw new Error(`This slug is a compatibility alias for "${ existing.slug }". Use the current slug or choose a new one.`);
     if (existing?.status === 'archive') throw new Error('An archived agent already has this slug. Choose another slug to import.');

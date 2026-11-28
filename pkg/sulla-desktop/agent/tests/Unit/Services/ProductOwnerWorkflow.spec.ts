@@ -172,13 +172,13 @@ describe('Product Owner chat routing', () => {
     expect(plan.canEdit).toBe(true);
     expect(plan.steps.lead?.preview).toMatchObject({
       status: 'deferred', agent: 'sulla-desktop', candidates: [],
-      reason: expect.stringContaining(sol.model + ' for the next message with Sulla'),
+      reasons: [{ code: 'chat-picker-selected-model', args: { modelId: sol.model, agentSlug: 'sulla-desktop' } }],
     });
     const selectedOwner = await productOwnerWorkflow.getProductOwnerWorkflow(root, true, { ...modelOnly, agentId: 'account-manager', chatThreadId: 'renderer-tab-a' });
     expect(f.savedAgent).toHaveBeenLastCalledWith(root, 'renderer-tab-a');
     expect(selectedOwner.steps.lead?.preview).toMatchObject({
       status: 'waiting', agent: 'account-manager', candidates: [{ provider: sol.provider, model: sol.model }],
-      reason: expect.stringContaining('chat model picker'),
+      reasons: expect.arrayContaining([{ code: 'source-chat-picker' }, { code: 'provider-connection-unavailable', args: { providerId: sol.provider } }]),
     });
     expect(f.resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: sol.provider, model: sol.model }, expect.anything());
     expect(f.writes).not.toHaveBeenCalled();

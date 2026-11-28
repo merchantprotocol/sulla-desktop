@@ -1,15 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { ModelCandidate } from '../agent/languagemodels/modelRouter';
 import type { AgentModelChoice } from '../agent/languagemodels/modelRoutingTypes';
-import type { AgentModelTiers } from '../agent/languagemodels/agentModelTiers';
+import type { AgentModelTiers, TierSkipCode } from '../agent/languagemodels/agentModelTiers';
+
+export type ModelLaunchPreviewReasonCode =
+  | 'pending-publication' | 'source-draft-model-tiers' | 'source-saved-model-tiers' | 'source-saved-model-order'
+  | 'source-workflow-model-order' | 'source-chat-picker' | 'source-chat-model-choice' | 'source-model-class' | 'source-model-pin' | 'source-shared-model-list'
+  | 'provider-backoff' | 'choices-skipped' | 'fallback-to-shared-list' | 'no-eligible-model' | 'provider-connection-unavailable'
+  | 'route-unavailable' | 'agent-unavailable' | 'invalid-chat-model-choice' | 'chat-picker-selected-model' | 'chat-picker-routed-agent'
+  | 'agent-undetermined-at-handoff' | 'agent-selected-at-handoff' | 'independent-review-excludes-implementation-company';
+
+/** Backend-to-renderer facts only. The renderer owns all human-readable copy. */
+export interface ModelLaunchPreviewReason {
+  code: ModelLaunchPreviewReasonCode;
+  args?: Record<string, string | number>;
+}
+
+export type ModelLaunchPreviewSkippedReasonCode = TierSkipCode | 'route-filtered';
+
+export type ModelLaunchRequestPolicy =
+  | { code: 'exact-model-required'; candidate: ModelCandidate }
+  | { code: 'first-choice-unavailable'; candidate: ModelCandidate }
+  | { code: 'override-policy'; policy: 'never' | 'listed' | 'any' };
 
 export interface ModelLaunchPreview {
   status: 'ready' | 'waiting' | 'blocked' | 'deferred';
   agent?: string;
-  reason: string;
+  reasons: ModelLaunchPreviewReason[];
   candidates: ModelCandidate[];
-  skipped?: { candidate: ModelCandidate; reason: string }[];
-  launchRequestPolicy?: string;
+  skipped?: { candidate: ModelCandidate; reasonCode: ModelLaunchPreviewSkippedReasonCode }[];
+  launchRequestPolicy?: ModelLaunchRequestPolicy;
 }
 
 export interface AgentPreviewRequest {
@@ -18,13 +38,4 @@ export interface AgentPreviewRequest {
   choice?: AgentModelChoice;
   /** Omitted reads the saved binding. Null previews returning to the shared choice. */
   modelTiers?: AgentModelTiers | null;
-}
-
-export function previewEffort(candidate: ModelCandidate, providers?: import('../agent/languagemodels/modelRoutingTypes').RoutingProviderInfo[]): string {
-  const model = providers?.find(row => row.id === candidate.provider)?.models.find(row => row.id === candidate.model);
-  const label = (id: string) => id === 'xhigh' ? 'Extra high' : id[0].toUpperCase() + id.slice(1);
-  if (candidate.effort) return label(candidate.effort);
-  if (model?.defaultEffort) return 'Default (' + label(model.defaultEffort) + ')';
-  if (candidate.provider === 'grok' && !model?.efforts?.length) return 'No effort setting';
-  return 'Provider default';
 }
