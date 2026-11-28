@@ -18,7 +18,7 @@ beforeAll(async() => {
   db = new PGlite();
   await db.exec(`
     CREATE TABLE agent_definitions(id text PRIMARY KEY, slug text UNIQUE, name text, is_builtin boolean, can_call text[], builtin_hash text);
-    CREATE TABLE agent_builtin_seed_ledger(slug text PRIMARY KEY);
+    CREATE TABLE agent_builtin_seed_ledger(slug text PRIMARY KEY, first_seen_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE sulla_settings(property text PRIMARY KEY, value text);
     CREATE TABLE sulla_migrations(name text PRIMARY KEY);
   `);
@@ -26,6 +26,7 @@ beforeAll(async() => {
 afterAll(async() => db?.close());
 beforeEach(async() => {
   await db.exec(`
+    DROP TABLE IF EXISTS agent_builtin_identity_0174_provenance;
     TRUNCATE agent_definitions, agent_builtin_seed_ledger, sulla_settings, sulla_migrations;
     INSERT INTO agent_definitions VALUES ('stable','opus-worker','Opus Worker',true,'{}',null),
       ('other','custom','Custom',false,'{opus-worker,haiku-worker}',null), ('movable','haiku-worker','Haiku Worker',true,'{}',null);
@@ -37,7 +38,10 @@ beforeEach(async() => {
   `);
 });
 
-const migrate = () => db.transaction(tx => up(tx as unknown as PoolClient));
+const migrate = () => db.transaction(async tx => {
+  await up(tx as unknown as PoolClient);
+  await tx.query("INSERT INTO sulla_migrations VALUES ('0174_builtin_agent_identities') ON CONFLICT (name) DO NOTHING");
+});
 const rollback = () => db.transaction(tx => down(tx as unknown as PoolClient));
 const setMaps = (maps: object) => db.query("INSERT INTO sulla_settings VALUES ('modelRouting',$1)", [JSON.stringify(maps)]);
 async function snapshot() {
@@ -48,7 +52,8 @@ async function snapshot() {
   const stable = defs.find(r => r.id === 'stable')!;
   const route = captureWorkerRoute(stable.slug, stable.id, routing.workerBindings ?? {});
   const seen = (await db.query<{ slug: string }>('SELECT slug FROM agent_builtin_seed_ledger ORDER BY slug')).rows.map(r => r.slug);
-  return { defs, settings, stable, routing, route, seen };
+  const migrationApplied = (await db.query("SELECT 1 FROM sulla_migrations WHERE name = '0174_builtin_agent_identities'")).rows.length > 0;
+  return { defs, settings, stable, routing, route, seen, migrationApplied };
 }
 
 it.each([
@@ -88,10 +93,11 @@ it('transfers the complete pin over its live same-owner mapping without taking f
   expect(JSON.parse(after.settings['productOwnerWorkflow.chat.mockup']).agentSlug).toBe('advisor');
 });
 
-it('restores 0174 identities, bindings, settings, and copied seed markers without changing the user agent', async() => {
+// risk: data integrity
+it('restores 0174 identities, bindings, settings, and only its copied seed markers without changing the user agent', async() => {
   const maps = {
     workerBindings: { 'opus-worker': owned },
-    workerInheritance: { 'haiku-worker': inheritance },
+    workerInheritance: { 'haiku-worker': { agentId: 'movable', revision: 2 } },
   };
   await setMaps(maps);
   await db.query("INSERT INTO agent_builtin_seed_ledger VALUES ('opus-worker'), ('haiku-worker')");
@@ -104,7 +110,7 @@ it('restores 0174 identities, bindings, settings, and copied seed markers withou
   expect(migrated.stable.slug).toBe('advisor');
   expect(migrated.stable.builtin_hash).not.toBe(before.stable.builtin_hash);
   expect(migrated.route).toMatchObject({ ...owned, slug: 'advisor' });
-  expect(migrated.routing).toEqual({ workerBindings: { advisor: owned }, workerInheritance: { lookup: inheritance } });
+  expect(migrated.routing).toEqual({ workerBindings: { advisor: owned }, workerInheritance: { lookup: { agentId: 'movable', revision: 2 } } });
   expect(migrated.seen).toEqual(expect.arrayContaining(['advisor', 'lookup', 'generalist']));
 
   await rollback();
@@ -114,9 +120,18 @@ it('restores 0174 identities, bindings, settings, and copied seed markers withou
   expect(restored.routing).toEqual(maps);
   expect(restored.route).toMatchObject({ ...owned, slug: 'opus-worker' });
   expect(restored.seen).toEqual(['haiku-worker', 'opus-worker', 'sonnet-worker']);
+  expect(restored.migrationApplied).toBe(false);
   expect(restored.defs.find(row => row.id === 'other')).toEqual(before.defs.find(row => row.id === 'other'));
 
+  await migrate();
+  const reapplied = await snapshot();
+  expect(reapplied.defs).toEqual(migrated.defs);
+  expect(reapplied.settings).toEqual(migrated.settings);
+  expect(reapplied.seen).toEqual(migrated.seen);
+  expect(reapplied.migrationApplied).toBe(true);
+
   await rollback();
+  expect((await db.query("SELECT 1 FROM sulla_migrations WHERE name = '0174_builtin_agent_identities'")).rows).toHaveLength(0);
   expect(await snapshot()).toEqual(restored);
 });
 
@@ -130,10 +145,112 @@ it('replaces an orphaned destination owner only with the renamed definition’s 
   expect(after.routing).toEqual({ workerBindings: { advisor: owned }, workerInheritance: { 'opus-worker': other } });
 });
 
-it('leaves every row and marker unchanged after the exact Dev ledger entry', async() => {
+// risk: user data loss
+it('preserves existing destination rows/markers and rolls back only changes 0174 owns', async() => {
   await setMaps({});
-  await db.query("INSERT INTO sulla_migrations VALUES ('0170_builtin_agent_identities')");
+  await db.query("INSERT INTO agent_definitions VALUES ('destination','advisor','Custom Advisor',false,'{opus-worker}',null)");
+  await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('opus-worker'), ('advisor')");
   const before = await snapshot();
+
   await migrate();
+  const migrated = await snapshot();
+  expect(migrated.defs.find(row => row.id === 'stable')).toMatchObject({ slug: 'opus-worker', name: 'Opus Worker' });
+  expect(migrated.defs.find(row => row.id === 'destination')).toMatchObject({ slug: 'advisor', name: 'Custom Advisor' });
+  expect(migrated.seen).toContain('advisor');
+
+  await rollback();
+  const restored = await snapshot();
+  expect(restored.defs).toEqual(before.defs);
+  expect(restored.settings).toEqual(before.settings);
+  expect(restored.seen).toEqual(before.seen);
+  expect(restored.migrationApplied).toBe(false);
+});
+
+// risk: user data loss
+it('does not resurrect a built-in deleted after migration and retains its legacy tombstone', async() => {
+  await setMaps({});
+  await migrate();
+  expect((await db.query("SELECT slug FROM agent_definitions WHERE id = 'stable'")).rows[0].slug).toBe('advisor');
+
+  await db.query("DELETE FROM agent_definitions WHERE id = 'stable'");
+  await rollback();
+
+  expect((await db.query("SELECT 1 FROM agent_definitions WHERE id = 'stable'")).rows).toHaveLength(0);
+  const markers = (await db.query<{ slug: string }>('SELECT slug FROM agent_builtin_seed_ledger ORDER BY slug')).rows.map(row => row.slug);
+  expect(markers).toContain('opus-worker');
+  expect(markers).not.toContain('advisor');
+  expect((await db.query("SELECT 1 FROM sulla_migrations WHERE name = '0174_builtin_agent_identities'")).rows).toHaveLength(0);
+});
+
+// risk: data integrity
+it('fails closed atomically when the legacy rollback slug is claimed after migration', async() => {
+  await setMaps({ workerBindings: { 'opus-worker': owned } });
+  await migrate();
+  await db.query("INSERT INTO agent_definitions VALUES ('new-owner','opus-worker','New Owner',false,'{}',null)");
+  const beforeRollback = await snapshot();
+
+  await expect(rollback()).rejects.toThrow('0174 rollback conflict: opus-worker is now owned by another definition.');
+  expect(await snapshot()).toEqual(beforeRollback);
+  expect((await db.query("SELECT name FROM sulla_migrations WHERE name = '0174_builtin_agent_identities'")).rows).toHaveLength(1);
+});
+
+// risk: user data loss
+it('fails closed without replacing routing changed after 0174', async() => {
+  await setMaps({ workerBindings: { 'opus-worker': owned } });
+  await migrate();
+  await db.query(`UPDATE sulla_settings SET value = $1 WHERE property = 'modelRouting'`, [JSON.stringify({
+    workerBindings: { advisor: owned },
+    userChoice: { agentId: 'late-owner' },
+  })]);
+  const beforeRollback = await snapshot();
+
+  await expect(rollback()).rejects.toThrow('0174 rollback conflict: setting modelRouting changed after the migration.');
+  expect(await snapshot()).toEqual(beforeRollback);
+});
+
+// risk: user data loss
+it('reconciles the 0174 marker without undoing a Dev 0170 alias or later user edits', async() => {
+  await setMaps({});
+  await db.query("UPDATE agent_definitions SET slug = 'advisor', name = 'Dev Advisor' WHERE id = 'stable'");
+  await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('advisor')");
+  await db.query("INSERT INTO sulla_migrations VALUES ('0170_builtin_agent_identities')");
+  const devState = await snapshot();
+  await migrate();
+  expect((await snapshot()).defs).toEqual(devState.defs);
+
+  await db.query("UPDATE agent_definitions SET name = 'User Edited Dev Advisor' WHERE id = 'stable'");
+  await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('user-created-after-0170')");
+  const userState = await snapshot();
+  await rollback();
+
+  const restored = await snapshot();
+  expect(restored.defs).toEqual(userState.defs);
+  expect(restored.seen).toEqual(userState.seen);
+  expect(restored.migrationApplied).toBe(false);
+  expect((await db.query("SELECT 1 FROM sulla_migrations WHERE name = '0170_builtin_agent_identities'")).rows).toHaveLength(1);
+});
+
+// risk: data integrity
+it('refuses legacy 0174 installs with no ownership record instead of guessing', async() => {
+  await setMaps({});
+  await db.query("INSERT INTO sulla_migrations VALUES ('0174_builtin_agent_identities')");
+  const before = await snapshot();
+
+  await expect(rollback()).rejects.toThrow('0174 is applied without rollback provenance');
   expect(await snapshot()).toEqual(before);
+});
+
+// risk: user data loss
+it('keeps user-owned definitions and tombstones created after 0174', async() => {
+  await setMaps({});
+  await migrate();
+  await db.query("INSERT INTO agent_definitions VALUES ('late-owner','late-custom','Late Custom',false,'{}',null)");
+  await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('advisor')");
+
+  await rollback();
+
+  expect((await db.query("SELECT id,slug,name FROM agent_definitions WHERE id = 'late-owner'")).rows).toEqual([
+    { id: 'late-owner', slug: 'late-custom', name: 'Late Custom' },
+  ]);
+  expect((await db.query("SELECT 1 FROM agent_builtin_seed_ledger WHERE slug = 'advisor'")).rows).toHaveLength(1);
 });
