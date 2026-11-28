@@ -183,3 +183,16 @@ onBeforeUnmount(() => {
   void ipcRenderer.invoke('sulla-files:preview-read-cancel', { requestId }).catch(() => undefined);
 });
 </script>
+
+<style scoped>
+.file-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; }
+.file-action:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.file-action:disabled { color: var(--text-muted); cursor: default; opacity: .5; }
+.file-action:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.file-action[aria-pressed='true'] { background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface)); color: var(--primary-color-text-override, var(--accent-primary)); }
+.file-action svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+@container (max-width: 600px) {
+  .file-action span { display: none; }
+  .file-action { width: 28px; padding: 0; }
+}
+</style>
