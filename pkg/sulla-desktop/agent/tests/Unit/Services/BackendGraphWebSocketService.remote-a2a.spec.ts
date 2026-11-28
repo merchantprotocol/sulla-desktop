@@ -204,7 +204,7 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
       cloudMessageId: 'poison-1', serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1',
       localThreadId: 'remote-thread-1', localAgentId: 'local-agent', seq: 7, reason: 'invalid sender metadata',
     });
-    await service.receiveRemoteA2a(inbound('valid-after-poison'));
+    await service.receiveRemoteA2a({ ...inbound('valid-after-poison'), body: 'valid-after-poison' });
 
     expect(await service.agentInbox.flush(target)).toBe(2);
 
