@@ -470,7 +470,7 @@ export async function retireRestartContainer(runtime: ContainerRuntimeDriver, id
   if (existing.Name?.replace(/^\//, '') !== name || labels['com.sulla.workload'] !== 'agent' ||
     labels['com.sulla.job-id'] !== identity.jobId || labels['com.sulla.task-index'] !== String(identity.taskIndex) || !existing.Id ||
     Object.entries(recorded).some(([label, expected]) => expected !== undefined && labels[label] !== undefined && labels[label] !== expected)) {
-    throw new AgentLaunchError('Sulla could not safely replace the previous assistant container.', false, 'legacy container identity does not match');
+    throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'legacy container identity does not match');
   }
   await revokeStaleContainerCapability(labels);
   await removeAgentContainer(runtime, existing.Id, name, 'delegated-runtime-restart', 'createAgentContainerLifecycle');
