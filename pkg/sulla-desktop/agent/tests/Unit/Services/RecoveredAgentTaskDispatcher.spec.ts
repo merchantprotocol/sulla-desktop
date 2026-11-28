@@ -26,7 +26,7 @@ class InMemoryJobs implements AgentStateStore {
 
 const runningJob = (): AgentJob => ({
   jobId: 'recovered-job', status: 'running', createdAt: 1, finishedAt: null, taskCount: 1, results: [], visibility: 'hidden',
-  tasks: [{ agentId: 'worker', label: 'Worker', prompt: 'continue', status: 'running', threadId: 'recovered-thread' }],
+  tasks: [{ agentId: 'worker', label: 'Worker', prompt: 'continue', status: 'running', threadId: 'recovered-thread', generation: 1 }],
 });
 
 function harness(job = runningJob()) {
@@ -52,6 +52,20 @@ describe('RecoveredAgentTaskDispatcher', () => {
 
     await stops.stopTask(claimed.jobId, 0, StopPrincipal.human(), 'stopped during restart');
     expect(await gate.dispatchIfRunning(claimed, 0, async() => undefined)).toBe(false);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a wake snapshot after the durable task generation changes', async() => {
+    // risk: lifecycle — a stale wake cannot replace a newer owner of the same thread.
+    const { store, jobs } = harness();
+    const claimed = runningJob();
+    const current = await store.job(claimed.jobId);
+    current!.tasks[0].generation = 2;
+    await store.replaceState(current!);
+    const dispatch = vi.fn(async() => undefined);
+    const gate = new RecoveredAgentTaskDispatcher(jobs, dispatch);
+
+    expect(await gate.dispatchIfRunning(claimed, 0, async() => undefined, { threadId: 'recovered-thread', generation: 1 })).toBe(false);
     expect(dispatch).not.toHaveBeenCalled();
   });
 
