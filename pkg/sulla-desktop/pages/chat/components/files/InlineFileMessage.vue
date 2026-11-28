@@ -6,9 +6,32 @@
 -->
 <template>
   <InlineFileCard :file="file" :pdf-document-loader="pdfDocumentLoader" @open-in-tab="openInTab" @show-in-files="showInFiles" @download="download">
+    <template #actions>
+      <button
+        v-if="textKind === 'markdown' && textPreviewComponent?.canEditMarkdown && !textPreviewComponent.isEditing"
+        class="file-action"
+        type="button"
+        aria-label="Edit Markdown"
+        title="Edit"
+        @click="textPreviewComponent.beginEdit()"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13l.6-2.6 7-7 2 2-7 7zM9.5 4.5l2 2" /></svg><span>Edit</span>
+      </button>
+      <button
+        v-if="textKind === 'code' && textPreviewComponent"
+        class="file-action"
+        type="button"
+        :aria-label="textPreviewComponent.copyLabel"
+        :title="textPreviewComponent.copyLabel"
+        @click="textPreviewComponent.copyCode()"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" /><path d="M10.5 3.5v-1h-8v8h1" /></svg><span>{{ textPreviewComponent.copyLabel }}</span>
+      </button>
+    </template>
     <template #preview="{ file: previewFile }">
       <InlineTextPreview
         v-if="textKind"
+        ref="textPreviewComponent"
         :kind="textKind"
         :content="String(previewFile.preview?.kind === 'custom' ? content : '')"
         :file-name="previewFile.name"
@@ -50,10 +73,17 @@ function formatSize(bytes: unknown): string | undefined {
 const props = defineProps<{ reference: Reference }>();
 const openFileAction = new ChatFileOpenAction(new FilesOpenDestinationRouter(), {
   openHtmlInEditor: request => openWorkspaceTab({ mode: 'paper', documentFile: request }),
-  openWithDefaultApp: request => ipcRenderer.invoke('files-ui:open-file', request),
+  openInFileManager: request => openWorkspaceTab({
+    mode: 'files', title: 'File Manager',
+    filesNavigation: {
+      fileId: request.fileId, path: request.path, section: 'detail', collectionId: request.collectionId,
+      ...(request.versionId ? { versionId: request.versionId } : {}),
+    },
+  }),
 });
 const requestId = crypto.randomUUID();
 const pdfDocumentLoader = ref<InlinePdfDocumentLoader>();
+const textPreviewComponent = ref<InstanceType<typeof InlineTextPreview> | null>(null);
 const file = ref<InlineFileCardViewModel>({ fileId: props.reference.fileId, name: 'File', path: '', status: 'loading' });
 const content = ref('');
 const versionId = ref('');
@@ -110,6 +140,16 @@ async function load(): Promise<void> {
     }
     if (disposed) return;
     const isPdf = result.kind === 'pdf';
+    const mediaKind = result.kind === 'audio' || result.kind === 'video' ? result.kind : undefined;
+    let mediaSource: string | undefined;
+    if (mediaKind) {
+      mediaSource = await ipcRenderer.invoke('files-ui:media-url', {
+        fileId: doc.id,
+        ...(doc.currentVersionId ? { versionId: doc.currentVersionId } : {}),
+      });
+      if (disposed) return;
+      if (!mediaSource.startsWith('sulla-files-media://content/')) throw new Error('The media preview source is unavailable.');
+    }
     pdfDocumentLoader.value = undefined;
     if (isPdf) {
       try {
@@ -123,7 +163,7 @@ async function load(): Promise<void> {
     if (disposed) return;
     content.value = isPdf ? '' : text(result.content); truncated.value = !!result.truncated;
     file.value = { fileId: doc.id, name: doc.name, path: doc.path, mimeType: doc.mime, sizeLabel: formatSize(doc.size), status: 'ready', canOpenInTab: true,
-      preview: result.kind === 'html' ? { kind: 'html', source: content.value, assetBaseUrl: htmlAssetBaseUrl } : result.kind === 'image' ? { kind: 'image', bytes: bytes(result.content), mimeType: doc.mime, altText: doc.name } : result.kind === 'pdf' ? { kind: 'pdf', bytes: bytes(result.content) } : { kind: 'custom' } };
+      preview: result.kind === 'html' ? { kind: 'html', source: content.value, assetBaseUrl: htmlAssetBaseUrl } : result.kind === 'image' ? { kind: 'image', bytes: bytes(result.content), mimeType: doc.mime, altText: doc.name } : result.kind === 'pdf' ? { kind: 'pdf', bytes: bytes(result.content) } : mediaKind && mediaSource ? { kind: 'media', mediaType:mediaKind, source:mediaSource } : { kind: 'custom' } };
     textKind.value = ['markdown', 'code', 'csv'].includes(result.kind) ? result.kind : undefined;
   } catch (error) {
     if (!disposed) file.value = { ...file.value, status: 'error', message: error instanceof Error ? error.message : 'Preview unavailable.' };
@@ -159,3 +199,16 @@ onBeforeUnmount(() => {
   void ipcRenderer.invoke('sulla-files:preview-read-cancel', { requestId }).catch(() => undefined);
 });
 </script>
+
+<style scoped>
+.file-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; }
+.file-action:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.file-action:disabled { color: var(--text-muted); cursor: default; opacity: .5; }
+.file-action:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.file-action[aria-pressed='true'] { background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface)); color: var(--primary-color-text-override, var(--accent-primary)); }
+.file-action svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+@container (max-width: 600px) {
+  .file-action span { display: none; }
+  .file-action { width: 28px; padding: 0; }
+}
+</style>
