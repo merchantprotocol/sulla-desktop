@@ -57,7 +57,7 @@ function addTier() {
   if (!canAdd.value) return;
   if (props.tiers) updateTiers([...props.tiers.tiers, { candidates: [emptyRow()] }]);
   else {
-    emit('update:tiers', { version: 1, tiers: [{ candidates: [emptyRow()] }], crossCompanyFallback: true, allowLaunchOverride: 'listed' });
+    emit('update:tiers', { version: 1, tiers: [{ candidates: [emptyRow()] }], crossCompanyFallback: true, allowLaunchOverride: 'any' });
     if (props.modelValue.mode === 'pin') selectShared('list');
   }
 }
@@ -129,7 +129,7 @@ function move<T>(rows: T[], index: number, delta: number) {
     </div>
     <div v-if="tiers" class="setting policy">
       <label class="policy-select">Launch override
-        <select :value="tiers.allowLaunchOverride ?? 'listed'" @change="patchPolicy({ allowLaunchOverride: valueOf($event) as AgentModelTiers['allowLaunchOverride'] })">
+        <select :value="tiers.allowLaunchOverride ?? 'any'" @change="patchPolicy({ allowLaunchOverride: valueOf($event) as AgentModelTiers['allowLaunchOverride'] })">
           <option value="listed">Models in these tiers</option>
           <option value="never">Never</option>
           <option value="any">Models on approved subscriptions</option>

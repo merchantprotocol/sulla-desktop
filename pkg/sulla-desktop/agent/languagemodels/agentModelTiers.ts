@@ -29,7 +29,7 @@ export function formatModelCandidate(candidate: ModelCandidate): string {
 /** The legacy order becomes one entry per tier. Selection still uses the legacy router until saved as tiers. */
 export function tiersFromCandidates(candidates: ModelCandidate[], preset?: ModelClass): AgentModelTiers | undefined {
   if (!candidates.length) return undefined;
-  return { version: 1, tiers: candidates.map(candidate => ({ candidates: [{ ...candidate }] })), ...(preset ? { preset } : {}) };
+  return { version: 1, tiers: candidates.map(candidate => ({ candidates: [{ ...candidate }] })), allowLaunchOverride: 'any', ...(preset ? { preset } : {}) };
 }
 
 export function cleanAgentModelTiers(value: unknown): AgentModelTiers {
@@ -59,7 +59,7 @@ export function cleanAgentModelTiers(value: unknown): AgentModelTiers {
     });
     return { candidates, ...(tier.pick ? { pick: tier.pick } : {}) };
   });
-  return { version: 1, tiers, crossCompanyFallback: config.crossCompanyFallback ?? true, allowLaunchOverride: config.allowLaunchOverride ?? 'listed', ...(config.preset ? { preset: config.preset } : {}) };
+  return { version: 1, tiers, crossCompanyFallback: config.crossCompanyFallback ?? true, allowLaunchOverride: config.allowLaunchOverride ?? 'any', ...(config.preset ? { preset: config.preset } : {}) };
 }
 
 export function tierEntries(config: AgentModelTiers): TierCandidate[] {
@@ -98,7 +98,7 @@ export function resolveTierEntries(config: AgentModelTiers, entries: TierCandida
 }
 
 export function exactTierRequest(slug: string, config: AgentModelTiers, entries: TierCandidate[], requested: ModelCandidate) {
-  const policy = config.allowLaunchOverride ?? 'listed';
+  const policy = config.allowLaunchOverride ?? 'any';
   if (policy === 'never') throw new Error(`${ slug } doesn't accept launch-time model choices.`);
   const match = entries.find(({ candidate }) => candidate.provider === requested.provider && candidate.model === requested.model &&
     (requested.effort === undefined || requested.effort === candidate.effort));

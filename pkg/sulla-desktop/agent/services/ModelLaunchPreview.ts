@@ -74,7 +74,7 @@ export class LaunchPreviewSession {
             never: 'The caller cannot request a different model.',
             listed: 'The caller may request an exact model from these tiers.',
             any: 'The caller may request another eligible model on an approved subscription.',
-          }[binding.modelTiers.allowLaunchOverride ?? 'listed'] : undefined;
+          }[binding.modelTiers.allowLaunchOverride ?? 'any'] : undefined;
         return { agent, status: 'ready', reason, candidates, launchRequestPolicy, ...(skipped ? { skipped: skippedChoices } : {}) };
       }
       if (input.choice && !isAgentModelChoice(input.choice)) throw new Error('Invalid agent model choice.');

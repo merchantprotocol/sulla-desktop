@@ -151,7 +151,7 @@ export class ModelRoutingIpcController implements IpcController {
       let next: { editToken: string; connections: Record<string, string>; candidates: any[]; modelTiers?: AgentModelTiers } | null = null;
       if (input.modelTiers !== undefined && input.candidates !== undefined) throw new Error('Supply model tiers or a flat model list, not both.');
       if (input.candidates !== null) {
-        if (!input.modelTiers && observed?.modelTiers && ((observed.modelTiers.allowLaunchOverride ?? 'listed') !== 'listed' || observed.modelTiers.crossCompanyFallback === false || observed.modelTiers.tiers.some((tier: any) => tier.candidates.length > 1))) {
+        if (!input.modelTiers && observed?.modelTiers && ((observed.modelTiers.allowLaunchOverride ?? 'any') !== 'any' || observed.modelTiers.crossCompanyFallback === false || observed.modelTiers.tiers.some((tier: any) => tier.candidates.length > 1))) {
           throw new Error('This agent has custom tier policies. Save its full tiers to preserve them.');
         }
         if (!input.modelTiers && (!Array.isArray(input.candidates) || !input.candidates.length || input.candidates.length > 10)) throw new Error('Choose one to ten worker models.');

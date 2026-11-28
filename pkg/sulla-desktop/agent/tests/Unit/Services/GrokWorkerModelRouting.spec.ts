@@ -73,6 +73,7 @@ vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
 vi.mock('../../../nodes/ThreadStateStore', () => ({ saveThreadState: vi.fn() }));
 
 import { VaultBrokerError } from '../../../../vault-broker/VaultBrokerError';
+import { claudeCredentialResolver } from '../../../languagemodels/credentials/ClaudeCredentialResolver';
 import { WorkerCatalogUnavailable } from '../../../languagemodels/workerModelBindings';
 import { WorkerModelRoutingService } from '../../../services/WorkerModelRouting';
 
@@ -133,6 +134,33 @@ describe('Grok subscription model mapping', () => {
     await routing.initializeBindingForDefinition('grok-reviewer', 'grok-agent-id', [{ provider: 'grok', model: 'grok-4.5' }]);
     expect(f.settings.workerBindings['grok-reviewer']).toEqual(saved);
     expect(f.set).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a legacy worker list launch-overridable and accepts provider-only requests', async() => {
+    f.providers = [
+      { id: 'codex', connected: true, models: [{ id: 'gpt-6-luna', efforts: [] }] },
+      { id: 'claude-code', connected: true, models: [{ id: 'claude-sonnet-4-5', efforts: [] }, { id: 'claude-opus-5-5', efforts: [] }] },
+      { id: 'grok', connected: true, models: [{ id: 'grok', name: 'Auto', selectionMode: 'automatic', efforts: [] }] },
+    ];
+    f.accounts = { codex: 'codex-subscription', grok: 'oauth' };
+    vi.mocked(claudeCredentialResolver.resolve).mockResolvedValue({ kind: 'oauth-capability', accountId: 'claude-subscription' } as any);
+    const routing = new WorkerModelRoutingService();
+    const legacyList = [
+      { provider: 'codex', model: 'gpt-6-luna' },
+      { provider: 'claude-code', model: 'claude-sonnet-4-5' },
+    ];
+
+    await routing.initializeBindingForDefinition(f.definition.slug, f.definition.id, legacyList);
+    expect(f.settings.workerBindings[f.definition.slug].modelTiers).toMatchObject({ allowLaunchOverride: 'any' });
+    const exact = await routing.newRoute(f.definition.slug, { model: 'claude-opus-5-5' });
+    expect(exact?.requestedModel).toEqual({ provider: 'claude-code', model: 'claude-opus-5-5' });
+    const providerChoice = await routing.newRoute(f.definition.slug, { provider: 'codex' });
+    expect(providerChoice?.requestedModel).toEqual({ provider: 'codex', model: 'gpt-6-luna' });
+
+    // An approved provider with no tier entry uses its advertised automatic alias, never an arbitrary exact model.
+    f.settings.workerBindings[f.definition.slug].connections!.grok = 'oauth';
+    const providerDefault = await routing.newRoute(f.definition.slug, { provider: 'grok' });
+    expect(providerDefault?.requestedModel).toEqual({ provider: 'grok', model: 'grok' });
   });
 
   it('prepares a published package route before its local definition exists and reports only a newly written mapping', async() => {
