@@ -11,19 +11,44 @@ import type { A2aInboundEnvelope } from '../../../../shared/conversationServerA2
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 class MemoryInboxRepository implements AgentInboxRepository {
-  readonly rows = new Map<string, AgentInboxEntry>();
+  readonly rows = new Map<string, { entry: AgentInboxEntry; delivered: boolean; owner?: string }>();
   async enqueue(entry: AgentInboxEntry): Promise<boolean> {
     const id = entry.envelope.ids.messageId;
     if (this.rows.has(id)) return false;
-    this.rows.set(id, entry);
+    this.rows.set(id, { entry, delivered: false });
     return true;
   }
-  async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> { return { owner, target, entries: [] }; }
+  async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> {
+    const entries: AgentInboxEntry[] = [];
+    for (const row of this.rows.values()) {
+      if (row.delivered || row.owner || row.entry.target.channel !== target.channel || row.entry.target.threadId !== target.threadId) continue;
+      row.owner = owner;
+      entries.push(row.entry);
+    }
+    return { owner, target, entries };
+  }
   async renew(): Promise<void> {}
-  async acknowledge(): Promise<void> {}
-  async acknowledgeIds(): Promise<void> {}
-  async release(): Promise<void> {}
-  async pendingTargets(): Promise<AgentInboxTarget[]> { return []; }
+  async acknowledge(claim: AgentInboxClaim): Promise<void> {
+    for (const entry of claim.entries) {
+      const row = this.rows.get(entry.envelope.ids.messageId);
+      if (row?.owner === claim.owner) row.delivered = true;
+    }
+  }
+  async acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void> {
+    for (const messageId of messageIds) {
+      const row = this.rows.get(messageId);
+      if (row?.entry.target.channel === target.channel && row.entry.target.threadId === target.threadId) row.delivered = true;
+    }
+  }
+  async release(claim: AgentInboxClaim): Promise<void> {
+    for (const entry of claim.entries) {
+      const row = this.rows.get(entry.envelope.ids.messageId);
+      if (row?.owner === claim.owner) delete row.owner;
+    }
+  }
+  async pendingTargets(): Promise<AgentInboxTarget[]> {
+    return [...this.rows.values()].filter(row => !row.delivered && !row.owner).map(row => row.entry.target);
+  }
 }
 
 class ManualScheduler implements AgentInboxScheduler {
@@ -36,6 +61,7 @@ const inbound = (cloudMessageId = 'cloud-id-1'): A2aInboundEnvelope => ({
   serverId: 'server-1',
   channelId: 'channel-1',
   threadRootId: 'root-1',
+  localThreadId: 'remote-thread-1',
   seq: 14,
   body: 'remote request',
   hopCount: 2,
@@ -58,15 +84,34 @@ function createService(repository = new MemoryInboxRepository()) {
     isRunning: () => false,
     wake: async(): Promise<AgentInboxDeliveryReceipt> => 'accepted',
   };
-  service.agentInbox = new AgentInbox(repository, delivery, new ReceiverRunGuard(), 8, 30_000, scheduler);
+  const guard = new ReceiverRunGuard();
+  service.inboxRunGuard = guard;
+  service.agentInbox = new AgentInbox(repository, delivery, guard, 8, 30_000, scheduler);
   service.inboxReceiverResolver = {
     resolve: async(channel: string) => ({ channel, agentId: channel }),
   };
   return { service, repository, scheduler };
 }
 
+function createIdleDispatchService(repository = new MemoryInboxRepository()) {
+  const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+  const scheduler = new ManualScheduler();
+  const guard = new ReceiverRunGuard();
+  const dispatchToAgent = vi.fn(async(): Promise<AgentInboxDeliveryReceipt> => 'accepted');
+  service.inboxRunGuard = guard;
+  service.hasActiveRun = () => false;
+  service.inboxThread = () => undefined;
+  service.dispatchToAgent = dispatchToAgent;
+  service.agentInbox = new AgentInbox(repository, {
+    isRunning: target => guard.isActive(target) || service.inboxThread(target) !== undefined,
+    wake: async(target, batch, entries, context) => service.wakeInbox(target, batch, entries, context),
+  }, guard, 8, 30_000, scheduler);
+  service.inboxReceiverResolver = { resolve: vi.fn(async() => { throw new Error('A2A must not resolve a bare agent name'); }) };
+  return { service, repository, scheduler, guard, dispatchToAgent };
+}
+
 describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
-  it('resolves the local agent and enqueues exactly once under the immutable Cloud message id', async() => { // risk: duplicate remote turns or execution on the wrong local agent
+  it('enqueues exactly once under a namespaced Cloud id and keeps the Cloud thread isolated', async() => { // risk: duplicate IDs from other inbox message kinds or delivery to the wrong local chat
     const { service, repository, scheduler } = createService();
 
     const first = await service.receiveRemoteA2a(inbound());
@@ -75,14 +120,14 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect(first).toBe('queued');
     expect(retry).toBe('duplicate');
     expect(repository.rows.size).toBe(1);
-    const stored = repository.rows.get('cloud-id-1')!;
-    expect(stored.target).toMatchObject({ channel: 'local-agent', agentId: 'local-agent' });
-    expect(stored.envelope.ids.messageId).toBe('cloud-id-1');
-    expect(stored.envelope.ids.remoteA2a).toMatchObject({ cloudMessageId: 'cloud-id-1', recipientLocalAgentId: 'local-agent' });
+    const stored = repository.rows.get('cloud-a2a:cloud-id-1')!;
+    expect(stored.entry.target).toMatchObject({ channel: 'local-agent', threadId: 'remote-thread-1', agentId: 'local-agent' });
+    expect(stored.entry.envelope.ids.messageId).toBe('cloud-a2a:cloud-id-1');
+    expect(stored.entry.envelope.ids.remoteA2a).toMatchObject({ cloudMessageId: 'cloud-id-1', recipientLocalAgentId: 'local-agent', localThreadId: 'remote-thread-1' });
     expect(scheduler.callbacks).toHaveLength(1);
   });
 
-  it('rejects invalid local-agent routing instead of enqueuing an arbitrary remote target', async() => { // risk: a remote registration string routes into an unrelated local channel
+  it('rejects invalid local-agent routing instead of enqueuing an arbitrary remote target', async() => { // risk: remote-controlled local channel injection
     const { service, repository } = createService();
 
     await expect(service.receiveRemoteA2a({ ...inbound(), recipientLocalAgentId: '../heartbeat' })).rejects.toThrow('Invalid remote A2A message envelope');
@@ -90,26 +135,48 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect(repository.rows.size).toBe(0);
   });
 
-  it('persists a hop-stop notice as the same Cloud id with the explicit stop metadata', async() => { // risk: stop notice disappears or continues an over-limit agent loop
+  it('uses a separate stop namespace and persists the local thread with structured stop metadata', async() => { // risk: stop notice collides with inbox IDs or appears in the wrong local thread
     const { service, repository } = createService();
 
     await service.receiveRemoteA2a({
-      serverId: 'server-1',
-      channelId: 'channel-1',
-      threadRootId: 'root-1',
-      maxHops: 10,
-      cloudMessageId: 'cloud-stop-1',
-      localAgentId: 'local-agent',
+      serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', localThreadId: 'remote-thread-1',
+      maxHops: 10, cloudMessageId: 'cloud-stop-1', localAgentId: 'local-agent',
     });
 
-    const stored = repository.rows.get('cloud-stop-1')!;
-    expect(stored.envelope.ids.remoteA2aStop).toEqual({
-      serverId: 'server-1',
-      channelId: 'channel-1',
-      threadRootId: 'root-1',
-      maxHops: 10,
-      cloudMessageId: 'cloud-stop-1',
+    const stored = repository.rows.get('cloud-a2a-stop:cloud-stop-1')!;
+    expect(stored.entry.target).toMatchObject({ channel: 'local-agent', threadId: 'remote-thread-1' });
+    expect(stored.entry.envelope.ids.remoteA2aStop).toEqual({
+      serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', maxHops: 10, cloudMessageId: 'cloud-stop-1',
     });
-    expect(stored.envelope.ids.messageId).toBe('cloud-stop-1');
+    expect(stored.entry.envelope.ids.messageId).toBe('cloud-a2a-stop:cloud-stop-1');
+  });
+
+  it('surfaces a permanent skip as a durable local inbox notice in the explicit A2A thread', async() => { // risk: poison-message skips advance silently with no visible local explanation
+    const { service, repository } = createService();
+
+    await service.surfaceRemoteA2aSkipNotice({
+      cloudMessageId: 'poison-1', serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1',
+      localThreadId: 'remote-thread-1', localAgentId: 'local-agent', seq: 7, reason: 'Remote sender metadata was malformed.',
+    });
+
+    const stored = repository.rows.get('cloud-a2a-skip:poison-1')!;
+    expect(stored.entry.target).toMatchObject({ channel: 'local-agent', threadId: 'remote-thread-1' });
+    expect(stored.entry.envelope.body).toContain('sequence 7 was skipped');
+    expect(stored.entry.envelope.body).toContain('Remote sender metadata was malformed.');
+  });
+
+  it('drives receiveRemoteA2a through AgentInbox.flush and dispatches an idle agent despite its own reservation', async() => { // risk: reserved inboxRunGuard makes remote delivery defer forever
+    const { service, repository, dispatchToAgent, guard } = createIdleDispatchService();
+
+    expect(await service.receiveRemoteA2a(inbound())).toBe('queued');
+    const target: AgentInboxTarget = { channel: 'local-agent', threadId: 'remote-thread-1', agentId: 'local-agent' };
+    expect(guard.isActive(target)).toBe(false);
+    expect(await service.agentInbox.flush(target)).toBe(1);
+
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+    expect(dispatchToAgent.mock.calls[0][0]).toBe('local-agent');
+    expect(dispatchToAgent.mock.calls[0][3]).toBe('remote-thread-1');
+    expect(dispatchToAgent.mock.calls[0][5]).toBe('local-agent');
+    expect(repository.rows.get('cloud-a2a:cloud-id-1')?.delivered).toBe(true);
   });
 });

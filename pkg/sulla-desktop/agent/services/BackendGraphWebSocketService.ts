@@ -39,7 +39,7 @@ import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget, type RemoteA2aStopEnvelope } from './AgentInbox';
-import type { A2aInboundEnvelope } from '../../shared/conversationServerA2a';
+import type { A2aInboundEnvelope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
@@ -545,7 +545,7 @@ export class BackendGraphWebSocketService {
     );
     this.agentInbox = new AgentInbox(repository, {
       isRunning: target => this.inboxRunGuard.isActive(target) || this.inboxThread(target) !== undefined,
-      wake: async(target, batch, entries) => this.wakeInbox(target, batch, entries),
+      wake: async(target, batch, entries, context) => this.wakeInbox(target, batch, entries, context),
     }, this.inboxRunGuard);
     const orgSession = new DesktopOrgCloudSession();
     this.orgMessengerFleet = new OrgMessengerFleet(
@@ -629,9 +629,12 @@ export class BackendGraphWebSocketService {
     const envelope = this.validateRemoteA2aInput(input);
     const stop = 'localAgentId' in envelope ? envelope : undefined;
     const localAgentId = stop?.localAgentId ?? (envelope as A2aInboundEnvelope).recipientLocalAgentId;
-    const target = await this.inboxReceiverResolver.resolve(localAgentId);
-    if (target.channel !== localAgentId) throw new Error('Remote A2A target did not resolve to its local agent');
-    const messageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
+    const localThreadId = envelope.localThreadId;
+    // Remote Cloud roots are mapped by the listener to a dedicated local thread.
+    // Never resolve a bare agent name here: that can pick the human's current chat.
+    const target: AgentInboxTarget = { channel: localAgentId, threadId: localThreadId, agentId: localAgentId };
+    const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
+    const messageId = `${ stop ? 'cloud-a2a-stop' : 'cloud-a2a' }:${ cloudMessageId }`;
     const inboxEnvelope = stop
       ? {
         from: 'remote-a2a-system',
@@ -661,6 +664,23 @@ export class BackendGraphWebSocketService {
     }, { returnAfterDurableEnqueue: true });
   }
 
+  /** Durably surfaces a permanent poison-message skip in its isolated local A2A thread. */
+  async surfaceRemoteA2aSkipNotice(notice: RemoteA2aSkipNotice): Promise<void> {
+    const value = this.validateRemoteA2aSkipNotice(notice);
+    const target: AgentInboxTarget = { channel: value.localAgentId, threadId: value.localThreadId, agentId: value.localAgentId };
+    const messageId = `cloud-a2a-skip:${ value.cloudMessageId }`;
+    await this.agentInbox.receive({
+      target,
+      envelope: {
+        from: 'remote-a2a-system',
+        kind: 'peer',
+        senderLabel: 'A2A delivery',
+        body: `Remote A2A message at Cloud sequence ${ value.seq } was skipped so later messages could continue. Reason: ${ value.reason }`,
+        ids: { messageId },
+      },
+    }, { returnAfterDurableEnqueue: true });
+  }
+
   private validateRemoteA2aInput(input: unknown): A2aInboundEnvelope | RemoteA2aStopEnvelope {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A envelope');
     const value = input as Record<string, unknown>;
@@ -672,6 +692,7 @@ export class BackendGraphWebSocketService {
     const isLocalAgentId = (agentId: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(agentId);
     if (typeof value.localAgentId === 'string') {
       const localAgentId = requiredText('localAgentId', 128);
+      const localThreadId = requiredText('localThreadId');
       const maxHops = value.maxHops;
       if (!isLocalAgentId(localAgentId) || !Number.isSafeInteger(maxHops) || Number(maxHops) < 1) {
         throw new Error('Invalid remote A2A stop envelope');
@@ -680,6 +701,7 @@ export class BackendGraphWebSocketService {
         serverId: requiredText('serverId'),
         channelId: requiredText('channelId'),
         threadRootId: requiredText('threadRootId'),
+        localThreadId,
         maxHops: Number(maxHops),
         cloudMessageId: requiredText('cloudMessageId'),
         localAgentId,
@@ -695,6 +717,7 @@ export class BackendGraphWebSocketService {
       return item;
     };
     const recipientLocalAgentId = requiredText('recipientLocalAgentId', 128);
+    const localThreadId = requiredText('localThreadId');
     const seq = value.seq;
     const hopCount = value.hopCount;
     const body = value.body;
@@ -711,6 +734,7 @@ export class BackendGraphWebSocketService {
       serverId: requiredText('serverId'),
       channelId: requiredText('channelId'),
       threadRootId: requiredText('threadRootId'),
+      localThreadId,
       seq: Number(seq),
       body,
       hopCount: Number(hopCount),
@@ -724,6 +748,30 @@ export class BackendGraphWebSocketService {
       recipientRegistrationId: requiredText('recipientRegistrationId'),
       recipientLocalAgentId,
       receivedAt: requiredText('receivedAt', 64),
+    };
+  }
+
+  private validateRemoteA2aSkipNotice(input: unknown): RemoteA2aSkipNotice {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A skip notice');
+    const value = input as Record<string, unknown>;
+    const text = (field: string, maxLength = 256): string => {
+      const item = value[field];
+      if (typeof item !== 'string' || !item.trim() || item.length > maxLength) throw new Error('Invalid remote A2A skip notice ' + field);
+      return item;
+    };
+    const seq = value.seq;
+    if (!Number.isSafeInteger(seq) || Number(seq) < 0) throw new Error('Invalid remote A2A skip notice sequence');
+    const localAgentId = text('localAgentId', 128);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(localAgentId)) throw new Error('Invalid remote A2A skip notice agent');
+    return {
+      cloudMessageId: text('cloudMessageId'),
+      serverId: text('serverId'),
+      channelId: text('channelId'),
+      threadRootId: text('threadRootId'),
+      localThreadId: text('localThreadId'),
+      localAgentId,
+      seq: Number(seq),
+      reason: text('reason', 512),
     };
   }
 
@@ -761,12 +809,12 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
+  private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
     if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop)) {
       for (const entry of entries) {
         const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop;
         const receipt = remote
-          ? await this.wakeRemoteA2aEntry(target, entry)
+          ? await this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true)
           : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
         if (receipt === 'accepted') await this.agentInbox.acknowledgeEntries(target, [entry.envelope.ids.messageId]);
         if (receipt !== 'accepted') return receipt;
@@ -776,7 +824,7 @@ export class BackendGraphWebSocketService {
     return this.wakeInboxBatch(target, batch, entries);
   }
 
-  private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry): Promise<AgentInboxDeliveryReceipt> {
+  private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxDeliveryReceipt> {
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
     const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
@@ -804,7 +852,9 @@ export class BackendGraphWebSocketService {
       );
       return injected ? 'deferred' : 'failed';
     }
-    if (this.inboxThread(target) || this.inboxRunGuard.isActive(target)) return 'deferred';
+    // AgentInbox.flush owns this reservation while calling wake; only an
+    // independently active reservation should defer an otherwise idle wake.
+    if (this.inboxThread(target) || (this.inboxRunGuard.isActive(target) && !runGuardReserved)) return 'deferred';
     return this.dispatchToAgent(
       target.channel,
       target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',

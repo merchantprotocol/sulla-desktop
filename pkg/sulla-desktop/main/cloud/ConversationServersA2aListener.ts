@@ -3,21 +3,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type {
+  A2aBodyPolicy,
   A2aInboundEnvelope,
   A2aSender,
   ConversationA2aMessage,
+  ConversationA2aAgentCard,
+  RemoteA2aSkipNotice,
 } from '../../shared/conversationServerA2a';
+import { A2aBodyPolicy as DefaultA2aBodyPolicy } from '../../shared/conversationServerA2a';
 import type {
-  ConversationServerA2aCursorState,
+  ConversationServerA2aSkipRecord,
   ConversationServerA2aThreadParticipant,
 } from '../../agent/services/ConversationServerA2aCursorRepository';
-import type { RemoteA2aStopEnvelope } from '../../agent/services/AgentInbox';
+import type {
+  RemoteA2aStopEnvelope,
+} from '../../agent/services/AgentInbox';
 
-/**
- * Lane-local Cloud DTO extension: the shared type describes addressed A2A
- * messages, while the listener also needs thread-root and system stop fields.
- */
-export type ConversationServersA2aMessage = Omit<Partial<ConversationA2aMessage>, 'originDeviceId' | 'recipientAgentId'> & {
+/** Lane-local Cloud DTO extension: the same DTO also includes non-A2A messages and root ids. */
+export type ConversationServersA2aMessage = Omit<Partial<ConversationA2aMessage>, 'originDeviceId' | 'recipientAgentId' | 'agentCard'> & {
   id: string;
   seq: number;
   kind: string;
@@ -27,9 +30,11 @@ export type ConversationServersA2aMessage = Omit<Partial<ConversationA2aMessage>
   originDeviceId?: string | null;
   threadRootId?: string | null;
   rootMessageId?: string | null;
+  agentCard?: ConversationA2aAgentCard | null;
+  systemKind?: string | null;
   maxHops?: number | null;
   createdAt?: string;
-}
+};
 
 export interface ConversationServersA2aMessagePage {
   messages: ConversationServersA2aMessage[];
@@ -52,29 +57,57 @@ export interface ConversationServersA2aChannelSource {
   channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>>;
 }
 
+export type ConversationServersA2aRegistrationResult =
+  | { status: 'mine'; localAgentId?: string | null }
+  | { status: 'not_mine' }
+  | { status: 'not_ready' };
+
+/** Registrar lookup is authoritative only after its persisted/current-device snapshot is ready. */
 export interface ConversationServersA2aLocalRegistrationLookup {
-  isLocalRegistration(registrationId: string): Promise<boolean>;
-  localAgentForRegistration(registrationId: string): Promise<string | null | undefined>;
+  lookup(registrationId: string): Promise<ConversationServersA2aRegistrationResult>;
 }
 
 export interface ConversationServersA2aCursorRepository {
-  load(serverId: string, channelId: string): Promise<ConversationServerA2aCursorState | null>;
-  initialize(serverId: string, channelId: string, latestSeq: number): Promise<ConversationServerA2aCursorState>;
-  advance(serverId: string, channelId: string, seq: number, cloudMessageId?: string): Promise<ConversationServerA2aCursorState>;
-  rememberLocalThreadParticipant(
-    serverId: string,
-    channelId: string,
-    participant: ConversationServerA2aThreadParticipant,
-  ): Promise<void>;
-  localThreadParticipants(
-    serverId: string,
-    channelId: string,
-    threadRootId: string,
-  ): Promise<ConversationServerA2aThreadParticipant[]>;
+  load(serverId: string, channelId: string): Promise<number | null>;
+  initialize(serverId: string, channelId: string, latestSeq: number): Promise<number>;
+  advance(serverId: string, channelId: string, seq: number): Promise<number>;
+}
+
+export interface ConversationServersA2aDedupeRepository {
+  has(serverId: string, channelId: string, messageId: string): Promise<boolean>;
+  remember(serverId: string, channelId: string, messageId: string): Promise<void>;
+}
+
+export interface ConversationServersA2aThreadLedgerRepository {
+  getOrCreateLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string>;
+  bindLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string, localThreadId: string): Promise<string>;
+  rememberLocalThreadParticipant(serverId: string, channelId: string, participant: ConversationServerA2aThreadParticipant): Promise<void>;
+  localThreadParticipants(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServerA2aThreadParticipant[]>;
+}
+
+export interface ConversationServersA2aSkipLedgerRepository {
+  record(serverId: string, channelId: string, record: ConversationServerA2aSkipRecord): Promise<void>;
 }
 
 export interface ConversationServersA2aInboundSink {
   receiveRemoteA2a(envelope: A2aInboundEnvelope | RemoteA2aStopEnvelope): Promise<boolean | 'queued' | 'delivered' | 'duplicate'>;
+}
+
+export interface ConversationServersA2aSkipNoticeSink {
+  surfaceRemoteA2aSkipNotice(notice: RemoteA2aSkipNotice): Promise<void>;
+}
+
+export interface ConversationServersA2aScheduledTask { cancel(): void }
+export interface ConversationServersA2aScheduler {
+  schedule(callback: () => void, delayMs: number): ConversationServersA2aScheduledTask;
+}
+
+class TimeoutConversationServersA2aScheduler implements ConversationServersA2aScheduler {
+  schedule(callback: () => void, delayMs: number): ConversationServersA2aScheduledTask {
+    const timer = setTimeout(callback, delayMs);
+    timer.unref?.();
+    return { cancel: () => clearTimeout(timer) };
+  }
 }
 
 export interface ConversationServersA2aListenerDependencies {
@@ -83,54 +116,129 @@ export interface ConversationServersA2aListenerDependencies {
   localRegistrations: ConversationServersA2aLocalRegistrationLookup;
   deviceId: string;
   cursors: ConversationServersA2aCursorRepository;
+  dedupe: ConversationServersA2aDedupeRepository;
+  threads: ConversationServersA2aThreadLedgerRepository;
+  skips: ConversationServersA2aSkipLedgerRepository;
   inboundSink: ConversationServersA2aInboundSink;
+  skipNoticeSink: ConversationServersA2aSkipNoticeSink;
+  bodyPolicy?: A2aBodyPolicy;
+  scheduler?: ConversationServersA2aScheduler;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
 }
 
-interface ChannelRun {
-  dirty: boolean;
-  promise: Promise<void>;
+interface WatchedChannel { serverId: string; channelId: string }
+interface ChannelRun { dirty: boolean; promise: Promise<void> }
+interface RetryState { task: ConversationServersA2aScheduledTask }
+
+/** Explicitly marked per-message failures may be skipped; Cloud/DB/auth errors must remain retryable. */
+export class PermanentConversationServersA2aMessageError extends Error {
+  constructor(
+    readonly reason: string,
+    readonly localAgentId?: string,
+    readonly localThreadId?: string,
+    readonly threadRootId?: string,
+  ) {
+    super(reason);
+    this.name = 'PermanentConversationServersA2aMessageError';
+  }
 }
 
-/** Receives only locally addressed Cloud messages and commits each sequence after durable enqueue. */
+class ConversationServersA2aRegistrarNotReadyError extends Error {
+  constructor() {
+    super('The local A2A registrar is not ready');
+    this.name = 'ConversationServersA2aRegistrarNotReadyError';
+  }
+}
+
+/** Receives only locally addressed Cloud messages and advances only after durable enqueue or visible skip notice. */
 export class ConversationServersA2aListener {
   private readonly channelRuns = new Map<string, ChannelRun>();
+  private readonly retries = new Map<string, RetryState>();
+  private readonly retryAttempts = new Map<string, number>();
+  private readonly retryScheduler: ConversationServersA2aScheduler;
+  private readonly bodyPolicy: A2aBodyPolicy;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private watchedChannelsCache?: Map<string, WatchedChannel>;
+  private watchedChannelsRefresh?: Promise<WatchedChannel[]>;
+  private stopped = false;
 
   constructor(private readonly dependencies: ConversationServersA2aListenerDependencies) {
     if (!dependencies.deviceId.trim()) throw new Error('A2A listener requires this device id');
+    this.retryScheduler = dependencies.scheduler ?? new TimeoutConversationServersA2aScheduler();
+    this.bodyPolicy = dependencies.bodyPolicy ?? new DefaultA2aBodyPolicy();
+    this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
+    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
   }
 
   async onConnected(): Promise<void> {
-    const channels = await this.watchedChannels();
+    if (this.stopped) return;
+    const channels = await this.refreshWatchedChannels();
+    await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
+  }
+
+  /** Wiring calls this when org/server/channel membership changes. */
+  async onServersChanged(): Promise<void> {
+    if (this.stopped) return;
+    const channels = await this.refreshWatchedChannels();
     await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
   }
 
   async onChannelChanged(channelId: string): Promise<void> {
-    if (!channelId) return;
-    const channels = (await this.watchedChannels()).filter(channel => channel.channelId === channelId);
-    await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
+    if (this.stopped || !channelId) return;
+    let channels = this.watchedChannelsCache ? [...this.watchedChannelsCache.values()] : await this.refreshWatchedChannels();
+    let matching = channels.filter(channel => channel.channelId === channelId);
+    if (!matching.length) {
+      channels = await this.refreshWatchedChannels();
+      matching = channels.filter(channel => channel.channelId === channelId);
+    }
+    await Promise.all(matching.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
   }
 
-  private async watchedChannels(): Promise<Array<{ serverId: string; channelId: string }>> {
+  /** Cancels all pending retry timers and prevents future retry scheduling. */
+  stop(): void {
+    this.stopped = true;
+    for (const retry of this.retries.values()) retry.task.cancel();
+    this.retries.clear();
+    this.retryAttempts.clear();
+  }
+
+  private async refreshWatchedChannels(): Promise<WatchedChannel[]> {
+    if (this.watchedChannelsRefresh) return this.watchedChannelsRefresh;
+    const refresh = this.readWatchedChannels();
+    this.watchedChannelsRefresh = refresh;
+    try { return await refresh; } finally {
+      if (this.watchedChannelsRefresh === refresh) this.watchedChannelsRefresh = undefined;
+    }
+  }
+
+  private async readWatchedChannels(): Promise<WatchedChannel[]> {
     const servers = await this.dependencies.channelSource.list();
-    const channelsByServer = await Promise.all(servers
+    const perServer = await Promise.all(servers
       .filter(server => server.visibility !== 'public')
-      .map(async server => ({
-        serverId: server.id,
-        channels: await this.dependencies.channelSource.channels(server.id),
-      })));
-    const unique = new Map<string, { serverId: string; channelId: string }>();
-    for (const server of channelsByServer) {
+      .map(async server => {
+        try {
+          return { serverId: server.id, channels: await this.dependencies.channelSource.channels(server.id) };
+        } catch {
+          // A stale/removed server must not block channels from other servers.
+          return { serverId: server.id, channels: [] as Array<{ id: string; kind: string }> };
+        }
+      }));
+    const unique = new Map<string, WatchedChannel>();
+    for (const server of perServer) {
       for (const channel of server.channels) {
         if (channel.kind !== 'a2a') continue;
-        const key = server.serverId + '\u0000' + channel.id;
+        const key = this.channelKey(server.serverId, channel.id);
         unique.set(key, { serverId: server.serverId, channelId: channel.id });
       }
     }
+    this.watchedChannelsCache = unique;
     return [...unique.values()];
   }
 
   private catchUpSerialized(serverId: string, channelId: string): Promise<void> {
-    const key = serverId + '\u0000' + channelId;
+    const key = this.channelKey(serverId, channelId);
     const existing = this.channelRuns.get(key);
     if (existing) {
       existing.dirty = true;
@@ -141,7 +249,12 @@ export class ConversationServersA2aListener {
       do {
         run.dirty = false;
         await this.catchUpChannel(serverId, channelId);
-      } while (run.dirty);
+      } while (run.dirty && !this.stopped);
+    }).then(() => {
+      this.cancelRetry(key);
+    }).catch(error => {
+      this.scheduleRetry(serverId, channelId, key);
+      throw error;
     }).finally(() => {
       if (this.channelRuns.get(key) === run) this.channelRuns.delete(key);
     });
@@ -151,18 +264,18 @@ export class ConversationServersA2aListener {
 
   private async catchUpChannel(serverId: string, channelId: string): Promise<void> {
     let cursor = await this.dependencies.cursors.load(serverId, channelId);
-    if (!cursor) {
+    if (cursor === null) {
       const latest = await this.dependencies.messageSource.listAfter(serverId, channelId, 0, { includeReplies: true, limit: 100 });
       this.assertLatestSeq(latest.latestSeq);
       await this.dependencies.cursors.initialize(serverId, channelId, latest.latestSeq);
       return;
     }
 
-    while (true) {
+    while (!this.stopped) {
       const page = await this.dependencies.messageSource.listAfter(
         serverId,
         channelId,
-        cursor.lastProcessedSeq,
+        cursor,
         { includeReplies: true, limit: 100 },
       );
       this.assertLatestSeq(page.latestSeq);
@@ -172,25 +285,31 @@ export class ConversationServersA2aListener {
         return;
       }
 
-      const beforePageSeq = cursor.lastProcessedSeq;
-      const messages = [...page.messages].sort((left, right) => left.seq - right.seq);
+      const beforePageSeq = cursor;
+      const messages = [...page.messages].sort((left, right) => Number(left?.seq) - Number(right?.seq));
       for (const message of messages) {
-        if (!Number.isSafeInteger(message.seq) || message.seq < 0 || !message.id) {
-          throw new Error('Invalid A2A Cloud message identity or sequence');
-        }
-        if (message.seq <= cursor.lastProcessedSeq) continue;
-        if (cursor.processedCloudMessageIds.includes(message.id)) {
-          cursor = await this.dependencies.cursors.advance(serverId, channelId, message.seq, message.id);
+        if (!Number.isSafeInteger(message?.seq) || message.seq < 0) throw new Error('Invalid A2A Cloud message sequence');
+        if (message.seq <= cursor) continue;
+        const cloudMessageId = this.validCloudMessageId(message.id);
+        if (cloudMessageId && await this.dependencies.dedupe.has(serverId, channelId, cloudMessageId)) {
+          cursor = await this.dependencies.cursors.advance(serverId, channelId, message.seq);
           continue;
         }
-        await this.processMessage(serverId, channelId, message);
-        cursor = await this.dependencies.cursors.advance(serverId, channelId, message.seq, message.id);
+
+        try {
+          if (!cloudMessageId) throw new PermanentConversationServersA2aMessageError('Cloud message id was missing or oversized.');
+          await this.processMessage(serverId, channelId, message, cloudMessageId);
+        } catch (error) {
+          if (!this.isPermanentMessageError(error)) throw error;
+          await this.recordPermanentSkip(serverId, channelId, message, cloudMessageId, error);
+        }
+
+        if (cloudMessageId) await this.dependencies.dedupe.remember(serverId, channelId, cloudMessageId);
+        cursor = await this.dependencies.cursors.advance(serverId, channelId, message.seq);
       }
 
       if (!page.hasMore) return;
-      if (cursor.lastProcessedSeq <= beforePageSeq) {
-        throw new Error('A2A Cloud page made no sequence progress while reporting more messages');
-      }
+      if (cursor <= beforePageSeq) throw new Error('A2A Cloud page made no sequence progress while reporting more messages');
     }
   }
 
@@ -198,130 +317,301 @@ export class ConversationServersA2aListener {
     serverId: string,
     channelId: string,
     message: ConversationServersA2aMessage,
+    cloudMessageId: string,
   ): Promise<void> {
     if (message.kind !== 'a2a' && message.kind !== 'system') return;
-    const threadRootId = this.threadRootId(message);
-    const cloudStopNotice = message.kind === 'system' && this.isHopLimitStop(message);
-    // A Cloud-generated stop is not an echo of the device's A2A body; keep the stop visible.
-    if (message.originDeviceId === this.dependencies.deviceId && !cloudStopNotice) {
-      if (message.kind === 'a2a' && message.authorAgentId) {
-        const localAgentId = await this.dependencies.localRegistrations.localAgentForRegistration(message.authorAgentId);
-        if (localAgentId) {
-          await this.rememberParticipant(serverId, channelId, threadRootId, message.authorAgentId, localAgentId);
-        }
-      }
-      return;
-    }
-
+    const threadRootId = this.threadRootId(message, cloudMessageId);
     if (message.kind === 'a2a') {
-      await this.processAddressedMessage(serverId, channelId, threadRootId, message);
+      if (message.originDeviceId === this.dependencies.deviceId) {
+        await this.rememberOwnEcho(serverId, channelId, threadRootId, message);
+        return;
+      }
+      await this.processAddressedMessage(serverId, channelId, threadRootId, cloudMessageId, message);
       return;
     }
-    if (cloudStopNotice) await this.processStopNotice(serverId, channelId, threadRootId, message);
+    if (this.isHopLimitStop(message)) await this.processStopNotice(serverId, channelId, threadRootId, cloudMessageId, message);
+  }
+
+  private async rememberOwnEcho(
+    serverId: string,
+    channelId: string,
+    threadRootId: string,
+    message: ConversationServersA2aMessage,
+  ): Promise<void> {
+    const sender = this.sender(message);
+    if (this.requiredCloudText(message.authorAgentId, 'sender agent id', reason => {
+      throw new PermanentConversationServersA2aMessageError(reason);
+    }) !== sender.registrationId) {
+      throw new PermanentConversationServersA2aMessageError('Cloud sender registration metadata did not match.');
+    }
+    if (message.originDeviceId !== sender.deviceId) throw new PermanentConversationServersA2aMessageError('Cloud sender device metadata did not match.');
+    const result = await this.lookupRegistration(sender.registrationId);
+    if (result.status === 'not_mine') return;
+    if (!result.localAgentId) throw new PermanentConversationServersA2aMessageError('This device could not map the sender registration to a local agent.');
+    const localThreadId = await this.dependencies.threads.getOrCreateLocalThreadId(serverId, channelId, threadRootId, result.localAgentId);
+    await this.dependencies.threads.rememberLocalThreadParticipant(serverId, channelId, {
+      threadRootId,
+      registrationId: sender.registrationId,
+      localAgentId: result.localAgentId,
+      localThreadId,
+    });
   }
 
   private async processAddressedMessage(
     serverId: string,
     channelId: string,
     threadRootId: string,
+    cloudMessageId: string,
     message: ConversationServersA2aMessage,
   ): Promise<void> {
-    const recipientRegistrationId = String(message.recipientAgentId || '');
-    if (!recipientRegistrationId || !await this.dependencies.localRegistrations.isLocalRegistration(recipientRegistrationId)) return;
-    const recipientLocalAgentId = await this.dependencies.localRegistrations.localAgentForRegistration(recipientRegistrationId);
-    if (!recipientLocalAgentId) throw new Error('Local A2A registration has no local agent mapping');
-    const sender = this.sender(message);
-    await this.rememberParticipant(serverId, channelId, threadRootId, recipientRegistrationId, recipientLocalAgentId);
+    const recipientRegistrationId = this.requiredCloudText(message.recipientAgentId, 'recipient registration id');
+    const lookup = await this.lookupRegistration(recipientRegistrationId);
+    if (lookup.status === 'not_mine') return;
+    if (!lookup.localAgentId) {
+      throw new PermanentConversationServersA2aMessageError('The local recipient registration has no agent mapping.', 'sulla-desktop', undefined, threadRootId);
+    }
+    const localAgentId = lookup.localAgentId;
+    this.assertLocalAgentId(localAgentId, undefined, threadRootId);
+    const localThreadId = await this.dependencies.threads.getOrCreateLocalThreadId(serverId, channelId, threadRootId, localAgentId);
+
+    const normalizedBody = this.body(message, localAgentId, localThreadId, threadRootId);
+    const sender = this.sender(message, localAgentId, localThreadId, threadRootId);
+    if (this.requiredCloudText(message.authorAgentId, 'sender agent id', reason => {
+      throw new PermanentConversationServersA2aMessageError(reason, localAgentId, localThreadId, threadRootId);
+    }) !== sender.registrationId) {
+      throw new PermanentConversationServersA2aMessageError('Cloud sender registration metadata did not match.', localAgentId, localThreadId, threadRootId);
+    }
+    if (message.originDeviceId !== sender.deviceId) {
+      throw new PermanentConversationServersA2aMessageError('Cloud sender device metadata did not match.', localAgentId, localThreadId, threadRootId);
+    }
+
+    await this.dependencies.threads.rememberLocalThreadParticipant(serverId, channelId, {
+      threadRootId,
+      registrationId: recipientRegistrationId,
+      localAgentId,
+      localThreadId,
+    });
     const envelope: A2aInboundEnvelope = {
-      cloudMessageId: message.id,
+      cloudMessageId,
       serverId,
       channelId,
       threadRootId,
+      localThreadId,
       seq: message.seq,
-      body: message.body,
-      hopCount: Number(message.a2aHopCount ?? 1),
+      body: normalizedBody,
+      hopCount: this.hopCount(message, localAgentId, localThreadId, threadRootId),
       sender,
       recipientRegistrationId,
-      recipientLocalAgentId,
-      receivedAt: String(message.createdAt || new Date().toISOString()),
+      recipientLocalAgentId: localAgentId,
+      receivedAt: this.receivedAt(message, localAgentId, localThreadId, threadRootId),
     };
-    const result = await this.dependencies.inboundSink.receiveRemoteA2a(envelope);
-    this.assertEnqueued(result);
+    try {
+      const result = await this.dependencies.inboundSink.receiveRemoteA2a(envelope);
+      this.assertEnqueued(result);
+    } catch (error) {
+      if (error instanceof Error && ['AmbiguousAgentInboxTargetError', 'NoAgentInboxTargetError'].includes(error.name)) {
+        throw new PermanentConversationServersA2aMessageError('The local agent inbox target could not be resolved.', localAgentId, localThreadId, threadRootId);
+      }
+      throw error;
+    }
   }
 
   private async processStopNotice(
     serverId: string,
     channelId: string,
     threadRootId: string,
+    cloudMessageId: string,
     message: ConversationServersA2aMessage,
   ): Promise<void> {
-    const participants = await this.dependencies.cursors.localThreadParticipants(serverId, channelId, threadRootId);
-    let localParticipant: ConversationServerA2aThreadParticipant | undefined;
-    for (const candidate of participants) {
-      if (!await this.dependencies.localRegistrations.isLocalRegistration(candidate.registrationId)) continue;
-      const localAgentId = await this.dependencies.localRegistrations.localAgentForRegistration(candidate.registrationId);
-      if (localAgentId) {
-        localParticipant = { ...candidate, localAgentId };
-        break;
-      }
-    }
-    if (!localParticipant) return;
     const maxHops = this.maxHops(message);
-    if (!maxHops) throw new Error('Hop-limit stop notice has no valid maximum hop count');
-    const notice: RemoteA2aStopEnvelope = {
+    if (!maxHops) throw new PermanentConversationServersA2aMessageError('Cloud hop-stop metadata was missing or invalid.', undefined, undefined, threadRootId);
+    const participants = await this.dependencies.threads.localThreadParticipants(serverId, channelId, threadRootId);
+    for (const candidate of participants) {
+      const result = await this.lookupRegistration(candidate.registrationId);
+      if (result.status === 'not_mine') continue;
+      if (!result.localAgentId) throw new PermanentConversationServersA2aMessageError('A participating registration has no local agent mapping.', 'sulla-desktop', undefined, threadRootId);
+      const localThreadId = await this.dependencies.threads.getOrCreateLocalThreadId(serverId, channelId, threadRootId, result.localAgentId);
+      await this.dependencies.threads.rememberLocalThreadParticipant(serverId, channelId, {
+        threadRootId,
+        registrationId: candidate.registrationId,
+        localAgentId: result.localAgentId,
+        localThreadId,
+      });
+      const notice: RemoteA2aStopEnvelope = {
+        serverId,
+        channelId,
+        threadRootId,
+        localThreadId,
+        maxHops,
+        cloudMessageId,
+        localAgentId: result.localAgentId,
+      };
+      this.assertEnqueued(await this.dependencies.inboundSink.receiveRemoteA2a(notice));
+    }
+  }
+
+  private async recordPermanentSkip(
+    serverId: string,
+    channelId: string,
+    message: ConversationServersA2aMessage,
+    cloudMessageId: string | undefined,
+    error: unknown,
+  ): Promise<void> {
+    const permanent = error instanceof PermanentConversationServersA2aMessageError ? error : undefined;
+    const seq = message.seq;
+    const skipId = cloudMessageId ?? `invalid-seq-${ seq }`;
+    const threadRootId = permanent?.threadRootId ?? this.safeThreadRoot(message, skipId, seq);
+    const localAgentId = this.validLocalAgentId(permanent?.localAgentId) ? permanent!.localAgentId! : 'sulla-desktop';
+    const localThreadId = permanent && permanent.localAgentId === localAgentId && permanent.localThreadId
+      ? permanent.localThreadId
+      : await this.dependencies.threads.getOrCreateLocalThreadId(serverId, channelId, threadRootId, localAgentId);
+    const reason = permanent?.reason ?? 'The local agent inbox target could not be resolved.';
+    const record: ConversationServerA2aSkipRecord = {
+      messageId: skipId,
+      seq,
+      reason,
+      recordedAt: new Date().toISOString(),
+    };
+    await this.dependencies.skips.record(serverId, channelId, record);
+    const notice: RemoteA2aSkipNotice = {
+      cloudMessageId: skipId,
       serverId,
       channelId,
       threadRootId,
-      maxHops,
-      cloudMessageId: message.id,
-      localAgentId: localParticipant.localAgentId,
-    };
-    const result = await this.dependencies.inboundSink.receiveRemoteA2a(notice);
-    this.assertEnqueued(result);
-  }
-
-  private async rememberParticipant(
-    serverId: string,
-    channelId: string,
-    threadRootId: string,
-    registrationId: string,
-    localAgentId: string,
-  ): Promise<void> {
-    await this.dependencies.cursors.rememberLocalThreadParticipant(serverId, channelId, {
-      threadRootId,
-      registrationId,
+      localThreadId,
       localAgentId,
-    });
-  }
-
-  private sender(message: ConversationServersA2aMessage): A2aSender {
-    const sender = message.sender;
-    if (!sender || !sender.registrationId || !sender.displayName || !sender.ownerDisplayName || !sender.deviceId) {
-      throw new Error('Addressed A2A message is missing trusted sender metadata');
-    }
-    return {
-      registrationId: sender.registrationId,
-      displayName: sender.displayName,
-      ownerDisplayName: sender.ownerDisplayName,
-      deviceId: sender.deviceId,
-      deviceLabel: sender.deviceLabel ?? null,
+      seq,
+      reason,
     };
+    await this.dependencies.skipNoticeSink.surfaceRemoteA2aSkipNotice(notice);
   }
 
-  private threadRootId(message: ConversationServersA2aMessage): string {
-    return String(message.threadRootId || message.rootMessageId || message.id);
+  private async lookupRegistration(registrationId: string): Promise<ConversationServersA2aRegistrationResult> {
+    const result = await this.dependencies.localRegistrations.lookup(registrationId);
+    if (result.status === 'not_ready') throw new ConversationServersA2aRegistrarNotReadyError();
+    return result;
+  }
+
+  private sender(
+    message: ConversationServersA2aMessage,
+    localAgentId?: string,
+    localThreadId?: string,
+    threadRootId?: string,
+  ): A2aSender {
+    const card = message.agentCard;
+    const permanent = (reason: string): never => {
+      throw new PermanentConversationServersA2aMessageError(reason, localAgentId, localThreadId, threadRootId);
+    };
+    if (!card || typeof card !== 'object') permanent('Cloud sender metadata was missing.');
+    const registrationId = this.requiredCloudText(card.registrationId, 'sender registration id', permanent);
+    const deviceId = this.requiredCloudText(card.deviceId, 'sender device id', permanent);
+    const displayName = this.nullableDisplayName(card.displayName, 'Unknown agent', permanent);
+    const ownerDisplayName = this.nullableDisplayName(card.ownerDisplayName, 'Unknown person', permanent);
+    const deviceLabel = card.deviceLabel === null || card.deviceLabel === undefined
+      ? null
+      : this.requiredCloudText(card.deviceLabel, 'sender device label', permanent);
+    return { registrationId, displayName, ownerDisplayName, deviceId, deviceLabel };
+  }
+
+  private body(
+    message: ConversationServersA2aMessage,
+    localAgentId?: string,
+    localThreadId?: string,
+    threadRootId?: string,
+  ): string {
+    if (typeof message.body !== 'string') {
+      throw new PermanentConversationServersA2aMessageError('Remote message body was null or malformed.', localAgentId, localThreadId, threadRootId);
+    }
+    const validation = this.bodyPolicy.validate(message.body);
+    if (!validation.ok) {
+      throw new PermanentConversationServersA2aMessageError('Remote message body was empty or exceeded the 4,000-character limit.', localAgentId, localThreadId, threadRootId);
+    }
+    return validation.body;
+  }
+
+  private nullableDisplayName(value: unknown, fallback: string, permanent: (reason: string) => never): string {
+    if (value === null || value === undefined) return fallback;
+    if (typeof value !== 'string' || value.length > 256) return permanent('Cloud sender display name was oversized or malformed.');
+    return value.trim() ? value : fallback;
+  }
+
+  private requiredCloudText(value: unknown, label: string, permanent?: (reason: string) => never): string {
+    const fail = permanent ?? ((reason: string): never => { throw new PermanentConversationServersA2aMessageError(reason); });
+    if (typeof value !== 'string' || !value.trim() || value.length > 256) return fail(`Cloud ${ label } was null, empty, or oversized.`);
+    return value;
+  }
+
+  private threadRootId(message: ConversationServersA2aMessage, cloudMessageId: string): string {
+    const value = message.threadRootId || message.rootMessageId || cloudMessageId;
+    if (typeof value !== 'string' || !value.trim() || value.length > 256) {
+      throw new PermanentConversationServersA2aMessageError('Cloud thread root metadata was null or oversized.');
+    }
+    return value;
+  }
+
+  private safeThreadRoot(message: ConversationServersA2aMessage, cloudMessageId: string, seq: number): string {
+    try { return this.threadRootId(message, cloudMessageId); } catch { return `invalid-thread-root-${ seq }`; }
+  }
+
+  private hopCount(message: ConversationServersA2aMessage, localAgentId: string, localThreadId: string, threadRootId: string): number {
+    const value = message.a2aHopCount;
+    if (!Number.isSafeInteger(value) || Number(value) < 1) {
+      throw new PermanentConversationServersA2aMessageError('Cloud A2A hop count was missing or invalid.', localAgentId, localThreadId, threadRootId);
+    }
+    return Number(value);
+  }
+
+  private receivedAt(message: ConversationServersA2aMessage, localAgentId: string, localThreadId: string, threadRootId: string): string {
+    if (typeof message.createdAt !== 'string' || !message.createdAt.trim() || message.createdAt.length > 64) {
+      throw new PermanentConversationServersA2aMessageError('Cloud A2A creation timestamp was null or invalid.', localAgentId, localThreadId, threadRootId);
+    }
+    return message.createdAt;
   }
 
   private isHopLimitStop(message: ConversationServersA2aMessage): boolean {
-    return message.kind === 'system' && /hop limit/i.test(message.body);
+    return message.kind === 'system' && message.systemKind === 'a2a_hop_limit';
   }
 
   private maxHops(message: ConversationServersA2aMessage): number | undefined {
-    const explicit = Number(message.maxHops);
-    if (Number.isSafeInteger(explicit) && explicit > 0) return explicit;
-    const match = /hop limit of\s+(\d+)/i.exec(message.body);
-    const parsed = match ? Number(match[1]) : NaN;
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+    const value = message.maxHops;
+    return Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : undefined;
+  }
+
+  private assertLocalAgentId(localAgentId: string, localThreadId: string | undefined, threadRootId: string): void {
+    if (!this.validLocalAgentId(localAgentId)) {
+      throw new PermanentConversationServersA2aMessageError('The local recipient id was invalid.', 'sulla-desktop', undefined, threadRootId);
+    }
+  }
+
+  private validLocalAgentId(value?: string | null): boolean {
+    return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+  }
+
+  private validCloudMessageId(value: unknown): string | undefined {
+    return typeof value === 'string' && !!value.trim() && value.length <= 256 ? value : undefined;
+  }
+
+  private scheduleRetry(serverId: string, channelId: string, key: string): void {
+    if (this.stopped || this.retries.has(key)) return;
+    const attempts = (this.retryAttempts.get(key) ?? 0) + 1;
+    this.retryAttempts.set(key, attempts);
+    const delayMs = Math.min(this.retryBaseDelayMs * (2 ** Math.min(attempts - 1, 30)), this.retryMaxDelayMs);
+    const task = this.retryScheduler.schedule(() => {
+      this.retries.delete(key);
+      void this.catchUpSerialized(serverId, channelId).catch(() => undefined);
+    }, delayMs);
+    this.retries.set(key, { task });
+  }
+
+  private cancelRetry(key: string): void {
+    this.retries.get(key)?.task.cancel();
+    this.retries.delete(key);
+    this.retryAttempts.delete(key);
+  }
+
+  private isPermanentMessageError(error: unknown): boolean {
+    if (error instanceof PermanentConversationServersA2aMessageError) return true;
+    return error instanceof Error && ['AmbiguousAgentInboxTargetError', 'NoAgentInboxTargetError'].includes(error.name);
   }
 
   private assertLatestSeq(seq: number): void {
@@ -333,4 +623,6 @@ export class ConversationServersA2aListener {
       throw new Error('Remote A2A message was not durably enqueued');
     }
   }
+
+  private channelKey(serverId: string, channelId: string): string { return `${ serverId }\u0000${ channelId }`; }
 }

@@ -2,74 +2,153 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-
-export interface ConversationServerA2aThreadParticipant {
-  threadRootId: string;
-  registrationId: string;
-  localAgentId: string;
-}
-
-export interface ConversationServerA2aCursorState {
-  lastProcessedSeq: number;
-  processedCloudMessageIds: string[];
-  localThreadParticipants: ConversationServerA2aThreadParticipant[];
-}
 
 export interface ConversationServerA2aCursorSettings {
   get(property: string, defaultValue?: unknown): Promise<unknown>;
   set(property: string, value: unknown, cast?: string): Promise<void>;
 }
 
-const SETTING_PREFIX = 'conversationServersA2aCursor';
-const DEFAULT_MAX_PROCESSED_IDS = 2048;
-const DEFAULT_MAX_LOCAL_THREADS = 512;
+export interface ConversationServerA2aThreadParticipant {
+  threadRootId: string;
+  registrationId: string;
+  localAgentId: string;
+  localThreadId: string;
+}
 
-/** Stores one durable Cloud sequence cursor, dedupe window, and local thread participation ledger per channel. */
+export interface ConversationServerA2aSkipRecord {
+  messageId: string;
+  seq: number;
+  reason: string;
+  recordedAt: string;
+}
+
+const CURSOR_PREFIX = 'conversationServersA2aCursor';
+const DEDUPE_PREFIX = 'conversationServersA2aDedupe';
+const THREAD_PREFIX = 'conversationServersA2aThread';
+const SKIP_PREFIX = 'conversationServersA2aSkipped';
+const DEFAULT_MAX_PROCESSED_IDS = 2048;
+const DEFAULT_MAX_SKIPPED_MESSAGES = 256;
+
+/** Persists only the highest durably handled Cloud sequence for each channel. */
 export class ConversationServerA2aCursorRepository {
+  constructor(private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel) {}
+
+  async load(serverId: string, channelId: string): Promise<number | null> {
+    const raw = await this.settings.get(this.key(serverId, channelId), null);
+    if (raw === null || raw === undefined) return null;
+    const value = typeof raw === 'string' ? Number(raw) : raw;
+    if (!Number.isSafeInteger(value) || Number(value) < 0) throw new Error('Invalid persisted A2A sequence cursor');
+    return Number(value);
+  }
+
+  async initialize(serverId: string, channelId: string, latestSeq: number): Promise<number> {
+    this.assertSeq(latestSeq);
+    const current = await this.load(serverId, channelId);
+    if (current !== null) return current;
+    await this.settings.set(this.key(serverId, channelId), latestSeq, 'number');
+    return latestSeq;
+  }
+
+  async advance(serverId: string, channelId: string, seq: number): Promise<number> {
+    this.assertSeq(seq);
+    const current = await this.load(serverId, channelId);
+    if (current === null) throw new Error('A2A cursor must be initialized before it is advanced');
+    const next = Math.max(current, seq);
+    await this.settings.set(this.key(serverId, channelId), next, 'number');
+    return next;
+  }
+
+  private key(serverId: string, channelId: string): string {
+    if (!serverId || !channelId) throw new Error('A2A cursor requires server and channel ids');
+    return `${ CURSOR_PREFIX }:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }`;
+  }
+
+  private assertSeq(seq: number): void {
+    if (!Number.isSafeInteger(seq) || seq < 0) throw new Error('Invalid A2A sequence cursor');
+  }
+}
+
+/** Keeps the bounded Cloud-id idempotency window separately from sequence progress. */
+export class ConversationServerA2aDedupeRepository {
   constructor(
     private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel,
     private readonly maxProcessedIds = DEFAULT_MAX_PROCESSED_IDS,
-    private readonly maxLocalThreads = DEFAULT_MAX_LOCAL_THREADS,
   ) {}
 
-  async load(serverId: string, channelId: string): Promise<ConversationServerA2aCursorState | null> {
-    const raw = await this.settings.get(this.key(serverId, channelId), null);
-    if (raw === null || raw === undefined) return null;
-    const value = this.parse(raw, serverId, channelId);
-    return this.clone(value);
+  async has(serverId: string, channelId: string, messageId: string): Promise<boolean> {
+    if (!messageId) return false;
+    return (await this.load(serverId, channelId)).includes(messageId);
   }
 
-  async initialize(serverId: string, channelId: string, latestSeq: number): Promise<ConversationServerA2aCursorState> {
-    this.assertSeq(latestSeq);
-    const current = await this.load(serverId, channelId);
-    if (current) return current;
-    const initial: ConversationServerA2aCursorState = {
-      lastProcessedSeq: latestSeq,
-      processedCloudMessageIds: [],
-      localThreadParticipants: [],
-    };
-    await this.write(serverId, channelId, initial);
-    return this.clone(initial);
+  async remember(serverId: string, channelId: string, messageId: string): Promise<void> {
+    if (!messageId) return;
+    const ids = await this.load(serverId, channelId);
+    const next = [...ids.filter(id => id !== messageId), messageId].slice(-this.limit());
+    await this.settings.set(this.key(serverId, channelId), next, 'json');
   }
 
-  async advance(
-    serverId: string,
-    channelId: string,
-    seq: number,
-    cloudMessageId?: string,
-  ): Promise<ConversationServerA2aCursorState> {
-    this.assertSeq(seq);
-    const current = await this.requireCursor(serverId, channelId);
-    const ids = current.processedCloudMessageIds.filter(id => id !== cloudMessageId);
-    if (cloudMessageId) ids.push(cloudMessageId);
-    const next: ConversationServerA2aCursorState = {
-      ...current,
-      lastProcessedSeq: Math.max(current.lastProcessedSeq, seq),
-      processedCloudMessageIds: ids.slice(-this.idLimit()),
-    };
-    await this.write(serverId, channelId, next);
-    return this.clone(next);
+  private async load(serverId: string, channelId: string): Promise<string[]> {
+    const raw = await this.settings.get(this.key(serverId, channelId), []);
+    let value: unknown = raw;
+    if (typeof value === 'string') {
+      try { value = JSON.parse(value); } catch { throw new Error('Invalid persisted A2A dedupe window'); }
+    }
+    if (!Array.isArray(value)) throw new Error('Invalid persisted A2A dedupe window');
+    return value.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(-this.limit());
+  }
+
+  private key(serverId: string, channelId: string): string {
+    if (!serverId || !channelId) throw new Error('A2A dedupe window requires server and channel ids');
+    return `${ DEDUPE_PREFIX }:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }`;
+  }
+
+  private limit(): number { return Math.max(1, Math.floor(this.maxProcessedIds)); }
+}
+
+interface ConversationServerA2aThreadState {
+  participants: ConversationServerA2aThreadParticipant[];
+  localThreadIds: Record<string, string>;
+}
+
+/** Persists one local thread per Cloud root/local agent and its participating registrations. */
+export class ConversationServerA2aThreadLedgerRepository {
+  private readonly writeQueues = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel,
+    private readonly createThreadId: () => string = randomUUID,
+  ) {}
+
+  async getOrCreateLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string> {
+    this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
+    const key = this.key(serverId, channelId, threadRootId);
+    return this.withLock(key, async() => {
+      const state = await this.load(serverId, channelId, threadRootId);
+      const existing = state.localThreadIds[localAgentId];
+      if (existing) return existing;
+      const localThreadId = this.createThreadId();
+      if (!localThreadId) throw new Error('A2A local thread id generator returned an empty id');
+      state.localThreadIds[localAgentId] = localThreadId;
+      await this.write(serverId, channelId, threadRootId, state);
+      return localThreadId;
+    });
+  }
+
+  /** Seeds a sender's existing chat thread before its first Cloud post is observed as an echo. */
+  async bindLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string, localThreadId: string): Promise<string> {
+    this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
+    if (!localThreadId) throw new Error('A2A local thread id is required');
+    const key = this.key(serverId, channelId, threadRootId);
+    return this.withLock(key, async() => {
+      const state = await this.load(serverId, channelId, threadRootId);
+      const existing = state.localThreadIds[localAgentId];
+      if (existing) return existing;
+      state.localThreadIds[localAgentId] = localThreadId;
+      await this.write(serverId, channelId, threadRootId, state);
+      return localThreadId;
+    });
   }
 
   async rememberLocalThreadParticipant(
@@ -77,97 +156,119 @@ export class ConversationServerA2aCursorRepository {
     channelId: string,
     participant: ConversationServerA2aThreadParticipant,
   ): Promise<void> {
-    if (!participant.threadRootId || !participant.registrationId || !participant.localAgentId) {
-      throw new Error('A2A thread participation requires a root, registration, and local agent id');
+    this.assertThreadKey(serverId, channelId, participant.threadRootId, participant.localAgentId);
+    if (!participant.registrationId || !participant.localThreadId) {
+      throw new Error('A2A thread participation requires a registration and local thread id');
     }
-    const current = await this.requireCursor(serverId, channelId);
-    const participants = current.localThreadParticipants.filter(item =>
-      item.threadRootId !== participant.threadRootId || item.registrationId !== participant.registrationId,
-    );
-    participants.push({ ...participant });
-    await this.write(serverId, channelId, {
-      ...current,
-      localThreadParticipants: participants.slice(-this.threadLimit()),
+    const key = this.key(serverId, channelId, participant.threadRootId);
+    await this.withLock(key, async() => {
+      const state = await this.load(serverId, channelId, participant.threadRootId);
+      const existingThreadId = state.localThreadIds[participant.localAgentId];
+      if (existingThreadId && existingThreadId !== participant.localThreadId) {
+        throw new Error('A2A thread ledger cannot rebind a Cloud conversation to another local thread');
+      }
+      state.localThreadIds[participant.localAgentId] = participant.localThreadId;
+      const participants = state.participants.filter(item => item.registrationId !== participant.registrationId || item.localAgentId !== participant.localAgentId);
+      participants.push({ ...participant });
+      await this.write(serverId, channelId, participant.threadRootId, { ...state, participants });
     });
   }
 
-  async localThreadParticipants(
-    serverId: string,
-    channelId: string,
-    threadRootId: string,
-  ): Promise<ConversationServerA2aThreadParticipant[]> {
-    const current = await this.requireCursor(serverId, channelId);
-    return current.localThreadParticipants
-      .filter(item => item.threadRootId === threadRootId)
-      .map(item => ({ ...item }));
+  async localThreadParticipants(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServerA2aThreadParticipant[]> {
+    const key = this.key(serverId, channelId, threadRootId);
+    return this.withLock(key, async() => (await this.load(serverId, channelId, threadRootId)).participants.map(item => ({ ...item })));
   }
 
-  private async requireCursor(serverId: string, channelId: string): Promise<ConversationServerA2aCursorState> {
-    const current = await this.load(serverId, channelId);
-    if (!current) throw new Error('A2A cursor must be initialized before it is advanced');
-    return current;
-  }
-
-  private parse(raw: unknown, serverId: string, channelId: string): ConversationServerA2aCursorState {
+  private async load(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServerA2aThreadState> {
+    const raw = await this.settings.get(this.key(serverId, channelId, threadRootId), null);
+    if (raw === null || raw === undefined) return { participants: [], localThreadIds: {} };
     let value: unknown = raw;
     if (typeof value === 'string') {
-      try {
-        value = JSON.parse(value);
-      } catch {
-        throw new Error('Invalid persisted A2A cursor for server ' + serverId + ' and channel ' + channelId);
-      }
+      try { value = JSON.parse(value); } catch { throw new Error('Invalid persisted A2A thread ledger'); }
     }
-    if (!value || typeof value !== 'object') {
-      throw new Error('Invalid persisted A2A cursor for server ' + serverId + ' and channel ' + channelId);
-    }
-    const candidate = value as Record<string, unknown>;
-    if (!Number.isSafeInteger(candidate.lastProcessedSeq) || Number(candidate.lastProcessedSeq) < 0) {
-      throw new Error('Invalid persisted A2A sequence cursor for server ' + serverId + ' and channel ' + channelId);
-    }
-    if (!Array.isArray(candidate.processedCloudMessageIds) || !Array.isArray(candidate.localThreadParticipants)) {
-      throw new Error('Invalid persisted A2A cursor ledgers for server ' + serverId + ' and channel ' + channelId);
-    }
-    const ids = candidate.processedCloudMessageIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
-    const participants = candidate.localThreadParticipants.filter((item): item is ConversationServerA2aThreadParticipant => {
+    if (!value || typeof value !== 'object') throw new Error('Invalid persisted A2A thread ledger');
+    const row = value as Record<string, unknown>;
+    const localThreadIds = row.localThreadIds && typeof row.localThreadIds === 'object' && !Array.isArray(row.localThreadIds)
+      ? Object.fromEntries(Object.entries(row.localThreadIds as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && !!entry[1]))
+      : {};
+    const participants = Array.isArray(row.participants) ? row.participants.filter((item): item is ConversationServerA2aThreadParticipant => {
       if (!item || typeof item !== 'object') return false;
-      const row = item as Record<string, unknown>;
-      return typeof row.threadRootId === 'string' && !!row.threadRootId
-        && typeof row.registrationId === 'string' && !!row.registrationId
-        && typeof row.localAgentId === 'string' && !!row.localAgentId;
-    }).map(item => ({ threadRootId: item.threadRootId, registrationId: item.registrationId, localAgentId: item.localAgentId }));
-    return {
-      lastProcessedSeq: Number(candidate.lastProcessedSeq),
-      processedCloudMessageIds: ids.slice(-this.idLimit()),
-      localThreadParticipants: participants.slice(-this.threadLimit()),
-    };
+      const participant = item as Record<string, unknown>;
+      return typeof participant.threadRootId === 'string' && typeof participant.registrationId === 'string'
+        && typeof participant.localAgentId === 'string' && typeof participant.localThreadId === 'string';
+    }).map(item => ({ ...item })) : [];
+    return { participants, localThreadIds };
   }
 
-  private async write(serverId: string, channelId: string, state: ConversationServerA2aCursorState): Promise<void> {
-    await this.settings.set(this.key(serverId, channelId), state, 'json');
+  private async write(serverId: string, channelId: string, threadRootId: string, state: ConversationServerA2aThreadState): Promise<void> {
+    await this.settings.set(this.key(serverId, channelId, threadRootId), state, 'json');
+  }
+
+  private key(serverId: string, channelId: string, threadRootId: string): string {
+    if (!serverId || !channelId || !threadRootId) throw new Error('A2A thread ledger requires server, channel, and thread root ids');
+    return `${ THREAD_PREFIX }:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }:${ encodeURIComponent(threadRootId) }`;
+  }
+
+  private assertThreadKey(serverId: string, channelId: string, threadRootId: string, localAgentId: string): void {
+    if (!serverId || !channelId || !threadRootId || !localAgentId) throw new Error('A2A thread mapping requires server, channel, root, and local agent ids');
+  }
+
+  /** One main-process repository instance serializes settings read/modify/write across listener and sender wiring. */
+  private async withLock<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.writeQueues.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const turn = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.catch(() => undefined).then(() => turn);
+    this.writeQueues.set(key, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await action();
+    } finally {
+      release();
+      if (this.writeQueues.get(key) === tail) this.writeQueues.delete(key);
+    }
+  }
+}
+
+/** Bounded durable dead-letter ledger; listener writes are serialized per channel. */
+export class ConversationServerA2aSkipLedgerRepository {
+  constructor(
+    private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel,
+    private readonly maxSkippedMessages = DEFAULT_MAX_SKIPPED_MESSAGES,
+  ) {}
+
+  async record(serverId: string, channelId: string, record: ConversationServerA2aSkipRecord): Promise<void> {
+    if (!record.messageId || !Number.isSafeInteger(record.seq) || record.seq < 0 || !record.reason) {
+      throw new Error('Invalid A2A skip ledger record');
+    }
+    const records = await this.load(serverId, channelId);
+    const next = [...records.filter(item => item.messageId !== record.messageId), { ...record }].slice(-this.limit());
+    await this.settings.set(this.key(serverId, channelId), next, 'json');
+  }
+
+  async list(serverId: string, channelId: string): Promise<ConversationServerA2aSkipRecord[]> {
+    return (await this.load(serverId, channelId)).map(item => ({ ...item }));
+  }
+
+  private async load(serverId: string, channelId: string): Promise<ConversationServerA2aSkipRecord[]> {
+    const raw = await this.settings.get(this.key(serverId, channelId), []);
+    let value: unknown = raw;
+    if (typeof value === 'string') {
+      try { value = JSON.parse(value); } catch { throw new Error('Invalid persisted A2A skip ledger'); }
+    }
+    if (!Array.isArray(value)) throw new Error('Invalid persisted A2A skip ledger');
+    return value.filter((item): item is ConversationServerA2aSkipRecord => {
+      if (!item || typeof item !== 'object') return false;
+      const record = item as Record<string, unknown>;
+      return typeof record.messageId === 'string' && Number.isSafeInteger(record.seq)
+        && typeof record.reason === 'string' && typeof record.recordedAt === 'string';
+    }).slice(-this.limit());
   }
 
   private key(serverId: string, channelId: string): string {
-    if (!serverId || !channelId) throw new Error('A2A cursor requires server and channel ids');
-    return SETTING_PREFIX + ':' + encodeURIComponent(serverId) + ':' + encodeURIComponent(channelId);
+    if (!serverId || !channelId) throw new Error('A2A skip ledger requires server and channel ids');
+    return `${ SKIP_PREFIX }:${ encodeURIComponent(serverId) }:${ encodeURIComponent(channelId) }`;
   }
 
-  private assertSeq(seq: number): void {
-    if (!Number.isSafeInteger(seq) || seq < 0) throw new Error('Invalid A2A sequence cursor');
-  }
-
-  private idLimit(): number {
-    return Math.max(1, Math.floor(this.maxProcessedIds));
-  }
-
-  private threadLimit(): number {
-    return Math.max(1, Math.floor(this.maxLocalThreads));
-  }
-
-  private clone(state: ConversationServerA2aCursorState): ConversationServerA2aCursorState {
-    return {
-      lastProcessedSeq: state.lastProcessedSeq,
-      processedCloudMessageIds: [...state.processedCloudMessageIds],
-      localThreadParticipants: state.localThreadParticipants.map(item => ({ ...item })),
-    };
-  }
+  private limit(): number { return Math.max(1, Math.floor(this.maxSkippedMessages)); }
 }
