@@ -478,7 +478,7 @@ export class ModelRouter {
           models = (await mps.getModelsForProvider(id)).map((model: any) => ({
             id:    String(model.id),
             label: String(model.name || model.label || model.id),
-            ...(Array.isArray(model.efforts) && model.efforts.length ? { efforts: model.efforts } : {}),
+            ...(Array.isArray(model.efforts) ? { efforts: model.efforts } : {}),
             ...(model.defaultEffort ? { defaultEffort: String(model.defaultEffort) } : {}),
             ...(model.upgrade ? { upgrade: String(model.upgrade) } : {}),
             ...(model.unverified ? { unverified: true } : {}),
@@ -507,7 +507,7 @@ export class ModelRouter {
     if (catalogConfirmed) {
       const advertised = provider.models.find(model => model.id === candidate.model);
       if (!advertised) throw new InheritedModelUnavailableError(candidate, 'model-unavailable');
-      if (!advertised.unverified && candidate.effort && advertised.efforts?.length && !advertised.efforts.some(effort => effort.id === candidate.effort)) {
+      if (!advertised.unverified && candidate.effort && advertised.efforts && !advertised.efforts.some(effort => effort.id === candidate.effort)) {
         throw new InheritedModelUnavailableError(candidate, 'effort-unavailable');
       }
     }

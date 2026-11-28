@@ -396,22 +396,6 @@ export async function loadThreadStateWith(db: Queryable, idOrThreadId: string): 
   return { ...state, thread: { ...(state.thread ?? {} as any), messages } } as ChatThreadState;
 }
 
-/** Reads only report cards for this chat, including pages the transcript has released. */
-export async function loadReportMessagesWith(db: Queryable, idOrThreadId: string): Promise<SavedOutcomeReport[]> {
-  const headerId = await resolveHeaderId(db, idOrThreadId);
-  if (!headerId) return [];
-  const result = await db.query(`
-    SELECT payload->>'id' AS message_id, payload#>'{result,items}' AS items
-    FROM conversation_messages
-    WHERE conversation_id = $1 AND kind = 'proactive' AND deleted_at IS NULL
-      AND jsonb_typeof(payload#>'{result,items}') = 'array'
-    ORDER BY position, seq
-  `, [headerId]);
-  return result.rows.flatMap(row => (row.items as AgentResultItem[])
-    .filter(item => item && typeof item.jobId === 'string' && Number.isInteger(item.taskIndex) && typeof item.report === 'string')
-    .map(item => ({ item, messageId: row.message_id || undefined })));
-}
-
 /** Reads report cards only when the requested header is persisted as this thread's conversation. */
 export async function loadReportMessagesForThreadWith(db: Queryable, threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
   const result = await db.query(`
@@ -542,10 +526,6 @@ export class ConversationThreadStore {
 
   static loadThreadState(idOrThreadId: string): Promise<ChatThreadState | null> {
     return postgresClient.transaction(client => loadThreadStateWith(client, idOrThreadId));
-  }
-
-  static loadReportMessages(idOrThreadId: string): Promise<SavedOutcomeReport[]> {
-    return postgresClient.transaction(client => loadReportMessagesWith(client, idOrThreadId));
   }
 
   static loadReportMessagesForThread(threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {

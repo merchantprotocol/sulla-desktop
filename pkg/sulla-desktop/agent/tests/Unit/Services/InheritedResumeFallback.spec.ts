@@ -88,8 +88,8 @@ describe('parked inherited model fallback', () => {
     vi.spyOn(modelRouter, 'checkInheritedResume').mockImplementation(candidate => provider.checkInheritedResume(candidate));
     vi.spyOn(modelRouter, 'resolve').mockImplementation((target, choice, preview) => provider.resolve(target, choice, preview));
 
-    for (const scenario of ['blocked', 'disconnected', 'removed-model', 'removed-effort'] as const) {
-      const candidate = scenario === 'removed-effort' ? { ...inherited, effort: 'high' } : inherited;
+    for (const scenario of ['blocked', 'disconnected', 'removed-model', 'removed-effort', 'empty-effort-catalog'] as const) {
+      const candidate = (scenario === 'removed-effort' || scenario === 'empty-effort-catalog') ? { ...inherited, effort: 'high' } : inherited;
       f.available = scenario === 'blocked'
         ? [{ id: 'codex', connected: true }, { id: 'claude-code', connected: true }]
         : scenario === 'disconnected' ? [{ id: 'claude-code', connected: true }]
@@ -97,6 +97,7 @@ describe('parked inherited model fallback', () => {
       f.catalogs = {
         codex: scenario === 'removed-model' ? [{ id: 'codex-replacement' }]
           : scenario === 'removed-effort' ? [{ id: inherited.model, efforts: [{ id: 'low' }] }]
+            : scenario === 'empty-effort-catalog' ? [{ id: inherited.model, efforts: [] }]
             : [{ id: inherited.model }],
         'claude-code': [{ id: current.model }],
       };
