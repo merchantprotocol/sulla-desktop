@@ -38,7 +38,8 @@ import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
-import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget } from './AgentInbox';
+import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget, type RemoteA2aStopEnvelope } from './AgentInbox';
+import type { A2aInboundEnvelope } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
@@ -623,6 +624,109 @@ export class BackendGraphWebSocketService {
     this.orgMessengerFleet.onLiveEvent(topic, orgId);
   }
 
+  /** Store a Cloud message by its immutable id before returning to the cursor owner. */
+  async receiveRemoteA2a(input: A2aInboundEnvelope | RemoteA2aStopEnvelope): Promise<'duplicate' | 'queued' | 'delivered'> {
+    const envelope = this.validateRemoteA2aInput(input);
+    const stop = 'localAgentId' in envelope ? envelope : undefined;
+    const localAgentId = stop?.localAgentId ?? (envelope as A2aInboundEnvelope).recipientLocalAgentId;
+    const target = await this.inboxReceiverResolver.resolve(localAgentId);
+    if (target.channel !== localAgentId) throw new Error('Remote A2A target did not resolve to its local agent');
+    const messageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
+    const inboxEnvelope = stop
+      ? {
+        from: 'remote-a2a-system',
+        kind: 'peer' as const,
+        body: 'Remote A2A thread stopped after reaching the hop limit of ' + String(stop.maxHops) + '.',
+        ids: {
+          messageId,
+          remoteA2aStop: {
+            serverId: stop.serverId,
+            channelId: stop.channelId,
+            threadRootId: stop.threadRootId,
+            maxHops: stop.maxHops,
+            cloudMessageId: stop.cloudMessageId,
+          },
+        },
+      }
+      : {
+        from: (envelope as A2aInboundEnvelope).sender.ownerDisplayName,
+        kind: 'peer' as const,
+        body: (envelope as A2aInboundEnvelope).body,
+        senderLabel: (envelope as A2aInboundEnvelope).sender.displayName,
+        ids: { messageId, remoteA2a: envelope as A2aInboundEnvelope },
+      };
+    return this.agentInbox.receive({
+      envelope: inboxEnvelope,
+      target: { ...target, agentId: localAgentId },
+    }, { returnAfterDurableEnqueue: true });
+  }
+
+  private validateRemoteA2aInput(input: unknown): A2aInboundEnvelope | RemoteA2aStopEnvelope {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A envelope');
+    const value = input as Record<string, unknown>;
+    const requiredText = (field: string, maxLength = 256): string => {
+      const item = value[field];
+      if (typeof item !== 'string' || !item.trim() || item.length > maxLength) throw new Error('Invalid remote A2A ' + field);
+      return item;
+    };
+    const isLocalAgentId = (agentId: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(agentId);
+    if (typeof value.localAgentId === 'string') {
+      const localAgentId = requiredText('localAgentId', 128);
+      const maxHops = value.maxHops;
+      if (!isLocalAgentId(localAgentId) || !Number.isSafeInteger(maxHops) || Number(maxHops) < 1) {
+        throw new Error('Invalid remote A2A stop envelope');
+      }
+      return {
+        serverId: requiredText('serverId'),
+        channelId: requiredText('channelId'),
+        threadRootId: requiredText('threadRootId'),
+        maxHops: Number(maxHops),
+        cloudMessageId: requiredText('cloudMessageId'),
+        localAgentId,
+      };
+    }
+
+    const senderValue = value.sender;
+    if (!senderValue || typeof senderValue !== 'object' || Array.isArray(senderValue)) throw new Error('Invalid remote A2A sender');
+    const sender = senderValue as Record<string, unknown>;
+    const text = (source: Record<string, unknown>, field: string, maxLength = 256): string => {
+      const item = source[field];
+      if (typeof item !== 'string' || !item.trim() || item.length > maxLength) throw new Error('Invalid remote A2A ' + field);
+      return item;
+    };
+    const recipientLocalAgentId = requiredText('recipientLocalAgentId', 128);
+    const seq = value.seq;
+    const hopCount = value.hopCount;
+    const body = value.body;
+    if (!isLocalAgentId(recipientLocalAgentId)
+      || !Number.isSafeInteger(seq) || Number(seq) < 1
+      || !Number.isSafeInteger(hopCount) || Number(hopCount) < 1
+      || typeof body !== 'string' || !body.trim() || body.length > 4000) {
+      throw new Error('Invalid remote A2A message envelope');
+    }
+    const deviceLabel = sender.deviceLabel;
+    if (deviceLabel !== null && typeof deviceLabel !== 'string') throw new Error('Invalid remote A2A device label');
+    return {
+      cloudMessageId: requiredText('cloudMessageId'),
+      serverId: requiredText('serverId'),
+      channelId: requiredText('channelId'),
+      threadRootId: requiredText('threadRootId'),
+      seq: Number(seq),
+      body,
+      hopCount: Number(hopCount),
+      sender: {
+        registrationId: text(sender, 'registrationId'),
+        displayName: text(sender, 'displayName'),
+        ownerDisplayName: text(sender, 'ownerDisplayName'),
+        deviceId: text(sender, 'deviceId'),
+        deviceLabel: deviceLabel as string | null,
+      },
+      recipientRegistrationId: requiredText('recipientRegistrationId'),
+      recipientLocalAgentId,
+      receivedAt: requiredText('receivedAt', 64),
+    };
+  }
+
   private inboxThread(target: AgentInboxTarget): string | undefined {
     if (target.threadId) return this.hasActiveRun(target.channel, target.threadId) ? target.threadId : undefined;
     const prefix = `${ target.channel }|`;
@@ -658,6 +762,62 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
+    if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop)) {
+      for (const entry of entries) {
+        const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop;
+        const receipt = remote
+          ? await this.wakeRemoteA2aEntry(target, entry)
+          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
+        if (receipt === 'accepted') await this.agentInbox.acknowledgeEntries(target, [entry.envelope.ids.messageId]);
+        if (receipt !== 'accepted') return receipt;
+      }
+      return 'accepted';
+    }
+    return this.wakeInboxBatch(target, batch, entries);
+  }
+
+  private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry): Promise<AgentInboxDeliveryReceipt> {
+    const threadId = target.threadId || this.inboxThread(target);
+    const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
+    const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
+      || Boolean((targetState?.metadata as any)?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(threadId));
+    const inboxMessageId = entry.envelope.ids.messageId;
+    const metadata = {
+      source: 'agent_inbox',
+      inputSource: 'system',
+      inboxMessageIds: [inboxMessageId],
+      ...(entry.envelope.ids.remoteA2a ? { remoteA2a: entry.envelope.ids.remoteA2a } : {}),
+      ...(entry.envelope.ids.remoteA2aStop ? { remoteA2aStop: entry.envelope.ids.remoteA2aStop } : {}),
+    };
+    const content = this.agentInbox.render([entry]);
+    if (activeThreadRun && threadId) {
+      const injected = await this.injectActiveParentInput(
+        target.channel,
+        threadId,
+        'agent_inbox',
+        content,
+        metadata,
+        [inboxMessageId],
+        [],
+        new Map([[inboxMessageId, entry.queuedAtMs ?? Date.now()]]),
+      );
+      return injected ? 'deferred' : 'failed';
+    }
+    if (this.inboxThread(target) || this.inboxRunGuard.isActive(target)) return 'deferred';
+    return this.dispatchToAgent(
+      target.channel,
+      target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+      content,
+      threadId,
+      undefined,
+      target.agentId || target.channel,
+      'system',
+      metadata,
+    );
+  }
+
+  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
     const human = entries.every(entry => entry.envelope.kind === 'human');
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
