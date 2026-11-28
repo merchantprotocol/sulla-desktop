@@ -2,23 +2,24 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
-import { ProviderCliBridgeFailurePolicy } from '../../vault-broker/providerCliBridge';
-import { VaultBrokerError } from '../../vault-broker/VaultBrokerError';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { getIntegrationService } from './IntegrationService';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { withWorkerBindingWrite } from '../languagemodels/workerBindingAuthority';
-import { candidateKey, cleanAgentModelTiers, exactTierRequest, formatModelCandidate, orderTierEntries, tiersFromCandidates, type AgentModelTiers } from '../languagemodels/agentModelTiers';
-import { providerForModelId } from '../languagemodels/threadModelChoice';
+import { candidateKey, cleanAgentModelTiers, formatModelCandidate, tiersFromCandidates, type AgentModelTiers } from '../languagemodels/agentModelTiers';
 import { modelRouter } from '../languagemodels/modelRouter';
 import { InfrastructureFailure, redactLLMFailureMessage } from '../languagemodels/providerRecovery';
+import { WorkerModelRouteOrdering } from './WorkerModelRouteOrdering';
+import { AccountAuthorityUnavailable, WorkerModelRoutingPolicy, WorkerModelRoutingTimeoutError, isWorkerAccountTemporarilyUnavailable } from './WorkerModelRoutingPolicy';
+import { detachTerminalWorkerChat, installWorkerRoute, isWorkerMappingHumanTurn } from './WorkerModelRouteMetadata';
 import { WorkerCatalogUnavailable, captureWorkerRoute, fileOwnedBinding, workerRouteCandidates, type WorkerModelBinding, type WorkerModelRoute } from '../languagemodels/workerModelBindings';
 import { WorkerModelSelection } from './WorkerModelSelection';
 
 import type { PoolClient } from 'pg';
 import type { EditableRoutingState, RoutingProviderInfo } from '../languagemodels/modelRoutingTypes';
 import type { ModelCandidate } from '../languagemodels/modelRouter';
-import type { BaseThreadState } from '../nodes/Graph';
+
+export { isWorkerAccountTemporarilyUnavailable, detachTerminalWorkerChat, installWorkerRoute, isWorkerMappingHumanTurn };
 
 export interface WorkerCatalogWait { budgetMs: number; pollMs: number }
 
@@ -54,58 +55,21 @@ function sameEffectiveModels(binding: WorkerModelBinding, declared: { candidates
 const DEFAULT_CATALOG_WAIT: WorkerCatalogWait = { budgetMs: 5 * 60_000, pollMs: 15_000 };
 const DEFAULT_RESOLVE_ROUTE_ONCE_TIMEOUT_MS = 30_000;
 
-/** Same shape as throwIfAborted, so each caller's existing clean-Stop handling applies. */
-function stopped(): DOMException { return new DOMException('Worker model route wait stopped', 'AbortError') }
-
-function pause(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(stopped()); return }
-    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve() };
-    const abort = () => { clearTimeout(timer); reject(stopped()) };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener('abort', abort, { once: true });
-  });
-}
-
-/** The account authority could not be read right now; the approved account is unknown, not changed. */
-class AccountAuthorityUnavailable extends InfrastructureFailure {}
-
-class WorkerModelRoutingTimeoutError extends Error {
-  readonly timedOut = true;
-
-  constructor(readonly stage: string, readonly timeoutMs: number) {
-    super(`Worker model routing timed out at ${ stage } after ${ timeoutMs } ms.`);
-    this.name = 'WorkerModelRoutingTimeoutError';
-  }
-}
-
-/** IntegrationService.getActiveAccountId removed the active account (container vault metadata). */
-const MISSING_VAULT_ACCOUNT = /^No local vault account is configured for /;
-
-/**
- * Account lookups always read the local vault broker (container vault authority). Use the bridge's
- * existing vault availability policy: retryable or unavailable VaultBrokerError, Node/Electron
- * transport failures and a vault still starting. A locked vault is also a wait: unlocking resumes it.
- */
-export function isWorkerAccountTemporarilyUnavailable(error: unknown): boolean {
-  if (error instanceof AccountAuthorityUnavailable) return true;
-  if (error instanceof VaultBrokerError && (error.status === 423 || error.code === 'vault_locked')) return true;
-  return ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure(error, 'account').transient;
-}
-
-/** Confirmed: the approved account is gone, or subscription policy refuses it (no API-key billing). */
-function confirmedAccountRefusal(error: unknown): boolean {
-  if (error instanceof InfrastructureFailure) return true;
-  if (error instanceof VaultBrokerError) return error.status === 404;
-  return error instanceof Error && MISSING_VAULT_ACCOUNT.test(error.message);
-}
-
 export class WorkerModelRoutingService extends WorkerModelSelection {
+  private readonly routeOrdering: WorkerModelRouteOrdering;
+
   constructor(
     private readonly catalogWait: WorkerCatalogWait = DEFAULT_CATALOG_WAIT,
     private readonly resolveRouteOnceTimeoutMs = DEFAULT_RESOLVE_ROUTE_ONCE_TIMEOUT_MS,
     private readonly monotonicNow: () => number = () => performance.now(),
-  ) { super() }
+  ) {
+    super();
+    this.routeOrdering = new WorkerModelRouteOrdering({
+      providerInfo: () => modelRouter.providerInfo(),
+      workerLaunchCandidates: (candidates, readOnly) => modelRouter.workerLaunchCandidates(candidates, readOnly),
+      resolveRoute: route => this.resolveRoute(route),
+    });
+  }
 
   /** Existing work waits a bounded time for a transient catalog outage instead of failing or substituting. */
   async resolveRoute(route: WorkerModelRoute, signal?: AbortSignal): Promise<ModelCandidate[]> {
@@ -115,9 +79,9 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
         return await this.resolveRouteOnceWithTimeout(route, signal);
       } catch (error) {
         if (!(error instanceof WorkerCatalogUnavailable)) throw error;
-        if (signal?.aborted) throw stopped();
+        if (signal?.aborted) throw WorkerModelRoutingPolicy.stopError();
         if (Date.now() >= deadline) throw error;
-        await pause(Math.min(this.catalogWait.pollMs, Math.max(0, deadline - Date.now())), signal);
+        await WorkerModelRoutingPolicy.pause(Math.min(this.catalogWait.pollMs, Math.max(0, deadline - Date.now())), signal);
       }
     }
   }
@@ -129,11 +93,11 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let rejectAbort: ((reason: unknown) => void) | undefined;
     const abortFailure = new Promise<never>((_resolve, reject) => { rejectAbort = reject });
-    const abort = () => rejectAbort?.(signal?.reason ?? stopped());
+    const abort = () => rejectAbort?.(signal?.reason ?? WorkerModelRoutingPolicy.stopError());
     signal?.addEventListener('abort', abort, { once: true });
 
     try {
-      if (signal?.aborted) throw signal.reason ?? stopped();
+      if (signal?.aborted) throw signal.reason ?? WorkerModelRoutingPolicy.stopError();
       if (this.resolveRouteOnceTimeoutMs <= 0) throw new WorkerModelRoutingTimeoutError(stage, this.resolveRouteOnceTimeoutMs);
 
       return await Promise.race([
@@ -168,7 +132,7 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
         current = await (snapshot ? snapshot.account(candidate) : this.subscriptionConnections([candidate]));
       } catch (error) {
         const outage = isWorkerAccountTemporarilyUnavailable(error);
-        const refused = !outage && confirmedAccountRefusal(error);
+        const refused = !outage && WorkerModelRoutingPolicy.isConfirmedAccountRefusal(error);
         if (sameApprovedAccount.length) {
           // An earlier approved candidate already serves this resolution: omit only this fallback.
           if (!refused) console.warn(`[WorkerModelRouting] Omitting fallback ${ candidate.provider }/${ candidate.model } from this resolution: ${ redactLLMFailureMessage(error) }`);
@@ -391,57 +355,7 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
   }
 
   async orderNewRoute(route: WorkerModelRoute, request?: Partial<ModelCandidate>, previewProviders?: RoutingProviderInfo[]): Promise<WorkerModelRoute> {
-    const slug = route.slug;
-    if (route.modelTiers) {
-      const providers = previewProviders ?? await modelRouter.providerInfo();
-      const backoff = new Set(providers.filter(row => row.status === 'cooling' || row.status === 'error').map(row => row.id));
-      let entries = orderTierEntries(route.modelTiers, backoff);
-      if (request && (request.provider || request.model || request.effort)) {
-        let exact: ReturnType<typeof exactTierRequest>;
-        if (!request.model && request.provider) {
-          exact = this.providerOnlyTierRequest(slug, route, entries, request.provider, request.effort, providers);
-        } else {
-          if (!request.model) throw new Error(slug + ' requires an exact model for a launch request.');
-          const matching = new Set(entries.filter(row => row.candidate.model === request.model).map(row => row.candidate.provider));
-          if (!request.provider && matching.size > 1) throw new Error('Choose the provider for this model.');
-          const provider = request.provider || [...matching][0] || providerForModelId(request.model);
-          if (!provider || !route.connections?.[provider]) throw new Error(slug + ' has no approved subscription for the requested provider.');
-          exact = exactTierRequest(slug, route.modelTiers, entries, { provider, model: request.model, ...(request.effort ? { effort: request.effort } : {}) });
-        }
-        entries = [exact];
-        route.requestedModel = { ...exact.candidate };
-      }
-      route.candidates = entries.map(entry => entry.candidate);
-      route.candidateTiers = entries.map(entry => entry.tier);
-      if (route.requestedModel) await this.resolveRoute(route);
-    } else {
-      route.candidates = await modelRouter.workerLaunchCandidates(route.candidates, Boolean(previewProviders));
-    }
-    return route;
-  }
-
-  private providerOnlyTierRequest(
-    slug: string,
-    route: WorkerModelRoute,
-    entries: ReturnType<typeof orderTierEntries>,
-    provider: string,
-    effort: string | undefined,
-    providers: RoutingProviderInfo[],
-  ): ReturnType<typeof exactTierRequest> {
-    const config = route.modelTiers!;
-    if ((config.allowLaunchOverride ?? 'any') === 'never') throw new Error(`${ slug } doesn't accept launch-time model choices.`);
-    if (!route.connections?.[provider]) throw new Error(slug + ' has no approved subscription for the requested provider.');
-    const listed = entries.find(entry => entry.candidate.provider === provider);
-    if (listed) {
-      return exactTierRequest(slug, config, entries, {
-        ...listed.candidate,
-        ...(effort ? { effort } : {}),
-      });
-    }
-    if ((config.allowLaunchOverride ?? 'any') !== 'any') throw new Error(`${ slug } doesn't list a model for provider ${ provider }.`);
-    const automatic = providers.find(row => row.id === provider)?.models.find(model => model.selectionMode === 'automatic' && !model.unverified);
-    if (!automatic) throw new Error(`${ slug } has no automatic default model for provider ${ provider }.`);
-    return exactTierRequest(slug, config, entries, { provider, model: automatic.id, ...(effort ? { effort } : {}) });
+    return this.routeOrdering.orderNewRoute(route, request, previewProviders);
   }
 
   /** A delegated request cannot displace the owner's chat-specific first choice or use its fallbacks implicitly. */
@@ -460,27 +374,3 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
 }
 
 export const workerModelRouting = new WorkerModelRoutingService();
-
-export function installWorkerRoute(state: BaseThreadState, route: WorkerModelRoute | undefined, task?: { jobId: string; taskIndex: number; generation?: number }): void {
-  const meta = state.metadata as any;
-  if (route) meta.workerModelRoute = JSON.parse(JSON.stringify(route));
-  else delete meta.workerModelRoute;
-  if (route && task) meta.workerModelTask = { ...task, generation: task.generation ?? 1 };
-  else delete meta.workerModelTask;
-}
-
-/** Clear delegation bookkeeping for an independent human follow-up, never mutate the job. */
-export function detachTerminalWorkerChat(state: BaseThreadState): void {
-  const meta = state.metadata as any;
-  for (const key of ['delegatedJobId', 'inheritedResumeModel', 'savedInheritedModel', 'delegatedGeneration', 'productOwnerWorkflowStep', 'workerModelTask', 'workerModelRoute', 'delegatedTaskIndex', 'managerAgentId', 'managerThreadId', 'workflowParentChannel', 'parentWsChannel', 'activityKeys', 'modelDecisionTask', 'modelDecision', 'modelOverride']) delete meta[key];
-  if (!meta.workerModelChatOverride && meta.agent) {
-    delete meta.agent.provider;
-    delete meta.agent.model;
-    delete meta.agent.effort;
-  }
-}
-
-/** Automatic workflow/scheduler messages use the chat envelope too. */
-export function isWorkerMappingHumanTurn(type: string, channel: string, metadata?: Record<string, any>): boolean {
-  return type === 'user_message' && metadata?.inputSource !== 'system' && !metadata?.origin && !channel.toLowerCase().includes('heartbeat');
-}

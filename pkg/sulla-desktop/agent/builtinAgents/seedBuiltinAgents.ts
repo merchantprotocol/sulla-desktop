@@ -62,12 +62,16 @@ import {
   type BuiltinManagedContent,
 } from './index';
 import { postgresClient } from '../database/PostgresClient';
+import { retireLongTailCodingManagers } from './RetiredCodingManagerService';
 import {
   AgentDefinitionModel,
   DEFAULT_AGENT_RUN_LOCATION,
   type AgentDefinition,
   type AgentDefinitionPatch,
 } from '../database/models/AgentDefinitionModel';
+
+export { retireLongTailCodingManagers } from './RetiredCodingManagerService';
+export type { RetiredCodingManagerSummary } from './RetiredCodingManagerService';
 
 export type BuiltinSeedAction =
   | { kind: 'insert' }
@@ -349,45 +353,6 @@ export function shouldRetireBuiltin(row: AgentDefinition | null, handledBefore: 
 export interface BuiltinRetireSummary {
   disabled: number;
   errors:   string[];
-}
-
-export interface RetiredCodingManagerSummary {
-  archived: number;
-  errors:   string[];
-}
-
-/**
- * Permanently retire the legacy Coding Manager variants across all row origins. Existing rows
- * and history stay in place; repeated startup checks both enforce archive/disabled state and
- * retry worker-binding cleanup if a previous call failed.
- */
-export async function retireLongTailCodingManagers(
-  slugs: readonly string[] = RETIRED_CODING_MANAGER_SLUGS,
-): Promise<RetiredCodingManagerSummary> {
-  const summary: RetiredCodingManagerSummary = { archived: 0, errors: [] };
-  for (const slug of slugs) {
-    let row: AgentDefinition | null;
-    try {
-      row = await AgentDefinitionModel.findBySlug(slug);
-      if (!row) continue;
-      if (row.enabled || row.status !== 'archive') {
-        const archived = await AgentDefinitionModel.update(row.id, { enabled: false, status: 'archive' });
-        if (!archived) throw new Error(`Could not archive retired agent ${ slug }.`);
-        summary.archived++;
-      }
-    } catch (error) {
-      summary.errors.push(`${ slug }: ${ error instanceof Error ? error.message : String(error) }`);
-      continue;
-    }
-
-    try {
-      const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
-      await workerModelRouting.removeBindingForDefinition(slug, row.id);
-    } catch (error) {
-      summary.errors.push(`${ slug } worker binding: ${ error instanceof Error ? error.message : String(error) }`);
-    }
-  }
-  return summary;
 }
 
 /**
