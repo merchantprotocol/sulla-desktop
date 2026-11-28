@@ -16,7 +16,8 @@ export interface AgentModelTiers {
 }
 
 export interface TierCandidate { candidate: ModelCandidate; tier: number }
-export interface TierSkip extends TierCandidate { reason: string; transient?: boolean }
+export type TierSkipCode = 'different-company' | 'never-use' | 'provider-unavailable' | 'provider-disconnected' | 'catalog-unavailable' | 'model-unavailable' | 'effort-unavailable';
+export interface TierSkip extends TierCandidate { code: TierSkipCode; reason: string; transient?: boolean }
 
 export function candidateKey(candidate: ModelCandidate): string {
   return JSON.stringify([candidate.provider, candidate.model, candidate.effort ?? null]);
@@ -85,13 +86,13 @@ export function resolveTierEntries(config: AgentModelTiers, entries: TierCandida
     const provider = byProvider.get(candidate.provider);
     const catalog = provider?.models ?? [];
     const model = catalog.find(row => row.id === candidate.model && !row.unverified);
-    if (!staysWithPrimaryCompany(config, candidate)) skipped.push({ ...entry, reason: 'different company from Tier 1' });
-    else if (isPairBlocked(neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, catalog))) skipped.push({ ...entry, reason: 'blocked by Never-use' });
-    else if (!provider) skipped.push({ ...entry, reason: 'provider is unavailable' });
-    else if (!provider.connected) skipped.push({ ...entry, reason: 'provider is disconnected', transient: true });
-    else if (!model && !catalog.some(row => !row.unverified && row.id !== provider.id)) skipped.push({ ...entry, reason: 'live model catalog is unavailable', transient: true });
-    else if (!model) skipped.push({ ...entry, reason: 'model is absent from the verified catalog' });
-    else if (candidate.effort !== undefined && !model.efforts?.some(row => row.id === candidate.effort)) skipped.push({ ...entry, reason: 'effort is unavailable' });
+    if (!staysWithPrimaryCompany(config, candidate)) skipped.push({ ...entry, code: 'different-company', reason: 'different company from Tier 1' });
+    else if (isPairBlocked(neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, catalog))) skipped.push({ ...entry, code: 'never-use', reason: 'blocked by Never-use' });
+    else if (!provider) skipped.push({ ...entry, code: 'provider-unavailable', reason: 'provider is unavailable' });
+    else if (!provider.connected) skipped.push({ ...entry, code: 'provider-disconnected', reason: 'provider is disconnected', transient: true });
+    else if (!model && !catalog.some(row => !row.unverified && row.id !== provider.id)) skipped.push({ ...entry, code: 'catalog-unavailable', reason: 'live model catalog is unavailable', transient: true });
+    else if (!model) skipped.push({ ...entry, code: 'model-unavailable', reason: 'model is absent from the verified catalog' });
+    else if (candidate.effort !== undefined && !model.efforts?.some(row => row.id === candidate.effort)) skipped.push({ ...entry, code: 'effort-unavailable', reason: 'effort is unavailable' });
     else available.push(entry);
   }
   return { available, skipped };

@@ -17,7 +17,7 @@ import { loadThreadState } from '../nodes/ThreadStateStore';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { isActiveAgent } from './AgentDirectoryService';
-import { resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, SULLA_ROUTE_AGENT_ID } from './ChatAgentRouting';
+import { resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID } from './ChatAgentRouting';
 import { ThreadModelOverridePolicy } from './ThreadModelOverridePolicy';
 import { AgentModelStatusRegistry } from './AgentModelStatusRegistry';
 import { GraphRegistry } from './GraphRegistry';
@@ -154,16 +154,8 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
       modelRouter.providerInfo(true), agentDefinitionService.list(), modelRouter.getEditableState(true),
       ...WORKFLOW_STEPS.map(step => read(threadId, step.id)),
     ]);
-    const displayAgents = definitions.filter(isActiveAgent).map(agent => ({
+    const agents = definitions.filter(isActiveAgent).map(agent => ({
       slug: agent.slug, name: agent.name,
-    }));
-    const counts = new Map<string, number>();
-    for (const agent of displayAgents) {
-      const key = agent.name.toLowerCase();
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    const agents = displayAgents.map(agent => ({
-      ...agent, name: counts.get(agent.name.toLowerCase()) === 1 ? agent.name : `${ agent.name } · ${ agent.slug }`,
     }));
     const steps: WorkflowPlan['steps'] = {};
     const builder = (overrides[WORKFLOW_STEPS.findIndex(step => step.id === 'build')] as StoredChoice | null)?.agentSlug ?? 'coding-manager';
@@ -196,13 +188,11 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
       const entry = steps[step.id]!;
       const lead = step.id === 'lead';
       if (lead && nextLead !== PRODUCT_OWNER) {
-        const name = agents.find(item => item.slug === nextLead)?.name ?? defaultAgent?.name ??
-          (nextLead === SULLA_DESKTOP_CHANNEL_ID || nextLead === SULLA_ROUTE_AGENT_ID ? 'Sulla' : nextLead);
         entry.preview = {
           status: 'deferred', agent: nextLead, candidates: [],
-          reason: selection.mode === 'explicit'
-            ? `The chat picker selects ${ selection.model } for the next message with ${ name }.`
-            : `The chat picker routes the next message to ${ name }.`,
+          reasons: selection.mode === 'explicit'
+            ? [{ code: 'chat-picker-selected-model', args: { modelId: selection.model, agentSlug: nextLead } }]
+            : [{ code: 'chat-picker-routed-agent', args: { agentSlug: nextLead } }],
         };
         return;
       }
@@ -213,33 +203,34 @@ export class ProductOwnerWorkflowService extends ProductOwnerWorkflowHistory {
       const chatBinding = !chatPin && saved?.binding;
       const deferred = !slug;
       if (slug && (!definition || !isActiveAgent(definition) || (saved?.agentId && saved.agentId !== definition.id) || (!lead && !entry.allowedAgents.includes(slug)))) {
-        entry.preview = { status: 'blocked', agent: slug, candidates: [], reason: 'This agent is unavailable, was replaced, or is outside the delegating agent’s team.' };
+        entry.preview = { status: 'blocked', agent: slug, candidates: [], reasons: [{ code: 'agent-unavailable', args: { agentSlug: slug } }] };
         return;
       }
       if (deferred && !chatBinding) {
-        entry.preview = { status: 'deferred', candidates: [], reason: 'The build lead chooses the agent at handoff. Its model and fallback order depend on that choice.' };
+        entry.preview = { status: 'deferred', candidates: [], reasons: [{ code: 'agent-undetermined-at-handoff' }] };
         return;
       }
       let choice = definition?.model_choice ?? undefined;
       if (lead && (chatPin || (!chatBinding && !entry.inherited.length))) {
         try {
           choice = effectiveModelChoice({ metadata: { modelChoice: leadChoice }, agentChoice: choice, provider: agentConfig?.provider, model: agentConfig?.model, effort: agentConfig?.effort });
-        } catch (error) {
-          entry.preview = { status: 'blocked', agent: slug ?? undefined, candidates: [], reason: error instanceof Error ? error.message : 'Invalid chat model selection.' };
+        } catch {
+          entry.preview = { status: 'blocked', agent: slug ?? undefined, candidates: [], reasons: [{ code: 'invalid-chat-model-choice' }] };
           return;
         }
       }
       const slot = lead && resolveModelSlot(state?.metadata as Record<string, unknown> | undefined) === 'subconscious' ? 'subconscious' : 'agents';
       const preview = await previews.preview({ slug: slug ?? undefined, agentId: definition?.id, choice }, {
         slot,
-        ...(chatBinding ? { binding: { ...chatBinding, agentId: definition?.id || 'unsaved' }, source: 'Uses the model order saved for this step in this chat.' } : {}),
-        ...(chatPin ? { ignoreSaved: true, source: 'The chat model picker controls the next lead turn.' } :
-          !chatBinding && !entry.inherited.length && isAgentModelChoice(leadChoice) ? { source: 'Uses this chat’s saved model choice.' } : {}),
+        ...(chatBinding ? { binding: { ...chatBinding, agentId: definition?.id || 'unsaved' }, reason: { code: 'source-workflow-model-order' } } : {}),
+        ...(chatPin ? { ignoreSaved: true, reason: { code: 'source-chat-picker' } } :
+          !chatBinding && !entry.inherited.length && isAgentModelChoice(leadChoice) ? { reason: { code: 'source-chat-model-choice' } } : {}),
       });
       if (preview.status === 'ready' && (deferred || saved?.independentReview)) {
         preview.status = 'deferred';
-        preview.reason = [preview.reason, deferred ? 'The build lead chooses the agent at handoff.' : '',
-          saved?.independentReview ? 'At handoff, Sulla excludes the companies that produced the completed implementation.' : ''].filter(Boolean).join(' ');
+        preview.reasons = [...preview.reasons,
+          ...(deferred ? [{ code: 'agent-selected-at-handoff' as const }] : []),
+          ...(saved?.independentReview ? [{ code: 'independent-review-excludes-implementation-company' as const }] : [])];
       }
       entry.preview = preview;
     }));

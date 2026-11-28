@@ -429,14 +429,15 @@ export function initAgentsIpc(): void {
     return true;
   });
 
-  ipcMain.handle('agent-definitions:export', async(_event, slug: string) => {
+  ipcMain.handle('agent-definitions:export', async(_event, slug: string, options?: import('./marketplace/localAgentPackages').LocalAgentPackageOptions) => {
     const { exportLocalAgentPackage } = await import('./marketplace/localAgentPackages');
-    return exportLocalAgentPackage(slug);
+    return exportLocalAgentPackage(slug, options);
   });
 
-  ipcMain.handle('agent-definitions:import', async(_event, manifest: import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest) => {
+  ipcMain.handle('agent-definitions:import', async(_event, manifest: import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest,
+    options?: import('./marketplace/localAgentPackages').LocalAgentPackageOptions) => {
     const { importLocalAgentPackage } = await import('./marketplace/localAgentPackages');
-    return importLocalAgentPackage(manifest);
+    return importLocalAgentPackage(manifest, options);
   });
 
   ipcMain.handle('agent-definitions:publish-check', async(_event, slug: string) => {

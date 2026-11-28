@@ -264,7 +264,7 @@ systemPrompt: Shared model
   });
 
   it('round-trips grouped Studio exports and inherited profiles through the local import entry', async() => {
-    const { exportLocalAgentPackage, importLocalAgentPackage } = await import('@pkg/main/marketplace/localAgentPackages');
+    const { AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED, exportLocalAgentPackage, importLocalAgentPackage } = await import('@pkg/main/marketplace/localAgentPackages');
     const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
     const source = await agentDefinitionService.create({
       slug: `export-models-${ run }`, name: 'Studio package', modelChoice: { mode: 'class', class: 'coding' },
@@ -277,19 +277,27 @@ systemPrompt: Shared model
       editToken: 'original', candidates: [codex, grok, fallback], modelTiers,
       connections: { codex: 'approved-codex', grok: 'oauth' },
     }));
-    const manifest = await exportLocalAgentPackage(source.slug);
+    await expect(exportLocalAgentPackage(source.slug)).rejects.toMatchObject({ code: AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED });
+    const manifest = await exportLocalAgentPackage(source.slug, { includeModelTiers: true });
     expect(manifest.spec.models).toEqual(modelTiers);
     expect(JSON.stringify(manifest)).not.toContain('approved-codex');
     expect(manifest.spec.config.modelChoice).toEqual({ mode: 'class', class: 'coding' });
     const importedSlug = `import-models-${ run }`;
-    const imported = await importLocalAgentPackage({ ...manifest, metadata: { ...manifest.metadata, slug: importedSlug } });
+    const importedManifest = { ...manifest, metadata: { ...manifest.metadata, slug: importedSlug } };
+    await expect(importLocalAgentPackage(importedManifest)).rejects.toMatchObject({ code: AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED });
+    expect(await agent(importedSlug)).toBeFalsy();
+    expect(await readBinding(importedSlug)).toBeUndefined();
+    await expect(importLocalAgentPackage({ ...manifest, metadata: { ...manifest.metadata, slug: source.slug } }))
+      .rejects.toMatchObject({ code: AGENT_PACKAGE_MODEL_TIERS_OPT_IN_REQUIRED });
+    expect(await readBinding(source.slug)).toMatchObject({ agentId: source.id, revision: 1, modelTiers });
+    const imported = await importLocalAgentPackage(importedManifest, { includeModelTiers: true });
     expect(imported).toMatchObject({ id: expect.any(String), slug: importedSlug, enabled: true, source_kind: 'local', model_choice: { mode: 'class', class: 'coding' } });
     expect(imported.id).not.toBe(source.id);
     expect(await readBinding(importedSlug)).toMatchObject({
       agentId: imported.id, revision: 1, modelTiers, connections: { codex: 'approved-codex', grok: 'oauth' },
     });
 
-    const reimported = await importLocalAgentPackage(await exportLocalAgentPackage(importedSlug));
+    const reimported = await importLocalAgentPackage(await exportLocalAgentPackage(importedSlug, { includeModelTiers: true }), { includeModelTiers: true });
     expect(reimported.id).toBe(imported.id);
     expect((await readBinding(importedSlug))?.revision).toBe(1);
 
@@ -298,7 +306,7 @@ systemPrompt: Shared model
     const invalid = { ...manifest, metadata: { ...manifest.metadata, slug: unsupportedSlug }, spec: {
       ...manifest.spec, modelChoice: { mode: 'pin' as const, ...unsupported }, models: { tiers: [{ candidates: [unsupported] }] },
     } };
-    await expect(importLocalAgentPackage(invalid)).rejects.toThrow('verified catalog');
+    await expect(importLocalAgentPackage(invalid, { includeModelTiers: true })).rejects.toThrow('verified catalog');
     expect(await agent(unsupportedSlug)).toBeFalsy();
     expect(await readBinding(unsupportedSlug)).toBeUndefined();
 
@@ -317,6 +325,9 @@ systemPrompt: Shared model
     const legacyAgent = await importLocalAgentPackage(legacy);
     expect(await readBinding(legacySlug)).toMatchObject({ agentId: legacyAgent.id, candidates: [grok] });
     expect((await readBinding(legacySlug))?.modelTiers).toBeUndefined();
+    const legacyExport = await exportLocalAgentPackage(legacySlug);
+    expect(legacyExport.spec.models).toBeUndefined();
+    expect(legacyExport.spec.modelChoice).toEqual({ mode: 'pin', provider: grok.provider, model: grok.model });
   });
 
   it('round-trips routine references in an exported local definition', async() => {

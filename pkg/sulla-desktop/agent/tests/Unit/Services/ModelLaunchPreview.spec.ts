@@ -37,7 +37,9 @@ describe('preview of the next launch', () => {
     const before = JSON.stringify(settings);
     const result = await session.preview({ slug: 'tester', agentId: 'def' });
     expect(result).toMatchObject({ status: 'ready', candidates: [b,c] });
-    expect(result.reason).toMatch(/backoff.*1 unavailable/);
+    expect(result.reasons).toEqual(expect.arrayContaining([
+      { code: 'source-saved-model-tiers' }, { code: 'provider-backoff' }, { code: 'choices-skipped', args: { count: 1 } },
+    ]));
     await session.preview({ slug: 'tester', agentId: 'def' });
     expect(read).toHaveBeenCalledTimes(2);
     const actual = await workerModelRouting.newRoute('tester');
@@ -50,11 +52,11 @@ describe('preview of the next launch', () => {
     const original = JSON.stringify(settings.workerBindings);
     const draft = { version: 1 as const, tiers: [{ candidates: [b,c] }, { candidates: [a] }], crossCompanyFallback: false };
     const result = await session.preview({ slug: 'tester', agentId: 'def', modelTiers: draft });
-    expect(result).toMatchObject({ status: 'ready', candidates: [b], reason: expect.stringContaining('Unsaved model tiers') });
-    expect(result.skipped?.map(item => item.reason)).toEqual(['different company from Tier 1','different company from Tier 1']);
+    expect(result).toMatchObject({ status: 'ready', candidates: [b], reasons: [{ code: 'source-draft-model-tiers' }] });
+    expect(result.skipped?.map(item => item.reasonCode)).toEqual(['different-company','different-company']);
     const resolve = vi.spyOn(modelRouter, 'resolve').mockResolvedValue([c]);
     const inherited = await session.preview({ slug: 'tester', agentId: 'def', modelTiers: null, choice: { mode: 'class', class: 'coding' } });
-    expect(inherited).toMatchObject({ status: 'ready', candidates: [c], reason: expect.stringContaining('coding class') });
+    expect(inherited).toMatchObject({ status: 'ready', candidates: [c], reasons: [{ code: 'source-model-class', args: { classId: 'coding', slot: 'agents' } }] });
     expect(resolve).toHaveBeenCalledWith('agents', { mode: 'class', class: 'coding' }, settings);
     expect(JSON.stringify(settings.workerBindings)).toBe(original);
     expect(write).not.toHaveBeenCalled();
@@ -64,7 +66,10 @@ describe('preview of the next launch', () => {
     const resolve = vi.spyOn(modelRouter, 'resolve').mockResolvedValueOnce([]).mockResolvedValueOnce([b,c]);
     const result = await session.preview({ choice: { mode: 'class', class: 'fast' } }, { slot: 'subconscious' });
     expect(resolve).toHaveBeenLastCalledWith('subconscious', { mode: 'list' }, settings);
-    expect(result).toMatchObject({ status: 'deferred', candidates: [b], reason: expect.stringContaining('shared list') });
+    expect(result).toMatchObject({ status: 'deferred', candidates: [b], reasons: [
+      { code: 'source-model-class', args: { classId: 'fast', slot: 'subconscious' } },
+      { code: 'fallback-to-shared-list', args: { slot: 'subconscious' } },
+    ] });
   });
   it('keeps a missing catalog waiting, a revoked account blocked and never borrows a replacement subscription', async() => {
     const { session, providers } = setup();

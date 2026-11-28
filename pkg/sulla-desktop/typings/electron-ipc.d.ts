@@ -791,8 +791,8 @@ export interface IpcMainInvokeEvents {
   'agent-definitions:create':      (input: import('@pkg/shared/agentEditor').AgentEditorCreateRequest) => import('@pkg/shared/agentEditor').AgentEditorCreateResponse;
   'agent-definitions:update':      (id: string, patch: import('@pkg/shared/agentEditor').AgentEditorPatch) => import('@pkg/agent/database/models/AgentDefinitionModel').AgentDefinition | null;
   'agent-definitions:delete':      (id: string) => boolean;
-  'agent-definitions:export':      (slug: string) => import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest;
-  'agent-definitions:import':      (manifest: import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest) => import('@pkg/agent/database/models/AgentDefinitionModel').AgentDefinition;
+  'agent-definitions:export':      (slug: string, options?: { includeModelTiers?: boolean }) => import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest;
+  'agent-definitions:import':      (manifest: import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest, options?: { includeModelTiers?: boolean }) => import('@pkg/agent/database/models/AgentDefinitionModel').AgentDefinition;
   'agent-definitions:publish-check': (slug: string) => { secret: string | null; warnings: string[] } | { error: string };
   'agent-definitions:publish':     (slug: string) => import('@pkg/main/marketplace/publish').PublishResult | { error: string };
   // Model routing (Preferences → AI models); contract in agent/languagemodels/modelRoutingTypes.ts.

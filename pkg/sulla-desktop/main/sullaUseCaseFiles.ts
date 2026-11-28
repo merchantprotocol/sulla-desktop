@@ -221,7 +221,7 @@ export class SullaUseCaseFiles {
     }
     for (const item of definitions) {
       const artifact = item.kind === 'agent'
-        ? { kind:'agent' as const, manifest:await (await import('./marketplace/localAgentPackages')).exportLocalAgentPackage(item.slug), files:{} }
+        ? { kind:'agent' as const, manifest:await (await import('./marketplace/localAgentPackages')).exportLocalAgentPackage(item.slug, { includeModelTiers:true }), files:{} }
         : await readDatabaseArtifact(item.kind, item.slug);
       for (const [name, stored] of Object.entries(this.packageFiles(artifact))) {
         await this.ingestPublished(collectionId, `${ ROOT }/${ typeFor(item.kind) }/${ item.slug }/${ name }`, bytes(stored));
