@@ -73,4 +73,39 @@ describe('suspend-aware worker recovery', () => {
     expect(abort.signal.aborted).toBe(true);
     expect(resumed).toEqual([[job.jobId, 0]]);
   });
+
+  it('serializes replacement hidden runs by thread across repeated sleep', async() => {
+    // risk: lifecycle — repeated wake events must not start overlapping replacement graphs on one durable thread.
+    const job = taskJob();
+    const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
+    const starts: string[] = [];
+    let releaseFirst!: () => void;
+    let markFirstStarted!: () => void;
+    const firstRun = new Promise<void>(resolve => { releaseFirst = resolve });
+    const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve });
+    const recovery = new HiddenAgentWakeRecovery(
+      { list: async() => [job] },
+      new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
+      (_current, index) => {
+        starts.push(`sleep-thread:${ index }`);
+        if (starts.length === 1) {
+          markFirstStarted();
+          return firstRun;
+        }
+      },
+    );
+
+    recovery.suspend();
+    const firstWake = recovery.resume();
+    await firstStarted;
+
+    recovery.suspend();
+    const secondWake = recovery.resume();
+    for (let index = 0; index < 10; index++) await Promise.resolve();
+    expect(starts).toEqual(['sleep-thread:0']);
+
+    releaseFirst();
+    await Promise.all([firstWake, secondWake]);
+    expect(starts).toEqual(['sleep-thread:0', 'sleep-thread:0']);
+  });
 });

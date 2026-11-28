@@ -1219,7 +1219,7 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number): void {
+  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number): Promise<void> {
     const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
       const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
       const checkin = await this.restartResumeCheckin(current.jobId, index);
@@ -1233,7 +1233,7 @@ export class BackendGraphWebSocketService {
     });
     const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal));
     this.dispatchedRuns.add(run);
-    run.catch(error => {
+    return run.then(() => undefined).catch(error => {
       if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
     }).finally(() => this.dispatchedRuns.delete(run));
   }
