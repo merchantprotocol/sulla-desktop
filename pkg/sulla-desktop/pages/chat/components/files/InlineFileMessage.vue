@@ -110,6 +110,16 @@ async function load(): Promise<void> {
     }
     if (disposed) return;
     const isPdf = result.kind === 'pdf';
+    const mediaKind = result.kind === 'audio' || result.kind === 'video' ? result.kind : undefined;
+    let mediaSource: string | undefined;
+    if (mediaKind) {
+      mediaSource = await ipcRenderer.invoke('files-ui:media-url', {
+        fileId: doc.id,
+        ...(doc.currentVersionId ? { versionId: doc.currentVersionId } : {}),
+      });
+      if (disposed) return;
+      if (!mediaSource.startsWith('sulla-files-media://content/')) throw new Error('The media preview source is unavailable.');
+    }
     pdfDocumentLoader.value = undefined;
     if (isPdf) {
       try {
@@ -123,7 +133,7 @@ async function load(): Promise<void> {
     if (disposed) return;
     content.value = isPdf ? '' : text(result.content); truncated.value = !!result.truncated;
     file.value = { fileId: doc.id, name: doc.name, path: doc.path, mimeType: doc.mime, sizeLabel: formatSize(doc.size), status: 'ready', canOpenInTab: true,
-      preview: result.kind === 'html' ? { kind: 'html', source: content.value, assetBaseUrl: htmlAssetBaseUrl } : result.kind === 'image' ? { kind: 'image', bytes: bytes(result.content), mimeType: doc.mime, altText: doc.name } : result.kind === 'pdf' ? { kind: 'pdf', bytes: bytes(result.content) } : { kind: 'custom' } };
+      preview: result.kind === 'html' ? { kind: 'html', source: content.value, assetBaseUrl: htmlAssetBaseUrl } : result.kind === 'image' ? { kind: 'image', bytes: bytes(result.content), mimeType: doc.mime, altText: doc.name } : result.kind === 'pdf' ? { kind: 'pdf', bytes: bytes(result.content) } : mediaKind && mediaSource ? { kind: 'media', mediaType:mediaKind, source:mediaSource } : { kind: 'custom' } };
     textKind.value = ['markdown', 'code', 'csv'].includes(result.kind) ? result.kind : undefined;
   } catch (error) {
     if (!disposed) file.value = { ...file.value, status: 'error', message: error instanceof Error ? error.message : 'Preview unavailable.' };

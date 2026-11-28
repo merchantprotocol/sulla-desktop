@@ -162,6 +162,25 @@
       />
       <p v-else class="file-status file-error" role="alert">This PDF preview is unavailable. Open it in a tab to view it.</p>
     </div>
+    <div v-else-if="isReady && mediaPreview" class="file-body">
+      <audio
+        v-if="mediaPreview.mediaType === 'audio'"
+        class="file-media-player"
+        :src="mediaPreview.source"
+        :aria-label="'Audio preview of ' + file.name"
+        controls
+        preload="metadata"
+      />
+      <video
+        v-else
+        class="file-media-player file-media-player-video"
+        :src="mediaPreview.source"
+        :aria-label="'Video preview of ' + file.name"
+        controls
+        preload="metadata"
+        playsinline
+      />
+    </div>
     <div v-else-if="isReady && file.preview?.kind === 'custom'" class="file-body">
       <slot name="preview" :file="file" />
     </div>
@@ -202,6 +221,7 @@ const isReady = computed(() => !props.file.status || props.file.status === 'read
 const htmlPreview = computed(() => props.file.preview?.kind === 'html' ? props.file.preview : null);
 const imagePreview = computed(() => props.file.preview?.kind === 'image' ? props.file.preview : null);
 const archivePreview = computed(() => props.file.preview?.kind === 'archive' ? props.file.preview : null);
+const mediaPreview = computed(() => props.file.preview?.kind === 'media' ? props.file.preview : null);
 const pdfPreview = computed(() => props.file.preview?.kind === 'pdf' ? props.file.preview : null);
 const pdfNavigationBlocked = computed(() => pdfState.value.status === 'loading' || pdfState.value.status === 'load-error');
 const isCompact = computed(() => !props.file.preview || archivePreview.value !== null
@@ -297,6 +317,8 @@ function openHtmlFullscreen(event: MouseEvent): void {
 .file-action svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .pdf-page-count { min-width: 3.25em; color: var(--text-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
 .file-body { min-width: 0; border-top: 1px solid var(--border-subtle); }
+.file-media-player { display: block; width: 100%; max-width: 100%; background: var(--bg-surface-alt); }
+.file-media-player-video { max-height: 440px; }
 .file-cap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 7px 12px; border-top: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 11.5px; }
 .file-cap button { padding: 0; border: 0; background: transparent; color: var(--primary-color-text-override, var(--accent-primary)); cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .file-cap button:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
