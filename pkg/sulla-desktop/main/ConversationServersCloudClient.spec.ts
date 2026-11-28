@@ -63,6 +63,18 @@ describe('ConversationServersCloudClient', () => {
     await expect(client.list()).rejects.toThrow('Conversation servers unavailable (503)');
   });
 
+  it('maps an unauthorized server list to session_expired', async() => {
+    // risk: sign-in and delivery; an expired session must not be misreported as a network outage
+    const client = new ConversationServersCloudClient(async() => new Response('{}', { status: 401 }), deviceId, noDelay);
+    await expect(client.list()).rejects.toMatchObject({ name: 'A2aCloudError', code: 'session_expired', httpStatus: 401 });
+  });
+
+  it('maps a not-signed-in transport error to session_expired on server listing', async() => {
+    // risk: sign-in and delivery; missing Cloud authentication must request sign-in rather than an unreachable retry
+    const client = new ConversationServersCloudClient(async() => { throw new Error('Not signed in to Sulla Cloud'); }, deviceId, noDelay);
+    await expect(client.list()).rejects.toMatchObject({ name: 'A2aCloudError', code: 'session_expired' });
+  });
+
   it('uses the channel message, cursor and unread contracts without accepting invalid sends or cursors', async() => {
     // risk: message delivery and read-state accuracy; sends must be scoped and invalid cursors must never advance read state
     const calls: { method: string; path: string; body?: string; headers?: HeadersInit }[] = [];
@@ -156,6 +168,41 @@ describe('ConversationServersCloudClient', () => {
     expect(new Set(calls.map(call => call.body)).size).toBe(1);
     expect(JSON.parse(calls[0].body).clientMessageId).toBe('fixed-key');
     expect(calls.every(call => call.header === 'device-test-1')).toBe(true);
+  });
+
+  it('preserves unknown delivery state when a lost first response is followed by a session-expired refusal', async() => {
+    // risk: duplicate/lost sends; a late 401 cannot prove that the earlier request was not committed
+    let attempts = 0;
+    const client = new ConversationServersCloudClient(async() => {
+      attempts++;
+      if (attempts === 1) throw new Error('socket closed after request write');
+      return new Response('{"error":"session_expired"}', { status: 401 });
+    }, deviceId, noDelay);
+    const result = await client.postA2a({ serverId: 's', channelId: 'c', body: 'hello', senderAgentId: 'sender', recipientAgentId: 'recipient', clientMessageId: 'safe-key' });
+    expect(result).toMatchObject({ ok: false, code: 'cloud_unreachable', retriable: true, clientMessageId: 'safe-key', outcome: 'unknown', reason: 'the Cloud session expired during a retry' });
+    expect(attempts).toBe(2);
+  });
+
+  it('preserves unknown delivery state when a lost first response is followed by rate limiting', async() => {
+    // risk: duplicate/lost sends; a 429 after a lost response does not establish that the earlier request was not accepted
+    let attempts = 0;
+    const client = new ConversationServersCloudClient(async() => {
+      attempts++;
+      if (attempts === 1) throw new Error('socket closed after request write');
+      return new Response('{"error":"rate_limited"}', { status: 429 });
+    }, deviceId, noDelay);
+    const result = await client.postA2a({ serverId: 's', channelId: 'c', body: 'hello', senderAgentId: 'sender', recipientAgentId: 'recipient', clientMessageId: 'safe-key' });
+    expect(result).toMatchObject({ ok: false, code: 'cloud_unreachable', retriable: true, clientMessageId: 'safe-key', outcome: 'unknown', reason: 'Cloud rate-limited a retry' });
+    expect(attempts).toBe(2);
+  });
+
+  it('treats a malformed 2xx response as an unknown outcome with the retry key', async() => {
+    // risk: duplicate/lost sends; a success status without a valid message DTO may follow a committed post
+    let attempts = 0;
+    const client = new ConversationServersCloudClient(async() => { attempts++; return new Response('{}', { status: 200 }); }, deviceId, noDelay);
+    const result = await client.postA2a({ serverId: 's', channelId: 'c', body: 'hello', senderAgentId: 'sender', recipientAgentId: 'recipient', clientMessageId: 'safe-key' });
+    expect(result).toMatchObject({ ok: false, code: 'cloud_unreachable', retriable: true, clientMessageId: 'safe-key', outcome: 'unknown', reason: 'Cloud returned an invalid success response (HTTP 200)' });
+    expect(attempts).toBe(3);
   });
 
   it('reuses one idempotency key on the safe retry that receives Cloud replay', async() => {

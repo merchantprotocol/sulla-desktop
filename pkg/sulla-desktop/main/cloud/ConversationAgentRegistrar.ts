@@ -27,6 +27,13 @@ export interface LocalAgentRegistration {
   orgId: string;
 }
 
+export interface ConversationAgentRegistrarSyncPairResult {
+  orgId: string;
+  localAgentId: string;
+  status: 'registered' | 'cached' | 'failed' | 'archived' | 'archive_failed';
+  error?: string;
+}
+
 /** Registers only enabled local agents in member orgs and keeps a verified local identity cache. */
 export class ConversationAgentRegistrar {
   private registrationsByPair = new Map<string, AgentRegistration>();
@@ -36,9 +43,10 @@ export class ConversationAgentRegistrar {
     private readonly cloud: ConversationAgentRegistrarCloud,
     private readonly agents: EnabledRoutableLocalAgentSource,
     private readonly organizations: ConversationOrgIdSource,
+    private readonly logger: Pick<Console, 'warn'> = console,
   ) {}
 
-  async syncAll(): Promise<void> {
+  async syncAll(): Promise<ConversationAgentRegistrarSyncPairResult[]> {
     const [agents, orgIds] = await Promise.all([
       this.agents.listEnabledRoutableAgents(),
       this.organizations.listOrgIds(),
@@ -52,26 +60,71 @@ export class ConversationAgentRegistrar {
       if (localAgentId && displayName) uniqueAgents.set(localAgentId, { localAgentId, displayName });
     }
     const uniqueOrgIds = [...new Set(orgIds.map(orgId => orgId.trim()).filter(Boolean))];
+    const results: ConversationAgentRegistrarSyncPairResult[] = [];
+    const failedPairs = new Set<string>();
 
     for (const orgId of uniqueOrgIds) {
       for (const agent of uniqueAgents.values()) {
         const pairKey = this.pairKey(orgId, agent.localAgentId);
         const cached = this.registrationsByPair.get(pairKey);
-        const registration = cached?.displayName === agent.displayName
-          ? cached
-          : await this.cloud.registerAgent(orgId, agent.localAgentId, agent.displayName);
-        if (registration.status !== 'active') throw new Error(`Cloud agent registration ${registration.registrationId} is not active`);
-        nextByPair.set(pairKey, registration);
-        nextByRegistration.set(registration.registrationId, { orgId, localAgentId: agent.localAgentId });
+        try {
+          const registration = cached?.displayName === agent.displayName
+            ? cached
+            : await this.cloud.registerAgent(orgId, agent.localAgentId, agent.displayName);
+          this.assertActivePair(registration, orgId, agent.localAgentId);
+          nextByPair.set(pairKey, registration);
+          nextByRegistration.set(registration.registrationId, { orgId, localAgentId: agent.localAgentId });
+          results.push({ orgId, localAgentId: agent.localAgentId, status: cached?.displayName === agent.displayName ? 'cached' : 'registered' });
+        } catch (error) {
+          failedPairs.add(pairKey);
+          const message = this.errorMessage(error);
+          this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message }`);
+          if (cached?.status === 'active') {
+            nextByPair.set(pairKey, cached);
+            nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
+          }
+          results.push({ orgId, localAgentId: agent.localAgentId, status: 'failed', error: message });
+        }
       }
     }
 
-    for (const [registrationId] of this.localAgentsByRegistration) {
-      if (!nextByRegistration.has(registrationId)) await this.cloud.archiveAgent(registrationId);
+    for (const [registrationId, pair] of this.localAgentsByRegistration) {
+      const pairKey = this.pairKey(pair.orgId, pair.localAgentId);
+      if (nextByRegistration.has(registrationId) || failedPairs.has(pairKey)) continue;
+      try {
+        await this.cloud.archiveAgent(registrationId);
+        results.push({ ...pair, status: 'archived' });
+      } catch (error) {
+        const message = this.errorMessage(error);
+        this.logger.warn(`[ConversationAgentRegistrar] Archival failed for org=${ pair.orgId }, agent=${ pair.localAgentId }: ${ message }`);
+        results.push({ ...pair, status: 'archive_failed', error: message });
+      }
     }
 
     this.registrationsByPair = nextByPair;
     this.localAgentsByRegistration = nextByRegistration;
+    return results;
+  }
+
+  /** Resolves only the requested sender pair, registering it once on a cache miss. */
+  async ensureRegistration(orgId: string, localAgentId: string): Promise<AgentRegistration | null> {
+    const normalizedOrgId = orgId.trim();
+    const normalizedAgentId = localAgentId.trim();
+    if (!normalizedOrgId || !normalizedAgentId) return null;
+
+    const pairKey = this.pairKey(normalizedOrgId, normalizedAgentId);
+    const cached = this.registrationsByPair.get(pairKey);
+    if (cached?.status === 'active') return cached;
+
+    const agent = (await this.agents.listEnabledRoutableAgents()).find(candidate => candidate.localAgentId.trim() === normalizedAgentId);
+    if (!agent) return null;
+    const displayName = agent.displayName.trim();
+    if (!displayName) return null;
+
+    const registration = await this.cloud.registerAgent(normalizedOrgId, normalizedAgentId, displayName);
+    if (registration.status !== 'active' || registration.orgId !== normalizedOrgId || registration.localAgentId !== normalizedAgentId) return null;
+    this.cacheRegistration(registration);
+    return registration;
   }
 
   registrationFor(orgId: string, localAgentId: string): AgentRegistration | null {
@@ -88,5 +141,23 @@ export class ConversationAgentRegistrar {
 
   private pairKey(orgId: string, localAgentId: string): string {
     return JSON.stringify([orgId, localAgentId]);
+  }
+
+  private assertActivePair(registration: AgentRegistration, orgId: string, localAgentId: string): void {
+    if (registration.status !== 'active' || registration.orgId !== orgId || registration.localAgentId !== localAgentId) {
+      throw new Error(`Cloud returned an inactive or mismatched registration for org=${ orgId }, agent=${ localAgentId }`);
+    }
+  }
+
+  private cacheRegistration(registration: AgentRegistration): void {
+    const pairKey = this.pairKey(registration.orgId, registration.localAgentId);
+    const prior = this.registrationsByPair.get(pairKey);
+    if (prior && prior.registrationId !== registration.registrationId) this.localAgentsByRegistration.delete(prior.registrationId);
+    this.registrationsByPair.set(pairKey, registration);
+    this.localAgentsByRegistration.set(registration.registrationId, { orgId: registration.orgId, localAgentId: registration.localAgentId });
+  }
+
+  private errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
   }
 }

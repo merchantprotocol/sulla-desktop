@@ -26,8 +26,13 @@ type ConversationChannelDto = { id: string; serverId: string; name: string; kind
 export type ConversationChannelMessage = { id: string; seq: number; authorUserId: string; authorAgentId?: string | null; kind: string; body: string; createdAt: string };
 type ConversationServerMemberDto = { userId: string; role: string };
 
-/** The Cloud contract omits the id from its error union; sender tools need it to let a caller retry safely. */
-export type ConversationA2aPostResult = A2aPostResult | (Extract<A2aPostResult, { ok: false }> & { clientMessageId: string });
+/** Sender tools need an id and reason when Cloud may have accepted an unconfirmed post. */
+export type ConversationA2aUnknownStateResult = Extract<A2aPostResult, { ok: false }> & {
+  clientMessageId: string;
+  outcome: 'unknown';
+  reason: string;
+};
+export type ConversationA2aPostResult = A2aPostResult | ConversationA2aUnknownStateResult;
 
 export class A2aCloudError extends Error {
   constructor(
@@ -51,8 +56,17 @@ export class ConversationServersCloudClient {
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
     const query = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
-    const body = await this.request('GET', `/conversation-servers${query}`);
-    return Array.isArray(body.servers) ? body.servers as ConversationServerDto[] : [];
+    try {
+      const response = await this.requestRaw('GET', `/conversation-servers${query}`);
+      if (response.status === 401) throw new A2aCloudError('session_expired', 401);
+      if (!response.ok) throw new Error(`Conversation servers unavailable (${response.status})`);
+      const body = await response.json() as Record<string, unknown>;
+      return Array.isArray(body.servers) ? body.servers as ConversationServerDto[] : [];
+    } catch (error) {
+      if (error instanceof A2aCloudError) throw error;
+      if (this.isNotSignedIn(error)) throw new A2aCloudError('session_expired');
+      throw error;
+    }
   }
 
   create(input: CreateConversationServerInput): Promise<Record<string, unknown>> {
@@ -135,40 +149,48 @@ export class ConversationServersCloudClient {
       clientMessageId: request.clientMessageId,
     };
     const retryDelays = [150, 300];
+    let unknownOutcomeReason: string | undefined;
 
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {
         const response = await this.requestRaw('POST', path, body);
         if (response.ok) {
           const payload = await this.readObject(response);
-          if (!payload.message || typeof payload.message !== 'object') return { ok: false, code: 'unknown', httpStatus: response.status, retriable: false };
+          if (!this.isConversationMessage(payload.message)) {
+            unknownOutcomeReason = `Cloud returned an invalid success response (HTTP ${ response.status })`;
+            if (attempt < retryDelays.length) {
+              await this.delay(retryDelays[attempt]);
+              continue;
+            }
+            return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason, response.status);
+          }
           return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
         }
 
         const failure = await this.mapHttpError(response);
-        if (failure.code === 'cloud_unreachable' && attempt < retryDelays.length) {
-          await this.delay(retryDelays[attempt]);
-          continue;
+        if (failure.code === 'cloud_unreachable') {
+          unknownOutcomeReason = this.unknownReasonFor(failure);
+          if (attempt < retryDelays.length) {
+            await this.delay(retryDelays[attempt]);
+            continue;
+          }
+          return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason, failure.httpStatus);
         }
-        const mappedFailure = this.postFailure(failure);
-        return failure.code === 'cloud_unreachable'
-          ? { ...mappedFailure, clientMessageId: request.clientMessageId }
-          : mappedFailure;
-      } catch {
+        if (unknownOutcomeReason) {
+          return this.unknownPostResult(request.clientMessageId, this.unknownReasonFor(failure), failure.httpStatus);
+        }
+        return this.postFailure(failure);
+      } catch (error) {
+        unknownOutcomeReason = this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed';
         if (attempt < retryDelays.length) {
           await this.delay(retryDelays[attempt]);
           continue;
         }
-        return {
-          ok: false,
-          code: 'cloud_unreachable',
-          retriable: true,
-          clientMessageId: request.clientMessageId,
-        };
+        return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason);
       }
     }
 
-    return { ok: false, code: 'cloud_unreachable', retriable: true, clientMessageId: request.clientMessageId };
+    return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
   }
 
   /** Existing human text send stays body-compatible with the established route. */
@@ -200,6 +222,7 @@ export class ConversationServersCloudClient {
       return await this.readObject(response);
     } catch (error) {
       if (error instanceof A2aCloudError) throw error;
+      if (this.isNotSignedIn(error)) throw new A2aCloudError('session_expired');
       throw new A2aCloudError('cloud_unreachable', undefined, undefined, true);
     }
   }
@@ -246,6 +269,44 @@ export class ConversationServersCloudClient {
       ...(error.maxHops !== undefined ? { maxHops: error.maxHops } : {}),
       retriable: error.retriable,
     };
+  }
+
+  private isConversationMessage(value: unknown): value is ConversationA2aMessage {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const message = value as Record<string, unknown>;
+    return typeof message.id === 'string' && typeof message.seq === 'number';
+  }
+
+  private unknownPostResult(clientMessageId: string, reason: string, httpStatus?: number): ConversationA2aUnknownStateResult {
+    return {
+      ok: false,
+      code: 'cloud_unreachable',
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      retriable: true,
+      clientMessageId,
+      outcome: 'unknown',
+      reason,
+    };
+  }
+
+  private unknownReasonFor(error: A2aCloudError): string {
+    switch (error.code) {
+    case 'session_expired': return 'the Cloud session expired during a retry';
+    case 'rate_limited': return 'Cloud rate-limited a retry';
+    case 'agent_not_owned': return 'Cloud could not verify the sender registration on a retry';
+    case 'agent_posting_disabled': return 'agent messaging was refused on a retry';
+    case 'recipient_not_found': return 'Cloud could not find the recipient on a retry';
+    case 'not_found': return 'Cloud could not find the channel or server on a retry';
+    case 'client_message_id_reused': return 'Cloud reports this idempotency key was used for different content';
+    case 'a2a_hop_limit_reached': return `the conversation reached its ${ error.maxHops ?? 10 }-hop limit on a retry`;
+    case 'invalid_message': return 'Cloud rejected the message as invalid on a retry';
+    case 'cloud_unreachable': return `Cloud returned a temporary server error${ error.httpStatus ? ` (HTTP ${ error.httpStatus })` : '' }`;
+    case 'unknown': return `Cloud returned an unclassified refusal${ error.httpStatus ? ` (HTTP ${ error.httpStatus })` : '' }`;
+    }
+  }
+
+  private isNotSignedIn(error: unknown): boolean {
+    return error instanceof Error && /not signed in to sulla cloud/i.test(error.message);
   }
 
   private async readObject(response: Response): Promise<Record<string, unknown>> {

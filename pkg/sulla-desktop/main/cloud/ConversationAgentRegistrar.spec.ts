@@ -7,6 +7,37 @@ import { ConversationServersCloudClient } from '../ConversationServersCloudClien
 import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
 
 describe('ConversationAgentRegistrar', () => {
+  it('isolates refused org registrations, logs the failed pair, and summarizes later successful pairs', async() => {
+    // risk: org separation; a disabled org flag must not prevent other organization registrations from completing
+    const calls: Array<{ method: string; path: string }> = [];
+    const warnings: string[] = [];
+    const client = new ConversationServersCloudClient(async(method, path, init) => {
+      calls.push({ method, path });
+      const body = JSON.parse(String(init?.body)) as Record<string, string>;
+      if (body.orgId === 'org-disabled') return new Response('{"error":"not_found"}', { status: 404 });
+      return new Response(JSON.stringify({ registration: {
+        registrationId: `${ body.orgId }::${ body.localAgentId }`, orgId: body.orgId, ownerUserId: 'user-1', deviceId: 'device-1',
+        localAgentId: body.localAgentId, displayName: body.displayName, status: 'active',
+      } }), { status: 200 });
+    }, async() => 'device-1', async() => undefined);
+    const registrar = new ConversationAgentRegistrar(client, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-1', displayName: 'Agent One' }],
+    }, { listOrgIds: async() => ['org-disabled', 'org-enabled'] }, { warn: message => warnings.push(message) });
+
+    const results = await registrar.syncAll();
+    expect(results).toEqual([
+      { orgId: 'org-disabled', localAgentId: 'agent-1', status: 'failed', error: 'not_found' },
+      { orgId: 'org-enabled', localAgentId: 'agent-1', status: 'registered' },
+    ]);
+    expect(warnings).toHaveLength(1);
+    expect(registrar.registrationFor('org-disabled', 'agent-1')).toBeNull();
+    expect(registrar.registrationFor('org-enabled', 'agent-1')?.registrationId).toBe('org-enabled::agent-1');
+    expect(calls).toEqual([
+      { method: 'PUT', path: '/conversation-servers/agent-registrations' },
+      { method: 'PUT', path: '/conversation-servers/agent-registrations' },
+    ]);
+  });
+
   it('caches registrations per organization and local agent, reuses them on sync, and removes stale lookup entries', async() => {
     // risk: authorization/identity isolation; only current local agents in current orgs may be addressed as local recipients
     const calls: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];

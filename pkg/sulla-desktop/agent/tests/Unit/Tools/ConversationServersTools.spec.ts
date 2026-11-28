@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
+import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServersListAgentsTool, ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
 
 type RequestCapture = { method: string; path: string; body?: Record<string, unknown> };
@@ -45,6 +46,12 @@ class ConversationServersHttpFixture {
       ],
     }, { listOrgIds: async() => ['org-1'] });
   }
+
+  provider(registrar: ConversationAgentRegistrar): ConversationAgentRegistrarProvider {
+    const provider = new ConversationAgentRegistrarProvider();
+    provider.set(registrar);
+    return provider;
+  }
 }
 
 describe('conversation_servers agent tools', () => {
@@ -64,13 +71,23 @@ describe('conversation_servers agent tools', () => {
     ]);
   });
 
+  it('reports list_agents session failures with sign-in guidance and list-specific wording', async() => {
+    // risk: sign-in; list failures must distinguish an expired session from Cloud unavailability
+    const cloud = new ConversationServersCloudClient(async() => new Response('{}', { status: 401 }), async() => 'device-1', async() => undefined);
+    const tool = new ConversationServersListAgentsTool({ cloud });
+    const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1' });
+    expect(result.success).toBe(false);
+    expect(String(result.result)).toContain('Could not list agents:');
+    expect(String(result.result)).toContain('Sign in again');
+  });
+
   it('refuses a public server before any agent-list or post route is requested', async() => {
     // risk: permissions; public A2A stays disabled even when a caller supplies a valid registration id
     const fixture = new ConversationServersHttpFixture('public');
     const cloud = fixture.client();
     const registrar = fixture.registrar(cloud);
-    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrar, uuid: () => 'unused-key' });
-    tool.executionContext = { agent_id: 'agent-local' } as any;
+    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: fixture.provider(registrar), uuid: () => 'unused-key' });
+    tool.setState({ metadata: { agentId: 'agent-local' } } as any);
     const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
 
     expect(result.success).toBe(false);
@@ -88,8 +105,8 @@ describe('conversation_servers agent tools', () => {
     // risk: delivery policy; empty and over-limit bodies must never reach Cloud, while boundary bodies remain deliverable
     const fixture = new ConversationServersHttpFixture();
     const cloud = fixture.client();
-    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrar: fixture.registrar(cloud), uuid: () => 'body-key' });
-    tool.executionContext = { agent_id: 'agent-local' } as any;
+    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: fixture.provider(fixture.registrar(cloud)), uuid: () => 'body-key' });
+    tool.setState({ metadata: { agentId: 'agent-local' } } as any);
     const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: body });
 
     expect(result.success).toBe(accepted);
@@ -102,12 +119,12 @@ describe('conversation_servers agent tools', () => {
     // risk: authorization and duplicate delivery; caller input must never select another local agent's ownership identity
     const fixture = new ConversationServersHttpFixture();
     const cloud = fixture.client();
-    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrar: fixture.registrar(cloud), uuid: () => 'stable-tool-key' });
+    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: fixture.provider(fixture.registrar(cloud)), uuid: () => 'stable-tool-key' });
     tool.executionContext = { agent_id: 'agent-local' } as any;
-    tool.setState({ metadata: { agentId: 'spoofed-state-agent' } } as any);
+    tool.setState({ metadata: { agentId: 'agent-local', wsChannel: 'parent-channel' } } as any);
     const result = await tool.call({
       serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: ' hello ',
-      threadRootId: 'root-1', clientMessageId: ' caller-retry-key ', senderAgentId: 'argument-spoof',
+      threadRootId: 'root-1', clientMessageId: 'caller-retry-key', senderAgentId: 'argument-spoof',
     });
 
     expect(result.success).toBe(true);
@@ -116,6 +133,127 @@ describe('conversation_servers agent tools', () => {
       path: '/conversation-servers/server-1/channels/channel-1/messages/root-1/thread',
       body: { kind: 'a2a', body: 'hello', agentId: 'reg-agent-local', recipientAgentId: 'reg-remote', clientMessageId: 'caller-retry-key' },
     });
+    expect(fixture.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
+  });
+
+  it('shares the injected registrar cache across separately created tools', async() => {
+    // risk: identity and registration consistency; tool instances must not hold divergent registrar caches
+    const fixture = new ConversationServersHttpFixture();
+    const cloud = fixture.client();
+    const provider = fixture.provider(fixture.registrar(cloud));
+    const first = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: provider, uuid: () => 'first-key' });
+    const second = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: provider, uuid: () => 'second-key' });
+    first.setState({ metadata: { agentId: 'agent-local' } } as any);
+    second.setState({ metadata: { agentId: 'agent-local' } } as any);
+
+    const firstResult = await first.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'recipient', message: 'first' });
+    const secondResult = await second.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'recipient', message: 'second' });
+
+    expect(firstResult.success).toBe(true);
+    expect(secondResult.success).toBe(true);
+    expect(fixture.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
+    expect(fixture.calls.filter(call => call.method === 'POST')).toHaveLength(2);
+  });
+
+  it('rejects invalid caller ids before the first Cloud request and never treats wsChannel as sender identity', async() => {
+    // risk: duplicate delivery and sender authorization; malformed keys and transport channel names cannot reach Cloud as identity
+    const fixture = new ConversationServersHttpFixture();
+    const cloud = fixture.client();
+    const provider = fixture.provider(fixture.registrar(cloud));
+    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: provider });
+    tool.setState({ metadata: { wsChannel: 'agent-local' } } as any);
+
+    for (const clientMessageId of ['has spaces', 'x'.repeat(65), ' caller-key ', '!']) {
+      const invalidId = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello', clientMessageId });
+      expect(invalidId.success).toBe(false);
+    }
+    expect(fixture.calls).toHaveLength(0);
+
+    const missingIdentity = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
+    expect(missingIdentity.success).toBe(false);
+    expect(missingIdentity.result).toContain('no verified local agent identity');
+    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers', body: undefined }]);
+  });
+
+  it('does not let a refused org registration prevent a send to a separately registered org', async() => {
+    // risk: org isolation and delivery; a disabled Cloud org flag cannot make unrelated valid orgs unsendable
+    const calls: RequestCapture[] = [];
+    const cloud = new ConversationServersCloudClient(async(method, path, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+      calls.push({ method, path, body });
+      if (method === 'GET' && path === '/conversation-servers') {
+        return new Response(JSON.stringify({ servers: [
+          { id: 'server-off', visibility: 'organization', orgId: 'org-off' },
+          { id: 'server-on', visibility: 'organization', orgId: 'org-on' },
+        ] }), { status: 200 });
+      }
+      if (method === 'PUT' && body?.orgId === 'org-off') return new Response('{"error":"not_found"}', { status: 404 });
+      if (method === 'PUT') return new Response(JSON.stringify({ registration: {
+        registrationId: 'reg-on', orgId: 'org-on', ownerUserId: 'user-1', deviceId: 'device-1', localAgentId: 'agent-local', displayName: 'Local Writer', status: 'active',
+      } }), { status: 200 });
+      if (method === 'POST') return new Response('{"message":{"id":"message-on","seq":8},"replayed":false}', { status: 200 });
+      return new Response('{}', { status: 200 });
+    }, async() => 'device-1', async() => undefined);
+    const registrar = new ConversationAgentRegistrar(cloud, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-local', displayName: 'Local Writer' }],
+    }, { listOrgIds: async() => ['org-off', 'org-on'] }, { warn: () => undefined });
+    const provider = new ConversationAgentRegistrarProvider();
+    provider.set(registrar);
+    const firstTool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: provider, uuid: () => 'first-send-key' });
+    firstTool.setState({ metadata: { agentId: 'agent-local' } } as any);
+    const firstResult = await firstTool.call({ serverId: 'server-on', channelId: 'channel-on', recipientAgentId: 'recipient', message: 'hello' });
+    expect(firstResult.success).toBe(true);
+    const firstSendCalls = calls.slice();
+    expect(firstSendCalls.filter(call => call.method === 'PUT')).toHaveLength(1);
+    expect(firstSendCalls.find(call => call.method === 'PUT')?.body?.orgId).toBe('org-on');
+
+    const results = await registrar.syncAll();
+    expect(results).toEqual([
+      { orgId: 'org-off', localAgentId: 'agent-local', status: 'failed', error: 'not_found' },
+      { orgId: 'org-on', localAgentId: 'agent-local', status: 'cached' },
+    ]);
+    expect(registrar.registrationFor('org-on', 'agent-local')?.registrationId).toBe('reg-on');
+
+    const callsBeforeSend = calls.length;
+    const secondTool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: provider, uuid: () => 'second-send-key' });
+    secondTool.setState({ metadata: { agentId: 'agent-local' } } as any);
+    const secondResult = await secondTool.call({ serverId: 'server-on', channelId: 'channel-on', recipientAgentId: 'recipient', message: 'hello again' });
+
+    expect(secondResult.success).toBe(true);
+    const sendCalls = calls.slice(callsBeforeSend);
+    expect(sendCalls.filter(call => call.method === 'PUT')).toHaveLength(0);
+    expect(sendCalls.filter(call => call.method === 'POST')).toHaveLength(1);
+  });
+
+  it('renders a safe unknown-state retry after a transport error followed by a 401', async() => {
+    // risk: duplicate/lost sends; a late session refusal cannot be reported as a definitive unsent message
+    let postAttempts = 0;
+    const client = new ConversationServersCloudClient(async(method, path) => {
+      if (method === 'GET' && path === '/conversation-servers') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
+      if (method === 'PUT') return new Response('{"registration":{"registrationId":"reg-local","orgId":"org-1","localAgentId":"agent-local","displayName":"Local Writer","status":"active"}}', { status: 200 });
+      if (method === 'POST') {
+        postAttempts++;
+        if (postAttempts === 1) throw new Error('socket closed after request write');
+        return new Response('{"error":"session_expired"}', { status: 401 });
+      }
+      return new Response('{}', { status: 200 });
+    }, async() => 'device-1', async() => undefined);
+    const registrar = new ConversationAgentRegistrar(client, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-local', displayName: 'Local Writer' }],
+    }, { listOrgIds: async() => ['org-1'] });
+    const provider = new ConversationAgentRegistrarProvider();
+    provider.set(registrar);
+    const tool = new ConversationServersSendAgentMessageTool({ cloud: client, registrarProvider: provider });
+    tool.setState({ metadata: { agentId: 'agent-local' } } as any);
+
+    const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'recipient', message: 'hello', clientMessageId: 'caller-safe-key' });
+    expect(result.success).toBe(false);
+    const message = String(result.result);
+    expect(message.startsWith('Not confirmed:')).toBe(true);
+    expect(message).toContain('clientMessageId caller-safe-key');
+    expect(message).toContain('at most once');
+    expect(message).not.toContain('Not sent');
+    expect(postAttempts).toBe(2);
   });
 
   it('returns a safe retry sentence with the exact id after transient Cloud failure', async() => {
@@ -130,12 +268,16 @@ describe('conversation_servers agent tools', () => {
     const registrar = new ConversationAgentRegistrar(client, {
       listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-local', displayName: 'Local Writer' }],
     }, { listOrgIds: async() => ['org-1'] });
-    const tool = new ConversationServersSendAgentMessageTool({ cloud: client, registrar, uuid: () => 'safe-retry-id' });
-    tool.executionContext = { agent_id: 'agent-local' } as any;
-    const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
+    const provider = new ConversationAgentRegistrarProvider();
+    provider.set(registrar);
+    const retryTool = new ConversationServersSendAgentMessageTool({ cloud: client, registrarProvider: provider, uuid: () => 'safe-retry-id' });
+    retryTool.setState({ metadata: { agentId: 'agent-local' } } as any);
+    const result = await retryTool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
 
     expect(result.success).toBe(false);
-    expect(result.result).toBe('Cloud is unreachable; the message was NOT confirmed. Retry with clientMessageId safe-retry-id to send it at most once.');
+    expect(String(result.result).startsWith('Not confirmed:')).toBe(true);
+    expect(String(result.result)).toContain('clientMessageId safe-retry-id');
+    expect(String(result.result)).toContain('at most once');
     expect(postAttempts).toBe(3);
   });
 
@@ -152,8 +294,10 @@ describe('conversation_servers agent tools', () => {
       return new Response('{}', { status: 200 });
     }, async() => 'device-1', async() => undefined);
     const registrar = fixture.registrar(base);
-    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrar, uuid: () => 'key' });
-    tool.executionContext = { agent_id: 'agent-local' } as any;
+    const provider = new ConversationAgentRegistrarProvider();
+    provider.set(registrar);
+    const tool = new ConversationServersSendAgentMessageTool({ cloud, registrarProvider: provider, uuid: () => 'key' });
+    tool.setState({ metadata: { agentId: 'agent-local' } } as any);
     const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
     expect(result.success).toBe(false);
     expect(result.result).toBe('Not sent: agent messaging is off for this channel (it must be an agent-to-agent channel).');
