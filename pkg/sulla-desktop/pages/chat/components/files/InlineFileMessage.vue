@@ -6,9 +6,32 @@
 -->
 <template>
   <InlineFileCard :file="file" :pdf-document-loader="pdfDocumentLoader" @open-in-tab="openInTab" @show-in-files="showInFiles" @download="download">
+    <template #actions>
+      <button
+        v-if="textKind === 'markdown' && textPreviewComponent?.canEditMarkdown && !textPreviewComponent.isEditing"
+        class="file-action"
+        type="button"
+        aria-label="Edit Markdown"
+        title="Edit"
+        @click="textPreviewComponent.beginEdit()"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13l.6-2.6 7-7 2 2-7 7zM9.5 4.5l2 2" /></svg><span>Edit</span>
+      </button>
+      <button
+        v-if="textKind === 'code' && textPreviewComponent"
+        class="file-action"
+        type="button"
+        :aria-label="textPreviewComponent.copyLabel"
+        :title="textPreviewComponent.copyLabel"
+        @click="textPreviewComponent.copyCode()"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" /><path d="M10.5 3.5v-1h-8v8h1" /></svg><span>{{ textPreviewComponent.copyLabel }}</span>
+      </button>
+    </template>
     <template #preview="{ file: previewFile }">
       <InlineTextPreview
         v-if="textKind"
+        ref="textPreviewComponent"
         :kind="textKind"
         :content="String(previewFile.preview?.kind === 'custom' ? content : '')"
         :file-name="previewFile.name"
@@ -54,6 +77,7 @@ const openFileAction = new ChatFileOpenAction(new FilesOpenDestinationRouter(), 
 });
 const requestId = crypto.randomUUID();
 const pdfDocumentLoader = ref<InlinePdfDocumentLoader>();
+const textPreviewComponent = ref<InstanceType<typeof InlineTextPreview> | null>(null);
 const file = ref<InlineFileCardViewModel>({ fileId: props.reference.fileId, name: 'File', path: '', status: 'loading' });
 const content = ref('');
 const versionId = ref('');
@@ -159,3 +183,16 @@ onBeforeUnmount(() => {
   void ipcRenderer.invoke('sulla-files:preview-read-cancel', { requestId }).catch(() => undefined);
 });
 </script>
+
+<style scoped>
+.file-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; }
+.file-action:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.file-action:disabled { color: var(--text-muted); cursor: default; opacity: .5; }
+.file-action:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.file-action[aria-pressed='true'] { background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface)); color: var(--primary-color-text-override, var(--accent-primary)); }
+.file-action svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+@container (max-width: 600px) {
+  .file-action span { display: none; }
+  .file-action { width: 28px; padding: 0; }
+}
+</style>

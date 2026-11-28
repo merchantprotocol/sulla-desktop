@@ -98,6 +98,7 @@
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10" /></svg><span>Download</span>
           </button>
         </template>
+        <slot name="actions" :file="file" />
         <button
           v-if="canOpenInTab"
           class="file-action"
