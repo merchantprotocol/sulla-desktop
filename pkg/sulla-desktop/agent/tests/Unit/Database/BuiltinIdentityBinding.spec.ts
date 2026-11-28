@@ -2,14 +2,17 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 
-import { BuiltinAgentHasher } from '@pkg/agent/builtinAgents';
+import { BuiltinAgentHasher, getBuiltinAgentSpecs, renderBuiltinAgent } from '@pkg/agent/builtinAgents';
+import { decideBuiltinSeedAction } from '@pkg/agent/builtinAgents/seedBuiltinAgents';
 import { down, up } from '@pkg/agent/database/migrations/0174_builtin_agent_identities';
 import { rowToDefinition } from '@pkg/agent/database/models/AgentDefinitionModel';
 import { captureWorkerRoute } from '@pkg/agent/languagemodels/workerModelBindings';
 
 import type { PoolClient } from 'pg';
+import type { BuiltinAgentSpec, BuiltinManagedContent } from '@pkg/agent/builtinAgents';
 
 let db: PGlite;
+let seedFixture: BuiltinIdentitySeedFixture;
 const owned = { agentId: 'stable', revision: 7, editToken: 'edit', candidates: [{ provider: 'codex', model: 'example' }], connections: { codex: 'approved' } };
 const other = { ...owned, agentId: 'other' };
 const inheritance = { agentId: 'stable', revision: 2 };
@@ -17,18 +20,24 @@ const inheritance = { agentId: 'stable', revision: 2 };
 beforeAll(async() => {
   db = new PGlite();
   await db.exec(`
-    CREATE TABLE agent_definitions(id text PRIMARY KEY, slug text UNIQUE, name text, is_builtin boolean, can_call text[], builtin_hash text);
+    CREATE TABLE agent_definitions(
+      id text PRIMARY KEY, slug text UNIQUE, name text, is_builtin boolean, can_call text[], builtin_hash text,
+      description text DEFAULT '', system_prompt text DEFAULT '', prompt_content text DEFAULT '', soul_content text DEFAULT '', goals_content text DEFAULT '',
+      prompt_files jsonb DEFAULT '{}', allowed_tools text[] DEFAULT '{}', skill_refs text[] DEFAULT '{}', routine_refs text[] DEFAULT '{}', config jsonb DEFAULT '{}',
+      when_to_call text DEFAULT '', when_not_to_call text DEFAULT '', send text DEFAULT '', returns text DEFAULT '', cost_tier text, agent_awareness boolean DEFAULT true
+    );
     CREATE TABLE agent_builtin_seed_ledger(slug text PRIMARY KEY, first_seen_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE sulla_settings(property text PRIMARY KEY, value text);
     CREATE TABLE sulla_migrations(name text PRIMARY KEY);
   `);
+  seedFixture = new BuiltinIdentitySeedFixture(db);
 });
 afterAll(async() => db?.close());
 beforeEach(async() => {
   await db.exec(`
     DROP TABLE IF EXISTS agent_builtin_identity_0174_provenance;
     TRUNCATE agent_definitions, agent_builtin_seed_ledger, sulla_settings, sulla_migrations;
-    INSERT INTO agent_definitions VALUES ('stable','opus-worker','Opus Worker',true,'{}',null),
+    INSERT INTO agent_definitions (id,slug,name,is_builtin,can_call,builtin_hash) VALUES ('stable','opus-worker','Opus Worker',true,'{}',null),
       ('other','custom','Custom',false,'{opus-worker,haiku-worker}',null), ('movable','haiku-worker','Haiku Worker',true,'{}',null);
     INSERT INTO agent_builtin_seed_ledger VALUES ('sonnet-worker');
     INSERT INTO sulla_settings VALUES ('defaultAgentId','opus-worker'),
@@ -44,6 +53,59 @@ const migrate = () => db.transaction(async tx => {
 });
 const rollback = () => db.transaction(tx => down(tx as unknown as PoolClient));
 const setMaps = (maps: object) => db.query("INSERT INTO sulla_settings VALUES ('modelRouting',$1)", [JSON.stringify(maps)]);
+
+class BuiltinIdentitySeedFixture {
+  constructor(private readonly client: PGlite) {}
+
+  async migrateAndApplyCurrentSeed(): Promise<{ previous: BuiltinManagedContent; current: BuiltinManagedContent }> {
+    await this.client.query("INSERT INTO sulla_settings VALUES ('modelRouting',$1)", [JSON.stringify({})]);
+    const currentSpec = this.shippedAdvisor();
+    const previous = renderBuiltinAgent(this.pre2939Advisor(currentSpec));
+    const current = renderBuiltinAgent(currentSpec);
+    await this.writeManagedContent('stable', 'opus-worker', previous, BuiltinAgentHasher.hashManagedContent(previous));
+    await this.client.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('opus-worker') ON CONFLICT (slug) DO NOTHING");
+    await this.client.transaction(async tx => {
+      await up(tx as unknown as PoolClient);
+      await tx.query("INSERT INTO sulla_migrations VALUES ('0174_builtin_agent_identities') ON CONFLICT (name) DO NOTHING");
+    });
+
+    const migrated = rowToDefinition((await this.client.query('SELECT * FROM agent_definitions WHERE id=$1', ['stable'])).rows[0]);
+    expect(decideBuiltinSeedAction(current, migrated, true).kind).toBe('refresh');
+    await this.writeManagedContent('stable', 'advisor', current, BuiltinAgentHasher.hashManagedContent(current));
+    const seeded = rowToDefinition((await this.client.query('SELECT * FROM agent_definitions WHERE id=$1', ['stable'])).rows[0]);
+    expect(seeded.builtin_hash).not.toBe(migrated.builtin_hash);
+    expect(BuiltinAgentHasher.hashManagedContent(seeded)).toBe(seeded.builtin_hash);
+    return { previous, current };
+  }
+
+  private shippedAdvisor(): BuiltinAgentSpec {
+    const spec = getBuiltinAgentSpecs().find(agent => agent.slug === 'advisor');
+    if (!spec) throw new Error('Expected the shipped advisor agent spec.');
+    return spec;
+  }
+
+  private pre2939Advisor(spec: BuiltinAgentSpec): BuiltinAgentSpec {
+    const description = 'High-capability Claude worker for complex reasoning, deep analysis, multi-step research, architecture, and hard debugging.';
+    return {
+      ...spec,
+      slug: 'opus-worker',
+      name: 'Opus Worker',
+      description,
+      prompt: 'You are the **Opus Worker** — a high-capability Claude agent running in your Preferences model slot spawned by the primary Sulla agent.',
+      config: { ...spec.config, name: 'Opus Worker', description },
+    };
+  }
+
+  private async writeManagedContent(id: string, slug: string, content: BuiltinManagedContent, builtinHash: string): Promise<void> {
+    await this.client.query(`UPDATE agent_definitions SET
+      slug=$2, name=$3, is_builtin=true, description=$4, system_prompt=$5, prompt_content=$6, soul_content=$7, goals_content=$8,
+      prompt_files=$9::jsonb, allowed_tools=$10::text[], skill_refs=$11::text[], routine_refs=$12::text[], config=$13::jsonb,
+      when_to_call=$14, when_not_to_call=$15, send=$16, returns=$17, cost_tier=$18, can_call=$19::text[], agent_awareness=$20, builtin_hash=$21
+      WHERE id=$1`, [id, slug, content.name, content.description, content.system_prompt, content.prompt_content, content.soul_content, content.goals_content,
+      JSON.stringify(content.prompt_files), content.allowed_tools, content.skill_refs, content.routine_refs, JSON.stringify(content.config), content.when_to_call,
+      content.when_not_to_call, content.send, content.returns, content.cost_tier, content.can_call, content.agent_awareness, builtinHash]);
+  }
+}
 async function snapshot() {
   const defs = (await db.query<{ id: string; slug: string; name: string; can_call: string[]; builtin_hash: string | null }>(
     'SELECT id,slug,name,can_call,builtin_hash FROM agent_definitions ORDER BY id')).rows;
@@ -135,6 +197,41 @@ it('restores 0174 identities, bindings, settings, and only its copied seed marke
   expect(await snapshot()).toEqual(restored);
 });
 
+// risk: data integrity
+it('rolls back after the normal boot seeder refreshes a renamed builtin and leaves a coherent old-slug hash', async() => {
+  const { previous, current } = await seedFixture.migrateAndApplyCurrentSeed();
+
+  await rollback();
+
+  const restored = rowToDefinition((await db.query('SELECT * FROM agent_definitions WHERE id=$1', ['stable'])).rows[0]);
+  expect(restored).toMatchObject({ slug: 'opus-worker', name: previous.name, is_builtin: true });
+  expect(restored.description).toBe(current.description);
+  expect(restored.prompt_content).toBe(current.prompt_content);
+  expect(restored.builtin_hash).toBe(BuiltinAgentHasher.hashManagedContent(restored));
+  // A downgraded bundle that still ships the old slug can refresh the preserved managed content.
+  expect(decideBuiltinSeedAction(previous, restored, true).kind).toBe('refresh');
+});
+
+// risk: user data loss
+it('still refuses rollback when a user edits a migration-owned builtin identity after the seed refresh', async() => {
+  await seedFixture.migrateAndApplyCurrentSeed();
+  await db.query("UPDATE agent_definitions SET name = 'My Advisor' WHERE id = 'stable'");
+  const beforeRollback = await snapshot();
+
+  await expect(rollback()).rejects.toThrow('0174 rollback conflict: definition stable changed after the migration.');
+  expect(await snapshot()).toEqual(beforeRollback);
+});
+
+// risk: user data loss
+it('still refuses rollback when a user edits managed prompt content after the seed refresh', async() => {
+  await seedFixture.migrateAndApplyCurrentSeed();
+  await db.query("UPDATE agent_definitions SET prompt_content = prompt_content || E'\\nUser edit' WHERE id = 'stable'");
+  const beforeRollback = await snapshot();
+
+  await expect(rollback()).rejects.toThrow('0174 rollback conflict: definition stable changed after the migration.');
+  expect(await snapshot()).toEqual(beforeRollback);
+});
+
 it('replaces an orphaned destination owner only with the renamed definition’s complete pin', async() => {
   // risk: a stale owner id can block a built-in migration or donate its dormant pin to the wrong definition.
   await setMaps({ workerBindings: { 'opus-worker': owned, advisor: { agentId: 'deleted' } }, workerInheritance: { 'opus-worker': other } });
@@ -148,7 +245,7 @@ it('replaces an orphaned destination owner only with the renamed definition’s 
 // risk: user data loss
 it('preserves existing destination rows/markers and rolls back only changes 0174 owns', async() => {
   await setMaps({});
-  await db.query("INSERT INTO agent_definitions VALUES ('destination','advisor','Custom Advisor',false,'{opus-worker}',null)");
+  await db.query("INSERT INTO agent_definitions (id,slug,name,is_builtin,can_call,builtin_hash) VALUES ('destination','advisor','Custom Advisor',false,'{opus-worker}',null)");
   await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('opus-worker'), ('advisor')");
   const before = await snapshot();
 
@@ -186,7 +283,7 @@ it('does not resurrect a built-in deleted after migration and retains its legacy
 it('fails closed atomically when the legacy rollback slug is claimed after migration', async() => {
   await setMaps({ workerBindings: { 'opus-worker': owned } });
   await migrate();
-  await db.query("INSERT INTO agent_definitions VALUES ('new-owner','opus-worker','New Owner',false,'{}',null)");
+  await db.query("INSERT INTO agent_definitions (id,slug,name,is_builtin,can_call,builtin_hash) VALUES ('new-owner','opus-worker','New Owner',false,'{}',null)");
   const beforeRollback = await snapshot();
 
   await expect(rollback()).rejects.toThrow('0174 rollback conflict: opus-worker is now owned by another definition.');
@@ -244,7 +341,7 @@ it('refuses legacy 0174 installs with no ownership record instead of guessing', 
 it('keeps user-owned definitions and tombstones created after 0174', async() => {
   await setMaps({});
   await migrate();
-  await db.query("INSERT INTO agent_definitions VALUES ('late-owner','late-custom','Late Custom',false,'{}',null)");
+  await db.query("INSERT INTO agent_definitions (id,slug,name,is_builtin,can_call,builtin_hash) VALUES ('late-owner','late-custom','Late Custom',false,'{}',null)");
   await db.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('advisor')");
 
   await rollback();
