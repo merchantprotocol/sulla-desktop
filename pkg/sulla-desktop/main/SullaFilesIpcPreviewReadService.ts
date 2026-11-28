@@ -40,7 +40,8 @@ export interface SullaFilesPreviewReadCaps {
 }
 
 type SullaFilesPreviewClassification =
-  | { kind:'audio' | 'video' }
+  | { kind:'audio' }
+  | { kind:'video' }
   | { kind:Exclude<SullaFilesPreviewKind, 'audio' | 'video'>; maxBytes:number };
 
 const DEFAULT_PREVIEW_CAPS:SullaFilesPreviewReadCaps = {
