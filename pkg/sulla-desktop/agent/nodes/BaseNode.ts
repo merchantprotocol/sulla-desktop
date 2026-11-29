@@ -1895,9 +1895,28 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       this.wsChatMessage(state, '', 'assistant', 'file_patch', { filePatch: info });
     };
 
-    // Provider-CLI tool calls (Claude Code, Codex) bypass ToolExecutor: forward their full call and result events.
-    const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String((state.metadata as any).runId ?? state.metadata.threadId ?? this.name),
-      this.emitToolCallEvent.bind(this, state), this.emitToolResultEvent.bind(this, state),
+    // One recorder owns safe IDs, labels and timestamps for provider and native tools in this run.
+    const { ToolStepRecorder } = require('../services/ToolStepRecorder') as typeof import('../services/ToolStepRecorder');
+    const metadata = state.metadata as any;
+    const turnTiming = (state as any).__turnTiming ?? metadata.turnTiming;
+    const providerId = String(provider.getProviderId?.() ?? '').toLowerCase();
+    const stepProvider = providerId.includes('codex') ? 'codex' : providerId.includes('claude') ? 'claude' : 'api';
+    metadata.toolStepProvider = stepProvider;
+    const stepRunId = typeof turnTiming?.runId === 'string' ? turnTiming.runId
+      : typeof metadata.runId === 'string' ? metadata.runId : require('node:crypto').randomUUID();
+    let toolStepRecorder = metadata.toolStepRecorder;
+    if (!(toolStepRecorder instanceof ToolStepRecorder && toolStepRecorder.runId === stepRunId && toolStepRecorder.provider === stepProvider)) {
+      toolStepRecorder = new ToolStepRecorder({
+        runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing: turnTiming,
+        signal: metadata.options?.abort?.signal,
+      });
+      metadata.toolStepRecorder = toolStepRecorder;
+    }
+
+    // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
+    const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),
+      (toolRunId, toolName, input, kind) => this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, input, kind),
+      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result),
       (name, input, result, toolCallId) => this.logConversationToolCall(state, name, input, result, toolCallId), (message, error) => console.warn(`[${ this.name }] ${ message }`, error)));
     const onContextCompaction = (event: { provider: string; at: number; source: string }): void => {
       const meta = state.metadata as any;
@@ -1911,7 +1930,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // keep the dead-run reaper and No-progress alerts from calling it silent.
     const toolActivity = new TurnToolActivity(state.metadata);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
-    const onLiveness = (): void => {
+    const onLiveness = (event?: { type?: string; spanId?: string }): void => {
+      if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);
+      else if (event?.spanId && event.type === 'reasoning_end') toolStepRecorder.finishReasoningSpan(event.spanId);
       state.metadata.lastActivityMs = Date.now();
       RunActivity.touch(state.metadata);
     };

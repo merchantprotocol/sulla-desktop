@@ -48,7 +48,11 @@ export class OrgConversationsIpcController implements IpcController {
 
   register(): void {
     this.ipc.handle('conversation-servers:list', (_event, orgId?: string) => this.servers.list(orgId));
-    this.ipc.handle('conversation-servers:create', (_event, input: CreateConversationServerInput) => this.servers.create(input));
+    this.ipc.handle('conversation-servers:create', async(_event, input: CreateConversationServerInput) => {
+      const created = await this.servers.create(input);
+      void import('./cloud/liveEventsClient').then(({ conversationServersLiveEventBridge }) => conversationServersLiveEventBridge.notifyServersChanged()).catch(() => undefined);
+      return created;
+    });
     this.ipc.handle('conversation-servers:create-channel', (_event, input: ConversationChannelCreateInput) => this.channelAdmin.createChannel(input));
     this.ipc.handle('conversation-servers:channels', (_event, serverId: string) => this.servers.channels(serverId));
     this.ipc.handle('conversation-servers:members', (_event, serverId: string) => this.servers.members(serverId));

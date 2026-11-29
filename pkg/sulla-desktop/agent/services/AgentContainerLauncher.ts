@@ -2051,6 +2051,20 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           },
         }).catch(() => {});
       };
+      const { ToolStepRecorder } = require('./ToolStepRecorder') as typeof import('./ToolStepRecorder');
+      const metadata = run.state.metadata as any;
+      const timing = (run.state as any).__turnTiming ?? metadata.turnTiming;
+      const providerName = String(run.provider ?? '').toLowerCase();
+      const stepProvider = providerName.includes('codex') ? 'codex' : providerName.includes('claude') ? 'claude' : 'api';
+      const stepRunId = typeof timing?.runId === 'string' ? timing.runId : typeof metadata.runId === 'string' ? metadata.runId : crypto.randomUUID();
+      // A container subprocess owns its provider stream and lifetime. Keep a
+      // local recorder even if the parent turn has one: closing this process
+      // must not fail the parent's still-running native tool call.
+      const activeStepRecorder = new ToolStepRecorder({
+        runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing, signal: run.signal,
+      });
+      const startedClaudeToolIds = new Set<string>();
+      proc.once('close', () => { void activeStepRecorder.closeOpenSteps() });
       const flushStream = (force = false) => {
         const now = Date.now();
         if (!force && now - lastStreamFlush < 50) return;
@@ -2081,8 +2095,9 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         if ((event.type === 'item.started' || event.type === 'item.completed') && event.item) {
           const item = event.item;
           const kind = item.item_type ?? item.type;
+          const isTool = ['command_execution', 'mcp_tool_call', 'file_change', 'web_search'].includes(kind);
           // Codex: a command or tool call is in flight from started to completed.
-          if (typeof item.id === 'string' && ['command_execution', 'mcp_tool_call', 'file_change', 'web_search'].includes(kind)) {
+          if (typeof item.id === 'string' && isTool) {
             if (event.type === 'item.started') runTools.started(run.state.metadata, item.id, kind === 'command_execution' ? 'a command' : String(item.tool ?? kind));
             else runTools.finished(run.state.metadata, item.id);
           }
@@ -2095,6 +2110,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
             else if (kind === 'mcp_tool_call') activity(`Using ${ item.tool ?? 'a tool' }`);
             else if (kind === 'web_search') activity(`Searching web${ item.query ? `: ${ String(item.query).slice(0, 100) }` : '' }`);
           }
+          if (kind === 'reasoning') void activeStepRecorder.recordCodexItem(event.type, item);
+          if (typeof item.id === 'string' && isTool) void activeStepRecorder.recordCodexItem(event.type, item);
         }
         const nested = event.event;
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'text_delta' && typeof nested.delta.text === 'string') {
@@ -2104,15 +2121,37 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'thinking_delta' && typeof nested.delta.thinking === 'string') {
           activity(`💭 ${ nested.delta.thinking.replace(/\s+/g, ' ').trim().slice(0, 220) }`);
         }
+        if (nested?.type === 'content_block_start' && nested.content_block?.type === 'thinking') {
+          activeStepRecorder.startReasoningSpan(`claude-${ String(nested.index ?? 'thinking') }`);
+        }
+        if (nested?.type === 'content_block_stop' && nested.content_block?.type === 'thinking') {
+          activeStepRecorder.finishReasoningSpan(`claude-${ String(nested.index ?? 'thinking') }`);
+        }
         if (nested?.type === 'message_stop') closeStreamingSegment();
         if (nested?.type === 'content_block_start' && nested.content_block?.type === 'tool_use') {
           activity(`Using ${ nested.content_block.name ?? 'a tool' }`);
           // Claude Code: in flight until its tool_result comes back in a user message.
           if (typeof nested.content_block.id === 'string') runTools.started(run.state.metadata, nested.content_block.id, nested.content_block.name === 'Bash' ? 'a command' : String(nested.content_block.name ?? 'a tool'));
         }
+        if (nested?.type === 'content_block_stop' && nested.content_block?.type === 'tool_use' &&
+          typeof nested.content_block.id === 'string' && !startedClaudeToolIds.has(nested.content_block.id)) {
+          const { id, name, input } = nested.content_block;
+          const toolName = String(name ?? 'tool');
+          startedClaudeToolIds.add(id);
+          void activeStepRecorder.recordClaudeToolStart(id, toolName, input);
+        }
+        if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+          for (const block of event.message.content) {
+            if (block?.type !== 'tool_use' || typeof block.id !== 'string' || startedClaudeToolIds.has(block.id)) continue;
+            const name = String(block.name ?? 'tool');
+            startedClaudeToolIds.add(block.id);
+            void activeStepRecorder.recordClaudeToolStart(block.id, name, block.input);
+          }
+        }
         if (event.type === 'user' && Array.isArray(event.message?.content)) {
           for (const block of event.message.content) {
             if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') runTools.finished(run.state.metadata, block.tool_use_id);
+            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') activeStepRecorder.recordClaudeToolResult(block.tool_use_id, block.is_error === true);
           }
         }
       };

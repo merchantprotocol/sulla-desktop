@@ -10,6 +10,7 @@
     :msg="approvalMessage"
     :decision="routedRecord"
     :blocked="routeBusy"
+    :state-label="heldByAgent ? 'Waiting on agent' : undefined"
     :decide="decide"
     show-decide-link
   />
@@ -18,6 +19,7 @@
     :msg="questionMessage"
     :decision="routedRecord"
     :blocked="routeBusy"
+    :state-label="heldByAgent ? 'Waiting on agent' : undefined"
     :submit-answers="answerQuestion"
   />
   <div v-else class="decision-reference">
@@ -39,11 +41,12 @@ const props = defineProps<{ msg: ToolApprovalMessage | ToolQuestionMessage }>();
 const store = ChatDecisions.useChatDecisions();
 const decisionId = computed(() => props.msg.kind === 'tool_question' ? props.msg.questionId : props.msg.approvalId);
 const routedRecord = computed(() => store.decisions.value.find(item => item.id === decisionId.value && item.route));
-const active = computed(() => !!routedRecord.value && DecisionAttention.active(routedRecord.value, store.now.value));
+const active = computed(() => !!routedRecord.value && DecisionAttention.humanActionable(routedRecord.value, store.now.value));
+const heldByAgent = computed(() => !!routedRecord.value && DecisionAttention.heldByAgent(routedRecord.value, store.now.value));
 const routeBusy = computed(() => !!routedRecord.value && store.busy(routedRecord.value.id));
 const label = computed(() => {
   const record = store.decisions.value.find(item => item.id === decisionId.value);
-  return record ? `${DecisionAttention.label(record, store.now.value)} · For You` : 'Request saved in For You';
+  return record ? `${DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value)} · For You` : 'Request saved in For You';
 });
 const approvalMessage = computed(() => {
   if (props.msg.kind !== 'tool_approval') return undefined;
