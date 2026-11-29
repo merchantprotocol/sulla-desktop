@@ -315,6 +315,7 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:remove-reaction': (input: import('@pkg/shared/conversationChannelContract').ConversationChannelReactionRequest) => import('@pkg/shared/conversationChannelContract').ConversationChannelInteractionResult<import('@pkg/shared/conversationChannelContract').ConversationChannelReactionResult>;
   'conversation-servers:pin': (input: import('@pkg/shared/conversationChannelContract').ConversationChannelPinRequest) => import('@pkg/shared/conversationChannelContract').ConversationChannelInteractionResult<import('@pkg/shared/conversationChannelContract').ConversationChannelPinResult>;
   'conversation-servers:unpin': (input: import('@pkg/shared/conversationChannelContract').ConversationChannelPinRequest) => import('@pkg/shared/conversationChannelContract').ConversationChannelInteractionResult<import('@pkg/shared/conversationChannelContract').ConversationChannelPinResult>;
+  'conversation-servers:create-channel': (input: import('@pkg/shared/conversationChannelAdminContract').ConversationChannelCreateInput) => import('@pkg/shared/conversationChannelAdminContract').ConversationChannelCreated;
   'conversation-servers:send-message': (input: { serverId: string; channelId: string; body: string }) => Record<string, unknown>;
   'conversation-servers:read': (input: { serverId: string; channelId: string; seq: number }) => Record<string, unknown>;
   'conversation-servers:unread': (serverId: string) => Record<string, unknown>;
