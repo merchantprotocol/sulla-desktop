@@ -18,7 +18,7 @@
   <div
     class="cpane"
     :class="{ 'cpane--open': isOpen, 'cpane--full': isOpen && state.fullWidth }"
-    :style="{ '--cpane-split': state.ratio + '%' }"
+    :style="{ '--cpane-split': paneServices.split.cssBasis(state.ratio, lead) }"
   >
     <div ref="body" class="cpane-body">
       <div class="cpane-chat"><slot name="chat" /></div>
@@ -26,6 +26,7 @@
         v-if="isOpen && !state.fullWidth"
         :ratio="state.ratio"
         :container="body"
+        :geometry="paneServices.split"
         @resize="controller?.setRatio($event)"
         @nudge="controller?.nudgeRatio($event)"
       />
@@ -77,7 +78,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, provide, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
 
 import type { ChatPaneItem, ChatPaneShowEvent } from '@pkg/shared/chatPane';
 import type { ChatPaneBodyMeta, ChatPaneIconName } from '@pkg/pages/chat/services/pane/ChatPaneBodyMeta';
@@ -108,6 +109,9 @@ const body = ref<HTMLElement | null>(null);
 const main = ref<HTMLElement | null>(null);
 const headerRef = ref<InstanceType<typeof ChatPaneHeader> | null>(null);
 const meta = reactive<{ name: string; location: string; updatedAt: string | null; icon: ChatPaneIconName; canOpenInTab: boolean; address: string }>({ name: '', location: '', updatedAt: null, icon: 'document', canOpenInTab: false, address: '' });
+// The rail-sized left offset the mockup's split includes (see ChatPaneSplitGeometry).
+const lead = ref(0);
+let leadObserver: ResizeObserver | null = null;
 let listener: ChatPaneShowListener | null = null;
 let unsubscribe: () => void = () => undefined;
 
@@ -196,7 +200,20 @@ watch(() => state.value.showCount, async() => {
   await nextTick();
   if (main.value) main.value.scrollTop = 0;
 });
+function measureLead(): void {
+  if (body.value) lead.value = paneServices.split.lead(body.value.getBoundingClientRect().left);
+}
+onMounted(() => {
+  measureLead();
+  if (typeof ResizeObserver !== 'undefined' && body.value) {
+    leadObserver = new ResizeObserver(measureLead);
+    leadObserver.observe(body.value);
+  }
+  window.addEventListener('resize', measureLead);
+});
 onBeforeUnmount(() => {
+  leadObserver?.disconnect();
+  window.removeEventListener('resize', measureLead);
   listener?.stop();
   unsubscribe();
 });

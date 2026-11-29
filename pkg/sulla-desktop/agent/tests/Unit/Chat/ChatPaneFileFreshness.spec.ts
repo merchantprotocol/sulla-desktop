@@ -41,6 +41,20 @@ class FakeFilesIpc {
   removeListener(): void {}
 }
 
+/** Files IPC whose metadata replies are held until the test releases them (a slow Files service). */
+class SlowFilesIpc extends FakeFilesIpc {
+  private readonly held: (() => void)[] = [];
+  override async invoke(channel: string, input: any): Promise<any> {
+    if (channel !== 'sulla-files:metadata') return super.invoke(channel, input);
+    await new Promise<void>(resolve => this.held.push(resolve));
+    return super.invoke(channel, input);
+  }
+  async releaseAll(): Promise<void> {
+    for (const resolve of this.held.splice(0)) resolve();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+}
+
 class ManualTimers implements ChatPaneTimers {
   private next = 1;
   readonly pending = new Map<number, { callback: () => void; ms: number }>();
@@ -79,6 +93,34 @@ describe('chat pane file freshness', () => {
     ipc.versions.set('file-1', 'v3');
     await timers.fire();
     expect(changes).toEqual(['v2']);
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('a restart or unmount during an in-flight metadata read never leaves a second polling loop', async() => {
+    // risk: data accuracy / background load — duplicate pollers after a slow refresh restarts the watcher
+    const ipc = new SlowFilesIpc();
+    const timers = new ManualTimers();
+    const watcher = new ChatPaneFileWatcher(ipc, timers, () => true, { intervalMs: 1000 });
+    const stale: string[] = [];
+    watcher.watch('file-1', 'v1', version => stale.push(version));
+    await timers.fire(); // first tick is now awaiting the slow metadata reply
+    expect(timers.pending.size).toBe(0);
+
+    // The pane's refresh finishes and re-enters watch() while that reply is still in flight.
+    const fresh: string[] = [];
+    watcher.watch('file-1', 'v2', version => fresh.push(version));
+    expect(timers.pending.size).toBe(1);
+    ipc.versions.set('file-1', 'v2');
+    await ipc.releaseAll();
+    expect(stale).toEqual([]);
+    expect(timers.pending.size).toBe(1);
+
+    // Unmount while the new generation's read is in flight: nothing reschedules afterwards.
+    await timers.fire();
+    watcher.stop();
+    ipc.versions.set('file-1', 'v3');
+    await ipc.releaseAll();
+    expect(fresh).toEqual([]);
     expect(timers.pending.size).toBe(0);
   });
 
