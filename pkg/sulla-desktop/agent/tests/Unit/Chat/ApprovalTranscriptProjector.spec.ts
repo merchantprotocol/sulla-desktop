@@ -125,4 +125,21 @@ describe('ApprovalTranscriptProjector', () => {
     expect(reloaded).toHaveLength(1);
     expect(reloaded[0].id).toBe(first.id);
   });
+
+  it('places rebuilt child cards in the conversation timeline, not after the latest message', () => {
+    // risk: human consent context — a request must appear next to the conversation it was raised in.
+    const question: DecisionRecord = {
+      id: 'timeline-question', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-luna-worker', kind: 'question', status: 'pending', title: 'Card test', createdAt: 200, expiresAt: Date.now() + 60_000,
+      requestedBy: { agentId: 'codex-luna-worker', label: 'Test worker' },
+      questions: [{ question: 'Do you see this?', options: [{ label: 'Yes' }] }],
+    };
+    const before = { id: 'before', kind: 'user', createdAt: 100 } as any;
+    const after = { id: 'after', kind: 'assistant', createdAt: 300 } as any;
+    const latest = { id: 'latest', kind: 'user', createdAt: 400 } as any;
+
+    const timeline = new ApprovalTranscriptProjector().project([before, after, latest], [question], 'root-thread', true);
+
+    expect(timeline.map(message => message.id)).toEqual(['before', 'decision-question-timeline-question', 'after', 'latest']);
+  });
 });
