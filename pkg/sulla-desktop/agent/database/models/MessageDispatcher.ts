@@ -799,8 +799,9 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
 
   // ── Streaming complete: close current streaming bubble so the next
-  //    streaming token starts a fresh bubble. Fired when the model
-  //    transitions from text output to thinking/tool_use.              ──
+  //    streaming token starts a fresh bubble. Producers fire it only when
+  //    visible tool work interrupts the reply, or at the end of the run;
+  //    thinking, status and provider message boundaries keep it open.  ──
   if (kind === 'streaming_complete') {
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
