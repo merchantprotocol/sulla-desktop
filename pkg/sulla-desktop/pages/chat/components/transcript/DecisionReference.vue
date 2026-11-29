@@ -41,7 +41,13 @@ const props = defineProps<{ msg: ToolApprovalMessage | ToolQuestionMessage }>();
 const store = ChatDecisions.useChatDecisions();
 const decisionId = computed(() => props.msg.kind === 'tool_question' ? props.msg.questionId : props.msg.approvalId);
 const routedRecord = computed(() => store.decisions.value.find(item => item.id === decisionId.value && item.route));
-const active = computed(() => !!routedRecord.value && DecisionAttention.humanActionable(routedRecord.value, store.now.value));
+const answerable = computed(() => {
+  const record = routedRecord.value;
+  if (!record) return false;
+  return record.kind === 'question'
+    ? DecisionAttention.acceptsHumanAnswer(record, store.now.value)
+    : DecisionAttention.humanActionable(record, store.now.value);
+});
 const heldByAgent = computed(() => !!routedRecord.value && DecisionAttention.heldByAgent(routedRecord.value, store.now.value));
 const routeBusy = computed(() => !!routedRecord.value && store.busy(routedRecord.value.id));
 const label = computed(() => {
@@ -52,7 +58,7 @@ const approvalMessage = computed(() => {
   if (props.msg.kind !== 'tool_approval') return undefined;
   const record = routedRecord.value;
   if (!record) return props.msg;
-  const decision = record.status === 'approved' || record.status === 'denied' ? record.status : active.value ? 'pending' : 'timed_out';
+  const decision = record.status === 'approved' || record.status === 'denied' ? record.status : answerable.value ? 'pending' : 'timed_out';
   return {
     ...props.msg,
     title: record.title,
@@ -71,9 +77,9 @@ const questionMessage = computed(() => {
   const answered = record.status === 'answered' || record.attention === 'answered' || !!record.answers?.length;
   return {
     ...props.msg,
-    status: active.value ? 'pending' : answered ? 'answered' : 'timed_out',
+    status: answerable.value ? 'pending' : answered ? 'answered' : 'timed_out',
     expiresAt: record.expiresAt,
-    answers: active.value ? undefined : record.answers,
+    answers: answerable.value ? undefined : record.answers,
     resolutionError: store.actionError(record.id),
   } satisfies ToolQuestionMessage;
 });

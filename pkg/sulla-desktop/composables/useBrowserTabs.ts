@@ -975,10 +975,10 @@ export function closeTabByAssetId(assetId: string): Promise<boolean> {
   });
 }
 
-export function applyTransferAdoption(adopt: (descriptor: BrowserTab) => unknown, descriptor: Record<string, unknown>, acknowledge: () => void): void {
+export function applyTransferAdoption(adopt: (descriptor: BrowserTab) => unknown, descriptor: BrowserTab, acknowledge: () => void): void {
   if (!descriptor.id) return;
   closingAfterTransfer = false;
-  adopt(descriptor as BrowserTab);
+  adopt(descriptor);
   acknowledge();
 }
 
@@ -1056,7 +1056,7 @@ const transferTabs = useBrowserTabs();
 ipcRenderer.on('tabs:release', (_event: unknown, transferId: string, tabId: string) => {
   void releaseTransferredTab(transferTabs, transferId, tabId, (id, released) => ipcRenderer.send('tabs:transfer-released', id, released));
 });
-ipcRenderer.on('tabs:adopt', (_event: unknown, transferId: string, descriptor: Record<string, unknown>, transient?: Record<string, unknown>, screenX?: number) => {
+ipcRenderer.on('tabs:adopt', (_event: unknown, transferId: string, descriptor: BrowserTab, transient?: Record<string, unknown>, screenX?: number) => {
   const tabId = String(descriptor.id || '');
   pendingTransferredTabIds.add(tabId);
   applyTransferAdoption(value => adoptTransferredTab(transferTabs, value, transient, screenX), descriptor, () => ipcRenderer.send('tabs:transfer-adopted', transferId, tabId));

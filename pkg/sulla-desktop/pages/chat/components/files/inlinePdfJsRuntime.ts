@@ -20,7 +20,8 @@ class PdfJsWorkerFactory implements InlinePdfWorkerFactory {
       type: 'module',
       name: 'sulla-inline-pdf-preview',
     });
-    try { return new pdfjs.PDFWorker({ port }); }
+    // create() is the typed entry point for a caller-owned port; a fresh port always yields a new worker.
+    try { return pdfjs.PDFWorker.create({ port }); }
     catch (error) { port.terminate(); throw error; }
   }
 }

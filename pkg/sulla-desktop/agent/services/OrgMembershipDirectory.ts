@@ -35,8 +35,10 @@ export class CloudOrgMembershipSource implements OrgMembershipSource {
   async organizations(): Promise<readonly OrgMembership[]> {
     const response = await this.requester('GET', '/cloud-dashboard/v1/organizations');
     if (!response.ok) throw new Error(`Could not list Sulla Cloud organizations (${response.status})`);
-    const body = await response.json() as { data?: { organizations?: CloudOrganizationSummary[] } };
-    return (body.data?.organizations ?? [])
+    const body = await response.json() as { data?: { organizations?: unknown } } | null;
+    const organizations = body?.data?.organizations;
+    if (!Array.isArray(organizations)) throw new Error('Could not list Sulla Cloud organizations (invalid response)');
+    return (organizations as CloudOrganizationSummary[])
       .filter(org => typeof org.id === 'string' && org.id.trim())
       .map(org => ({
         orgId: String(org.id),

@@ -17,6 +17,7 @@ import type { CloudSyncAuthority, UnlockedUserKey } from '../../../../../../serv
 import type { DomainVaultSyncCodecProvider } from '../../../../../../services/sulla-vault/src/browserEnvelope/DomainVaultSyncCodecProvider';
 import type { FilesAuditEmitter } from '../../../../../../services/sulla-vault/src/filesAudit';
 import { FilesCloudEscrowService, deriveFilesEscrowKey, transportWrap } from '../../../../../../services/sulla-vault/src/filesCloudEscrow';
+import { PostgresFilesCloudEscrowRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresFilesCloudEscrowRepository';
 import * as legacy from '../../Support/E9Legacy/filesCloudEscrow.legacy';
 import { E9Outcome } from '../../Support/E9Legacy/E9FilesKeysOutcome';
 import { E9VaultTestDatabase } from '../../Support/E9Legacy/E9FilesKeysDatabase';
@@ -139,7 +140,7 @@ class Fixture {
   readonly pinned = new PinnedRandomness();
   readonly recipient = new TransportRecipient();
   readonly legacySide = new EscrowSide((db, authority, audit, codec) => new legacy.FilesCloudEscrowService(db, authority, audit, codec));
-  readonly nextSide = new EscrowSide((db, authority, audit, codec) => new FilesCloudEscrowService(db, authority, audit, codec));
+  readonly nextSide = new EscrowSide((db, authority, audit, codec) => new FilesCloudEscrowService(authority, new PostgresFilesCloudEscrowRepository(db), audit, codec));
 
   async setup(): Promise<void> {
     await this.database.setup();

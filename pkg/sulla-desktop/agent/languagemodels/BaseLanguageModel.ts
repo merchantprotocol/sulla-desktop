@@ -88,7 +88,7 @@ export interface StreamCallbacks {
    * simply never call this. Callers that don't care can omit it.
    */
   onActivity?:  (message: string, reportingActivity?: 'status' | 'tool') => void;
-  /** Called when the provider completes one assistant message. A new callback starts a new reply segment. */
+  /** Called when the provider completes one assistant message. The reply continues in the same bubble; only tool work starts a new one. */
   onMessageBoundary?: () => void;
   /**
    * Emitted when the provider's agent loop performs a file edit/write that

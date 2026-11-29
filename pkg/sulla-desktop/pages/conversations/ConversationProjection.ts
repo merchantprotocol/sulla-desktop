@@ -45,7 +45,7 @@ export class ConversationProjection {
       const latest = rows.at(-1);
       const participantIds = [...new Set(rows.flatMap(message => [message.from.userId, ...message.to.map(address => address.userId)]))];
       const hasAgent = rows.some(message => message.kind === 'agent' || message.from.agentId || message.to.some(address => address.agentId));
-      const kind = hasAgent ? 'agent_thread' : participantIds.length > 2 ? 'group' : 'direct';
+      const kind: ConversationThreadProjection['kind'] = hasAgent ? 'agent_thread' : participantIds.length > 2 ? 'group' : 'direct';
       const remoteId = participantIds.find(id => id !== userId);
       return {
         id,

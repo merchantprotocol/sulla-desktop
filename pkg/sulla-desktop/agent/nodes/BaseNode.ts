@@ -31,9 +31,11 @@ import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { agentExecutionReadiness } from '../services/AgentExecutionReadiness';
 import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
+import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
-import { TurnToolActivity } from '../services/TurnToolActivity';
+import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
+import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import { ProviderToolTranscript, ProviderToolTranscriptSink } from './ProviderToolTranscript';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { workerModelRouting } from '../services/WorkerModelRouting';
@@ -1750,16 +1752,23 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     let suppressedDeltaCount = 0;
     let wsStreamingSendCount = 0;
     let lastWsStreamingSendAt = 0;
+    // Provider boundaries preserve one continuous reply; tool work advances its visible segment.
     const replyStreamId = randomUUID();
+    const segments = new StreamSegmentPolicy(() => randomUUID());
     const replyAttribution = this.recordedReplyAttribution(state, provider.getModel());
-    // Distinguish open segments of this reply even if a close event was missed.
-    let replySegment = 0;
+    // Keep main's stable per-provider-call id plus numbered bubble guard, while
+    // the policy determines exactly when the number advances.
+    const currentReplySegment = (): number => segments.currentSegmentIndex;
+    // A provider-boundary paragraph break waits here until the extractors
+    // release visible text (they may hold back a leading '<'), so it is never lost.
+    let pendingDisplayBreak = '';
     const sendStreamingUpdate = (content: string): void => {
       nodeRunContext?.turnTiming?.markFirstVisibleText();
       wsStreamingSendCount++;
       lastWsStreamingSendAt = Date.now();
-      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment, replyAttribution })
+      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment: currentReplySegment(), replyAttribution })
         .catch(error => console.warn(`[${ this.name }] live reply send failed:`, error));
+      segments.markVisible();
       streamingOpen = true;
     };
     // Leading update at once, then at most one per window. The held tail of a
@@ -1781,7 +1790,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return false;
       }
     }, STREAM_THROTTLE_MS);
-    const flushStreamingSegment = (): boolean => {
+    const flushOpenSegmentText = (): boolean => {
       streamThrottle.reset();
       if (isVoiceMode) return false;
       const hadText = contentBuffer.trim().length > 0;
@@ -1792,17 +1801,25 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           streamingWsSent = true;
         }
       }
+      return hadText;
+    };
+    // Visible tool work (tool call/result, file patch) closes the open text
+    // segment; the next text starts a new bubble with an incremented segment index.
+    const closeSegmentForToolWork = (): boolean => {
+      if (isVoiceMode || !segments.toolWork()) return false;
+      flushOpenSegmentText();
       if (streamingOpen) {
         this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-          replyStreamId, replySegment, replyDisposition: 'interim',
+          replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim',
         });
       }
       streamingOpen = false;
       contentBuffer = '';
       displayBuffer = '';
-      if (hadText) replySegment++;
+      pendingDisplayBreak = '';
+      segments.rotate();
 
-      return hadText;
+      return true;
     };
 
     const onToken = (token: string): void => {
@@ -1816,7 +1833,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (!firstDeltaAt) firstDeltaAt = tokenAt;
       lastDeltaAt = tokenAt;
       providerDeltaCount++;
-      contentBuffer += token;
+      const paragraphBreak = segments.prefixFor(token, displayBuffer);
+      contentBuffer += paragraphBreak + token;
       new TurnOutputCounter(state.metadata as any).recordToken(token);
 
       // Sub-agent inactivity watchdog in PlaybookController reads this —
@@ -1826,7 +1844,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       // Run token through all active extractors (speak extraction, etc.)
       const cleaned = controller.processChunk(token, ctx);
-      displayBuffer += cleaned;
+      if (paragraphBreak) pendingDisplayBreak = paragraphBreak;
+      if (cleaned.trim()) {
+        displayBuffer += (displayBuffer.trim() ? pendingDisplayBreak : '') + cleaned;
+        pendingDisplayBreak = '';
+      } else {
+        displayBuffer += cleaned;
+      }
 
       // Non-voice mode: stream accumulated text to the UI progressively.
       // Use the streaming-aware strip so a half-streamed opening wrapper
@@ -1841,11 +1865,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // so the user can see Claude is running tools and not just hanging.
     // De-dupe consecutive identical messages.
     //
-    // When an activity arrives while we're mid-stream, flush whatever's in
-    // the text buffer, emit a 'streaming_complete' boundary so the UI closes
-    // that streaming bubble, and reset the buffer. The next onToken call
-    // will then start a fresh streaming bubble — so the UI shows
-    // think → message → think → message instead of merging everything.
+    // Tool activity mid-stream closes the open text bubble (narration before
+    // a tool and the answer after it are separate bubbles). Thinking and
+    // status activity leave it open, so continuous prose stays in one bubble.
     let lastActivity = '';
     const onActivity = (message: string, reportingActivity?: 'status' | 'tool'): void => {
       if (!message) return;
@@ -1854,9 +1876,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // skipping it left the bubble on its first update and glued the next
       // paragraph onto it. Other repeated lines (status heartbeats) stay
       // suppressed and don't split the reply.
-      const hasText = !isVoiceMode && stripProtocolTagsStreaming(displayBuffer).trim().length > 0;
-      if (message === lastActivity && !(reportingActivity === 'tool' && hasText)) return;
-      const flushedStreaming = flushStreamingSegment();
+      const hasText = !isVoiceMode && segments.hasOpenText && stripProtocolTagsStreaming(displayBuffer).trim().length > 0;
+      if (message === lastActivity && !(segments.isToolActivity(reportingActivity) && hasText)) return;
+      const flushedStreaming = segments.isToolActivity(reportingActivity)
+        ? closeSegmentForToolWork()
+        : (!isVoiceMode && flushOpenSegmentText());
       if (!firstActivitySeen) { firstActivitySeen = true; TurnHopTiming.firstEvent(state, 'first.stream'); }
       lastActivity = message;
 
@@ -1887,18 +1911,17 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // File patch channel — ClaudeCodeService calls this when its inner agent
     // loop performs an Edit/Write. We surface each as a 'file_patch' chat
     // message so PatchBlock.vue renders an inline unified diff in the
-    // transcript. Flush the open streaming bubble first, same as onActivity,
+    // transcript. A patch is tool work: close the open streaming bubble first
     // so the patch block lands between text segments rather than mid-stream.
     const onFilePatch = (info: import('../util/linePatch').FilePatchInfo): void => {
       new TurnOutputCounter(state.metadata as any).record();
       state.metadata.lastActivityMs = Date.now();
       RunActivity.touch(state.metadata);
-      flushStreamingSegment();
+      closeSegmentForToolWork();
       this.wsChatMessage(state, '', 'assistant', 'file_patch', { filePatch: info });
     };
 
     // One recorder owns safe IDs, labels and timestamps for provider and native tools in this run.
-    const { ToolStepRecorder } = require('../services/ToolStepRecorder') as typeof import('../services/ToolStepRecorder');
     const metadata = state.metadata as any;
     const turnTiming = (state as any).__turnTiming ?? metadata.turnTiming;
     const providerId = String(provider.getProviderId?.() ?? '').toLowerCase();
@@ -1914,7 +1937,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
     const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),
       (toolRunId, toolName, input, kind) => this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, input, kind),
-      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result),
+      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result, undefined, 'provider'),
       (name, input, result, toolCallId) => this.logConversationToolCall(state, name, input, result, toolCallId), (message, error) => console.warn(`[${ this.name }] ${ message }`, error)));
     const onContextCompaction = (event: { provider: string; at: number; source: string }): void => {
       const meta = state.metadata as any;
@@ -1923,10 +1946,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       console.log(`[${ this.name }] ${ event.provider } compacted its CLI-managed context (${ event.source })`);
     };
 
-    // Provider-run tool calls (Codex items, Claude Code tool_use) are agent
-    // activity for the job: a start, a result and a call still running all
-    // keep the dead-run reaper and No-progress alerts from calling it silent.
-    const toolActivity = new TurnToolActivity(state.metadata);
+    // Provider-run tool starts are discrete actions as well as liveness. This
+    // recorder deduplicates provider ids before the transcript bridge emits them.
+    const providerToolActionRecorder = new ProviderToolActionRecorder(state.metadata, RunActivity);
+    const toolActivity = new TurnToolActivity(state.metadata, undefined, undefined, undefined, undefined, providerToolActionRecorder);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
     const onLiveness = (event?: { type?: string; spanId?: string }): void => {
       if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);
@@ -1936,12 +1959,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; result?: unknown; error?: string; resultChars: number; isError?: boolean }): void => {
       providerToolStarted = true;
+      closeSegmentForToolWork();
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
       providerTools.finished({ ...event, toolName: SafeToolLabel.forNamedTool(event.toolName) });
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
+      closeSegmentForToolWork();
       const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
       toolActivity.started(event?.toolUseId, safeToolName);
       new TurnOutputCounter(state.metadata as any).record();
@@ -1982,7 +2007,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       TurnHopTiming.mark(state, 'provider.chatStream.start');
       nodeRunContext?.turnTiming?.markPreModelEnd();
       reply = await provider.chatStream(messages, {
-        onToken, onActivity, onMessageBoundary: () => flushStreamingSegment(),
+        onToken, onActivity, onMessageBoundary: () => segments.providerBoundary(),
         onModelRequestStart: () => RunActivity.recordActionForMetadata(state.metadata, 'request_start'),
         onFilePatch, onContextCompaction, onToolEvent, onToolStarted, onLiveness,
       }, { ...options, state, executionContext });
@@ -2017,15 +2042,19 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
         const reportedModel = this.recordedReplyAttribution(state, reply?.metadata.model).model;
         const agentReporting = reply ? this.replyReporting(reply.content) : undefined;
-        // Always send the final metadata for a streamed provider call, even
-        // when its last segment was already closed at a message/tool boundary.
-        // MessageDispatcher applies intent only to the last same-ID bubble and
-        // propagates model attribution/completion across every segment.
-        // Only a successful terminal response is the final answer; text left
-        // open by a Stop or provider failure stays visible as interim.
-        if ((reply && streamingWsSent) || streamingOpen) {
+        // Main's call-scoped id deliberately covers every numbered segment:
+        // the dispatcher applies final reporting/model metadata to all of them.
+        // Only a successful terminal response is the final answer (#3102): text
+        // left open by a Stop, abort or provider failure completes as interim,
+        // so Brief never shows partial text.
+        if (reply && (streamingWsSent || streamingOpen)) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment, replyDisposition: reply ? 'final' : 'interim', reportedModel, agentReporting,
+            replyStreamId, replySegment: segments.finalSegmentIndex, replyDisposition: 'final', reportedModel, agentReporting,
+          });
+          streamingOpen = false;
+        } else if (streamingOpen) {
+          this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
+            replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim', reportedModel,
           });
           streamingOpen = false;
         }

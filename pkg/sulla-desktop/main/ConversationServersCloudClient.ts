@@ -61,14 +61,44 @@ export type ConversationA2aUnknownStateResult = Extract<A2aPostResult, { ok: fal
 export type ConversationA2aPostResult = A2aPostResult | ConversationA2aUnknownStateResult;
 
 export class A2aCloudError extends Error {
+  readonly diagnosticCause?: Readonly<{ name: string; message: string }>;
+
   constructor(
     public readonly code: A2aErrorCode,
     public readonly httpStatus?: number,
     public readonly maxHops?: number,
     public readonly retriable = false,
+    cause?: unknown,
   ) {
     super(code);
     this.name = 'A2aCloudError';
+    if (cause !== undefined) this.diagnosticCause = A2aCloudError.describeCause(cause);
+  }
+
+  /** Only safe error metadata is retained; request/response bodies and credentials never enter logs. */
+  static describeCause(error: unknown): Readonly<{ name: string; message: string }> {
+    const name = error instanceof Error && error.name ? error.name : 'NonError';
+    const message = error instanceof Error ? error.message : 'Non-error rejection';
+    return {
+      name: A2aCloudError.sanitizeDiagnosticValue(name),
+      message: A2aCloudError.sanitizeDiagnosticValue(message),
+    };
+  }
+
+  private static sanitizeDiagnosticValue(value: string): string {
+    const sanitized = value
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+      .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\b/g, '[redacted token]')
+      .replace(/((?:access|refresh|id)[_-]?token\s*[:=]\s*)[^\s,;&]+/gi, '$1[redacted]')
+      .replace(/((?:authorization|cookie|set-cookie)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+      .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted value]');
+    if (/^\s*[\[{<]/.test(sanitized) || /\b(?:request|response)\s+body\b/i.test(sanitized) || /\b(?:body|payload)\s*[:=]/i.test(sanitized)) {
+      return '[message omitted: may contain body data]';
+    }
+    if (/\b(?:token|secret|credential|authorization|cookie|bearer)\b/i.test(sanitized)) {
+      return '[message omitted: may contain credentials]';
+    }
+    return sanitized.slice(0, 300);
   }
 }
 
@@ -77,11 +107,13 @@ export class ConversationServersCloudClient {
   /** Same shape Cloud enforces on POST /conversation-servers/invites/accept. */
   private static readonly INVITE_TOKEN = /^[0-9a-f-]{72}$/;
   private static readonly SERVER_IDS = new ConversationServerIdRule();
+  private readonly loggedA2aCauses = new Set<string>();
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
     private readonly deviceId: DeviceIdReader = async() => (await import('./deviceIdentity')).getDesktopDeviceId(),
     private readonly delay: Delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
+    private readonly logger: Pick<Console, 'warn'> = console,
   ) {}
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
@@ -298,8 +330,18 @@ export class ConversationServersCloudClient {
       return await this.readObject(response);
     } catch (error) {
       if (error instanceof A2aCloudError) throw error;
-      if (this.isNotSignedIn(error)) throw new A2aCloudError('session_expired');
-      throw new A2aCloudError('cloud_unreachable', undefined, undefined, true);
+      this.logA2aCauseOnce(error);
+      if (this.isNotSignedIn(error)) throw new A2aCloudError('session_expired', undefined, undefined, false, error);
+      throw new A2aCloudError('cloud_unreachable', undefined, undefined, true, error);
+    }
+  }
+
+  private logA2aCauseOnce(error: unknown): void {
+    const cause = A2aCloudError.describeCause(error);
+    const key = JSON.stringify(cause);
+    if (!this.loggedA2aCauses.has(key)) {
+      this.loggedA2aCauses.add(key);
+      this.logger.warn(`[ConversationServersCloudClient] A2A Cloud request cause: ${ cause.name }: ${ cause.message }`);
     }
   }
 

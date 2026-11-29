@@ -17,7 +17,7 @@ import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolG
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
-import type { Message } from '@pkg/pages/chat/models/Message';
+import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
@@ -509,7 +509,7 @@ it('keeps producer-classified narration and deliverables apart across streaming 
   } });
   expect(reopened.chat.messages.value.filter(message =>
     (message.kind === 'sulla' || message.kind === 'streaming') && message.replyStreamId === 'producer-turn',
-  ).map(message => message.replyAttribution?.model)).toEqual(['actual-model', 'actual-model']);
+  ).map(message => (message as Pick<SullaMessage, 'replyAttribution'>).replyAttribution?.model)).toEqual(['actual-model', 'actual-model']);
 });
 
 // risk: data accuracy — a user/approval/question boundary must split one provider call into bubbles
@@ -548,7 +548,7 @@ it.each(['user', 'tool_approval', 'tool_question'] as const)('keeps same-ID segm
   expect(segments.every(message => (message as any)._completed)).toBe(true);
   expect(segments.map(message => message.replyAttribution?.model)).toEqual(['selected-fixture-model', 'selected-fixture-model']);
   expect(live.entries('fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
-    .map(entry => entry.message.text)).toEqual([first, last]);
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual([first, last]);
 });
 
 // risk: a hidden operation leaks across threads or exposes private arguments/results;
@@ -663,7 +663,8 @@ it('uses the recorded tool name and full payload through Detailed projection and
 });
 
 
-// risk: the stale waiting row offers to stop a healthy run before any visible reply.
+// risk: duplicate or stale live indicators — every reporting level shows exactly one tail indicator (the typing
+// bubble, never the legacy waiting row beside it), and the waiting row never returns once work arrives.
 it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at both levels', async(kind) => {
   const fixture = new ReportingFixture();
   const userId = asMessageId('waiting-user');
@@ -672,9 +673,12 @@ it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at 
   fixture.chat.transitionRun({ type: 'send', messageId: userId });
   const wrapper = fixture.mount('info');
   const waiting = () => wrapper.find('.chat-turn.waiting').exists();
-  expect(waiting()).toBe(true);
+  const bubble = () => wrapper.findAll('.typing-indicator').length;
+  expect(bubble()).toBe(1);
+  expect(waiting()).toBe(false);
   await wrapper.setProps({ reportingLevel: 'debug' });
-  expect(waiting()).toBe(true);
+  expect(bubble()).toBe(1);
+  expect(waiting()).toBe(false);
 
   const base = { id: asMessageId('work'), createdAt: createdAt + 1 };
   fixture.chat.appendMessage(kind === 'thinking'
@@ -685,8 +689,30 @@ it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at 
   await flushPromises();
   expect(fixture.chat.isRunning.value).toBe(true);
   expect(waiting()).toBe(false);
+  expect(bubble()).toBe(1);
   await wrapper.setProps({ reportingLevel: 'info' });
   expect(waiting()).toBe(false);
+  expect(bubble()).toBe(1);
+});
+
+// risk: missing live feedback — a remote/mobile-driven run shows the typing bubble although the local run is idle.
+it('shows the typing bubble for a remote run at Standard and Detailed and hides it when the run ends', async() => {
+  const fixture = new ReportingFixture();
+  fixture.chat.appendMessage({ id: asMessageId('remote-user'), kind: 'user', text: 'Start on my phone', createdAt: Date.now() });
+  const wrapper = fixture.mount('info');
+  const bubble = () => wrapper.findAll('.typing-indicator').length;
+  expect(bubble()).toBe(0);
+
+  fixture.chat.remoteRunning.value = true;
+  await flushPromises();
+  expect(fixture.chat.isRunning.value).toBe(false);
+  expect(bubble()).toBe(1);
+  await wrapper.setProps({ reportingLevel: 'debug' });
+  expect(bubble()).toBe(1);
+
+  fixture.chat.remoteRunning.value = false;
+  await flushPromises();
+  expect(bubble()).toBe(0);
 });
 
 // risk: closed retained tool payloads consume CPU on every projection; open rows must show full current data.
@@ -764,7 +790,7 @@ it('ticks only a mounted working sub-agent and stops ticking when it settles', a
 // risk: jump-to cannot reach Detailed-only thought, running-tool, or sub-agent events.
 it('jumps to detailed trace rows by their source message ids', async() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const fixture = new ReportingFixture();
   fixture.chat.appendMessage({ id: asMessageId('jump-user'), kind: 'user', createdAt: 10, text: 'inspect' });
   fixture.chat.appendMessage({ id: asMessageId('jump-thought'), kind: 'thinking', createdAt: 20, startedAt: 20,
@@ -797,7 +823,7 @@ it('jumps to detailed trace rows by their source message ids', async() => {
 // risk: a trace row's source alias steals the reply card's jump target or deletes it when unmounted.
 it('keeps the reply card as the jump target when its trace row shares the source message', async() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const fixture = new ReportingFixture();
   const replyId = asMessageId('reply-with-trace');
   const marker = `⟦SULLA_A2A:${ Buffer.from(JSON.stringify({

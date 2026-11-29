@@ -70,8 +70,10 @@ class PerPrTestRunner {
     'pkg/sulla-desktop/agent/tests/Unit/Repositories/AgentJobRepository.spec.ts',
   ];
 
-  constructor({ processRunner = new ProcessRunner(), selector, clock = performance, output = console } = {}) {
+  // vitestArgs: extra CLI args forwarded to vitest (e.g. CI's --reporter flags).
+  constructor({ processRunner = new ProcessRunner(), selector, clock = performance, output = console, vitestArgs = process.argv.slice(2) } = {}) {
     this.processRunner = processRunner;
+    this.vitestArgs = vitestArgs;
     this.selector = selector ?? new ChangedFileSelector(processRunner);
     this.clock = clock;
     this.output = output;
@@ -97,7 +99,7 @@ class PerPrTestRunner {
           ? ['run', '--config', 'vitest.agent.config.mts', ...new Set([...PerPrTestRunner.smokeSpecs, ...changedSpecs])]
           : ['related', ...files, '--run', '--config', 'vitest.agent.config.mts'];
         this.output.log(this.requiresSmoke(files) ? 'Sensitive test infrastructure changed; running the fast smoke set.' : 'Running related specs only.');
-        await this.processRunner.run('yarn', ['vitest', ...selection], deadline);
+        await this.processRunner.run('yarn', ['vitest', ...selection, ...this.vitestArgs], deadline);
       }
       this.output.log(`Per-PR tests completed in ${ ((this.clock.now() - started) / 1_000).toFixed(2) }s (budget: 60s).`);
     } catch (error) {

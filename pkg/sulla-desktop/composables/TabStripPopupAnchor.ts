@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { TabGroupColorToken } from '../shared/TabGroupColor';
 import type { TabGroupPopoverSwatch, TabStripPopupPalette } from '../shared/TabStripPopup';
 
 export class TabStripPopupAnchor {
@@ -37,7 +38,7 @@ export class TabStripPopupAnchor {
     return style.getPropertyValue(`--tab-group-swatch-${ token }`).trim() || style.getPropertyValue('--accent').trim() || 'currentColor';
   }
 
-  swatches(element: HTMLElement, tokens: readonly { token: string; label: string }[]): TabGroupPopoverSwatch[] {
+  swatches(element: HTMLElement, tokens: readonly { token: TabGroupColorToken; label: string }[]): TabGroupPopoverSwatch[] {
     return tokens.map(({ token, label }) => ({ token, label, color: this.colorForToken(element, token) }));
   }
 }
