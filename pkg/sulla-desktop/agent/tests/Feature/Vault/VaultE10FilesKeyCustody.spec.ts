@@ -20,6 +20,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { Database } from '../../../../../../services/sulla-vault/src/db';
 import { VaultFilesKeyBundleAuthority } from '../../../../../../services/sulla-vault/src/filesKeyBundleAuthority';
+import { PostgresFilesKeyBundleRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresFilesKeyBundleRepository';
 import type { FilesKeyBundleCipher } from '../../../../../../services/sulla-vault/src/filesKeys/FilesKeyBundleCipher';
 import { FilesKeyBundlePolicy } from '../../../../../../services/sulla-vault/src/filesKeys/FilesKeyBundlePolicy';
 import type { FilesAuthorityIdentityLease, UnlockedFilesAuthorityIdentity } from '../../../../../../services/sulla-vault/src/filesKeys/FilesKeyBundleTypes';
@@ -122,7 +123,7 @@ class CustodyFixture {
       authority_key_id: this.authorityKeyId, authority_bundle: this.envelope,
     };
     this.database = new RecordingDatabase(sql => withCurrentEnvelope && /^SELECT .*authority_bundle/.test(sql) ? [row] : []);
-    this.authority = new VaultFilesKeyBundleAuthority(this.database as unknown as Database, this.lease, undefined, this.cipher);
+    this.authority = new VaultFilesKeyBundleAuthority(this.lease, new PostgresFilesKeyBundleRepository(this.database as unknown as Database), this.cipher);
   }
 
   recover(context: FilesKeyBundleContext = CONTEXT): Promise<FilesKeyBundleEnvelope> {

@@ -5,7 +5,7 @@
 import { ReturnedTaskSettlement } from './ReturnedTaskSettlement';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { deliverJobCompletion, returnedJobResult } from '../tools/agents/jobDelivery';
-import { completeJob, getJob, parkJobTask, recordTaskCompletion, resumeParkedJob } from '../tools/agents/jobRegistry';
+import { completeJob, getJob, parkJobTask, recordTaskCompletionOnce, resumeParkedJob } from '../tools/agents/jobRegistry';
 
 interface ParkedWaiter { resolve: () => void; }
 export interface ChildDependencyCounter { openChildrenForThread(threadId: string): Promise<number>; }
@@ -120,7 +120,7 @@ export const returnedTaskSettlement: ReturnedTaskSettlement = new ReturnedTaskSe
   getJob,
   liveJobs:             () => agentJobProvider.states.refreshLive(),
   resultFor:            returnedJobResult,
-  recordTaskCompletion,
+  recordTaskCompletionOnce,
   deliver:              deliverJobCompletion,
   completeJob,
   hasLiveRunner:        (threadId: string): boolean => agentJobLifecycle.hasLiveWaiter(threadId),
