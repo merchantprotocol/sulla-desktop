@@ -30,6 +30,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { FrozenFileGuard } from './FrozenFileGuard.mjs';
+import { GuardAnnotations, GuardProblem } from './GuardAnnotations.mjs';
 
 const ROOT = process.cwd();
 const CONFIG_PATH = path.join(ROOT, 'architecture-guard.config.json');
@@ -352,6 +353,11 @@ function main() {
     for (const e of errors) console.error(`  ✗ ${e}`);
   }
   console.log(`\narchitecture-guard: scanned ${files.length} files in ${Date.now() - t0} ms; allowlist ${Object.keys(allow).length} files / ${entries} entries${base ? ' (compared with base)' : ''}.`);
+  // In GitHub Actions, also name each problem as an annotation (agents read CI through annotations).
+  new GuardAnnotations({ enabled: Boolean(process.env.GITHUB_ACTIONS) }).emit([
+    ...errors.map((e) => GuardProblem.parse(e, 'allowlist')),
+    ...stale.map((s) => GuardProblem.stale(s, `Run node scripts/architecture-guard/guard.mjs --prune and commit ${ALLOWLIST_NAME}.`)),
+  ]);
   if (errors.length || stale.length) process.exit(1);
   console.log('architecture-guard: OK');
 }
