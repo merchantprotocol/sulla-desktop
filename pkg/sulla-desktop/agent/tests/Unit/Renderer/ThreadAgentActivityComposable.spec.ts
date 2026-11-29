@@ -418,8 +418,8 @@ describe('useThreadAgentActivity', () => {
     expect(activity.checkIns.value).toEqual([]);
   });
 
-  // risk: scope correctness — chart projections and root fallback remain restricted to the active thread tree.
-  it('keeps chart and root fallback inside the active thread', async() => {
+  // risk: scope correctness — chart projections remain restricted to the active thread tree.
+  it('keeps the chart inside the active thread', async() => {
     const rows = new RowFactory();
     const rootA = rows.create('job-a:0', 'thread-a', 'thread-a');
     const childA = rows.create('job-a-child:0', 'thread-a', null, rootA.key);
@@ -432,7 +432,6 @@ describe('useThreadAgentActivity', () => {
 
     expect(flatten(activity.chartRoot.value)).toEqual(['chat:thread-a', 'job-a:0', 'job-a-child:0']);
     expect(activity.checkIns.value).toEqual([]);
-    expect(activity.rootFallback.value?.key).toBe('job-a:0:fallback');
   });
 
   // risk: dropped live events — an agent clock behind the renderer must not hide a fresh check-in (A2).

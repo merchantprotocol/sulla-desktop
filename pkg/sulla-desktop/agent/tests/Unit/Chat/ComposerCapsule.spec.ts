@@ -137,7 +137,6 @@ describe('Capsule chat composer', () => {
           [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ rows: [] }) },
           [THREAD_AGENT_ACTIVITY_KEY as symbol]: {
             checkIns, projection,
-            rootFallback: ref<StatusRollupItem | null>(null),
             attachConsumer: vi.fn(),
             detachConsumer: vi.fn(),
             consumeCheckIns: vi.fn(),
@@ -273,7 +272,7 @@ describe('Capsule chat composer', () => {
     // risk: availability — live reply text and queued worker activity keep the capsule responsive without the fallback line.
     capsule().unmount();
     const checkIns = ref<StatusRollupItem[]>([]);
-    const activity = { checkIns, rootFallback: ref(null), projection: ref({}), chartRoot: ref(null), runEpoch: ref(0), setRunActive: vi.fn() };
+    const activity = { checkIns, projection: ref({}), chartRoot: ref(null), runEpoch: ref(0), setRunActive: vi.fn() };
     wrapper = mount(Composer, {
       props: { reportingLevel: 'debug' },
       slots: { 'status-line': '<span class="parent-status">Parent status</span>' },

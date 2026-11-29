@@ -64,7 +64,6 @@ export interface ThreadAgentActivity {
    * defaults to `active`.
    */
   setRunActive(active: boolean, rootTurnActive?: boolean): void;
-  readonly rootFallback: ComputedRef<StatusRollupItem | null>;
   readonly chartRoot: ComputedRef<WorkerChartAgent | null>;
   readonly snippetTick: Readonly<Ref<WorkerChartSnippetTick | null>>;
   /** Relays each newly shown status snippet as a sequenced chart marker tick. */
@@ -432,7 +431,6 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       chatTurnActive.value = rootTurnActive;
       if (!active) eventBuffer.clear();
     },
-    rootFallback: computed(() => mapper.rootFallback(projection.value, sources.threadId.value, snapshotClockValue.value)),
     chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value, chatTurnActive.value)),
     snippetTick,
     statusItemShown: (event: StatusRollupShownEvent) => {
