@@ -33,6 +33,8 @@ export interface ThreadAgentActivityProjection {
 export class ThreadAgentActivityPresenter {
   static readonly activityWindowMs = 154_000;
   static readonly maxCheckinsPerAgent = 6;
+  /** Row baselines survive scope switches so returning to a chat never re-bins old counts. */
+  static readonly maxTrackedRows = 1_000;
 
   /** The marker the worker chart draws for an agent; the Detailed trace reuses it so both point at the same agent. */
   static initials(agentId: string | null | undefined, fallback: string): string {
@@ -54,9 +56,10 @@ export class ThreadAgentActivityPresenter {
     if (threadChanged) {
       this.initialized = true;
       this.activeThreadId = threadId;
+      // Check-ins are chat content and never cross a thread switch. Count
+      // baselines and timed activity samples are keyed by row and stay bounded,
+      // so switching away and back does not re-trigger first-observation bins.
       this.checkins.clear();
-      this.activity.clear();
-      this.actionCounts.clear();
       this.current = { threadId, scope: 'empty', decisionIds: [], openDecisionIds: [], roots: [], agents: [] };
     }
     if (!snapshot || snapshot.version < this.acceptedVersion ||
@@ -129,16 +132,28 @@ export class ThreadAgentActivityPresenter {
     }
     const count = Number.isFinite(row.actionCount) ? row.actionCount ?? 0 : 0;
     const previous = this.actionCounts.get(row.key);
+    // A first snapshot is a cumulative count. Bin it at the row's real
+    // last-action time inside the chart window; otherwise it is a silent
+    // baseline (0) and only later deltas are binned.
+    this.actionCounts.delete(row.key);
     this.actionCounts.set(row.key, count);
-    // Snapshot rows may arrive after actions already happened. Their exact
-    // per-action timestamps are not in this contract, so place that known
-    // cumulative count in the first-observed bucket rather than dropping it.
-    const delta = previous === undefined ? count : count >= previous ? count - previous : 0;
+    const firstObservedAt = previous === undefined ? this.firstObservedActionAt(row, now) : null;
+    const delta = previous === undefined
+      ? firstObservedAt === null ? 0 : count
+      : count >= previous ? count - previous : 0;
     if (delta > 0) {
       const history = this.activity.get(row.key) ?? [];
-      history.push({ at: now, count: delta });
+      history.push({ at: firstObservedAt ?? now, count: delta });
       this.activity.set(row.key, history);
     }
+  }
+
+  private firstObservedActionAt(row: AgentStateRow, now: number): number | null {
+    const timestamp = row.lastAction?.at;
+    if (typeof timestamp !== 'string') return null;
+    const at = Date.parse(timestamp);
+    if (!Number.isFinite(at) || at > now || now - at > ThreadAgentActivityPresenter.activityWindowMs) return null;
+    return at;
   }
 
   private prune(now: number, scopedKeys: ReadonlySet<string>): void {
@@ -146,11 +161,18 @@ export class ThreadAgentActivityPresenter {
       const retained = scopedKeys.has(key) ? entries.slice(-ThreadAgentActivityPresenter.maxCheckinsPerAgent) : [];
       if (retained.length) this.checkins.set(key, retained); else this.checkins.delete(key);
     }
+    // Activity is only presented for scoped rows; out-of-scope rows keep their
+    // in-window samples so a scope switch back shows the same bars, not new ones.
     for (const [key, entries] of this.activity) {
-      const retained = scopedKeys.has(key) ? entries.filter(sample => now >= sample.at && now - sample.at <= ThreadAgentActivityPresenter.activityWindowMs) : [];
+      const retained = entries.filter(sample => now >= sample.at && now - sample.at <= ThreadAgentActivityPresenter.activityWindowMs);
       if (retained.length) this.activity.set(key, retained); else this.activity.delete(key);
     }
-    for (const key of this.actionCounts.keys()) if (!scopedKeys.has(key)) this.actionCounts.delete(key);
+    for (const key of this.actionCounts.keys()) {
+      if (this.actionCounts.size <= ThreadAgentActivityPresenter.maxTrackedRows) break;
+      if (scopedKeys.has(key)) continue;
+      this.actionCounts.delete(key);
+      this.activity.delete(key);
+    }
   }
 
   private present(row: AgentStateRow, hasOpenDecision: boolean): PresentedThreadAgent {

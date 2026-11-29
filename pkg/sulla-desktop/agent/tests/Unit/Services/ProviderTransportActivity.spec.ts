@@ -18,6 +18,7 @@ vi.mock('../../../services/ToolStepRecorder', () => ({
 
 import { BaseNode } from '@pkg/agent/nodes/BaseNode';
 import { RunActivity } from '@pkg/agent/services/RunActivity';
+import { ProviderToolActionRecorder } from '@pkg/agent/services/TurnToolActivity';
 
 type ProviderCallbacks = {
   onToolStarted: (event: { toolUseId: string; toolName: string }) => void;
@@ -109,5 +110,46 @@ describe('provider transport activity counts', () => {
       RunActivity.end(taskKey);
       RunActivity.end(jobKey);
     }
+  });
+
+  it('counts Codex item ids reused by a second exec process as new tool actions', async() => {
+    // risk: data accuracy — Codex restarts item_0.. per process; a run-wide dedupe silently dropped every later turn's tools.
+    const jobKey = 'activity-codex-reused-ids';
+    const taskKey = `${ jobKey }#0`;
+    RunActivity.begin(jobKey);
+    RunActivity.begin(taskKey);
+    try {
+      const fixture = new ProviderTransportFixture();
+      for (let stream = 0; stream < 2; stream++) {
+        await fixture.run([jobKey, taskKey], async callbacks => {
+          for (let item = 0; item < 4; item++) {
+            const toolUseId = `item_${ item }`;
+            callbacks.onToolStarted({ toolUseId, toolName: 'command_execution' });
+            callbacks.onToolEvent({ toolUseId, toolName: 'command_execution', resultChars: 1 });
+          }
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }, 'codex');
+      }
+
+      expect(RunActivity.actionCount(taskKey)).toBe(8);
+      // A provider transcript completion must not overwrite the safe tool label.
+      expect(RunActivity.lastAction(taskKey)?.label).toBe('shell');
+    } finally {
+      RunActivity.end(taskKey);
+      RunActivity.end(jobKey);
+    }
+  });
+
+  it('counts a repeated provider id once within one stream but again in a new stream', () => {
+    // risk: data accuracy — Claude full-message fallback repeats tool_use ids inside one stream.
+    const recorded: Array<string | undefined> = [];
+    const sink = { recordActionForMetadata: (_m: unknown, action: string, _l: unknown, id?: string) => { if (action === 'tool_start') recorded.push(id) } };
+    const first = new ProviderToolActionRecorder({}, sink as any, 'stream-a');
+    first.started('toolu_1', 'bash');
+    first.started('toolu_1', 'bash');
+    const second = new ProviderToolActionRecorder({}, sink as any, 'stream-b');
+    second.started('toolu_1', 'bash');
+
+    expect(recorded).toEqual(['provider:stream-a:toolu_1', 'provider:stream-b:toolu_1']);
   });
 });

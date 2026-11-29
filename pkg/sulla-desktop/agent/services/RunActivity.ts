@@ -92,7 +92,9 @@ export class RunActivityTracker implements RunActivityChangeSource {
         if (!steps) this.toolSteps.set(taskKey, steps = new Map());
         steps.set(actionId, toolLabel);
       } else {
-        if (completed?.has(actionId)) return;
+        // A completion for an id this task never started carries no action
+        // and must not overwrite the last-action label or grow bookkeeping.
+        if (completed?.has(actionId) || !open?.has(actionId)) return;
         resolvedLabel = open?.get(actionId) ?? toolLabel;
         open?.delete(actionId);
         if (open && !open.size) this.toolSteps.delete(taskKey);
@@ -107,7 +109,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
     const countsAction = action !== 'tool_end';
     const cumulativeCount = (this.actionCounts.get(taskKey) ?? 0) + (countsAction ? 1 : 0);
     this.actionCounts.set(taskKey, cumulativeCount);
-    this.lastActions.set(taskKey, { kind, label: resolvedLabel, at: new Date(at).toISOString() });
+    this.lastActions.set(taskKey, { kind, label: resolvedLabel, at: new Date(this.toWallTime(at)).toISOString() });
     this.diagnostics.runAction(taskKey, action, cumulativeCount);
     this.emit([taskKey]);
   }
@@ -260,6 +262,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
   settle(key: string): void {
     if (!key) return;
     const hadRun = this.activeRuns.delete(key);
+    this.diagnostics.clearTaskKey(key);
     const hadLiveState = [this.lastActivity, this.toolSteps, this.completedToolSteps, this.providerTurns]
       .map(map => map.delete(key)).some(Boolean);
     this.tools.clearKey(key);

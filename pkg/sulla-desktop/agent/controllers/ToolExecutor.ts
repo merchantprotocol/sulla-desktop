@@ -672,11 +672,14 @@ export class ToolExecutor {
     error?: string,
     result?: any,
     payloadThreadId?: string,
+    kind?: string,
   ): Promise<boolean> {
     const recorder = this.toolStepRecorderFor(state);
     if (recorder?.hasCompletedToolStep(toolRunId)) return true;
     if (recorder?.hasOpenToolStep(toolRunId)) recorder.finishToolStep(toolRunId, success);
-    RunActivity.recordActionForMetadata(state.metadata, 'tool_end', 'tool', toolRunId);
+    // Provider CLI completions are recorded by BaseNode's ProviderToolActionRecorder
+    // under the provider-owned id; this transcript id never started an action.
+    if (kind !== 'provider') RunActivity.recordActionForMetadata(state.metadata, 'tool_end', 'tool', toolRunId);
     (state.metadata as any).lastAgentActivityAt = Date.now();
     RunActivity.touch(state.metadata);
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;

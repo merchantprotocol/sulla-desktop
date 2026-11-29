@@ -34,6 +34,7 @@ import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
 import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
+import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import { ProviderToolTranscript, ProviderToolTranscriptSink } from './ProviderToolTranscript';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { workerModelRouting } from '../services/WorkerModelRouting';
@@ -1898,7 +1899,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     // One recorder owns safe IDs, labels and timestamps for provider and native tools in this run.
-    const { ToolStepRecorder } = require('../services/ToolStepRecorder') as typeof import('../services/ToolStepRecorder');
     const metadata = state.metadata as any;
     const turnTiming = (state as any).__turnTiming ?? metadata.turnTiming;
     const providerId = String(provider.getProviderId?.() ?? '').toLowerCase();
@@ -1914,7 +1914,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
     const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),
       (toolRunId, toolName, input, kind) => this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, input, kind),
-      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result),
+      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result, undefined, 'provider'),
       (name, input, result, toolCallId) => this.logConversationToolCall(state, name, input, result, toolCallId), (message, error) => console.warn(`[${ this.name }] ${ message }`, error)));
     const onContextCompaction = (event: { provider: string; at: number; source: string }): void => {
       const meta = state.metadata as any;
@@ -1926,7 +1926,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Provider-run tool starts are discrete actions as well as liveness. This
     // recorder deduplicates provider ids before the transcript bridge emits them.
     const providerToolActionRecorder = new ProviderToolActionRecorder(state.metadata, RunActivity);
-    const toolActivity = new TurnToolActivity(state.metadata, providerToolActionRecorder);
+    const toolActivity = new TurnToolActivity(state.metadata, undefined, undefined, providerToolActionRecorder);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
     const onLiveness = (event?: { type?: string; spanId?: string }): void => {
       if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);

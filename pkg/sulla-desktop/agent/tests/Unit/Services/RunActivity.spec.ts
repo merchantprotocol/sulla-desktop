@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it } from 'vitest';
 
+import '../../Support/TestHomeEnv';
+
 import type { ActivityDiagnosticPort } from '@pkg/agent/services/ActivityDiagnosticLogger';
 import { RunActivityTracker } from '@pkg/agent/services/RunActivity';
 
@@ -19,6 +21,8 @@ describe('RunActivityTracker action counts', () => {
       { acquire: () => undefined, release: () => undefined },
       { inFlight: () => undefined, clearKey: () => undefined },
       () => now,
+      undefined,
+      undefined,
       noDiagnostics,
     );
     const metadata = { activityKeys: ['parent#0', 'job#0'] };
@@ -49,6 +53,8 @@ describe('RunActivityTracker action counts', () => {
       { acquire: () => undefined, release: () => undefined },
       { inFlight: () => undefined, clearKey: () => undefined },
       () => 2_000,
+      undefined,
+      undefined,
       noDiagnostics,
     );
     const metadata = { activityKeys: ['parent#0', 'container#3'] };
@@ -79,4 +85,28 @@ describe('RunActivityTracker action counts', () => {
     expect(JSON.stringify(tracker.lastAction('container#3'))).not.toContain('SYNTHETIC');
   });
 
+  it('ignores a completion for an id that never started and clears diagnostics when a task ends or settles', () => {
+    // risk: activity accuracy — stray completions overwrite the live label; finished tasks leak diagnostic state
+    const cleared: string[] = [];
+    const tracker = new RunActivityTracker(
+      { acquire: () => undefined, release: () => undefined },
+      { inFlight: () => undefined, clearKey: () => undefined },
+      () => 3_000,
+      undefined,
+      undefined,
+      { ...noDiagnostics, clearTaskKey: key => { cleared.push(key) } },
+    );
+    const metadata = { activityKeys: ['job#0'] };
+    tracker.begin('job#0');
+    tracker.recordActionForMetadata(metadata, 'tool_start', 'Bash', 'call-1');
+    tracker.recordActionForMetadata(metadata, 'tool_end', 'tool', 'never-started');
+
+    expect(tracker.actionCount('job#0')).toBe(1);
+    expect(tracker.lastAction('job#0')?.label).toBe('bash');
+
+    tracker.end('job#0');
+    tracker.begin('other#1');
+    tracker.settle('other#1');
+    expect(cleared).toEqual(['job#0', 'other#1']);
+  });
 });
