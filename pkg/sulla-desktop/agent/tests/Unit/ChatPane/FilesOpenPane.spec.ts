@@ -30,7 +30,12 @@ class Uncached implements RecentFileOpenCoordinator {
 class Harness {
   readonly desk = new ChatPaneTestDesk();
   readonly paneRouter = vi.fn(async() => this.desk.router);
-  readonly activeWindow = Object.assign(this.desk.window, { webContents: { isLoading: () => false, once: vi.fn(), send: vi.fn() } });
+  /** The window files/open really reaches through getActiveAgentWindow(); its focus spies are live. */
+  readonly activeWindow = { focus: vi.fn(), show: vi.fn(), moveTop: vi.fn(), restore: vi.fn(), webContents: { isLoading: () => false, once: vi.fn(), send: vi.fn() } };
+
+  expectWindowUntouched(): void {
+    for (const spy of [this.activeWindow.focus, this.activeWindow.show, this.activeWindow.moveTop, this.activeWindow.restore, this.activeWindow.webContents.send]) expect(spy).not.toHaveBeenCalled();
+  }
 
   constructor() { harness.activeWindow = this.activeWindow }
 
@@ -80,6 +85,7 @@ describe('files/open placement:"pane"', () => {
     expect(h.activeWindow.webContents.send).not.toHaveBeenCalled();
     expect(worker.sendChatMessage).not.toHaveBeenCalled();
     h.desk.expectNothingActivated(expect);
+    h.expectWindowUntouched();
   });
 
   it('opens by file_id through the Files API', async() => {
@@ -125,6 +131,7 @@ describe('files/open placement:"pane"', () => {
     expect(body).toMatchObject({ opened: false, placement: 'pane', status: 'recorded_not_visible' });
     expect(h.activeWindow.webContents.send).not.toHaveBeenCalled();
     h.desk.expectNothingActivated(expect);
+    h.expectWindowUntouched();
   });
 
   it('refuses pane placement without a trusted thread', async() => {

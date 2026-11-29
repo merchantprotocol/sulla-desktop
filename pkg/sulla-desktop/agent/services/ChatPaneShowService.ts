@@ -27,8 +27,9 @@ export interface ChatPaneShowInput {
 
 /**
  * Behind chat/show_in_pane: validates exactly one URL or artifact and asks
- * main to show it in the pane of the chat that owns the caller. An artifact
- * may only be shown in the chat it belongs to.
+ * main to show it in the pane of the chat that owns the caller. A URL lands
+ * in the caller's own chat if open, otherwise only in its root chat if open.
+ * An artifact may only be shown in the caller's own chat, the chat it belongs to.
  */
 export class ChatPaneShowService {
   constructor(
@@ -63,7 +64,9 @@ export class ChatPaneShowService {
     const router = await this.router();
     return router.show({
       callerThreadId: input.callerThreadId,
-      scope:          'ancestry',
+      // Artifacts are thread-scoped: only the caller's own chat can load them,
+      // so they never climb to a lead or root chat.
+      scope:          'own-thread',
       toolCallId:     input.toolCallId,
       item:           { kind: 'artifact', artifactId: requested, ...(title ? { title } : {}) },
       authorize:      targetThreadId => this.authorizeArtifact(targetThreadId, requested, title),

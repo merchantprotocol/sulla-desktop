@@ -20,6 +20,11 @@ export class ChatPaneUrlPolicy {
     if (value.length > this.maxLength) return { ok: false, message: `url is longer than ${ this.maxLength } characters.` };
     // eslint-disable-next-line no-control-regex
     if (/[\s\u0000-\u001f\u007f]/.test(value)) return { ok: false, message: 'url must not contain spaces or control characters.' };
+    // Check the raw authority: URL parsing drops empty userinfo, so
+    // https://@host and https://:@host would otherwise look clean.
+    if (this.rawAuthority(value).includes('@')) {
+      return { ok: false, message: 'URLs with a user name or password in them cannot be shown in the pane.' };
+    }
     let parsed: URL;
     try {
       parsed = new URL(value);
@@ -34,6 +39,13 @@ export class ChatPaneUrlPolicy {
     }
     if (!parsed.hostname) return { ok: false, message: 'url has no host.' };
     return { ok: true, url: parsed.href };
+  }
+
+  /** Text between the scheme and the first path, query or fragment delimiter, as typed. */
+  private rawAuthority(value: string): string {
+    const afterScheme = value.replace(/^[a-z][a-z0-9+.-]*:/i, '').replace(/^[/\\]+/, '');
+    const end = afterScheme.search(/[/\\?#]/);
+    return end === -1 ? afterScheme : afterScheme.slice(0, end);
   }
 
   /** Safe log form: origin only. */

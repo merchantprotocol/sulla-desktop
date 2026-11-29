@@ -17,19 +17,25 @@ export interface ChatTabThreadHistory {
 
 export interface VisibleChat { threadId: string; hosts: ChatTabHost[] }
 
+/** `lookup-failed` means some tab's thread could not be read, so "not open" can't be proven. */
+export type ChatLocation =
+  | { status: 'visible'; chat: VisibleChat }
+  | { status: 'not-visible' }
+  | { status: 'lookup-failed' };
+
 /**
- * Finds the tab renderers that are already showing a chat thread. It only
- * reads state: no tab is created, activated or brought to the front.
+ * Finds the tab renderers that are already showing one exact chat thread. It
+ * only reads state: no tab is created, activated or brought to the front.
  */
 export class VisibleChatLocator {
   constructor(private readonly hosts: ChatTabHostSource, private readonly history: ChatTabThreadHistory) {}
 
-  /** The first thread in `threadIds` that some open tab renders, with every tab rendering it. */
-  async locateFirst(threadIds: string[]): Promise<VisibleChat | null> {
-    const wanted = threadIds.map(id => id.trim()).filter(Boolean);
-    if (wanted.length === 0) return null;
+  /** Every open tab rendering `threadId`, and nothing else. */
+  async locate(threadId: string): Promise<ChatLocation> {
+    const wanted = typeof threadId === 'string' ? threadId.trim() : '';
+    if (!wanted) return { status: 'not-visible' };
     const live = this.hosts.chatTabHosts().filter(host => !host.contents.isDestroyed());
-    if (live.length === 0) return null;
+    if (live.length === 0) return { status: 'not-visible' };
 
     const threadByTab = new Map<string, string>();
     const unknown: string[] = [];
@@ -39,23 +45,20 @@ export class VisibleChatLocator {
       else unknown.push(host.tabId);
     }
     if (unknown.length > 0) {
-      let rows = new Map<string, { thread_id?: string | null }>();
+      let rows: Map<string, { thread_id?: string | null }>;
       try {
         rows = await this.history.getByIds(unknown);
       } catch {
-        rows = new Map();
+        return { status: 'lookup-failed' };
       }
       for (const tabId of unknown) {
-        const threadId = rows.get(tabId)?.thread_id;
-        if (typeof threadId === 'string' && threadId.trim()) threadByTab.set(tabId, threadId.trim());
+        const rowThread = rows.get(tabId)?.thread_id;
+        if (typeof rowThread === 'string' && rowThread.trim()) threadByTab.set(tabId, rowThread.trim());
       }
     }
 
-    for (const threadId of wanted) {
-      const hosts = live.filter(host => threadByTab.get(host.tabId) === threadId);
-      if (hosts.length > 0) return { threadId, hosts };
-    }
-    return null;
+    const hosts = live.filter(host => threadByTab.get(host.tabId) === wanted);
+    return hosts.length > 0 ? { status: 'visible', chat: { threadId: wanted, hosts } } : { status: 'not-visible' };
   }
 
   private agentChatThread(descriptor: unknown): string {
