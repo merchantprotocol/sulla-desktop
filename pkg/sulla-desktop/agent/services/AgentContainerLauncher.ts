@@ -59,6 +59,8 @@ import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGu
 import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { onSteer, steerText } from '../utils/steerChannel';
 import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
+import { ChannelTagStreamFilter } from '../controllers/ChannelTagExtractor';
+import type { StreamContext } from '../controllers/Extractor';
 import { resolveMemorySeedDir } from '../utils/sullaPaths';
 
 import { ensureOnDemandService, setOnDemandServiceDemand } from '@pkg/backend/onDemandServices';
@@ -90,6 +92,31 @@ const IDLE_MS = 30 * 60_000;
 const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
+
+/** Display-only channel filter for the direct Claude/Codex container stream. */
+export class AgentContainerChannelTagStream {
+  private readonly filter: ChannelTagStreamFilter;
+  private visibleText = '';
+
+  constructor(
+    private readonly context: StreamContext,
+    filter = new ChannelTagStreamFilter(() => '', () => ''),
+  ) {
+    this.filter = filter;
+  }
+
+  append(text: string): void {
+    this.visibleText += this.filter.processChunk(text, this.context);
+  }
+
+  currentText(): string { return this.visibleText; }
+
+  /** Close one visible bubble without releasing a candidate split over segments. */
+  closeSegment(): void { this.visibleText = ''; }
+
+  /** Flush only at the provider's terminal boundary; unfinished syntax stays literal. */
+  finish(): void { this.visibleText += this.filter.flush(); }
+}
 /**
  * On a small guest the 4g limit is larger than the guest itself, so the guest
  * kernel's OOM killer is what bounds an agent. Make it pick the agent (whose
@@ -1960,7 +1987,11 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       });
       let output = '';
       let providerBuffer = '';
-      let streamText = '';
+      const containerChannelStream = new AgentContainerChannelTagStream({
+        state: run.state,
+        threadId: String(run.state.metadata.threadId || ''),
+        channel: String(run.state.metadata.wsChannel || 'sulla-desktop'),
+      });
       let replyStreamId = crypto.randomUUID();
       let lastStreamFlush = 0;
       let settled = false;
@@ -2023,6 +2054,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           reject(new AggregateError(error ? [error, cleanupError] : [cleanupError], 'Agent container cleanup remains pending'));
           return;
         }
+        containerChannelStream.finish();
         closeStreamingSegment();
         emitProvider('', 'thinking_complete').catch(() => {});
         if (error) {
@@ -2069,13 +2101,13 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         const now = Date.now();
         if (!force && now - lastStreamFlush < 50) return;
         lastStreamFlush = now;
-        const content = stripProtocolTagsStreaming(streamText);
+        const content = stripProtocolTagsStreaming(containerChannelStream.currentText());
         if (content.trim()) emitProvider(content, 'streaming').catch(() => {});
       };
       const closeStreamingSegment = () => {
         flushStream(true);
-        if (streamText.trim()) emitProvider('', 'streaming_complete').catch(() => {});
-        streamText = '';
+        if (containerChannelStream.currentText().trim()) emitProvider('', 'streaming_complete').catch(() => {});
+        containerChannelStream.closeSegment();
         replyStreamId = crypto.randomUUID();
       };
       const activity = (message: string) => {
@@ -2102,7 +2134,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
             else runTools.finished(run.state.metadata, item.id);
           }
           if (kind === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string') {
-            streamText += `${ streamText.trim() ? '\n\n' : '' }${ item.text }`;
+            containerChannelStream.append(`${ containerChannelStream.currentText().trim() ? '\n\n' : '' }${ item.text }`);
             closeStreamingSegment();
           } else if (event.type === 'item.started') {
             if (kind === 'command_execution') activity(typeof item.command === 'string' ? `$ ${ item.command.slice(0, 120) }` : 'Running a shell command');
@@ -2115,7 +2147,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         }
         const nested = event.event;
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'text_delta' && typeof nested.delta.text === 'string') {
-          streamText += nested.delta.text;
+          containerChannelStream.append(nested.delta.text);
           flushStream();
         }
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'thinking_delta' && typeof nested.delta.thinking === 'string') {

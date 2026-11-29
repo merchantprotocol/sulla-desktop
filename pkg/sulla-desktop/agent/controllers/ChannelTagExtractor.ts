@@ -14,6 +14,7 @@ const OPEN = '<channel:';
 const OPENING = /^<channel:([\w.-]+(?:#[\w.-]+)?)([^>]*)>/i;
 const MAX_PARTIAL_OPENING = 200;
 const MAX_HELD_BLOCK = 64 * 1024;
+export const CHANNEL_TAG_OVERSIZED_MESSAGE = '[Channel message was not delivered because it exceeded the 64 KiB limit.]';
 export const A2A_CARD_MARKER = '⟦SULLA_A2A:';
 
 interface ChannelCard { id: string; to: string; targetId?: string; body: string; status: 'sent'; }
@@ -28,16 +29,33 @@ interface ChannelCard { id: string; to: string; targetId?: string; body: string;
  */
 export class ChannelTagStreamFilter {
   private pending = '';
+  private discardingOversizedBlock = false;
+  private discardedBlockTail = '';
   private fenced = false;
   private inlineTicks = 0;
   private lastProcessedCharacter = '';
 
-  constructor(private readonly onBlock: (target: string, attributes: string, body: string, ctx: StreamContext) => string) {}
+  constructor(
+    private readonly onBlock: (target: string, attributes: string, body: string, ctx: StreamContext) => string,
+    private readonly onOversizedBlock: () => string = () => CHANNEL_TAG_OVERSIZED_MESSAGE,
+  ) {}
 
   processChunk(chunk: string, ctx: StreamContext): string {
-    const previousPendingLength = this.pending.length;
+    if (this.discardingOversizedBlock) {
+      const combined = this.discardedBlockTail + chunk;
+      const closing = this.findClosingTag(combined, 0);
+      if (!closing) {
+        // Keep a bounded suffix so a closer split over provider chunks is still recognized.
+        this.discardedBlockTail = combined.slice(-(MAX_HELD_BLOCK - 1));
+        return '';
+      }
+      this.discardingOversizedBlock = false;
+      this.discardedBlockTail = '';
+      chunk = combined.slice(closing.index + closing.length);
+    }
+
     this.pending += chunk;
-    const { output, remainder } = this.consume(this.pending, ctx, false, previousPendingLength);
+    const { output, remainder } = this.consume(this.pending, ctx, false);
     this.pending = remainder;
     return output;
   }
@@ -49,13 +67,17 @@ export class ChannelTagStreamFilter {
 
   /** Release an unfinished candidate as ordinary text at the end of a turn. */
   flush(): string {
-    const remainder = this.pending;
+    // Once a block crosses the cap its body is intentionally lost; never turn a
+    // later final flush into a path for publishing that private text.
+    const remainder = this.discardingOversizedBlock ? '' : this.pending;
     this.reset();
     return remainder;
   }
 
   reset(): void {
     this.pending = '';
+    this.discardingOversizedBlock = false;
+    this.discardedBlockTail = '';
     this.fenced = false;
     this.inlineTicks = 0;
     this.lastProcessedCharacter = '';
@@ -65,7 +87,6 @@ export class ChannelTagStreamFilter {
     input: string,
     ctx: StreamContext,
     final: boolean,
-    previousPendingLength = 0,
   ): { output: string; remainder: string } {
     let output = '';
     let i = 0;
@@ -99,25 +120,27 @@ export class ChannelTagStreamFilter {
 
           const target = opening[1]!;
           const attributes = opening[2] ?? '';
-          const closeTag = `</channel:${ target }>`;
-          const closeSearchFrom = Math.max(opening[0].length, previousPendingLength - closeTag.length);
-          const closeRelativeAt = tail.slice(closeSearchFrom).toLowerCase().indexOf(closeTag.toLowerCase());
-          const closeAt = closeRelativeAt < 0 ? -1 : closeSearchFrom + closeRelativeAt;
-          if (closeAt < 0) {
-            const nestedSearchFrom = Math.max(opening[0].length, previousPendingLength - (OPEN.length - 1));
-            const nestedRelativeAt = tail.slice(nestedSearchFrom).toLowerCase().indexOf(OPEN);
-            const nestedAt = nestedRelativeAt < 0 ? -1 : nestedSearchFrom + nestedRelativeAt;
+          const closing = this.findClosingTag(tail, opening[0].length);
+          const closeAt = closing?.index ?? -1;
+          if (!closing) {
+            // A nested opener invalidates the outer candidate. Preserve its
+            // literal prefix, then allow the inner candidate to be classified.
+            const nestedAt = tail.toLowerCase().indexOf(OPEN, opening[0].length);
             if (!final && nestedAt >= 0) {
-              // Nested channel tags are malformed: preserve the outer prefix,
-              // then let the inner tag be parsed independently.
               append(tail.slice(0, nestedAt));
               i += nestedAt;
               continue;
             }
             if (!final && tail.length <= MAX_HELD_BLOCK) return { output, remainder: tail };
-            if (!final && tail.length > MAX_HELD_BLOCK) {
-              // A never-closed block must not grow the holdback without bound.
-              append(tail);
+            if (tail.length > MAX_HELD_BLOCK) {
+              // Oversized candidates are not safe to deliver or display. Tell
+              // the user without exposing the body, then discard through the
+              // eventual closer using bounded memory.
+              append(this.onOversizedBlock());
+              if (!final) {
+                this.discardingOversizedBlock = true;
+                this.discardedBlockTail = tail.slice(-(MAX_HELD_BLOCK - 1));
+              }
               i = input.length;
               continue;
             }
@@ -126,12 +149,11 @@ export class ChannelTagStreamFilter {
             continue;
           }
 
-          const blockLength = closeAt + closeTag.length;
+          const blockLength = closeAt + closing.length;
           const raw = tail.slice(0, blockLength);
           if (blockLength > MAX_HELD_BLOCK) {
-            // Oversized blocks are not routed, even if a close tag eventually
-            // arrives; this keeps streaming and persisted views consistent.
-            append(raw);
+            // Oversized blocks are never routed or shown as raw protocol text.
+            append(this.onOversizedBlock());
             i += blockLength;
             continue;
           }
@@ -156,6 +178,15 @@ export class ChannelTagStreamFilter {
       append(input[i++]);
     }
     return { output, remainder: '' };
+  }
+
+  private findClosingTag(text: string, from: number): { index: number; length: number } | undefined {
+    // Keep the historical closer grammar (its channel/id need not repeat the
+    // opener's selector); routing always uses the opener target above.
+    const closingPattern = /<\/channel:[\w.-]+(?:#[\w.-]+)?>/ig;
+    closingPattern.lastIndex = from;
+    const match = closingPattern.exec(text);
+    return match ? { index: match.index, length: match[0].length } : undefined;
   }
 }
 

@@ -153,6 +153,63 @@ describe('ChannelTagExtractor', () => {
     ]);
   });
 
+  it('routes the second block after a long held block closes in the same chunk', () => { // risk: cross-provider handoff loss and raw private content leaking after a stream buffer boundary
+    const extractor = new ChannelTagExtractor();
+    const ctx = { channel: 'worker', threadId: 'sender', state: {} } as any;
+    const longBody = `private first body ${ 'x'.repeat(48 * 1024) }`;
+    const firstOpening = '<channel:manager#thread-a>';
+    const firstClosing = '</channel:manager#thread-a>';
+    const second = '<channel:reviewer#thread-b>private second body</channel:reviewer#thread-b>';
+
+    expect(extractor.processChunk(firstOpening + longBody, ctx)).toBe('');
+    const output = extractor.processChunk(firstClosing + second + ' visible after', ctx);
+
+    expect(output.match(/⟦SULLA_A2A:/g)).toHaveLength(2);
+    expect(output).toContain(' visible after');
+    expect(output).not.toContain('<channel:');
+    expect(output).not.toContain('private first body');
+    expect(output).not.toContain('private second body');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls.map(call => call[1].data.envelope)).toMatchObject([
+      { targetId: 'thread-a', body: longBody },
+      { targetId: 'thread-b', body: 'private second body' },
+    ]);
+  });
+
+  it('accepts the legacy bare closer and routes by the opener target', () => { // risk: losing a channel handoff when an older producer omits #id on its closer
+    const extractor = new ChannelTagExtractor();
+    const response = { content: 'before <channel:manager#thread-a>private payload</channel:manager> after' } as any;
+    const rendered = extractor.processComplete(response, { channel: 'worker', threadId: 'sender', state: {} } as any);
+
+    expect(rendered).toContain('⟦SULLA_A2A:');
+    expect(rendered).not.toContain('<channel:');
+    expect(rendered).not.toContain('private payload');
+    expect(rendered).toContain(' after');
+    expect(send).toHaveBeenCalledExactlyOnceWith('manager', expect.objectContaining({ data: expect.objectContaining({ envelope: expect.objectContaining({ targetId: 'thread-a', body: 'private payload' }) }) }));
+  });
+
+  it('never exposes an oversized channel body and surfaces a safe delivery error', () => { // risk: private A2A content leaks when the bounded holdback is exceeded
+    const extractor = new ChannelTagExtractor();
+    const ctx = { channel: 'worker', threadId: 'sender', state: {} } as any;
+    const body = `oversized private ${ 's'.repeat(70 * 1024) }`;
+    const opening = '<channel:manager#thread-a>';
+    const closing = '</channel:manager#thread-a>';
+    const streamed = extractor.processChunk(opening + body, ctx);
+
+    expect(streamed).toMatch(/not delivered/i);
+    expect(streamed).not.toContain('<channel:');
+    expect(streamed).not.toContain('oversized private');
+    expect(extractor.processChunk(closing + ' safe prose', ctx)).toBe(' safe prose');
+    expect(extractor.flushStream()).toBe('');
+
+    const response = { content: opening + body + closing } as any;
+    const finalText = extractor.processComplete(response, ctx);
+    expect(finalText).toMatch(/not delivered/i);
+    expect(finalText).not.toContain('<channel:');
+    expect(finalText).not.toContain('oversized private');
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('releases an unclosed channel candidate literally at stream end instead of swallowing the reply', () => { // risk: malformed output is silently lost after a long-running stream
     const extractor = new ChannelTagExtractor();
     const ctx = { channel: 'worker', threadId: 't', state: {} } as any;
