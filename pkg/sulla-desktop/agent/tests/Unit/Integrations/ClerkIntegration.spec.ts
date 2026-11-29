@@ -30,7 +30,7 @@ vi.mock('@pkg/agent/services/WebSocketClientService', () => ({
   getWebSocketClientService: () => ({ connect: () => {}, onMessage: () => () => {}, send: async() => true }),
 }));
 
-import { ChatCompletionsServer } from '../../../../main/chatCompletionsServer';
+import { ChatCompletionsServer, getChatCompletionsServer } from '../../../../main/chatCompletionsServer';
 import { ExecWorker } from '../../../tools/meta/exec';
 import * as commandRunner from '../../../tools/util/CommandRunner';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
@@ -40,7 +40,7 @@ import { HttpDesktopExecutor } from '../../../../../../packages/runtime-protocol
 import { getMCPServerHost, MCPServerHost } from '../../../../main/MCPServerHost';
 import { toolRegistry } from '../../../tools/registry';
 import type { BaseThreadState } from '../../../nodes/Graph';
-import { startRelayToolTunnel, stopRelayToolTunnel } from '../../../../main/relayToolTunnel';
+import { startLocalToolTunnel, stopLocalToolTunnel, startRelayToolTunnel, stopRelayToolTunnel } from '../../../../main/relayToolTunnel';
 import { RelayToolTunnel } from '../../../../runtime/relayTunnelClient';
 import { ClerkApiRoute } from '../../../../main/ClerkApiRoute';
 import { configuredVaultBrokerProvider, LocalVaultBrokerClient } from '../../../../vault-broker';
@@ -2010,7 +2010,7 @@ describe('Clerk guarded egress', () => {
 });
 
 describe('Desktop relay dispatch', () => {
-  it('forwards an ordinary tool but refuses a registered Clerk tool before loading it', async() => {
+  it('forwards registered tools in ordinary categories and Clerk through the same relay dispatcher', async() => {
     // Exercise the configured Desktop callback without a socket or an actual integration.
     const load = vi.fn(async() => ({ invoke: async() => ({ success: true, result: 'pong' }) }));
     toolRegistry.register('meta_fixture_ping', '', 'meta', load);
@@ -2022,11 +2022,81 @@ describe('Desktop relay dispatch', () => {
       const execute = startRelayToolTunnel()!['options'].execute;
       const signal = new AbortController().signal;
       expect(await execute(context, 'meta', 'fixture_ping', {}, signal)).toEqual({ success: true, result: 'pong' });
-      expect(await execute(context, 'clerk', 'fixture_ping', {}, signal)).toMatchObject({
-        success: false, error: { code: 'clerk_relay_forbidden' },
-      });
-      expect(load).toHaveBeenCalledTimes(1);
+      expect(await execute(context, 'clerk', 'fixture_ping', {}, signal)).toEqual({ success: true, result: 'pong' });
+      expect(load).toHaveBeenCalledTimes(2);
     } finally { stopRelayToolTunnel(); start.mockRestore(); vi.unstubAllEnvs(); }
+  });
+});
+
+describe('Desktop local tool tunnel dispatch', () => {
+  it('runs Clerk reads and keeps production approval on the real local tunnel path', async() => {
+    const f = fixture();
+    const start = vi.spyOn(RelayToolTunnel.prototype, 'start').mockImplementation(() => {});
+    const apiToken = vi.spyOn(getChatCompletionsServer(), 'getApiToken').mockReturnValue('fixture-local-tunnel-secret');
+    const deviceIdentity = await import('../../../../main/deviceIdentity');
+    const deviceId = vi.spyOn(deviceIdentity, 'getDesktopDeviceId').mockResolvedValue('fixture-device');
+    const ownerId = vi.spyOn(configuredVaultBrokerProvider, 'getLocalVaultPrincipalId').mockResolvedValue(context.sub);
+    const broker = vi.spyOn(configuredVaultBrokerProvider, 'requireConfiguredCredentialBroker').mockReturnValue(f.broker);
+    const approvalClient = vi.spyOn(configuredVaultBrokerProvider, 'getConfiguredApprovalClient').mockReturnValue({
+      approve: (operationId: string) => ({
+        approvalId: f.brokerExecution.approve('approval-service', 'fixture-approval-token', operationId).approvalId,
+      }),
+    } as any);
+    const previousDecisions = toolDecisionPort.resolve();
+    toolDecisionPort.register({
+      request:                f.decide,
+      findApprovalForPayload: (key, value) => Promise.resolve([...f.decisionRecords.values()].find(record => record.payload?.[key] === value)),
+      requiresApproval:       () => Promise.resolve(false),
+    });
+    toolRegistry.registerManifests(clerkToolManifests);
+
+    const now = Math.floor(Date.now() / 1_000);
+    const relayContext: import('../../../../runtime/relayProtocol').RelayToolExecutionContext = {
+      v:          1,
+      iss:        'sulla-desktop',
+      aud:        'sulla-tools',
+      sub:        context.sub,
+      agent_id:   'fixture-agent',
+      pod_id:     'sulla-agent-x',
+      thread_id:  'fixture-thread',
+      job_id:     'fixture-job',
+      scopes:     ['clerk/*'],
+      iat:        now,
+      exp:        now + 3_600,
+      jti:        'fixture-local-jti',
+      request_id: 'fixture-local-request',
+    };
+    const signal = new AbortController().signal;
+    try {
+      f.send.mockResolvedValueOnce({ status: 200, headers: {}, body: { id: 'user_a' } });
+      const tunnel = await startLocalToolTunnel();
+      const execute = tunnel['options'].execute;
+      const staged = await execute(relayContext, 'clerk', 'get_user', { user_id: 'user_a', environment: 'staging' }, signal);
+      expect(staged).toEqual({ success: true, result: { id: 'user_a' } });
+      expect(f.send).toHaveBeenCalledTimes(1);
+      expect(f.send.mock.calls[0]?.[0]).toEqual(new URL('https://api.clerk.com/v1/users/user_a'));
+
+      const write = { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } };
+      const pending = await execute(relayContext, 'clerk', 'update_user', write, signal);
+      expect(pending).toMatchObject({ success: true, result: { status: 'approval_pending', operationId: expect.any(String) } });
+      const operationId = (pending as { result: { operationId: string } }).result.operationId;
+      expect(operationId).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(f.decide).toHaveBeenCalledTimes(1);
+      expect(f.send).toHaveBeenCalledTimes(1);
+
+      f.settle('approved');
+      const sendsBeforeRetry = f.send.mock.calls.length;
+      f.send.mockResolvedValueOnce({ status: 200, headers: {}, body: { id: 'user_a' } });
+      const retried = await execute(relayContext, 'clerk', 'update_user', { ...write, operationId }, signal);
+      expect(retried).toEqual({ success: true, result: { id: 'user_a' } });
+      expect(f.send).toHaveBeenCalledTimes(sendsBeforeRetry + 1);
+      expect(f.send.mock.calls.at(-1)?.[0]).toEqual(new URL('https://api.clerk.com/v1/users/user_a'));
+    } finally {
+      stopLocalToolTunnel();
+      toolDecisionPort.register(previousDecisions);
+      approvalClient.mockRestore(); broker.mockRestore(); ownerId.mockRestore(); deviceId.mockRestore(); apiToken.mockRestore();
+      start.mockRestore();
+    }
   });
 });
 

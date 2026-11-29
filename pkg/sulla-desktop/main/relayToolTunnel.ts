@@ -15,9 +15,9 @@ import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { getCurrentUserId } from '@pkg/main/sullaCloudAuth';
 import type { RelayToolExecutionContext, RelayToolResult } from '@pkg/runtime/relayProtocol';
 import { RelayToolTunnel } from '@pkg/runtime/relayTunnelClient';
+import { loopbackOrigin } from '@pkg/utils/instance';
 import Logging from '@pkg/utils/logging';
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '@pkg/vault-broker';
-import { loopbackOrigin } from '@pkg/utils/instance';
 
 const console = Logging.background;
 export async function executeThroughRegistry(
@@ -32,11 +32,6 @@ export async function executeThroughRegistry(
   const resolvedName = toolRegistry.resolveRegisteredName(category, toolName);
   if (!resolvedName) {
     return { success: false, error: { code: 'tool_not_found', message: `Tool ${ category }/${ toolName } not registered` } };
-  }
-  // Neither relay tunnel carries the live session required by Clerk.
-  if (category === 'clerk') {
-    return { success: false, error: { code: 'clerk_relay_forbidden',
-      message: 'Clerk tools are not available over the relay transport; use the direct Desktop executor.' } };
   }
   // Tool instances carry mutable state, approval signals, and verified caller
   // identity. A cached singleton lets concurrent calls overwrite each other.

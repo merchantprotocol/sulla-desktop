@@ -121,7 +121,7 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
   let ctx: ToolExecutionContext;
   try {
-    const claims = await verifyCapabilityToken(bearer, config.signingKey, { category: 'clerk', tool: tool.name, revocations });
+    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category: 'clerk', tool: tool.name, revocations });
     ctx = { ...claims, request_id: requestId };
   } catch (error) {
     const auth = error instanceof CapabilityTokenError ? error : new CapabilityTokenError('invalid', 'Capability verification failed');
