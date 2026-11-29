@@ -27,8 +27,12 @@ class TypingSourceFixture {
     return { id: 'stream' as MessageId, kind: 'streaming', text, createdAt: this.start + 1 } as Message;
   }
 
-  reply(): Message {
-    return { id: 'reply' as MessageId, kind: 'sulla', text: 'Done', model: '', createdAt: this.start + 2 } as Message;
+  reply(replyDisposition?: 'interim' | 'final'): Message {
+    return { id: 'reply' as MessageId, kind: 'sulla', text: 'Done', model: '', createdAt: this.start + 2, ...(replyDisposition ? { replyDisposition } : {}) } as Message;
+  }
+
+  streamingRun(): RunState {
+    return { phase: 'streaming', startedAt: this.start, messageId: 'reply' as MessageId };
   }
 
   agent(overrides: Partial<TypingIndicatorAgentSource['row']> = {}, state: TypingIndicatorAgentSource['state'] = 'working'): TypingIndicatorAgentSource {
@@ -40,7 +44,7 @@ class TypingSourceFixture {
 
   source(overrides: Partial<TypingIndicatorSource> = {}): TypingIndicatorSource {
     return {
-      threadId: 'thread-a', threadUpdatedAt: this.start, runState: this.thinking(), remoteRunning: false,
+      threadId: 'thread-a', threadUpdatedAt: this.start, reportingLevel: 'info', runState: this.thinking(), remoteRunning: false,
       messages: [this.user('u1')], agents: [], waiting: false, retryAvailable: true, ...overrides,
     };
   }
@@ -106,5 +110,54 @@ describe('TypingIndicatorInputBuilder', () => {
     vi.advanceTimersByTime(10_000);
     expect(state.state.kind).toBe('stalled');
     state.dispose();
+  });
+
+  // risk: blank tail (T1) — Brief hides streaming text, so the bubble must keep the tail until the final reply shows.
+  it('keeps the bubble in Brief while the answer streams and hides it once the final reply lands', () => {
+    vi.useFakeTimers();
+    const fixture = new TypingSourceFixture();
+    vi.setSystemTime(fixture.start);
+    const state = new TypingIndicatorState();
+    const streamingTurn = [fixture.user('u1'), fixture.streaming('Half an answer')];
+
+    state.update(fixture.builder.build(fixture.source({ reportingLevel: 'fatal', runState: fixture.streamingRun(), messages: streamingTurn })));
+    expect(state.state.kind).toBe('running');
+    expect(state.state.shouldRender).toBe(true);
+    expect(state.state.bubbleVisible).toBe(true);
+
+    // An interim sealed segment is hidden in Brief too, so the bubble stays.
+    state.update(fixture.builder.build(fixture.source({
+      reportingLevel: 'fatal', runState: fixture.thinking(), messages: [fixture.user('u1'), fixture.reply('interim')],
+    })));
+    expect(state.state.bubbleVisible).toBe(true);
+
+    // The final reply closes the bubble even while the root still reads 'streaming'.
+    state.update(fixture.builder.build(fixture.source({
+      reportingLevel: 'fatal', runState: fixture.streamingRun(), messages: [fixture.user('u1'), fixture.reply('final')],
+    })));
+    expect(state.state.kind).toBe('hidden');
+    expect(state.state.shouldRender).toBe(false);
+
+    state.update(fixture.builder.build(fixture.source({
+      reportingLevel: 'fatal', runState: { phase: 'idle' }, messages: [fixture.user('u1'), fixture.reply('final')],
+    })));
+    expect(state.state.shouldRender).toBe(false);
+    state.dispose();
+  });
+
+  // risk: duplicate tail — in Standard and Detailed the streaming text takes the bubble's place.
+  it('hides the bubble while text streams in Standard and Detailed', () => {
+    vi.useFakeTimers();
+    const fixture = new TypingSourceFixture();
+    vi.setSystemTime(fixture.start);
+    for (const reportingLevel of ['info', 'debug'] as const) {
+      const state = new TypingIndicatorState();
+      state.update(fixture.builder.build(fixture.source({
+        reportingLevel, runState: fixture.streamingRun(), messages: [fixture.user('u1'), fixture.streaming('Half')],
+      })));
+      expect(state.state.kind).toBe('streaming');
+      expect(state.state.shouldRender).toBe(false);
+      state.dispose();
+    }
   });
 });

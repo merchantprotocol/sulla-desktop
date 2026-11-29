@@ -256,10 +256,11 @@ const canRetryLatestUserMessage = computed(() => {
 
 const typingState = new TypingIndicatorState();
 const typingIndicator = typingState.state;
-const typingInputBuilder = new TypingIndicatorInputBuilder();
+const typingInputBuilder = new TypingIndicatorInputBuilder(reporting);
 const typingInput = computed(() => typingInputBuilder.build({
   threadId: controller.thread.value.id,
   threadUpdatedAt: controller.thread.value.updatedAt,
+  reportingLevel: props.reportingLevel,
   runState: controller.runState.value,
   // Remote/mobile-driven runs never touch the local runState; the composer's remote session publishes them here.
   remoteRunning: controller.remoteRunning.value,

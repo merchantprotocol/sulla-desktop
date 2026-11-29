@@ -5,7 +5,9 @@
 
 import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { Message, StreamingMessage } from '../../models/Message';
+import type { ReportingLevel } from '../../models/ReportingLevel';
 import type { RunState } from '../../models/RunState';
+import { TranscriptReporting } from './toolGroups';
 import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from './TypingIndicatorState';
 
 /** The scoped sub-agent fields the typing bubble reads (a PresentedThreadAgent satisfies it). */
@@ -26,6 +28,8 @@ export interface TypingIndicatorAgentSource {
 export interface TypingIndicatorSource {
   readonly threadId: string;
   readonly threadUpdatedAt: number;
+  /** The transcript's reporting level; Brief hides live streaming text. */
+  readonly reportingLevel: ReportingLevel;
   readonly runState: RunState;
   /** A remote/mobile-driven run is live; the local runState stays idle. */
   readonly remoteRunning: boolean;
@@ -41,6 +45,8 @@ export interface TypingIndicatorSource {
  * which is what resets the bubble's 60-second stall timer.
  */
 export class TypingIndicatorInputBuilder {
+  constructor(private readonly reporting: TranscriptReporting = new TranscriptReporting()) {}
+
   build(source: TypingIndicatorSource): TypingIndicatorInput {
     const { runState, remoteRunning } = source;
     const currentTurn = this.currentTurn(source.messages);
@@ -69,11 +75,24 @@ export class TypingIndicatorInputBuilder {
       agents,
       waiting: source.waiting,
       assistantStreaming: streaming.length > 0,
-      finalReply: !remoteRunning && TypingIndicatorState.hasTerminalReply(currentTurn, runState),
+      streamingTextVisible: this.reporting.showsStreamingText(source.reportingLevel),
+      finalReply: !remoteRunning && (TypingIndicatorState.hasTerminalReply(currentTurn, runState) ||
+        this.hasVisibleFinalReply(currentTurn, source.reportingLevel)),
       retryAvailable: source.retryAvailable,
       activityAt,
       activityKey,
     };
+  }
+
+  /**
+   * Brief keeps the bubble through streaming, so the turn-ending reply itself
+   * closes it; the root run can still read 'streaming' for a moment after the
+   * final segment lands, and the bubble must never sit beside that reply.
+   */
+  private hasVisibleFinalReply(currentTurn: readonly Message[], level: ReportingLevel): boolean {
+    if (this.reporting.showsStreamingText(level)) return false;
+    const last = currentTurn[currentTurn.length - 1];
+    return last?.kind === 'sulla' && last.replyDisposition === 'final';
   }
 
   /** Messages after the latest user message. */
