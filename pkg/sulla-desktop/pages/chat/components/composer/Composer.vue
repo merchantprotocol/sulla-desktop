@@ -42,6 +42,8 @@
               v-if="statusThreadId && threadActivity"
               class="dock-rollup"
               :thread-id="statusThreadId"
+              :active="statusRunActive.value"
+              :run-epoch="threadActivity?.runEpoch.value ?? 0"
               :check-ins="statusCheckIns"
               :root-fallback="statusRootFallback"
               @consumer-attached="threadActivity?.attachConsumer()"
@@ -317,7 +319,9 @@ const remoteTransport: RemoteChatTransport = {
 const remoteChat = new RemoteChatSession(controller, remoteTransport, text => {
   if (draft.value.trim() === text) draft.value = '';
 }, () => tabActive?.value !== false);
-const isRunActive = computed(() => ComposerGlow.isRunning(remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value, threadActivity?.projection.value.agents ?? []));
+const statusRunActive = computed(() => remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value);
+watch(statusRunActive, active => threadActivity?.setRunActive(active), { immediate: true, flush: 'sync' });
+const isRunActive = computed(() => ComposerGlow.isRunning(statusRunActive.value, threadActivity?.projection.value.agents ?? []));
 const isDocumentHidden = ref(false);
 function updateDocumentVisibility(): void {
   isDocumentHidden.value = document.visibilityState === 'hidden' || !document.hasFocus();
@@ -472,8 +476,8 @@ const filesImportError = ref('');
 
 // ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
-  return controller.isRunning.value
-    ? 'send while Sulla is working — queued'
+  return statusRunActive.value
+    ? 'Message Sulla — it will steer the current turn'
     : 'Ask Sulla anything…';
 });
 
