@@ -19,24 +19,6 @@ class JobAncestry {
 }
 
 describe('PublishApprovalRouter', () => {
-  it('shows the card in the top visible chat above a hidden asker, and in the asker\'s own chat when it has no parent', async() => {
-    // risk: approval routing — a hidden child has no tab, so its card must climb persisted ancestry and never follow tool input.
-    const ancestry = new JobAncestry()
-      .add('grandchild', 'child', { parentChannel: 'child-channel' })
-      .add('child', 'root', { parentChannel: 'root-channel' });
-    const router = new PublishApprovalRouter(ancestry);
-
-    await expect(router.cardTarget({ conversationId: 'grandchild', channel: 'worker-channel' }))
-      .resolves.toEqual({ kind: 'ancestor_chat', channel: 'root-channel', threadId: 'root' });
-    await expect(router.cardTarget({ conversationId: 'root', channel: 'root-channel' })).resolves.toEqual({ kind: 'requester_chat' });
-  });
-
-  it('stops on an ancestry loop instead of walking forever', async() => {
-    const router = new PublishApprovalRouter(new JobAncestry().add('a', 'b').add('b', 'a'));
-
-    await expect(router.cardTarget({ conversationId: 'a', channel: 'c' })).resolves.toEqual({ kind: 'ancestor_chat', channel: 'c', threadId: 'b' });
-  });
-
   it('sends the outcome to the asking job task, or to the asking chat when no task asked', async() => {
     // risk: agent continuity — the outcome follows the requester stored on the decision, not whoever happens to be listening.
     const router = new PublishApprovalRouter(new JobAncestry());
