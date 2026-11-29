@@ -20,6 +20,10 @@ import { DecisionEscalationService } from './DecisionEscalationService';
 import { DecisionHolderNotifier } from './DecisionHolderNotifier';
 import { DecisionParentFyiNotifier } from './DecisionParentFyiNotifier';
 import { RoutedQuestionAnswerRecovery } from './RoutedQuestionAnswerRecovery';
+import { DecisionChatCardComposer, type DecisionChatCard } from './DecisionChatCard';
+import { DecisionCardTargetResolver } from './DecisionCardTargetResolver';
+import { DecisionChatCardWriter } from './DecisionChatCardWriter';
+import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
 
@@ -36,6 +40,11 @@ export interface BlockerDecisionInput {
 /** Durable human requests retain their context after execution waiters expire.
  * Late question answers enter the original chat mailbox; expired approvals fail closed.
  * No tool arguments or credentials are copied into cloud snapshots.
+ *
+ * This is the only creator of human decisions and their chat cards. request and
+ * requestQuestion save the Decide row together with its one chat-card outbox
+ * entry (same id) and deliver that card; callers receive receipts and never
+ * emit a card of their own.
  */
 export class DecisionService {
   private readonly pendingDecisions: PendingDecisionRepository;
@@ -46,6 +55,9 @@ export class DecisionService {
   private readonly routeResolver: DecisionRouteResolver;
   private readonly askerWaiter: DecisionQuestionAskerWaiter;
   private readonly parentFyiNotifier: DecisionParentFyiNotifier;
+  private readonly cardTargets: DecisionCardTargetResolver;
+  private readonly cardWriter: DecisionChatCardWriter;
+  private readonly cardComposer = new DecisionChatCardComposer();
   private readonly escalation: Pick<DecisionEscalationService, 'start' | 'reconcile' | 'answerAsAgent' | 'answerAsHuman' | 'authorize' | 'passFromResolveAs' | 'historyForAction'>;
 
   constructor(
@@ -60,6 +72,8 @@ export class DecisionService {
       escalation?: DecisionService['escalation'];
       holderNotifier?: DecisionHolderNotifier;
       parentFyiNotifier?: DecisionParentFyiNotifier;
+      cardTargets?: DecisionCardTargetResolver;
+      cardWriter?: DecisionChatCardWriter;
     } = {},
   ) {
     this.pendingDecisions = repositories.pendingDecisions ?? new PendingDecisionRepository(postgresClient);
@@ -69,6 +83,8 @@ export class DecisionService {
     this.routeResolver = repositories.routeResolver ?? new DecisionRouteResolver(this.pendingDecisions);
     this.askerWaiter = repositories.askerWaiter ?? new DecisionAskerWaiter();
     this.parentFyiNotifier = repositories.parentFyiNotifier ?? new DecisionParentFyiNotifier(undefined, this.authorityPolicy);
+    this.cardTargets = repositories.cardTargets ?? new DecisionCardTargetResolver(this.pendingDecisions);
+    this.cardWriter = repositories.cardWriter ?? new DecisionChatCardWriter(new DecisionChatCardOutboxRepository(postgresClient), async() => getWebSocketClientService());
     this.lateAnswerHandler = lateAnswerHandler ?? new LateDecisionAnswerHandler(
       this.pendingDecisions,
       { find: conversationId => this.pendingDecisions.findConversation(conversationId) },
@@ -106,6 +122,24 @@ export class DecisionService {
     const pending = this.approvalLifecycle.then(operation);
     this.approvalLifecycle = pending.then(() => undefined, () => undefined);
     return pending;
+  }
+
+  /** The one chat card for a new decision, placed in its nearest human-visible conversation. */
+  private async cardFor(record: DecisionRecord): Promise<DecisionChatCard> {
+    return this.cardComposer.compose(record, await this.cardTargets.resolve(record));
+  }
+
+  /**
+   * Put a saved card in its chat now without holding up the caller's receipt.
+   * A failed or slow send stays in the outbox for replay.
+   */
+  private deliverCard(card: DecisionChatCard): void {
+    void this.cardWriter.deliver(card).catch(() => false);
+  }
+
+  /** Retry undelivered decision cards, optionally only those shown in one conversation. */
+  async replayCards(conversationId?: string): Promise<string[]> {
+    try { return await this.cardWriter.replay(conversationId) } catch { return [] }
   }
 
   private questionWrites = Promise.resolve();
@@ -180,6 +214,10 @@ export class DecisionService {
     const operation = this.questionWrites.then(async() => {
       if (signal?.aborted) throw new Error('Request cancelled');
       if (!input.conversationId || !input.channel || !input.questions?.length) throw new Error('A question requires its original conversation and options.');
+      // Every question offers options, or is an open-text question answered in the human's own words.
+      if (input.questions.some(question => !question?.question?.trim() || (question.freeText !== true && !question.options?.length))) {
+        throw new Error('Each question needs its text and options, or must be an open-text question.');
+      }
       const asker = await this.pendingDecisions.taskForThread?.(input.conversationId);
       const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion(input);
       if (existing) {
@@ -208,20 +246,22 @@ export class DecisionService {
           answerRoute: 'inbox',
         },
       };
-      await this.decisions.insert(record, this.session);
+      const card = await this.cardFor(record);
+      await this.decisions.insert(record, this.session, card);
       await this.parentFyiNotifier.notify(record);
       const parked = options.parkAsker === false ? false : await this.askerWaiter.parkQuestionAsker(asker, record.id);
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
-      return { record, reused: false, startEscalation, ...(parked ? { parked: true } : {}) };
+      return { record, reused: false, startEscalation, card, ...(parked ? { parked: true } : {}) };
     });
     this.questionWrites = operation.then(() => undefined, () => undefined);
-    return operation.then(async({ record, reused, startEscalation, parked }) => {
+    return operation.then(async({ record, reused, startEscalation, parked, card }: { record: DecisionRecord; reused: boolean; startEscalation: boolean; parked?: boolean; card?: DecisionChatCard }) => {
       let current = record;
       if (startEscalation) {
         await this.escalation.start(record);
         current = await this.pendingDecisions.findById(record.id) ?? record;
       }
       this.changed(current);
+      if (card) this.deliverCard(card);
       return { record: current, reused, ...(parked ? { parked: true } : {}) };
     });
   }
@@ -238,8 +278,9 @@ export class DecisionService {
     let settle!: (value: DecisionOutcome) => void;
     const result = new Promise<DecisionOutcome>(resolve => { settle = resolve });
     const abort = () => { this.expire(record.id) };
+    const card = await this.cardFor(record);
     const register = async() => {
-      await this.decisions.insert(record, this.session);
+      await this.decisions.insert(record, this.session, card);
       await this.parentFyiNotifier.notify(record);
       const timer = setTimeout(() => { this.expire(record.id) }, timeoutMs);
       timer.unref?.();
@@ -250,6 +291,7 @@ export class DecisionService {
     };
     if (input.kind === 'approval' && !input.payload?.filesPublishRequestId) await this.withApprovalLifecycle(register);
     else await register();
+    this.deliverCard(card);
     return { record, result };
   }
 
@@ -257,6 +299,8 @@ export class DecisionService {
     if (!conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
     await this.reconcileExpired();
     await this.pendingDecisions.preserveAncestry(conversationId);
+    // Opening a conversation retries any of its decision cards that have not reached it yet.
+    await this.replayCards(conversationId);
     return this.reconcileVisibleApprovals(await this.pendingDecisions.listForConversation(conversationId, before));
   }
 
@@ -307,6 +351,8 @@ export class DecisionService {
     for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, Date.now())) this.changed(record);
     await new RoutedQuestionAnswerRecovery(this.pendingDecisions, this.lateAnswerHandler, record => this.changed(record)).reconcile();
     await this.escalation.reconcile();
+    // Startup and every sweep retry undelivered decision cards.
+    await this.replayCards();
   }
 
   async pendingAnswerTargets(locallyOwnedThreads: string[] = []) {

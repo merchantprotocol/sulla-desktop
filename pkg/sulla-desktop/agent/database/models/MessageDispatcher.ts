@@ -521,14 +521,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       multiSelect: q?.multiSelect === true,
       task:        q?.task === true || undefined,
       command:     q?.task === true && typeof q?.command === 'string' ? q.command : undefined,
+      freeText:    q?.freeText === true || undefined,
       options:     Array.isArray(q?.options)
         ? q.options.map((o: any) => ({
           label:       typeof o?.label === 'string' ? o.label : '',
           description: typeof o?.description === 'string' ? o.description : undefined,
         })).filter((o: any) => o.label)
         : [],
-    })).filter((q: any) => q.question && q.options.length > 0);
+    })).filter((q: any) => q.question && (q.options.length > 0 || q.freeText));
     if (!questionId || questions.length === 0) return;
+    // A replayed decision card is the same card: one per decision id per thread.
+    if (ctx.messages.some(message => message.kind === 'tool_question' && message.threadId === msgThreadId &&
+      message.toolQuestion?.questionId === questionId)) return;
 
     ctx.messages.push({
       id:        `${ Date.now() }_ws_tool_question_${ questionId }`,
