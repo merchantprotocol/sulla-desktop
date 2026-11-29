@@ -104,12 +104,12 @@
 import { computed, ref, watch } from 'vue';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
-import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
+import { PublishApprovalViewBuilder, type PublishApprovalStatus } from '@pkg/shared/publishApproval';
 
 import PublishApprovalAsk from './PublishApprovalAsk.vue';
 import PublishApprovalOutcome from './PublishApprovalOutcome.vue';
 import PublishApprovalViewer from './PublishApprovalViewer.vue';
-import { PublishApprovalCardController, type PublishApprovalSettler, type PublishCardStatus } from '../../services/publishApproval/PublishApprovalCardController';
+import { PublishApprovalCardController, type PublishApprovalSettler } from '../../services/publishApproval/PublishApprovalCardController';
 import { PublishApprovalContentController, type PublishViewMode } from '../../services/publishApproval/PublishApprovalContentController';
 import type { PublishApprovalFullSizeOpener } from '../../services/publishApproval/PublishApprovalFullSizeOpener';
 import { PublishApprovalPresenter } from '../../services/publishApproval/PublishApprovalPresenter';
@@ -144,7 +144,7 @@ const clock = computed(() => props.now ?? Date.now());
 const display = computed(() => card.display(view.value, clock.value));
 const status = computed(() => card.status(view.value, clock.value));
 const settled = computed(() => card.settled(view.value, clock.value));
-const settledStatus = computed(() => status.value as Exclude<PublishCardStatus, 'pending' | 'publishing'>);
+const settledStatus = computed(() => status.value as Exclude<PublishApprovalStatus, 'pending' | 'publishing'>);
 const draftReady = computed(() => content.draftReady());
 const canApprove = computed(() => card.canAct(view.value, draftReady.value, clock.value));
 const isCode = computed(() => content.state.draft?.state === 'ready' && content.state.draft.kind === 'code');

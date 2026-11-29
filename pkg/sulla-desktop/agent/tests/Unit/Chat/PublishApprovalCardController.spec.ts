@@ -86,8 +86,8 @@ describe('PublishApprovalCardController', () => {
 
   it('shows an approved record without a publish outcome as Publishing, with no actions and never Published', async() => {
     // risk: data accuracy — approved is not published until Files confirms; the card must not claim it early.
-    const { store, controller, view } = setup();
-    const approvedNotYetPublished = { ...view, status: 'publishing' as const };
+    // The human approved; Files has not reported an outcome yet.
+    const { store, controller, view: approvedNotYetPublished } = setup(record({ status: 'approved', settledAt: NOW - 1_000 } as Partial<DecisionRecord>));
     expect(controller.display(approvedNotYetPublished)).toBe('publishing');
     expect(controller.settled(approvedNotYetPublished)).toBe(false);
     expect(controller.canAct(approvedNotYetPublished, true)).toBe(false);
@@ -95,9 +95,12 @@ describe('PublishApprovalCardController', () => {
     expect(await controller.approve(approvedNotYetPublished, true)).toBe(false);
     expect(await controller.decline(approvedNotYetPublished)).toBe(false);
     expect(store.calls).toEqual([]);
-    const failed = { ...view, status: 'failed' as const, error: 'Files refused the publish.' };
+    const failed = PublishApprovalViewBuilder.fromRecord(record({ status: 'approved' }, { publishOutcome: { state: 'failed', error: 'Files refused the publish.' } }));
     expect(controller.display(failed)).toBe('failed');
+    expect(failed.error).toBe('Files refused the publish.');
     expect(controller.settled(failed)).toBe(true);
+    const published = PublishApprovalViewBuilder.fromRecord(record({ status: 'approved' }, { publishOutcome: { state: 'published' } }));
+    expect(controller.display(published)).toBe('published');
   });
 
   it('cannot approve a draft that failed to load but can still decline it', async() => {

@@ -40,11 +40,12 @@
 </template>
 
 <script setup lang="ts">
-import type { PublishCardStatus } from '../../services/publishApproval/PublishApprovalCardController';
+import type { PublishApprovalStatus } from '@pkg/shared/publishApproval';
+
 import type { PublishApprovalCopy } from '../../services/publishApproval/PublishApprovalPresenter';
 
 defineProps<{
-  status: Exclude<PublishCardStatus, 'pending' | 'publishing'>;
+  status: Exclude<PublishApprovalStatus, 'pending' | 'publishing'>;
   copy: PublishApprovalCopy;
   settledLabel: string;
   askedLabel: string;

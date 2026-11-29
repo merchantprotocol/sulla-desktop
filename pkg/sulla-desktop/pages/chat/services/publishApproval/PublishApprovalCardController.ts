@@ -15,13 +15,11 @@ export interface PublishApprovalSettler {
 }
 
 /**
- * Durable status as the card reads it. `publishing` is the record approved with no publish outcome yet:
- * the human said yes, Files hasn't confirmed, so the card must never show Published (or green) for it.
+ * What the card shows. Durable `publishing` is a record approved with no publish outcome yet: the human said
+ * yes, Files hasn't confirmed, so it never shows as Published. `publishing`/`declining` also cover the local
+ * window while the one settle call is in flight.
  */
-export type PublishCardStatus = PublishApprovalStatus | 'publishing';
-
-/** What the card shows. `publishing`/`declining` also cover the local window while the one settle call is in flight. */
-export type PublishCardDisplayState = PublishCardStatus | 'declining';
+export type PublishCardDisplayState = PublishApprovalStatus | 'declining';
 
 export interface PublishCardState {
   /** The one settle call this card made, if any. Never cleared after success. */
@@ -43,11 +41,10 @@ export class PublishApprovalCardController {
   constructor(private readonly settler: PublishApprovalSettler, private readonly clock: () => number = () => Date.now()) {}
 
   /** Durable status. A pending record that names a newer draft, or is past its deadline, can't be settled. */
-  status(view: PublishApprovalView, now = this.clock()): PublishCardStatus {
-    const status: PublishCardStatus = view.status;
-    if (status === 'pending' && view.supersededBy) return 'superseded';
-    if (status === 'pending' && view.expiresAt !== null && view.expiresAt <= now) return 'expired';
-    return status;
+  status(view: PublishApprovalView, now = this.clock()): PublishApprovalStatus {
+    if (view.status === 'pending' && view.supersededBy) return 'superseded';
+    if (view.status === 'pending' && view.expiresAt !== null && view.expiresAt <= now) return 'expired';
+    return view.status;
   }
 
   /** Settled means the outcome is final: neither waiting for the human nor waiting for Files. */
