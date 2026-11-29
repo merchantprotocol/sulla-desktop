@@ -45,12 +45,20 @@ jobs:
         run: node scripts/check-bundled-vault-image-freshness.mjs --registry
       - name: Bundled sulla-vault image freshness tests
         run: node --test scripts/check-bundled-vault-image-freshness.test.mjs
+      # The guard steps below run even when an earlier check failed (the job is
+      # already red then), so every gate reports its own problems. The guard runs
+      # before its tests: FrozenFileGuard.test.mjs also runs the guard over the
+      # tree, so a real violation used to fail that test step, skip this one and
+      # leave the offending file unnamed. guard.mjs prints each problem as an
+      # ::error annotation on its file when GITHUB_ACTIONS is set.
       - name: Fetch PR base (allowlist may only shrink)
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-      - name: Architecture guard tests (frozen files)
-        run: node --test scripts/architecture-guard/FrozenFileGuard.test.mjs
       - name: Architecture guard
+        if: ${{ !cancelled() }}
         env:
           GUARD_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
         run: node scripts/architecture-guard/guard.mjs
+      - name: Architecture guard tests (frozen files, annotations)
+        if: ${{ !cancelled() }}
+        run: node --test scripts/architecture-guard/FrozenFileGuard.test.mjs scripts/architecture-guard/GuardAnnotations.test.mjs
