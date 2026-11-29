@@ -42,6 +42,8 @@ export interface WorkflowPlaybookState {
     nodeId:      string;
     subtype:     WorkflowNodeSubtype;
     prompt:      string;
+    /** For user-input nodes: the human decision whose answer resumes this node. */
+    humanDecisionId?: string;
     /** For routers: the available routes */
     routes?:     { label: string; description: string; handleId: string }[];
     /** For conditions: the rules being evaluated */
@@ -49,6 +51,13 @@ export interface WorkflowPlaybookState {
     /** How many times we've retried this decision (for router retry-on-mismatch) */
     retryCount?: number;
   };
+  /**
+   * A human decision the workflow is paused on outside a user-input node: an
+   * agent node's "needs user input" hand-back, or a blocked sub-agent the
+   * orchestrator could not answer. Re-entry consumes this decision's saved
+   * answer exactly once; any other chat message never resumes it.
+   */
+  humanInputWait?: WorkflowHumanInputWait;
   /** Active loop iteration state, keyed by loop nodeId */
   loopState?:   Record<string, LoopIterationState>;
   /**
@@ -61,6 +70,16 @@ export interface WorkflowPlaybookState {
   startedAt:    string;
   completedAt?: string;
   error?:       string;
+}
+
+/** The saved decision a paused workflow resumes from, with what it needs to continue. */
+export interface WorkflowHumanInputWait {
+  decisionId: string;
+  reason:     'needs-user-input' | 'agent-blocked';
+  nodeId:     string;
+  nodeLabel:  string;
+  /** For a blocked sub-agent: how to re-launch it with the human's answer. */
+  escalation?: { agentId: string; prompt: string; config: Record<string, unknown>; question: string };
 }
 
 /** Tracks iteration progress for a single loop node */
