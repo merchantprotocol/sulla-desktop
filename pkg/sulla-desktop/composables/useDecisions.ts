@@ -55,6 +55,8 @@ export function useDecisions() {
   onMounted(() => store.attach());
   onUnmounted(() => store.detach());
   const pending = computed(() => actionability.filterHumanActionable(store.records.value));
+  const lateAnswerable = computed(() => actionability.filterLateAnswerable(store.records.value));
 
-  return { records: store.records, pending, error: store.error, refresh: store.refresh };
+  // Pages read the shared predicate here instead of re-deriving status/expiry rules locally.
+  return { records: store.records, pending, lateAnswerable, actionability, error: store.error, refresh: store.refresh };
 }

@@ -31,15 +31,13 @@ describe('DecisionActionability', () => {
   it('keeps an expired active question out of live actions but permits its unanswered late response', () => {
     // risk: answerability — an expired question remains answerable only through the main process late-answer handler.
     const expired = record({ kind: 'question', status: 'expired', attention: 'active', expiresAt: now - 1 });
-    const overdue = record({ kind: 'question', status: 'pending', attention: 'active', expiresAt: now - 1 });
 
-    for (const question of [expired, overdue]) {
-      expect(actionability.isExpired(question)).toBe(true);
-      expect(actionability.isLive(question)).toBe(false);
-      expect(actionability.isHumanActionable(question)).toBe(false);
-      expect(actionability.acceptsLateAnswer(question)).toBe(true);
-      expect(actionability.acceptsHumanAnswer(question)).toBe(true);
-    }
+    expect(actionability.isExpired(expired)).toBe(true);
+    expect(actionability.isLive(expired)).toBe(false);
+    expect(actionability.isHumanActionable(expired)).toBe(false);
+    expect(actionability.acceptsLateAnswer(expired)).toBe(true);
+    expect(actionability.acceptsHumanAnswer(expired)).toBe(true);
+    expect(actionability.canDismiss(expired)).toBe(true);
 
     expect(actionability.acceptsHumanAnswer({ ...expired, answers: [{ question: 'Pick?', selected: ['A'] }] })).toBe(false);
     expect(actionability.acceptsHumanAnswer({ ...expired, supersededBy: 'newer' })).toBe(false);
@@ -65,5 +63,68 @@ describe('DecisionActionability', () => {
     expect(actionability.isExpired(pending)).toBe(false);
     expect(actionability.isHumanActionable(pending)).toBe(true);
     expect(actionability.shouldShowExpiryLabel(pending)).toBe(true);
+  });
+
+  it('refuses a late answer for a pending non-inbox question past its deadline that the main process has not marked expired', () => {
+    // risk: answerability — without its waiter the main process answers "Request is no longer waiting", so the card must not offer submit.
+    const overdue = record({ kind: 'question', status: 'pending', attention: 'active', expiresAt: now - 1 });
+    expect(actionability.isExpired(overdue)).toBe(true);
+    expect(actionability.isHumanActionable(overdue)).toBe(false);
+    expect(actionability.acceptsLateAnswer(overdue)).toBe(false);
+    expect(actionability.acceptsHumanAnswer(overdue)).toBe(false);
+  });
+
+  it('lets the human late-answer an expired agent-held question without counting it as with an agent', () => {
+    // risk: answerability — the main process settles an expired agent-held question for the human through answerAsHuman.
+    const route: NonNullable<DecisionRecord['route']> = {
+      authority: 'any', holderIndex: 0, holderSince: 0, history: [],
+      chain: [{ threadId: 'manager', channel: 'codex', agentId: 'coding-manager', kind: 'agent' }, { threadId: 'root', channel: 'sulla', agentId: 'human', kind: 'human' }],
+    };
+    for (const expired of [
+      record({ kind: 'question', status: 'expired', attention: 'active', expiresAt: now - 1, route }),
+      record({ kind: 'question', status: 'pending', attention: 'active', expiresAt: now - 1, route }),
+    ]) {
+      expect(actionability.isHeldByAgent(expired)).toBe(false);
+      expect(actionability.isHumanActionable(expired)).toBe(false);
+      expect(actionability.acceptsLateAnswer(expired)).toBe(true);
+      expect(actionability.canDismiss(expired)).toBe(true);
+    }
+  });
+
+  it('keeps a live agent-held question neither human-actionable nor late-answerable', () => {
+    // risk: consent integrity — while an agent holds the routed question the human surfaces must not submit or dismiss it.
+    const live = record({
+      kind: 'question', status: 'pending', attention: 'active', expiresAt: now + 100,
+      route: {
+        authority: 'any', holderIndex: 0, holderSince: 0, history: [],
+        chain: [{ threadId: 'manager', channel: 'codex', agentId: 'coding-manager', kind: 'agent' }, { threadId: 'root', channel: 'sulla', agentId: 'human', kind: 'human' }],
+      },
+    });
+    expect(actionability.isHeldByAgent(live)).toBe(true);
+    expect(actionability.isHumanActionable(live)).toBe(false);
+    expect(actionability.acceptsLateAnswer(live)).toBe(false);
+    expect(actionability.acceptsHumanAnswer(live)).toBe(false);
+    expect(actionability.canDismiss(live)).toBe(false);
+  });
+
+  it('closes an expired Files publish approval', () => {
+    // risk: permissions — the main process refuses a Files publish decision after expiresAt; approvals never take late answers.
+    const publish = record({ status: 'pending', attention: 'active', expiresAt: now - 1, payload: { filesPublishRequestId: 'publish-1' } });
+    expect(actionability.isHumanActionable(publish)).toBe(false);
+    expect(actionability.acceptsHumanAnswer(publish)).toBe(false);
+    expect(actionability.canDismiss(publish)).toBe(false);
+    expect(actionability.filterHumanActionable([publish])).toEqual([]);
+  });
+
+  it('mirrors the conversation list SQL active split used for history paging', () => {
+    // risk: data accuracy — a paging cursor that disagrees with the server skips or repeats history rows.
+    const expiredQuestion = record({ kind: 'question', status: 'expired', attention: 'active', expiresAt: now - 10_000_000 });
+    expect(actionability.isRetainedActive(expiredQuestion)).toBe(true);
+    expect(actionability.isRetainedActive(record({ kind: 'question', status: 'deferred', attention: undefined, expiresAt: now - 1 }))).toBe(true);
+    expect(actionability.isRetainedActive({ ...expiredQuestion, attention: 'dismissed' })).toBe(false);
+    expect(actionability.isRetainedActive({ ...expiredQuestion, attention: undefined })).toBe(false);
+    expect(actionability.isRetainedActive({ ...expiredQuestion, status: 'answered' })).toBe(false);
+    expect(actionability.isRetainedActive(record({ expiresAt: now - 1 }))).toBe(false);
+    expect(actionability.isRetainedActive(record({ expiresAt: now + 1 }))).toBe(true);
   });
 });

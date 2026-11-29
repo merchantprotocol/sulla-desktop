@@ -32,8 +32,14 @@ export class DecisionAttention {
       Boolean(question.multiSelect), question.options.map(option => [option.label, option.description ?? ''])])]);
   }
 
+  /** Live request: pending/deferred and before its deadline. Use for actionability, never for history paging. */
   static active(record: DecisionRecord, now = Date.now()): boolean {
     return this.actionability(now).isLive(record, now);
+  }
+
+  /** Server-parity `active` split used by the conversation list: retained rows are returned unpaginated. */
+  static retained(record: DecisionRecord, now = Date.now()): boolean {
+    return this.actionability(now).isRetainedActive(record, now);
   }
 
   /** A human can act only when an any-authority request is not currently held by an agent. */
@@ -48,6 +54,11 @@ export class DecisionAttention {
   /** Chat cards may still submit an active, unanswered question through the durable late-answer route. */
   static acceptsHumanAnswer(record: DecisionRecord, now = Date.now()): boolean {
     return this.actionability(now).acceptsHumanAnswer(record, now);
+  }
+
+  /** Dismiss is offered for live human actions and for expired questions that still accept a late answer. */
+  static canDismiss(record: DecisionRecord, now = Date.now()): boolean {
+    return this.actionability(now).canDismiss(record, now);
   }
 
   static label(record: DecisionRecord, now = Date.now()): string {
