@@ -225,3 +225,15 @@ it('keeps commands, arguments, fake secrets and paths out of TurnTiming logs', (
   expect(record.toolSteps[0].name).toBe('shell');
   expect(fixture.log[0]).not.toMatch(/SYNTHETIC_SECRET_91|synthetic-workspace|--token|--path/);
 });
+
+it('keeps an attached recorder out of thread state copies (structured clone and JSON checkpoints)', () => {
+  // risk: data integrity — a recorder holds a clock function; cloning state with it failed every agent turn ("could not be cloned").
+  const metadata: Record<string, unknown> = { runId: 'run-1', options: {} };
+  const recorder = new ToolStepRecorder({ runId: 'run-1', provider: 'codex', clock: { now: () => Date.now() } }).attachTo(metadata);
+
+  expect(() => structuredClone({ metadata })).not.toThrow();
+  expect(JSON.parse(JSON.stringify(metadata))).toEqual({ runId: 'run-1', options: {} });
+  expect(ToolStepRecorder.attachedTo(metadata, 'run-1', 'codex')).toBe(recorder);
+  expect(ToolStepRecorder.attachedTo(metadata, 'run-2', 'codex')).toBeNull();
+  expect(ToolStepRecorder.attachedTo(metadata, 'run-1', 'claude')).toBeNull();
+});
