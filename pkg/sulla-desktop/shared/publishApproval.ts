@@ -2,7 +2,7 @@
 
 import type { DecisionRecord } from './decisions';
 
-export type PublishApprovalStatus = 'pending' | 'published' | 'declined' | 'superseded' | 'expired' | 'failed';
+export type PublishApprovalStatus = 'pending' | 'publishing' | 'published' | 'declined' | 'superseded' | 'expired' | 'failed';
 export type UseCaseKind = 'agent' | 'skill' | 'workflow' | 'function' | 'recipe';
 
 export interface PublishApprovalView {
@@ -93,22 +93,36 @@ export class PublishApprovalViewBuilder {
             versionLabel: (supersededBy as { versionLabel: string }).versionLabel,
           }
         : null,
-      error: this.stringOr(compatible.error ?? payload.error, null),
+      error: this.stringOr(compatible.error ?? payload.error ?? this.publishOutcomeError(payload.publishOutcome), null),
     };
   }
 
   private static statusFor(record: CompatibleDecisionRecord): PublishApprovalStatus {
     const payloadStatus = record.payload?.publishApprovalStatus;
-    if (payloadStatus === 'pending' || payloadStatus === 'published' || payloadStatus === 'declined'
-      || payloadStatus === 'superseded' || payloadStatus === 'expired' || payloadStatus === 'failed') {
-      return payloadStatus;
+    const outcome = record.payload?.publishOutcome;
+    const outcomeState = outcome && typeof outcome === 'object'
+      ? (outcome as Record<string, unknown>).state
+      : undefined;
+    if (record.status === 'approved') {
+      if (outcomeState === 'published' || payloadStatus === 'published') return 'published';
+      if (outcomeState === 'failed' || payloadStatus === 'failed') return 'failed';
+      return 'publishing';
     }
     if (record.payload?.supersededBy && typeof record.payload.supersededBy === 'object') return 'superseded';
+    if (payloadStatus === 'superseded') return 'superseded';
+    if (payloadStatus === 'declined') return 'declined';
+    if (payloadStatus === 'expired') return 'expired';
     if (record.status === 'pending' || record.status === 'deferred') return 'pending';
-    if (record.status === 'approved' || record.status === 'resolved' && record.outcome?.decision === 'approve') return 'published';
+    if (record.status === 'resolved' && record.outcome?.decision === 'approve') return 'published';
     if (record.status === 'denied' || record.status === 'resolved' && record.outcome?.decision === 'deny') return 'declined';
     if (record.status === 'expired') return 'expired';
     return 'failed';
+  }
+
+  private static publishOutcomeError(value: unknown): string | null {
+    if (!value || typeof value !== 'object') return null;
+    const error = (value as Record<string, unknown>).error;
+    return typeof error === 'string' && error.length > 0 ? error : null;
   }
 
   private static stringOr(value: unknown, fallback: string): string;
