@@ -4,7 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { describe, expect, it, vi } from 'vitest';
-import { ChatHeartbeatDeliveryService } from '../../../services/ChatHeartbeatDeliveryService';
+import { ChatHeartbeatDeliveryService, type ChatHeartbeatDeliveryPorts } from '../../../services/ChatHeartbeatDeliveryService';
+
+type WakeParkedAgent = ChatHeartbeatDeliveryPorts['wakeParkedAgent'];
 
 describe('ChatHeartbeatDeliveryService', () => {
   it('frames a chat beat as an orchestrator message on the user_message path', async() => {
@@ -35,7 +37,7 @@ describe('ChatHeartbeatDeliveryService', () => {
     // human turn and aborts the agent's live work. wakeParkedAgent spreads this metadata over
     // source:'orchestrator_job_message', so the beat must not carry a `source` key at all.
     const message = 'Progress request.\n\n--- HEARTBEAT NOTICE ---\nHeartbeat notice: automatic.';
-    const wakeParkedAgent = vi.fn(async() => true);
+    const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const send = vi.fn(async() => true);
     const service = new ChatHeartbeatDeliveryService({
       getJob: async() => ({
@@ -53,7 +55,7 @@ describe('ChatHeartbeatDeliveryService', () => {
       origin: 'agent_heartbeat', inputSource: 'system', intervalMinutes: 15,
       delegatedJobId: 'job-1', delegatedTaskIndex: 0,
     });
-    const metadata = wakeParkedAgent.mock.calls[0]?.[4] as Record<string, unknown>;
+    const metadata = wakeParkedAgent.mock.calls[0]?.[4];
     expect({ source: 'orchestrator_job_message', ...metadata }.source).toBe('orchestrator_job_message');
     expect(send).not.toHaveBeenCalled();
   });
@@ -61,7 +63,7 @@ describe('ChatHeartbeatDeliveryService', () => {
   it('queues the final auto-off beat instead of dropping it when the task is running or has open children', async() => {
     // risk: the agent is never told its heartbeat switched off, and waits on a wake that will not come.
     for (const state of [{ taskStatus: 'running', children: false }, { taskStatus: 'parked', children: true }]) {
-      const wakeParkedAgent = vi.fn(async() => true);
+      const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
       const queueJobMessage = vi.fn(async() => ({ id: 'queued-1' }));
       const service = new ChatHeartbeatDeliveryService({
         getJob: async() => ({
@@ -82,7 +84,7 @@ describe('ChatHeartbeatDeliveryService', () => {
 
   it('wakes an idle parked task with the queued final beat so the woken turn acknowledges it exactly once', async() => {
     // risk: the final notice is delivered twice — once by the wake and again from the queue on the next turn.
-    const wakeParkedAgent = vi.fn(async() => true);
+    const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const queueJobMessage = vi.fn(async() => ({ id: 'queued-7' }));
     const service = new ChatHeartbeatDeliveryService({
       getJob: async() => ({
@@ -104,7 +106,7 @@ describe('ChatHeartbeatDeliveryService', () => {
   it('falls through to the parked-task wake when queuing a final notice throws', async() => {
     // risk: queue storage failures must not silently discard the only auto-off notice.
     const queueJobMessage = vi.fn(async() => { throw new Error('queue unavailable') });
-    const wakeParkedAgent = vi.fn(async() => true);
+    const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const service = new ChatHeartbeatDeliveryService({
@@ -141,7 +143,7 @@ describe('ChatHeartbeatDeliveryService', () => {
 
   it('skips a heartbeat while its target task is already running without creating a user turn', async() => {
     // risk: sending user_message to a busy worker starts a disconnected turn and strands its spawn_agent waiter.
-    const wakeParkedAgent = vi.fn(async() => true);
+    const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const send = vi.fn(async() => true);
     const hasRunningChildren = vi.fn(async() => false);
     const queueJobMessage = vi.fn(async() => ({ id: 'never' }));
@@ -164,7 +166,7 @@ describe('ChatHeartbeatDeliveryService', () => {
 
   it('skips a parked task while it has active child jobs because child results will wake it', async() => {
     // risk: a parent is needlessly reawakened while its own child work is still delivering results.
-    const wakeParkedAgent = vi.fn(async() => true);
+    const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const send = vi.fn(async() => true);
     const service = new ChatHeartbeatDeliveryService({
       getJob: async() => ({
@@ -205,7 +207,7 @@ describe('ChatHeartbeatDeliveryService', () => {
 
   it('stops delivery when its job task has already settled', async() => {
     // risk: a terminal job can be rehydrated by a timer that outlived its owner.
-    const wakeParkedAgent = vi.fn(async() => true);
+    const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const service = new ChatHeartbeatDeliveryService({
       getJob: async() => ({
         status: 'completed',

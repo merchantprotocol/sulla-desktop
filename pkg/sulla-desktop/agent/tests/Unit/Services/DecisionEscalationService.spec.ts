@@ -5,7 +5,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { DecisionRecord, DecisionRouteEntry, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
+import type { DecisionRecord, DecisionResponse, DecisionRouteEntry, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import { DecisionRouteResolver } from '../../../services/DecisionRouteResolver';
 import { DecisionAuthorityPolicy } from '../../../services/DecisionAuthorityPolicy';
 import { DecisionEscalationService } from '../../../services/DecisionEscalationService';
@@ -48,7 +48,7 @@ class MemoryDecisionStore {
     const history: DecisionRouteHistoryEntry = {
       threadId: actor.kind === 'agent' ? actor.threadId ?? '' : route?.chain.at(-1)?.threadId ?? current.conversationId,
       agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human', action: 'answered', at: this.records.size,
-      ...(actor.note ? { note: actor.note.slice(0, 500) } : {}),
+      ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
     };
     const answered = { ...current, attention: 'answered' as const, answerDelivery: 'queued' as const,
       answeredBy: actor, answers, ...(route && current.status !== 'answered' ? { route: { ...route, history: [...route.history, history] } } : {}) };
@@ -71,7 +71,7 @@ class MemoryDecisionStore {
     if (actor.kind === 'agent' && (!route || route.authority !== 'any' || route.chain[route.holderIndex]?.threadId !== actor.threadId)) return undefined;
     const history: DecisionRouteHistoryEntry = { threadId: actor.kind === 'agent' ? actor.threadId ?? '' : route?.chain.at(-1)?.threadId ?? current.conversationId,
       agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human', action: 'answered', at: this.records.size,
-      ...(actor.note ? { note: actor.note.slice(0, 500) } : {}) };
+      ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}) };
     const answered = { ...current, status: 'answered' as const, attention: 'answered' as const, answerDelivery: 'queued' as const,
       answeredBy: actor, answers, ...(route && current.status !== 'answered' ? { route: { ...route, history: [...route.history, history] } } : {}) };
     this.put(answered);
@@ -458,9 +458,9 @@ describe('DecisionEscalationService', () => {
     const requested = await harness.askQuestion();
     await expect(harness.decisions.answerAsAgent('root-chat', requested.record.id, 'answer', [{ question: 'Choose?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: false });
-    const humanAnswer = {
+    const humanAnswer: DecisionResponse = {
       id: requested.record.id, conversationId: 'asker', action: 'answered', answers: [{ question: 'Which?', selected: ['A'] }],
-    } as const;
+    };
     await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'pass')).resolves.toMatchObject({ settled: true });
     await expect(harness.decisions.answerAsAgent('root-chat', requested.record.id, 'pass')).resolves.toMatchObject({ settled: true });
     await expect(harness.decisions.resolveAs({ kind: 'human' }, humanAnswer)).resolves.toMatchObject({ settled: true });

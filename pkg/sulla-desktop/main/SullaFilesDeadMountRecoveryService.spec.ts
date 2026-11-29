@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { VMExecutor } from '@pkg/backend/backend';
-import { SullaFilesDeadMountRecoveryService } from './SullaFilesDeadMountRecoveryService.ts';
+import { SullaFilesDeadMountRecoveryService } from './SullaFilesDeadMountRecoveryService';
 
 class FakeExecutor {
   readonly events:string[] = [];

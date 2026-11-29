@@ -33,7 +33,7 @@ describe.skipIf(!databaseUrl)('Automerge snapshot retention SQL (real Postgres)'
   afterAll(async() => { await pool.query(`DROP SCHEMA IF EXISTS ${ schema } CASCADE`); await pool.end() });
   beforeEach(async() => { await pool.query('TRUNCATE file_automerge_versions, file_automerge_docs, files, file_versions') });
 
-  async function file(id = randomUUID()):Promise<string> { await pool.query('INSERT INTO files(id) VALUES($1)', [id]); return id }
+  async function file(id:string = randomUUID()):Promise<string> { await pool.query('INSERT INTO files(id) VALUES($1)', [id]); return id }
 
   /** Inserts a snapshot `ageSql` before now (e.g. '60 days'), returns its version id. */
   async function snapshot(fileId:string, createdAtSql:string):Promise<string> {

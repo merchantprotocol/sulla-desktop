@@ -286,15 +286,22 @@ jobs:
         run: yarn test:pr --reporter=default --reporter=github-actions
 
   # Full run on push to main (and manual dispatch): yarn test:agent runs the
-  # whole agent-runtime suite, measured at 89-123s on #1959/#1964/#1968, plus
-  # the same guaranteed cache-miss install and Postgres startup as the PR job.
+  # whole agent-runtime suite, plus the same guaranteed cache-miss install and
+  # Postgres startup as the PR job. The suite has grown from 89-123s
+  # (#1959/#1964/#1968) to 856 files / 5,851 tests: measured on main bbd2213
+  # (diag run 46313476416) the vitest step took 694s and the whole job 807s,
+  # with no hung file (every file that started also finished). The old 10-minute
+  # limit cancelled it mid-run on ec6b044 and ea485fa, so it never reported
+  # a result. 25 minutes is the measured 13.5 minutes plus ~85% headroom for
+  # runner variance and suite growth; a genuinely hung spec is still bounded
+  # by vitest's testTimeout/hookTimeout and, failing that, by this limit.
   # The guest-disk characterization spec always runs here, so BusyBox is
   # always installed, independent of the changed-file classification.
   agent-tests-full:
     needs: changes
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     services:
       postgres:
         image: pgvector/pgvector:0.8.1-pg16

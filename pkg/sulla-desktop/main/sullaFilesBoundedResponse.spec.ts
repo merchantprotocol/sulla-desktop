@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it } from 'vitest';
 
-import { BoundedFilesResponseReader } from './sullaFilesBoundedResponse.ts';
+import { BoundedFilesResponseReader } from './sullaFilesBoundedResponse';
 
 const reader = new BoundedFilesResponseReader();
 

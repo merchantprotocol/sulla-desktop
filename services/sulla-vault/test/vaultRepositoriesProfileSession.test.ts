@@ -8,8 +8,8 @@ import { VaultRepositories } from '../src/repositories/VaultRepositories.js';
 
 describe('VaultRepositories profile session composition', () => {
   it('routes each profile write through its own injected pool', async () => {
-    const poolA = { query: vi.fn(async () => ({ rows: [], rowCount: 1 })), connect: vi.fn() };
-    const poolB = { query: vi.fn(async () => ({ rows: [], rowCount: 1 })), connect: vi.fn() };
+    const poolA = { query: vi.fn(async (_sql: string, _params?: readonly unknown[]) => ({ rows: [], rowCount: 1 })), connect: vi.fn() };
+    const poolB = { query: vi.fn(async (_sql: string, _params?: readonly unknown[]) => ({ rows: [], rowCount: 1 })), connect: vi.fn() };
     const reposA = new VaultRepositories(new VaultProfileSessionFactory(poolA as never, true).forProfile('a', 1, poolA as never));
     const reposB = new VaultRepositories(new VaultProfileSessionFactory(poolB as never, true).forProfile('b', 1, poolB as never));
 

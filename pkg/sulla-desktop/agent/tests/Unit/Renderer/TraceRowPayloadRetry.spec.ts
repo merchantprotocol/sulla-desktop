@@ -41,7 +41,7 @@ describe('Detailed tool payload retry', () => {
     await flushPromises();
 
     expect(wrapper.get('[role="status"]').text()).toContain('could not be loaded');
-    expect(wrapper.get('button.dtr-retry').exists()).toBe(true);
+    expect(wrapper.find('button.dtr-retry').exists()).toBe(true);
     expect(wrapper.get('pre.dtr-raw').text()).toContain('SYNTHETIC_INLINE_ARGUMENT');
     expect(wrapper.get('pre.dtr-raw').text()).toContain(inlineResult);
 

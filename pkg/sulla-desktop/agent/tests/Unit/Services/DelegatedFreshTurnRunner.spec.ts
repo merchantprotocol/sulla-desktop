@@ -152,7 +152,7 @@ describe('DelegatedFreshTurnRunner', () => {
 
   it('parks a truly empty wake while a child is live and runs again when woken', async() => {
     // risk: lost manager job while workers are still running
-    const task = new FakeDelegatedTask([...history(), completionWake()], [() => undefined, () => undefined, state => task.cliToolCall(state)]);
+    const task: FakeDelegatedTask = new FakeDelegatedTask([...history(), completionWake()], [() => undefined, () => undefined, state => task.cliToolCall(state)]);
     task.liveChildren = 1;
     await new DelegatedFreshTurnRunner(task.ports()).run(task.state);
 
@@ -164,7 +164,7 @@ describe('DelegatedFreshTurnRunner', () => {
   it('treats a turn that only stamped activity timestamps as empty and reroutes stranded completions', async() => {
     // risk: lost delegated work. Production stamps lastActivityMs/lastAgentActivityAt
     // on every model call even with no output; that must not ACK child completions.
-    const task = new FakeDelegatedTask([...history(), completionWake()], [
+    const task: FakeDelegatedTask = new FakeDelegatedTask([...history(), completionWake()], [
       state => task.heartbeat(state),
       state => task.heartbeat(state),
     ]);
@@ -178,7 +178,7 @@ describe('DelegatedFreshTurnRunner', () => {
 
   it('settles a heartbeat-only reminder turn instead of counting it as progress', async() => {
     // risk: unbounded empty loop. A heartbeat must advance the empty-wake bound.
-    const task = new FakeDelegatedTask([...history(), reminder()], [
+    const task: FakeDelegatedTask = new FakeDelegatedTask([...history(), reminder()], [
       state => task.heartbeat(state),
       state => {
         task.heartbeat(state);

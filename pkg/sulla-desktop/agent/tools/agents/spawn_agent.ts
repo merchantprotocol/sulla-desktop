@@ -811,9 +811,11 @@ export class SpawnAgentWorker extends BaseTool {
         subState.metadata.delegatedRunActive = true;
         // Activity flows up: anything this sub-agent does keeps its parent run
         // (and this job) alive for dead-run detection.
-        subState.metadata.activityKeys = RunActivity.inherit(
+        const activityKeys = RunActivity.inherit(
           (this.state as any)?.metadata, ...(activityJobId ? [activityJobId, `${ activityJobId }#${ index }`] : []),
         );
+        subState.metadata.activityKeys = activityKeys;
+        if (activityJobId) RunActivity.diagnostics.spawnTaskKey(`${ activityJobId }#${ index }`);
         // Propagate abort so both the user's stop button (parent AbortService)
         // AND stop_agent_job(jobId) (this job's signal) reach the sub-agents.
         // options.abort is typed AbortService everywhere else (Graph / BaseNode /

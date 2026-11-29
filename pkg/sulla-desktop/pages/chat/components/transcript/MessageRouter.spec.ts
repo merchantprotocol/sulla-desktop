@@ -38,7 +38,7 @@ const stubs = {
 
 const envelope: A2aInboundEnvelope = {
   cloudMessageId: 'cloud-message-1', serverId: 'server-1', channelId: 'channel-1',
-  threadRootId: 'root-1', seq: 1, body: 'Remote body', hopCount: 1,
+  threadRootId: 'root-1', localThreadId: 'local-thread-1', seq: 1, body: 'Remote body', hopCount: 1,
   sender: {
     registrationId: 'sender-registration', displayName: 'Worker', ownerDisplayName: 'Jonathon',
     deviceId: 'device-123456', deviceLabel: null,

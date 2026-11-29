@@ -64,7 +64,9 @@ beforeEach(() => {
       const current = records.find(record => record.id === response.id && record.conversationId === response.conversationId);
       if (!current) return { settled: false };
       const late = current.status === 'expired';
-      publish({ ...current, attention: 'answered', answers: response.answers, ...(late ? { answerDelivery: 'queued' } : { status: response.action }) });
+      // A pass re-routes the decision without settling it, so its status is unchanged.
+      const status: DecisionRecord['status'] = response.action === 'passed' ? current.status : response.action;
+      publish({ ...current, attention: 'answered', answers: response.answers, ...(late ? { answerDelivery: 'queued' } : { status }) });
       return { settled: true, late };
     }
     throw new Error(`Unexpected IPC: ${ channel }`);
@@ -74,7 +76,7 @@ afterEach(() => { for (const wrapper of mounted) wrapper.unmount(); mounted.clea
 
 function fixture(main = true, includeLegacy = false) {
   const thread = ref<string | undefined>(owner);
-  const messages = [
+  const messages: (ToolQuestionMessage | ToolApprovalMessage)[] = [
     ...[question, task].map(record => ({
       id: asMessageId(`original-${ record.id }`), kind: 'tool_question', createdAt: record.createdAt, status: 'pending',
       questions: record.questions!, questionId: record.id,

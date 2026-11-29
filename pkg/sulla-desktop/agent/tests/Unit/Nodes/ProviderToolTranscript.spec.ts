@@ -24,7 +24,7 @@ class RecordingSink implements ProviderToolTranscriptSinkPort {
   }
 
   log(toolName: string, input: unknown, result: unknown, toolUseId: string): void { this.events.push(['log', toolUseId, toolName, input, result]) }
-  warn(): void {}
+  warn(_message: string, _error: unknown): void {}
   release(): void { this.releaseCall() }
 }
 

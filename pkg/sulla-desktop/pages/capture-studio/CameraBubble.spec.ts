@@ -37,7 +37,7 @@ describe('CameraBubble context menu source wiring', () => {
       await wrapper.get(`[aria-label="Pause ${source.name}"]`).trigger('click');
       expect(wrapper.emitted('toggle-pause')?.[0]?.[0]).toBe(source.id);
       await wrapper.setProps({ pausedSources: { [source.id]: true } });
-      expect(wrapper.get(`[aria-label="Resume ${source.name}"]`).exists()).toBe(true);
+      expect(wrapper.find(`[aria-label="Resume ${source.name}"]`).exists()).toBe(true);
       await wrapper.get(`[aria-label="Resume ${source.name}"]`).trigger('click');
       expect(wrapper.emitted('toggle-pause')?.[1]?.[0]).toBe(source.id);
       await wrapper.get(`[aria-label="Remove ${source.name}"]`).trigger('click');
