@@ -7,6 +7,8 @@ import { StreamSegmentPolicy } from './StreamSegmentPolicy';
 import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 
 export type ContainerReplyDisposition = 'interim' | 'final';
+/** How the container run ended. Only a completed run has a final answer. */
+export type ContainerRunOutcome = 'completed' | 'failed' | 'stopped';
 export type ContainerReplyEmit = (
   content: string,
   kind: 'streaming' | 'streaming_complete' | 'thinking',
@@ -18,8 +20,10 @@ export type ContainerReplyEmit = (
  * Forwards a containerised agent's provider events (Claude stream-json or
  * Codex JSON) to the parent chat as reply bubbles and activity rows, using
  * the same segment rules as the in-process BaseNode stream. Text closed by
- * tool work is completed as `interim`; the run's last visible bubble is
- * completed as `final`, so Brief shows the end of the answer and nothing else.
+ * tool work is completed as `interim`. When the run completes, its last
+ * visible bubble is completed as `final`, so Brief shows the end of the
+ * answer and nothing else. A failed or stopped run has no answer: its open
+ * bubble is completed as `interim`, so Brief never shows partial text.
  */
 export class ContainerReplyStream {
   private static readonly THROTTLE_MS = 50;
@@ -59,7 +63,12 @@ export class ContainerReplyStream {
     if (nested?.type === 'content_block_delta' && nested.delta?.type === 'thinking_delta' && typeof nested.delta.thinking === 'string') {
       this.status(`💭 ${ nested.delta.thinking.replace(/\s+/g, ' ').trim().slice(0, 220) }`);
     }
-    if (nested?.type === 'message_stop') this.segments.providerBoundary();
+    if (nested?.type === 'message_stop') {
+      // The message is complete: show its throttled tail now, not at container cleanup.
+      this.flush(true);
+      this.segments.providerBoundary();
+    }
+    if (event?.type === 'result') this.flush(true);
     if (nested?.type === 'content_block_start' && nested.content_block?.type === 'tool_use') {
       this.tool(`Using ${ nested.content_block.name ?? 'a tool' }`);
     }
@@ -69,8 +78,15 @@ export class ContainerReplyStream {
     }
   }
 
-  /** End of the run (success, error or stop): mark the last visible bubble final once. */
-  close(): void {
+  /**
+   * End of the run. A completed run marks its last visible bubble final once;
+   * a failed or stopped run completes its open bubble as interim.
+   */
+  close(outcome: ContainerRunOutcome): void {
+    if (outcome !== 'completed') {
+      this.closeForToolWork();
+      return;
+    }
     this.flush(true);
     const visible = this.segments.visibleSegmentIds;
     const finalId = visible.includes(this.segments.currentSegmentId) ? this.segments.currentSegmentId : visible.at(-1);
@@ -82,7 +98,7 @@ export class ContainerReplyStream {
     this.segments.rotate();
   }
 
-  /** Tool work interrupts the reply: complete the open bubble as interim and start a new one. */
+  /** Complete the open bubble as interim (tool work, or a run that ended without an answer) and start a new one. */
   private closeForToolWork(): void {
     this.flush(true);
     if (this.segments.visibleSegmentIds.includes(this.segments.currentSegmentId)) {

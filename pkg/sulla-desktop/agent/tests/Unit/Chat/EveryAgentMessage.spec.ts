@@ -7,11 +7,12 @@ import { ref } from 'vue';
 
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { BaseLanguageModel, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
-import { ClaudeAssistantMessageStream } from '@pkg/agent/languagemodels/ClaudeCodeService';
+import { ClaudeAssistantMessageStream, ClaudeCodeService } from '@pkg/agent/languagemodels/ClaudeCodeService';
+import { ChannelTagExtractor } from '@pkg/agent/controllers/ChannelTagExtractor';
 import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingStream';
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
 import { AgentNode } from '@pkg/agent/nodes/AgentNode';
-import { ContainerReplyStream } from '@pkg/agent/services/ContainerReplyStream';
+import { ContainerReplyStream, type ContainerRunOutcome } from '@pkg/agent/services/ContainerReplyStream';
 import { StreamSegmentPolicy } from '@pkg/agent/services/StreamSegmentPolicy';
 import * as toolStepRecorderModule from '@pkg/agent/services/ToolStepRecorder';
 import { BaseNode } from '@pkg/agent/nodes/BaseNode';
@@ -136,6 +137,8 @@ class TranscriptFixture {
   readonly conversationLogs: string[] = [];
   lastStateMessages: ChatMessage[] = [];
   lastRunContextMessages: ChatMessage[] = [];
+  /** Real stream extractor to run tokens through; identity when unset. */
+  extractor: { processChunk(token: string, ctx: any): string } | undefined;
   private readonly dispatcher = createMessageDispatcher();
 
   constructor() {
@@ -195,7 +198,7 @@ class TranscriptFixture {
     node.name = 'fixture-agent';
     node.getChatController = () => ({
       getMode: () => mode, buildContext: () => ({}), reset() {},
-      processChunk: (token: string) => token, processComplete() {},
+      processChunk: (token: string) => fixture.extractor ? fixture.extractor.processChunk(token, {}) : token, processComplete() {},
     });
     node.voiceLog = () => {};
     node.recordedReplyAttribution = () => ({ model: 'fixture-model' });
@@ -269,20 +272,20 @@ class ContainerReplayFixture {
   private clock = 0;
   readonly stream: ContainerReplyStream;
 
-  constructor(private readonly transcript: TranscriptFixture) {
+  constructor(private readonly transcript: TranscriptFixture, clockStepMs = 100) {
     this.stream = new ContainerReplyStream(
       (content, kind, replyStreamId, replyDisposition) => this.transcript.emit({
         content, role: 'assistant', kind, thread_id: 'fixture-thread',
         ...(replyStreamId ? { replyStreamId } : {}), ...(replyDisposition ? { replyDisposition } : {}),
       }),
       new StreamSegmentPolicy(() => `container-segment-${ ++this.ids }`),
-      () => (this.clock += 100),
+      () => (this.clock += clockStepMs),
     );
   }
 
-  replay(events: unknown[]): void {
+  replay(events: unknown[], outcome: ContainerRunOutcome = 'completed'): void {
     for (const event of events) this.stream.handleProviderEvent(event);
-    this.stream.close();
+    this.stream.close(outcome);
   }
 }
 
@@ -331,11 +334,36 @@ it('keeps container Codex agent_message items in one bubble and splits only at a
 it('completes a partial container bubble once on stop and creates none for tool-only runs', () => {
   const fixture = new TranscriptFixture();
   const container = new ContainerReplayFixture(fixture);
-  container.replay([claudeToolUse('tool-1'), claudeToolResult('tool-1'), claudeText('Partial before stop.')]);
-  container.stream.close();
+  container.replay([claudeToolUse('tool-1'), claudeToolResult('tool-1'), claudeText('Partial before stop.')], 'stopped');
+  container.stream.close('stopped');
 
   expect(fixture.replyTexts()).toEqual(['Partial before stop.']);
   expect(fixture.emitted.filter(message => message.kind === 'streaming_complete')).toHaveLength(1);
+});
+
+// risk: data accuracy — a failed or stopped container run has no answer: its partial text stays
+// interim (never 'final'), so Brief never shows it as the answer; a completed run's last bubble is final.
+it('marks a container run’s last bubble final only when the run completed, interim when it failed or stopped', () => {
+  const dispositions = (events: unknown[], outcome: ContainerRunOutcome) => {
+    const fixture = new TranscriptFixture();
+    new ContainerReplayFixture(fixture).replay(events, outcome);
+    const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+      .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+      .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+    return {
+      bubbles: fixture.context.messages.filter(message => message.kind === 'streaming').map(message => [message.content, message.replyDisposition]),
+      closures: fixture.emitted.filter(message => message.kind === 'streaming_complete').map(message => message.replyDisposition),
+      brief,
+    };
+  };
+  const textOnly = [claudeText('Partial answer.')];
+  const afterToolSplit = [claudeText('Checking the logs.'), claudeToolUse('tool-1'), claudeToolResult('tool-1')];
+
+  expect(dispositions(textOnly, 'completed')).toEqual({ bubbles: [['Partial answer.', 'final']], closures: ['final'], brief: ['Partial answer.'] });
+  for (const outcome of ['failed', 'stopped'] as const) {
+    expect(dispositions(textOnly, outcome)).toEqual({ bubbles: [['Partial answer.', 'interim']], closures: ['interim'], brief: [] });
+    expect(dispositions(afterToolSplit, outcome)).toEqual({ bubbles: [['Checking the logs.', 'interim']], closures: ['interim'], brief: [] });
+  }
 });
 
 // risk: data accuracy — a stopped container run marks its last visible bubble final exactly once.
@@ -362,6 +390,25 @@ it('marks container pre-tool narration interim and the run’s last visible bubb
   expect(endedOnTool.emitted.filter(message => message.kind === 'streaming_complete').map(message => message.replyDisposition))
     .toEqual(['interim', 'final']);
   expect(brief(endedOnTool)).toEqual(['Only narration.']);
+});
+
+// risk: data accuracy — a container message's throttled tail must reach the chat at message_stop,
+// not wait for (or be lost by) container cleanup.
+it('shows the whole container Claude message at message_stop when its deltas arrive inside one throttle window', () => {
+  const fixture = new TranscriptFixture();
+  // Every event lands 10 ms after the last: inside the 50 ms window, so no delta flushes on its own.
+  const container = new ContainerReplayFixture(fixture, 10);
+  for (const event of [claudeMessage('message_start'), claudeText('The job '), claudeText('finished. '), claudeText('Done.'), claudeMessage('message_stop')]) {
+    container.stream.handleProviderEvent(event);
+  }
+
+  // Before close(): the bubble already holds the full message.
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming').map(message => message.content))
+    .toEqual(['The job finished. Done.']);
+
+  container.stream.handleProviderEvent({ type: 'result', subtype: 'success' });
+  container.stream.close('completed');
+  expect(fixture.replyTexts()).toEqual(['The job finished. Done.']);
 });
 
 // risk: data accuracy — one continuous reply (provider message boundaries, status and thinking
@@ -711,6 +758,87 @@ it('completes a partial streamed bubble exactly once when the provider errors mi
   expect(completions).toHaveLength(1);
   expect(completions[0].replyStreamId).toBe(segments[0].replyStreamId);
   expect(fixture.replyTexts()).toEqual(['Partial answer before stop.']);
+});
+
+// risk: data accuracy — a stopped, aborted or failed call has no answer: its partial text stays
+// interim (with or without a tool split), so Brief never shows it as the answer.
+it('leaves partial text interim when the provider stops or errors, with or without a tool split', async() => {
+  const run = async(splitByTool: boolean) => {
+    const fixture = new TranscriptFixture();
+    await expect(fixture.replayProvider({
+      getModel: () => 'fixture-model',
+      async chatStream(_messages, callbacks) {
+        callbacks.onToken('I will check the logs.');
+        if (splitByTool) callbacks.onToolStarted({ toolUseId: 'tool-1', toolName: 'Read', input: { file_path: 'job.log' } });
+        throw new Error('fixture provider aborted');
+      },
+    })).rejects.toThrow('fixture provider aborted');
+    const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+      .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+      .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+    return {
+      bubbles: fixture.context.messages.filter(message => message.kind === 'streaming').map(message => [message.content, message.replyDisposition, (message as any)._completed]),
+      closures: fixture.emitted.filter(message => message.kind === 'streaming_complete').map(message => message.replyDisposition),
+      brief,
+      replies: fixture.replyTexts(),
+    };
+  };
+
+  for (const splitByTool of [false, true]) {
+    expect(await run(splitByTool)).toEqual({
+      bubbles: [['I will check the logs.', 'interim', true]],
+      closures: ['interim'],
+      brief: [],
+      replies: ['I will check the logs.'],
+    });
+  }
+});
+
+// risk: data accuracy — a paragraph break after a provider boundary must survive a first token the
+// channel-tag extractor holds back (a leading '<').
+it('keeps the paragraph break when the next message starts with a token the extractor holds back', async() => {
+  const fixture = new TranscriptFixture();
+  fixture.extractor = new ChannelTagExtractor();
+  await fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken('Checked the config.');
+      callbacks.onMessageBoundary();
+      callbacks.onToken('<');
+      callbacks.onToken('3 retries remain.');
+      return { content: 'Checked the config.\n\n<3 retries remain.', metadata: { model: 'fixture-model' } };
+    },
+  });
+
+  expect(fixture.replyTexts()).toEqual(['Checked the config.\n\n<3 retries remain.']);
+});
+
+// risk: data accuracy — what is persisted (and shown after reload) must equal the live bubble:
+// tool-free consecutive Claude messages are paragraph-spaced, not glued.
+it('persists tool-free consecutive Claude messages with the same paragraph break the live bubble shows', async() => {
+  const fixture = new TranscriptFixture();
+  const service = Object.create(ClaudeCodeService.prototype) as any;
+  service.getModel = () => 'fixture-model';
+  service.recordMeterableTokens = async() => {};
+  service.usageEventId = () => 'fixture-usage';
+  service.runClaude = async(_messages: ChatMessage[], callbacks: any) => {
+    const stream = new ClaudeAssistantMessageStream(callbacks);
+    for (const text of ['First message.', 'Second message.']) {
+      stream.onStreamEvent('message_start');
+      callbacks.onToken(text);
+      stream.noteText(0, text);
+      stream.onStreamEvent('message_stop');
+    }
+    return { text: 'First message.Second message.', usage: {}, reportedModel: 'fixture-model' };
+  };
+
+  const { returned } = await fixture.replayAgentProvider(service);
+
+  const live = 'First message.\n\nSecond message.';
+  expect(fixture.replyTexts()).toEqual([live]);
+  expect(fixture.lastStateMessages.filter(message => message.role === 'assistant').map(message => message.content)).toEqual([live]);
+  expect(fixture.conversationLogs).toEqual([live]);
+  expect(returned).toBe(live);
 });
 
 // risk: data accuracy — Claude delta buffers must reset at activity boundaries instead of replaying prior text.

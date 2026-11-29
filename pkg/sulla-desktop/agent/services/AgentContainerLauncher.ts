@@ -2011,6 +2011,10 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         unregisterRuntime?.();
         unregisterRuntime = undefined;
         session?.revoke();
+        // Finalize the reply before cleanup: container removal takes seconds and
+        // may throw, and neither may hold back or drop the answer's last bubble.
+        replyStream.close(run.signal?.aborted ? 'stopped' : error ? 'failed' : 'completed');
+        emitProvider('', 'thinking_complete').catch(() => {});
         await redisClient.set(`sulla:capability:revoked:${ capabilityJti }`, '1', Math.max(1, capabilityExpiresAt - Math.floor(Date.now() / 1000))).catch(() => {});
         let cleanupReceipt: AgentContainerCleanupReceipt;
         try {
@@ -2021,8 +2025,6 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           reject(new AggregateError(error ? [error, cleanupError] : [cleanupError], 'Agent container cleanup remains pending'));
           return;
         }
-        replyStream.close();
-        emitProvider('', 'thinking_complete').catch(() => {});
         if (error) {
           if (cleanupReceipt.recoveryWorkspacePath) {
             error.message += ` Guest recovery workspace retained at ${ cleanupReceipt.recoveryWorkspacePath }.`;

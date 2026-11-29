@@ -1758,6 +1758,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Keep main's stable per-provider-call id plus numbered bubble guard, while
     // the policy determines exactly when the number advances.
     const currentReplySegment = (): number => segments.currentSegmentIndex;
+    // A provider-boundary paragraph break waits here until the extractors
+    // release visible text (they may hold back a leading '<'), so it is never lost.
+    let pendingDisplayBreak = '';
     const sendStreamingUpdate = (content: string): void => {
       nodeRunContext?.turnTiming?.markFirstVisibleText();
       wsStreamingSendCount++;
@@ -1812,6 +1815,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       streamingOpen = false;
       contentBuffer = '';
       displayBuffer = '';
+      pendingDisplayBreak = '';
       segments.rotate();
 
       return true;
@@ -1839,7 +1843,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       // Run token through all active extractors (speak extraction, etc.)
       const cleaned = controller.processChunk(token, ctx);
-      displayBuffer += (cleaned && displayBuffer.trim() ? paragraphBreak : '') + cleaned;
+      if (paragraphBreak) pendingDisplayBreak = paragraphBreak;
+      if (cleaned.trim()) {
+        displayBuffer += (displayBuffer.trim() ? pendingDisplayBreak : '') + cleaned;
+        pendingDisplayBreak = '';
+      } else {
+        displayBuffer += cleaned;
+      }
 
       // Non-voice mode: stream accumulated text to the UI progressively.
       // Use the streaming-aware strip so a half-streamed opening wrapper
@@ -2034,9 +2044,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         const agentReporting = reply ? this.replyReporting(reply.content) : undefined;
         // Main's call-scoped id deliberately covers every numbered segment:
         // the dispatcher applies final reporting/model metadata to all of them.
-        if ((reply && streamingWsSent) || streamingOpen) {
+        // Only a returned reply is an answer. A stopped, aborted or failed call
+        // completes its open bubble as interim, so Brief never shows partial text.
+        if (reply && (streamingWsSent || streamingOpen)) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
             replyStreamId, replySegment: segments.finalSegmentIndex, replyDisposition: 'final', reportedModel, agentReporting,
+          });
+          streamingOpen = false;
+        } else if (streamingOpen) {
+          this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
+            replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim', reportedModel,
           });
           streamingOpen = false;
         }
