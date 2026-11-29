@@ -153,14 +153,54 @@ describe('Sulla Cloud desktop route policy', () => {
       ['POST', '/conversation-servers/server-1/channels/channel-1/messages'],
       ['POST', '/conversation-servers/server-1/channels/channel-1/read'],
       ['GET', '/conversation-servers/server-1/unread'],
+      ['POST', '/conversation-servers'],
     ];
     for (const [method, route] of allowed) expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(true);
     const denied: Array<[string, string]> = [
-      ['POST', '/conversation-servers'], ['POST', '/conversation-servers/server-1/channels'],
+      ['DELETE', '/conversation-servers'], ['PATCH', '/conversation-servers/server-1'],
       ['GET', '/conversation-servers/server-1/channels/channel-1/notification-preference/extra'],
       ['DELETE', '/conversation-servers/server-1/members/member-1'],
     ];
     for (const [method, route] of denied) expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);
+  });
+
+  it('allows the Conversations join, invite, channel-create, thread, reaction and pin routes Desktop calls', () => {
+    // risk: permissions; the packaged app relays these through the vault, so a missing rule silently breaks the feature
+    const message = '/conversation-servers/server-1/channels/channel-1/messages/msg_1.a~b-2';
+    const allowed: Array<[string, string]> = [
+      ['POST', '/conversation-servers/server-1/join'],
+      ['POST', '/conversation-servers/invites/accept'],
+      ['GET', '/conversation-servers/server-1/channels'], ['POST', '/conversation-servers/server-1/channels'],
+      ['GET', `${message}/thread`], ['POST', `${message}/thread`],
+      ['PUT', `${message}/reactions`], ['DELETE', `${message}/reactions`],
+      ['PUT', `${message}/pin`], ['DELETE', `${message}/pin`],
+    ];
+    for (const [method, route] of allowed) expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(true);
+  });
+
+  it('denies wrong methods and malformed paths on the Conversations membership and message-action routes', () => {
+    // risk: permissions; each new route stays pinned to its methods and single-segment [A-Za-z0-9._~-]{1,200} ids
+    const message = '/conversation-servers/server-1/channels/channel-1/messages/msg-1';
+    const denied: Array<[string, string]> = [
+      ['GET', '/conversation-servers/server-1/join'], ['DELETE', '/conversation-servers/server-1/join'],
+      ['GET', '/conversation-servers/invites/accept'], ['PUT', '/conversation-servers/invites/accept'],
+      ['POST', '/conversation-servers/invites/accept/extra'], ['POST', '/conversation-servers/invites/server-1/accept'],
+      ['POST', '/conversation-servers/server-1/accept'], ['POST', '/conversation-servers/server-1/invites/accept'],
+      ['DELETE', '/conversation-servers/server-1/channels'], ['PUT', '/conversation-servers/server-1/channels'],
+      ['PUT', `${message}/thread`], ['DELETE', `${message}/thread`],
+      ['GET', `${message}/reactions`], ['POST', `${message}/reactions`],
+      ['GET', `${message}/pin`], ['POST', `${message}/pin`],
+      ['PUT', `${message}/reactions/extra`], ['PUT', `${message}/pins`], ['POST', `${message}/thread/extra`],
+      ['PUT', '/conversation-servers/server-1/channels/channel-1/messages/bad%2Fid/pin'],
+      ['PUT', '/conversation-servers/server-1/channels/channel-1/messages//pin'],
+      ['POST', '/conversation-servers/server-1/channels/channel-1/messages/a/b/thread'],
+      ['PUT', `/conversation-servers/server-1/channels/channel-1/messages/${'a'.repeat(201)}/reactions`],
+      ['POST', '/conversation-servers//join'], ['POST', '/conversation-servers/bad%2Fid/join'], ['POST', '/conversation-servers/a/b/join'],
+      ['POST', '/conversation-servers/server-1/join/extra'], ['POST', `/conversation-servers/${'s'.repeat(201)}/join`],
+    ];
+    for (const [method, route] of denied) expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);
+    // Boundary: a 200-char id is still accepted.
+    expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest('PUT', `/conversation-servers/server-1/channels/channel-1/messages/${'a'.repeat(200)}/pin`)).toBe(true);
   });
 
   it('allows only the scoped Cloud routes required for cross-Desktop A2A', () => {
