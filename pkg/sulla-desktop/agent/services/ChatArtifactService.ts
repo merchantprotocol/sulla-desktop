@@ -439,6 +439,9 @@ export function configureChatArtifactFilesRegistration(registration: ArtifactFil
 }
 
 export function getChatArtifactService(): ChatArtifactService {
-  instance ??= new ChatArtifactService();
+  // Artifacts shown in the pane leave a "Showing in pane" chip, like files/open and chat/show_in_pane.
+  instance ??= new ChatArtifactService(undefined, undefined, undefined, new ChatArtifactPaneRouterPresenter(
+    async() => (await import('@pkg/main/chatPaneChips/ChatPaneChipsFactory')).ChatPaneChipsFactory.sharedShowPort(),
+  ));
   return instance;
 }

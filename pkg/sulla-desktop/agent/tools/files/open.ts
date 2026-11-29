@@ -31,7 +31,8 @@ type OpenCallInput = Record<string, any> & { [OPEN_CALL_SIGNAL]?:AbortSignal };
 const SULLA_FILES_ROOT = '/mnt/sulla-files/';
 const INLINE_FOLDER_ERROR = 'Inline cards are for files; that path is a folder. Open it with placement "tab" or use files/list.';
 const PANE_FOLDER_ERROR = 'The chat pane shows files; that path is a folder. Open it with placement "tab" or use files/list.';
-const loadSharedChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPane/ChatPaneRouterFactory')).ChatPaneRouterFactory.shared();
+// The shared pane router, decorated so each successful show leaves a "Showing in pane" chip.
+const loadSharedChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPaneChips/ChatPaneChipsFactory')).ChatPaneChipsFactory.sharedShowPort();
 
 class FilesOpenPathNormalizer {
   normalize(value:string):string {

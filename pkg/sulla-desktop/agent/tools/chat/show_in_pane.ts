@@ -16,7 +16,8 @@ export class ShowInPaneWorker extends BaseTool {
   description = '';
 
   constructor(private readonly service = new ChatPaneShowService(
-    async() => (await import('@pkg/main/chatPane/ChatPaneRouterFactory')).ChatPaneRouterFactory.shared(),
+    // The shared pane router, decorated so each successful show leaves a "Showing in pane" chip.
+    async() => (await import('@pkg/main/chatPaneChips/ChatPaneChipsFactory')).ChatPaneChipsFactory.sharedShowPort(),
     async() => (await import('../../services/ChatArtifactService')).getChatArtifactService(),
   )) {
     super();
