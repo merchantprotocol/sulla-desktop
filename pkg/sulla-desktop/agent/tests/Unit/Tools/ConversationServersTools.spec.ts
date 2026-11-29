@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
@@ -22,9 +22,10 @@ class MemoryThreadSettings {
 class ConversationServersHttpFixture {
   readonly calls: RequestCapture[] = [];
   readonly threadLedgerProvider = new ConversationServerA2aThreadLedgerProvider();
+  readonly threadLedger = new ConversationServerA2aThreadLedgerRepository(new MemoryThreadSettings());
 
   constructor(private readonly visibility: 'public' | 'organization' = 'organization') {
-    this.threadLedgerProvider.set(new ConversationServerA2aThreadLedgerRepository(new MemoryThreadSettings()));
+    this.threadLedgerProvider.set(this.threadLedger);
   }
 
   client(): ConversationServersCloudClient {
@@ -60,8 +61,15 @@ class ConversationServersHttpFixture {
     }, { listOrgIds: async() => ['org-1'] });
   }
 
-  sendTool(cloud: ConversationServersCloudClient, registrarProvider: ConversationAgentRegistrarProvider, uuid?: () => string): ConversationServersSendAgentMessageTool {
-    return new ConversationServersSendAgentMessageTool({ cloud, registrarProvider, threadLedgerProvider: this.threadLedgerProvider, uuid });
+  sendTool(
+    cloud: ConversationServersCloudClient,
+    registrarProvider: ConversationAgentRegistrarProvider,
+    uuid?: () => string,
+    options: { threadLedgerProvider?: ConversationServerA2aThreadLedgerProvider; logger?: Pick<Console, 'warn'> } = {},
+  ): ConversationServersSendAgentMessageTool {
+    return new ConversationServersSendAgentMessageTool({
+      cloud, registrarProvider, threadLedgerProvider: options.threadLedgerProvider ?? this.threadLedgerProvider, uuid, logger: options.logger,
+    });
   }
 
   provider(registrar: ConversationAgentRegistrar): ConversationAgentRegistrarProvider {
@@ -152,6 +160,45 @@ describe('conversation_servers agent tools', () => {
     });
     expect(fixture.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
     expect(fixture.calls.find(call => call.method === 'PUT')?.body?.localAgentId).toBe('agent-local');
+  });
+
+  it('binds the sender chat to a new Cloud root and keeps that mapping for a reply', async() => { // risk: data accuracy and thread continuity; root sends and replies must remain in the caller's existing chat
+    const fixture = new ConversationServersHttpFixture();
+    const cloud = fixture.client();
+    const tool = fixture.sendTool(cloud, fixture.provider(fixture.registrar(cloud)), () => 'thread-key');
+    tool.setState({ metadata: { agentId: 'agent-local', threadId: 'sender-thread' } } as any);
+
+    const root = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'root message' });
+    expect(root.success).toBe(true);
+    await expect(fixture.threadLedger.getOrCreateLocalThreadId('server-1', 'channel-1', 'message-1', 'agent-local')).resolves.toBe('sender-thread');
+
+    const reply = await tool.call({ serverId: 'server-1', channelId: 'channel-1', threadRootId: 'message-1', recipientAgentId: 'reg-remote', message: 'reply' });
+    expect(reply.success).toBe(true);
+    await expect(fixture.threadLedger.getOrCreateLocalThreadId('server-1', 'channel-1', 'message-1', 'agent-local')).resolves.toBe('sender-thread');
+    expect(fixture.calls.filter(call => call.method === 'POST').map(call => call.path)).toEqual([
+      '/conversation-servers/server-1/channels/channel-1/messages',
+      '/conversation-servers/server-1/channels/channel-1/messages/message-1/thread',
+    ]);
+  });
+
+  it('reports a successful Cloud post even if persisting the local thread binding fails', async() => { // risk: duplicate delivery; do not tell the agent a confirmed post failed and invite a fresh-key resend
+    const fixture = new ConversationServersHttpFixture();
+    const cloud = fixture.client();
+    const brokenLedger = new ConversationServerA2aThreadLedgerProvider();
+    brokenLedger.set({
+      withLocalThreadBinding: async(_serverId: string, _channelId: string, operation: (bind: () => Promise<string>) => Promise<unknown>) =>
+        operation(async() => { throw new Error('settings write failed') }),
+    } as any);
+    const warnings = vi.fn();
+    const tool = fixture.sendTool(cloud, fixture.provider(fixture.registrar(cloud)), () => 'posted-key', { threadLedgerProvider: brokenLedger, logger: { warn: warnings } });
+    tool.setState({ metadata: { agentId: 'agent-local', threadId: 'sender-thread' } } as any);
+
+    const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'confirmed' });
+
+    expect(result.success).toBe(true);
+    expect(result.result).toMatchObject({ messageId: 'message-1', threadRootId: 'message-1' });
+    expect(fixture.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    expect(warnings).toHaveBeenCalledTimes(1);
   });
 
   it('refuses mismatched runtime and graph agent identities before Cloud requests', async() => { // risk: authorization; a conflicting execution claim must not register or send as another local agent

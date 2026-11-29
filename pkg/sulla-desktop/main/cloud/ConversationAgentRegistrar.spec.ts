@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
-import { ConversationServersCloudClient } from '../ConversationServersCloudClient';
+import { A2aCloudError, ConversationServersCloudClient } from '../ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
 
@@ -33,6 +33,8 @@ describe('ConversationAgentRegistrar', () => {
     expect(warnings).toHaveLength(1);
     expect(registrar.registrationFor('org-disabled', 'agent-1')).toBeNull();
     expect(registrar.registrationFor('org-enabled', 'agent-1')?.registrationId).toBe('org-enabled::agent-1');
+    expect(registrar.isReady()).toBe(true);
+    expect(await registrar.lookup('org-enabled::agent-1')).toEqual({ status: 'mine', localAgentId: 'agent-1' });
     expect(calls).toEqual([
       { method: 'PUT', path: '/conversation-servers/agent-registrations' },
       { method: 'PUT', path: '/conversation-servers/agent-registrations' },
@@ -111,7 +113,7 @@ describe('ConversationAgentRegistrar', () => {
     expect(registrar.registrationFor('org', 'agent')).toMatchObject({ registrationId: 'stable-registration', displayName: 'After' });
   });
 
-  it('keeps registration lookup indeterminate until every pair in the initial snapshot resolves', async() => { // risk: tenant isolation; a partial inventory must not classify an unregistered local recipient as remote or another Desktop's
+  it('keeps registration lookup indeterminate for transient failures in the initial snapshot', async() => { // risk: tenant isolation; a partial inventory must not classify an unregistered local recipient as remote or another Desktop's
     let failAgentTwo = true;
     const registrar = new ConversationAgentRegistrar({
       registerAgent: async(orgId, localAgentId, displayName) => {
@@ -134,6 +136,56 @@ describe('ConversationAgentRegistrar', () => {
     await registrar.syncAll();
     expect(await registrar.lookup('org::agent-1')).toEqual({ status: 'mine', localAgentId: 'agent-1' });
     expect(await registrar.lookup('unknown-registration')).toEqual({ status: 'not_mine' });
+  });
+
+  it.each([401, 429, 503])('keeps transient HTTP %i registration failures unresolved', async(httpStatus) => { // risk: tenant isolation; auth/rate/server failures must not classify unknown registrations as remote
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async() => { throw new A2aCloudError('unknown', httpStatus) },
+      archiveAgent: async() => undefined,
+    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }] }, { listOrgIds: async() => ['org'] });
+
+    await registrar.syncAll();
+
+    expect(registrar.isReady()).toBe(false);
+    expect(await registrar.lookup('not-known')).toEqual({ status: 'not_ready' });
+  });
+
+  it('resolves a definitive 403 registration refusal as not registered', async() => { // risk: org isolation; a forbidden pair must not stall recipients in another authorized scope
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async() => { throw new A2aCloudError('agent_not_owned', 403) },
+      archiveAgent: async() => undefined,
+    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }] }, { listOrgIds: async() => ['org'] });
+
+    await registrar.syncAll();
+
+    expect(registrar.isReady()).toBe(true);
+    expect(await registrar.lookup('not-known')).toEqual({ status: 'not_mine' });
+  });
+
+  it('keeps the last good local-registration snapshot readable during a failed refresh', async() => { // risk: authorization and delivery; transient Cloud outages must not turn a valid local recipient into an indeterminate identity
+    let fail = false;
+    let refreshStarted!: () => void;
+    let releaseRefresh!: () => void;
+    const started = new Promise<void>(resolve => { refreshStarted = resolve });
+    const gate = new Promise<void>(resolve => { releaseRefresh = resolve });
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, displayName) => {
+        if (fail) { refreshStarted(); await gate; throw new Error('temporary Cloud failure') }
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
+      },
+      archiveAgent: async() => undefined,
+    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }] }, { listOrgIds: async() => ['org'] });
+
+    await registrar.syncAll();
+    fail = true;
+    const refreshing = registrar.syncAll();
+    await started;
+    expect(registrar.isReady()).toBe(true);
+    expect(await registrar.lookup('org::agent')).toEqual({ status: 'mine', localAgentId: 'agent' });
+    releaseRefresh();
+    await refreshing;
+    expect(registrar.isReady()).toBe(true);
+    expect(await registrar.lookup('org::agent')).toEqual({ status: 'mine', localAgentId: 'agent' });
   });
 
   it('serializes syncAll archival and ensureRegistration so a sender created during sync is not archived', async() => { // risk: permissions and delivery; a concurrent inventory refresh must not archive a registration used by an in-flight send

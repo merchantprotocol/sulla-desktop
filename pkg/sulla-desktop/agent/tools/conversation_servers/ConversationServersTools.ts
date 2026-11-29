@@ -25,6 +25,7 @@ export interface ConversationServersToolDependencies {
   threadLedgerProvider?: Pick<ConversationServerA2aThreadLedgerProvider, 'get'>;
   bodyPolicy?: A2aBodyPolicy;
   uuid?: () => string;
+  logger?: Pick<Console, 'warn'>;
 }
 
 type OrgServerResolution = { server?: ConversationServerSummary; refusal?: string };
@@ -34,11 +35,13 @@ class ConversationServersToolSupport {
   private cloudClient: ConversationServersCloud | null;
   private readonly registrarProvider: Pick<ConversationAgentRegistrarProvider, 'get'>;
   private readonly threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'get'>;
+  private readonly logger: Pick<Console, 'warn'>;
 
   constructor(private readonly dependencies: ConversationServersToolDependencies) {
     this.cloudClient = dependencies.cloud ?? null;
     this.registrarProvider = dependencies.registrarProvider ?? conversationAgentRegistrarProvider;
     this.threadLedgerProvider = dependencies.threadLedgerProvider ?? conversationServerA2aThreadLedgerProvider;
+    this.logger = dependencies.logger ?? console;
   }
 
   cloud(): ConversationServersCloud {
@@ -130,6 +133,10 @@ class ConversationServersToolSupport {
 
   uuid(): string {
     return this.dependencies.uuid?.() ?? randomUUID();
+  }
+
+  warn(message: string, error: unknown): void {
+    this.logger.warn(message, error instanceof Error ? error.message : String(error));
   }
 
   agentLabels(agents: readonly ChannelAgent[]): Array<{
@@ -246,14 +253,16 @@ export class ConversationServersSendAgentMessageTool extends ConversationServers
         recipientAgentId,
         clientMessageId,
       };
+      let threadBindingError: unknown;
       const result = await this.support.threadLedger().withLocalThreadBinding(serverId, channelId, async bindLocalThreadId => {
         const posted = await this.support.cloud().postA2a(request);
         if (posted.ok) {
           const threadRootId = request.threadRootId ?? posted.message.id;
-          await bindLocalThreadId(threadRootId, senderLocalAgentId, localThreadId);
+          try { await bindLocalThreadId(threadRootId, senderLocalAgentId, localThreadId) } catch (error) { threadBindingError = error }
         }
         return posted;
       });
+      if (threadBindingError) this.support.warn('[ConversationServersTools] A2A post succeeded but local sender-thread binding failed:', threadBindingError);
       if (!result.ok) return this.support.postFailure(result, clientMessageId);
       const threadRootId = request.threadRootId ?? result.message.id;
       return this.support.success({

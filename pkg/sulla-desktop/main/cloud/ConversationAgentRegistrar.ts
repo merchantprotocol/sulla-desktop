@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentRegistration } from '../../shared/conversationServerA2a';
+import { A2aCloudError } from '../ConversationServersCloudClient';
 
 export interface ConversationAgentRegistrarCloud {
   registerAgent(orgId: string, localAgentId: string, displayName: string): Promise<AgentRegistration>;
@@ -53,7 +54,6 @@ export class ConversationAgentRegistrar {
   }
 
   private async syncAllSerialized(): Promise<ConversationAgentRegistrarSyncPairResult[]> {
-    this.snapshotReady = false;
     const [agents, orgIds] = await Promise.all([
       this.agents.listEnabledRoutableAgents(),
       this.organizations.listOrgIds(),
@@ -88,7 +88,10 @@ export class ConversationAgentRegistrar {
           failedPairs.add(pairKey);
           const message = this.errorMessage(error);
           this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message }`);
-          if (cached?.status === 'active') {
+          if (this.isDefinitiveRefusal(error)) {
+            // Flag-disabled and forbidden organizations are resolved as not registered. They must
+            // not make otherwise-valid organizations unreadable to the inbound listener.
+          } else if (cached?.status === 'active') {
             nextByPair.set(pairKey, cached);
             nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
           } else unresolvedPairs.add(pairKey);
@@ -197,5 +200,9 @@ export class ConversationAgentRegistrar {
 
   private errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  private isDefinitiveRefusal(error: unknown): boolean {
+    return error instanceof A2aCloudError && (error.httpStatus === 403 || error.httpStatus === 404);
   }
 }

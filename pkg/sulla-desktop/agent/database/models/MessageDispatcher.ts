@@ -1121,10 +1121,17 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
       if ((m.metadata)?._conversationSummary) continue;
       const remoteA2a = new RemoteA2aMetadataReader().read('remote_a2a_card', { threadId: msgThreadId, metadata: m.metadata });
       const role = remoteA2a.kind === 'valid' ? 'system' : m.role === 'user' ? 'user' : m.role === 'system' ? 'system' : 'assistant';
-      const content = stripProtocolTagsForUi(contentToString(m.content));
+      const remoteCloudMessageId = remoteA2a.kind === 'valid'
+        ? remoteA2a.metadata.remoteA2a?.cloudMessageId ?? remoteA2a.metadata.remoteA2aStop?.cloudMessageId
+        : undefined;
+      const id = remoteCloudMessageId ? `remote_a2a_${ encodeURIComponent(remoteCloudMessageId) }` : m.id;
+      if (remoteCloudMessageId && ctx.messages.some(message => message.id === id)) continue;
+      // The persisted AgentInbox body wakes the agent; the renderer card is metadata-only just
+      // like the live remote_a2a_card event, so don't render that untrusted envelope twice.
+      const content = remoteA2a.kind === 'valid' ? '' : stripProtocolTagsForUi(contentToString(m.content));
       if (!content.trim() && remoteA2a.kind !== 'valid') continue;
       ctx.messages.push({
-        id:        m.id || `restored_${ Date.now() }_${ Math.random().toString(36).slice(2, 6) }`,
+        id:        id || `restored_${ Date.now() }_${ Math.random().toString(36).slice(2, 6) }`,
         channelId: agentId,
         threadId:  msgThreadId,
         role,

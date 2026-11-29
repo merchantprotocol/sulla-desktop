@@ -11,6 +11,8 @@ export type ConversationServersA2aServersListener = () => void | Promise<void>;
 export class ConversationServersLiveEventBridge {
   private readonly channelListeners = new Set<ConversationServersA2aChannelListener>();
   private readonly serversListeners = new Set<ConversationServersA2aServersListener>();
+  private serversNotificationRunning = false;
+  private serversNotificationPending = false;
 
   constructor(private readonly publish: (channelId: string) => void) {}
 
@@ -26,7 +28,12 @@ export class ConversationServersLiveEventBridge {
 
   /** Local server creation and Cloud org-membership invalidations share one refresh path. */
   notifyServersChanged(): void {
-    for (const listener of this.serversListeners) this.notify(listener, 'server membership');
+    if (this.serversNotificationRunning) {
+      this.serversNotificationPending = true;
+      return;
+    }
+    this.serversNotificationRunning = true;
+    void this.runServersNotification();
   }
 
   dispatch(event: LiveEvent): void {
@@ -35,7 +42,20 @@ export class ConversationServersLiveEventBridge {
       this.publish(event.id);
       for (const listener of this.channelListeners) this.notify(() => listener(event.id!), 'channel');
     }
-    if (event.orgId) this.notifyServersChanged();
+    // Org channel messages carry both ids. Only an org-level event without a channel id is a
+    // membership/server invalidation; ordinary text chat must not rescan all A2A channels.
+    if (event.orgId && !event.id) this.notifyServersChanged();
+  }
+
+  private async runServersNotification(): Promise<void> {
+    const listeners = [...this.serversListeners];
+    await Promise.all(listeners.map(listener => this.notifyAsync(listener, 'server membership')));
+    if (this.serversNotificationPending) {
+      this.serversNotificationPending = false;
+      await this.runServersNotification();
+      return;
+    }
+    this.serversNotificationRunning = false;
   }
 
   private notify(listener: () => void | Promise<void>, change: string): void {
@@ -44,6 +64,12 @@ export class ConversationServersLiveEventBridge {
         console.warn(`[ConversationServersLiveEventBridge] A2A ${ change } listener failed:`, error instanceof Error ? error.message : 'unknown error');
       });
     } catch (error) {
+      console.warn(`[ConversationServersLiveEventBridge] A2A ${ change } listener failed:`, error instanceof Error ? error.message : 'unknown error');
+    }
+  }
+
+  private async notifyAsync(listener: () => void | Promise<void>, change: string): Promise<void> {
+    try { await listener() } catch (error) {
       console.warn(`[ConversationServersLiveEventBridge] A2A ${ change } listener failed:`, error instanceof Error ? error.message : 'unknown error');
     }
   }

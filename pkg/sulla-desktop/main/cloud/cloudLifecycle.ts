@@ -44,13 +44,11 @@ import { SlackInboundRuntime } from './slack/SlackInboundRuntime';
 import { CloudRuntimeProjectionSync, syncRuntimeProjections } from './runtimeProjection/sync';
 import { dispatchCloudAgentCommand } from '@pkg/agent/tools/agents/cloudProjection';
 import { ConversationServersCloudClient } from '../ConversationServersCloudClient';
-import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
-import { AgentDefinitionRoutableAgentSource, ConversationServerOrgIdSource } from './ConversationAgentRegistrarSources';
 import { conversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
-import { ConversationServersA2aCloudMessageSource } from './ConversationServersA2aCloudMessageSource';
-import { ConversationServersA2aListener, TimeoutConversationServersA2aScheduler } from './ConversationServersA2aListener';
-import { ConversationServerA2aCursorRepository, ConversationServerA2aDedupeRepository, ConversationServerA2aSkipLedgerRepository, ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
 import { conversationServerA2aThreadLedgerProvider } from './ConversationServerA2aThreadLedgerProvider';
+import { ConversationServersA2aRuntime } from './ConversationServersA2aRuntime';
+import { ConversationServersA2aAgentChangeSource, ConversationServersA2aListenerFactory, ConversationServersA2aRegistrarFactory } from './ConversationServersA2aRuntimeFactories';
+import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
 import { getDesktopDeviceId } from '../deviceIdentity';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
@@ -64,108 +62,45 @@ let signedIn = false;
 let prefsListenerInstalled = false;
 const syncDriverSupervisor=new SyncDriverSupervisor();
 
-interface ConversationServersA2aRuntime {
-  registrar: ConversationAgentRegistrar;
-  listener: ConversationServersA2aListener;
-}
-
-let conversationServersA2aRuntime: ConversationServersA2aRuntime | null = null;
-let conversationServersA2aRuntimePromise: Promise<ConversationServersA2aRuntime> | null = null;
-let conversationServersA2aHooksInstalled = false;
-
-async function createConversationServersA2aRuntime(): Promise<ConversationServersA2aRuntime> {
-  if (conversationServersA2aRuntime) return conversationServersA2aRuntime;
-  if (conversationServersA2aRuntimePromise) return conversationServersA2aRuntimePromise;
-  const creation = buildConversationServersA2aRuntime();
-  conversationServersA2aRuntimePromise = creation;
-  try { return await creation } finally {
-    if (conversationServersA2aRuntimePromise === creation) conversationServersA2aRuntimePromise = null;
-  }
-}
-
-async function buildConversationServersA2aRuntime(): Promise<ConversationServersA2aRuntime> {
-  // Keep the inbox sink behind the same Postgres readiness gate used by core startup.
-  const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
-  await postgresClient.query('SELECT 1');
-  const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-  const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
-
-  const cloud = new ConversationServersCloudClient();
-  const registrar = new ConversationAgentRegistrar(
-    cloud,
-    new AgentDefinitionRoutableAgentSource(agentDefinitionService),
-    new ConversationServerOrgIdSource(cloud),
+const conversationServersA2aCloudClient = new ConversationServersCloudClient();
+const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
+  registrarFactory: new ConversationServersA2aRegistrarFactory({
+    cloud: conversationServersA2aCloudClient,
+    ensurePostgres: async() => {
+      const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
+      await postgresClient.query('SELECT 1');
+    },
+    loadAgentDefinitions: async() => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService,
+    logger: console,
+  }),
+  listenerFactory: new ConversationServersA2aListenerFactory({
+    cloud: conversationServersA2aCloudClient,
+    deviceId: getDesktopDeviceId,
+    createThreadLedger: () => new ConversationServerA2aThreadLedgerRepository(),
+    threadLedgerProvider: conversationServerA2aThreadLedgerProvider,
+    loadBackend: async() => {
+      const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
+      return getBackendGraphWebSocketService();
+    },
+  }),
+  registrarProvider: conversationAgentRegistrarProvider,
+  bridge: conversationServersLiveEventBridge,
+  connected: CloudLiveEvents,
+  agentChanges: new ConversationServersA2aAgentChangeSource(
+    async() => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService,
     console,
-  );
+  ),
+  isSignedIn: () => signedIn,
+  logger: console,
+  beforeQuit: { onBeforeQuit: listener => app.on('before-quit', listener) },
+});
 
-  const threads = new ConversationServerA2aThreadLedgerRepository();
-  const backend = getBackendGraphWebSocketService();
-  const listener = new ConversationServersA2aListener({
-    messageSource: new ConversationServersA2aCloudMessageSource(cloud),
-    channelSource: cloud,
-    localRegistrations: registrar,
-    deviceId: await getDesktopDeviceId(),
-    cursors: new ConversationServerA2aCursorRepository(),
-    dedupe: new ConversationServerA2aDedupeRepository(),
-    threads,
-    skips: new ConversationServerA2aSkipLedgerRepository(),
-    inboundSink: { receiveRemoteA2a: envelope => backend.receiveRemoteA2a(envelope) },
-    skipNoticeSink: { surfaceRemoteA2aSkipNotice: notice => backend.surfaceRemoteA2aSkipNotice(notice) },
-    scheduler: new TimeoutConversationServersA2aScheduler(),
-  });
-
-  const runtime = { registrar, listener };
-  conversationAgentRegistrarProvider.set(registrar);
-  conversationServerA2aThreadLedgerProvider.set(threads);
-  conversationServersA2aRuntime = runtime;
-  if (!conversationServersA2aHooksInstalled) {
-    conversationServersA2aHooksInstalled = true;
-    conversationServersLiveEventBridge.onChannelChanged(async channelId => {
-      if (signedIn && registrar.isReady()) await listener.onChannelChanged(channelId);
-    });
-    conversationServersLiveEventBridge.onServersChanged(async() => {
-      if (signedIn) await syncConversationServersA2a(registrar, listener, 'servers');
-    });
-    CloudLiveEvents.onConnected(async() => {
-      if (signedIn) await syncConversationServersA2a(registrar, listener, 'connected');
-    });
-    agentDefinitionService.onRoutableAgentsChanged(() => conversationServersLiveEventBridge.notifyServersChanged());
-    app.on('before-quit', () => { void stopConversationServersA2a() });
-  }
-  return runtime;
+function startConversationServersA2a(): Promise<void> {
+  return conversationServersA2aRuntime.start();
 }
 
-async function syncConversationServersA2a(
-  registrar: ConversationAgentRegistrar,
-  listener: ConversationServersA2aListener,
-  trigger: 'servers' | 'connected' = 'servers',
-): Promise<void> {
-  if (!signedIn) return;
-  try {
-    const results = await registrar.syncAll();
-    if (!registrar.isReady() || !signedIn) return;
-    listener.start();
-    const active = results.filter(result => result.status === 'registered' || result.status === 'cached').length;
-    console.log(`[CloudLifecycle] A2A registrar ready: ${ active } active org/agent registration(s)`);
-    if (trigger === 'connected') await listener.onConnected();
-    else await listener.onServersChanged();
-    if (trigger === 'connected') console.log('[CloudLifecycle] A2A listener connected; Cloud catch-up completed');
-  } catch (error) {
-    console.warn('[CloudLifecycle] Cross-Desktop A2A registration/listener sync failed:', error instanceof Error ? error.message : 'unknown error');
-  }
-}
-
-async function startConversationServersA2a(): Promise<void> {
-  const { registrar, listener } = await createConversationServersA2aRuntime();
-  await syncConversationServersA2a(registrar, listener);
-}
-
-async function stopConversationServersA2a(): Promise<void> {
-  if (conversationServersA2aRuntimePromise) await conversationServersA2aRuntimePromise.catch(() => undefined);
-  const runtime = conversationServersA2aRuntime;
-  if (!runtime) return;
-  runtime.listener.stop();
-  await runtime.registrar.clear().catch(error => console.warn('[CloudLifecycle] Failed to clear A2A registration state:', error instanceof Error ? error.message : 'unknown error'));
+function stopConversationServersA2a(): Promise<void> {
+  return conversationServersA2aRuntime.stop();
 }
 
 function reconcileSyncDrivers():void {
@@ -380,8 +315,8 @@ export async function startCloudServices(): Promise<void> {
   // retries on its own backoff.
   if (deviceId && syncGate.allowsSync(DevicesCloudApi.getState())) getChannel().start();
   await applySyncPreferences(prefs).catch(err => console.warn('[CloudLifecycle] sync services start failed:', err));
-  await startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
   broadcast();
+  void startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
 }
 
 export async function stopCloudServices(): Promise<void> {
