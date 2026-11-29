@@ -114,4 +114,34 @@ describe('publish approval draft gate', () => {
     expect(content.defaultMode()).toBe('changes');
     expect(content.draftReady()).toBe(true);
   });
+
+  it('keeps gap expansion within the global render cap when the diff is already full', async() => {
+    // risk: large-DOM — expanding one large unchanged gap must not add another rowCap worth of DOM rows.
+    // The shared block becomes one large folded gap between two changed blocks, with five changed rows
+    // already beyond the 2,000-segment cap. Every segment is one rendered row, including a gap button.
+    const shared = Array.from({ length: 1_000 }, (_, index) => `shared-${ index }`);
+    const addedBefore = Array.from({ length: 1_000 }, (_, index) => `before-${ index }`);
+    const addedAfter = Array.from({ length: 1_000 }, (_, index) => `after-${ index }`);
+    const files = new FakeFiles({ id: 'file-1', path: SKILL, deleted: false }, {
+      'version-2': shared.join('\n'),
+      'version-3': [...addedBefore, ...shared, ...addedAfter].join('\n'),
+    });
+    const content = controllerFor(files);
+    await content.load({ fileId: 'file-1', versionId: 'version-3', publishedVersionId: 'version-2' });
+
+    expect(content.state.segments).toHaveLength(2_000);
+    const omittedRows = content.state.moreRows;
+    const omittedChanges = content.state.moreChanges;
+    expect(omittedRows).toBeGreaterThan(0);
+    expect(content.state.moreChanges).toBeGreaterThan(0);
+    const gapIndex = content.state.segments.findIndex(segment => segment.type === 'gap' && segment.rows.length > 500);
+    expect(gapIndex).toBeGreaterThanOrEqual(0);
+
+    content.expandGap(gapIndex);
+
+    expect(content.state.segments).toHaveLength(2_000);
+    expect(content.state.segments.length).toBeLessThanOrEqual(2_000);
+    expect(content.state.moreRows).toBe(omittedRows);
+    expect(content.state.moreChanges).toBe(omittedChanges);
+  });
 });

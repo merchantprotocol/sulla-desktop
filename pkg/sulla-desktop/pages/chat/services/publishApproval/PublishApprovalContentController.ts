@@ -96,8 +96,10 @@ export class PublishApprovalContentController {
   expandGap(index: number): void {
     const segment = this.state.segments[index];
     if (segment?.type !== 'gap') return;
-    const shown = segment.rows.slice(0, this.rowCap).map(row => ({ type: 'row' as const, row }));
-    const rest = segment.rows.slice(this.rowCap);
+    const remainingBudget = Math.max(0, this.rowCap - this.state.segments.length);
+    if (remainingBudget === 0) return;
+    const shown = segment.rows.slice(0, remainingBudget).map(row => ({ type: 'row' as const, row }));
+    const rest = segment.rows.slice(shown.length);
     const replacement: PublishDiffSegment[] = rest.length ? [...shown, { type: 'gap', rows: rest }] : shown;
     this.state.segments = [...this.state.segments.slice(0, index), ...replacement, ...this.state.segments.slice(index + 1)];
   }
