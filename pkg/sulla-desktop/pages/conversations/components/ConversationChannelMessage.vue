@@ -1,23 +1,28 @@
 <!-- Sulla Desktop · https://sulladesktop.com · SPDX-License-Identifier: GPL-2.0-or-later -->
 <script setup lang="ts">
+import { computed } from 'vue';
 import type {
   ConversationChannelCapabilities,
   ConversationChannelMessage,
   ConversationChannelPinRequest,
 } from '../../../shared/conversationChannelContract';
 import type { ConversationChannelMessageEntry, ConversationChannelMessageSegment } from '../ConversationChannelMessagePresentation';
+import { ConversationServerA2aCardAdapter } from '../ConversationServerA2aCardAdapter';
+import ConversationServerA2aCard from './ConversationServerA2aCard.vue';
 import ConversationChannelReactions from './ConversationChannelReactions.vue';
 
 const props = withDefaults(defineProps<{
   entry: ConversationChannelMessageEntry;
   serverId: string;
   channelId: string;
+  serverVisibility?: 'organization' | 'public';
   capabilities: ConversationChannelCapabilities;
   canManagePins?: boolean;
   showThreadButton?: boolean;
   busy?: boolean;
 }>(), {
   canManagePins: false,
+  serverVisibility: 'organization',
   showThreadButton: true,
   busy: false,
 });
@@ -27,6 +32,17 @@ const emit = defineEmits<{
   reaction: [payload: { serverId: string; channelId: string; messageId: string; emoji: string; add: boolean }];
   pin: [payload: { input: ConversationChannelPinRequest; pinned: boolean }];
 }>();
+
+const cardAdapter = new ConversationServerA2aCardAdapter();
+const agentCard = computed(() => cardAdapter.adapt(
+  props.serverVisibility,
+  props.entry.message,
+  props.entry.authorName,
+));
+const authorLabel = computed(() => {
+  const agentId = props.entry.message.authorAgentId;
+  return agentId ? `Agent ${agentId} · attributed by ${props.entry.authorName}` : props.entry.authorName;
+});
 
 function message(): ConversationChannelMessage {
   return props.entry.message;
@@ -65,32 +81,22 @@ function segmentKey(segment: ConversationChannelMessageSegment, index: number): 
 </script>
 
 <template>
-  <article class="cc-message" :class="'cc-group-' + entry.groupPosition">
-    <span class="cc-avatar" aria-hidden="true">{{ entry.message.agentCard ? '↔' : entry.avatarInitials }}</span>
+  <article class="cc-message">
+    <span v-if="!agentCard" class="cc-avatar" aria-hidden="true">{{ entry.message.authorAgentId ? '↔' : entry.avatarInitials }}</span>
     <div class="cc-message-body">
-      <template v-if="entry.message.agentCard">
+      <template v-if="agentCard">
         <div class="cc-agent-card">
           <slot name="agent-card" :message="entry.message" :entry="entry">
-            <header class="cc-message-header">
-              <strong>{{ entry.authorName }}</strong>
+            <header class="cc-message-header" aria-label="Agent message time">
               <time v-if="entry.timeLabel" :datetime="entry.message.createdAt">{{ entry.timeLabel }}</time>
             </header>
-            <div class="cc-message-content">
-              <template v-for="(segment, index) in entry.segments" :key="segmentKey(segment, index)">
-                <span v-if="segment.kind === 'text'">{{ segment.text }}</span>
-                <span v-else-if="segment.kind === 'emoji'" class="cc-emoji">{{ segment.text }}</span>
-                <span v-else-if="segment.kind === 'mention'" class="cc-mention">{{ segment.label }}</span>
-                <a v-else-if="segment.kind === 'link'" :href="segment.href" target="_blank" rel="noopener noreferrer">{{ segment.text }}</a>
-                <code v-else-if="segment.kind === 'inline-code'" class="cc-inline-code">{{ segment.text }}</code>
-                <pre v-else class="cc-code-block"><code>{{ segment.text }}</code></pre>
-              </template>
-            </div>
+            <ConversationServerA2aCard :card="agentCard" />
           </slot>
         </div>
       </template>
       <template v-else>
         <header class="cc-message-header">
-          <strong>{{ entry.authorName }}</strong>
+          <strong>{{ authorLabel }}</strong>
           <time v-if="entry.timeLabel" :datetime="entry.message.createdAt">{{ entry.timeLabel }}</time>
         </header>
         <div class="cc-message-content">

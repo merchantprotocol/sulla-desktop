@@ -138,21 +138,22 @@ describe('ConversationChannelThreadPaneModel', () => {
     expect(model.state.replyError).toBe('Could not send this reply.');
   });
 
-  it('ignores a late thread response after switching organizations and rejects invalid reply bodies', async () => {
-    // risk: tenant isolation; an older org’s request must never paint in the newly-selected org
+  it('ignores a late thread response after an org-scope reload with identical server and channel ids', async () => {
+    // risk: tenant isolation; an orgId-triggered reload must invalidate the prior request even when thread ids match
     const interactions = new ThreadInteractionsFixture();
     let resolveFirst!: (result: ConversationChannelInteractionResult<ConversationChannelThreadPage>) => void;
     const firstPage = new Promise<ConversationChannelInteractionResult<ConversationChannelThreadPage>>((resolve) => { resolveFirst = resolve; });
-    interactions.threadHandler = async (input) => input.serverId === 'server-a'
+    interactions.threadHandler = async () => interactions.threadRequests.length === 1
       ? firstPage
-      : supported(page(makeMessage('root-b', 10), [], false, null));
+      : supported(page({ ...makeMessage('root-a', 1), body: 'Org B root' }, [], false, null));
     const model = new ConversationChannelThreadPaneModel(interactions);
     const firstLoad = model.load(request('server-a', 'root-a'));
-    await model.load(request('server-b', 'root-b'));
-    resolveFirst(supported(page(makeMessage('root-a', 1), [makeMessage('private-reply', 2, 'root-a')], false, null)));
+    await model.load(request('server-a', 'root-a'));
+    resolveFirst(supported(page({ ...makeMessage('root-a', 1), body: 'Org A private root' }, [makeMessage('private-reply', 2, 'root-a')], false, null)));
     await firstLoad;
 
-    expect(model.state.root?.id).toBe('root-b');
+    expect(model.state.root?.id).toBe('root-a');
+    expect(model.state.root?.body).toBe('Org B root');
     expect(model.state.replies).toEqual([]);
     expect(await model.reply('x'.repeat(4001))).toBe(false);
     expect(interactions.replyRequests).toHaveLength(0);
