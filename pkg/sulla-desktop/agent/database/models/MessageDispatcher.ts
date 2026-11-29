@@ -758,6 +758,13 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     if (existingIdx !== -1) {
       ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      // Text resumed in the same bubble after thinking: that thinking is over.
+      for (let i = existingIdx + 1; i < ctx.messages.length; i++) {
+        const m = ctx.messages[i];
+        if (m.kind === 'thinking' && m.role === 'assistant' && m.threadId === msgThreadId && !(m as any)._completed) {
+          (ctx.messages[i] as any)._completed = true;
+        }
+      }
       return;
     }
 
