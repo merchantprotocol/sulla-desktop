@@ -21,6 +21,7 @@
 
 import { EventEmitter } from 'node:events';
 
+import type { AgentViewport } from './AgentViewportPolicy';
 import { GuestBridge } from './GuestBridge';
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -117,7 +118,7 @@ class TabRegistryImpl {
   }
 
   /** Open or update a tab. Re-entrant: same assetId + URL is a no-op. */
-  open(input: { assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow }): TabRecord {
+  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow }): TabRecord {
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError(input.assetId);
@@ -128,6 +129,7 @@ class TabRegistryImpl {
       if (!this.sameOwner(existing.owner, input.owner)) {
         throw this.ownershipError(input.assetId);
       }
+      if (input.viewport !== undefined) BrowserTabViewManager.getInstance().setAgentViewport(input.assetId, input.viewport);
       const sameUrl = existing.url === input.url;
       existing.title = input.title ?? existing.title;
       existing.url = input.url;
@@ -144,10 +146,10 @@ class TabRegistryImpl {
     }
 
     // Create a new WebContentsView keyed by the SAME assetId as the map.
-    // Default to 1280×800 so window.innerWidth/innerHeight are non-zero and
-    // screenshots + getBoundingClientRect() work immediately. The UI overrides
-    // these bounds via setBounds() when it actually displays the tab.
-    BrowserTabViewManager.getInstance().createView(input.assetId, input.url, { x: 0, y: 0, width: 1280, height: 800 }, input.ownerWindow);
+    // No human-pane layout exists yet: pass an empty rectangle and let the
+    // manager fall back to this tab's agent viewport. Until focused, the
+    // native view is parked at that viewport, including during navigation.
+    BrowserTabViewManager.getInstance().createView(input.assetId, input.url, { x: 0, y: 0, width: 0, height: 0 }, input.ownerWindow, input.viewport);
 
     const record: TabRecord = {
       assetId:        input.assetId,
@@ -165,6 +167,18 @@ class TabRegistryImpl {
     if (record.origin === 'agent') this.enforceCap();
     this.notify();
     return record;
+  }
+
+  /** Route explicit activation through the owning shell, never native focus gates. */
+  requestActivation(assetId: string, owner?: TabOwner): void {
+    const record = this.records.get(assetId);
+    if (!record) return;
+    if (!this.sameOwner(record.owner, owner)) throw this.ownershipError(assetId);
+    const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
+    // Carry the record with the request: the coalesced tabs:change broadcast
+    // may not have run yet, so the renderer must mirror before navigating.
+    window.webContents.send('tabs:request-activation', { ...record });
   }
 
   close(assetId: string): boolean {
@@ -187,7 +201,7 @@ class TabRegistryImpl {
     // A bridge means an agent is about to drive this tab: make sure a slept
     // background tab is awake (compositor + timers) before it does.
     manager.wakeView(assetId);
-    return new GuestBridge(wc, assetId);
+    return new GuestBridge(wc, assetId, manager.agentScreenshots, once => manager.beginTabCapture(assetId, wc, once));
   }
 
   get(assetId: string): TabRecord | null {
