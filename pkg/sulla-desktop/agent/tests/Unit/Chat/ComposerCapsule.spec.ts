@@ -211,16 +211,28 @@ describe('Capsule chat composer', () => {
     expectBreathing('2.2s');
     visibilityState.mockRestore();
 
+    // risk: availability (G1) — Sulla visible while another app has focus is still watched; the glow keeps breathing.
     focus?.mockReturnValue(false);
     window.dispatchEvent(new Event('blur'));
     await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
     expect(capsule().get('.composer-capsule').classes()).toContain('is-running');
+    expectBreathing('2.2s');
+
+    // Hidden while unfocused still pauses.
+    const hiddenAgain = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushPromises();
+    expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expectBreathing(false);
+    hiddenAgain.mockRestore();
+    document.dispatchEvent(new Event('visibilitychange'));
 
     focus?.mockReturnValue(true);
     window.dispatchEvent(new Event('focus'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
+    expectBreathing('2.2s');
     controller.stop();
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expectBreathing(false);
@@ -393,14 +405,10 @@ describe('Capsule chat composer', () => {
   it('removes visibility listeners when the composer unmounts', () => {
     // risk: resource lifecycle — remounted chats must not retain stale visibility handlers.
     const removeDocumentListener = vi.spyOn(document, 'removeEventListener');
-    const removeWindowListener = vi.spyOn(window, 'removeEventListener');
     capsule().unmount();
     wrapper = undefined;
     expect(removeDocumentListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
-    expect(removeWindowListener).toHaveBeenCalledWith('blur', expect.any(Function));
-    expect(removeWindowListener).toHaveBeenCalledWith('focus', expect.any(Function));
     removeDocumentListener.mockRestore();
-    removeWindowListener.mockRestore();
   });
 
   it('opens attachment controls, toggles mic, sends, and stops through their real components', async() => {
