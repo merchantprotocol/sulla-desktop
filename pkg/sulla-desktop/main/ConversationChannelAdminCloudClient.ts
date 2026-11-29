@@ -113,13 +113,15 @@ export class ConversationChannelAdminCloudClient {
 
   private readCreatedChannel(value: unknown, serverId: string, requested: ChannelCreateBody): ConversationChannelCreated {
     const result = this.asObject(value);
+    const membersValid = !!result && Array.isArray(result.memberUserIds);
+    const members: unknown[] = membersValid ? (result?.memberUserIds as unknown[]) : [];
     if (!result || typeof result.id !== 'string' || !result.id.trim()
       || result.serverId !== serverId || typeof result.name !== 'string' || !result.name.trim()
       || result.name !== requested.name || result.kind !== requested.kind || result.private !== requested.private
-      || !Array.isArray(result.memberUserIds)
-      || result.memberUserIds.some((member) => typeof member !== 'string')
-      || new Set(result.memberUserIds).size !== result.memberUserIds.length
-      || !requested.memberUserIds.every((member) => result.memberUserIds.includes(member))) {
+      || !membersValid
+      || members.some((member) => typeof member !== 'string')
+      || new Set(members).size !== members.length
+      || !requested.memberUserIds.every((member) => members.includes(member))) {
       throw new Error('Sulla Cloud returned an invalid channel response.');
     }
     return {
@@ -128,7 +130,7 @@ export class ConversationChannelAdminCloudClient {
       name: result.name,
       kind: requested.kind,
       private: requested.private,
-      memberUserIds: [...result.memberUserIds] as string[],
+      memberUserIds: [...members] as string[],
     };
   }
 
