@@ -226,19 +226,21 @@ export class GitHubAnnotationReporter {
   }
 
   /**
-   * List parts first (they name every new error), then per-line annotations on the most
-   * relevant errors with whatever budget is left, so the diff view marks them too.
+   * Errors in changed files get the first (error-level) file:line annotations, then list
+   * parts name every new error, then whatever budget is left marks the next errors by
+   * file:line so the diff view shows them too.
    */
   commandsFor(digest) {
     const budget = new AnnotationBudget(this.stepBudget);
     const reservedForLines = Math.min(3, digest.ordered.length);
+    const changedFirst = digest.ordered.slice(0, Math.min(reservedForLines, digest.changedCount));
+    const commands = changedFirst.map((diagnostic) => this.annotationFor(diagnostic, budget.take()));
     const { parts } = digest.parts(Math.max(1, this.stepBudget - reservedForLines));
-    const commands = parts.map((text, index) => {
-      const level = budget.take();
+    parts.forEach((text, index) => {
       const title = `typecheck-gate ${digest.project}: ${digest.ordered.length} new error(s), part ${index + 1}/${parts.length}`;
-      return `::${level} title=${this.escapeProperty(title)}::${this.escapeData(text)}`;
+      commands.push(`::${budget.take()} title=${this.escapeProperty(title)}::${this.escapeData(text)}`);
     });
-    for (const diagnostic of digest.ordered) {
+    for (const diagnostic of digest.ordered.slice(changedFirst.length)) {
       const level = budget.take();
       if (!level) break;
       commands.push(this.annotationFor(diagnostic, level));

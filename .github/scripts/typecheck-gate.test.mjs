@@ -73,11 +73,12 @@ test('errors in files the diff changes are named first and get a file:line annot
   const { commands, reporter } = reporterFor({ changedFiles: new ChangedFiles(['pkg/sulla-desktop/entry/side-panel.ts']) });
   reporter.report('tsconfig.renderer-check.json', diagnostics, []);
 
-  const first = decode(commands[0]);
+  assert.match(commands[0], /^::error file=pkg\/sulla-desktop\/entry\/side-panel\.ts,line=26,/);
+  const first = decode(commands[1]);
   assert.match(first, /^361 new error\(s\) not in the baseline; 1 in files this diff changes \(listed first\)/);
   assert.match(first.split('\n')[1], /^pkg\/sulla-desktop\/entry\/side-panel\.ts \(changed in this diff\):/);
-  assert.ok(commands[0].startsWith('::error '));
-  assert.ok(commands.some((c) => /^::\w+ file=pkg\/sulla-desktop\/entry\/side-panel\.ts,line=26,/.test(c)));
+  assert.ok(commands[1].startsWith('::error '));
+  assert.equal(commands.filter((c) => c.includes('side-panel.ts,line=26')).length, 1);
 });
 
 test('shortens messages, then lists just line and code, before dropping any error', () => {
