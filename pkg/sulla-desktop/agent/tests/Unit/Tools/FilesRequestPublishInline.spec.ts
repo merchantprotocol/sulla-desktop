@@ -87,6 +87,15 @@ class PublishWorkerHarness extends FilesRequestPublishWorker {
       this.posted += 1;
       return { id: this.posted === 1 ? 'files-request-7' : `files-request-${ 6 + this.posted }` } as T;
     }
+    if (path.includes('versionId=published-version-7')) {
+      return { content_base64: Buffer.from('version: 1.2.0\n').toString('base64') } as T;
+    }
+    if (path.includes('versionId=version-with-history')) {
+      return {
+        file: { path: 'Use Cases/agents/coding-manager/manifest.yaml', published_version_id: 'published-version-7' },
+        content_base64: Buffer.from('version: 1.3.0\n').toString('base64'),
+      } as T;
+    }
     return { file: { path: 'Use Cases/agents/coding-manager/manifest.yaml', published_version_id: null }, content_base64: '' } as T;
   }
 
@@ -94,6 +103,23 @@ class PublishWorkerHarness extends FilesRequestPublishWorker {
 }
 
 describe('Files request publish inline approval', () => {
+  it('maps durable apply outcomes while treating legacy approvals as publishing', () => {
+    const approved = {
+      id: 'decision-view', conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'approved',
+      title: 'Publish?', createdAt: 100, expiresAt: 200,
+      payload: { filesPublishRequestId: 'request-view', fileId: 'file-view', versionId: 'version-view', publishApprovalStatus: 'pending' },
+    } as any;
+    expect(PublishApprovalViewBuilder.fromRecord(approved).status).toBe('publishing');
+    const failed = PublishApprovalViewBuilder.fromRecord({
+      ...approved, payload: { ...approved.payload, publishApprovalStatus: 'failed', publishOutcome: { state: 'failed', at: 101, error: 'Files is offline.' } },
+    });
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toBe('Files is offline.');
+    expect(PublishApprovalViewBuilder.fromRecord({
+      ...approved, payload: { ...approved.payload, publishApprovalStatus: 'published', publishOutcome: { state: 'published', at: 102 } },
+    }).status).toBe('published');
+  });
+
   it('emits a tool approval card bound to the exact DecisionService id and expiry', async() => {
     // risk: irreversible side effects — the visible card must resolve the same durable approval that gates publication.
     const fixture = new DecisionServiceFixture();
@@ -122,6 +148,24 @@ describe('Files request publish inline approval', () => {
       });
       const final = await fixture.service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' });
       expect(final.settled).toBe(true);
+    } finally { coordinator.dispose() }
+  });
+
+  it('stores the actual reason and both version labels without copying file content', async() => {
+    const fixture = new DecisionServiceFixture();
+    const coordinator = new PublishApprovalCoordinator(fixture.service, { deliver: async() => true }, wording);
+    const worker = new PublishWorkerHarness(coordinator, fixture.service);
+    try {
+      const result = await worker.execute({ file_id: 'file-7', version_id: 'version-with-history', reason: 'Ship the updated agent manifest.' });
+      const decision = JSON.parse(result.responseString);
+      const record = fixture.records.get(decision.decision_id)!;
+
+      expect(record.payload).toMatchObject({
+        path: 'Use Cases/agents/coding-manager/manifest.yaml', itemName: 'coding-manager', itemKind: 'agent',
+        draftVersionLabel: 'v1.3.0', publishedVersionId: 'published-version-7', publishedVersionLabel: 'v1.2.0',
+        reason: 'Ship the updated agent manifest.',
+      });
+      expect(record.payload).not.toHaveProperty('content_base64');
     } finally { coordinator.dispose() }
   });
 

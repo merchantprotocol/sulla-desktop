@@ -351,19 +351,34 @@ export class DecisionService {
   /** Called only by FilesPublishDecisionApplier after the Files action result is known. */
   async recordPublishOutcome(id: string, status: 'published' | 'failed', error?: string): Promise<boolean> {
     const current = await this.pendingDecisions.findById(id);
-    if (!current || !this.isPublishApproval(current) || current.status !== 'approved'
-        || current.payload?.publishApprovalStatus !== 'pending') return false;
+    if (!current || !this.isPublishApproval(current) || current.status !== 'approved') return false;
+    const previousOutcome = current.payload?.publishOutcome;
+    const previousState = previousOutcome && typeof previousOutcome === 'object'
+      ? (previousOutcome as Record<string, unknown>).state
+      : undefined;
+    if (previousState === 'published' || current.payload?.publishApprovalStatus === 'published') return status === 'published';
+    if (previousState !== undefined && previousState !== 'failed') return false;
+    const failure = error ?? 'Files could not confirm publication.';
+    const at = Date.now();
     const payload = {
       ...current.payload,
       publishApprovalStatus: status,
-      ...(status === 'failed' && error ? { error } : {}),
+      publishOutcome: { state: status, at, ...(status === 'failed' ? { error: failure } : {}) },
     };
+    if (status === 'failed') payload.error = failure;
+    else delete payload.error;
     const next: DecisionRecord = {
       ...current,
       payload,
-      error: status === 'failed' ? error ?? 'Files could not confirm publication.' : null,
+      error: status === 'failed' ? failure : null,
     };
-    if (!await this.decisions.updatePublishOutcome?.(id, next)) return false;
+    if (!await this.decisions.updatePublishOutcome?.(id, next)) {
+      const latest = await this.pendingDecisions.findById(id);
+      const latestState = latest?.payload?.publishOutcome && typeof latest.payload.publishOutcome === 'object'
+        ? (latest.payload.publishOutcome as Record<string, unknown>).state
+        : undefined;
+      return latest?.status === 'approved' && (latestState === status || latest?.payload?.publishApprovalStatus === status);
+    }
     this.changed(next);
     return true;
   }
@@ -438,7 +453,8 @@ export class DecisionService {
       await this.reconcileExpired();
       return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
     }
-    const note = typeof response.note === 'string' ? response.note.trim().slice(0, 2000) : '';
+    const submittedNote = typeof response.note === 'string' ? response.note.slice(0, 2000) : '';
+    const note = submittedNote.trim() ? submittedNote : '';
     const next: DecisionRecord = {
       ...record,
       status: action,

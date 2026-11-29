@@ -76,7 +76,8 @@ export class HumanDecisionRepository {
     const rows = await this.client.query(`UPDATE human_decisions SET record = $2::jsonb, updated_at = NOW()
         WHERE id = $1 AND status = 'approved' AND record->>'kind' = 'approval'
           AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
-          AND record#>>'{payload,publishApprovalStatus}' = 'pending' RETURNING id`,
+          AND record#>>'{payload,publishOutcome,state}' IS DISTINCT FROM 'published'
+          AND record#>>'{payload,publishApprovalStatus}' IS DISTINCT FROM 'published' RETURNING id`,
     [id, JSON.stringify(next)]);
     return rows.length > 0;
   }

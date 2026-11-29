@@ -35,6 +35,7 @@ export interface DecisionPayload extends Record<string, unknown> {
   publishedVersionLabel?: string | null;
   reason?: string | null;
   publishApprovalStatus?: 'pending' | 'published' | 'declined' | 'superseded' | 'expired' | 'failed';
+  publishOutcome?: { state: 'published' | 'failed'; at: number; error?: string };
   supersededBy?: { decisionId: string; versionId: string; versionLabel: string };
   answerRoute?: string;
   decisionAuthority?: string;

@@ -36,7 +36,7 @@ export class PublishApprovalOutcomeMessage {
     if (record.status === 'approved') {
       return `[Human decision] ${ human } approved publishing ${ subject }.`;
     }
-    const note = typeof record.note === 'string' && record.note.trim() ? ` Note: ${ record.note.trim() }` : '';
+    const note = typeof record.note === 'string' && record.note.trim() ? ` Note: ${ record.note }` : '';
     return `[Human decision] ${ human } declined publishing ${ subject }.${ note }`;
   }
 

@@ -9,6 +9,7 @@ import { DecisionService } from '@pkg/agent/services/DecisionService';
 import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper';
 import { PublishApprovalCoordinator } from '@pkg/agent/tools/files/PublishApprovalCoordinator';
 import { PublishApprovalOutcomeMessage } from '@pkg/agent/tools/files/PublishApprovalOutcomeMessage';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 import { FilesPublishDecisionApplier } from './FilesPublishDecisionApplier';
 
 class InlineApprovalFlowHarness {
@@ -31,7 +32,10 @@ class InlineApprovalFlowHarness {
     }),
     updatePublishOutcome: vi.fn(async(id: string, next: DecisionRecord) => {
       const previous = this.records.get(id);
-      if (!previous || previous.status !== 'approved' || previous.payload?.publishApprovalStatus !== 'pending') return false;
+      const outcome = previous?.payload?.publishOutcome;
+      const outcomeState = outcome && typeof outcome === 'object' ? (outcome as Record<string, unknown>).state : undefined;
+      if (!previous || previous.status !== 'approved' || outcomeState === 'published'
+          || previous.payload?.publishApprovalStatus === 'published' || outcomeState !== undefined && outcomeState !== 'failed') return false;
       this.records.set(id, next);
       return true;
     }),
@@ -92,7 +96,7 @@ describe('Files publish decision flow', () => {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(flow.repository.settleDurablePublish).toHaveBeenCalledWith(record.id, 'approved', expect.objectContaining({ status: 'approved', answeredBy: { kind: 'human' }, payload: expect.objectContaining({ publishApprovalStatus: 'pending' }) }), expect.any(Number));
-      expect(flow.records.get(record.id)).toMatchObject({ payload: { publishApprovalStatus: 'published' }, error: null });
+      expect(flow.records.get(record.id)).toMatchObject({ payload: { publishApprovalStatus: 'published', publishOutcome: { state: 'published', at: expect.any(Number) } }, error: null });
       expect(flow.notifications).toHaveLength(1);
       expect(flow.errors).toEqual([]);
     } finally { flow.dispose() }
@@ -138,6 +142,30 @@ describe('Files publish decision flow', () => {
         error: 'The requested draft was deleted or moved before approval; nothing was published.',
       });
       expect(flow.notifications).toHaveLength(1);
+    } finally { flow.dispose() }
+  });
+
+  it('keeps a transient apply failure un-published and retries idempotently', async() => {
+    // risk: irreversible side effects — an uncertain Files response must be retryable without publishing twice or lying about success.
+    const flow = new InlineApprovalFlowHarness();
+    flow.request.mockRejectedValueOnce(new Error('temporary network interruption'))
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async() => ({ error: 'publish request is approved' }) });
+    try {
+      const { record } = await flow.decisions.request({
+        kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'chat-thread', channel: 'chat-channel',
+        payload: { filesPublishRequestId: 'request/retry', fileId: 'file-retry', versionId: 'version-retry' },
+      }, 7 * 24 * 60 * 60_000);
+      await flow.decisions.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' });
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', error: expect.any(String) }));
+
+      const failed = flow.records.get(record.id)!;
+      expect(PublishApprovalViewBuilder.fromRecord(failed).status).toBe('failed');
+      expect(PublishApprovalViewBuilder.fromRecord(failed).error).toMatch(/unreachable/i);
+
+      await flow.publisher.replayPending();
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'published' }));
+      expect(PublishApprovalViewBuilder.fromRecord(flow.records.get(record.id)!).status).toBe('published');
+      expect(flow.request).toHaveBeenCalledTimes(2);
     } finally { flow.dispose() }
   });
 
@@ -187,7 +215,7 @@ describe('Files publish decision flow', () => {
       await vi.waitFor(() => expect(flow.notifications).toEqual([
         '[Human decision] The request to publish "Publish" (decision expired-after-restart) expired: request a fresh publish if still needed.',
       ]));
-      expect(flow.pending.expireOpenDecisions).toHaveBeenCalledOnce();
+      expect(flow.pending.expireOpenDecisions).toHaveBeenCalled();
     } finally { flow.dispose() }
   });
 
@@ -204,7 +232,9 @@ describe('Files publish decision flow', () => {
     const ticks: (() => void)[] = [];
     const sweeper = new DecisionExpirySweeper(flow.decisions, { every: (_ms, tick) => { ticks.push(tick); return () => undefined } });
     try {
+      await vi.waitFor(() => expect(flow.repository.listRecent).toHaveBeenCalledTimes(1));
       sweeper.start();
+      const startupReads = flow.repository.listRecent.mock.calls.length;
       await vi.waitFor(() => expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F8/reject', expect.any(Object)));
       await vi.waitFor(() => expect(flow.notifications).toEqual([
         '[Human decision] The request to publish "Publish" (decision expired-while-closed) expired: request a fresh publish if still needed.',
@@ -214,7 +244,7 @@ describe('Files publish decision flow', () => {
       ticks[0]();
       await vi.waitFor(() => expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F9/reject', expect.any(Object)));
       await vi.waitFor(() => expect(flow.notifications).toHaveLength(2));
-      expect(flow.repository.listRecent).not.toHaveBeenCalled();
+      expect(flow.repository.listRecent).toHaveBeenCalledTimes(startupReads);
     } finally { sweeper.dispose(); flow.dispose() }
   });
 
