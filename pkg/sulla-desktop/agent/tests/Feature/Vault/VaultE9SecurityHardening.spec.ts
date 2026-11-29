@@ -13,7 +13,6 @@ import * as auth from '../../../../../../services/sulla-vault/src/auth';
 import { VaultLoginVerifier } from '../../../../../../services/sulla-vault/src/auth/VaultLoginVerifier';
 import type { CloudSyncAuthority, UnlockedUserKey } from '../../../../../../services/sulla-vault/src/browserEnvelope/syncRunner';
 import type { DomainVaultSyncCodecProvider } from '../../../../../../services/sulla-vault/src/browserEnvelope/DomainVaultSyncCodecProvider';
-import type { Database } from '../../../../../../services/sulla-vault/src/db';
 import { FilesCloudEscrowService } from '../../../../../../services/sulla-vault/src/filesCloudEscrow';
 import type { VaultFilesKeyBundleAuthority } from '../../../../../../services/sulla-vault/src/filesKeyBundleAuthority';
 import { createFilesKeyBundleRouter } from '../../../../../../services/sulla-vault/src/filesKeyBundleRoutes';
@@ -88,8 +87,8 @@ class EscrowFixture {
   readonly authority = new CloudAuthority();
   readonly codec = new CloudCodec();
   readonly service = new FilesCloudEscrowService(
-    {} as Database, this.authority, undefined, this.codec as unknown as DomainVaultSyncCodecProvider,
-    new NoLocalCloudVault() as unknown as PostgresFilesCloudEscrowRepository,
+    this.authority, new NoLocalCloudVault() as unknown as PostgresFilesCloudEscrowRepository, undefined,
+    this.codec as unknown as DomainVaultSyncCodecProvider,
   );
 
   /** Captures every 32-byte array zeroed through Uint8Array#fill(0), as its bytes just before zeroing. */

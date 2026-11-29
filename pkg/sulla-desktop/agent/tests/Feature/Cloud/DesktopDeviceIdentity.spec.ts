@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DeviceIdentityError, DeviceKeyRotationProof, DeviceMessage, DeviceIdentityService, type DevicePurpose } from '@sulla/domain';
+import { DeviceIdentityError, DeviceKeyRotationProof, DeviceMessage, DeviceIdentityService, type DevicePurpose, type RandomSource } from '@sulla/domain';
 
 import { DesktopDeviceIdentity } from '../../../../main/cloud/device/DesktopDeviceIdentity';
 import { FileDeviceIdStore } from '../../../../main/cloud/device/FileDeviceIdStore';
@@ -71,7 +71,7 @@ const DEVICE_SOURCE_FILES = ['main/cloud/device', 'main/cloud/deviceKey.ts', 'ma
 
 let dir = '';
 
-function identity(legacy: { read(): Promise<string | null> } | null = null, clock = new FixedClock(NOW), random = new NodeRandomSource()): DeviceIdentityService {
+function identity(legacy: { read(): Promise<string | null> } | null = null, clock = new FixedClock(NOW), random: RandomSource = new NodeRandomSource()): DeviceIdentityService {
   const ids = FileDeviceIdStore.in(() => dir, legacy);
 
   return new DeviceIdentityService(ids, FileDeviceKeyStore.in(() => dir, clock), new NodeDeviceCrypto(), random, clock);

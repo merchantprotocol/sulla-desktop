@@ -5,6 +5,7 @@
 
 import { workflowTerminalResult } from '../services/WorkflowTerminalResult';
 import { AgentJobLivenessPolicy } from '../services/AgentJobLivenessPolicy';
+import { SubAgentToolHold } from '../services/SubAgentToolHold';
 /**
  * PlaybookController — workflow/playbook orchestration extracted from Graph.ts.
  *
@@ -2592,6 +2593,9 @@ export class PlaybookController<TState = any> {
   ): Promise<T> {
     const startedAt = Date.now();
     subState.metadata.lastActivityMs = startedAt;
+    // A tool the sub-agent is still running is activity, and its time (below the
+    // shared tool ceiling) does not count toward the absolute cap.
+    const toolHold = new SubAgentToolHold(subState.metadata, startedAt);
     let unansweredBumps = 0;
     let watchdogId: NodeJS.Timeout | null = null;
     const execution = Promise.resolve().then(execute);
@@ -2600,14 +2604,19 @@ export class PlaybookController<TState = any> {
       const watchdogPromise = new Promise<never>((_, reject) => {
         watchdogId = setInterval(() => {
           const now = Date.now();
+          const toolHolds = toolHold.tick(now);
+          if (toolHolds) subState.metadata.lastActivityMs = now;
           const lastActivity = subState.metadata.lastActivityMs ?? startedAt;
           const sinceActivity = now - lastActivity;
-          const elapsed = now - startedAt;
+          const elapsed = now - startedAt - toolHold.heldMs;
+          const hung = toolHold.hungDescription(now);
 
-          // Absolute cap — a runaway agent can't burn forever.
-          if (elapsed >= SUB_AGENT_MAX_MS) {
-            reject(new Error(
-              `"${ label }" hit absolute max runtime of ${ Math.round(SUB_AGENT_MAX_MS / 1000) }s`,
+          // Absolute cap — a runaway agent can't burn forever. Never while one
+          // of its tools is still running below the tool ceiling.
+          if (!toolHolds && elapsed >= SUB_AGENT_MAX_MS) {
+            reject(new Error(hung
+              ? `"${ label }" ${ hung }, with no other activity`
+              : `"${ label }" hit absolute max runtime of ${ Math.round(SUB_AGENT_MAX_MS / 1000) }s`,
             ));
             return;
           }
@@ -2626,8 +2635,9 @@ export class PlaybookController<TState = any> {
               now,
               stallMs: SUB_AGENT_INACTIVITY_MS * (SUB_AGENT_MAX_BUMPS + 1),
             })) return;
-            reject(new Error(
-              `"${ label }" ignored ${ SUB_AGENT_MAX_BUMPS } activity bumps — truly stalled`,
+            reject(new Error(hung
+              ? `"${ label }" ${ hung }, with no other activity`
+              : `"${ label }" ignored ${ SUB_AGENT_MAX_BUMPS } activity bumps — truly stalled`,
             ));
             return;
           }

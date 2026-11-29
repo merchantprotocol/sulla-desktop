@@ -24,6 +24,8 @@ export class FilesImageGitRepository {
 export class BundledFilesParityGuard {
   static manifestPath = 'packaging/bundled-images.yaml';
   static migrationsRoot = 'services/sulla-files/migrations';
+  /** Same file pattern FilesMigrator applies; REUSE `.license` sidecars in the folder are not migrations. */
+  static migrationPattern = /^\d+_.+\.sql$/;
 
   constructor(repository = new FilesImageGitRepository(), readFile = readFileSync) {
     this.repository = repository;
@@ -36,11 +38,15 @@ export class BundledFilesParityGuard {
     return match[1];
   }
 
+  migrationsIn(names) {
+    return new Set([...names].filter(name => BundledFilesParityGuard.migrationPattern.test(name)));
+  }
+
   verify() {
     const pinned = this.pinnedCommit(this.readFile(BundledFilesParityGuard.manifestPath, 'utf8'));
     if (!this.repository.isAncestor(pinned)) throw new Error(`Bundled sulla-files commit ${ pinned } is not an ancestor of HEAD`);
-    const current = this.repository.migrationNames();
-    const bundled = this.repository.migrationNames(pinned);
+    const current = this.migrationsIn(this.repository.migrationNames());
+    const bundled = this.migrationsIn(this.repository.migrationNames(pinned));
     const missing = [...current].filter(name => !bundled.has(name)).sort();
     if (missing.length) throw new Error(`Bundled sulla-files image is missing migrations: ${ missing.join(', ') }`);
     console.log(`bundled-files-parity: OK (${ pinned.slice(0, 12) }, ${ current.size } migrations)`);

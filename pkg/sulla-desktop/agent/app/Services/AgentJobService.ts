@@ -142,19 +142,37 @@ async recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobRes
   this.wrapUp.taskSettled(jobId, taskIndex);
   await this.states.mutateJob(jobId, job => {
     if (!job.tasks[taskIndex]) return job;
-    const task = job.tasks[taskIndex];
-    const responseModels = AgentModelStatusRegistry.responsesFor(task.threadId || result.threadId);
-    job.results[taskIndex] = result;
-    job.tasks[taskIndex] = { ...job.tasks[taskIndex],
-
-      status: job.tasks[taskIndex].status === 'stopped' ? 'stopped' : result.status,
-
-      threadId: result.threadId || job.tasks[taskIndex].threadId,
-      finishedAt: job.tasks[taskIndex].finishedAt ?? this.clock.now().getTime(),
-      completion: result,
-      ...(responseModels?.length ? { responseModels } : {}) };
-    return job;
+    return this.withTaskCompletion(job, taskIndex, result);
   });
+}
+/**
+ * Compare-and-set completion: records `result` only when the task has no
+ * completion yet, inside the per-job mutation queue. True when this call
+ * recorded it, so exactly one of several racing settlers delivers it.
+ */
+async recordTaskCompletionOnce(jobId: string, taskIndex: number, result: AgentJobResult): Promise<boolean> {
+  let recorded = false;
+  await this.states.mutateJob(jobId, job => {
+    if (!job.tasks[taskIndex] || job.tasks[taskIndex].completion) return undefined;
+    recorded = true;
+    return this.withTaskCompletion(job, taskIndex, result);
+  });
+  if (recorded) this.wrapUp.taskSettled(jobId, taskIndex);
+  return recorded;
+}
+private withTaskCompletion(job: AgentJob, taskIndex: number, result: AgentJobResult): AgentJob {
+  const task = job.tasks[taskIndex];
+  const responseModels = AgentModelStatusRegistry.responsesFor(task.threadId || result.threadId);
+  job.results[taskIndex] = result;
+  job.tasks[taskIndex] = { ...task,
+
+    status: task.status === 'stopped' ? 'stopped' : result.status,
+
+    threadId: result.threadId || task.threadId,
+    finishedAt: task.finishedAt ?? this.clock.now().getTime(),
+    completion: result,
+    ...(responseModels?.length ? { responseModels } : {}) };
+  return job;
 }
 /** Acknowledge only the task whose contract actually entered a parent turn. */
 async markTaskCompletionDelivered(jobId: string, taskIndex: number): Promise<void> {

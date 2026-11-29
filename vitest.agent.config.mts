@@ -39,6 +39,8 @@ const agentTestConfig = defineConfig({
       { find: /^@pkg\/assets\/scripts\/([^?]+)$/, replacement: path.join(root, 'pkg/sulla-desktop/assets/scripts/$1') + '?raw' },
       { find: /^@pkg\/(.*)$/, replacement: path.join(root, 'pkg/sulla-desktop/$1') },
       { find: '@sulla/vault-crypto', replacement: path.join(root, 'packages/vault-crypto/src/index.ts') },
+      // services/sulla-vault depends on this workspace package via file:, which the root install doesn't link.
+      { find: '@sulla/vault-profiles', replacement: path.join(root, 'packages/vault-profiles/src/index.js') },
     ],
   },
   test: {
