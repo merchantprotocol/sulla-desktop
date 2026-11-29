@@ -276,8 +276,21 @@ function proxyResponse() {
     writableEnded: false,
     status:        vi.fn(() => response),
     json:          vi.fn((payload: unknown) => { Object.assign(response, { writableEnded: true }); return payload }),
+    // The Desktop executor route replies through DesktopExecutorResponse (writeHead/write/end).
+    headersSent:   false,
+    setHeader:     vi.fn(),
+    writeHead:     vi.fn((code: number) => { Object.assign(response, { headersSent: true, statusCode: code }); return response }),
+    write:         vi.fn(() => true),
+    end:           vi.fn((chunk?: string) => { Object.assign(response, { writableEnded: true, sentBody: chunk }); return response }),
   });
   return response;
+}
+
+/** The HTTP reply a proxyResponse() received, whichever way the route wrote it. */
+function fetchedReply(res: ExpressResponse, returned: unknown): Response {
+  const written = res as unknown as { statusCode?: number; sentBody?: string };
+  const status = written.statusCode ?? vi.mocked(res.status).mock.calls.at(-1)?.[0] ?? 200;
+  return new Response(written.sentBody ?? JSON.stringify(returned), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
 const destructive = [
@@ -1123,14 +1136,14 @@ describe('Clerk guarded egress', () => {
     server['apiToken'] = serviceBearer;
     const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
       layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
-    const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, async(url, init) => {
+    const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
       const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
         headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
       const res = proxyResponse();
       const result = await endpoint(req, res);
-      return Response.json(result, { status: vi.mocked(res.status).mock.calls.at(-1)?.[0] ?? 200 });
-    });
+      return fetchedReply(res, result);
+    } });
     try {
       const lease = leases.issue(session.id);
       const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
@@ -1185,14 +1198,14 @@ describe('Clerk guarded egress', () => {
     // Invoke the mounted private Express handler with serialized HTTP bytes, without listening or starting service storage.
     const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
       layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
-    const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, async(url, init) => {
+    const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
       const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
         headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
       const res = proxyResponse();
       const result = await endpoint(req, res);
-      return Response.json(result, { status: vi.mocked(res.status).mock.calls.at(-1)?.[0] ?? 200 });
-    });
+      return fetchedReply(res, result);
+    } });
     const call = async(lease: string, session?: string) => {
       const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
       return http.execute({ ...claims, request_id: 'fixture-request' }, 'clerk', 'get_user', { user_id: 'user_a' },
@@ -2230,13 +2243,13 @@ describe('Agent-local dispatch from container callers', () => {
     server['apiToken'] = 'fixture-desktop';
     const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
       layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
-    const http = new HttpDesktopExecutor('http://fixture.invalid', 'fixture-desktop', async(url, init) => {
+    const http = new HttpDesktopExecutor('http://fixture.invalid', 'fixture-desktop', { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
       const res = proxyResponse();
       const result = await endpoint({ params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
         headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) }, res);
-      return Response.json(result, { status: vi.mocked(res.status).mock.calls.at(-1)?.[0] ?? 200 });
-    });
+      return fetchedReply(res, result);
+    } });
     const decisions = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
     const unregister = agentContainerRuntimeRegistry.register(binding);
     ran.length = 0;
