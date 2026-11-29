@@ -251,6 +251,45 @@ describe('opening the vault view during a cold start', () => {
     expect(logs).not.toContain('#');
   });
 
+  it('settles a hidden open as cancelled right away while the vault service stays down', async() => {
+    // risk: a hidden open kept waiting up to 90s for a service that is down, piling up stale waits
+    const hidden = open('vault-tab');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(f.lifecycle.listenerCount('service:ready')).toBe(1);
+
+    await handlers.get('vault:view-hide')!(trusted, 'vault-tab');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(hidden.outcome).toEqual({ settled: true, value: { state: 'cancelled' } });
+    expect(f.lifecycle.isStarted('vault')).toBe(false);
+    expect(f.lifecycle.listenerCount('service:ready')).toBe(0);
+    const logs = f.info.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(logs).toContain('[VaultView] IPC open cancelled reason=open aborted while waiting for vault service');
+    expect(f.createHumanSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps a single pending wait when Retry is pressed twice while the vault service is down', async() => {
+    // risk: every Retry while the service is down left another open pending until readiness
+    const first = open('vault-tab');
+    await vi.advanceTimersByTimeAsync(10_000);
+    const second = open('vault-tab', trusted, { retry: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    const third = open('vault-tab', trusted, { retry: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(first.outcome).toEqual({ settled: true, value: { state: 'cancelled' } });
+    expect(second.outcome).toEqual({ settled: true, value: { state: 'cancelled' } });
+    expect(third.outcome.settled).toBe(false);
+    expect(f.lifecycle.listenerCount('service:ready')).toBe(1);
+
+    registerVault({ initMs: 500 });
+    await vi.advanceTimersByTimeAsync(500);
+    await third.promise;
+    expect(third.outcome.value).toMatchObject({ state: 'opened' });
+    expect(f.createHumanSession).toHaveBeenCalledOnce();
+    expect(views.shown).toEqual(['vault-tab /vault/index.html']);
+  });
+
   it('leaves the lifecycle default wait at 15s for every other caller', async() => {
     let error: Error | undefined;
     const waiting = f.lifecycle.waitUntilStarted('vault').catch((cause: Error) => { error = cause });

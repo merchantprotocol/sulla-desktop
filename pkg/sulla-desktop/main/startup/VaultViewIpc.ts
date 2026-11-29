@@ -48,12 +48,46 @@ type VaultOpenExitReason =
   | 'vault session or view preparation failed'
   | 'reservation superseded before view show'
   | 'vault tab host no longer belongs to its window'
-  | 'vault view was cancelled before attach';
+  | 'vault view was cancelled before attach'
+  | 'open aborted while waiting for vault service'
+  | 'open aborted while preparing vault view';
+
+/** Rejection used when a superseded or hidden open stops waiting. */
+class VaultOpenAbortedError extends Error {
+  constructor() { super('Vault view open was aborted') }
+}
+
+/**
+ * One in-flight `vault:view-open`. Hide and Retry cancel it so its handler settles
+ * promptly as cancelled instead of waiting for readiness or the 90s budget.
+ */
+class VaultViewOpenAttempt {
+  private readonly controller = new AbortController();
+  promise: Promise<VaultViewOpenResult> = Promise.resolve({ state: 'cancelled' });
+
+  constructor(readonly startedAt: number) {}
+
+  get signal(): AbortSignal { return this.controller.signal }
+
+  get aborted(): boolean { return this.controller.signal.aborted }
+
+  cancel(): void { this.controller.abort() }
+
+  /** Settles with `work`, or rejects with VaultOpenAbortedError as soon as the attempt is cancelled. */
+  whileActive<T>(work: Promise<T>): Promise<T> {
+    if (this.aborted) return Promise.reject(new VaultOpenAbortedError());
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new VaultOpenAbortedError());
+      this.signal.addEventListener('abort', onAbort, { once: true });
+      work.then(resolve, reject).finally(() => this.signal.removeEventListener('abort', onAbort));
+    });
+  }
+}
 
 /** Vault status polling, metadata-only integration bridges and the isolated vault view. */
 export class VaultViewIpc implements MainProcessIpcStep {
   readonly name = 'vault-view';
-  private readonly inFlightOpens = new Map<string, { promise: Promise<VaultViewOpenResult>; startedAt: number }>();
+  private readonly inFlightOpens = new Map<string, VaultViewOpenAttempt>();
 
   async register(ctx: MainProcessIpcContext): Promise<void> {
     const { ipc, window, vaultViewManager } = ctx;
@@ -138,17 +172,19 @@ export class VaultViewIpc implements MainProcessIpcStep {
       }
       if (pending) {
         this.inFlightOpens.delete(requestKey);
+        pending.cancel();
         this.logOpenExit('open retry superseded prior request', pending.startedAt);
       }
-      const operation = this.openView(ctx, policy, vaultStatus, event, bounds, hint, parentWindow, ownerId, startedAt);
-      this.inFlightOpens.set(requestKey, { promise: operation, startedAt });
+      const attempt = new VaultViewOpenAttempt(startedAt);
+      attempt.promise = this.openView(ctx, policy, vaultStatus, event, bounds, hint, parentWindow, ownerId, attempt);
+      this.inFlightOpens.set(requestKey, attempt);
       try {
-        return await operation;
+        return await attempt.promise;
       } catch (error) {
         this.logOpenExit('vault open failed', startedAt);
         throw error;
       } finally {
-        if (this.inFlightOpens.get(requestKey)?.promise === operation) this.inFlightOpens.delete(requestKey);
+        if (this.inFlightOpens.get(requestKey) === attempt) this.inFlightOpens.delete(requestKey);
       }
     });
 
@@ -177,6 +213,7 @@ export class VaultViewIpc implements MainProcessIpcStep {
       const pending = this.inFlightOpens.get(requestKey);
       if (pending) {
         this.inFlightOpens.delete(requestKey);
+        pending.cancel();
         this.logOpenExit('vault view hidden while opening', pending.startedAt);
       }
       vaultViewManager.hide(ownerId, senderWindow);
@@ -193,8 +230,9 @@ export class VaultViewIpc implements MainProcessIpcStep {
     hint: VaultViewOpenHint | undefined,
     parentWindow: Electron.BrowserWindow,
     ownerId: string,
-    openStartedAt: number,
+    attempt: VaultViewOpenAttempt,
   ): Promise<VaultViewOpenResult> {
+    const openStartedAt = attempt.startedAt;
     const { vaultViewManager } = ctx;
     const tabViewManager = ctx.tabs();
     const internalTabViews = InternalTabViewManager.getInstance();
@@ -205,8 +243,12 @@ export class VaultViewIpc implements MainProcessIpcStep {
 
     try {
       try {
-        await getServiceLifecycleManager().waitUntilStarted('vault', VAULT_VIEW_READY_TIMEOUT_MS);
+        await getServiceLifecycleManager().waitUntilStarted('vault', VAULT_VIEW_READY_TIMEOUT_MS, attempt.signal);
       } catch (error) {
+        if (attempt.aborted) {
+          this.logOpenExit('open aborted while waiting for vault service', openStartedAt);
+          return { state: 'cancelled' };
+        }
         if (!vaultViewManager.isCurrent(reservation)) {
           this.logOpenExit('reservation superseded while waiting for vault service', openStartedAt);
           return { state: 'cancelled' };
@@ -243,7 +285,7 @@ export class VaultViewIpc implements MainProcessIpcStep {
         () => getDesktopVaultClient().createHumanSession(
           popupTabId && popupOrigin ? { tabId: popupTabId, origin: popupOrigin } : undefined,
         ),
-        { shouldContinue: () => vaultViewManager.isCurrent(reservation) },
+        { shouldContinue: () => !attempt.aborted && vaultViewManager.isCurrent(reservation) },
       ).then(session => {
         createHumanSessionMs = Math.round(performance.now() - sessionStartedAt);
         return session;
@@ -251,8 +293,13 @@ export class VaultViewIpc implements MainProcessIpcStep {
 
       let humanSession: Awaited<typeof humanSessionPromise>;
       try {
-        [humanSession] = await Promise.all([humanSessionPromise, createViewPromise]);
+        [humanSession] = await attempt.whileActive(Promise.all([humanSessionPromise, createViewPromise]));
       } catch (error) {
+        if (attempt.aborted) {
+          // A hidden owner's renderer preparation may never settle; do not wait on it.
+          this.logOpenExit('open aborted while preparing vault view', openStartedAt);
+          return { state: 'cancelled' };
+        }
         await createViewPromise.catch(() => undefined);
         if (!vaultViewManager.isCurrent(reservation)) {
           this.logOpenExit('reservation superseded while preparing vault view', openStartedAt);
