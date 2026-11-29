@@ -222,7 +222,9 @@ describe('legacy ChatInterface human send receipts', () => {
     ]);
     await refreshed.processNextQueuedMessage();
     expect(refreshed.injectQueuedMessage).not.toHaveBeenCalled();
-    expect(refreshed.sendMessageInternal).toHaveBeenCalledWith('resume this send', undefined, [], expect.objectContaining({
+    expect(refreshed.sendMessageInternal).toHaveBeenCalledWith('resume this send', expect.objectContaining({
+      sendId: 'hs-persist', route: 'steer', path: 'injected', deliveryStatus: 'pending',
+    }), [], expect.objectContaining({
       sendId: 'hs-persist', route: 'idle', path: 'sent_fresh',
     }));
   });
