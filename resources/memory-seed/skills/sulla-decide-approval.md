@@ -9,7 +9,7 @@ scope: [sulla-decide]
 
 **Do:**
 1. Open the pending request in its chat card or on Decide and inspect the original conversation and tool call. Both surfaces show the same record and decision id.
-2. Never decide an approval for Jonathon. The human can approve, deny, answer, or defer an existing request from either surface; the same action settles both views and the waiting call.
+2. Never decide an approval for the human. The human can approve, deny, answer, or defer an existing request from either surface; the same action settles both views and the waiting call.
 3. Confirm the response reports `settled: true` before showing acceptance to a remote client.
 4. Create a new request in its original context only after the old request is terminal: answered, denied, or expired.
 
