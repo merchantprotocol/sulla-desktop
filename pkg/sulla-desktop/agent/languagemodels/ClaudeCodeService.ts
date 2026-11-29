@@ -23,6 +23,7 @@ import {
   wakeTargetFromState,
 } from './claudeBackgroundTasks';
 import { buildClaudeLaunchCommand, newRemotePidFile } from './claudeLaunchCommand';
+import { ClaudeAssistantMessageStream } from './ClaudeAssistantMessageStream';
 import { ClaudeToolPolicy } from './claudeToolPolicy';
 import { ClaudeToolEventTracker } from './claudeToolEvents';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
@@ -58,25 +59,6 @@ import { LONG_TOOL_CEILING_MS, RunLivenessClock, describeHungTool, type RunToolI
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
-
-/** Turns Claude stream-json message stops into assistant segment boundaries. */
-export class ClaudeAssistantMessageStream {
-  private hasText = false;
-
-  constructor(private readonly callbacks: Partial<StreamCallbacks>) {}
-
-  noteText(): void { this.hasText = true; }
-
-  onStreamEvent(type: string): void {
-    if (type === 'message_start' || type === 'message_stop') this.finish();
-  }
-
-  finish(): void {
-    if (!this.hasText) return;
-    this.hasText = false;
-    try { this.callbacks.onMessageBoundary?.() } catch { /* observer callback */ }
-  }
-}
 
 function redactClaudeDiagnostic(value: unknown, messages: ChatMessage[]): string {
   const raw = value instanceof Error ? value.message : String(value ?? '');
@@ -1610,7 +1592,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               textDeltaCount++;
               if (!firstTextDeltaAt) firstTextDeltaAt = Date.now();
               textCollected += ev.delta.text;
-              assistantMessages.noteText();
+              assistantMessages.noteText(ev.index, ev.delta.text);
               try { callbacks.onToken?.(ev.delta.text) } catch { /* ignore */ }
               return;
             }
@@ -1682,16 +1664,25 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             }
           }
 
-          // Whole-message events (type='assistant') — pick up tool_use blocks
-          // in case the streaming path didn't emit them (some CLI versions
-          // batch the assistant message at content_block_stop time).
+          // Whole-message events (type='assistant') — preserve text blocks as
+          // well as tool_use blocks when a CLI version batches assistant data
+          // without text deltas. Streamed text is reconciled block-by-block.
           if (parsed.type === 'assistant' && parsed.message?.content) {
             if (promptConsumed && !parsed.parent_tool_use_id && typeof parsed.message.model === 'string' && !parsed.message.model.startsWith('<')) {
               reportedModel = parsed.message.model;
             }
-            const blocks: any[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
-            for (const b of blocks) {
-              if (b?.type === 'tool_use' && b.name) {
+            const blocks: unknown[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
+            for (const b of assistantMessages.projectAssistantBlocks(blocks)) {
+              if (b.type === 'text') {
+                if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) {
+                  textCollected += '\n\n';
+                  try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
+                }
+                toolSinceText = false;
+                if (!promptConsumed) continue;
+                textCollected += b.text;
+                try { callbacks.onToken?.(b.text) } catch { /* ignore */ }
+              } else if (b.name) {
                 noteIfNativeAsk(b.name);
                 // Fallback start for CLI versions that batch the whole assistant
                 // message instead of emitting streamed content_block_stop events.

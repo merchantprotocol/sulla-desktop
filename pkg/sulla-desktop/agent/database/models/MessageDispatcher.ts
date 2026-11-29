@@ -401,12 +401,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const target = kindRaw === 'streaming_complete' ? 'streaming' : 'thinking';
     if (target === 'streaming' && replyStreamId) {
       const reportedModel = typeof data.reportedModel === 'string' ? data.reportedModel.trim() : '';
+      const replyDisposition = data.replyDisposition === 'interim' || data.replyDisposition === 'final'
+        ? data.replyDisposition as 'interim' | 'final' : undefined;
+      const replyMessages = ctx.messages.filter(message => message.kind === 'streaming' && message.channelId === agentId &&
+        message.threadId === msgThreadId && message.replyStreamId === replyStreamId);
       // Final turn intent may arrive after the provider already closed this
       // segment; apply it by ID to the completed bubble as well as the live one.
-      const closing = agentReporting ? ctx.messages.findLast(message =>
-        message.kind === 'streaming' && message.channelId === agentId && message.threadId === msgThreadId &&
-        message.replyStreamId === replyStreamId) : undefined;
-      if (closing) closing.agentReporting = agentReporting;
+      const targetSegment = Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+      const closing = (agentReporting || replyDisposition) ? (targetSegment === undefined
+        ? replyMessages.at(-1)
+        : replyMessages.findLast(message => message.replySegment === targetSegment) ?? replyMessages.at(-1)) : undefined;
+      if (closing && agentReporting) closing.agentReporting = agentReporting;
+      if (closing && replyDisposition) closing.replyDisposition = replyDisposition;
       for (const message of ctx.messages) {
         if (message.kind !== 'streaming' || message.channelId !== agentId || message.threadId !== msgThreadId ||
           message.replyStreamId !== replyStreamId) continue;

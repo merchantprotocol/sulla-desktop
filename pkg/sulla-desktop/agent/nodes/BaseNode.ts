@@ -1793,7 +1793,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
       }
       if (streamingOpen) {
-        this.wsChatMessage(state, '', 'assistant', 'streaming_complete', { replyStreamId });
+        this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
+          replyStreamId, replySegment, replyDisposition: 'interim',
+        });
       }
       streamingOpen = false;
       contentBuffer = '';
@@ -2021,7 +2023,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // propagates model attribution/completion across every segment.
         if ((reply && streamingWsSent) || streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, reportedModel, agentReporting,
+            replyStreamId, replySegment, replyDisposition: 'final', reportedModel, agentReporting,
           });
           streamingOpen = false;
         }

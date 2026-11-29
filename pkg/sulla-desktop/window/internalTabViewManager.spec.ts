@@ -72,6 +72,33 @@ describe('InternalTabViewManager', () => {
     });
   });
 
+  it('broadcasts decision changes to isolated chat tabs but not unrelated tabs', () => {
+    // risk: stale Needs-you tab badges when the decision is settled from another renderer.
+    const owner = ownerWindow(207);
+    const instance = manager() as any;
+    instance.activate(owner, 'chat-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+    instance.activate(owner, 'browser-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'browser' });
+    const record = { id: 'settled-question', conversationId: 'chat-thread', kind: 'question', status: 'answered' };
+
+    instance.broadcastDecisionChanged(record);
+
+    expect(instance.tabs.get('chat-tab').view.webContents.send).toHaveBeenCalledWith('decisions:changed', record);
+    expect(instance.tabs.get('browser-tab').view.webContents.send).not.toHaveBeenCalledWith('decisions:changed', record);
+  });
+
+  it('asks chat stores to rehydrate decisions when the host shell reloads', () => {
+    // risk: previously cached attention survives a shell reload without an open question.
+    const owner = ownerWindow(208);
+    const instance = manager() as any;
+    instance.activate(owner, 'chat-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+    instance.activate(owner, 'files-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'files' });
+
+    instance.markChromeReady(owner);
+
+    expect(instance.tabs.get('chat-tab').view.webContents.send).toHaveBeenCalledWith('decisions:refresh');
+    expect(instance.tabs.get('files-tab').view.webContents.send).not.toHaveBeenCalledWith('decisions:refresh');
+  });
+
   it.each([true, false])('preserves rich activity across boolean events and transfer (legacy first: %s)', legacyFirst => {
     const source = ownerWindow(215);
     const target = ownerWindow(216);
