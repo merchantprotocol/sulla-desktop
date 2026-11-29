@@ -11,6 +11,7 @@ import { nextTick, ref } from 'vue';
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(async() => null), on: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
 
 import ChatPaneArtifactBody from '@pkg/pages/chat/components/artifact/pane/ChatPaneArtifactBody.vue';
+import { ChatController, type ArtifactOpenRequest } from '@pkg/pages/chat/controller/ChatController';
 import type { Artifact } from '@pkg/pages/chat/models/Artifact';
 import { ChatPaneLocalArtifactBridge, CHAT_PANE_LOCAL_ARTIFACTS_KEY } from '@pkg/pages/chat/services/pane/ChatPaneLocalArtifactBridge';
 import { ChatPaneServices } from '@pkg/pages/chat/services/pane/ChatPaneServices';
@@ -44,7 +45,8 @@ const workflow = (id: string): Artifact => ({ id: id as ArtifactId, kind: 'workf
 function chat(threadId = 'thread-1') {
   const artifacts = ref<{ list: Artifact[]; activeId: ArtifactId | null }>({ list: [], activeId: null });
   const pane = services().createController('thread-1');
-  const bridge = new ChatPaneLocalArtifactBridge(artifacts, () => threadId, event => pane.apply(event));
+  const artifactOpens = ref<ArtifactOpenRequest | null>(null);
+  const bridge = new ChatPaneLocalArtifactBridge({ artifacts, artifactOpens }, () => threadId, event => pane.apply(event));
   bridge.start();
   const activate = async(artifact: Artifact) => {
     artifacts.value = { list: [...artifacts.value.list.filter(a => a.id !== artifact.id), artifact], activeId: artifact.id };
@@ -67,6 +69,41 @@ describe('unsaved chat artifacts in the pane', () => {
 
     await activate(code('patch-2', 'const b = 2;'));
     expect(pane.snapshot()).toMatchObject({ open: true, item: { artifactId: 'patch-2' } });
+  });
+
+  it('reopens a patch the user closed when they click Open on it again, but agent work on it never does', async() => {
+    // risk: a dead Open button — the same patch keeps the same activeId, so the click must still reach the pane.
+    const controller = new ChatController();
+    const pane = services().createController('thread-1');
+    const bridge = new ChatPaneLocalArtifactBridge(controller, () => 'thread-1', event => pane.apply(event));
+    bridge.start();
+    const patch = { path: 'src/x.ts', language: 'typescript', lines: [{ n: 1, text: 'const x = 1;', op: 'add' }] };
+    const openPatch = async() => {
+      const id = controller.openArtifact('code', { name: 'x.ts', payload: patch, status: 'editing' });
+      await nextTick();
+      return id;
+    };
+
+    const patchId = await openPatch();
+    expect(pane.snapshot()).toMatchObject({ open: true, item: { kind: 'artifact', artifactId: patchId, title: 'x.ts' } });
+
+    pane.close();
+    expect(await openPatch()).toBe(patchId);
+    expect(pane.snapshot()).toMatchObject({ open: true, userClosed: false, item: { artifactId: patchId } });
+    expect(controller.artifacts.value.list).toHaveLength(1);
+
+    // Agent-side work after the user closes again: an edit to the patch and repeated workflow-run updates.
+    pane.close();
+    controller.updateArtifact(patchId, { status: 'done' });
+    await nextTick();
+    controller.openArtifact('workflow', { name: 'Workflow • run · abc123', status: 'working' });
+    await nextTick();
+    controller.openArtifact('workflow', { name: 'Workflow • run · abc123', status: 'working' });
+    await nextTick();
+    expect(pane.snapshot()).toMatchObject({ open: false, userClosed: true });
+
+    bridge.stop();
+    controller.dispose();
   });
 
   it('leaves saved artifacts to the main-process route and does nothing before the chat has a thread', async() => {

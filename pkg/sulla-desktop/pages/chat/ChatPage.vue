@@ -495,7 +495,7 @@ const paneThreadId = computed(() => subAgentParentThreadId.value ?? '');
 const paneRef = ref<InstanceType<typeof ChatArtifactPane> | null>(null);
 // Workflow-run and patch views are local (unsaved) artifacts; they show in the pane too.
 const localArtifacts = new ChatPaneLocalArtifactBridge(
-  controller.artifacts,
+  controller,
   () => paneThreadId.value,
   event => paneRef.value?.show(event),
 );
