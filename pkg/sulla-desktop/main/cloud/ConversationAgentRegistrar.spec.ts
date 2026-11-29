@@ -8,6 +8,34 @@ import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
 
 describe('ConversationAgentRegistrar', () => {
+  it('warns once per sync when org memberships and/or routable agents are empty, with only counts', async() => { // risk: observability; empty source data must be distinguishable from a successful zero-registration run
+    const warnings: string[] = [];
+    let agents = [{ localAgentId: 'agent', displayName: 'Agent' }];
+    let orgIds: string[] = [];
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async() => { throw new Error('Registration should not be attempted without both inputs') },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => agents,
+    }, {
+      listOrgIds: async() => orgIds,
+    }, { warn: message => warnings.push(message) });
+
+    await expect(registrar.syncAll()).resolves.toEqual([]);
+    agents = [];
+    orgIds = ['org-one'];
+    await expect(registrar.syncAll()).resolves.toEqual([]);
+    orgIds = [];
+    await expect(registrar.syncAll()).resolves.toEqual([]);
+
+    expect(warnings).toEqual([
+      '[ConversationAgentRegistrar] Registration skipped: empty org memberships (orgs=0, agents=1)',
+      '[ConversationAgentRegistrar] Registration skipped: empty routable agents (orgs=1, agents=0)',
+      '[ConversationAgentRegistrar] Registration skipped: empty org memberships and routable agents (orgs=0, agents=0)',
+    ]);
+    expect(warnings.join('\n')).not.toMatch(/userId|email|token|owner@|@example/i);
+  });
+
   it('isolates refused org registrations and logs each org refusal at warning level', async() => {
     // risk: org separation; a disabled org flag must not prevent other organization registrations from completing
     const calls: Array<{ method: string; path: string }> = [];

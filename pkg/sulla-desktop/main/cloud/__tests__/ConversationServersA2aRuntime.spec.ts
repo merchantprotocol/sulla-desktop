@@ -4,9 +4,13 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { A2aCloudError } from '../../ConversationServersCloudClient';
+import type { ConversationServersCloudClient } from '../../ConversationServersCloudClient';
+import { CloudOrgMembershipSource } from '../../../agent/services/OrgMembershipDirectory';
 import type { AgentRegistration } from '../../../shared/conversationServerA2a';
 import { ConversationAgentRegistrar } from '../ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../ConversationAgentRegistrarProvider';
+import { CloudOrgMembershipOrgIdSource } from '../ConversationAgentRegistrarSources';
+import { ConversationServersA2aRegistrarFactory } from '../ConversationServersA2aRuntimeFactories';
 import {
   ConversationServersA2aRuntime,
   type ConversationServersA2aAgentChangeSource,
@@ -41,7 +45,7 @@ class RuntimeEventSources implements ConversationServersA2aBridgeSource, Convers
     this.agentListeners.add(listener);
     return () => this.agentListeners.delete(listener);
   }
-  notifyServersChanged(): void { for (const listener of this.serversListeners) void listener() }
+  async notifyServersChanged(): Promise<void> { await Promise.all([...this.serversListeners].map(listener => listener())) }
   async reconnect(): Promise<void> { for (const listener of this.connectedListeners) await listener() }
 }
 
@@ -81,6 +85,7 @@ function createRuntime(input: {
   providerSet?: (registrar: ConversationAgentRegistrar) => void;
   listenerBuild?: () => void;
   retryScheduler?: ConversationServersA2aRetryScheduler;
+  logger?: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>>;
 }) {
   const provider = new ConversationAgentRegistrarProvider();
   return new ConversationServersA2aRuntime({
@@ -97,7 +102,7 @@ function createRuntime(input: {
     connected: input.events,
     agentChanges: input.events,
     isSignedIn: input.signedIn,
-    logger: { warn: vi.fn(), log: vi.fn() },
+    logger: input.logger ?? { warn: vi.fn(), log: vi.fn() },
     retryScheduler: input.retryScheduler,
   });
 }
@@ -110,6 +115,57 @@ function fakeListener() {
 }
 
 describe('ConversationServersA2aRuntime', () => {
+  it('refreshes registrations when an org membership invalidation arrives', async() => { // risk: tenant coverage; joining an org during a signed-in session must register its local agents
+    let orgIds = ['org-one'];
+    const registrations: string[] = [];
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, displayName) => {
+        registrations.push(orgId);
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
+      },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }],
+    }, { listOrgIds: async() => orgIds });
+    const events = new RuntimeEventSources();
+    const runtime = createRuntime({ registrarFactory: { create: async() => registrar }, listener: fakeListener(), events, signedIn: () => true });
+
+    await runtime.start();
+    orgIds = ['org-one', 'org-two'];
+    await events.notifyServersChanged();
+
+    expect(registrations).toEqual(['org-one', 'org-two']);
+    expect(registrar.registrationFor('org-two', 'agent')).toMatchObject({ orgId: 'org-two', localAgentId: 'agent' });
+    await runtime.stop();
+  });
+
+  it('logs membership lookup failures and retries instead of treating them as an empty list', async() => { // risk: availability and stale ownership; a 503 must not archive registrations or report a healthy zero-org pass
+    const logger = { warn: vi.fn(), log: vi.fn() };
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async() => { throw new Error('Registration should not be attempted after lookup failure') },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }],
+    }, new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource(async() => new Response('{}', { status: 503 }))), logger);
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const retryScheduler = new ManualRetryScheduler();
+    const runtime = createRuntime({
+      registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => true, logger, retryScheduler,
+    });
+
+    await runtime.start();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[CloudLifecycle] Cross-Desktop A2A registration/listener sync failed:',
+      'Could not list Sulla Cloud organizations (503)',
+    );
+    expect(registrar.isReady()).toBe(false);
+    expect(listener.start).not.toHaveBeenCalled();
+    expect(retryScheduler.delays).toEqual([1_000]);
+    await runtime.stop();
+  });
+
   it('starts receiving when a disabled org returns 404, and reuses one provider/listener across sign-ins and reconnects', async() => { // risk: org isolation and delivery; one disabled org must not disable catch-up for a registered org
     let signedIn = true;
     const registrar = createRegistrar(async(orgId, localAgentId, displayName) => {
@@ -256,5 +312,26 @@ describe('ConversationServersA2aRuntime', () => {
     await refreshing;
     await vi.waitFor(() => expect(registrar.isReady()).toBe(false));
     expect(await registrar.lookup('org::agent')).toEqual({ status: 'not_ready' });
+  });
+});
+
+describe('ConversationServersA2aRegistrarFactory', () => {
+  it('waits for database initialization and bundled agent seeding before loading definitions', async() => { // risk: availability; the packaged registrar must not snapshot an empty list while first-run seeding is still in flight
+    const steps: string[] = [];
+    const factory = new ConversationServersA2aRegistrarFactory({
+      cloud: {
+        registerAgent: async() => { throw new Error('unused') },
+        archiveAgent: async() => undefined,
+      } as unknown as ConversationServersCloudClient,
+      ensureDatabaseReady: async() => { steps.push('database-ready') },
+      loadAgentDefinitions: async() => {
+        steps.push('definitions-loaded');
+        return { list: async() => [] };
+      },
+      logger: { warn: vi.fn() },
+    });
+
+    await expect(factory.create()).resolves.toBeInstanceOf(ConversationAgentRegistrar);
+    expect(steps).toEqual(['database-ready', 'definitions-loaded']);
   });
 });

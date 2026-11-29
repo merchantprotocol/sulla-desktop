@@ -33,7 +33,7 @@ function stringLiteral(node: ts.Expression | undefined): string | undefined {
 // inventory explicit: any new dynamic cloudRequest callsite must be reviewed and
 // added here instead of silently escaping the policy contract scan.
 const reviewedDynamicCallSites = [
-  'ConversationServersCloudClient.ts:84',
+  'ConversationServersCloudClient.ts:373',
   'OrgMembershipsCloudClient.ts:12',
   'TeamInvitationsCloudClient.ts:10',
   'cloud/cloudDataSync.ts:31',
@@ -201,6 +201,57 @@ describe('Sulla Cloud desktop route policy', () => {
     for (const [method, route] of denied) expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);
     // Boundary: a 200-char id is still accepted.
     expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest('PUT', `/conversation-servers/server-1/channels/channel-1/messages/${'a'.repeat(200)}/pin`)).toBe(true);
+  });
+
+  it('allows only the scoped Cloud routes required for cross-Desktop A2A', () => {
+    // risk: authorization and delivery; A2A must reach Workers' membership/device checks, not be rejected by the local vault broker
+    // SullaCloudService checks URL.pathname, so after/includeReplies remain query data for the exact messages route.
+    const messagesWithCursor = new URL(
+      '/conversation-servers/server-1/channels/channel-1/messages?limit=50&after=23&includeReplies=1',
+      'https://sulla.test',
+    ).pathname;
+    const allowed: Array<[string, string]> = [
+      ['GET', '/cloud-dashboard/v1/organizations'],
+      ['GET', '/conversation-servers'],
+      ['GET', '/conversation-servers/server-1'],
+      ['GET', '/conversation-servers/server-1/channels'],
+      ['PUT', '/conversation-servers/agent-registrations'],
+      ['DELETE', '/conversation-servers/agent-registrations/registration-1'],
+      ['GET', '/conversation-servers/server-1/channels/channel-1/agents'],
+      ['GET', messagesWithCursor],
+      ['POST', '/conversation-servers/server-1/channels/channel-1/messages'],
+      ['POST', '/conversation-servers/server-1/channels/channel-1/messages/message-1/thread'],
+    ];
+    for (const [method, route] of allowed) {
+      expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(true);
+    }
+    const denied: Array<[string, string]> = [
+      ['POST', '/conversation-servers/agent-registrations'],
+      ['DELETE', '/conversation-servers/agent-registrations'],
+      ['POST', '/conversation-servers/server-1/channels/channel-1/agents'],
+      ['GET', '/conversation-servers/server-1/channels/channel-1/agents/extra'],
+      ['POST', '/conversation-servers/server-1/channels/channel-1/messages/message-1/thread/extra'],
+    ];
+    for (const [method, route] of denied) {
+      expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);
+    }
+  });
+
+  it('forwards the Desktop device id for server registration without trusting caller credentials', () => {
+    // risk: device identity and credentials; registration attribution must reach Workers while tokens stay vault-owned
+    const headers = SullaCloudDesktopRoutePolicy.filterRequestHeaders({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-Sulla-Device-Id': 'device-1',
+      Authorization: 'caller-supplied-secret',
+      Cookie: 'caller-cookie',
+    });
+
+    expect(headers).toEqual({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-Sulla-Device-Id': 'device-1',
+    });
   });
 
   it('denies invitation writes and near-miss paths for memberships and invitations', () => {
