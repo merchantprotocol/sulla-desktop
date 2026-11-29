@@ -23,21 +23,19 @@
         class="up"
         type="button"
         title="Move up"
-      :disabled="q.deliveryStatus === 'delivering'"
         @click="controller.moveQueuedMessage(q.id, 'up')"
       >↑</button>
       <button
         class="down"
         type="button"
         title="Move down"
-      :disabled="q.deliveryStatus === 'delivering'"
         @click="controller.moveQueuedMessage(q.id, 'down')"
       >↓</button>
       <button
         class="inject"
         type="button"
         title="Send now"
-      :disabled="q.deliveryStatus === 'delivering' || Boolean(controller.isRunning.value && (q.attachments.length > 0 || q.agentId || q.useCaseIntent || q.inputSource === 'voice'))"
+        :disabled="!controller.canInjectQueuedMessage(q.id)"
         @click="controller.injectQueuedMessage(q.id)"
       >▶</button>
       <button
