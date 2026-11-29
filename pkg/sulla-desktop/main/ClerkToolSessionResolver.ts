@@ -78,7 +78,7 @@ export class ClerkToolSessionResolver {
   }
 
   /** Bind a forwarded Clerk call only to its live Desktop-owned container/session lease. */
-  async bindForwarded(worker: ClerkWorker, name: string, sessionId: unknown, forwarded: ToolExecutionContext | undefined, signal: AbortSignal): Promise<void> {
+  async bindForwarded(worker: ClerkWorker, name: string, sessionId: unknown, forwarded: ToolExecutionContext | undefined, signal: AbortSignal): Promise<string> {
     const startedAt = this.now();
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(CLERK_DEADLINE_MS)]);
     const resolve = () => this.resolveForwardedSession(sessionId, name, forwarded);
@@ -106,7 +106,7 @@ export class ClerkToolSessionResolver {
     const channel = resolved.metadata.wsChannel;
     worker.bindClerkCaller({
       execution,
-      conversationId: resolved.runtime.threadId ?? '',
+      conversationId: resolved.runtime.threadId!,
       channel:        typeof channel === 'string' ? channel : undefined,
       toolName:       name,
       deadlineAt,
@@ -120,6 +120,7 @@ export class ClerkToolSessionResolver {
         return this.issueForwardedBrokerContext(current, boundedSignal);
       },
     });
+    return resolved.runtime.threadId!;
   }
 
   /** Resolve the already-authenticated MCP session captured by its handler. */
