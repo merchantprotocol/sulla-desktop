@@ -150,9 +150,10 @@ export class ThreadAgentActivityPresenter {
 
   private firstObservedActionAt(row: AgentStateRow, now: number): number | null {
     const timestamp = row.lastAction?.at;
-    if (typeof timestamp !== 'string') return null;
+    if (typeof timestamp !== 'string') return now;
     const at = Date.parse(timestamp);
-    if (!Number.isFinite(at) || at > now || now - at > ThreadAgentActivityPresenter.activityWindowMs) return null;
+    if (!Number.isFinite(at) || at > now) return now;
+    if (now - at > ThreadAgentActivityPresenter.activityWindowMs) return null;
     return at;
   }
 

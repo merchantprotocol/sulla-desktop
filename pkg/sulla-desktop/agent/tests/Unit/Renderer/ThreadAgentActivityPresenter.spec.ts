@@ -278,16 +278,27 @@ describe('ThreadAgentActivityPresenter', () => {
     }
   });
 
-  it('treats a first-observed count with no last-action timestamp as a silent baseline', () => {
-    // risk: activity accuracy — undated cumulative history must not appear as a fresh spike when a popup opens
+  it('bins a first-observed count in the observation bucket when no action timestamp is available', () => {
+    // risk: activity accuracy — known cumulative work without per-action timing must not disappear or create avatar bursts
     const row = new RowFactory().create('undated:0', 'root');
     row.actionCount = 6;
+    const initial = snapshot(1, [row]);
     const presenter = new ThreadAgentActivityPresenter();
     const mapper = new ThreadAgentActivityMapper({} as any);
     const buckets = new WorkerChartActivityBuckets();
-    const chart = mapper.chartRoot(presenter.project(snapshot(1, [row]), 'root', at), 'root')!;
+    const chart = mapper.chartRoot(presenter.project(initial, 'root', at), 'root')!;
+    const blips: string[] = [];
+    const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+      publish: () => undefined,
+      actionBlips: agentKeys => blips.push(...agentKeys),
+    });
 
-    expect(buckets.values(chart.children?.[0].activity, at).reduce((total, value) => total + value, 0)).toBe(0);
+    scheduler.observe(initial, 'root');
+    const values = buckets.values(chart.children?.[0].activity, at);
+    expect(values.reduce((total, value) => total + value, 0)).toBe(6);
+    expect(values[43]).toBe(6);
+    expect(blips).toEqual([]);
+    scheduler.dispose();
   });
 
   it('does not re-bin a first-observed count after switching thread scope and back', () => {
