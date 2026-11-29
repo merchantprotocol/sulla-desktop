@@ -21,7 +21,25 @@ type Delay = (milliseconds: number) => Promise<void>;
 export type ConversationServerSummary = ConversationServerDto;
 export type CreateConversationServerInput = { name: string; visibility: 'public' } | { name: string; visibility: 'organization'; orgId: string };
 export type ConversationChannelSummary = ConversationChannelDto;
-type ConversationServerDto = { id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: ConversationServerNotificationLevel };
+export type ConversationServerDiscovery = 'listed' | 'unlisted' | 'invite_only';
+/** Staff-managed Discover facts Cloud attaches to listed public servers; absent when neither applies. */
+export type ConversationServerDiscoverMetadata = { official?: true; popularity?: { rank: number; expiresAt: number } };
+type ConversationServerDto = {
+  id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: ConversationServerNotificationLevel;
+  discovery?: ConversationServerDiscovery; joined?: boolean; createdAt?: string; discoverMetadata?: ConversationServerDiscoverMetadata;
+};
+/** Display-only Discover row: owner and notification fields never leave the main process. */
+export type ConversationDiscoverServer = Pick<ConversationServerDto, 'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata'> & { visibility: 'public' };
+/** Membership confirmation Cloud returns for both public join and invite redemption. */
+export type ConversationServerMembershipResult = { serverId: string; joined: true };
+
+/** Carries the Cloud HTTP status without echoing request input (invite tokens) into the message. */
+export class ConversationServerMembershipError extends Error {
+  constructor(public readonly status?: number) {
+    super('Conversation server membership request failed');
+    this.name = 'ConversationServerMembershipError';
+  }
+}
 type ConversationChannelDto = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[] };
 export type ConversationChannelMessage = {
   id: string; seq: number; authorUserId: string; authorAgentId?: string | null; kind: string; body: string; createdAt: string;
@@ -55,6 +73,9 @@ export class A2aCloudError extends Error {
 
 /** Reads server/channel contracts over the brokered Cloud request path; credentials never leave cloudRequest. */
 export class ConversationServersCloudClient {
+  /** Same shape Cloud enforces on POST /conversation-servers/invites/accept. */
+  private static readonly INVITE_TOKEN = /^[0-9a-f-]{72}$/;
+
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
     private readonly deviceId: DeviceIdReader = async() => (await import('./deviceIdentity')).getDesktopDeviceId(),
@@ -74,6 +95,50 @@ export class ConversationServersCloudClient {
       if (this.isNotSignedIn(error)) throw new A2aCloudError('session_expired');
       throw error;
     }
+  }
+
+  /** Listed public servers (Cloud's default browse scope), projected to display fields only. */
+  async discover(): Promise<ConversationDiscoverServer[]> {
+    const servers = await this.list();
+    return servers
+      .filter(server => server.visibility === 'public' && !server.orgId && server.discovery === 'listed' && typeof server.joined === 'boolean')
+      .map(server => ({
+        id: server.id,
+        name: server.name,
+        visibility: 'public' as const,
+        discovery: server.discovery,
+        joined: server.joined,
+        ...(server.discoverMetadata ? { discoverMetadata: server.discoverMetadata } : {}),
+      }));
+  }
+
+  /** Self-join a listed public server. Cloud answers 404 for anything the caller may not join. */
+  async join(serverId: string): Promise<ConversationServerMembershipResult> {
+    if (!serverId.trim()) throw new ConversationServerMembershipError();
+    return this.membershipRequest(`/conversation-servers/${encodeURIComponent(serverId)}/join`, {}, serverId);
+  }
+
+  /** Redeem an invite token. The token is validated before it leaves the device and never logged or echoed. */
+  async acceptInvite(token: string): Promise<ConversationServerMembershipResult> {
+    if (!ConversationServersCloudClient.INVITE_TOKEN.test(token)) throw new ConversationServerMembershipError(400);
+    return this.membershipRequest('/conversation-servers/invites/accept', { token });
+  }
+
+  private async membershipRequest(path: string, body: Record<string, unknown>, expectedServerId?: string): Promise<ConversationServerMembershipResult> {
+    let response: Response;
+    try {
+      response = await this.requestRaw('POST', path, body);
+    } catch (error) {
+      if (this.isNotSignedIn(error)) throw new ConversationServerMembershipError(401);
+      throw new ConversationServerMembershipError();
+    }
+    if (!response.ok) throw new ConversationServerMembershipError(response.status);
+    const result = await this.readObject(response);
+    const serverId = typeof result.serverId === 'string' ? result.serverId.trim() : '';
+    if (result.joined !== true || !serverId || (expectedServerId !== undefined && serverId !== expectedServerId)) {
+      throw new ConversationServerMembershipError(response.status);
+    }
+    return { serverId, joined: true };
   }
 
   create(input: CreateConversationServerInput): Promise<Record<string, unknown>> {
