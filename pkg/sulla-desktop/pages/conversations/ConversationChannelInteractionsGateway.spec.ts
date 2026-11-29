@@ -27,7 +27,7 @@ class InMemoryIpc implements IpcRegistrar {
 }
 
 describe('ConversationChannelInteractionsGateway', () => {
-  it('carries org scope through IPC to Cloud and normalizes full threads and message pages', async () => {
+  it('routes Cloud channel interactions and full-message reads through IPC and normalizes their payloads', async () => {
     // risk: tenant isolation and data accuracy; renderer IPC must reach the scoped Cloud routes and preserve complete channel metadata
     const requests: { method: string; path: string; body?: string }[] = [];
     const cloud = new ConversationChannelInteractionsCloudClient(async (method, path, init) => {
@@ -40,7 +40,7 @@ describe('ConversationChannelInteractionsGateway', () => {
           conversationChannelPins: true,
         }), { status: 200 });
       }
-      if (path.includes('/root-1/thread?')) return new Response(JSON.stringify({ root, replies: [reply], hasMore: false, latestSeq: 2 }), { status: 200 });
+      if (path.includes('/root-1/thread?')) return new Response(JSON.stringify({ root, replies: [reply], hasMore: true, latestSeq: 2 }), { status: 200 });
       if (path.endsWith('/thread')) return new Response(JSON.stringify({ message: reply }), { status: 201 });
       if (path.endsWith('/reactions')) return new Response(JSON.stringify({ reactions: [{ emoji: '👍', count: method === 'PUT' ? 2 : 1, reactedByMe: method === 'PUT' }] }), { status: 200 });
       if (path.endsWith('/pin')) return new Response(JSON.stringify({ pinnedAt: method === 'PUT' ? '2026-11-28T15:00:00Z' : null }), { status: 200 });
@@ -53,26 +53,49 @@ describe('ConversationChannelInteractionsGateway', () => {
     const gateway = new ConversationChannelInteractionsGateway(ipc as ConversationChannelIpcClient, new ConversationChannelMessageNormalizer());
 
     const capabilities = await gateway.capabilities(messageScope.orgId);
-    const thread = await gateway.listThread({ ...scope, rootId: 'root-1', cursor: { limit: 50 } });
+    const thread = await gateway.listThread({ ...scope, rootId: 'root-1', cursor: { after: 1, limit: 50 } });
     const posted = await gateway.postReply({ ...scope, rootId: 'root-1', body: 'reply' });
     const reaction = await gateway.addReaction({ ...scope, messageId: 'reply-1', emoji: '👍' });
     const removed = await gateway.removeReaction({ ...scope, messageId: 'reply-1', emoji: '👍' });
     const pinned = await gateway.pin({ ...scope, messageId: 'reply-1' });
     const unpinned = await gateway.unpin({ ...scope, messageId: 'reply-1' });
-    const messages = await gateway.messagesFull({ ...messageScope, before: 3, limit: 50 });
+    const messages = await gateway.messagesFull({ ...messageScope, after: 1, limit: 50 });
 
     expect(capabilities).toEqual({ conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true });
-    expect(thread).toMatchObject({ supported: true, value: { root: { id: 'root-1' }, replies: [{ id: 'reply-1', reactions: [{ emoji: '👍', count: 1, reacted: true }] }] } });
+    expect(thread).toMatchObject({ supported: true, value: { root: { id: 'root-1' }, replies: [{ id: 'reply-1', reactions: [{ emoji: '👍', count: 1, reacted: true }] }], hasMore: true, nextAfter: 2 } });
     expect(posted).toMatchObject({ supported: true, value: { message: { id: 'reply-1', threadRootId: 'root-1', reactions: [{ emoji: '👍', count: 1, reacted: false }] } } });
     expect(reaction).toEqual({ supported: true, value: { reactions: [{ emoji: '👍', count: 2, reacted: true }] } });
     expect(removed).toEqual({ supported: true, value: { reactions: [{ emoji: '👍', count: 1, reacted: false }] } });
     expect(pinned).toEqual({ supported: true, value: { pinnedAt: '2026-11-28T15:00:00Z' } });
     expect(unpinned).toEqual({ supported: true, value: { pinnedAt: null } });
-    expect(messages).toMatchObject({ orgId: messageScope.orgId, serverId: scope.serverId, channelId: scope.channelId, hasMore: true, nextBefore: 2, messages: [{ id: 'reply-1', threadRootId: 'root-1', reactions: [{ emoji: '👍', count: 1, reacted: true }] }] });
-    expect(requests.filter((request) => request.path.startsWith('/conversation-servers?orgId=')).length).toBe(2);
-    expect(requests.filter((request) => request.path === '/conversation-servers?scope=joined')).toHaveLength(6);
-    expect(requests.some((request) => request.path === '/conversation-servers/server-1/channels/channel-1/messages/root-1/thread?limit=50')).toBe(true);
-    expect(requests.some((request) => request.path === '/conversation-servers/server-1/channels/channel-1/messages?before=3&limit=50')).toBe(true);
+    expect(messages).toMatchObject({ orgId: messageScope.orgId, serverId: scope.serverId, channelId: scope.channelId, hasMore: true, nextAfter: 2, messages: [{ id: 'reply-1', threadRootId: 'root-1', reactions: [{ emoji: '👍', count: 1, reacted: true }] }] });
+    expect(messages.nextBefore).toBeUndefined();
+    expect(requests.filter((request) => request.path.startsWith('/conversation-servers?orgId=')).length).toBe(1);
+    expect(requests.filter((request) => request.path === '/conversation-servers?scope=joined')).toHaveLength(1);
+    expect(requests.some((request) => request.path === '/conversation-servers/server-1/channels/channel-1/messages/root-1/thread?after=1&limit=50')).toBe(true);
+    expect(requests.some((request) => request.path === '/conversation-servers/server-1/channels/channel-1/messages?after=1&limit=50')).toBe(true);
+  });
+
+  it('rejects an org-scoped pin when the selected server belongs to a different org', async () => {
+    // risk: tenant isolation; a pin request from another org must never reach the channel mutation endpoint
+    const requests: string[] = [];
+    const cloud = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      requests.push(path);
+      return new Response(JSON.stringify({
+        servers: [{ id: 'server-other', orgId: 'org-other', visibility: 'organization' }],
+        conversationChannelThreads: true,
+        conversationChannelReactions: true,
+        conversationChannelPins: true,
+      }), { status: 200 });
+    });
+    const ipc = new InMemoryIpc();
+    new OrgConversationsIpcController(ipc, () => ({} as OrgConversationsBackend), undefined, undefined, undefined, cloud).register();
+    const gateway = new ConversationChannelInteractionsGateway(ipc as ConversationChannelIpcClient, new ConversationChannelMessageNormalizer());
+
+    await expect(gateway.pin({ ...messageScope, messageId: 'message-1' })).rejects.toThrow(
+      'Conversation server is not available in the selected organization.',
+    );
+    expect(requests).toEqual(['/conversation-servers?scope=joined']);
   });
 
   it('exposes messages-full through IPC with all Cloud message fields for S4 normalization', async () => {

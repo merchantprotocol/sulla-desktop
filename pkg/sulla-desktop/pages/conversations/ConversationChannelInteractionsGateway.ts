@@ -36,7 +36,7 @@ export class ConversationChannelInteractionsGateway implements ConversationChann
   ) {}
 
   listThread(input: ConversationChannelThreadRequest): Promise<ConversationChannelInteractionResult<ConversationChannelThreadPage>> {
-    return this.interaction('conversation-servers:thread', input, (value) => this.normalizer.normalizeThreadPage(value, input, input.rootId));
+    return this.interaction('conversation-servers:thread', input, (value) => this.normalizer.normalizeThreadPage(value, input, input.rootId, input.cursor));
   }
 
   postReply(input: ConversationChannelReplyRequest): Promise<ConversationChannelInteractionResult<ConversationChannelPostReplyResult>> {
@@ -65,7 +65,7 @@ export class ConversationChannelInteractionsGateway implements ConversationChann
 
   async messagesFull(input: ConversationChannelMessagesRequest): Promise<ConversationChannelMessagesPage> {
     const result = await this.ipc.invoke('conversation-servers:messages-full', input);
-    return this.normalizer.normalizeMessagesPage(result, input);
+    return this.normalizer.normalizeMessagesPage(result, input, input);
   }
 
   private async interaction<T>(

@@ -23,29 +23,39 @@ type ChannelMessageMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 /** Cloud channel interactions and org-verified full-message reads. */
 export class ConversationChannelInteractionsCloudClient {
-  constructor(private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args)) {}
+  private readonly capabilityCacheTtlMs = 60_000;
+  private joinedServerListCache?: { promise: Promise<CloudObject>; expiresAt: number };
+
+  constructor(
+    private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
+    private readonly now: () => number = () => Date.now(),
+  ) {}
 
   async capabilities(orgId: string): Promise<ConversationChannelCapabilities> {
+    if (typeof orgId !== 'string' || !orgId.trim()) throw new Error('Select an organization.');
     const servers = await this.organizationServers(orgId);
     return this.readCapabilities(servers);
   }
 
   async messagesFull(input: ConversationChannelMessagesRequest): Promise<CloudObject> {
-    await this.requireOrganizationServer(input);
+    this.assertInput(input);
     const query = this.pageQuery(input);
+    await this.requireOrganizationServer(input);
     return this.request('GET', `${this.messagePath(input)}?${query}`);
   }
 
   async listThread(input: ConversationChannelThreadRequest): Promise<CloudInteractionResult> {
+    this.assertInput(input);
     this.assertIdentifier(input.rootId, 'Thread root');
+    const query = this.pageQuery(input.cursor);
     return this.interaction(input, 'conversationChannelThreads', () => {
-      const query = this.pageQuery(input.cursor);
       const rootId = encodeURIComponent(input.rootId);
       return this.request('GET', `${this.messagePath(input)}/${rootId}/thread?${query}`);
     });
   }
 
   async postReply(input: ConversationChannelReplyRequest): Promise<CloudInteractionResult> {
+    this.assertInput(input);
     this.assertIdentifier(input.rootId, 'Thread root');
     if (typeof input.body !== 'string') throw new Error('Reply text is required.');
     return this.interaction(input, 'conversationChannelThreads', () => {
@@ -55,18 +65,22 @@ export class ConversationChannelInteractionsCloudClient {
   }
 
   async addReaction(input: ConversationChannelReactionRequest): Promise<CloudInteractionResult> {
+    this.assertInput(input);
     return this.changeReaction(input, 'PUT');
   }
 
   async removeReaction(input: ConversationChannelReactionRequest): Promise<CloudInteractionResult> {
+    this.assertInput(input);
     return this.changeReaction(input, 'DELETE');
   }
 
   async pin(input: ConversationChannelPinRequest): Promise<CloudInteractionResult> {
+    this.assertInput(input);
     return this.changePin(input, 'PUT');
   }
 
   async unpin(input: ConversationChannelPinRequest): Promise<CloudInteractionResult> {
+    this.assertInput(input);
     return this.changePin(input, 'DELETE');
   }
 
@@ -94,16 +108,19 @@ export class ConversationChannelInteractionsCloudClient {
     request: () => Promise<CloudObject>,
   ): Promise<CloudInteractionResult> {
     this.assertChannelScope(input);
-    const capabilities = this.readCapabilities(await this.request('GET', '/conversation-servers?scope=joined'));
+    const servers = input.orgId === undefined
+      ? await this.joinedServerList()
+      : await this.requireOrganizationServer(input);
+    const capabilities = this.readCapabilities(servers);
     if (!capabilities[capability]) return { supported: false, capability };
     return { supported: true, value: await request() };
   }
 
-  private async requireOrganizationServer(input: ConversationChannelMessagesRequest): Promise<CloudObject> {
+  private async requireOrganizationServer(input: ConversationChannelScope & { orgId: string }): Promise<CloudObject> {
     if (![input.orgId, input.serverId, input.channelId].every((value) => typeof value === 'string' && value.trim())) {
       throw new Error('Organization, server, and channel are required.');
     }
-    const servers = await this.organizationServers(input.orgId);
+    const servers = await this.joinedServerList();
     const rows = Array.isArray(servers.servers) ? servers.servers : [];
     const belongsToOrg = rows.some((candidate) => {
       const server = this.asObject(candidate);
@@ -118,6 +135,27 @@ export class ConversationChannelInteractionsCloudClient {
     return this.request('GET', `/conversation-servers?orgId=${encodeURIComponent(orgId)}`);
   }
 
+  private async joinedServerList(): Promise<CloudObject> {
+    const cached = this.joinedServerListCache;
+    if (cached && cached.expiresAt > this.now()) return cached.promise;
+
+    const entry: { promise: Promise<CloudObject>; expiresAt: number } = {
+      promise: Promise.resolve({}),
+      expiresAt: Number.POSITIVE_INFINITY,
+    };
+    entry.promise = this.request('GET', '/conversation-servers?scope=joined')
+      .then((servers) => {
+        entry.expiresAt = this.now() + this.capabilityCacheTtlMs;
+        return servers;
+      })
+      .catch((error: unknown) => {
+        if (this.joinedServerListCache === entry) this.joinedServerListCache = undefined;
+        throw error;
+      });
+    this.joinedServerListCache = entry;
+    return entry.promise;
+  }
+
   private readCapabilities(body: CloudObject): ConversationChannelCapabilities {
     return {
       conversationChannelThreads: body.conversationChannelThreads === true,
@@ -130,6 +168,10 @@ export class ConversationChannelInteractionsCloudClient {
     if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} identifier is required.`);
   }
 
+  private assertInput(value: unknown): asserts value is Record<string, unknown> {
+    if (this.asObject(value) === undefined) throw new Error('Conversation channel input must be a non-null object.');
+  }
+
   private assertChannelScope(input: ConversationChannelScope): void {
     if (![input.serverId, input.channelId].every((value) => typeof value === 'string' && value.trim())) {
       throw new Error('Server and channel are required.');
@@ -140,16 +182,18 @@ export class ConversationChannelInteractionsCloudClient {
     return `/conversation-servers/${encodeURIComponent(input.serverId)}/channels/${encodeURIComponent(input.channelId)}/messages`;
   }
 
-  private pageQuery(cursor: ConversationChannelPageCursor = {}): string {
-    if (cursor.before !== undefined && cursor.after !== undefined) throw new Error('Choose either a before or after cursor.');
-    for (const value of [cursor.before, cursor.after]) {
+  private pageQuery(cursor?: ConversationChannelPageCursor | null): string {
+    const page = cursor ?? {};
+    if (typeof page !== 'object' || Array.isArray(page)) throw new Error('Invalid message cursor.');
+    if (page.before !== undefined && page.after !== undefined) throw new Error('Choose either a before or after cursor.');
+    for (const value of [page.before, page.after]) {
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) throw new Error('Invalid message cursor.');
     }
-    const limit = cursor.limit === undefined ? 100 : Number(cursor.limit);
-    const boundedLimit = Math.min(100, Math.max(1, Number.isFinite(limit) && limit !== 0 ? limit : 100));
+    if (page.limit !== undefined && !Number.isSafeInteger(page.limit)) throw new Error('Invalid message limit.');
+    const boundedLimit = Math.min(100, Math.max(1, page.limit ?? 100));
     const query = new URLSearchParams();
-    if (cursor.before !== undefined) query.set('before', String(cursor.before));
-    if (cursor.after !== undefined) query.set('after', String(cursor.after));
+    if (page.before !== undefined) query.set('before', String(page.before));
+    if (page.after !== undefined) query.set('after', String(page.after));
     query.set('limit', String(boundedLimit));
     return query.toString();
   }
