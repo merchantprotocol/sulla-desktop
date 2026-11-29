@@ -100,7 +100,7 @@ export class AgentContainerChannelTagStream {
 
   constructor(
     private readonly context: StreamContext,
-    filter = new ChannelTagStreamFilter(() => '', () => ''),
+    filter = new ChannelTagStreamFilter(() => ''),
   ) {
     this.filter = filter;
   }
