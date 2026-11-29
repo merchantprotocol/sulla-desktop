@@ -17,13 +17,18 @@ const WEB_PREFERENCES = {
   sandbox: true,
   webSecurity: true,
   disableDialogs: true,
+  disablePopups: true,
+  experimentalFeatures: false,
+  plugins: false,
+  enableBlinkFeatures: '',
+  navigateOnDragDrop: false,
   nodeIntegrationInSubFrames: false,
   nodeIntegrationInWorker: false,
   allowRunningInsecureContent: false,
   webviewTag: false,
   devTools: false,
 } as const;
-const WEB_PREFERENCES_ATTRIBUTE = 'nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no';
+const WEB_PREFERENCES_ATTRIBUTE = 'nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,disablePopups=yes,experimentalFeatures=no,plugins=no,enableBlinkFeatures=,navigateOnDragDrop=no,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no';
 const LINK_WINDOW_MS = 60_000;
 const LINK_LIMIT_PER_WINDOW = 5;
 const USER_GESTURE_WINDOW_MS = 1_000;
@@ -103,7 +108,7 @@ export class InlineHtmlPreviewSessionPolicy {
     if (!isPreviewGuest) return;
 
     const allowPopups = (params as Record<string, unknown>).allowpopups;
-    const disablePopups = (preferences as WebPreferences & { disablePopups?: boolean }).disablePopups;
+    const disablePopups = (preferences as WebPreferences & { disablePopups?: unknown }).disablePopups;
     const failedChecks: string[] = [];
     if (requestedPartition !== this.partition) failedChecks.push('partition');
     if (preferences.nodeIntegration === true) failedChecks.push('nodeIntegration');
@@ -117,7 +122,8 @@ export class InlineHtmlPreviewSessionPolicy {
     if (preferences.webviewTag === true) failedChecks.push('webviewTag');
     if (preferences.devTools === true) failedChecks.push('devTools');
     if (Boolean(preferences.preload || params.preload)) failedChecks.push('preload');
-    if (allowPopups === true || allowPopups === 'true' || allowPopups === '' || disablePopups === false) failedChecks.push('allowpopups');
+    if (disablePopups !== true) failedChecks.push('disablePopups');
+    if (allowPopups === true || allowPopups === 'true' || allowPopups === '') failedChecks.push('allowpopups');
     if (!this.isAllowedInitialSource(source)) failedChecks.push('source');
 
     if (failedChecks.length > 0) {

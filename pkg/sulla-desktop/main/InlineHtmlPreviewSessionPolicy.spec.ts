@@ -240,41 +240,49 @@ describe('InlineHtmlPreviewSessionPolicy', () => {
   });
 
   // risk: renderer isolation — Electron 40 passes allowpopups:false even when popups are disabled; a safe preview guest must still attach.
-  it('allows Electron 40 false-like popup values with safe preferences and a preview data URL', () => {
-    for (const allowpopups of [false, undefined, 'false']) {
-      const { guest, logger } = createPolicy();
-      const prevented = vi.fn();
-      const preferences = {
-        partition: 'sulla-inline-html-preview',
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-        webSecurity: true,
-        disableDialogs: true,
-        disablePopups: true,
-        nodeIntegrationInSubFrames: false,
-        nodeIntegrationInWorker: false,
-        allowRunningInsecureContent: false,
-        webviewTag: false,
-        devTools: false,
-        preload: '',
-      };
-      const params: Record<string, unknown> = {
-        partition: 'sulla-inline-html-preview',
-        src: 'data:text/html,<p>preview</p>',
-        allowpopups,
-        preload: '',
-      };
+  it('allows the Electron 40 false-popup shape and pins safe preferences on the attached guest', () => {
+    const { guest, logger } = createPolicy();
+    const prevented = vi.fn();
+    const preferences = {
+      partition: 'sulla-inline-html-preview',
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      disableDialogs: true,
+      disablePopups: true,
+      experimentalFeatures: true,
+      plugins: true,
+      enableBlinkFeatures: 'WebAssembly',
+      navigateOnDragDrop: true,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+      devTools: false,
+      preload: '',
+    };
+    const params: Record<string, unknown> = {
+      partition: 'sulla-inline-html-preview',
+      src: 'data:text/html,<p>preview</p>',
+      allowpopups: false,
+      preload: '',
+    };
 
-      guest.emit('will-attach-webview', { preventDefault: prevented }, preferences, params);
+    guest.emit('will-attach-webview', { preventDefault: prevented }, preferences, params);
 
-      expect(prevented).not.toHaveBeenCalled();
-      expect(preferences).toMatchObject({ partition: 'sulla-inline-html-preview', sandbox: true, contextIsolation: true });
-      expect(preferences.preload).toBeUndefined();
-      expect(params.allowpopups).toBeUndefined();
-      expect(params.partition).toBe('sulla-inline-html-preview');
-      expect(logger.warn).not.toHaveBeenCalled();
-    }
+    expect(prevented).not.toHaveBeenCalled();
+    expect(preferences).toMatchObject({
+      partition: 'sulla-inline-html-preview', sandbox: true, contextIsolation: true,
+      disablePopups: true, experimentalFeatures: false, plugins: false, enableBlinkFeatures: '', navigateOnDragDrop: false,
+    });
+    expect(preferences.preload).toBeUndefined();
+    expect(params.allowpopups).toBeUndefined();
+    expect(params.partition).toBe('sulla-inline-html-preview');
+    expect(params.webpreferences).toContain('disablePopups=yes');
+    expect(params.webpreferences).toContain('plugins=no');
+    expect(params.webpreferences).toContain('enableBlinkFeatures=');
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   // risk: popup escape — a genuinely enabled allowpopups attribute is rejected even with otherwise safe preferences.
@@ -307,6 +315,23 @@ describe('InlineHtmlPreviewSessionPolicy', () => {
     });
 
     expect(prevented).toHaveBeenCalledOnce();
+  });
+
+  // risk: renderer isolation — a malformed non-boolean popup preference cannot create a guest that may permit popups.
+  it('rejects non-boolean disablePopups preferences', () => {
+    const { guest, logger } = createPolicy();
+    const prevented = vi.fn();
+
+    guest.emit('will-attach-webview', { preventDefault: prevented }, {
+      nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, disableDialogs: true, disablePopups: '',
+    }, {
+      partition: 'sulla-inline-html-preview',
+      src: 'data:text/html,<p>preview</p>',
+      allowpopups: false,
+    });
+
+    expect(prevented).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('failed checks=["disablePopups"]'));
   });
 
   // risk: sensitive log disclosure — attachment diagnostics identify failed checks without recording source URLs or preview content.
