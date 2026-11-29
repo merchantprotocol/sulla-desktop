@@ -23,9 +23,30 @@ import { ConversationChannelInteractionsCloudClient } from './ConversationChanne
 const scope = { serverId: 'server/1', channelId: 'channel 1' };
 const orgScope = { orgId: 'org/1', ...scope };
 
-function organizationResponse(overrides: Record<string, unknown> = {}): Response {
+function joinedServerResponse(overrides: Record<string, unknown> = {}): Response {
   return new Response(JSON.stringify({
-    servers: [{ id: scope.serverId, orgId: orgScope.orgId, visibility: 'organization' }],
+    servers: [{
+      id: 'public-server', name: 'Public server', visibility: 'public', ownerUserId: 'owner-1',
+      notificationDefault: 'all', discovery: 'unlisted', createdAt: '2026-11-28T15:00:00Z', joined: true,
+    }],
+    conversationServerPolicies: true,
+    conversationChannelThreads: true,
+    conversationChannelReactions: true,
+    conversationChannelPins: true,
+    ...overrides,
+  }), { status: 200 });
+}
+
+function organizationServerResponse(
+  overrides: Record<string, unknown> = {},
+  orgId = orgScope.orgId,
+  serverId = scope.serverId,
+): Response {
+  return new Response(JSON.stringify({
+    servers: [{
+      id: serverId, name: 'Organization server', visibility: 'organization', ownerUserId: 'owner-1',
+      notificationDefault: 'all', orgId, createdAt: '2026-11-28T15:00:00Z',
+    }],
     conversationChannelThreads: true,
     conversationChannelReactions: true,
     conversationChannelPins: true,
@@ -59,7 +80,8 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     const calls: { method: string; path: string; body?: string }[] = [];
     const client = new ConversationChannelInteractionsCloudClient(async (method, path, init) => {
       calls.push({ method, path, body: init?.body as string | undefined });
-      if (path === '/conversation-servers?scope=joined' || path.startsWith('/conversation-servers?orgId=')) return organizationResponse();
+      if (path === '/conversation-servers?scope=joined') return joinedServerResponse();
+      if (path.startsWith('/conversation-servers?orgId=')) return organizationServerResponse();
       if (path.includes('/thread?')) return new Response(JSON.stringify({ root: { id: 'root id' }, replies: [], hasMore: false, latestSeq: 12 }), { status: 200 });
       if (path.endsWith('/thread')) return new Response(JSON.stringify({ message: { id: 'reply 1' } }), { status: 201 });
       if (path.endsWith('/reactions')) return new Response(JSON.stringify({ reactions: [{ emoji: '👍', count: 1, reactedByMe: true }] }), { status: 200 });
@@ -74,7 +96,14 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     await client.removeReaction({ ...scope, messageId: 'message/1', emoji: '👍' });
     await client.pin({ ...scope, messageId: 'message/1' });
     await client.unpin({ ...scope, messageId: 'message/1' });
-    await client.messagesFull({ ...orgScope, before: 12, limit: 150 });
+    await expect(client.messagesFull({ ...orgScope, before: 12, limit: 150 })).resolves.toEqual({
+      messages: [{ id: 'm1', seq: 7 }], hasMore: true, latestSeq: 9,
+    });
+    await expect(client.capabilities(orgScope.orgId)).resolves.toEqual({
+      conversationChannelThreads: true,
+      conversationChannelReactions: true,
+      conversationChannelPins: true,
+    });
 
     const apiCalls = calls.filter((call) => call.path !== '/conversation-servers?scope=joined' && !call.path.startsWith('/conversation-servers?orgId='));
     expect(apiCalls.map(({ method, path }) => [method, path])).toEqual([
@@ -100,7 +129,7 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     const calls: string[] = [];
     const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
       calls.push(path);
-      return organizationResponse({ conversationChannelPins: false });
+      return joinedServerResponse({ conversationChannelPins: false });
     });
 
     await expect(client.pin({ ...scope, messageId: 'm1' })).resolves.toEqual({ supported: false, capability: 'conversationChannelPins' });
@@ -123,7 +152,7 @@ describe('ConversationChannelInteractionsCloudClient', () => {
       flags[item.capability] = false;
       const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
         calls.push(path);
-        return new Response(JSON.stringify(flags), { status: 200 });
+        return joinedServerResponse({ ...flags });
       });
 
       await expect(item.invoke(client)).resolves.toEqual({ supported: false, capability: item.capability });
@@ -136,11 +165,82 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     const calls: string[] = [];
     const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
       calls.push(path);
-      return organizationResponse({ servers: [{ id: 'server-other', orgId: 'org-other', visibility: 'organization' }] });
+      return path.startsWith('/conversation-servers?orgId=') ? organizationServerResponse() : new Response('{}', { status: 200 });
     });
 
-    await expect(client.messagesFull({ ...orgScope })).rejects.toThrow('not available in the selected organization');
-    expect(calls).toEqual(['/conversation-servers?scope=joined']);
+    await expect(client.messagesFull({ ...orgScope, serverId: 'server-from-another-org' })).rejects.toThrow('not available in the selected organization');
+    expect(calls).toEqual(['/conversation-servers?orgId=org%2F1']);
+  });
+
+  it('keeps cached organization server lists isolated by orgId', async () => {
+    // risk: tenant isolation; a lookup cached for one org must never authorize or block another org's server
+    const calls: string[] = [];
+    const secondOrgScope = { orgId: 'org/2', serverId: 'server/2', channelId: 'channel 2' };
+    const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      calls.push(path);
+      if (path.startsWith('/conversation-servers?orgId=')) {
+        const requestedOrg = new URL(path, 'https://cloud.test').searchParams.get('orgId') ?? '';
+        const serverId = requestedOrg === orgScope.orgId ? scope.serverId : secondOrgScope.serverId;
+        return organizationServerResponse({}, requestedOrg, serverId);
+      }
+      return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+    });
+
+    await Promise.all([
+      client.messagesFull(orgScope),
+      client.messagesFull(secondOrgScope),
+    ]);
+
+    expect(calls.filter((path) => path.startsWith('/conversation-servers?orgId='))).toEqual([
+      '/conversation-servers?orgId=org%2F1',
+      '/conversation-servers?orgId=org%2F2',
+    ]);
+  });
+
+  it('shares one org server lookup across capabilities and org-scoped interactions for 60 seconds', async () => {
+    // risk: tenant isolation and availability; organization checks and capability reads must share only that org's cached response
+    let now = 100;
+    const calls: string[] = [];
+    const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      calls.push(path);
+      if (path.startsWith('/conversation-servers?orgId=')) return organizationServerResponse();
+      return new Response('{}', { status: 200 });
+    }, () => now);
+
+    await Promise.all([
+      client.capabilities(orgScope.orgId),
+      client.messagesFull(orgScope),
+      client.listThread({ ...orgScope, rootId: 'root-1' }),
+    ]);
+    now += 59_999;
+    await client.messagesFull(orgScope);
+    expect(calls.filter((path) => path.startsWith('/conversation-servers?orgId='))).toEqual([
+      '/conversation-servers?orgId=org%2F1',
+    ]);
+
+    now += 1;
+    await client.capabilities(orgScope.orgId);
+    expect(calls.filter((path) => path.startsWith('/conversation-servers?orgId='))).toEqual([
+      '/conversation-servers?orgId=org%2F1',
+      '/conversation-servers?orgId=org%2F1',
+    ]);
+  });
+
+  it('retries a failed org server lookup instead of caching its rejection', async () => {
+    // risk: availability and tenant isolation; transient org-list failures must not become a cached denial
+    let orgLookups = 0;
+    const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      if (path.startsWith('/conversation-servers?orgId=')) {
+        orgLookups += 1;
+        if (orgLookups === 1) return new Response('{}', { status: 503 });
+        return organizationServerResponse();
+      }
+      return new Response(JSON.stringify({ messages: [{ id: 'm1' }] }), { status: 200 });
+    });
+
+    await expect(client.messagesFull(orgScope)).rejects.toThrow('unavailable (503)');
+    await expect(client.messagesFull(orgScope)).resolves.toEqual({ messages: [{ id: 'm1' }] });
+    expect(orgLookups).toBe(2);
   });
 
   it('rejects null input objects with clear Errors instead of dereference TypeErrors', async () => {
@@ -167,7 +267,7 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     const calls: string[] = [];
     const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
       calls.push(path);
-      return path === '/conversation-servers?scope=joined' ? organizationResponse() : new Response('{}', { status: 200 });
+      return path === '/conversation-servers?scope=joined' ? joinedServerResponse() : new Response('{}', { status: 200 });
     });
 
     await client.listThread({ ...scope, rootId: 'root-1', cursor: null as never });
@@ -185,7 +285,7 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     const calls: string[] = [];
     const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
       calls.push(path);
-      return path === '/conversation-servers?scope=joined' ? organizationResponse() : new Response('{}', { status: 200 });
+      return path === '/conversation-servers?scope=joined' ? joinedServerResponse() : new Response('{}', { status: 200 });
     }, () => now);
 
     await Promise.all([
@@ -204,7 +304,7 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     let failedLookups = 0;
     const retryingClient = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
       if (path === '/conversation-servers?scope=joined' && failedLookups++ === 0) return new Response('{}', { status: 503 });
-      return path === '/conversation-servers?scope=joined' ? organizationResponse() : new Response('{}', { status: 200 });
+      return path === '/conversation-servers?scope=joined' ? joinedServerResponse() : new Response('{}', { status: 200 });
     });
     await expect(retryingClient.pin({ ...scope, messageId: 'message-1' })).rejects.toThrow('unavailable (503)');
     await expect(retryingClient.pin({ ...scope, messageId: 'message-1' })).resolves.toMatchObject({ supported: true });
