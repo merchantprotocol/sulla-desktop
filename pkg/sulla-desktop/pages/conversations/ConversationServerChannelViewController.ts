@@ -101,6 +101,15 @@ export class ConversationServerChannelViewController {
     return this.threadPane;
   }
 
+  updateSelectionNames(names: { channelName: string; serverName: string }): void {
+    const selection = this.currentState.selection;
+    if (selection.channelName === names.channelName && selection.serverName === names.serverName) return;
+    this.publish({
+      ...this.currentState,
+      selection: { ...selection, channelName: names.channelName, serverName: names.serverName },
+    });
+  }
+
   get contentState(): 'empty' | 'welcome' | 'messages' | 'loading' | 'history-error' {
     if (this.currentState.historyError) return 'history-error';
     if (this.currentState.loading && !this.currentState.messages.length) return 'loading';

@@ -48,7 +48,9 @@ async function load(): Promise<void> {
       ...orgIds.map(orgId => ipcRenderer.invoke('conversation-servers:list', orgId) as Promise<ConversationServer[]>),
     ]);
     const all = [...publicServers, ...orgServers.flat()];
-    if (loadId !== latestLoad || selectedServer.value !== selectedServerId) return;
+    // Keep the server rail independent from the channel/member detail selection. Opening DMs
+    // while this request is in flight must not discard the only response that populates it.
+    if (loadId !== latestLoad) return;
     servers.value = all.filter((item, index) => all.findIndex(other => other.id === item.id) === index);
     const selected = servers.value.find(item => item.id === selectedServerId);
     if (!selected) {
@@ -133,8 +135,6 @@ function selectServer(serverId: string): void {
 function showDirectMessages(): void {
   selectedServer.value = '';
   channels.value = []; members.value = []; memberNames.value = []; orgMembers.value = []; unreadByChannel.value = {}; selectedChannel.value = '';
-  latestLoad += 1;
-  loading.value = false;
 }
 
 function openDiscover(): void { discoverQuery.value = ''; discoverOpen.value = true; }

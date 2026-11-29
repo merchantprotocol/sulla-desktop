@@ -210,6 +210,24 @@ describe('ConversationServerChannelViewController', () => {
     controller.dispose();
   });
 
+  it('updates server and channel names without clearing timeline or paging state', async () => {
+    // risk: data accuracy; a panel refresh that changes display names must not reset loaded history
+    const gateway = new FakeConversationServerChannelGateway();
+    gateway.pages = [{ messages: [message('m1', 1), message('m2', 2)], hasMore: true, nextBefore: 2 }];
+    const controller = new ConversationServerChannelViewController(gateway);
+    await controller.select({ ...selection('org-a', 'server-a', 'channel-a'), channelName: 'team', serverName: 'Organization' });
+    controller.openThread({ serverId: 'server-a', channelId: 'channel-a', rootId: 'm1' });
+
+    controller.updateSelectionNames({ channelName: 'team-renamed', serverName: 'Organization renamed' });
+
+    expect(gateway.messageRequests).toHaveLength(1);
+    expect(controller.state.selection).toMatchObject({ channelName: 'team-renamed', serverName: 'Organization renamed' });
+    expect(controller.state.messages.map((item) => item.id)).toEqual(['m1', 'm2']);
+    expect(controller.state.hasMore).toBe(true);
+    expect(controller.state.threadRootId).toBe('m1');
+    controller.dispose();
+  });
+
   it('fetches capabilities once per org and refuses unsupported reactions and pins', async () => {
     // risk: irreversible side effects; unsupported capability flags must prevent mutation IPC calls
     const gateway = new FakeConversationServerChannelGateway();

@@ -25,7 +25,7 @@ import ConversationServerA2aCard from './ConversationServerA2aCard.vue';
 
 type Person = { userId: string; displayName: string; role?: string };
 type UnreadCounts = Record<string, { unreadCount?: number; mentionCount?: number; unread?: number; mentions?: number }>;
-type ChannelGroupId = 'team' | 'private' | 'announcements' | 'agents';
+type ChannelGroupId = 'team' | 'private' | 'announcements' | 'agents' | 'support' | 'other';
 
 const props = defineProps<{
   server: ConversationServer;
@@ -84,12 +84,19 @@ const levels: { id: NotificationLevel; label: string }[] = [
 ];
 
 const channel = computed(() => props.channels.find((item) => item.id === props.selectedChannelId));
-const groups = computed<Array<{ id: ChannelGroupId; label: string; rows: ConversationChannel[] }>>(() => [
-  { id: 'team', label: 'TEAM', rows: props.channels.filter((item) => !item.private && item.kind === 'text') },
-  { id: 'private', label: 'PRIVATE', rows: props.channels.filter((item) => item.private) },
-  { id: 'announcements', label: 'ANNOUNCEMENTS', rows: props.channels.filter((item) => !item.private && item.kind === 'announcement') },
-  { id: 'agents', label: 'AGENTS', rows: props.channels.filter((item) => !item.private && item.kind === 'a2a') },
-]);
+const groups = computed<Array<{ id: ChannelGroupId; label: string; rows: ConversationChannel[] }>>(() => {
+  const kindOf = (item: ConversationChannel): string => (item as ConversationChannel & { kind: string }).kind;
+  const knownKinds = new Set(['text', 'announcement', 'a2a', 'support']);
+  const unknown = props.channels.filter((item) => !item.private && !knownKinds.has(kindOf(item)));
+  return [
+    { id: 'team', label: 'TEAM', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'text') },
+    { id: 'private', label: 'PRIVATE', rows: props.channels.filter((item) => item.private) },
+    { id: 'announcements', label: 'ANNOUNCEMENTS', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'announcement') },
+    { id: 'agents', label: 'AGENTS', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'a2a') },
+    { id: 'support', label: 'SUPPORT', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'support') },
+    { id: 'other', label: 'OTHER', rows: unknown },
+  ];
+});
 const names = computed(() => {
   const entries = new Map<string, string>();
   for (const person of props.memberNames) entries.set(person.userId, person.displayName);
@@ -306,14 +313,12 @@ function attachMessageScroll(): void {
   removeScrollHandler = () => scrollContainer.removeEventListener('scroll', onScroll);
 }
 
-watch(() => [
-  props.orgId,
-  props.server.id,
-  props.server.visibility,
-  props.selectedChannelId,
-  channel.value?.name ?? '',
-  props.server.name,
-] as const, () => {
+watch([
+  () => props.orgId,
+  () => props.server.id,
+  () => props.server.visibility,
+  () => props.selectedChannelId,
+], () => {
   createSelectionGeneration += 1;
   createGroup.value = null;
   createMemberUserIds.value = [];
@@ -329,6 +334,10 @@ watch(() => [
     channelName: selected?.name ?? '',
     serverName: props.server.name,
   });
+}, { immediate: true, flush: 'sync' });
+
+watch(() => [channel.value?.name ?? '', props.server.name] as const, ([channelName, serverName]) => {
+  controller.updateSelectionNames({ channelName, serverName });
 }, { immediate: true, flush: 'sync' });
 
 watch(() => [state.value.loading, state.value.messages.length, state.value.threadRootId] as const, () => { void nextTick(attachMessageScroll); });

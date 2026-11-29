@@ -65,6 +65,82 @@ describe('ConversationServersPanel composer events', () => {
     wrapper.unmount();
   });
 
+  it('populates the server rail when DMs is selected during the initial server load', async () => {
+    // risk: navigation; an in-flight initial load must still publish its server list after the DM home is chosen
+    const organizations = new Deferred<{ orgId: string; name: string }[]>();
+    invoke.mockImplementation((channel: string, arg?: unknown) => channel === 'org-conversations:organizations'
+      ? organizations.promise
+      : Promise.resolve(invokeResult(channel, arg)));
+    const wrapper = mount(ConversationServersPanel, { props: { orgId: 'org-id', currentUserId: 'user', people: [] } });
+
+    await wrapper.get('[aria-label="Direct messages and People"]').trigger('click');
+    organizations.resolve([{ orgId: 'org-id', name: 'Organization' }]);
+    await vi.waitFor(() => expect(wrapper.findAll('.cs-server-icon.cs-public')).toHaveLength(1));
+
+    expect(wrapper.findAll('.cs-server-icon.cs-org').map(button => button.attributes('aria-label'))).toEqual(['Organization server']);
+    expect(wrapper.find('[data-test="dm-view"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('never renders members from the previous organization after switching during a members request', async () => {
+    // risk: tenant isolation; a delayed member response from org A cannot render after switching the panel to org B
+    const previousMembers = new Deferred<{ userId: string; role: string }[]>();
+    invoke.mockImplementation((channel: string, arg?: unknown) => {
+      if (channel === 'org-conversations:organizations') return Promise.resolve([
+        { orgId: 'org-id', name: 'Organization' },
+        { orgId: 'second-org-id', name: 'Second organization' },
+      ]);
+      if (channel === 'conversation-servers:list') {
+        if (arg === 'org-id') return Promise.resolve([orgServer]);
+        if (arg === 'second-org-id') return Promise.resolve([secondOrgServer]);
+        return Promise.resolve([publicServer]);
+      }
+      if (channel === 'conversation-servers:channels') return Promise.resolve(arg === 'org' ? channels.org : channels.secondOrg);
+      if (channel === 'conversation-servers:members' && arg === 'org') return previousMembers.promise;
+      if (channel === 'conversation-servers:members') return Promise.resolve([{ userId: 'second-owner', role: 'owner' }]);
+      if (channel === 'conversation-servers:channel-preference') return Promise.resolve({ preference: null, channelOverride: null });
+      if (channel === 'conversation-servers:unread') return Promise.resolve({ channels: [] });
+      return Promise.resolve(undefined);
+    });
+    const wrapper = mount(ConversationServersPanel, {
+      props: { orgId: 'org-id', currentUserId: 'owner', people: [{ userId: 'old-member', displayName: 'Old organization member', role: 'member' }] },
+    });
+    await flushPromises();
+    await wrapper.get('[aria-label="Organization server"]').trigger('click');
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('conversation-servers:members', 'org'));
+
+    await wrapper.setProps({
+      orgId: 'second-org-id',
+      people: [{ userId: 'second-owner', displayName: 'Second organization owner', role: 'owner' }],
+    });
+    expect(wrapper.findAll('.cs-member-name').map(member => member.text())).not.toContain('Old organization member');
+    previousMembers.resolve([{ userId: 'old-member', role: 'member' }]);
+    await flushPromises();
+
+    expect(wrapper.findAll('.cs-member-name').map(member => member.text())).not.toContain('Old organization member');
+    expect(wrapper.find('[aria-label="second-team, notifications All messages"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('shows Support and an unknown channel kind instead of dropping either channel', async () => {
+    // risk: data integrity; Cloud channel kinds unsupported by the older Desktop union remain visible
+    invoke.mockImplementation((channel: string, arg?: unknown) => {
+      if (channel === 'conversation-servers:channels') return Promise.resolve([
+        { id: 'support-1', serverId: 'org', name: 'help-desk', kind: 'support', private: false, notificationLevel: 'all' },
+        { id: 'unknown-1', serverId: 'org', name: 'custom-room', kind: 'forum', private: false, notificationLevel: 'all' },
+      ]);
+      return Promise.resolve(invokeResult(channel, arg));
+    });
+    const wrapper = mount(ConversationServersPanel, { props: { orgId: 'org-id', currentUserId: 'user', people: [] } });
+    await flushPromises();
+    await wrapper.get('[aria-label="Organization server"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.findAll('.cs-channel-row')).toHaveLength(2));
+
+    expect(wrapper.get('.cs-channel-group[aria-label="SUPPORT"]').text()).toContain('help-desk');
+    expect(wrapper.get('.cs-channel-group[aria-label="OTHER"]').text()).toContain('custom-room');
+    wrapper.unmount();
+  });
+
   it('opens an accessible, searchable public-only directory from the accessible compass control', async () => {
     // risk: tenant isolation; directory results must never expose organization servers
     invoke.mockImplementation((channel: string, arg?: unknown) => Promise.resolve(
