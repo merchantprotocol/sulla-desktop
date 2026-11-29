@@ -31,7 +31,7 @@ describe('ConversationDiscoveryController', () => {
     // risk: duplicate writes; a double click must not send two joins
     const fake = gateway();
     let finish!: () => void;
-    fake.join.mockImplementation((serverId: string) => new Promise(resolve => { finish = () => resolve({ ok: true, serverId }); }));
+    fake.join.mockImplementation((serverId: string) => new Promise<{ ok: true; serverId: string }>(resolve => { finish = () => resolve({ ok: true, serverId }); }));
     const controller = new ConversationDiscoveryController(fake);
     const first = controller.join('a');
     await expect(controller.join('a')).resolves.toBeNull();
@@ -66,7 +66,7 @@ describe('ConversationDiscoveryController', () => {
     // risk: data accuracy; a stale response must not replace a newer one
     const fake = gateway();
     let late!: (rows: unknown[]) => void;
-    fake.discover.mockImplementationOnce(() => new Promise(resolve => { late = resolve; })).mockRejectedValueOnce(new Error('offline'));
+    fake.discover.mockImplementationOnce(() => new Promise<unknown[]>(resolve => { late = resolve; })).mockRejectedValueOnce(new Error('offline'));
     const controller = new ConversationDiscoveryController(fake);
     const first = controller.load();
     await controller.load();
