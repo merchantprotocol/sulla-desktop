@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { DecisionRecord, DecisionRoute } from '@pkg/shared/decisions';
-import type { ToolQuestionMessage } from '../../models/Message';
+import type { Message, ToolQuestionMessage } from '../../models/Message';
 import { asMessageId } from '../../types/chat';
 import { TranscriptReporting } from './toolGroups';
 
@@ -124,5 +124,19 @@ describe('TranscriptReporting decision visibility', () => {
       expect(visible(question, passedUp, level)).toBe(true);
       expect(visible(question, humanAnswered, level)).toBe(true);
     }
+  });
+
+  it('keeps debug-only entries out of Detailed’s shared Standard projection', () => {
+    // risk: projection duplication — Detailed must not pull debug-only rows into the shared Standard entries.
+    const debugOnlyEntry: Message = {
+      id: asMessageId('debug-only-memory'),
+      kind: 'memory',
+      createdAt: 100,
+      action: 'saved',
+      memId: 'memory-1',
+      summary: 'Saved a debug-only memory.',
+    };
+
+    expect(reporting.standardEntries([debugOnlyEntry], 'debug')).toEqual([]);
   });
 });

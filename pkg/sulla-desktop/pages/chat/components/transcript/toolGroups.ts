@@ -64,7 +64,7 @@ export class TranscriptReporting {
     level: ReportingLevel,
     needsHumanDecision?: (item: AgentResultItem) => boolean,
     decisionRecords: readonly DecisionRecord[] = [],
-    visibilityLevel: ReportingLevel = level,
+    viewLevel: ReportingLevel = level,
   ): TranscriptEntry[] {
     const entries: TranscriptEntry[] = [];
     const seen = new Set<string>();
@@ -73,14 +73,19 @@ export class TranscriptReporting {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       for (const entry of this.project(message, level, needsHumanDecision)) {
-        if (this.isVisibleAtLevel(entry, visibilityLevel, decisionsById)) entries.push(entry);
+        if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById)) entries.push(entry);
       }
     }
     return entries;
   }
 
-  private isVisibleAtLevel(entry: TranscriptEntry, level: ReportingLevel, decisionsById: ReadonlyMap<string, DecisionRecord>): boolean {
-    if (level !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
+  private isVisibleAtLevel(
+    entry: TranscriptEntry,
+    level: ReportingLevel,
+    viewLevel: ReportingLevel,
+    decisionsById: ReadonlyMap<string, DecisionRecord>,
+  ): boolean {
+    if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
     // Brief excludes live and explicitly interim assistant segments; only the
     // turn-ending segment is marked final by the stream-completion sentinel.
     if (level === 'fatal' && entry.kind === 'card' &&
