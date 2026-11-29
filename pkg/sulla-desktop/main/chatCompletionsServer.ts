@@ -543,9 +543,9 @@ export class ChatCompletionsServer {
           deadlineMs = Math.max(1, executionDeadlineAt - Date.now());
           worker.deadlineAt = executionDeadlineAt;
           const deadline = AbortSignal.timeout(deadlineMs);
-          let verifiedThreadId: string;
+          let verifiedState: Awaited<ReturnType<ClerkToolSessionResolver['bindForwarded']>>;
           try {
-            verifiedThreadId = await this.clerkSessionResolver().bindForwarded(worker, toolName, req.headers['x-sulla-tool-session'], ctx,
+            verifiedState = await this.clerkSessionResolver().bindForwarded(worker, toolName, req.headers['x-sulla-tool-session'], ctx,
               AbortSignal.any([deadline, call.callerSignal]));
           } catch (error) {
             if (error instanceof Error && error.message.startsWith(`${ CLERK_CONTAINER_DENIAL }:`)) {
@@ -553,8 +553,7 @@ export class ChatCompletionsServer {
             }
             throw error;
           }
-          const graph = GraphRegistry.get(verifiedThreadId);
-          if (graph?.state) worker.setState?.(graph.state);
+          if (verifiedState) worker.setState?.(verifiedState);
           const result = await Promise.race([
             worker.call(args),
             new Promise<never>((_resolve, reject) => deadline.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),

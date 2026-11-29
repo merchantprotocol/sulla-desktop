@@ -1074,7 +1074,7 @@ describe('Clerk guarded egress', () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it('sets the forwarded Clerk worker state from its verified live graph before calling it', async() => {
+  it('uses the authenticated session state instead of a conflicting same-thread cached graph', async() => {
     const name = 'clerk_get_user';
     const threadId = 'verified-forwarded-thread';
     const binding = {
@@ -1082,6 +1082,7 @@ describe('Clerk guarded egress', () => {
       taskIndex: 0, threadId, deviceId: 'forwarded-device', workspacePath: '/fixture',
     };
     const state = { metadata: { agentId: binding.agentId, threadId, wsChannel: 'verified-channel', allowedToolNames: [name] } } as BaseThreadState;
+    const cachedGraphState = { metadata: { agentId: 'other-agent', threadId, wsChannel: 'other-channel', allowedToolNames: [name] } } as BaseThreadState;
     const host = getMCPServerHost();
     const originalPort = host['port'];
     host['port'] = 1;
@@ -1094,7 +1095,7 @@ describe('Clerk guarded egress', () => {
     });
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const graphLookup = vi.spyOn(GraphRegistry, 'get').mockImplementation((requestedThreadId) => requestedThreadId === threadId
-      ? { graph: {} as any, state }
+      ? { graph: {} as any, state: cachedGraphState }
       : null);
     const now = Math.floor(Date.now() / 1_000);
     const brokerContext = {
@@ -1137,10 +1138,13 @@ describe('Clerk guarded egress', () => {
         { deadlineMs: 10_000, clerkToolSession: session.id })).resolves.toMatchObject({ success: true,
         result: { success: true, result: 'fixture result' } });
 
-      expect(graphLookup).toHaveBeenCalledExactlyOnceWith(threadId);
+      expect(graphLookup).not.toHaveBeenCalled();
       expect(worker.setState).toHaveBeenCalledExactlyOnceWith(state);
       expect(stateAtCall).toBe(state);
-      expect(worker.bindClerkCaller).toHaveBeenCalledTimes(1);
+      expect(worker.bindClerkCaller).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        conversationId: threadId,
+        channel: 'verified-channel',
+      }));
       expect(localContext).toHaveBeenCalledWith(expect.objectContaining({ threadId }));
       expect(createWorker).toHaveBeenCalledExactlyOnceWith('clerk', 'get_user');
     } finally {
