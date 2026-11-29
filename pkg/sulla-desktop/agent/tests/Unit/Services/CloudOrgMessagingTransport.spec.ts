@@ -47,7 +47,7 @@ describe('CloudOrgMessagingTransport', () => {
   it('retries a network-failed post with the same message id and active org', async () => {
     // risk: duplicate side effect
     const hostMessageIds = new Set<string>();
-    const fetch = vi.fn<Fetch>(async (_url, init) => {
+    const fetch = vi.fn<Fetch>(async (_url: string | URL | Request, init?: RequestInit) => {
       const encoded = (JSON.parse(String(init?.body)) as { envelope: string }).envelope;
       const messageId = new EnvelopeCodec().decode(encoded).data.messageId;
       const duplicate = hostMessageIds.has(messageId);
