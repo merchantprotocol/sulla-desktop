@@ -15,7 +15,7 @@
       <span class="pa-av" aria-hidden="true">{{ copy.requesterInitials }}</span>
       <p><b>{{ copy.requesterId }}</b> asks to publish: {{ copy.reason }}</p>
     </div>
-    <p class="pa-does">{{ copy.doesLead }} <span>{{ copy.doesTail }}</span></p>
+    <p class="pa-does">{{ copy.doesBefore }}<b>{{ copy.toLabel }}</b>{{ copy.doesAfter }} <span>{{ copy.doesTail }}</span></p>
     <p v-if="blockedReason" class="pa-blocked" role="status">{{ blockedReason }}</p>
     <div class="pa-acts pa-main-acts">
       <button
@@ -84,12 +84,13 @@ async function openDecline(): Promise<void> {
 .pa-who { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; color: var(--approval-warn-ink, color-mix(in oklab, var(--text-warning) 70%, var(--text-primary))); }
 .pa-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--status-warning); flex: none; box-shadow: 0 0 0 3px color-mix(in oklab, var(--status-warning) 22%, transparent); }
 .pa-when { color: var(--text-secondary); font-variant-numeric: tabular-nums; text-align: right; }
-.pa-exp { color: var(--text-muted); }
+.pa-exp { color: var(--text-secondary); }
 .pa-from { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0 0; font-size: 13.5px; line-height: 20px; min-width: 0; }
 .pa-av { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; background: var(--bg-page); border: 1px solid var(--border-default); font: 600 10px/1 var(--font-sans, var(--font-body)); color: var(--text-secondary); flex: none; }
 .pa-from p { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
 .pa-from b { font: 500 12.5px var(--font-mono); }
 .pa-does { margin: 10px 0 0; font-size: 13.5px; line-height: 20px; color: var(--text-primary); max-width: 70ch; }
+.pa-does b { font-weight: 600; }
 .pa-does span { color: var(--text-secondary); }
 .pa-blocked { margin: 10px 0 0; font-size: 12.5px; line-height: 18px; color: var(--text-error); }
 .pa-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }

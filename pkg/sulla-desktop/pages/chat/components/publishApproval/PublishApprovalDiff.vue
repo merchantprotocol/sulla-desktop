@@ -31,7 +31,13 @@ function markLabel(mark: PublishDiffMark): string {
   return mark === '+' ? '+' : mark === '-' ? '−' : '';
 }
 
+// Prose formats stay plain, like the mockup; code gets the shared inline highlighter.
+const PLAIN = new Set(['md', 'markdown', 'mdx', 'txt', 'csv', 'tsv', 'html', 'htm']);
+const escaper = document.createElement('span');
+
 function lineHtml(text: string): string {
+  if (!text) return ' ';
+  if (PLAIN.has(props.language)) { escaper.textContent = text; return escaper.innerHTML; }
   return highlighter.highlight(text, props.language, 1).lines[0]?.html || ' ';
 }
 </script>

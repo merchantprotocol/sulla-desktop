@@ -15,8 +15,9 @@ export interface PublishApprovalCopy {
   requesterId: string;
   requesterInitials: string;
   reason: string;
-  /** "Makes v3.0 the version every agent uses…" lead and its quieter follow-up. */
-  doesLead: string;
+  /** "Makes <b>v3.0</b> the version every agent uses…": text around the bold version, then a quieter follow-up. */
+  doesBefore: string;
+  doesAfter: string;
   doesTail: string;
 }
 
@@ -41,16 +42,16 @@ export class PublishApprovalPresenter {
     const fromLabel = view.publishedVersionId ? view.publishedVersionLabel || 'published' : null;
     const requesterId = view.requestedBy?.id || view.requestedBy?.label || 'an agent';
     const reason = view.reason?.trim() || 'No reason was given.';
-    const doesLead = fromLabel
-      ? `Makes ${ toLabel } the version every agent uses, starting with their next run.`
-      : `Makes ${ toLabel } live, so any agent can use this ${ kindLabel.toLowerCase() } from its next run.`;
+    const doesAfter = fromLabel
+      ? ' the version every agent uses, starting with their next run.'
+      : ` live, so any agent can use this ${ kindLabel.toLowerCase() } from its next run.`;
     const doesTail = fromLabel
       ? `${ fromLabel } stays in the file history, so you can restore it from Files.`
       : `Until then only ${ requesterId } can see it.`;
     return {
       itemName, fileName, kindLabel, fromLabel, toLabel, requesterId,
       requesterInitials: requesterId.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?',
-      reason, doesLead, doesTail,
+      reason, doesBefore: 'Makes ', doesAfter, doesTail,
     };
   }
 

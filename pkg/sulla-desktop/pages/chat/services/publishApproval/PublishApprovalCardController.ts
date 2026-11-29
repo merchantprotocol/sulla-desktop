@@ -92,9 +92,7 @@ export class PublishApprovalCardController {
   }
 
   private failureMessage(action: PublishSettleAction, error: unknown): string {
-    const detail = error instanceof Error && error.message ? ` ${ error.message }` : '';
-    return action === 'approved'
-      ? `Not published. Your approval wasn't saved.${ detail }`
-      : `Not declined. Your answer wasn't saved.${ detail }`;
+    const detail = error instanceof Error && error.message ? error.message : 'Your answer wasn\'t saved. Please retry.';
+    return `${ action === 'approved' ? 'Not published.' : 'Not declined.' } ${ detail }`;
   }
 }
