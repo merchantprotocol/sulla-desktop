@@ -33,10 +33,8 @@ export class ClerkWorker extends BaseTool {
         channel:        metadata?.wsChannel ?? this.clerkCaller?.channel,
         toolName:       this.name,
         deadlineAt:     this.deadlineAt ?? this.clerkCaller?.deadlineAt,
+        // DecisionService delivers the approval's one chat card; this tool never emits its own.
         signal:         signals.length ? AbortSignal.any(signals) : undefined,
-        showApproval:   async(id, title) => this.sendChatMessage?.(title, 'tool_approval', {
-          toolApproval: { approvalId: id, toolName: this.name, reason: title, command: title },
-        }),
       });
       return { successBoolean: true, responseString: JSON.stringify(result ?? null), result };
     } catch (error) {

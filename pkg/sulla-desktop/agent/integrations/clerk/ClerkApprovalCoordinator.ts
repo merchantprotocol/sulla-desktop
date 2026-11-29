@@ -12,7 +12,6 @@ export interface ClerkApprovalBinding {
   conversationId: string;
   channel: string;
   title: string;
-  showApproval?: (id: string, title: string) => Promise<unknown>;
 }
 
 export type ClerkApprovalState = 'pending' | 'approved' | 'denied' | 'expired' | 'missing';
@@ -30,12 +29,12 @@ export class ClerkApprovalCoordinator {
     const existing = await this.find(operationId, binding);
     if (existing !== 'missing') return existing;
     if (!this.decisions.findApprovalForPayload) return 'missing';
-    const { record } = await this.decisions.request({
+    // DecisionService saves the row with its one chat card and delivers it.
+    await this.decisions.request({
       kind: 'approval', title: binding.title, conversationId: binding.conversationId,
       channel: binding.channel, toolName: 'clerk',
       payload: { clerkOperationId: operationId, callerIdentity: binding.identityHash, requestHash: binding.requestHash },
     }, this.ttlMs);
-    try { await binding.showApproval?.(record.id, binding.title) } catch { /* The durable Decide inbox remains available. */ }
     return 'pending';
   }
 

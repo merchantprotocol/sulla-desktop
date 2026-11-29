@@ -35,7 +35,6 @@ export interface ClerkCaller {
   deadlineAt?:     number;
   revalidate?:     () => Promise<ToolExecutionContext>;
   signal?:         AbortSignal;
-  showApproval?:   (id: string, title: string) => Promise<unknown>;
 }
 
 interface ClerkClientPorts {
@@ -334,7 +333,6 @@ export class ClerkClient {
       conversationId: caller.conversationId ?? context.thread_id ?? '',
       channel: caller.channel || 'sulla-desktop',
       title: '',
-      showApproval: caller.showApproval,
     };
     if (!binding.conversationId) throw new ClerkError(403, 'This Clerk action requires Desktop Decide approval in an active conversation. Nothing was sent.');
     if (input.operationId) {
