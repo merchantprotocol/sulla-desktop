@@ -8,6 +8,11 @@ export interface HumanWaitScope {
   whileWaitingOnHuman<T>(work: Promise<T>): Promise<T>;
 }
 
+/** Told when a call starts waiting on a human, so the transport can tell its caller. */
+export interface HumanWaitListener {
+  humanWaitStarted(): void;
+}
+
 export interface DeadlineTimers {
   set(callback: () => void, ms: number): unknown;
   clear(handle: unknown): void;
@@ -31,7 +36,12 @@ export class HumanWaitAwareDeadline implements HumanWaitScope {
   private timer: unknown;
   private humanWaits = 0;
 
-  constructor(budgetMs: number, private readonly clock: () => number = Date.now, private readonly timers: DeadlineTimers = SYSTEM_TIMERS) {
+  constructor(
+    budgetMs: number,
+    private readonly clock: () => number = Date.now,
+    private readonly timers: DeadlineTimers = SYSTEM_TIMERS,
+    private readonly listener?: HumanWaitListener,
+  ) {
     this.remainingMs = Math.max(0, budgetMs);
     this.arm();
   }
@@ -66,6 +76,7 @@ export class HumanWaitAwareDeadline implements HumanWaitScope {
     if (this.humanWaits++ > 0 || this.controller.signal.aborted) return;
     this.dispose();
     this.remainingMs = Math.max(0, this.remainingMs - (this.clock() - this.armedAt));
+    this.listener?.humanWaitStarted();
   }
 
   private resume(): void {

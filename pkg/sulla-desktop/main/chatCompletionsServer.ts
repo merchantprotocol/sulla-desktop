@@ -41,6 +41,7 @@ import { getCurrentUserId } from './sullaCloudAuth';
 import { getBackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
 import { RemovedObservationCommand } from './RemovedObservationCommand';
 import { HumanWaitAwareDeadline } from '@pkg/agent/services/HumanWaitAwareDeadline';
+import { DesktopExecutorResponse } from './DesktopExecutorResponse';
 
 const CHAT_COMPLETIONS_PORT = parseInt('3000', 10);
 /** Tried in order when another Mac app already listens on the chat API port. */
@@ -88,7 +89,10 @@ export function chatCompletionsPort(): Promise<number> {
 const API_TOKEN_FILE = 'chat-api-token.json';
 const WS_CHANNEL = 'tasker';
 
-function sendToolRejection(response: Response, result: AgentToolResult): boolean {
+/** Anything that replies Express-style: `status(code).json(body)`. */
+interface JsonStatusReply { status(code: number): { json(body: unknown): unknown } }
+
+function sendToolRejection(response: JsonStatusReply, result: AgentToolResult): boolean {
   const status = toolRequestRejectionStatus(result.errorCode);
   if (result.success || !status) return false;
   const message = result.error ?? (typeof result.result === 'string' ? result.result : 'Desktop tool rejected the request');
@@ -509,6 +513,8 @@ export class ChatCompletionsServer {
       let toolName = `${ category }/${ requested }`;
       let operationTypes: readonly string[] = [];
       let deadline: HumanWaitAwareDeadline | undefined;
+      // Tells the caller when the call starts waiting on a human, so its transport deadline does not cut the wait off.
+      const reply = new DesktopExecutorResponse(res);
       try {
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
         const worker = await toolRegistry.createToolForCategory(category, requested);
@@ -527,7 +533,7 @@ export class ChatCompletionsServer {
         }
         // The deadline covers the tool's own work. A human approval wait pauses it and
         // ends only on the decision, its expiry, or the caller going away.
-        deadline = new HumanWaitAwareDeadline(deadlineMs);
+        deadline = new HumanWaitAwareDeadline(deadlineMs, Date.now, undefined, reply);
         const callerGone = new AbortController();
         res.once('close', () => { if (!res.writableEnded) callerGone.abort() });
         worker.approvalSignal = AbortSignal.any([callerGone.signal, deadline.signal]);
@@ -537,16 +543,16 @@ export class ChatCompletionsServer {
           worker.call(args),
           new Promise<never>((_resolve, reject) => deadlineSignal.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
         ]);
-        if (sendToolRejection(res, result)) return;
-        return res.json({ success: true, result });
+        if (sendToolRejection(reply, result)) return;
+        return reply.send(200, { success: true, result });
       } catch (error) {
         if (error instanceof ToolInputValidationError) {
-          return res.status(400).json({ success: false, error: { code: 'invalid_tool_input', message: error.message } });
+          return reply.send(400, { success: false, error: { code: 'invalid_tool_input', message: error.message } });
         }
         const timedOut = error instanceof Error && /deadline exceeded/i.test(error.message);
         // One line per failed tool call, so routine tool errors can be told apart from platform outages.
         console.warn(`[DesktopExecutor] ${ toolName } failed after ${ Date.now() - startedAt } ms: ${ (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 300) }`);
-        return res.status(timedOut ? 504 : 500).json({
+        return reply.send(timedOut ? 504 : 500, {
           success: false,
           error: {
             code: timedOut ? 'deadline_exceeded' : 'desktop_execution_failed',
@@ -555,6 +561,7 @@ export class ChatCompletionsServer {
           },
         });
       } finally {
+        reply.stop();
         deadline?.dispose();
       }
     });

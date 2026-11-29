@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ToolExecutionContext } from './executionContext.js';
+import { HUMAN_WAIT_IDLE_LIMIT_MS, HumanWaitAwareRequestDeadline } from './humanWaitHeartbeat.js';
 import { ToolDeadlinePolicy } from './toolDeadlinePolicy.js';
 
 export interface ToolResult {
@@ -21,16 +22,29 @@ export function toolRequestRejectionStatus(code: string | undefined): 400 | 409 
   if (code === 'task_inactive') return 409;
 }
 
+export interface HttpDesktopExecutorOptions {
+  /** How long a call reported as waiting on a human may go without a heartbeat. */
+  humanWaitIdleLimitMs?: number;
+  fetchImpl?:            typeof fetch;
+}
+
 export class HttpDesktopExecutor implements DesktopExecutor {
   private readonly deadlinePolicy = new ToolDeadlinePolicy();
+  private readonly fetchImpl: typeof fetch;
+  private readonly humanWaitIdleLimitMs: number;
 
-  constructor(private readonly endpoint: string, private readonly bearerToken: string) {}
+  constructor(private readonly endpoint: string, private readonly bearerToken: string, options: HttpDesktopExecutorOptions = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.humanWaitIdleLimitMs = options.humanWaitIdleLimitMs ?? HUMAN_WAIT_IDLE_LIMIT_MS;
+  }
 
   async execute(ctx: ToolExecutionContext, category: string, tool: string, args: unknown, opts: { deadlineMs: number; operationTypes?: readonly string[] }): Promise<ToolResult> {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), opts.deadlineMs);
+    // The Desktop owns the tool's own deadline and pauses it while a human decides;
+    // once it reports that wait, this side only gives up when its heartbeat stops.
+    const deadline = new HumanWaitAwareRequestDeadline(opts.deadlineMs, this.humanWaitIdleLimitMs);
+    const startedAt = Date.now();
     try {
-      const response = await fetch(`${ this.endpoint.replace(/\/$/, '') }/internal/desktop-executor/${ encodeURIComponent(category) }/${ encodeURIComponent(tool) }`, {
+      const response = await this.fetchImpl(`${ this.endpoint.replace(/\/$/, '') }/internal/desktop-executor/${ encodeURIComponent(category) }/${ encodeURIComponent(tool) }`, {
         method:  'POST',
         headers: {
           'Content-Type':       'application/json',
@@ -38,23 +52,33 @@ export class HttpDesktopExecutor implements DesktopExecutor {
           'X-Sulla-Request-Id': ctx.request_id,
         },
         body:   JSON.stringify({ ctx, args, deadlineMs: opts.deadlineMs }),
-        signal: controller.signal,
+        signal: deadline.signal,
       });
-      const body = await response.json().catch(() => ({ success: false, error: { code: 'invalid_response', message: `Desktop executor returned HTTP ${ response.status }` } }));
+      deadline.headers(response.headers);
+      const text = await deadline.readBody(response);
+      let body: Partial<ToolResult>;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        body = { success: false, error: { code: 'invalid_response', message: `Desktop executor returned HTTP ${ response.status }` } };
+      }
       if (!response.ok && body?.success !== false) return { success: false, error: { code: 'desktop_unavailable', message: `Desktop executor returned HTTP ${ response.status }` } };
       return body as ToolResult;
     } catch (error) {
-      const timeoutHit = error instanceof Error && error.name === 'AbortError';
+      const timeoutHit = deadline.signal.aborted;
+      const silentDuringHumanWait = timeoutHit && deadline.humanWaitReported;
       return {
         success: false,
         error: {
           code: timeoutHit ? 'deadline_exceeded' : 'desktop_unavailable',
-          message: timeoutHit ? 'Desktop executor deadline exceeded' : `Desktop executor unavailable: ${ error instanceof Error ? error.message : String(error) }`,
-          ...(timeoutHit ? { details: this.deadlinePolicy.timeoutDetails(tool, opts.deadlineMs, opts.deadlineMs, opts.operationTypes) } : {}),
+          message: silentDuringHumanWait
+            ? 'Desktop executor stopped responding while the call waited on a human decision'
+            : timeoutHit ? 'Desktop executor deadline exceeded' : `Desktop executor unavailable: ${ error instanceof Error ? error.message : String(error) }`,
+          ...(timeoutHit ? { details: this.deadlinePolicy.timeoutDetails(tool, opts.deadlineMs, Date.now() - startedAt, opts.operationTypes) } : {}),
         },
       };
     } finally {
-      clearTimeout(timeout);
+      deadline.dispose();
     }
   }
 }
