@@ -55,7 +55,9 @@ export class ReturnedTaskSettlement {
 
     const threadId = task.threadId ?? '';
     const result = this.ports.resultFor(task, task.label || task.agentId || `task-${ taskIndex }`, threadId);
-    // Another settler (another process, or a runner that came back) recorded it first: it delivers, not us.
+    // Another settler (the live runner, the reconciler or a wake turn's end) recorded it first: it delivers, not us.
+    // The CAS is atomic only within the Desktop process (in-process per-job mutation queue; only Desktop main
+    // writes agent_jobs). It is not a cross-process guarantee.
     if (!await this.ports.recordTaskCompletionOnce(jobId, taskIndex, result)) return false;
     const settled = await this.ports.getJob(jobId);
     if (!settled) return true;
