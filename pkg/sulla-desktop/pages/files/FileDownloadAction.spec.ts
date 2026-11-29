@@ -59,6 +59,23 @@ describe('FileDownloadAction', () => {
     expect(action.state).toEqual({ busy: false, error: '' });
   });
 
+  // risk: data accuracy — the user must see the real reason (e.g. an ambiguous citation), not a generic message.
+  it('shows the failure reason when one is given and the generic message otherwise', async() => {
+    const invoke = vi.fn()
+      .mockRejectedValueOnce(new Error('Two Files entries match this citation; open it from Files instead.'))
+      .mockRejectedValueOnce(new Error('  '))
+      .mockRejectedValueOnce('not an error');
+    const action = new FileDownloadAction(invoke);
+
+    await action.download('report.md');
+    expect(action.state.error).toBe('Two Files entries match this citation; open it from Files instead.');
+    await action.download('report.md');
+    expect(action.state.error).toBe("Couldn't download report.md. Check your connection or that the file still exists.");
+    await action.download('report.md');
+    expect(action.state.error).toBe("Couldn't download report.md. Check your connection or that the file still exists.");
+    expect(action.state.busy).toBe(false);
+  });
+
   it('treats dismissal of the native dialog as cancellation, not failure', async() => {
     const ipc = { invoke: vi.fn().mockResolvedValue(false) };
     const action = FileDownloadAction.forIpc(ipc, () => 'file');

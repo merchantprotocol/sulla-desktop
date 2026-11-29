@@ -33,8 +33,11 @@ export class FileDownloadAction {
     this.state.error = '';
     try {
       await this.invoke(name, versionId); // false means the user cancelled the native dialog.
-    } catch {
-      this.state.error = `Couldn't download ${ name }. Check your connection or that the file still exists.`;
+    } catch (cause) {
+      // Keep actionable causes (e.g. an ambiguous citation) and fall back to generic text otherwise.
+      this.state.error = cause instanceof Error && cause.message.trim()
+        ? cause.message
+        : `Couldn't download ${ name }. Check your connection or that the file still exists.`;
     } finally {
       this.state.busy = false;
     }
