@@ -181,7 +181,7 @@ describe('InlineFileCard', () => {
     const document = decodeURIComponent(previewUrl.slice('data:text/html;charset=utf-8,'.length));
 
     expect(wrapper.find('.file-cap').exists()).toBe(true);
-    expect(wrapper.get('.file-cap button').exists()).toBe(true);
+    expect(wrapper.find('.file-cap button').exists()).toBe(true);
     expect(document.length).toBe(MAX_INLINE_HTML_SOURCE_CHARACTERS);
     expect(document).not.toContain('tail-marker');
     wrapper.unmount();
@@ -212,7 +212,7 @@ describe('InlineFileCard', () => {
     await wrapper.get('webview').trigger(eventName);
     expect(wrapper.get('[role="alert"]').text()).toContain(errorText);
     expect(wrapper.find('webview').exists()).toBe(false);
-    expect(wrapper.get('.preview-error button').exists()).toBe(true);
+    expect(wrapper.find('.preview-error button').exists()).toBe(true);
     await wrapper.get('.preview-error button').trigger('click');
 
     expect(wrapper.get('webview').element).not.toBe(firstGuest);
