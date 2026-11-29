@@ -251,7 +251,9 @@ export class ChannelTagExtractor implements Extractor {
         : '';
       const replyThreadId: string = parentThreadId || replyToThread;
       const ws = getWebSocketClientService();
-      void ws.send(targetChannel, { type: 'agent_inbox_message', data: { receiverChannel: targetChannel, targetThreadId: !targetId && parentThreadId ? parentThreadId : undefined, envelope: { from: senderId, kind: 'peer', body, senderChannel, senderThreadId: fromThreadId || undefined, senderJobId: senderJobId || undefined, senderLabel, targetId, replyToThreadId: !targetId && replyThreadId ? replyThreadId : undefined, ids: { messageId, threadId: fromThreadId || undefined, jobId: senderJobId || undefined } } } });
+      Promise.resolve(ws.send(targetChannel, { type: 'agent_inbox_message', data: { receiverChannel: targetChannel, targetThreadId: !targetId && parentThreadId ? parentThreadId : undefined, envelope: { from: senderId, kind: 'peer', body, senderChannel, senderThreadId: fromThreadId || undefined, senderJobId: senderJobId || undefined, senderLabel, targetId, replyToThreadId: !targetId && replyThreadId ? replyThreadId : undefined, ids: { messageId, threadId: fromThreadId || undefined, jobId: senderJobId || undefined } } } }))
+        .then(delivered => { if (delivered === false) console.warn(`[ChannelTagExtractor] message ${ messageId } to "${ targetChannel }" was not accepted by the message bus`); })
+        .catch(err => console.warn(`[ChannelTagExtractor] message ${ messageId } to "${ targetChannel }" failed to send:`, err));
       const action = /\b(?:interrupt|wake)\b/i.test(attrs) ? 'inbox (legacy modifier ignored)' : 'inbox';
       console.log(`[ChannelTagExtractor] routed → channel="${ targetChannel }" from="${ senderChannel }" action=${ action } fromThread=${ fromThreadId.slice(-8) } replyThread=${ replyThreadId.slice(-8) } chars=${ body.length }`);
     } catch (err) { console.warn('[ChannelTagExtractor] dispatch failed:', err); }

@@ -59,7 +59,7 @@ import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGu
 import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { onSteer, steerText } from '../utils/steerChannel';
 import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
-import { ChannelTagStreamFilter } from '../controllers/ChannelTagExtractor';
+import { ChannelTagExtractor } from '../controllers/ChannelTagExtractor';
 import type { StreamContext } from '../controllers/Extractor';
 import { resolveMemorySeedDir } from '../utils/sullaPaths';
 
@@ -93,29 +93,38 @@ const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
 
-/** Display-only channel filter for the direct Claude/Codex container stream. */
+/** The routing half of ChannelTagExtractor that a container stream needs. */
+export type AgentContainerChannelRouter = Pick<ChannelTagExtractor, 'processChunk' | 'flushStream'>;
+
+/**
+ * Channel handling for the direct Claude/Codex container stream. Completed
+ * `<channel:…>` blocks are routed through the same ChannelTagExtractor the
+ * in-process path uses, and replaced by its durable A2A marker: Standard and
+ * Brief hide it, Detailed shows the agent-message row. One router per run
+ * keeps delivery exactly-once across segments and the terminal flush.
+ */
 export class AgentContainerChannelTagStream {
-  private readonly filter: ChannelTagStreamFilter;
   private visibleText = '';
 
   constructor(
     private readonly context: StreamContext,
-    filter = new ChannelTagStreamFilter(() => ''),
-  ) {
-    this.filter = filter;
-  }
+    private readonly router: AgentContainerChannelRouter = new ChannelTagExtractor(),
+  ) {}
 
   append(text: string): void {
-    this.visibleText += this.filter.processChunk(text, this.context);
+    this.visibleText += this.router.processChunk(text, this.context);
   }
 
   currentText(): string { return this.visibleText; }
+
+  /** What the live bubble shows: protocol wrappers stripped, A2A markers kept. */
+  visibleContent(): string { return stripProtocolTagsStreaming(this.visibleText); }
 
   /** Close one visible bubble without releasing a candidate split over segments. */
   closeSegment(): void { this.visibleText = ''; }
 
   /** Flush only at the provider's terminal boundary; unfinished syntax stays literal. */
-  finish(): void { this.visibleText += this.filter.flush(); }
+  finish(): void { this.visibleText += this.router.flushStream(); }
 }
 /**
  * On a small guest the 4g limit is larger than the guest itself, so the guest
@@ -1991,7 +2000,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         state: run.state,
         threadId: String(run.state.metadata.threadId || ''),
         channel: String(run.state.metadata.wsChannel || 'sulla-desktop'),
-      });
+      }, new ChannelTagExtractor());
       let replyStreamId = crypto.randomUUID();
       let lastStreamFlush = 0;
       let settled = false;
@@ -2101,7 +2110,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         const now = Date.now();
         if (!force && now - lastStreamFlush < 50) return;
         lastStreamFlush = now;
-        const content = stripProtocolTagsStreaming(containerChannelStream.currentText());
+        const content = containerChannelStream.visibleContent();
         if (content.trim()) emitProvider(content, 'streaming').catch(() => {});
       };
       const closeStreamingSegment = () => {
