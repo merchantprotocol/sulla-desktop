@@ -228,8 +228,19 @@ describe('DecideAnswerPanelController for route-less and guarded rows', () => {
     panel.open(legacyQuestion);
     expect(panel.isOpen(legacyQuestion)).toBe(true);
 
-    panel.close();
+    panel.close(legacyQuestion);
     expect(panel.isOpen(legacyQuestion)).toBe(false);
+  });
+
+  it('does not collapse another open panel when a second row is opened', () => {
+    // risk: misclick on an approval — collapsing a panel above shifts the next row, so a double-click's second click could land on Approve.
+    const panel = controller(successfulIpc());
+
+    panel.open(legacyQuestion);
+    panel.open(legacyApproval);
+
+    expect(panel.isOpen(legacyQuestion)).toBe(true);
+    expect(panel.isOpen(legacyApproval)).toBe(true);
   });
 
   it('never sends an agent pass for a human-only approval; only approve/deny reach the human IPC', async() => {

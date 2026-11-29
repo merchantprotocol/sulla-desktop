@@ -12,7 +12,7 @@
   >
     <header class="decision-route-panel-heading">
       <h3>{{ panel.canAnswer(record) ? 'Respond to request' : 'Decision details' }}</h3>
-      <button type="button" @click="panel.close()">Close</button>
+      <button type="button" @click="panel.close(record)">Close</button>
     </header>
     <p v-if="panel.errorFor(record)" class="decision-route-error" role="alert">{{ panel.errorFor(record) }}</p>
     <p v-if="panel.confirmationFor(record)" role="status">{{ panel.confirmationFor(record) }}</p>

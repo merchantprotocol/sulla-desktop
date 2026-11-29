@@ -26,7 +26,8 @@ export class DecideAnswerPanelController {
   static readonly MAX_ANSWER_LENGTH = 10_000;
 
   readonly state = reactive({
-    openDecisionId: null as string | null,
+    /** Panels stay open independently so opening one never collapses another and shifts rows under the cursor. */
+    openDecisionIds: new Set<string>(),
     busyDecisionId: null as string | null,
     choices: new Map<string, Map<number, string[]>>(),
     notes: new Map<string, Map<number, string>>(),
@@ -42,16 +43,16 @@ export class DecideAnswerPanelController {
 
   get isBusy(): boolean { return this.state.busyDecisionId !== null }
 
-  isOpen(record: DecisionRecord): boolean { return this.state.openDecisionId === record.id }
+  isOpen(record: DecisionRecord): boolean { return this.state.openDecisionIds.has(record.id) }
 
   /** Row actions only ever open; repeated clicks keep the same panel open. */
   open(record: DecisionRecord): void {
-    this.state.openDecisionId = record.id;
+    this.state.openDecisionIds.add(record.id);
   }
 
   /** The panel's Close button is the only way to close it. */
-  close(): void {
-    this.state.openDecisionId = null;
+  close(record: DecisionRecord): void {
+    this.state.openDecisionIds.delete(record.id);
   }
 
   canAnswer(record: DecisionRecord): boolean {
