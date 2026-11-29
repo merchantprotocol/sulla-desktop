@@ -1904,14 +1904,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     metadata.toolStepProvider = stepProvider;
     const stepRunId = typeof turnTiming?.runId === 'string' ? turnTiming.runId
       : typeof metadata.runId === 'string' ? metadata.runId : require('node:crypto').randomUUID();
-    let toolStepRecorder = metadata.toolStepRecorder;
-    if (!(toolStepRecorder instanceof ToolStepRecorder && toolStepRecorder.runId === stepRunId && toolStepRecorder.provider === stepProvider)) {
-      toolStepRecorder = new ToolStepRecorder({
-        runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing: turnTiming,
-        signal: metadata.options?.abort?.signal,
-      });
-      metadata.toolStepRecorder = toolStepRecorder;
-    }
+    const toolStepRecorder = ToolStepRecorder.attachedTo(metadata, stepRunId, stepProvider) ?? new ToolStepRecorder({
+      runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing: turnTiming,
+      signal: metadata.options?.abort?.signal,
+    }).attachTo(metadata);
 
     // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
     const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),

@@ -57,6 +57,23 @@ export class ToolStepRecorder {
     else options.signal?.addEventListener('abort', this.onAbort, { once: true });
   }
 
+  /** The recorder attached to thread metadata for this run and provider, if any. */
+  static attachedTo(metadata: object, runId: string, provider: ToolStepProvider): ToolStepRecorder | null {
+    const recorder = (metadata as { toolStepRecorder?: unknown }).toolStepRecorder;
+    return recorder instanceof ToolStepRecorder && recorder.runId === runId && recorder.provider === provider ? recorder : null;
+  }
+
+  /**
+   * Attaches this recorder to thread metadata without making it part of the
+   * serializable state. Thread state is structured-cloned and JSON-checkpointed;
+   * the recorder holds functions (clock, abort handler) that cannot be cloned,
+   * so it is non-enumerable, like `__turnTiming`.
+   */
+  attachTo(metadata: object): this {
+    Object.defineProperty(metadata, 'toolStepRecorder', { value: this, configurable: true, enumerable: false, writable: true });
+    return this;
+  }
+
   get runId(): string { return this.options.runId }
   get provider(): ToolStepProvider { return this.options.provider }
 

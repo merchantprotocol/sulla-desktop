@@ -743,18 +743,13 @@ export class ToolExecutor {
       : typeof metadata.runId === 'string' ? metadata.runId : undefined;
     if (!runId) return null;
     const provider = this.toolStepProvider(state);
-    if (metadata.toolStepRecorder instanceof ToolStepRecorder &&
-      metadata.toolStepRecorder.runId === runId && metadata.toolStepRecorder.provider === provider) return metadata.toolStepRecorder;
-
-    const recorder = new ToolStepRecorder({
+    return ToolStepRecorder.attachedTo(metadata, runId, provider) ?? new ToolStepRecorder({
       runId,
       provider,
       clock: this.clock,
       timing,
       signal: metadata.options?.abort?.signal,
-    });
-    metadata.toolStepRecorder = recorder;
-    return recorder;
+    }).attachTo(metadata);
   }
 
   private toolStepProvider(state: BaseThreadState): ToolStepProvider {
