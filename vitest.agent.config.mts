@@ -84,6 +84,9 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationServerViewBuilder.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryController.spec.ts',
     'pkg/sulla-desktop/pages/conversations/conversations-no-demo-data.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationProjection.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/Conversations.events.spec.ts',
   ];
 }
 
