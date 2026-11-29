@@ -67,6 +67,13 @@ export class ConversationAgentRegistrar {
       if (localAgentId && displayName) uniqueAgents.set(localAgentId, { localAgentId, displayName });
     }
     const uniqueOrgIds = [...new Set(orgIds.map(orgId => orgId.trim()).filter(Boolean))];
+    const emptyInputs = [
+      uniqueOrgIds.length ? null : 'org memberships',
+      uniqueAgents.size ? null : 'routable agents',
+    ].filter((input): input is string => input !== null);
+    if (emptyInputs.length) {
+      this.logger.warn(`[ConversationAgentRegistrar] Registration skipped: empty ${ emptyInputs.join(' and ') } (orgs=${ uniqueOrgIds.length }, agents=${ uniqueAgents.size })`);
+    }
     const results: ConversationAgentRegistrarSyncPairResult[] = [];
     const failedPairs = new Set<string>();
     const unresolvedPairs = new Set<string>();
