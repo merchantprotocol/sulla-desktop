@@ -77,6 +77,7 @@ import { filesGuestBindsForAnchor } from '@pkg/backend/guestMountInfo';
 import { applyCurrentEgressPolicy, egressEnforced } from '@pkg/main/threat-proxy';
 import { RecoveredContainerLeaseAuthority } from './RecoveredContainerLeaseAuthority';
 import { ContainerSessionLeases, type SessionLeaseFiles } from './ContainerSessionLeases';
+import { ToolStepRecorder } from './ToolStepRecorder';
 import { deriveCapabilitySigningKey } from '@pkg/runtime/capabilityToken';
 import type { ContainerRuntimeDriver, ContainerSpec } from '@pkg/runtime/containerRuntime';
 import Logging from '@pkg/utils/logging';
@@ -2055,7 +2056,6 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           },
         }).catch(() => {});
       };
-      const { ToolStepRecorder } = require('./ToolStepRecorder') as typeof import('./ToolStepRecorder');
       const metadata = run.state.metadata as any;
       const timing = (run.state as any).__turnTiming ?? metadata.turnTiming;
       const providerName = String(run.provider ?? '').toLowerCase();
