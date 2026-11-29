@@ -1614,7 +1614,7 @@
         "long-file": 464,
         "mutable-state": 5
       },
-      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
     "pkg/sulla-desktop/main/agentsIpc.ts": {
       "rules": {
@@ -2304,7 +2304,7 @@
         "long-file": 969,
         "procedural-module": 6
       },
-      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing procedural module; convert to a Service/Repository class"
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/main/storageCleanup/StorageCleanupService.ts": {
       "rules": {
@@ -2312,7 +2312,7 @@
         "mutable-state": 1,
         "raw-sql": 6
       },
-      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): Frozen 2026-11-29 (L1 ratchet, PO-approved): Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
     },
     "pkg/sulla-desktop/main/sullaAccountsClient.ts": {
       "rules": {

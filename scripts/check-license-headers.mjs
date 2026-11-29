@@ -23,6 +23,18 @@ const THIRD_PARTY_NOTICE_ALLOWLIST = new Set([
   'LICENSES/Apache-2.0.txt',
   'NOTICE.md',
 ]);
+// Shipped Files migrations are hash-pinned: MigrationCatalog hashes each migration's raw SQL and
+// IsolatedRestoreService refuses a backup whose recorded hash differs, so adding a header to one of
+// these would break restore of every existing Files backup. Exactly these files, no glob; a new
+// migration still needs its header before it ships.
+const HASH_PINNED_SHIPPED_MIGRATIONS = new Set([
+  'services/sulla-files/migrations/064_fuse_directory_paging.sql',
+  'services/sulla-files/migrations/066_chunk_metadata_integrity.sql',
+  'services/sulla-files/migrations/070_cloud_sync_org_key_status.sql',
+  'services/sulla-files/migrations/071_fuse_change_journal.sql',
+  'services/sulla-files/migrations/072_fuse_journal_snapshot_cursor.sql',
+  'services/sulla-files/migrations/073_chunk_quarantine_audit.sql',
+]);
 const FAIR_CODE_PATTERN = new RegExp(['Sulla', 'Fair-Code'].join('[ -]'), 'i');
 const SPDX_PATTERN = /SPDX-License-Identifier:\s*([^\s*<>]+)/;
 
@@ -42,7 +54,7 @@ for (const file of tracked) {
   if (!THIRD_PARTY_NOTICE_ALLOWLIST.has(file) && FAIR_CODE_PATTERN.test(contents)) {
     errors.push(`${file}: mentions the removed non-GPL license`);
   }
-  if (!SOURCE_EXTENSIONS.has(extname(file).toLowerCase())) {
+  if (!SOURCE_EXTENSIONS.has(extname(file).toLowerCase()) || HASH_PINNED_SHIPPED_MIGRATIONS.has(file)) {
     continue;
   }
 
