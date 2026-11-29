@@ -51,6 +51,7 @@ export class ConversationServersController {
   private latestLoad = 0;
   private latestAgents = 0;
   private inboxOrgId = '';
+  private started = false;
   private inboxPeople: readonly ConversationNamedPerson[] = [];
 
   constructor(private readonly ipc: ConversationServersIpc, private readonly channelCreator: ConversationChannelCreator) {}
@@ -69,7 +70,9 @@ export class ConversationServersController {
   /** The inbox org and its people. A switch clears every server/channel/member value before the next render. */
   setInboxContext(orgId: string, people: readonly ConversationNamedPerson[]): void {
     this.inboxPeople = people;
-    if (orgId === this.inboxOrgId) return;
+    // The first call always loads: public servers fill the rail even before (or without) an organization.
+    if (this.started && orgId === this.inboxOrgId) return;
+    this.started = true;
     this.inboxOrgId = orgId;
     this.clearSelection();
     this.state.servers = [];

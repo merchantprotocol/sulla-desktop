@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { ConversationChannelPaneCopy } from './ConversationChannelPaneCopy';
-import type { ConversationScreenStore, PersonView, ThreadView } from './ConversationScreenStore';
+import type { ConversationScreenStore, ThreadView } from './ConversationScreenStore';
 import { ConversationDirectTimelineItems } from './ConversationTimelineItems';
 import type { ConversationChannelPaneProps } from './components/ConversationChannelPane.types';
 import type { ConversationSidebarIdentity } from './components/ConversationChannelSidebar.types';
@@ -72,7 +72,7 @@ export class ConversationDmViewBuilder {
         name,
         initials: person?.initials ?? this.initials(name),
         tone: person?.tone ?? '',
-        status: person ? this.statusLine(person) : null,
+        status: person?.status || null,
         metIn: store.org().name || null,
       },
       timeline: { items: this.timeline.build(store.bodyFor(thread.id)), welcome: null },
@@ -109,10 +109,6 @@ export class ConversationDmViewBuilder {
       avatarTone: person?.tone ?? '',
       ...(org ? { contextInitials: org.initials, contextName: org.name } : {}),
     };
-  }
-
-  private statusLine(person: PersonView): string {
-    return person.status ? `Direct message · ${ person.status }` : 'Direct message';
   }
 
   private initials(label: string): string {

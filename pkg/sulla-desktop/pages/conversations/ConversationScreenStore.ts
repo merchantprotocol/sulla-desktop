@@ -4,8 +4,6 @@
 
 import { reactive, shallowRef } from 'vue';
 
-export const CONV_STORE = Symbol('conversations-screen-store');
-
 /** One row in the org switcher, from the org conversations IPC. `gradient` is the org chip background. */
 export interface OrgView { id: string; name: string; initials: string; memberCount: number; gradient: string }
 /** The Sulla Cloud relay link behind the nav's status card. `unknown` hides the card (no status read yet). */

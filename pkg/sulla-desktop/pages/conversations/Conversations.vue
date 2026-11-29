@@ -5,10 +5,9 @@
 -->
 <!-- The one Conversations page: the approved shell (servers-and-channels.html) for DMs, servers, Discover and create. -->
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, provide, ref } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import SecretaryMode from '@pkg/pages/SecretaryMode.vue';
-import { CONV_STORE } from './ConversationScreenStore';
 import type { ConversationCloudStatus } from './ConversationInboxController';
 import { ConversationsDesktopDeps } from './ConversationsDesktopDeps';
 import { ConversationsPageController } from './ConversationsPageController';
@@ -33,7 +32,6 @@ const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
 const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
 const { store, inbox, servers, session, discovery, ui } = page;
 const { layout, rail, dmSidebar, people, dmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog } = page;
-provide(CONV_STORE, store);
 const secretaryOpen = ref(false);
 
 function openSecretary(start = false): void {

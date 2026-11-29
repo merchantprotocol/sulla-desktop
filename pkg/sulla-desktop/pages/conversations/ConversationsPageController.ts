@@ -2,11 +2,11 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { computed, reactive, shallowRef, watch } from 'vue';
+import { computed, reactive, shallowRef, watch, type ShallowRef } from 'vue';
 import type { ConversationChannelCreated, ConversationChannelCreateInput } from '../../shared/conversationChannelAdminContract';
 import { ConversationChannelComposer } from './ConversationChannelComposer';
 import { ConversationChannelPaneBuilder } from './ConversationChannelPaneBuilder';
-import { ConversationChannelSession } from './ConversationChannelSession';
+import { ConversationChannelSession, type ConversationChannelSessionState } from './ConversationChannelSession';
 import { ConversationDiscoveryController } from './ConversationDiscoveryController';
 import type { ConversationDiscoveryGateway } from './ConversationDiscoveryGateway';
 import { ConversationDmViewBuilder } from './ConversationDmViewBuilder';
@@ -53,7 +53,7 @@ export class ConversationsPageController {
     destination: 'home' as ConversationsDestination, section: 'dms' as ConversationDmSection, notifyMenuChannelId: '', serverSettingsOpen: false,
     membersOpen: true, dialog: null as 'server' | 'channel' | null, profile: null as { id: string; displayName: string } | null, dmDraftVersion: 0,
   });
-  readonly sessionState;
+  readonly sessionState: ShallowRef<ConversationChannelSessionState>;
   private readonly dmDrafts = new ConversationChannelComposer();
   private readonly serverViews = new ConversationServerViewBuilder();
   private readonly dmViews = new ConversationDmViewBuilder();
