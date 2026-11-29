@@ -2,17 +2,19 @@
 import { describe, expect, it } from 'vitest';
 
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
-const question: any = { kind: 'question', status: 'expired', attention: 'active', expiresAt: 1 };
+const question: any = { kind: 'question', status: 'pending', attention: 'active', expiresAt: 1, payload: { answerRoute: 'inbox' } };
 describe('For You attention lifetime', () => {
-  it('keeps a question active after its waiter deadline until answered or dismissed', () => {
+  it('keeps inbox questions active after their nominal deadline, but not expired finite questions', () => {
+    // risk: data accuracy — durable inbox questions never expire, while finite requests must not retain live answers after expiry.
     expect(DecisionAttention.active(question, 1000)).toBe(true); expect(DecisionAttention.label(question, 1000)).toBe('Needs your answer');
     for (const attention of ['dismissed', 'answered']) expect(DecisionAttention.active({ ...question, attention }, 1000)).toBe(false);
     expect(DecisionAttention.active({ ...question, status: 'answered' }, 1000)).toBe(false);
+    expect(DecisionAttention.active({ ...question, status: 'expired' }, 1000)).toBe(false);
   });
   it('never revives an expired approval and preserves ambiguous legacy questions as history', () => {
     expect(DecisionAttention.active({ ...question, kind: 'approval' }, 1000)).toBe(false);
-    expect(DecisionAttention.active({ ...question, attention: undefined }, 1000)).toBe(false);
-    expect(DecisionAttention.active({ ...question, status: 'pending', attention: undefined }, 1000)).toBe(true);
+    expect(DecisionAttention.active({ ...question, payload: undefined, attention: undefined }, 1000)).toBe(false);
+    expect(DecisionAttention.active({ ...question, payload: undefined, expiresAt: 2000, attention: undefined }, 1000)).toBe(true);
   });
   it('does not mark an agent-held ask actionable by the human, but keeps human-authority approval scopes available', () => {
     // risk: permissions — task and approval cards must not expose human actions while any-authority routing is held by an agent.
@@ -33,6 +35,7 @@ describe('For You attention lifetime', () => {
     const older: any = {
       ...question,
       id:             'old',
+      status:         'expired',
       title:          'Review scope',
       conversationId: 'chat',
       channel:        'sulla',

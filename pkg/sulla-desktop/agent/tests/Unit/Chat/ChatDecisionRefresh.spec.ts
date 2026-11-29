@@ -166,6 +166,36 @@ describe('ChatDecisions invalidation', () => {
     expect(store!.decisions.value).toEqual([child]);
   });
 
+  it('lets the chat submit an unanswered expired question through the late-answer route', async() => {
+    // risk: answerability — the submit guard must not block a question the main process can queue as a late answer.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const expiredQuestion: DecisionRecord = {
+      id: 'expired-chat-question', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Pick a path?', createdAt: 1, expiresAt: 9_999,
+      questions: [{ question: 'Pick a path?', options: [{ label: 'A' }] }],
+    };
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([expiredQuestion]);
+      if (channel === 'decisions:resolve') return Promise.resolve({ settled: true, late: true });
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    await expect(store.resolve(expiredQuestion, 'answered', [{ question: 'Pick a path?', selected: ['A'] }])).resolves.toBeUndefined();
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
+      id: expiredQuestion.id, conversationId: expiredQuestion.conversationId, action: 'answered',
+      answers: [{ question: 'Pick a path?', selected: ['A'] }],
+    });
+  });
+
   it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {
     vi.useFakeTimers();
     const history = Array.from({ length: 125 }, (_, index) => ({
@@ -309,5 +339,71 @@ describe('ChatDecisions invalidation', () => {
     expect(store.openCount.value).toBe(0);
     expect(store.actionError(expired.id)).toBeUndefined();
     expect(ipc.invoke.mock.calls.filter(([channel, input]) => channel === 'decisions:conversation' && input === 'chat-a')).toHaveLength(1);
+  });
+
+  it('pages history with the server active split, keeping an old expired attention-active question out of the cursor', async() => {
+    // risk: data accuracy — the server returns retained questions unpaginated; counting one as past moves the cursor and hasMore off the server's split.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000_000);
+    const oldQuestion = { id: 'weeks-old-question', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Old open question', createdAt: 1, expiresAt: 2 } as DecisionRecord;
+    const past = (count: number) => Array.from({ length: count }, (_, index) => ({
+      id: `past-${1_000 + index}`, conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'approved',
+      title: `Past ${index}`, createdAt: 1_000 + index, expiresAt: 5_000,
+    }) as DecisionRecord);
+    let page: DecisionRecord[] = [oldQuestion, ...past(100)];
+    const cursors: unknown[] = [];
+    ipc.invoke.mockImplementation((channel: string, _owner: string, before?: unknown) => {
+      if (channel === 'decisions:conversation') { cursors.push(before); return Promise.resolve(page) }
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+    expect(store.hasMore.value).toBe(true);
+    page = [];
+    await store.loadMore();
+    expect(cursors[1]).toEqual({ at: 1_000, id: 'past-1000' });
+
+    // 99 past rows plus the retained question is a short page: no more history exists on the server.
+    page = [oldQuestion, ...past(99)];
+    await store.refresh();
+    await flushPromises();
+    expect(store.hasMore.value).toBe(false);
+  });
+
+  it('dismisses an expired question that still accepts a late answer, and refuses to defer it', async() => {
+    // risk: answerability — the late-answer card tells the human to dismiss it; deferring an expired request is refused by the main process.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const expiredQuestion: DecisionRecord = {
+      id: 'expired-dismissable', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Pick a path?', createdAt: 1, expiresAt: 9_999,
+      questions: [{ question: 'Pick a path?', options: [{ label: 'A' }] }],
+    };
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([expiredQuestion]);
+      if (channel === 'decisions:dismiss') return Promise.resolve({ settled: true });
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    await expect(store.resolve(expiredQuestion, 'deferred')).rejects.toThrow('no longer available');
+    expect(ipc.invoke.mock.calls.some(([channel]) => channel === 'decisions:resolve')).toBe(false);
+
+    await expect(store.dismiss(expiredQuestion)).resolves.toBeUndefined();
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:dismiss', expiredQuestion.id, expiredQuestion.conversationId);
   });
 });
