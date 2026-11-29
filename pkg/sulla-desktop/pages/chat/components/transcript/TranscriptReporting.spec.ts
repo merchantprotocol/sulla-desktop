@@ -140,3 +140,46 @@ describe('TranscriptReporting decision visibility', () => {
     expect(reporting.standardEntries([debugOnlyEntry], 'debug')).toEqual([]);
   });
 });
+
+describe('TranscriptReporting sub-agent results', () => {
+  const user = { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Run the workers.' } satisfies Message;
+  // Shaped like the jobDelivery completion card: tagged brief, carrying the returned contracts.
+  const delivery = (items: Record<string, unknown>[]) => ({
+    id: asMessageId('result'), kind: 'proactive', createdAt: 300, headline: 'Background agents finished — 1/1 complete',
+    body: 'Task "Worker" is ready.', agentReporting: 'brief', result: { items },
+  }) as unknown as Message;
+  const item = (extra: Record<string, unknown> = {}) => ({
+    jobId: 'agent-job-1', taskIndex: 0, threadId: 'child', label: 'Worker', status: 'completed', endedAt: 300,
+    purpose: 'build', verdict: 'Done', tone: 'ok', outcome: 'The worker finished.', report: 'Full report', ...extra,
+  });
+  const resultItems = (messages: readonly Message[], level: 'fatal' | 'info' | 'debug', needsHuman = false) =>
+    reporting.standardEntries(messages, level, () => needsHuman)
+      .flatMap(entry => entry.kind === 'card' && entry.message.kind === 'proactive' ? [entry.message.result?.items.length ?? 0] : []);
+
+  it('shows a returned contract that needs nothing from the human in Detailed only', () => {
+    // risk: routine sub-agent results flood Brief and Standard with cards the human has nothing to do about.
+    const messages = [user, delivery([item()])];
+
+    expect(resultItems(messages, 'fatal')).toEqual([]);
+    expect(resultItems(messages, 'info')).toEqual([]);
+    expect(resultItems(messages, 'debug')).toEqual([1]);
+  });
+
+  it('shows a result that needs the human in Brief, Standard and Detailed', () => {
+    // risk: a child approval or question becomes unreachable outside Detailed.
+    const viaDecision = [user, delivery([item({ decisionIds: ['decision-1'] }), item({ taskIndex: 1, label: 'Other' })])];
+    for (const level of ['fatal', 'info'] as const) expect(resultItems(viaDecision, level)).toEqual([1]);
+    expect(resultItems(viaDecision, 'debug')).toEqual([2]);
+
+    const viaAttention = [user, delivery([item()])];
+    for (const level of ['fatal', 'info', 'debug'] as const) expect(resultItems(viaAttention, level, true)).toEqual([1]);
+  });
+
+  it('keeps a completion notice with no result object out of Brief and Standard', () => {
+    // risk: the plain jobDelivery notice, tagged brief, reappears as a result card outside Detailed.
+    const notice = { id: asMessageId('notice'), kind: 'proactive', createdAt: 300, agentReporting: 'brief',
+      headline: 'Background agents finished — 1/1 complete',
+      body: 'Task "Worker" is ready. Check `check_agent_jobs("agent-job-1")` for the full result.' } as unknown as Message;
+    for (const level of ['fatal', 'info'] as const) expect(resultItems([user, notice], level)).toEqual([]);
+  });
+});

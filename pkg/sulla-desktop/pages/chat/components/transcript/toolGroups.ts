@@ -12,6 +12,7 @@ import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
 import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
 import type { Message } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
+import { BriefReplySelector } from './BriefReplySelector';
 
 export type CardMessage = Exclude<Message, { kind: 'thinking' | 'tool' }>;
 type Classification = { label: string; level: ReportingLevel; essential?: true };
@@ -56,7 +57,10 @@ const toolLabels = new Map([
 ]);
 
 export class TranscriptReporting {
-  constructor(private readonly agentMessages = new A2aCardMarkup()) {}
+  constructor(
+    private readonly agentMessages = new A2aCardMarkup(),
+    private readonly briefReplySelector = new BriefReplySelector(),
+  ) {}
 
   /** Project one active thread, never reorder or change its retained messages. */
   entries(
@@ -65,15 +69,17 @@ export class TranscriptReporting {
     needsHumanDecision?: (item: AgentResultItem) => boolean,
     decisionRecords: readonly DecisionRecord[] = [],
     viewLevel: ReportingLevel = level,
+    runIsLive = false,
   ): TranscriptEntry[] {
     const entries: TranscriptEntry[] = [];
     const seen = new Set<string>();
     const decisionsById = new Map(decisionRecords.map(record => [record.id, record]));
+    const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages, runIsLive) : undefined;
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
-      for (const entry of this.project(message, level, needsHumanDecision)) {
-        if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById)) entries.push(entry);
+      for (const entry of this.project(message, level, needsHumanDecision, viewLevel)) {
+        if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById, legacyFinalReplyIds)) entries.push(entry);
       }
     }
     return entries;
@@ -84,13 +90,15 @@ export class TranscriptReporting {
     level: ReportingLevel,
     viewLevel: ReportingLevel,
     decisionsById: ReadonlyMap<string, DecisionRecord>,
+    legacyFinalReplyIds?: ReadonlySet<string>,
   ): boolean {
     if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
-    // Brief excludes live and explicitly interim assistant segments; only the
-    // turn-ending segment is marked final by the stream-completion sentinel.
-    if (level === 'fatal' && entry.kind === 'card' &&
-      (entry.message.kind === 'streaming' ||
-        (entry.message.kind === 'sulla' && entry.message.replyDisposition === 'interim'))) return false;
+    // Brief delegates only assistant reply bubbles to the selector; other
+    // actionable cards keep their existing level/essential rules.
+    if (level === 'fatal' && entry.kind === 'card' && legacyFinalReplyIds &&
+      this.briefReplySelector.isNormalReply(entry.message)) {
+      if (!this.briefReplySelector.isVisible(entry.message, legacyFinalReplyIds)) return false;
+    }
     return !!entry.essential || rank[entry.level] <= rank[level];
   }
 
@@ -109,8 +117,9 @@ export class TranscriptReporting {
     level: ReportingLevel,
     needsHumanDecision?: (item: AgentResultItem) => boolean,
     decisionRecords: readonly DecisionRecord[] = [],
+    runIsLive = false,
   ): TranscriptEntry[] {
-    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision, decisionRecords, level);
+    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision, decisionRecords, level, runIsLive);
   }
 
   /** Insert a paragraph gap before streamed text only when its nearest text
@@ -131,7 +140,12 @@ export class TranscriptReporting {
     return false;
   }
 
-  private *project(message: Message, level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): Iterable<TranscriptEntry> {
+  private *project(
+    message: Message,
+    level: ReportingLevel,
+    needsHumanDecision?: (item: AgentResultItem) => boolean,
+    viewLevel: ReportingLevel = level,
+  ): Iterable<TranscriptEntry> {
     const base = { id: message.id, sourceId: message.id, createdAt: message.createdAt };
     if (message.kind === 'thinking') {
       if (message.chatToolActivity) {
@@ -177,10 +191,12 @@ export class TranscriptReporting {
     if (message.kind === 'subagent' || message.kind === 'subagent_exchange') return;
     if (message.kind === 'proactive') {
       if (message.result) {
-        // Preserve a path to child approvals/questions, but never keep unrelated
-        // tasks from the same result batch in the Standard transcript.
+        // A result is a sub-agent's returned contract: Detailed shows the whole
+        // card. Brief and Standard keep only the items that need the human, so
+        // approvals/questions stay reachable without unrelated batch tasks.
         const items = message.result.items.filter(item => item.decisionIds?.length || needsHumanDecision?.(item));
-        if (items.length) yield { ...base, kind: 'card', label: 'Result', level: 'fatal',
+        if (viewLevel === 'debug') yield { ...base, kind: 'card', label: 'Result', level: items.length ? 'fatal' : 'info', message };
+        else if (items.length) yield { ...base, kind: 'card', label: 'Result', level: 'fatal',
           message: { ...message, result: { ...message.result, items } } };
         return;
       }

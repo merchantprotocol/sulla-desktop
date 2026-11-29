@@ -2025,15 +2025,21 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
         const reportedModel = this.recordedReplyAttribution(state, reply?.metadata.model).model;
         const agentReporting = reply ? this.replyReporting(reply.content) : undefined;
+        const completedReplySegment = streamingOpen ? replySegment : Math.max(0, replySegment - 1);
         // Always send the final metadata for a streamed provider call, even
         // when its last segment was already closed at a message/tool boundary.
-        // MessageDispatcher applies intent only to the last same-ID bubble and
-        // propagates model attribution/completion across every segment.
+        // Address the last emitted segment explicitly; replySegment advances
+        // after a segment closes, so the current index may not exist yet.
         // Only a successful terminal response is the final answer; text left
-        // open by a Stop or provider failure stays visible as interim.
+        // open by a Stop or provider failure stays visible as interim. Text
+        // beside tool calls is narration, unless it carries DONE/BLOCKED:
+        // native API providers return that outcome with ask_user_question or
+        // return_result in the same call, and it always ends the graph.
+        const endsTurn = !!reply && (!reply.metadata.tool_calls?.length || agentReporting === 'brief');
         if ((reply && streamingWsSent) || streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment, replyDisposition: reply ? 'final' : 'interim', reportedModel, agentReporting,
+            replyStreamId, replySegment: completedReplySegment,
+            replyDisposition: endsTurn ? 'final' : 'interim', reportedModel, agentReporting,
           });
           streamingOpen = false;
         }

@@ -54,7 +54,7 @@ class ReportingFixture {
   }
 
   entries(level: ReportingLevel) {
-    return this.reporting.entries(this.chat.messages.value, level);
+    return this.reporting.entries(this.chat.messages.value, level, undefined, [], level, this.ctx.graphRunning.value);
   }
 
   mount(level: ReportingLevel) {
@@ -246,8 +246,8 @@ it('ignores an old page if the active thread changes while loading', async() => 
 });
 
 
-// risk: adjacent but unrelated replies can disappear if attribution relies
-// on message proximity alone, or the first follow-up can duplicate on replay.
+// risk: decision-driven legacy runs have no intervening user message; preserve the last normal
+// reply on both sides of the persisted decision trigger without duplicating the follow-up on reload.
 it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and after a dated reload', (answer) => {
   const clock = vi.spyOn(Date, 'now');
   onTestFinished(() => clock.mockRestore());
@@ -268,14 +268,14 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
   live.emit('assistant_message', { kind: 'streaming_complete', decisionFollowUpId: 'question-1', replyStreamId: 'reply-decision' });
   live.emit('assistant_message', { kind: 'text', content: 'Decision follow-up', decisionFollowUpId: 'question-1' });
   live.emit('assistant_message', { kind: 'text', content: 'Separate neighboring reply' });
-  live.ctx.graphRunning.value = false;
   live.emit('assistant_message', { kind: 'text', content: 'Later ordinary reply' });
+  live.ctx.graphRunning.value = false;
 
   const texts = (fx: ReportingFixture, level: ReportingLevel) => fx.entries(level).flatMap(row =>
     row.kind === 'card' && (row.message.kind === 'sulla' || row.message.kind === 'streaming') ? [row.message.text] : []);
-  const brief = ['Earlier unrelated reply, updated', 'Separate neighboring reply', 'Later ordinary reply'];
+  const brief = ['Earlier unrelated reply, updated', 'Later ordinary reply'];
   expect(texts(live, 'fatal')).toEqual(brief);
-  expect(texts(live, 'info')).toEqual([brief[0], 'Decision follow-up', ...brief.slice(1)]);
+  expect(texts(live, 'info')).toEqual(['Earlier unrelated reply, updated', 'Decision follow-up', 'Separate neighboring reply', 'Later ordinary reply']);
   expect(live.entries('fatal').find(row => row.id === question.id)).toMatchObject({
     message: { status: 'answered', answers: [{ question: 'Proceed?', selected: [answer] }] },
   });
@@ -285,6 +285,7 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
   const separate = new ReportingFixture(new ChatController());
   separate.chat.thread.value = { ...separate.chat.thread.value, id: asThreadId('separate-chat') };
   separate.emit('assistant_message', { kind: 'text', content: 'Decision follow-up' });
+  separate.ctx.graphRunning.value = false;
   expect(texts(separate, 'fatal')).toEqual(['Decision follow-up']);
   expect(texts(reopened, 'fatal')).toEqual(brief);
   expect(texts(reopened, 'debug')).toEqual(texts(live, 'info'));
@@ -298,11 +299,11 @@ it('keeps decision-turn streams separate and honors explicit deliverable intent,
   live.emit('assistant_message', { kind: 'streaming', content: 'Same prefix in decision follow-up', decisionFollowUpId: 'claimed-question' });
   const rows = live.entries('info').filter(row => row.kind === 'card');
   expect(rows.map(row => row.label)).toEqual(['Reply', 'Follow-up']);
-  expect(live.entries('fatal').map(row => row.id)).toEqual([rows[0].id]);
+  expect(live.entries('fatal')).toEqual([]);
   live.emit('assistant_message', { kind: 'streaming', content: 'Same prefix in decision follow-up <html><body>Report</body></html>', decisionFollowUpId: 'claimed-question' });
-  expect(live.entries('fatal').map(row => row.id)).toEqual([rows[0].id]);
+  expect(live.entries('fatal')).toEqual([]);
   live.emit('assistant_message', { kind: 'text', content: 'Report ready', decisionFollowUpId: 'claimed-question', agentReporting: 'brief' });
-  expect(live.entries('fatal').map(row => row.id)).toEqual([rows[0].id, live.chat.messages.value.at(-1)?.id]);
+  expect(live.entries('fatal').map(row => row.id)).toEqual([live.chat.messages.value.at(-1)?.id]);
 });
 
 // risk: an older decision-linked deliverable disappears at Brief, or prose overrides recorded intent.
@@ -354,7 +355,7 @@ it('keeps recorded reply attribution and its actions together across levels and 
   });
   live.emit('assistant_message', { kind: 'streaming_complete', replyStreamId: 'run-b', reportedModel: 'wrong-model' });
   expect(live.chat.messages.value.at(-1)?.kind).toBe('streaming');
-  live.emit('assistant_message', { kind: 'streaming_complete', replyStreamId: 'run-a', reportedModel: 'reported-model' });
+  live.emit('assistant_message', { kind: 'streaming_complete', replyStreamId: 'run-a', reportedModel: 'reported-model', agentReporting: 'brief' });
   live.emit('assistant_message', {
     kind: 'text', content: 'Decision follow-up', decisionFollowUpId: 'decision-1',
     replyAttribution: { agent: 'Approvals Agent', model: 'follow-up-model' },
@@ -500,11 +501,12 @@ it('keeps producer-classified narration and deliverables apart across streaming 
   live.emit('assistant_message', { kind: 'proactive', headline: 'Progress', body: 'Routine update', agentReporting: 'standard' });
 
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(JSON.stringify(live.chat.serialize())) }));
-  const briefs = live.chat.messages.value.filter(message => message.agentReporting === 'brief' || !message.agentReporting).map(message => message.id);
-  expect(briefs).toHaveLength(3);
+  const finalReply = live.chat.messages.value.find(message => message.kind === 'sulla' && message.text === 'Opening it now')!;
+  const actionNeeded = live.chat.messages.value.find(message => message.kind === 'proactive' && message.headline === 'Action needed')!;
+  const briefs = [finalReply.id, actionNeeded.id];
   expect(reopened.entries('fatal').map(row => row.id)).toEqual(briefs);
   expect(reopened.entries('info').map(row => row.id)).toEqual(live.chat.messages.value.map(message => message.id));
-  expect(reopened.entries('fatal')[1]).toMatchObject({ message: {
+  expect(reopened.entries('fatal')[0]).toMatchObject({ message: {
     text: 'Opening it now', agentReporting: 'brief', replyAttribution: { model: 'actual-model' },
   } });
   expect(reopened.chat.messages.value.filter(message =>
@@ -548,7 +550,7 @@ it.each(['user', 'tool_approval', 'tool_question'] as const)('keeps same-ID segm
   expect(segments.every(message => (message as any)._completed)).toBe(true);
   expect(segments.map(message => message.replyAttribution?.model)).toEqual(['selected-fixture-model', 'selected-fixture-model']);
   expect(live.entries('fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
-    .map(entry => entry.message.text)).toEqual([first, last]);
+    .map(entry => entry.message.text)).toEqual(boundary === 'user' ? [first, last] : [last]);
 });
 
 // risk: a hidden operation leaks across threads or exposes private arguments/results;
