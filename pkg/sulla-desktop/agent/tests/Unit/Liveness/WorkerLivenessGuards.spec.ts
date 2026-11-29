@@ -1,0 +1,246 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/**
+ * Jonathon's rule: long tool calls and human-approval waits never get a worker
+ * killed, stalled out, retried or marked dead. After #3042 removed the
+ * silence-based dead-run watcher, the job-level path that can still end a
+ * worker's task is the AgentLivenessReconciler lost sweep, fed by the same
+ * RunActivity / RunToolTracker telemetry that BaseNode and ToolExecutor write
+ * through TurnToolActivity. The CLI path ends a run through RunLivenessClock
+ * and CliStallRecoveryPolicy. These specs drive those real classes on an
+ * injected clock.
+ *
+ * Every reconciler probe here reports "no live graph and no container": the
+ * worst case, where only activity telemetry and the liveness policy protect a
+ * task. Each guard has a control assertion showing the same harness does mark
+ * genuinely silent work lost, so a guard cannot pass on a broken harness.
+ */
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
+
+import { AgentLivenessReconciler } from '../../../app/Services/AgentLivenessReconciler';
+import { AgentStateService, type AgentStateStore } from '../../../app/Services/AgentStateService';
+import { AgentTaskActivityProjector } from '../../../app/Services/AgentTaskActivityProjector';
+import { ClaudeToolEventTracker } from '../../../languagemodels/claudeToolEvents';
+import { CliStallRecoveryPolicy } from '../../../languagemodels/CliStallRecoveryPolicy';
+import { RunActivityTracker } from '../../../services/RunActivity';
+import { LONG_TOOL_CEILING_MS, RunLivenessClock } from '../../../services/RunLivenessClock';
+import { RunToolTracker } from '../../../services/RunToolTracker';
+import { TurnToolActivity } from '../../../services/TurnToolActivity';
+import type { AgentJob, AgentJobTask } from '../../../tools/agents/jobRegistry';
+
+const MINUTE = 60_000;
+
+/** Durable job rows in memory; the CAS accepts every write, so only liveness rules decide. */
+class InMemoryJobStore implements AgentStateStore {
+  readonly durable = new Map<string, AgentJob>();
+  constructor(jobs: AgentJob[]) { for (const job of jobs) this.durable.set(job.jobId, structuredClone(job)) }
+  async allJobs(): Promise<AgentJob[]> { return [...this.durable.values()].map(job => structuredClone(job)) }
+  async job(jobId: string): Promise<AgentJob | undefined> { const job = this.durable.get(jobId); return job ? structuredClone(job) : undefined }
+  async jobsForList(): Promise<AgentJob[]> { return this.allJobs() }
+  async insertJob(job: AgentJob): Promise<void> { this.durable.set(job.jobId, structuredClone(job)) }
+  async replaceState(job: AgentJob): Promise<void> { this.durable.set(job.jobId, structuredClone(job)) }
+  async cascadeJobs(jobId: string): Promise<AgentJob[]> { const job = this.durable.get(jobId); return job ? [structuredClone(job)] : [] }
+  async replaceStateIfActivityUnchanged(job: AgentJob): Promise<boolean> { this.durable.set(job.jobId, structuredClone(job)); return true }
+}
+
+/** One worker fleet on a controllable clock, wired the way main/agentsIpc.ts wires the lost sweep. */
+class WorkerFleet {
+  now = 0;
+  readonly tools = new RunToolTracker(() => this.now);
+  readonly activity = new RunActivityTracker({ acquire: () => {}, release: () => {} }, this.tools, () => this.now);
+  readonly store: InMemoryJobStore;
+  private readonly reconciler: AgentLivenessReconciler;
+
+  constructor(jobs: AgentJob[], sweep: { quietAfterMs: number; lostAfterMs: number }) {
+    this.store = new InMemoryJobStore(jobs);
+    const states = new AgentStateService(this.store, { jobs: new Map() }, () => this.now);
+    const projector = new AgentTaskActivityProjector(this.activity, () => this.now);
+    this.reconciler = new AgentLivenessReconciler(states, { graph: () => false, container: async() => false, lastCheckin: async() => null },
+      projector, () => this.now, sweep);
+  }
+
+  /** Metadata a task's graph carries: its job key, then its own task key. */
+  static taskMetadata(jobId: string, taskIndex: number): { activityKeys: string[] } {
+    return { activityKeys: [jobId, `${ jobId }#${ taskIndex }`] };
+  }
+
+  /** A provider/in-process turn for one task, using the same tracker BaseNode and ToolExecutor use. */
+  turn(metadata: { activityKeys: string[] }): TurnToolActivity {
+    return new TurnToolActivity(metadata, this.tools, this.activity);
+  }
+
+  at(ms: number): this { this.now = ms; return this }
+
+  async sweep(): Promise<number> { return this.reconciler.reconcile() }
+
+  status(jobId: string, taskIndex = 0): string | undefined { return this.store.durable.get(jobId)?.tasks[taskIndex]?.status }
+}
+
+const task = (overrides: Partial<AgentJobTask> = {}): AgentJobTask => ({
+  agentId: 'worker', label: 'Worker', prompt: 'work', status: 'running', startedAt: 0, ...overrides,
+});
+const job = (jobId: string, tasks: AgentJobTask[]): AgentJob => ({
+  jobId, status: 'running', createdAt: 0, finishedAt: null, taskCount: tasks.length, results: [], tasks, visibility: 'hidden',
+});
+/** Stricter than production (2 h): only live activity can keep a task off the lost list. */
+const STRICT_SWEEP = { quietAfterMs: 5 * MINUTE, lostAfterMs: 30 * MINUTE };
+
+describe('worker liveness guards after the dead-run watcher removal', () => {
+  it('C1: does not end a fresh spawn with no check-in when the sweep is configured for one minute', async() => {
+    // risk: orchestration liveness — a fresh worker is reaped before its first progress report
+    const fleet = new WorkerFleet([job('fresh', [task()])], { quietAfterMs: 30_000, lostAfterMs: MINUTE });
+    for (const minute of [1, 2, 9]) {
+      expect(await fleet.at(minute * MINUTE).sweep()).toBe(0);
+      expect(fleet.status('fresh')).toBe('running');
+    }
+    // Control: past the ten-minute new-job grace, a task with no activity at all is lost.
+    expect(await fleet.at(11 * MINUTE).sweep()).toBe(1);
+    expect(fleet.status('fresh')).toBe('error');
+  });
+
+  it('C2: keeps a streaming worker with no check-in alive past ten minutes', async() => {
+    // risk: orchestration liveness — a live worker streaming tokens was stopped at ~600 s for "no activity"
+    const fleet = new WorkerFleet([job('streaming', [task()])], { quietAfterMs: 30_000, lostAfterMs: MINUTE });
+    const metadata = WorkerFleet.taskMetadata('streaming', 0);
+    fleet.activity.begin('streaming#0');
+    for (let half = 1; half <= 30; half++) {
+      fleet.at(half * 30_000).activity.touch(metadata); // model tokens and thinking, as BaseNode reports them
+      expect(await fleet.sweep()).toBe(0);
+    }
+    expect(fleet.status('streaming')).toBe('running');
+    // Control: the stream stops at 15 minutes. Silence, not age, ends it: the sweep's
+    // silence floor is the ten-minute new-job grace, so it is lost ten minutes later.
+    expect(await fleet.at(24 * MINUTE).sweep()).toBe(0);
+    expect(await fleet.at(25 * MINUTE).sweep()).toBe(1);
+  });
+
+  it('C3: counts a long-running tool call as activity while it emits nothing', async() => {
+    // risk: orchestration liveness — a worker inside a 45-minute shell command looks silent and is reaped
+    const fleet = new WorkerFleet([job('tool', [task()])], STRICT_SWEEP);
+    const turn = fleet.turn(WorkerFleet.taskMetadata('tool', 0));
+    turn.started('exec-1', 'exec');
+    for (const minute of [15, 31, 45]) expect(await fleet.at(minute * MINUTE).sweep()).toBe(0);
+    expect(fleet.status('tool')).toBe('running');
+    expect(fleet.activity.toolInFlight('tool#0')).toMatchObject({ name: 'exec' });
+    turn.finished('exec-1');
+    // Control: once the call ends, 30 minutes of silence is lost.
+    expect(await fleet.at(45 * MINUTE + STRICT_SWEEP.lostAfterMs).sweep()).toBe(1);
+  });
+
+  it('C4: keeps a job alive that sends no chat or check-in but keeps making provider tool calls', async() => {
+    // risk: orchestration liveness — busy workers were reaped because tool calls never touched the job clock
+    const fleet = new WorkerFleet([job('tools-only', [task()])], STRICT_SWEEP);
+    const turn = fleet.turn(WorkerFleet.taskMetadata('tools-only', 0));
+    let at = 0;
+    for (let call = 0; call < 4; call++) {
+      at += 5 * MINUTE;
+      fleet.at(at);
+      turn.started(`item_${ call }`, 'command_execution');
+      // A 40-minute build prints nothing; no chat, no check-in meanwhile. The sweep
+      // runs 35 minutes in, past the 30-minute window measured from the call's start.
+      expect(await fleet.at(at + 35 * MINUTE).sweep()).toBe(0);
+      at += 40 * MINUTE;
+      fleet.at(at);
+      turn.finished(`item_${ call }`);
+    }
+    expect(fleet.status('tools-only')).toBe('running');
+  });
+
+  it('C5: a parallel task or child agent finishing its own item_3 never frees another task\'s item_3', async() => {
+    // risk: orchestration liveness — Codex item ids repeat per process, so one task's item_3 cleared another's 90-minute build
+    const fleet = new WorkerFleet([job('parallel', [task(), task()])], STRICT_SWEEP);
+    const builder = fleet.turn(WorkerFleet.taskMetadata('parallel', 1));
+    builder.started('item_3', 'yarn build');
+    const sibling = fleet.turn(WorkerFleet.taskMetadata('parallel', 0));
+    // A child agent launched by the builder inherits its keys, as RunActivity.inherit does.
+    const child = fleet.turn({ activityKeys: fleet.activity.inherit(WorkerFleet.taskMetadata('parallel', 1), 'child', 'child#0') });
+    fleet.at(MINUTE);
+    sibling.started('item_3', 'command_execution');
+    child.started('item_3', 'command_execution');
+    fleet.at(2 * MINUTE);
+    sibling.finished('item_3');
+    child.finished('item_3');
+    sibling.close();
+    child.close();
+    expect(fleet.activity.toolInFlight('parallel#1')).toMatchObject({ name: 'yarn build' });
+    // Control inside the same sweep: the sibling, quiet for 78 minutes after its short call, is lost.
+    expect(await fleet.at(80 * MINUTE).sweep()).toBe(1);
+    expect(fleet.status('parallel', 0)).toBe('error');
+    expect(fleet.status('parallel', 1)).toBe('running');
+  });
+
+  it('C6: keeps a worker whose single provider tool runs for 90 minutes working, not lost', async() => {
+    // risk: orchestration liveness — a long build is reaped as a dead agent instead of a running tool
+    const fleet = new WorkerFleet([job('long-tool', [task()])], STRICT_SWEEP);
+    fleet.turn(WorkerFleet.taskMetadata('long-tool', 0)).started('build-1', 'yarn build');
+    expect(await fleet.at(90 * MINUTE).sweep()).toBe(0);
+    expect(fleet.status('long-tool')).toBe('running');
+    // Control: the tool hold ends at the ceiling; a tool silent well past it no longer protects the task.
+    expect(await fleet.at(LONG_TOOL_CEILING_MS + STRICT_SWEEP.lostAfterMs + MINUTE).sweep()).toBe(1);
+  });
+
+  it('C6: a Claude Code run in one 90-minute Bash call is alive, and past the ceiling is reported hung and never retried', () => {
+    // risk: orchestration liveness — the Claude watchdog kills or replays a run blocked on a long build
+    // Wired as ClaudeCodeService wires its watchdog: 15-minute silence limit, the shared tool ceiling,
+    // and tool starts/results relayed from ClaudeToolEventTracker.
+    let now = 0;
+    const liveness = new RunLivenessClock(15 * MINUTE, LONG_TOOL_CEILING_MS, () => now);
+    const tools = new ClaudeToolEventTracker({
+      onToolStarted: event => { liveness.toolStarted(event.toolUseId, event.toolName) },
+      onToolEvent:   event => { liveness.toolFinished(event.toolUseId) },
+    }, () => now);
+    liveness.start();
+    tools.noteStart('toolu_build', 'Bash');
+    now = 90 * MINUTE;
+    expect(liveness.verdict()).toEqual({ kind: 'alive' });
+    now = LONG_TOOL_CEILING_MS + MINUTE;
+    const verdict = liveness.verdict();
+    expect(verdict).toMatchObject({ kind: 'tool_hung', tool: { name: 'Bash' } });
+    expect(liveness.describeHungTool()).toBe('tool still running for 121m: Bash');
+    // The once-only stall retry never replays a turn with an unresolved tool.
+    expect(new CliStallRecoveryPolicy().createFault(liveness.describeHungTool(), liveness.toolsInFlight, true))
+      .toMatchObject({ kind: 'stall', retrySafe: false, unsafeToFallback: true });
+  });
+
+  it('C7: keeps a worker waiting on the human\'s approval alive past the tool ceiling', async() => {
+    // risk: orchestration liveness — an agent waiting on Jonathon's approval is reaped as a hung tool or dead agent
+    const fleet = new WorkerFleet([job('approval', [task()])], STRICT_SWEEP);
+    const turn = fleet.turn(WorkerFleet.taskMetadata('approval', 0));
+    turn.started('approve-1', 'ask_user_question');
+    expect(await fleet.at(LONG_TOOL_CEILING_MS + 60 * MINUTE).sweep()).toBe(0);
+    expect(fleet.status('approval')).toBe('running');
+    turn.finished('approve-1');
+    expect(fleet.activity.toolInFlight('approval#0')).toBeUndefined();
+  });
+
+  it('C7: a Claude Code run waiting on a Sulla approval tool past the ceiling is neither killed nor retried', () => {
+    // risk: orchestration liveness — the CLI watchdog kills a run while the human decides
+    let now = 0;
+    const liveness = new RunLivenessClock(15 * MINUTE, LONG_TOOL_CEILING_MS, () => now);
+    liveness.start();
+    liveness.toolStarted('toolu_ask', 'mcp__sulla-native__ask_user_question');
+    now = LONG_TOOL_CEILING_MS + 60 * MINUTE;
+    expect(liveness.verdict()).toEqual({ kind: 'alive' });
+    // Control: after the answer arrives, the normal silence limit applies again.
+    liveness.toolFinished('toolu_ask');
+    now += 15 * MINUTE;
+    expect(liveness.verdict()).toMatchObject({ kind: 'silent' });
+  });
+
+  it('C7: does not mark lost a task that returned BLOCKED and waits on the human\'s decision', async() => {
+    // risk: orchestration liveness — a worker waiting on a decision is rewritten to "lost" after the sweep window
+    const fleet = new WorkerFleet([job('decision', [
+      task({ status: 'blocked', returnedAt: 5 * MINUTE, finishedAt: 5 * MINUTE }),
+      task(), // a sibling still working keeps the job in the live set the sweep reads
+    ])], { quietAfterMs: 5 * MINUTE, lostAfterMs: 2 * 60 * MINUTE });
+    fleet.activity.begin('decision#1');
+    fleet.at(LONG_TOOL_CEILING_MS + 60 * MINUTE).activity.touch(WorkerFleet.taskMetadata('decision', 1));
+    expect(await fleet.sweep()).toBe(0);
+    expect(fleet.status('decision', 0)).toBe('blocked');
+    expect(fleet.status('decision', 1)).toBe('running');
+  });
+});

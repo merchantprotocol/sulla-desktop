@@ -6,6 +6,7 @@ import type { AgentJobTask } from '../../tools/agents/jobRegistry';
 import type { AgentStateService } from './AgentStateService';
 import type { AgentTaskActivityCheckin, AgentTaskActivityProjector } from './AgentTaskActivityProjector';
 import { AgentJobLivenessPolicy } from '../../services/AgentJobLivenessPolicy';
+import { LiveTaskStatusProjector } from './LiveTaskStatusProjector';
 export interface AgentLivenessProbe { graph(task: AgentJobTask): boolean; container(task: AgentJobTask): Promise<boolean | undefined>; lastCheckin(jobId: string, taskIndex: number): Promise<number | null>; }
 export interface AgentLivenessConfig { quietAfterMs: number; lostAfterMs: number; intervalMs: number; }
 const DEFAULT_CONFIG: AgentLivenessConfig = { quietAfterMs: 5 * 60_000, lostAfterMs: 2 * 60 * 60_000, intervalMs: 30_000 };
@@ -19,7 +20,8 @@ export class AgentLivenessReconciler {
   private readinessRecovery?: { isReady(): boolean; retryNow(): Promise<void> };
   constructor(private readonly states: AgentStateService, private readonly probe: AgentLivenessProbe,
     private readonly activity: AgentTaskActivityProjector,
-    private readonly clock: () => number = Date.now, config: Partial<AgentLivenessConfig> = {}, policy = new AgentJobLivenessPolicy()) {
+    private readonly clock: () => number = Date.now, config: Partial<AgentLivenessConfig> = {}, policy = new AgentJobLivenessPolicy(),
+    private readonly liveTasks: LiveTaskStatusProjector = new LiveTaskStatusProjector()) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.policy = policy;
     if (this.config.lostAfterMs <= this.config.quietAfterMs) throw new Error('lostAfterMs must be greater than quietAfterMs');
@@ -38,7 +40,9 @@ export class AgentLivenessReconciler {
     let lost = 0;
     const jobs = await this.states.jobsBeforeReady();
     for (const job of jobs) for (const [taskIndex, task] of job.tasks.entries()) {
-      if (!['queued', 'running', 'parked', 'blocked'].includes(task.status)) continue;
+      // Only open work can be lost. A task that already returned or finished (for
+      // example a BLOCKED result waiting on the human's decision) is settled.
+      if (!this.liveTasks.isLive(task)) continue;
       const isTab = job.visibility === 'tab' || task.visibility === 'tab' || task.promotedToTab === true;
       // Parked includes agents/wait with a durable future wake. It is an
       // intentional dormant lifecycle state, not evidence of a lost runtime.
@@ -78,7 +82,7 @@ export class AgentLivenessReconciler {
         { status: 'error', summary: reason, finishedAt }, { error: reason, finishedAt, waitingOnChildren: 0 },
         (current, candidate) => {
           const currentTask = current.tasks[taskIndex];
-          if (!currentTask || !['queued', 'running', 'blocked'].includes(currentTask.status)) return false;
+          if (!currentTask || !['queued', 'running', 'blocked'].includes(currentTask.status) || !this.liveTasks.isLive(currentTask)) return false;
           if (currentTask.wakeAt !== undefined && currentTask.wakeAt > this.clock()) return false;
           const currentActivity = this.activity.project(current, currentTask, taskIndex, latestCheckin).lastActivityAt;
           return this.clock() - currentActivity >= this.config.lostAfterMs && candidate.tasks[taskIndex]?.status === 'error';
