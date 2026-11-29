@@ -98,6 +98,6 @@ viewport: { x: 0, y: 0, zoom: 1 }
 7. Import and publish it with the workflow build skill. Run it with `sulla meta/execute_workflow '{"workflowId":"bounded-agent-review","message":"<text and criteria>"}'`.
 8. Inspect the live result with `sulla workflow/routine_report '{"slug":"bounded-agent-review","last_k":1}'`. If it fails, fix it and restart from a checkpoint instead of replaying successful work.
 
-**Add decisions:** A router selects one `route-N` edge. A condition selects `condition-true` or `condition-false`. A `user-input` node pauses for a human answer; put it before an approval-gated action.
+**Add decisions:** A router selects one `route-N` edge. A condition selects `condition-true` or `condition-false`. A `user-input` node creates one open-text decision card in the chat thread and one matching row on Decide. The human can answer either; both settle the same id and resume the workflow. Put it before an approval-gated action.
 
 **Don't:** Build an unbounded cycle, rely on prose that never emits a stable pass token, or use a model check when a function can return a boolean.

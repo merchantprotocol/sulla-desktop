@@ -6,6 +6,7 @@
 import { computed, onMounted, onUnmounted, ref, type Ref } from 'vue';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 type DecisionsIpc = Pick<typeof ipcRenderer, 'invoke' | 'on' | 'removeListener'>;
@@ -49,10 +50,13 @@ export class DecisionsStore {
 
 export function useDecisions() {
   const store = DecisionsStore.shared();
+  const actionability = new DecisionActionability({ now: () => Date.now() });
 
   onMounted(() => store.attach());
   onUnmounted(() => store.detach());
-  const pending = computed(() => store.records.value.filter(r => ['pending', 'deferred'].includes(r.status) && r.expiresAt > Date.now()));
+  const pending = computed(() => actionability.filterHumanActionable(store.records.value));
+  const lateAnswerable = computed(() => actionability.filterLateAnswerable(store.records.value));
 
-  return { records: store.records, pending, error: store.error, refresh: store.refresh };
+  // Pages read the shared predicate here instead of re-deriving status/expiry rules locally.
+  return { records: store.records, pending, lateAnswerable, actionability, error: store.error, refresh: store.refresh };
 }

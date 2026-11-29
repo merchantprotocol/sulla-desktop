@@ -237,7 +237,6 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
       : <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
     const validated = clone(parsed);
     const metadata = (this.state as any)?.metadata;
-    const emit = this.sendChatMessage;
     let decisionAttribution: string | undefined;
     const signals = [this.approvalSignal, metadata?.options?.abort?.signal].filter(Boolean) as AbortSignal[];
     const signal = signals.length ? AbortSignal.any(signals) : undefined;
@@ -264,11 +263,7 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
           channel:        metadata?.wsChannel || '',
         }, undefined, signal));
         // Arguments stay in this invocation, never serialized into a cloud decision.
-        try {
-          await emit?.('Review the tool call in this conversation before approving.', 'tool_approval', {
-            toolApproval: { approvalId: record.id, toolName: this.name, reason: record.title, command: this.name },
-          });
-        } catch { /* The durable Decide inbox remains available. */ }
+        // DecisionService saved this approval with its one chat card and delivers it.
         const answer = await waitOnHuman(result);
         // The result belongs to this invocation's live graph, not to the
         // next text that happened to arrive after a card changed state.

@@ -59,7 +59,8 @@ export interface DecisionRecord {
   route?: DecisionRoute;
   /** Persisted identity of the actor who completed the decision; omitted by legacy records. */
   answeredBy?: DecisionActor;
-  questions?:              { question: string; header?: string; multiSelect?: boolean; task?: boolean; command?: string; options: { label: string; description?: string }[] }[];
+  /** A question with `freeText` is answered in the human's own words and may have no options. */
+  questions?:              { question: string; header?: string; multiSelect?: boolean; task?: boolean; command?: string; freeText?: boolean; options: { label: string; description?: string }[] }[];
   /** What the user chose, kept so an answer survives even if delivering it fails. */
   answers?:                { question: string; selected: string[] }[];
   /** Opaque, local-only action data consumed by the Desktop main process. */
