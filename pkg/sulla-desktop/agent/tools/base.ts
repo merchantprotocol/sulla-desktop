@@ -12,51 +12,15 @@ import { DecisionAnswererLabel } from '../services/DecisionAnswererLabel';
 
 import type { ChatToolActivity } from './ChatToolReporting';
 import type { ToolExecutionContext } from './executionContext';
+import type { HumanWaitScope } from '../services/HumanWaitAwareDeadline';
 
-export type ToolOperation = 'read' | 'create' | 'update' | 'delete' | 'execute';
+import type { FieldSchema, InputSchemaDef, ToolMetadata, ToolResponse } from './ToolTypes';
 
-export interface ToolMetadata extends Record<string, unknown> {
-  category:          string;
-  requiresApproval?: boolean;
-  isReadOnly?:       boolean;
-  operationTypes?:   ToolOperation[];
-}
-
-type FieldType = 'string' | 'number' | 'boolean' | 'enum' | 'array' | 'object' | 'any';
-
-export interface FieldSchema {
-  type:         FieldType;
-  enum?:        string[];
-  items?:       FieldSchema;
-  properties?:  Record<string, FieldSchema>;
-  description?: string;
-  default?:     unknown;
-  optional?:    boolean;
-  nullable?:    boolean;
-}
-
-export type InputSchemaDef = Record<string, FieldSchema>;
+export type { ToolOperation, ToolMetadata, FieldSchema, InputSchemaDef, ToolResponse, ToolRegistration } from './ToolTypes';
 
 type ParsedInput = Record<string, unknown>;
 
 export class ToolInputValidationError extends Error {}
-
-export interface ToolResponse {
-  successBoolean: boolean;
-  responseString: string;
-  errorCode?:     ToolResult['errorCode'];
-  /** Optional structured payload; BaseTool exposes it without double encoding. */
-  result?: unknown;
-}
-
-export interface ToolRegistration {
-  name:            string;
-  description:     string;
-  category:        string;
-  schemaDef?:      InputSchemaDef;
-  workerClass:     new () => BaseTool;
-  operationTypes?: ToolOperation[];
-}
 
 interface ChatToolReportingState {
   metadata?: {
@@ -266,6 +230,8 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
   // ─────────────────────────────────────────────────────────────
 
   public approvalSignal?: AbortSignal;
+  /** The caller's tool deadline; time waiting on a human decision is reported to it and not charged. */
+  public humanWaitScope?: HumanWaitScope;
 
   async call(rawInput: unknown): Promise<ToolResult> {
     const parsed = this.parseInput(rawInput);
@@ -295,20 +261,21 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
       const relayedWrite = metadata?.relayed === true && requiresToolApproval(sideEffect, { relayed: true });
       if (this.name !== 'ask_user_question' && (relayedWrite || await decisions.requiresApproval(this.name))) {
         const initialSteerRevision = metadata?.reportingSteerRevision;
-        const { record, result } = await decisions.request({
+        const waitOnHuman = <T>(work: Promise<T>): Promise<T> => this.humanWaitScope ? this.humanWaitScope.whileWaitingOnHuman(work) : work;
+        const { record, result } = await waitOnHuman(decisions.request({
           kind:           'approval',
           title:          `Allow ${ this.metadata.category } / ${ this.name }?`,
           toolName:       this.name,
           conversationId: metadata?.threadId || '',
           channel:        metadata?.wsChannel || '',
-        }, undefined, signal);
+        }, undefined, signal));
         // Arguments stay in this invocation, never serialized into a cloud decision.
         try {
           await emit?.('Review the tool call in this conversation before approving.', 'tool_approval', {
             toolApproval: { approvalId: record.id, toolName: this.name, reason: record.title, command: this.name },
           });
         } catch { /* The durable Decide inbox remains available. */ }
-        const answer = await result;
+        const answer = await waitOnHuman(result);
         // The result belongs to this invocation's live graph, not to the
         // next text that happened to arrive after a card changed state.
         if (metadata?.threadId && !signal?.aborted && metadata.reportingSteerRevision === initialSteerRevision &&

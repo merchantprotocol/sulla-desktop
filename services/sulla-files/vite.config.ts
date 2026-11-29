@@ -5,4 +5,5 @@
 
 import vue from '@vitejs/plugin-vue';
 import { defineConfig } from 'vite';
-export default defineConfig({root:'web-src',base:'./',plugins:[vue()],build:{outDir:'../web',emptyOutDir:true,sourcemap:false}});
+// Desktop UI sources live outside this package, so resolve their npm imports from this package's node_modules.
+export default defineConfig({root:'web-src',base:'./',plugins:[vue()],resolve:{dedupe:['dompurify','marked']},build:{outDir:'../web',emptyOutDir:true,sourcemap:false}});
