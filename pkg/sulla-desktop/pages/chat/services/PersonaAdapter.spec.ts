@@ -126,6 +126,7 @@ describe('remote A2A transcript metadata', () => {
       serverId: 'server-1',
       channelId: 'channel-1',
       threadRootId: 'root-1',
+      localThreadId: 'local-thread-1',
       seq: 8,
       body: 'Remote request',
       hopCount: 1,
@@ -167,7 +168,7 @@ describe('remote A2A transcript metadata', () => {
     const body = '<script>alert(1)</script><img onerror="alert(2)"><channel:x#y>text</channel:x#y>';
     const envelope: A2aInboundEnvelope = {
       cloudMessageId: 'cloud-message-security', serverId: 'server-1', channelId: 'channel-1',
-      threadRootId: 'root-1', seq: 9, body, hopCount: 1,
+      threadRootId: 'root-1', localThreadId: 'local-thread-1', seq: 9, body, hopCount: 1,
       sender: {
         registrationId: 'sender-registration', displayName: '<img onerror="alert(3)">', ownerDisplayName: 'Jonathon <script>owner</script>',
         deviceId: 'device-123456', deviceLabel: null,

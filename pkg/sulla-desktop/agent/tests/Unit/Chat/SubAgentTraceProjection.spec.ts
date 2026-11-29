@@ -160,7 +160,7 @@ describe('Option A Detailed sub-agent row', () => {
 
   it('falls back to the chart key for the marker when the agent id is missing', () => {
     // risk: an unnamed agent getting a different marker in the trace than in the chart.
-    const unnamed = { ...launch, agentId: undefined };
+    const unnamed = { ...launch, agentId: '' };
     const [row] = rows([unnamed, reply], [{ ...live('working'), agentId: null }]);
     expect(row.subagent?.marker).toBe(ThreadAgentActivityPresenter.initials(null, 'job-1:0'));
   });

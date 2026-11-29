@@ -99,15 +99,15 @@ describe('DetailedTimelineProjection', () => {
     const messages = [
       { id: asMessageId('user'), kind: 'user', createdAt: 1, text: 'run' },
       { id: asMessageId('tool'), kind: 'tool', createdAt: 2, tool: 'Shell', recordedToolName: 'exec', desc: 'run', status: 'ok', input: 'echo safe' },
-      { id: asMessageId('status'), kind: 'thinking', createdAt: 3, thoughts: ['Preparing the response'], reportingActivity: 'status', completed: true },
+      { id: asMessageId('status'), kind: 'thinking', createdAt: 3, startedAt: 3, thoughts: ['Preparing the response'], reportingActivity: 'status', completed: true },
       { id: asMessageId('reply'), kind: 'sulla', createdAt: 4, text: 'done' },
     ] satisfies Message[];
     const reporting = new TranscriptReporting();
     const entries = reporting.entries(messages, 'debug');
     const items = new DetailedTimelineProjection(undefined, reporting).project(messages, entries);
 
-    expect(items.filter(item => item.kind === 'message' && item.entry.kind === 'activity')
-      .map(item => item.entry.sourceId)).toEqual(['status']);
+    expect(items.flatMap(item => item.kind === 'message' && item.entry.kind === 'activity' ? [item.entry.sourceId] : []))
+      .toEqual(['status']);
     expect(items.filter(item => item.kind === 'trace').map(item => item.row.kind)).toEqual(['tool']);
   });
 
@@ -131,7 +131,7 @@ describe('DetailedTimelineProjection', () => {
     expect(items.filter(item => item.kind === 'trace').map(item => [item.row.kind, item.row.verb])).toEqual([
       ['activity', 'Received'], ['memory', 'saved'], ['heartbeat', 'Heartbeat'], ['approval', 'Approval'], ['source', 'Read report'],
     ]);
-    expect(items.filter(item => item.kind === 'message').map(item => item.entry.message.kind)).toEqual([
+    expect(items.flatMap(item => item.kind === 'message' ? [item.entry.kind === 'card' ? item.entry.message.kind : item.entry.kind] : [])).toEqual([
       'user', 'tool_approval', 'citation', 'sulla',
     ]);
     expect(standardEntries).toEqual(standardSnapshot);
@@ -150,8 +150,8 @@ describe('DetailedTimelineProjection', () => {
 
     expect(standardEntries.map(entry => entry.sourceId)).toEqual(['user', 'reply-one', 'reply-two']);
     expect(items.filter(item => item.kind === 'message').map(item => item.entry.id)).toEqual(['user', 'reply-one', 'reply-two']);
-    expect(items.filter(item => item.kind === 'message' && item.entry.kind === 'card' && item.entry.message.kind === 'sulla')
-      .map(item => item.entry.message.text)).toEqual(['First answer.', 'A separate follow-up answer.']);
+    expect(items.flatMap(item => item.kind === 'message' && item.entry.kind === 'card' && item.entry.message.kind === 'sulla' ? [item.entry.message.text] : []))
+      .toEqual(['First answer.', 'A separate follow-up answer.']);
   });
 
   it('keeps long streamed Markdown intact in Standard and Detailed, but hides the live stream in Brief', () => {

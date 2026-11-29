@@ -7,16 +7,18 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type Mock } from 'vitest';
 
-import { DockerHostCommandResult, dockerSocketPathFromEndpoint, LinuxDockerHost, prepareLinuxRuntimePaths } from './dockerHost';
+import {
+  DockerHostCommandResult, DockerHostCommandRunner, dockerSocketPathFromEndpoint, LinuxDockerHost, prepareLinuxRuntimePaths,
+} from './dockerHost';
 
 function result(stdout = '', exitCode = 0): DockerHostCommandResult {
   return { stdout, stderr: '', exitCode };
 }
 
-function rootlessDocker(): (args: string[]) => Promise<DockerHostCommandResult> {
-  return vi.fn(async(args: string[]) => {
+function rootlessDocker(): Mock<DockerHostCommandRunner> {
+  return vi.fn<DockerHostCommandRunner>(async(args: string[]) => {
     if (args[0] === 'compose') return result('2.30.0');
     if (args[0] === 'context') return result('unix:///run/user/1000/docker.sock');
     if (args[0] === 'info') return result('["name=seccomp,profile=builtin","name=rootless"]');

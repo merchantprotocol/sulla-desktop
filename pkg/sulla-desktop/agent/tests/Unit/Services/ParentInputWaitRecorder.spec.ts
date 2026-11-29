@@ -12,7 +12,7 @@ import { injectSteer, markSteerDelivered, markSteerPending } from '../../../util
 
 const completion: PendingCompletion = {
   jobId: 'helper-job-1', taskIndex: 0,
-  results: [{ label: 'helper', status: 'completed', output: 'private payload must not enter perf logs' }],
+  results: [{ label: 'helper', status: 'completed', output: 'private payload must not enter perf logs', threadId: 'helper-thread' }],
 };
 
 describe('parent input wait delivery', () => {

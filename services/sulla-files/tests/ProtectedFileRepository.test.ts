@@ -23,7 +23,7 @@ describe.skipIf(!databaseUrl)('protected files and collection access (real Postg
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 1, options: `-c search_path=${ schema }` });
   const policy = new ProtectedFilePolicy(new ProtectedFileRepository(pool));
   const access = new CollectionAccessResolver(new CollectionAccessRepository(pool));
-  const actor = { kind: 'user', userId: 'u1' } as FilesIdentity;
+  const actor: FilesIdentity = { kind: 'capability', userId: 'u1', deviceId: '' };
   let logs = ''; let home = '';
 
   beforeAll(async() => {

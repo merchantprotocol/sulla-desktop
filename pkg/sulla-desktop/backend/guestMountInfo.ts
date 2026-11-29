@@ -163,8 +163,19 @@ export function describeMountEntry(entry?: MountInfoEntry): string {
 
 type GuestExec = Pick<VMExecutor, 'execCommand'>;
 
-/** Executors already warned about a shared anchor peer group, so the warning logs once per VM session. */
-const warnedSharedPeerGroupExecs = new WeakSet<GuestExec>();
+/**
+ * Logs the "anchor shares the /mnt peer group" warning once per owner. The VM backend holds one
+ * for its lifetime, so the warning logs once per VM session; callers without one warn every time.
+ */
+export class FilesAnchorPeerGroupNotice {
+  private warned = false;
+
+  warnOnce(message: string): void {
+    if (this.warned) return;
+    this.warned = true;
+    console.warn(message);
+  }
+}
 
 /** Read and classify the guest Files path. Throws when mountinfo cannot be read. */
 export async function probeFilesAnchor(exec: GuestExec, path: string = SULLA_FILES_GUEST_MOUNT_PATH): Promise<FilesAnchorClassification> {
@@ -179,7 +190,9 @@ export async function probeFilesAnchor(exec: GuestExec, path: string = SULLA_FIL
 /**
  * Ensure the stable parent is shared and the replaceable FUSE mount is below it.
  */
-export async function prepareSullaFilesGuestAnchor(exec: GuestExec, path:string = SULLA_FILES_GUEST_MOUNT_PATH): Promise<'anchor' | 'adapter'> {
+export async function prepareSullaFilesGuestAnchor(
+  exec: GuestExec, path:string = SULLA_FILES_GUEST_MOUNT_PATH, notice: FilesAnchorPeerGroupNotice = new FilesAnchorPeerGroupNotice(),
+): Promise<'anchor' | 'adapter'> {
 
   await exec.execCommand({ root: true }, 'install', '-d', '-m', '0700', SULLA_FILES_GUEST_RUNTIME_ROOT);
   await exec.execCommand({ root: true }, 'install', '-d', '-m', '0755', SULLA_FILES_GUEST_PARENT_PATH);
@@ -213,9 +226,8 @@ export async function prepareSullaFilesGuestAnchor(exec: GuestExec, path:string 
     await exec.execCommand({ root: true }, 'mount', '--make-private', SULLA_FILES_GUEST_PARENT_PATH);
   } else {
     const mountInfo = parseMountInfo(await exec.execCommand({ root: true, capture: true }, 'cat', '/proc/self/mountinfo'));
-    if (anchorSharesParentPeerGroup(mountInfo, SULLA_FILES_GUEST_PARENT_PATH) && !warnedSharedPeerGroupExecs.has(exec)) {
-      warnedSharedPeerGroupExecs.add(exec);
-      console.warn(`[files] ${ SULLA_FILES_GUEST_PARENT_PATH } shares the /mnt peer group; the duplicate FUSE layer will clear on the next VM boot`);
+    if (anchorSharesParentPeerGroup(mountInfo, SULLA_FILES_GUEST_PARENT_PATH)) {
+      notice.warnOnce(`[files] ${ SULLA_FILES_GUEST_PARENT_PATH } shares the /mnt peer group; the duplicate FUSE layer will clear on the next VM boot`);
     }
   }
   await exec.execCommand({ root: true }, 'mount', '--make-rshared', SULLA_FILES_GUEST_PARENT_PATH);
@@ -240,16 +252,16 @@ export async function prepareSullaFilesGuestAnchor(exec: GuestExec, path:string 
  * not our adapter (an unexpected mount) is still refused with the original error.
  */
 export async function prepareSullaFilesGuestAnchorDraining(
-  exec: GuestExec, path:string = SULLA_FILES_GUEST_MOUNT_PATH,
+  exec: GuestExec, path:string = SULLA_FILES_GUEST_MOUNT_PATH, notice: FilesAnchorPeerGroupNotice = new FilesAnchorPeerGroupNotice(),
 ): Promise<{ state: 'anchor' | 'adapter'; drained: number }> {
   try {
-    return { state: await prepareSullaFilesGuestAnchor(exec, path), drained: 0 };
+    return { state: await prepareSullaFilesGuestAnchor(exec, path, notice), drained: 0 };
   } catch (error) {
     const drained = await drainFilesAdapterLayers(exec, path).catch(() => 0);
 
     if (drained === 0) throw error;
 
-    return { state: await prepareSullaFilesGuestAnchor(exec, path), drained };
+    return { state: await prepareSullaFilesGuestAnchor(exec, path, notice), drained };
   }
 }
 

@@ -30,7 +30,7 @@ describe.skipIf(!databaseUrl)('FUSE replace and rmdir locks (real Postgres, real
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 8, options: `-c search_path=${ schema } -c lock_timeout=10s` });
   const guard = new StoredNamespaceGuard(new StoredNamespaceRepository());
   const writes = new FuseWriteRepository(pool);
-  const user = { kind: 'user', userId: 'u1' } as FilesIdentity;
+  const user: FilesIdentity = { kind: 'capability', userId: 'u1', deviceId: '' };
   let collectionId = '';
 
   beforeAll(async() => {

@@ -22,7 +22,10 @@ export class TabDragAutoScroll {
 
   private readonly tick = () => {
     this.frame = undefined;
-    if (this.step?.() && this.step) this.frame = this.clock.requestAnimationFrame(this.tick);
+    const step = this.step;
+
+    // step() may call stop(); only reschedule while a step is still registered.
+    if (step?.() && this.step) this.frame = this.clock.requestAnimationFrame(this.tick);
     else this.step = undefined;
   };
 }

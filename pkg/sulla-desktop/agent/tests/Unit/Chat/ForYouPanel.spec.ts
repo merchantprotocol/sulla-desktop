@@ -44,7 +44,8 @@ describe('For You requests', () => {
     expect(v.store.openCount.value).toBe(0);
   });
   it('keeps an expired waiter answerable, preserves its draft across tab mounts, and moves a confirmed answer to Past', async() => {
-    const v = await fixture(); expect(v.store.openCount.value).toBe(1); expect(v.wrapper.text()).not.toContain('Expires in');
+    // An expired waiter is late-answerable: shown in its own group, outside the live Active count.
+    const v = await fixture(); expect(v.store.openCount.value).toBe(0); expect(v.wrapper.find('[data-group="late"]').exists()).toBe(true); expect(v.wrapper.text()).not.toContain('Expires in');
     await v.wrapper.findAll('[role=radio]')[0].trigger('click'); v.visible.value = false; await nextTick(); v.visible.value = true; await nextTick();
     expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
     await v.wrapper.find('.qc-submit').trigger('click'); await flushPromises();
@@ -53,8 +54,8 @@ describe('For You requests', () => {
   });
   it('retains draft and attention after a failed save and dismisses only when persistence confirms', async() => {
     const v = await fixture(); await v.wrapper.find('[role=radio]').trigger('click'); f.invoke.mockImplementation(async(name:string) => { await Promise.resolve(); if (name === 'decisions:resolve') return { settled: false, reason: 'Unavailable' }; if (name === 'decisions:dismiss') return { settled: false }; return f.records });
-    await v.wrapper.find('.qc-submit').trigger('click'); await flushPromises(); expect(v.store.openCount.value).toBe(1); expect(v.wrapper.text()).toContain('Unavailable'); expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
-    await v.wrapper.find('.fy-dismiss').trigger('click'); await flushPromises(); expect(v.store.openCount.value).toBe(1);
+    await v.wrapper.find('.qc-submit').trigger('click'); await flushPromises(); expect(v.wrapper.find('[data-decision-id="q"].fy-request').exists()).toBe(true); expect(v.wrapper.text()).toContain('Unavailable'); expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
+    await v.wrapper.find('.fy-dismiss').trigger('click'); await flushPromises(); expect(f.invoke).toHaveBeenCalledWith('decisions:dismiss', 'q', 'a'); expect(v.wrapper.find('[data-decision-id="q"].fy-request').exists()).toBe(true);
   });
   it('never inserts the previous chat after switching during a save', async() => {
     const v = await fixture(); let finish!:(value:any)=>void; f.invoke.mockImplementation((name:string) => name === 'decisions:resolve' ? new Promise(resolve => { finish = resolve }) : Promise.resolve([]));
@@ -65,14 +66,15 @@ describe('For You requests', () => {
   });
   it('restores the saved selection when delivery is interrupted, without resubmitting automatically', async() => {
     f.records = [question('interrupted', { answerDelivery: 'interrupted', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })]; const v = await fixture();
-    expect(v.store.openCount.value).toBe(1); expect(v.wrapper.text()).toContain('Check the original chat'); expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
+    expect(v.wrapper.find('[data-decision-id="interrupted"].fy-request').exists()).toBe(true); expect(v.wrapper.text()).toContain('Check the original chat'); expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
     expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
   });
   it('keeps task Done, Copy and Reply controls on the shared durable answer route', async() => {
     f.records = [question('task', { questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] })]; const v = await fixture(); expect(v.wrapper.find('.tk-copy').text()).toBe('Copy'); expect(v.wrapper.find('.tk-f').text()).toContain('Reply'); await v.wrapper.find('.tk-pri').trigger('click'); await flushPromises(); expect(f.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ answers: [{ question: 'Finish signing in', selected: ['Done'] }] }));
   });
   it('keeps agent-held tasks out of For You actions and labels them as with an agent', async() => {
-    f.records = [question('held-task', { route: { authority: 'any', holderIndex: 0, chain: [
+    // A live agent hold; an expired one is late-answerable by the human (DecisionActionability.spec).
+    f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, chain: [
       { threadId: 'agent-thread', channel: 'channel', agentId: 'worker', kind: 'agent' },
       { threadId: 'a', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ] } })];

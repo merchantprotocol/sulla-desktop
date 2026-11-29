@@ -34,6 +34,7 @@ import {
 import { legacyProviderFailure, VaultLocked } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
+import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { SupportSessionPolicy } from '../services/SupportSessionPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
@@ -573,9 +574,16 @@ export class ClaudeCodeService extends BaseLanguageModel {
         onToolStarted: (event) => { toolStarted = true; callbacks.onToolStarted?.(event) },
       };
       let streamedText = '';
+      // Persist the reply with the live bubble's paragraph rule: a provider
+      // message boundary becomes a paragraph break before the next text.
+      const paragraphs = new StreamSegmentPolicy(() => 'claude-reply-text');
       guardedCallbacks.onToken = (token: string) => {
-        streamedText += token;
+        streamedText += paragraphs.prefixFor(token, streamedText) + token;
         callbacks.onToken?.(token);
+      };
+      guardedCallbacks.onMessageBoundary = () => {
+        paragraphs.providerBoundary();
+        callbacks.onMessageBoundary?.();
       };
       const turn: ClaudeTurnState = { handedOff: false };
       const result = await runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, options, false, turn), {
@@ -950,7 +958,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const heldNotices = this.bgDelivery.takePending(convId);
     const bgPreamble = heldNotices.length ? formatBackgroundNotices(heldNotices) : '';
     const prompt = [contextPrefix, bgPreamble, basePrompt].filter(Boolean).join('\n\n');
-    const task = options.state?.metadata?.modelDecisionTask as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const taskMetadata = options.state?.metadata;
+    const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
     const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
       provider: 'claude-code', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
     });

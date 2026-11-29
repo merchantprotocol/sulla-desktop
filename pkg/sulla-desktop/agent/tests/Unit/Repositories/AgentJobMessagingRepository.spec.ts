@@ -10,7 +10,7 @@ import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository
 import { HumanDecisionRepository } from '../../../app/Repositories/HumanDecisionRepository';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { DecisionService } from '../../../services/DecisionService';
-import { DecisionHolderNotifier } from '../../../services/DecisionHolderNotifier';
+import { DecisionHolderNotifier, type DecisionHolderDelivery } from '../../../services/DecisionHolderNotifier';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { BlockerDecisionPublisher } from '../../../services/BlockerDecisionPublisher';
 import { TestDatabase } from '../../Support/TestDatabase';
@@ -70,16 +70,17 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const decisionRecords = new HumanDecisionRepository(queryClient as any);
     const holderDeliveries: Array<{ jobId?: string; taskIndex?: number; message: string }> = [];
     const parkQuestionAsker = vi.fn(async() => false);
-    const holder = new DecisionHolderNotifier({
+    const holderDelivery: DecisionHolderDelivery = {
       sendJob: async(input) => {
         holderDeliveries.push({ jobId: input.jobId, taskIndex: input.taskIndex, message: input.message });
         return { successBoolean: true, responseString: JSON.stringify({ queuedForNextBoundary: 1 }) };
       },
-      enqueueChat: async(_channel, _thread, entry) => { holderDeliveries.push({ message: entry.notice }); return true; },
+      enqueueChat: (_channel, _thread, entry) => { holderDeliveries.push({ message: entry.notice }); return true; },
       canUseTool: async() => true,
       humanIsActive: async() => false,
       canSteer: async() => true,
-    } as any);
+    };
+    const holder = new DecisionHolderNotifier(holderDelivery);
     const answerer = new LateDecisionAnswerHandler(pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true }, {
       send: async(jobId, taskIndex, message) => {
         const target = (await messages.targetsForJob(jobId, taskIndex))[0];
@@ -228,13 +229,14 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const queryClient = { query: async(sql: string, params?: unknown[]) => database.query(sql, params) };
     const pending = new PendingDecisionRepository(queryClient as any);
     const delivered: Array<{ jobId: string; taskIndex: number; message: string }> = [];
-    const holder = new DecisionHolderNotifier({
+    const holderDelivery: DecisionHolderDelivery = {
       sendJob: async(input) => { delivered.push(input); return { successBoolean: true, responseString: '{"queuedForNextBoundary":1}' }; },
-      enqueueChat: async() => true,
+      enqueueChat: () => true,
       canUseTool: async() => true,
       humanIsActive: async() => false,
       canSteer: async() => true,
-    } as any);
+    };
+    const holder = new DecisionHolderNotifier(holderDelivery);
     const decisions = new DecisionService(undefined, { pendingDecisions: pending as any,
       decisions: new HumanDecisionRepository(queryClient as any) as any, holderNotifier: holder as any,
       askerWaiter: { park: async() => undefined, parkQuestionAsker: async() => false } as any });
@@ -251,5 +253,53 @@ dbDescribe('AgentJobMessagingRepository', () => {
     await database.query(`UPDATE agent_jobs SET tasks=jsonb_set(tasks, '{0,status}', '"completed"') WHERE job_id=$1`, [childJob]);
     expect((await pending.latestBlockerForTask(childJob, 0))?.status).toBe('pending');
     expect(await decisions.openBlockerTaskKeys([childJob])).toEqual(new Set([`${ childJob }#0`]));
+  });
+
+  it('routes a non-zero task blocker to the exact parent task with numeric task indexes', async() => {
+    // risk: liveness — a bigint task index read back as a string fails strict task matching, so the parent never receives the decision.
+    const suffix = `nonzero-task-blocker-${ Date.now() }`;
+    const managerThread = `${ suffix }-manager`;
+    const childThread = `${ suffix }-child-2`;
+    const managerJob = `${ suffix }-manager-job`;
+    const childJob = `${ suffix }-child-job`;
+    await jobs.insertJob({ jobId: managerJob, status: 'running', createdAt: Date.now(), finishedAt: null, taskCount: 2,
+      results: [], visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: `${ suffix }-root`,
+      tasks: [
+        { agentId: 'manager', label: 'other manager', prompt: 'other', status: 'running', threadId: `${ suffix }-manager-0` },
+        { agentId: 'manager', label: 'manager', prompt: 'manage', status: 'running', threadId: managerThread },
+      ] });
+    await jobs.insertJob({ jobId: childJob, status: 'running', createdAt: Date.now(), finishedAt: null, taskCount: 3,
+      results: [], visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: managerThread,
+      tasks: [0, 1, 2].map(index => ({ agentId: 'worker', label: `lane ${ index }`, prompt: 'work', status: 'running', threadId: `${ suffix }-child-${ index }` })) });
+
+    const queryClient = { query: async(sql: string, params?: unknown[]) => database.query(sql, params) };
+    const pending = new PendingDecisionRepository(queryClient as any);
+    expect(await pending.taskForThread(childThread)).toMatchObject({ jobId: childJob, taskIndex: 2 });
+    const holder = new DecisionHolderNotifier({
+      sendJob: async(input) => {
+        const target = (await messages.targetsForJob(input.jobId, input.taskIndex))[0];
+        if (!target) return { successBoolean: false, responseString: 'no live task' };
+        await messages.queueMessage(target, input.message, 'decision');
+        return { successBoolean: true, responseString: '{"queuedForNextBoundary":1}' };
+      },
+      enqueueChat: async() => true,
+      canUseTool: async() => true,
+      humanIsActive: async() => false,
+      canSteer: async() => true,
+    } as any);
+    const decisions = new DecisionService(undefined, { pendingDecisions: pending as any,
+      decisions: new HumanDecisionRepository(queryClient as any) as any, holderNotifier: holder as any,
+      askerWaiter: { park: async() => undefined, parkQuestionAsker: async() => false } as any });
+    const receipt = await messages.appendCheckin(childThread, { step: 'blocked', summary: 'Need a manager decision', blockers: ['Pick a lane'] });
+    await new BlockerDecisionPublisher(decisions).publish(receipt!, childThread, 'sulla-desktop');
+
+    const record = await pending.latestBlockerForTask(childJob, 2);
+    expect(record?.requestedBy?.taskIndex).toBe(2);
+    expect(record?.route?.chain[0]).toMatchObject({ threadId: managerThread, jobId: managerJob, kind: 'agent' });
+    expect(record?.route?.chain[0]?.taskIndex).toBe(1);
+    const delivered = await messages.pendingMessagesForThread(managerThread);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ jobId: managerJob, taskIndex: 1, messageKind: 'decision' });
+    expect(await messages.pendingMessagesForThread(`${ suffix }-manager-0`)).toEqual([]);
   });
 });

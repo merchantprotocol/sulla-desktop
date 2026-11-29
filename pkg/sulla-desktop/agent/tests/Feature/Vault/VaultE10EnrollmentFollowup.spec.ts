@@ -350,7 +350,7 @@ describe('Adopt zeroes every unwrapped key copy', () => {
 
     await expect(fx.adopt(REQUEST_ID, REQUEST_ID, shortKey)).rejects.toMatchObject({ code: 'invalid_unlock_material', status: 400 });
 
-    const index = from.mock.calls.findIndex(([source, encoding]) => source === shortKey && encoding === 'base64url');
+    const index = from.mock.calls.findIndex((call: readonly unknown[]) => call[0] === shortKey && call[1] === 'base64url');
     expect(index).toBeGreaterThanOrEqual(0);
     const decoded = from.mock.results[index].value as Buffer;
     expect(decoded.byteLength).toBe(31);

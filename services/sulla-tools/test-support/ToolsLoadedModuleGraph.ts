@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
@@ -162,6 +163,7 @@ export class ToolsLoadedModuleGraph {
       plugins:       [this.plugin()],
     };
     const result = await esbuild.build(options);
+    if (!result.metafile) throw new Error('esbuild returned no metafile for the loaded-module graph');
     this.metafile = result.metafile;
     return result.metafile;
   }

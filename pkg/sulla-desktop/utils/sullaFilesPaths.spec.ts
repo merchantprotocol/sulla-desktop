@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it } from 'vitest';
 
-import { SullaFilesPathsService } from './sullaFilesPaths.ts';
+import { SullaFilesPathsService } from './sullaFilesPaths';
 
 describe('Files paths service', () => {
 it('selects the existing uppercase compatibility root without renaming it', () => {

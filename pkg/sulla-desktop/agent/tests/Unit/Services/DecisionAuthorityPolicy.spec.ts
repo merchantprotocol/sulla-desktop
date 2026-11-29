@@ -31,7 +31,9 @@ describe('DecisionAuthorityPolicy', () => {
     expect(policy.classify({ ...question, questions: [...question.questions, { question: 'Do this?', task: true, options: [{ label: 'Done' }] }] })).toBe('human');
     expect(policy.classify(consent)).toBe('human');
     expect(policy.classify({ ...question, route: { authority: 'human' } as any })).toBe('human');
-    expect(policy.classify({ ...question, title: 'Run this task?' })).toBe('any');
+    // A task-sounding title is display copy only; it must not change who may answer.
+    const titledQuestion = { ...question, title: 'Run this task?' };
+    expect(policy.classify(titledQuestion)).toBe('any');
     for (const [record, action, actor, allowed] of cases) expect(policy.allows(record, action, actor)).toBe(allowed);
   });
 });

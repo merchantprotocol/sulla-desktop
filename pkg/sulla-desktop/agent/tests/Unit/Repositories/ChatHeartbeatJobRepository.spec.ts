@@ -10,6 +10,7 @@ import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository
 import { ChatHeartbeatJobRepository, type ChatHeartbeatJobRecord } from '../../../app/Repositories/ChatHeartbeatJobRepository';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import { TestDatabase } from '../../Support/TestDatabase';
+import { TestDatabaseFoundationClient } from '../../Support/TestDatabaseFoundationClient';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
@@ -23,10 +24,7 @@ dbDescribe('ChatHeartbeatJobRepository (real Postgres)', () => {
   beforeAll(async() => {
     await database.initialize();
     heartbeats = new ChatHeartbeatJobRepository({ query: (sql: string, values: unknown[] = []) => database.query(sql, values) } as any);
-    jobs = new AgentJobRepository(new PostgresConnection({ query: async(sql, bindings) => {
-      const rows = await database.query(sql, [...(bindings ?? [])]);
-      return { rows, rowCount: rows.length };
-    } }));
+    jobs = new AgentJobRepository(new PostgresConnection(new TestDatabaseFoundationClient(database)));
   }, 60_000);
   afterAll(async() => database.dispose());
   beforeEach(async() => { await database.query('TRUNCATE agent_jobs CASCADE') });

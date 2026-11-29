@@ -88,8 +88,9 @@ describe('ConversationChannelAdminCloudClient', () => {
 
     for (const item of cases) {
       const client = new ConversationChannelAdminCloudClient(async () => new Response(JSON.stringify({ error: item.error, secret: 'internal detail' }), { status: item.status }));
-      const error = await client.createChannel(input).catch((reason: Error) => reason);
+      const error = await client.createChannel(input).then(() => undefined, (reason: unknown) => reason);
       expect(error).toBeInstanceOf(Error);
+      if (!(error instanceof Error)) throw new Error('createChannel should reject for a cloud error');
       expect(error.message).toContain(item.message);
       expect(error.message).not.toContain('internal detail');
     }

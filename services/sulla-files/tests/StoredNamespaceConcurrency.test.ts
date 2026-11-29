@@ -27,7 +27,7 @@ describe.skipIf(!databaseUrl)('stored namespace concurrency (real Postgres, real
   const schema = `files_namespace_conc_${ randomUUID().replaceAll('-', '') }`;
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 6, options: `-c search_path=${ schema } -c lock_timeout=10s` });
   const guard = new StoredNamespaceGuard(new StoredNamespaceRepository());
-  const user = { kind: 'user', userId: 'u1' } as FilesIdentity;
+  const user: FilesIdentity = { kind: 'capability', userId: 'u1', deviceId: '' };
   let collectionId = '';
 
   beforeAll(async() => {

@@ -1,4 +1,4 @@
-import { webcrypto } from 'node:crypto';
+// SPDX-License-Identifier: GPL-2.0-or-later
 import { ProfileCatalogEntry } from '../../../../../../packages/vault-profiles/src/index.js';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -31,6 +31,8 @@ class FakeOrgFilesCloud {
   async pendingKeyWraps() { return this.pending; }
 }
 
+// The DOM-typed Web Crypto global is what production passes (globalThis.crypto).
+const webcrypto: Crypto = globalThis.crypto;
 const randomBytes = (size: number) => webcrypto.getRandomValues(new Uint8Array(size));
 const makeCipher = () => new OrgFilesKeyCipher(webcrypto.subtle, randomBytes);
 

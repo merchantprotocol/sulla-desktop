@@ -126,7 +126,7 @@ describe('TabTransferService', () => {
     const target = new FakeWindow(2, actions, { x: 800, y: 0, width: 800, height: 600 }, ipc);
     const views = { ownsTab: () => true, markTransferring: (id: string, flag: boolean) => actions.push(`transferring:${ flag }`), moveViewToWindow: () => { actions.push('move-view'); return true; } } as any;
     // Map by sender so the target's ready signal marks the target (not the source) as ready.
-    const agentWindowFor = (wc: Electron.WebContents) => (wc === target.webContents ? target : wc === source.webContents ? source : null);
+    const agentWindowFor = (wc: FakeWebContents) => (wc === target.webContents ? target : wc === source.webContents ? source : null);
     const service = new TabTransferService(ipc as any, { getCursorScreenPoint: () => ({ x: 900, y: 100 }) } as any, agentWindowFor as any, () => [source, target] as any, () => target as any, views);
     service.install();
     ipc.emit('tabs:transfer-ready', { sender: target.webContents });

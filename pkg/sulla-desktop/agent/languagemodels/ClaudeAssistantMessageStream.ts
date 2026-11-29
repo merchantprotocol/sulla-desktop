@@ -17,7 +17,11 @@ export interface ClaudeAssistantToolUseBlock {
 
 export type ClaudeAssistantBlock = ClaudeAssistantTextBlock | ClaudeAssistantToolUseBlock;
 
-/** Reconciles streamed text deltas with Claude's complete assistant message. */
+/**
+ * Reconciles streamed text deltas with Claude's complete assistant message.
+ * Claude stream-json message starts/stops become provider message boundaries
+ * (paragraph breaks, not new bubbles).
+ */
 export class ClaudeAssistantMessageStream {
   private hasText = false;
   private readonly streamedTextByBlock = new Map<number, string>();

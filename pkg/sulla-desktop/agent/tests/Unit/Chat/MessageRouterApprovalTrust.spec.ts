@@ -12,7 +12,7 @@ import { ApprovalTranscriptProjector } from '../../../../pages/chat/services/App
 const harness = vi.hoisted(() => ({
   store: {
     decisions: { value: [] as any[] },
-    inlineRecord: vi.fn(() => undefined as any),
+    inlineRecord: vi.fn((_id: string): unknown => undefined),
     checkingInline: vi.fn(() => false),
     inlineReadFailed: { value: false },
     refreshInline: vi.fn(),
