@@ -10,9 +10,13 @@ import { expect, it, vi } from 'vitest';
 import { ToolExecutor, type ToolExecutorContext } from '@pkg/agent/controllers/ToolExecutor';
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 
-/** A complete thread state whose metadata carries only the routing fields a test sets. */
+/**
+ * A complete thread state whose metadata carries only the routing fields a test sets.
+ * parentWsChannel is written by the delegation path but not declared on the metadata type;
+ * ToolExecutor reads it from the runtime object.
+ */
 class ThreadStateFixture {
-  static create(routing: Partial<BaseThreadState['metadata']>): BaseThreadState {
+  static create(routing: Partial<BaseThreadState['metadata']> & { parentWsChannel?: string }): BaseThreadState {
     return {
       messages: [],
       metadata:  {
