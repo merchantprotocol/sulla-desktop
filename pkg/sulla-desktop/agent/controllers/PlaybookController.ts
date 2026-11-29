@@ -78,13 +78,14 @@ import {
   type PlaybookStepResult,
 } from '../workflow/WorkflowPlaybook';
 import { detectAgentNodeError } from '../workflow/agentNodeError';
+import { WorkflowHumanInputRequester, type WorkflowHumanInputReason } from '../workflow/WorkflowHumanInputRequester';
 import {
   inheritSubAgentToolPolicy,
   lockedCoreBlockedError,
   resolveAgentTaskForDispatch,
 } from '../workflow/lockedCoreRoutineExecution';
 
-import type { WorkflowPlaybookState, PlaybookNodeOutput } from '../workflow/types';
+import type { WorkflowPlaybookState, PlaybookNodeOutput, WorkflowHumanInputWait } from '../workflow/types';
 import { shouldWakeWorkflowConversation } from '../workflow/workflowContinuation';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
@@ -230,14 +231,104 @@ export class PlaybookController<TState = any> {
 
   private isProcessingPlaybook = false;
   private _continuationQueued = false;
+  /** A human decision this workflow waits on was answered while the walker was busy. */
+  private humanDecisionResumeQueued = false;
+  /** Decisions whose answer a re-entry is reading right now; a concurrent re-entry stays paused instead of applying it twice. */
+  private readonly consumingDecisions = new Set<string>();
 
   private isWorkflowLive(state: TState, executionId: string): boolean {
     const active = (state as any).metadata?.activeWorkflow;
     return active?.status === 'running' && active.executionId === executionId;
   }
 
-  constructor(graph: PlaybookGraphInterface<TState>, private readonly agentJobLivenessPolicy = new AgentJobLivenessPolicy()) {
+  constructor(graph: PlaybookGraphInterface<TState>, private readonly agentJobLivenessPolicy = new AgentJobLivenessPolicy(),
+    private readonly humanInput = new WorkflowHumanInputRequester()) {
     this.graph = graph;
+  }
+
+  /** Ask the human through the one decision funnel: a Decide row and a chat card with the same id. */
+  private askHuman(state: TState, reason: WorkflowHumanInputReason, nodeId: string, nodeLabel: string, prompt: string): Promise<string> {
+    const meta = (state as any).metadata ?? {};
+    return this.humanInput.ask({
+      conversationId: String(meta.threadId || ''),
+      channel:        String(meta.wsChannel || 'sulla-desktop'),
+      reason, nodeId, nodeLabel, prompt,
+      executionId:    meta.activeWorkflow?.executionId,
+    });
+  }
+
+  /** Save the decision this workflow now waits on in its own state, so only that decision's answer resumes it. */
+  private awaitHuman(state: TState, wait: WorkflowHumanInputWait): void {
+    const active = (state as any).metadata?.activeWorkflow;
+    if (active) active.humanInputWait = wait;
+    (state as any).metadata.waitingForUser = true;
+  }
+
+  /** True when this running workflow execution is paused on exactly this human decision. */
+  waitsOnHumanDecision(state: TState, executionId: string, decisionId: string): boolean {
+    const active: WorkflowPlaybookState | undefined = (state as any).metadata?.activeWorkflow;
+    if (!executionId || !decisionId || active?.status !== 'running' || active.executionId !== executionId) return false;
+    return active.pendingDecision?.humanDecisionId === decisionId || active.humanInputWait?.decisionId === decisionId;
+  }
+
+  /**
+   * Resume a workflow paused on a human decision once that decision is
+   * answered (in chat or on Decide). No chat message is sent: the walker
+   * re-enters and reads the decision's saved answer. Returns false when this
+   * execution is not waiting on that decision; a repeat call after the
+   * answer was consumed is therefore a no-op.
+   */
+  resumeFromHumanDecision(state: TState, executionId: string, decisionId: string): boolean {
+    if (!this.waitsOnHumanDecision(state, executionId, decisionId)) return false;
+    if (this.isProcessingPlaybook) {
+      this.humanDecisionResumeQueued = true;
+      this._continuationQueued = true;
+      return true;
+    }
+    setImmediate(() => {
+      if (this.isProcessingPlaybook) {
+        this.humanDecisionResumeQueued = true;
+        this._continuationQueued = true;
+        return;
+      }
+      this.processWorkflowPlaybook(state).catch(error => console.error('[PlaybookController] Resume from human decision failed:', error));
+    });
+    return true;
+  }
+
+  /**
+   * Consume the answer of the decision a hand-back or blocked sub-agent paused
+   * on. 'waiting' keeps the workflow paused (another chat message is not the
+   * answer); 'resumed' means the answer was applied exactly once.
+   */
+  private async consumeHumanInputWait(state: TState): Promise<'none' | 'waiting' | 'resumed'> {
+    const active: WorkflowPlaybookState | undefined = (state as any).metadata?.activeWorkflow;
+    const wait = active?.humanInputWait;
+    if (!active || !wait) return 'none';
+    if (this.consumingDecisions.has(wait.decisionId)) return 'waiting';
+    this.consumingDecisions.add(wait.decisionId);
+    let answer: string | undefined;
+    try { answer = await this.humanInput.answer(wait.decisionId) } finally { this.consumingDecisions.delete(wait.decisionId) }
+    if (answer === undefined) return 'waiting';
+    if (active.humanInputWait?.decisionId !== wait.decisionId) return 'waiting';
+    // Clear before acting, so a second re-entry can never apply the same answer again.
+    delete active.humanInputWait;
+    (state as any).metadata.waitingForUser = false;
+    if (wait.reason === 'agent-blocked' && wait.escalation) {
+      const esc = wait.escalation;
+      for (let index = this.pendingEscalations.length - 1; index >= 0; index--) {
+        if (this.pendingEscalations[index].nodeId === wait.nodeId) this.pendingEscalations.splice(index, 1);
+      }
+      const augmentedPrompt = `${ esc.prompt }\n\n[User provided the following input]\n${ answer }`;
+      console.log(`[PlaybookController] User answered blocked agent "${ wait.nodeLabel }" (decision ${ wait.decisionId }) — re-launching with the answer`);
+      this.pendingSubAgents.set(wait.nodeId, { nodeId: wait.nodeId, nodeLabel: wait.nodeLabel, agentId: esc.agentId, startedAt: Date.now() });
+      this.executeSubAgentWithRetry(state, wait.nodeId, esc.agentId, augmentedPrompt, esc.config, wait.nodeLabel, 3);
+      this.emitPlaybookEvent(state, 'node_started', { nodeId: wait.nodeId, nodeLabel: wait.nodeLabel, prompt: augmentedPrompt });
+      this.injectWorkflowMessage(state, `[Workflow: The user answered blocked sub-agent "${ wait.nodeLabel }" (decision ${ wait.decisionId })]\n${ answer }\n\nThe sub-agent has been re-launched with this answer.`, true);
+    } else {
+      this.injectWorkflowMessage(state, `[Workflow: The user answered "${ wait.nodeLabel }" (decision ${ wait.decisionId })]\n${ answer }`, true);
+    }
+    return 'resumed';
   }
 
   private async ensureWorkflowLease(state: TState, playbook: WorkflowPlaybookState): Promise<void> {
@@ -351,7 +442,9 @@ export class PlaybookController<TState = any> {
 
       if (this._continuationQueued) {
         this._continuationQueued = false;
-        const hasUndrained = this.pendingCompletions.length > 0 || this.pendingFailures.length > 0 || this.pendingEscalations.length > 0;
+        const resumeQueued = this.humanDecisionResumeQueued;
+        this.humanDecisionResumeQueued = false;
+        const hasUndrained = resumeQueued || this.pendingCompletions.length > 0 || this.pendingFailures.length > 0 || this.pendingEscalations.length > 0;
         if (hasUndrained) {
           console.log('[PlaybookController] Draining queued continuation after processWorkflowPlaybook unlock');
           setImmediate(async() => {
@@ -417,6 +510,13 @@ export class PlaybookController<TState = any> {
         // Redis flakiness shouldn't crash the workflow — just log and continue.
         console.warn('[PlaybookController] external stop/pause check failed:', err);
       }
+    }
+
+    // ── A hand-back or blocked sub-agent waits on its own decision ──
+    // Only that decision's saved answer resumes the workflow; any other chat turn leaves it paused.
+    if (await this.consumeHumanInputWait(state) === 'waiting') {
+      (state as any).metadata.waitingForUser = true;
+      return state;
     }
 
     // ── Drain persisted completions/failures/escalations from DB ──
@@ -485,7 +585,15 @@ export class PlaybookController<TState = any> {
 
       let resolveContent: string | undefined;
 
-      if (pendingSubtype === 'user-input') {
+      if (pendingSubtype === 'user-input' && playbook.pendingDecision.humanDecisionId) {
+        // The node resumes only from its own decision's saved answer (chat card or Decide), and only once.
+        const inputDecisionId = playbook.pendingDecision.humanDecisionId;
+        if (this.consumingDecisions.has(inputDecisionId)) return state;
+        this.consumingDecisions.add(inputDecisionId);
+        try { resolveContent = await this.humanInput.answer(inputDecisionId) } finally { this.consumingDecisions.delete(inputDecisionId) }
+        if (meta.activeWorkflow?.pendingDecision?.humanDecisionId !== inputDecisionId) return state;
+      } else if (pendingSubtype === 'user-input') {
+        // Checkpoints saved before user-input nodes asked through a decision.
         const lastUser = [...msgs].reverse().find((m: any) => m.role === 'user' && !m.content?.startsWith?.('[Workflow]'));
         resolveContent = lastUser?.content ? String(lastUser.content) : undefined;
       } else {
@@ -586,13 +694,14 @@ export class PlaybookController<TState = any> {
           }
         }
 
+        const handBackDecisionId = await this.askHuman(state, 'needs-user-input', completion.nodeId, completionLabel, handBack.summary);
+        this.awaitHuman(state, { decisionId: handBackDecisionId, reason: 'needs-user-input', nodeId: completion.nodeId, nodeLabel: completionLabel });
         const pauseMsg = `[Workflow Paused: "${ completionLabel }" needs user input]\n` +
           `${ handBack.summary }\n\n` +
-          `The workflow is paused. Tell the user what the agent needs and wait for their response.`;
+          `The workflow is paused. The question is saved as decision ${ handBackDecisionId } in this chat and in Decide. ` +
+          `Do not repeat or re-ask it; the workflow resumes from that decision's answer.`;
         this.injectWorkflowMessage(state, pauseMsg);
-        state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
 
-        (state as any).metadata.waitingForUser = true;
         return state;
       }
 
@@ -721,51 +830,30 @@ export class PlaybookController<TState = any> {
         console.log(`[PlaybookController] Orchestrator escalated blocked agent "${ esc.nodeLabel }" to user`);
       }
 
-      // Phase 2: Escalate to user
-      const lastUser = [...msgs].reverse().find((m: any) => m.role === 'user' && !m.content?.startsWith?.('[Workflow'));
-      const lastPauseMsg = [...msgs].reverse().find((m: any) =>
-        typeof m.content === 'string' && m.content.includes('[Workflow Paused:') && m.content.includes(esc.nodeLabel));
+      // Phase 2: Escalate to the human through one decision. Only that decision's saved
+      // answer re-launches the sub-agent (consumeHumanInputWait); the next chat message never does.
+      console.log(`[PlaybookController] Sub-agent "${ esc.nodeLabel }" blocked — pausing workflow for user input: ${ esc.question.slice(0, 200) }`);
 
-      const lastUserIdx = lastUser ? msgs.indexOf(lastUser) : -1;
-      const lastPauseIdx = lastPauseMsg ? msgs.indexOf(lastPauseMsg) : -1;
+      this.emitPlaybookEvent(state, 'workflow_paused', {
+        nodeId:    esc.nodeId,
+        nodeLabel: esc.nodeLabel,
+        reason:    'agent_blocked',
+        summary:   esc.question.slice(0, 500),
+      });
 
-      if (lastUserIdx > lastPauseIdx && lastPauseIdx >= 0) {
-        this.pendingEscalations.shift();
-        const userAnswer = String(lastUser.content);
-        const augmentedPrompt = `${ esc.prompt }\n\n[User provided the following input]\n${ userAnswer }`;
-        const maxRetries = 3;
+      const blockedDecisionId = await this.askHuman(state, 'agent-blocked', esc.nodeId, esc.nodeLabel, esc.question);
+      this.pendingEscalations.shift();
+      this.awaitHuman(state, {
+        decisionId: blockedDecisionId, reason: 'agent-blocked', nodeId: esc.nodeId, nodeLabel: esc.nodeLabel,
+        escalation: { agentId: esc.agentId, prompt: esc.prompt, config: esc.config, question: esc.question },
+      });
+      const pauseMsg = `[Workflow Paused: Sub-agent "${ esc.nodeLabel }" is blocked and needs user input]\n` +
+        `${ esc.question }\n\n` +
+        `The orchestrator could not answer this question. It is saved as decision ${ blockedDecisionId } in this chat and in Decide. ` +
+        `Do not repeat or re-ask it. The workflow is paused until the user answers.`;
 
-        console.log(`[PlaybookController] User responded to blocked agent "${ esc.nodeLabel }" — re-launching with user's answer`);
-
-        this.pendingSubAgents.set(esc.nodeId, {
-          nodeId:    esc.nodeId,
-          nodeLabel: esc.nodeLabel,
-          agentId:   esc.agentId,
-          startedAt: Date.now(),
-        });
-
-        this.executeSubAgentWithRetry(state, esc.nodeId, esc.agentId, augmentedPrompt, esc.config, esc.nodeLabel, maxRetries);
-        this.emitPlaybookEvent(state, 'node_started', { nodeId: esc.nodeId, nodeLabel: esc.nodeLabel, prompt: augmentedPrompt });
-      } else {
-        console.log(`[PlaybookController] Sub-agent "${ esc.nodeLabel }" blocked — pausing workflow for user input: ${ esc.question.slice(0, 200) }`);
-
-        this.emitPlaybookEvent(state, 'workflow_paused', {
-          nodeId:    esc.nodeId,
-          nodeLabel: esc.nodeLabel,
-          reason:    'agent_blocked',
-          summary:   esc.question.slice(0, 500),
-        });
-
-        const pauseMsg = `[Workflow Paused: Sub-agent "${ esc.nodeLabel }" is blocked and needs user input]\n` +
-          `${ esc.question }\n\n` +
-          `The orchestrator could not answer this question. Tell the user what the agent needs. The workflow is paused until the user responds.`;
-
-        this.injectWorkflowMessage(state, pauseMsg);
-        state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
-
-        (state as any).metadata.waitingForUser = true;
-        return state;
-      }
+      this.injectWorkflowMessage(state, pauseMsg);
+      return state;
     }
 
     // ── Inject pending sub-agent status ──
@@ -2084,9 +2172,15 @@ export class PlaybookController<TState = any> {
           this.emitPlaybookEvent(state, 'node_started', { nodeId: step.nodeId, nodeLabel: uiNodeLabel });
           this.emitPlaybookEvent(state, 'node_waiting', { nodeId: step.nodeId, nodeLabel: uiNodeLabel, output: { promptText: step.promptText } });
 
-          this.injectWorkflowMessage(state, `[Workflow: User Input Required]\nThe workflow needs input from the user before it can continue.\n\nPrompt to present: ${ step.promptText }\n\nAsk the user this question now. Do NOT answer it yourself — wait for the user to respond.`);
+          // The prompt becomes one open-text decision (Decide row + chat card); its answer resumes this node.
+          const inputDecisionId = await this.askHuman(state, 'user-input', step.nodeId, uiNodeLabel, String(step.promptText ?? ''));
+          const waitingPlaybook = meta.activeWorkflow;
+          if (waitingPlaybook?.pendingDecision?.nodeId === step.nodeId) {
+            meta.activeWorkflow = { ...waitingPlaybook, pendingDecision: { ...waitingPlaybook.pendingDecision, humanDecisionId: inputDecisionId } };
+          }
 
-          state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+          this.injectWorkflowMessage(state, `[Workflow: User Input Required]\nThe workflow needs input from the user before it can continue.\n\nPrompt: ${ step.promptText }\n\nIt is saved as decision ${ inputDecisionId } in this chat and in Decide. Do NOT repeat, re-ask or answer it yourself; the workflow resumes from that decision's answer.`);
+          (state as any).metadata.waitingForUser = true;
 
           return state;
         }
