@@ -10,6 +10,7 @@ import { VaultIpcInputPolicy } from './VaultIpcInputPolicy';
 import { VaultStatusMonitor } from './VaultStatusMonitor';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+import { VaultOpenSignal } from '@pkg/window/VaultOpenSignal';
 
 const console = Logging.sulla;
 
@@ -50,19 +51,16 @@ type VaultOpenExitReason =
   | 'vault tab host no longer belongs to its window'
   | 'vault view was cancelled before attach'
   | 'open aborted while waiting for vault service'
-  | 'open aborted while preparing vault view';
-
-/** Rejection used when a superseded or hidden open stops waiting. */
-class VaultOpenAbortedError extends Error {
-  constructor() { super('Vault view open was aborted') }
-}
+  | 'open aborted while preparing vault view'
+  | 'open aborted while loading vault view';
 
 /**
  * One in-flight `vault:view-open`. Hide and Retry cancel it so its handler settles
- * promptly as cancelled instead of waiting for readiness or the 90s budget.
+ * promptly as cancelled instead of waiting for readiness, the view load or the 90s budget.
  */
 class VaultViewOpenAttempt {
   private readonly controller = new AbortController();
+  private readonly guard = new VaultOpenSignal(this.controller.signal);
   promise: Promise<VaultViewOpenResult> = Promise.resolve({ state: 'cancelled' });
 
   constructor(readonly startedAt: number) {}
@@ -73,15 +71,8 @@ class VaultViewOpenAttempt {
 
   cancel(): void { this.controller.abort() }
 
-  /** Settles with `work`, or rejects with VaultOpenAbortedError as soon as the attempt is cancelled. */
-  whileActive<T>(work: Promise<T>): Promise<T> {
-    if (this.aborted) return Promise.reject(new VaultOpenAbortedError());
-    return new Promise<T>((resolve, reject) => {
-      const onAbort = () => reject(new VaultOpenAbortedError());
-      this.signal.addEventListener('abort', onAbort, { once: true });
-      work.then(resolve, reject).finally(() => this.signal.removeEventListener('abort', onAbort));
-    });
-  }
+  /** Settles with `work`, or rejects as soon as the attempt is cancelled. */
+  whileActive<T>(work: Promise<T>): Promise<T> { return this.guard.whileActive(work) }
 }
 
 /** Vault status polling, metadata-only integration bridges and the isolated vault view. */
@@ -300,7 +291,13 @@ export class VaultViewIpc implements MainProcessIpcStep {
           this.logOpenExit('open aborted while preparing vault view', openStartedAt);
           return { state: 'cancelled' };
         }
-        await createViewPromise.catch(() => undefined);
+        try {
+          // A failed session must not pin the open to a renderer preparation that never settles.
+          await attempt.whileActive(createViewPromise.catch(() => undefined));
+        } catch {
+          this.logOpenExit('open aborted while preparing vault view', openStartedAt);
+          return { state: 'cancelled' };
+        }
         if (!vaultViewManager.isCurrent(reservation)) {
           this.logOpenExit('reservation superseded while preparing vault view', openStartedAt);
           return { state: 'cancelled' };
@@ -352,7 +349,12 @@ export class VaultViewIpc implements MainProcessIpcStep {
         hint?.theme,
         undefined,
         { requestedAt: openStartedAt, waitUntilStartedMs, createHumanSessionMs, createViewMs, onLoadURLComplete: durationMs => { loadURLMs = durationMs } },
+        attempt.signal,
       );
+      if (!opened && attempt.aborted) {
+        this.logOpenExit('open aborted while loading vault view', openStartedAt);
+        return { state: 'cancelled' };
+      }
       if (!opened) {
         if (vaultViewManager.isCurrent(reservation)) vaultViewManager.hide(ownerId, parentWindow);
         this.logOpenExit('vault view was cancelled before attach', openStartedAt);

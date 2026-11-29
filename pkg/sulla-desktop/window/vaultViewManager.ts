@@ -6,6 +6,7 @@
 import Logging from '@pkg/utils/logging';
 import type { WebContentsView } from 'electron';
 
+import { VaultOpenSignal } from './VaultOpenSignal';
 import { VaultRendererFactory, type CreatedVaultView } from './VaultRendererFactory';
 
 import { VAULT_HTTPS_ORIGIN } from '@pkg/main/vaultTls';
@@ -47,6 +48,8 @@ interface VaultWindowState {
   expiryTimer: ReturnType<typeof setTimeout> | null;
   sessionExpiresAt: number | null;
   targetUrl: string | null;
+  /** Generation of the open that last started a load in `view`; a newer open taking the view over changes it. */
+  loadGeneration: number | null;
   window: Electron.BrowserWindow;
 }
 
@@ -64,7 +67,9 @@ type VaultViewExitReason =
   | 'tab host disposed before attachment'
   | 'reservation superseded while loading vault UI'
   | 'reservation superseded after view load failure'
-  | 'reservation superseded before view attach';
+  | 'reservation superseded before view attach'
+  | 'open aborted during view creation'
+  | 'open aborted while loading vault UI';
 
 /** Dedicated human-only vault view. It is never registered as a browser tab. */
 export class VaultViewManager {
@@ -78,7 +83,7 @@ export class VaultViewManager {
         isolatedSession: null, preparedView: null, preparingView: null,
         ownerId: null, attachedOwnerId: null, generation: 0, window, themeCss: '',
         themeKey: null, themeUpdate: Promise.resolve(), keepAliveTimer: null, expiryTimer: null,
-        sessionExpiresAt: null, targetUrl: null,
+        sessionExpiresAt: null, targetUrl: null, loadGeneration: null,
       };
       this.windows.set(window.id, state);
       window.once('closed', () => { this.destroyWindow(window.id) });
@@ -105,9 +110,17 @@ export class VaultViewManager {
     return !!state && state.ownerId === reservation.ownerId && state.generation === reservation.generation;
   }
 
+  /**
+   * True only when this owner's vault UI finished loading and is on screen, or is
+   * parked solely because its tab host is hidden (it re-attaches with the host).
+   * A reserved view that is still loading does not count: the page keeps its
+   * watchdog and Retry until the vault is really showing.
+   */
   hasOwnerView(window: Electron.BrowserWindow, ownerId: string): boolean {
     const state = this.windows.get(window.id);
-    return !!state && state.attachedOwnerId === ownerId && !!state.view && !state.view.webContents.isDestroyed();
+    if (!state || state.attachedOwnerId !== ownerId || !state.ready) return false;
+    if (!state.view || state.view.webContents.isDestroyed()) return false;
+    return state.attached || state.hostBounds === null;
   }
 
   hasActiveOwner(): boolean {
@@ -123,8 +136,10 @@ export class VaultViewManager {
     theme?: unknown,
     preparedView?: CreatedVaultView | null,
     timings?: VaultOpenTimings,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const requestedAt = performance.now();
+    const step = new VaultOpenSignal(signal);
     if (!this.isCurrent(reservation)) {
       this.logOpenExit('reservation stale before view show', requestedAt);
       this.discardPreparedView(preparedView ?? null);
@@ -146,7 +161,19 @@ export class VaultViewManager {
     state.themeCss = this.themeCssOrUnthemed(theme, 'open');
     const startedAt = performance.now();
     if (!state.view || state.view.webContents.isDestroyed() || !state.isolatedSession) {
-      const created = preparedView ?? state.preparedView ?? await this.createView(window);
+      let created = preparedView ?? state.preparedView;
+      if (!created) {
+        const creating = this.createView(window);
+        try {
+          created = await step.whileActive(creating);
+        } catch (error) {
+          if (!step.aborted) throw error;
+          // Nobody will adopt this renderer; close it whenever the factory finishes.
+          creating.then(late => this.discardCreatedView(late), () => undefined);
+          this.logOpenExit('open aborted during view creation', startedAt);
+          return false;
+        }
+      }
       if (!this.isCurrent(reservation)) {
         this.logOpenExit('reservation superseded during view creation', startedAt);
         if (state.preparedView !== created) this.discardCreatedView(created);
@@ -189,16 +216,24 @@ export class VaultViewManager {
     }
 
     const loadStartedAt = performance.now();
+    let loadSettled = !targetChanged;
+    state.loadGeneration = reservation.generation;
     try {
       const previousPaint = state.themeUpdate;
-      if (targetChanged) await view.webContents.loadURL(target.toString());
+      if (targetChanged) await step.whileActive(view.webContents.loadURL(target.toString()));
+      loadSettled = true;
       if (!this.isCurrent(reservation)) {
         this.logOpenExit('reservation superseded while loading vault UI', startedAt);
         return false;
       }
       state.targetUrl = target.toString();
-      await (state.themeUpdate === previousPaint ? this.paintTheme(state, view) : state.themeUpdate);
+      await step.whileActive(state.themeUpdate === previousPaint ? this.paintTheme(state, view) : state.themeUpdate);
     } catch (error) {
+      if (step.aborted) {
+        if (!loadSettled) this.discardAbandonedLoad(state, view, reservation.generation);
+        this.logOpenExit('open aborted while loading vault UI', startedAt);
+        return false;
+      }
       if (!this.isCurrent(reservation)) {
         this.logOpenExit('reservation superseded after view load failure', startedAt);
         return false;
@@ -207,7 +242,7 @@ export class VaultViewManager {
       throw error;
     }
 
-    if (!this.isCurrent(reservation)) {
+    if (step.aborted || !this.isCurrent(reservation)) {
       this.logOpenExit('reservation superseded before view attach', startedAt);
       return false;
     }
@@ -217,6 +252,23 @@ export class VaultViewManager {
     timings?.onLoadURLComplete?.(loadURLMs);
     console.info(`[VaultView] open timing waitUntilStarted=${timings?.waitUntilStartedMs ?? 0}ms createHumanSession=${timings?.createHumanSessionMs ?? 0}ms createView=${timings?.createViewMs ?? Math.round(loadStartedAt - startedAt)}ms loadURL=${loadURLMs}ms total=${Math.round(performance.now() - (timings?.requestedAt ?? startedAt))}ms`);
     return true;
+  }
+
+  /**
+   * An aborted open left `view` mid-navigation. Its page state is unknown (it may have
+   * consumed a one-time grant), so close it rather than keep it for reuse. A newer open
+   * that already took the view over owns it, and is left alone.
+   */
+  private discardAbandonedLoad(state: VaultWindowState, view: WebContentsView, generation: number): void {
+    if (state.view !== view || state.loadGeneration !== generation) return;
+    this.detachView(state);
+    state.view = null;
+    state.targetUrl = null;
+    state.themeKey = null;
+    state.loadGeneration = null;
+    if (!view.webContents.isDestroyed()) view.webContents.close();
+    void state.isolatedSession?.clearStorageData();
+    state.isolatedSession = null;
   }
 
   private paintTheme(state: VaultWindowState, view: WebContentsView): Promise<void> {
