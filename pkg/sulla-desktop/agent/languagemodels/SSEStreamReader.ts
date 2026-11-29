@@ -8,25 +8,34 @@ export interface SSEEvent {
   data:   string;
 }
 
-/** Reads and parses a provider SSE body without inferring liveness from silence. */
+/**
+ * Reads and parses a provider SSE body without inferring liveness from silence.
+ * A caller abort ends the stream quietly: events already received are kept (the
+ * caller keeps its partial text) and the pending body read is cancelled so the
+ * reader is never left locked waiting on a provider that will not answer.
+ */
 export class SSEStreamReader {
   async *read(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<SSEEvent> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    let cancelReason: unknown;
+    let cancelled = false;
 
     try {
       while (true) {
         if (signal?.aborted) {
-          cancelReason = signal.reason ?? new DOMException('Operation aborted', 'AbortError');
-          throw cancelReason;
+          cancelled = true;
+          break;
         }
 
-        const { done, value } = await this.readChunk(reader, signal);
-        if (done) break;
+        const chunk = await this.readChunk(reader, signal);
+        if (chunk === 'aborted') {
+          cancelled = true;
+          break;
+        }
+        if (chunk.done) break;
 
-        buffer += decoder.decode(value, { stream: true });
+        buffer += decoder.decode(chunk.value, { stream: true });
         const parts = buffer.split('\n\n');
         buffer = parts.pop()!;
 
@@ -39,29 +48,31 @@ export class SSEStreamReader {
       buffer += decoder.decode();
       const parsed = this.parseBlock(buffer.trim());
       if (parsed) yield parsed;
-    } catch (error) {
-      if (signal?.aborted) cancelReason = error;
-      throw error;
     } finally {
-      if (cancelReason !== undefined) {
+      if (cancelled) {
         // Cancellation resolves a pending reader.read(); don't wait on its promise.
-        void reader.cancel(cancelReason).catch(() => undefined);
+        void reader.cancel(signal?.reason).catch(() => undefined);
       }
       try { reader.releaseLock() } catch { /* cancellation may still be resolving a pending read */ }
     }
   }
 
-  private async readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal?: AbortSignal): Promise<ReadableStreamReadResult<Uint8Array>> {
+  /** The next chunk, or 'aborted' when the caller stops first (or the body read fails because of that stop). */
+  private async readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal?: AbortSignal): Promise<ReadableStreamReadResult<Uint8Array> | 'aborted'> {
     if (!signal) return reader.read();
     let abortHandler: (() => void) | undefined;
-    const aborted = new Promise<never>((_resolve, reject) => {
-      abortHandler = () => reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'));
+    const aborted = new Promise<'aborted'>(resolve => {
+      abortHandler = () => resolve('aborted');
       signal.addEventListener('abort', abortHandler, { once: true });
       if (signal.aborted) abortHandler();
     });
 
     try {
       return await Promise.race([reader.read(), aborted]);
+    } catch (error) {
+      // A fetch sharing the caller's signal errors its body on abort; that is the same stop.
+      if (signal.aborted) return 'aborted';
+      throw error;
     } finally {
       if (abortHandler) signal.removeEventListener('abort', abortHandler);
     }

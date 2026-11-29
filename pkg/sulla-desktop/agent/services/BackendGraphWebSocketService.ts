@@ -161,7 +161,8 @@ export class BackendGraphWebSocketService {
     list: () => agentJobProvider.jobs.jobsForList(1, false),
     getJob: jobId => agentJobProvider.jobs.job(jobId),
   }, new HiddenAgentRunInterrupter({ get: threadId => GraphRegistry.get(threadId)?.state }), (job, taskIndex, generation, threadId) =>
-    this.resumeInterruptedTask(job, taskIndex, { jobId: job.jobId, taskIndex, generation, threadId }));
+    this.resumeInterruptedTask(job, taskIndex, { jobId: job.jobId, taskIndex, generation, threadId }),
+  { hasPendingDecision: threadId => this.hasPendingDecision(threadId) });
   private recoveryStarted = false;
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
@@ -1354,7 +1355,7 @@ export class BackendGraphWebSocketService {
     for (;;) {
       await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
       try {
-        await this.recoverRuntimeWork(); await agentJobProvider.workSleepPrevention.reconcileAfterRecovery().catch(error => console.warn('[BackendGraphWS] Agent-work sleep hold recovery failed:', error));
+        await this.recoverRuntimeWork();
         return;
       } catch (error: any) {
         if (error?.name === 'AbortError' || this.recoveryAbort.signal.aborted) return;

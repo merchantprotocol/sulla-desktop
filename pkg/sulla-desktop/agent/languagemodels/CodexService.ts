@@ -27,6 +27,7 @@ import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivit
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
 import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
+import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { CodexFailureDiagnostics } from './codexFailureDiagnostics';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
@@ -362,7 +363,11 @@ export class CodexService extends BaseLanguageModel {
     return Promise.resolve(true);
   }
 
-  constructor(agentAwarenessPolicy = new AgentAwarenessPolicy(), private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter) {
+  constructor(
+    agentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
+    private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
+  ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
   }
@@ -957,7 +962,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // bridge lease (vault authority, first-run pending bridge) under the lease's pod.
       const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? executionAuth?.podId;
       const liveness = new RunLivenessClock(CODEX_STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, undefined,
-        () => providerBridgeActivity.lastModelOutputAt(providerBridgePodId));
+        () => providerBridgeActivity.lastModelOutputAt(providerBridgePodId), this.livenessClocks.create());
       const stallRecoveryPolicy = new CliStallRecoveryPolicy();
       let hungTool: RunToolInFlight | undefined;
       let lastBridgeOutputReportedAt = providerBridgeActivity.lastModelOutputAt(providerBridgePodId);
@@ -967,7 +972,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // Surface provider retry state to the job, but never refresh the watchdog clock here.
       unsubscribeProviderBridgeRetryStatus = providerBridgeActivity.subscribeRetryStatus(providerBridgePodId, event => {
         if (settled) return;
-        liveness.touch();
         if (event.status === 429) {
           stallEvidence.providerRetry(429); latestRateLimitReason = event.reason?.trim() || latestRateLimitReason || 'reason unavailable';
           emitActivity('Codex is rate-limited, retrying', 'status');
@@ -1035,9 +1039,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // Jonathon's rules: Codex must not sit silent for more than three
       // minutes (2026-11-23), and silence means the WHOLE loop is idle
       // (2026-11-24): no stream byte, no JSONL event, no provider stream chunk
-      // and no tool call still running. Provider retry/backoff status (429/503)
-      // counts as activity; a tool past LONG_TOOL_CEILING_MS is reported as hung
-      // tool, not a dead agent.
+      // and no tool call still running. Provider retry status (429/503) never
+      // counts (it is recorded as stall evidence only). A tool running past
+      // LONG_TOOL_CEILING_MS is reported as a hung tool, not a dead agent.
       const STALL_CHECK_MS = 30 * 1_000;
       let stalled = false;
       let stallTimer: NodeJS.Timeout | null = null;
@@ -1049,11 +1053,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         unsubscribeProviderBridgeRetryStatus();
         unsubscribeProviderBridgeRetryStatus = () => {};
       };
-      const stallErrorMessage = () => hungTool
+      const stallErrorMessage = () => stallEvidence.withEvidencePointer(hungTool
         ? `Codex ${ liveness.describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
         : latestRateLimitReason
           ? `Codex stalled: no output for 3 minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
-          : 'Codex stalled: no output for 3 minutes';
+          : 'Codex stalled: no output for 3 minutes');
       const startStallWatchdog = () => {
         liveness.start();
         stallEvidence.event('spawn');
@@ -1073,12 +1077,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
           stalled = true;
           stopStallWatchdog();
-          void stallEvidence.recordRunStall({ child: proc, providerPid: codexPid, stderr: stderrBuffer, promptLength: prompt.length, liveness, messages })
-            .catch(() => { log.warn('[CodexService] Could not persist CLI stall evidence before teardown') })
-            .then(() => {
-            cleanupMcp(); log.warn(`[CodexService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing codex (convId=${ convId })`); killSpawn();
-            scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool));
-          });
+          // Evidence is captured before the kill, but the write is bounded: teardown always runs.
+          void stallEvidence.recordRunStallWithin({ child: proc, providerPid: codexPid, stderr: stderrBuffer, promptLength: prompt.length, liveness, messages })
+            .then(status => {
+              if (status === 'failed' || status === 'timed_out') log.warn(`[CodexService] CLI stall evidence was not persisted before teardown (${ status })`);
+            })
+            .finally(() => {
+              cleanupMcp();
+              log.warn(`[CodexService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing codex (convId=${ convId })`);
+              killSpawn();
+              scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool));
+            })
+            .catch(error => log.error('[CodexService] Stall teardown failed:', error));
         }, STALL_CHECK_MS);
       };
       proc.once('spawn', startStallWatchdog);
@@ -1570,8 +1580,9 @@ export function getCodexService(): CodexService {
 }
 
 /** Create a fresh (non-singleton) CodexService with a specific model override. */
-export function createCodexService(model: string, effort?: string, stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter): CodexService {
-  const svc = new CodexService(undefined, stallEvidenceWriter);
+export function createCodexService(model: string, effort?: string, stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
+  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory()): CodexService {
+  const svc = new CodexService(undefined, stallEvidenceWriter, livenessClocks);
   svc.setModel(model);
   svc.setEffort(effort);
   return svc;

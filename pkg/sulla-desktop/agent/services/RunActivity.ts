@@ -32,6 +32,8 @@ export class RunActivityTracker implements RunActivityChangeSource {
   private readonly toolSteps = new Map<string, Map<string, string>>();
   private readonly completedToolSteps = new Map<string, Set<string>>();
   private readonly providerTurns = new Map<string, { codex: number; claude: number }>();
+  /** Settled keys whose final action telemetry is kept for history views, oldest first. */
+  private readonly settledKeys = new Set<string>();
 
   private readonly clock: () => number;
   private readonly toWallTime: (logicalTime: number) => number;
@@ -41,6 +43,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
     private readonly tools: Pick<typeof runTools, 'inFlight' | 'clearKey'> = runTools,
     clock?: () => number,
     toWallTime?: (logicalTime: number) => number,
+    private readonly settledHistoryLimit = 500,
   ) {
     this.clock = clock ?? (() => runActivityClock.now());
     this.toWallTime = toWallTime ?? (clock ? logicalTime => logicalTime : logicalTime => runActivityClock.toWallTime(logicalTime));
@@ -50,6 +53,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
     if (!key) return;
     const activeCount = this.activeRuns.get(key) ?? 0;
     this.activeRuns.set(key, activeCount + 1);
+    this.settledKeys.delete(key);
     this.lastActivity.set(key, this.clock());
     if (activeCount === 0) {
       this.actionCounts.set(key, 0);
@@ -96,6 +100,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
       }
     }
     const at = this.clock();
+    this.settledKeys.delete(taskKey);
     this.lastActivity.set(taskKey, at);
     this.actionCounts.set(taskKey, (this.actionCounts.get(taskKey) ?? 0) + 1);
     this.lastActions.set(taskKey, { kind, label: resolvedLabel, at: new Date(at).toISOString() });
@@ -239,6 +244,33 @@ export class RunActivityTracker implements RunActivityChangeSource {
     this.tools.clearKey(key);
     this.lease.release(`run:${ key }`);
     this.emit([key]);
+  }
+
+  /**
+   * The job or task behind this key settled (returned, failed, stopped). Drops its live
+   * clock, tool steps and in-flight tools. Its final action count and last action stay
+   * readable for history views, bounded to the most recent settled keys.
+   */
+  settle(key: string): void {
+    if (!key) return;
+    const hadRun = this.activeRuns.delete(key);
+    const hadLiveState = [this.lastActivity, this.toolSteps, this.completedToolSteps, this.providerTurns]
+      .map(map => map.delete(key)).some(Boolean);
+    this.tools.clearKey(key);
+    if (hadRun) this.lease.release(`run:${ key }`);
+    this.retainSettledTelemetry(key);
+    if (hadRun || hadLiveState) this.emit([key]);
+  }
+
+  private retainSettledTelemetry(key: string): void {
+    this.settledKeys.delete(key);
+    if (this.actionCounts.has(key) || this.lastActions.has(key)) this.settledKeys.add(key);
+    for (const oldest of this.settledKeys) {
+      if (this.settledKeys.size <= this.settledHistoryLimit) break;
+      this.settledKeys.delete(oldest);
+      this.actionCounts.delete(oldest);
+      this.lastActions.delete(oldest);
+    }
   }
 }
 

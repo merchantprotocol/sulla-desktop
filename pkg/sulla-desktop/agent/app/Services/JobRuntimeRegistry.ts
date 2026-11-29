@@ -24,6 +24,19 @@ export class JobRuntimeRegistry extends Service {
     return scope;
   }
 
+  /**
+   * The job settled. Its abort scope is no longer needed by any runner; recovered and woken
+   * jobs never enter `jobs`, so cache eviction alone would keep their scopes forever. A
+   * stopped job's scope is aborted first, so a stop whose abort call runs after the durable
+   * write (stopTask, stopCascade) still reaches the runner.
+   */
+  releaseAbortScope(jobId: string, aborted: boolean): void {
+    const scope = this.abortScopes.get(jobId);
+    if (!scope) return;
+    if (aborted) scope.abortJob();
+    this.abortScopes.delete(jobId);
+  }
+
   /** Bounds only settled cache entries; durable rows remain available for rehydration. */
   evictSettledTerminalJobs(limit = JobRuntimeRegistry.DEFAULT_TERMINAL_CACHE_LIMIT): string[] {
     const candidates = Array.from(this.jobs.values())

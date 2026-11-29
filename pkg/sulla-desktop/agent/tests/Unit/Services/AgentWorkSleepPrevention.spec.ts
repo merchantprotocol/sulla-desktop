@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
-import { AgentWorkSleepPrevention } from '../../../app/Services/AgentWorkSleepPrevention';
+import { AgentWorkSleepPrevention, type AgentWorkPowerHold } from '../../../app/Services/AgentWorkSleepPrevention';
+import { LazySleepPreventionHold, type ChatActivityPowerApi } from '../../../app/Services/LazySleepPreventionHold';
 import { AgentStateService, type AgentStateStore } from '../../../app/Services/AgentStateService';
 import type { AgentJob, AgentJobTask } from '../../../tools/agents/jobRegistry';
 
@@ -22,74 +23,122 @@ class InMemoryAgentJobStore implements AgentStateStore {
 }
 
 const task = (overrides: Partial<AgentJobTask> = {}): AgentJobTask => ({ agentId: 'worker', label: 'Worker', prompt: 'work', status: 'running', ...overrides });
-const job = (jobId: string): AgentJob => ({ jobId, status: 'running', createdAt: 1, finishedAt: null, taskCount: 1, results: [], tasks: [task()], visibility: 'hidden' });
+const job = (jobId: string, tasks: AgentJobTask[] = [task()], visibility: AgentJob['visibility'] = 'hidden'): AgentJob =>
+  ({ jobId, status: 'running', createdAt: 1, finishedAt: null, taskCount: tasks.length, results: [], tasks, visibility });
 
 function stateHarness(jobs: AgentJob[] = []) {
   const store = new InMemoryAgentJobStore(jobs);
   return { store, states: new AgentStateService(store, { jobs: new Map() }) };
 }
 
+/** Records the real hold transitions the power service would see. */
+class RecordingPowerHold implements AgentWorkPowerHold {
+  readonly calls: string[] = [];
+  acquire(key: string): void { this.calls.push(`acquire:${ key }`) }
+  release(key: string): void { this.calls.push(`release:${ key }`) }
+}
+
+const setTask = (states: AgentStateService, jobId: string, taskIndex: number, patch: Partial<AgentJobTask>) =>
+  states.update(jobId, current => ({ ...current, tasks: current.tasks.map((child, index) => index === taskIndex ? { ...child, ...patch } : child) }));
+
 describe('agent work sleep prevention', () => {
-  it('acquires the hold when the first running job starts', async() => {
-    // risk: an active delegated worker lets the Mac sleep before it can finish.
+  it('holds only while a hidden runner is executing, not for a durable running row alone', async() => {
+    // risk: the Mac never idle-sleeps because a queued, crashed or waiting row says "running" for days.
     const { states } = stateHarness();
-    const start = vi.fn(), stop = vi.fn();
-    const work = new AgentWorkSleepPrevention(states, { startCaffeinate: start, stopCaffeinate: stop });
+    const hold = new RecordingPowerHold();
+    const work = new AgentWorkSleepPrevention(states, hold);
 
-    await states.create(job('job-a'));
-    expect(start).toHaveBeenCalledTimes(1);
-    expect(start).toHaveBeenCalledWith('agent-work');
-    expect(stop).not.toHaveBeenCalled();
+    await states.create(job('job-a', [task({ status: 'queued' })]));
+    await setTask(states, 'job-a', 0, { status: 'running' });
+    expect(hold.calls).toEqual([]);
+
+    work.taskRunnerStarted('job-a', 0);
+    expect(hold.calls).toEqual(['acquire:agent-work']);
+    work.taskRunnerEnded('job-a', 0);
+    expect(hold.calls).toEqual(['acquire:agent-work', 'release:agent-work']);
   });
 
-  it('keeps the hold while any running job remains and releases after the last one ends', async() => {
-    // risk: finishing one worker releases sleep prevention while a sibling worker is still running.
+  it('releases while the task waits on the human with an open blocker and re-acquires when it resumes', async() => {
+    // risk: a worker blocked on Jonathon keeps caffeinate on until he answers, possibly days later.
     const { states } = stateHarness();
-    const start = vi.fn(), stop = vi.fn();
-    const work = new AgentWorkSleepPrevention(states, { startCaffeinate: start, stopCaffeinate: stop });
-
-    await states.create(job('job-a'));
+    const hold = new RecordingPowerHold();
+    const work = new AgentWorkSleepPrevention(states, hold);
     await states.create(job('job-b'));
-    await states.update('job-a', current => ({ ...current, tasks: current.tasks.map(child => ({ ...child, status: 'completed' })) }));
-    expect(stop).not.toHaveBeenCalled();
-    await states.update('job-b', current => ({ ...current, tasks: current.tasks.map(child => ({ ...child, status: 'completed' })) }));
-    expect(stop).toHaveBeenCalledTimes(1);
+    work.taskRunnerStarted('job-b', 0);
+
+    await setTask(states, 'job-b', 0, { status: 'blocked' });
+    expect(hold.calls).toEqual(['acquire:agent-work', 'release:agent-work']);
+    await setTask(states, 'job-b', 0, { status: 'running' });
+    expect(hold.calls).toEqual(['acquire:agent-work', 'release:agent-work', 'acquire:agent-work']);
   });
 
-  it('does not start or stop the same keyed hold twice for duplicate state events', async() => {
-    // risk: duplicate notifications leak caffeinate holders or stop another active run's hold.
+  it('never holds for an idle tab job, but holds for its live chat turn', async() => {
+    // risk: a tab job idling on the human prevents sleep; or a live tab turn is App-Napped mid-run.
     const { states } = stateHarness();
-    const start = vi.fn(), stop = vi.fn();
-    const work = new AgentWorkSleepPrevention(states, { startCaffeinate: start, stopCaffeinate: stop });
+    const hold = new RecordingPowerHold();
+    const work = new AgentWorkSleepPrevention(states, hold);
+    await states.create(job('tab-job', [task()], 'tab'));
+    work.taskRunnerStarted('tab-job', 0);
+    expect(hold.calls).toEqual([]);
 
-    await states.create(job('same-job'));
-    await states.create(job('same-job'));
-    work.chatRunStarted('graph:one');
-    work.chatRunStarted('graph:one');
-    expect(start).toHaveBeenCalledTimes(1);
-    await states.update('same-job', current => ({ ...current, tasks: current.tasks.map(child => ({ ...child, status: 'completed' })) }));
-    expect(stop).not.toHaveBeenCalled();
-    work.chatRunEnded('graph:one');
-    work.chatRunEnded('graph:one');
-    expect(stop).toHaveBeenCalledTimes(1);
-
-    work.chatRunStarted('graph:two');
-    work.chatRunEnded('graph:two');
-    expect(start).toHaveBeenCalledTimes(2);
-    expect(stop).toHaveBeenCalledTimes(2);
+    work.chatRunStarted('sulla-desktop:tab-thread');
+    work.chatRunStarted('sulla-desktop:tab-thread');
+    expect(hold.calls).toEqual(['acquire:agent-work']);
+    work.chatRunEnded('sulla-desktop:tab-thread');
+    work.chatRunEnded('sulla-desktop:tab-thread');
+    expect(hold.calls).toEqual(['acquire:agent-work', 'release:agent-work']);
   });
 
-  it('re-evaluates durable running jobs after startup recovery', async() => {
-    // risk: after restart, no new state transition arrives to acquire the lost process-local sleep hold.
-    const { states } = stateHarness([job('recovered-job')]);
-    const start = vi.fn(), stop = vi.fn();
-    const work = new AgentWorkSleepPrevention(states, { startCaffeinate: start, stopCaffeinate: stop });
+  it('keeps the hold while a sibling runner or an overlapping runner for the same task is still live', async() => {
+    // risk: one worker finishing releases sleep prevention while another worker is still running.
+    const { states } = stateHarness();
+    const hold = new RecordingPowerHold();
+    const work = new AgentWorkSleepPrevention(states, hold);
+    await states.create(job('job-c', [task(), task()]));
 
-    expect(start).not.toHaveBeenCalled();
-    await work.reconcileAfterRecovery();
-    await work.reconcileAfterRecovery();
-    expect(start).toHaveBeenCalledTimes(1);
-    expect(start).toHaveBeenCalledWith('agent-work');
-    expect(stop).not.toHaveBeenCalled();
+    work.taskRunnerStarted('job-c', 0);
+    work.taskRunnerStarted('job-c', 1);
+    work.taskRunnerStarted('job-c', 1);
+    await setTask(states, 'job-c', 0, { status: 'completed', returnedAt: 5 });
+    work.taskRunnerEnded('job-c', 0);
+    work.taskRunnerEnded('job-c', 1);
+    expect(hold.calls).toEqual(['acquire:agent-work']);
+    work.taskRunnerEnded('job-c', 1);
+    work.taskRunnerEnded('job-c', 1);
+    expect(hold.calls).toEqual(['acquire:agent-work', 'release:agent-work']);
+  });
+
+  it('holds a chat-activity lease (caffeinate + prevent-app-suspension) and loads the power module only on first use', async() => {
+    // risk: hidden workers lose prevent-app-suspension, or loading the job provider crashes on a partial power module.
+    const { states } = stateHarness();
+    const api: ChatActivityPowerApi = { acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() };
+    const load = vi.fn(async() => api);
+    const lazy = new LazySleepPreventionHold(load);
+    const work = new AgentWorkSleepPrevention(states, lazy);
+    await states.create(job('job-d'));
+    expect(load).not.toHaveBeenCalled();
+
+    work.taskRunnerStarted('job-d', 0);
+    work.taskRunnerEnded('job-d', 0);
+    await lazy.settled();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(api.acquireChatActivity).toHaveBeenCalledWith('agent-work');
+    expect(api.releaseChatActivity).toHaveBeenCalledWith('agent-work');
+    expect(vi.mocked(api.acquireChatActivity).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.releaseChatActivity).mock.invocationCallOrder[0]);
+  });
+
+  it('logs and survives a power module that cannot load, then retries it on the next transition', async() => {
+    // risk: a failed import throws into job-state listeners and breaks unrelated job writes.
+    const api: ChatActivityPowerApi = { acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() };
+    const load = vi.fn().mockRejectedValueOnce(new Error('module unavailable')).mockResolvedValue(api);
+    const warn = vi.fn();
+    const lazy = new LazySleepPreventionHold(load, warn);
+
+    lazy.acquire('agent-work');
+    await lazy.settled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    lazy.release('agent-work');
+    await lazy.settled();
+    expect(api.releaseChatActivity).toHaveBeenCalledWith('agent-work');
   });
 });

@@ -2,39 +2,39 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { AgentJob } from '../../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 import type { AgentStateService } from './AgentStateService';
 
-export const AGENT_WORK_CAFFEINATE_KEY = 'agent-work';
+export const AGENT_WORK_HOLD_KEY = 'agent-work';
 
-export interface CaffeinateHold {
-  startCaffeinate(key: string): void;
-  stopCaffeinate(key: string): void;
+/**
+ * One keyed power hold. Production acquires a chat-activity holder, which keeps both
+ * caffeinate (system idle sleep) and Electron's prevent-app-suspension (App Nap) on.
+ */
+export interface AgentWorkPowerHold {
+  acquire(key: string): void;
+  release(key: string): void;
 }
 
-/** Maintains one keyed system-sleep hold while any delegated task or chat run is active. */
+/**
+ * Holds the Mac awake only while agent work is actually executing: a live chat/graph
+ * turn, or a hidden delegated task whose in-process runner is still driving its graph.
+ * A durable 'running' row alone never holds it: queued tasks, open blockers waiting on
+ * the human, idle tab jobs and rows left behind by a dead process are not work in flight.
+ */
 export class AgentWorkSleepPrevention {
-  private readonly activeJobs = new Set<string>();
   private readonly activeChatRuns = new Set<string>();
-  private pendingSnapshotChanges?: Map<string, boolean>;
-  private reconciliation?: Promise<void>;
+  /** jobId -> taskIndex -> live runner count and whether the durable row still says the task is executing. */
+  private readonly liveRunners = new Map<string, Map<number, { runners: number; executing: boolean }>>();
   private held = false;
   private readonly unsubscribe: () => void;
 
   constructor(
-    private readonly states: Pick<AgentStateService, 'onJobChange' | 'refreshLive'>,
-    private readonly caffeinate: CaffeinateHold,
-    private readonly holdKey = AGENT_WORK_CAFFEINATE_KEY,
+    states: Pick<AgentStateService, 'onJobChange'>,
+    private readonly hold: AgentWorkPowerHold,
+    private readonly holdKey = AGENT_WORK_HOLD_KEY,
   ) {
     this.unsubscribe = states.onJobChange((_previous, next) => this.jobChanged(next));
-  }
-
-  /** Rebuild process-local job state once startup recovery has finished. */
-  reconcileAfterRecovery(): Promise<void> {
-    if (this.reconciliation) return this.reconciliation;
-    const reconciliation = this.reconcileJobs();
-    this.reconciliation = reconciliation.finally(() => { this.reconciliation = undefined });
-    return this.reconciliation;
   }
 
   chatRunStarted(key: string): void {
@@ -48,49 +48,56 @@ export class AgentWorkSleepPrevention {
     this.syncHold();
   }
 
-  dispose(): void {
-    this.unsubscribe();
-    this.activeJobs.clear();
-    this.activeChatRuns.clear();
+  /** A hidden delegated runner began driving this task's graph in this process. */
+  taskRunnerStarted(jobId: string, taskIndex: number): void {
+    if (!jobId || !Number.isInteger(taskIndex) || taskIndex < 0) return;
+    let runners = this.liveRunners.get(jobId);
+    if (!runners) this.liveRunners.set(jobId, runners = new Map());
+    const current = runners.get(taskIndex);
+    runners.set(taskIndex, { runners: (current?.runners ?? 0) + 1, executing: true });
     this.syncHold();
   }
 
-  private async reconcileJobs(): Promise<void> {
-    const pending = new Map<string, boolean>();
-    this.pendingSnapshotChanges = pending;
-    try {
-      const jobs = await this.states.refreshLive();
-      const active = new Set(jobs.filter(job => this.hasRunningWork(job)).map(job => job.jobId));
-      for (const [jobId, isActive] of pending) this.setJobState(active, jobId, isActive);
-      this.activeJobs.clear();
-      for (const jobId of active) this.activeJobs.add(jobId);
-    } finally {
-      if (this.pendingSnapshotChanges === pending) this.pendingSnapshotChanges = undefined;
-      this.syncHold();
-    }
+  /** The runner returned, failed, was stopped or was interrupted (sleep, shutdown). */
+  taskRunnerEnded(jobId: string, taskIndex: number): void {
+    const runners = this.liveRunners.get(jobId);
+    const current = runners?.get(taskIndex);
+    if (!runners || !current) return;
+    if (current.runners > 1) current.runners--;
+    else runners.delete(taskIndex);
+    if (!runners.size) this.liveRunners.delete(jobId);
+    this.syncHold();
+  }
+
+  dispose(): void {
+    this.unsubscribe();
+    this.activeChatRuns.clear();
+    this.liveRunners.clear();
+    this.syncHold();
   }
 
   private jobChanged(job: AgentJob): void {
-    const isActive = this.hasRunningWork(job);
-    this.setJobState(this.activeJobs, job.jobId, isActive);
-    this.pendingSnapshotChanges?.set(job.jobId, isActive);
+    const runners = this.liveRunners.get(job.jobId);
+    if (!runners) return;
+    for (const [taskIndex, runner] of runners) runner.executing = this.isExecuting(job, job.tasks[taskIndex]);
     this.syncHold();
   }
 
-  private hasRunningWork(job: AgentJob): boolean {
-    return job.status === 'running' || job.tasks.some(task => task.status === 'running');
+  private isExecuting(job: AgentJob, task: AgentJobTask | undefined): boolean {
+    if (!task || job.visibility === 'tab' || (task.visibility ?? job.visibility) === 'tab') return false;
+    return task.status === 'running' && !task.returnedAt;
   }
 
-  private setJobState(jobs: Set<string>, jobId: string, active: boolean): void {
-    if (active) jobs.add(jobId);
-    else jobs.delete(jobId);
+  private hasExecutingRunner(): boolean {
+    for (const runners of this.liveRunners.values()) for (const runner of runners.values()) if (runner.executing) return true;
+    return false;
   }
 
   private syncHold(): void {
-    const shouldHold = this.activeJobs.size > 0 || this.activeChatRuns.size > 0;
+    const shouldHold = this.activeChatRuns.size > 0 || this.hasExecutingRunner();
     if (shouldHold === this.held) return;
     this.held = shouldHold;
-    if (shouldHold) this.caffeinate.startCaffeinate(this.holdKey);
-    else this.caffeinate.stopCaffeinate(this.holdKey);
+    if (shouldHold) this.hold.acquire(this.holdKey);
+    else this.hold.release(this.holdKey);
   }
 }

@@ -4,9 +4,9 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunLivenessClock } from '../../../services/RunLivenessClock';
-import { SuspendAwareClock } from '../../../services/SuspendAwareClock';
+import { SuspendAwareClock, SuspendAwareClockFactory } from '../../../services/SuspendAwareClock';
 import { AbortService } from '../../../services/AbortService';
-import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery } from '../../../services/HiddenAgentWakeRecovery';
+import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery, WakeRetryBackoff } from '../../../services/HiddenAgentWakeRecovery';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 
 const taskJob = (visibility: 'hidden' | 'tab' = 'hidden'): AgentJob => ({
@@ -41,6 +41,20 @@ describe('suspend-aware worker recovery', () => {
 
     wall += 1_500;
     monotonic += 1_500;
+    expect(run.verdict()).toMatchObject({ kind: 'silent' });
+  });
+
+  it('builds run clocks from injected wall and monotonic sources, so a CLI watchdog never reads real hrtime', () => {
+    // risk: liveness — a watchdog whose monotonic source is not controlled misreads time and never (or always) stalls.
+    let wall = 5_000, monotonic = 900;
+    const clocks = new SuspendAwareClockFactory({ wallTime: () => wall, monotonicTime: () => monotonic }, 50);
+    const run = new RunLivenessClock(1_000, 10_000, undefined, undefined, clocks.create());
+
+    wall += 30 * 60_000; // asleep: wall moved, monotonic did not
+    expect(run.verdict()).toEqual({ kind: 'alive' });
+    expect(run.suspendMarks()).toEqual({ lastSuspendAt: 5_000, lastResumeAt: 5_000 + 30 * 60_000 });
+
+    wall += 1_000; monotonic += 1_000; // awake and silent past the limit
     expect(run.verdict()).toMatchObject({ kind: 'silent' });
   });
 
@@ -157,5 +171,83 @@ describe('suspend-aware worker recovery', () => {
 
     expect(attempts).toBe(1);
     vi.useRealTimers();
+  });
+
+  it('backs off exponentially up to a ceiling while a wake stays deferred', async() => {
+    // risk: efficiency — a wake deferred for hours re-runs job/readiness/decision lookups every second.
+    vi.useFakeTimers();
+    const job = taskJob();
+    const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
+    let attempts = 0;
+    const recovery = new HiddenAgentWakeRecovery(
+      { list: async() => [job], getJob: async() => job },
+      new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
+      () => ++attempts < 6 ? 'deferred' : 'accepted',
+      { hasPendingDecision: async() => false },
+      new WakeRetryBackoff(1_000, 4_000),
+    );
+
+    recovery.suspend();
+    const wake = recovery.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000); // retry 1 after 1s
+    expect(attempts).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_999); // retry 2 waits 2s
+    expect(attempts).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempts).toBe(3);
+    await vi.advanceTimersByTimeAsync(4_000); // retry 3 waits 4s
+    expect(attempts).toBe(4);
+    await vi.advanceTimersByTimeAsync(3_999); // capped at 4s, not 8s
+    expect(attempts).toBe(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempts).toBe(5);
+    await vi.advanceTimersByTimeAsync(4_000);
+    await wake;
+    expect(attempts).toBe(6);
+  });
+
+  it('stops retrying a deferred wake while the worker waits on a decision', async() => {
+    // risk: efficiency — a worker waiting hours on the human must be woken by decision delivery, not by polling.
+    vi.useFakeTimers();
+    const job = taskJob();
+    const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort: new AbortService() } } };
+    let attempts = 0;
+    const decisionChecks: string[] = [];
+    const recovery = new HiddenAgentWakeRecovery(
+      { list: async() => [job], getJob: async() => job },
+      new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
+      () => { attempts++; return 'deferred' },
+      { hasPendingDecision: async threadId => { decisionChecks.push(threadId); return true } },
+    );
+
+    recovery.suspend();
+    const wake = recovery.resume();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    await wake;
+    expect(attempts).toBe(1);
+    expect(decisionChecks).toEqual(['sleep-thread']);
+  });
+
+  it('keeps tasks interrupted by an earlier suspend when a second suspend arrives before resume', async() => {
+    // risk: lifecycle — a double suspend event drops the first interrupted workers and they never wake.
+    const job = taskJob();
+    const abort = new AbortService();
+    const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort } } as any };
+    const resumed: Array<[string, number]> = [];
+    const recovery = new HiddenAgentWakeRecovery(
+      { list: async() => [job], getJob: async() => job },
+      new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
+      (current, index) => { resumed.push([current.jobId, index]) },
+    );
+
+    recovery.suspend();
+    await vi.waitFor(() => expect(abort.signal.aborted).toBe(true));
+    // The interrupted runner unwinds before the second suspend event, so a fresh capture finds nothing.
+    graphState.metadata.runtimeRunnerActive = false;
+    recovery.suspend();
+    await recovery.resume();
+    expect(resumed).toEqual([[job.jobId, 0]]);
   });
 });

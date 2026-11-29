@@ -9,6 +9,8 @@ import { createCodexService } from '../../../languagemodels/CodexService';
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { providerBridgeActivity } from '../../../../vault-broker/ProviderBridgeActivity';
 import { LONG_TOOL_CEILING_MS } from '../../../services/RunLivenessClock';
+import { SuspendAwareClockFactory } from '../../../services/SuspendAwareClock';
+import type { CliStallEvidenceWriter } from '../../../services/CliStallEvidenceRecorder';
 import type { AgentCliStallEvidence } from '../../../tools/agents/jobRegistry';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
@@ -37,7 +39,23 @@ vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
 beforeEach(() => { runtimePod.id = 'codex-watchdog-test-pod'; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-16T12:00:00Z')) });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() });
 
-async function launch(runtime: 'container' | 'guest' = 'container') {
+/** In-memory durable evidence store; `save` can be swapped to hang or fail like a wedged job store. */
+class RecordingEvidenceWriter implements CliStallEvidenceWriter {
+  readonly records: AgentCliStallEvidence[] = [];
+  constructor(private readonly outcome: 'save' | 'hang' | 'fail' = 'save') {}
+  save(_jobId: string, _taskIndex: number, evidence: AgentCliStallEvidence): Promise<void> {
+    if (this.outcome === 'hang') return new Promise<void>(() => {});
+    if (this.outcome === 'fail') return Promise.reject(new Error('synthetic job store failure'));
+    this.records.push(evidence);
+    return Promise.resolve();
+  }
+}
+
+// Both time sources read the faked Date, so fake-timer advances are never mistaken for system sleep
+// (whether or not the runner fakes process.hrtime).
+const fakeTimeClocks = () => new SuspendAwareClockFactory({ wallTime: () => Date.now(), monotonicTime: () => Date.now() });
+
+async function launch(runtime: 'container' | 'guest' = 'container', evidenceWriter = new RecordingEvidenceWriter()) {
   if (runtime === 'guest') runtimePod.id = undefined;
   const proc = Object.assign(new EventEmitter(), {
     stdin:    new PassThrough(),
@@ -55,8 +73,7 @@ async function launch(runtime: 'container' | 'guest' = 'container') {
     spawn:     vi.fn(() => proc),
     terminate: vi.fn(async() => {}),
   } as any);
-  const evidenceWriter = { records: [] as AgentCliStallEvidence[], async save(_jobId: string, _taskIndex: number, evidence: AgentCliStallEvidence) { this.records.push(evidence) } };
-  const service = createCodexService('gpt-6-luna', 'max', evidenceWriter) as any;
+  const service = createCodexService('gpt-6-luna', 'max', evidenceWriter, fakeTimeClocks()) as any;
   vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue({ prefix: '', stableHash: '' });
   const abortController = new AbortController();
   let outcome: any;
@@ -72,25 +89,45 @@ async function launch(runtime: 'container' | 'guest' = 'container') {
 }
 
 describe('Codex quiet stream watchdog', () => {
-  it('counts 429/503 provider retry states as activity, then stalls after retries go quiet', async() => {
-    // risk: provider backoff is misclassified as silence and kills a healthy run mid-retry.
+  it('shows retry state but still stalls at three minutes with the last rate-limit reason', async() => {
+    // risk: stalled Codex run hangs indefinitely while provider retry status or unrelated bridge activity masks silence
+    // (Jonathon, 2026-11-24: provider retry status 429/503 never counts as liveness)
     const run = await launch();
     const bridgePodId = 'codex-watchdog-test-pod';
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 30_000);
-    providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 429, reason: 'request rate limit exceeded', retryAfterSeconds: 9 });
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 59_000);
-    expect(run.proc.kill).not.toHaveBeenCalled();
-    providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 503 });
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 59_000);
-    expect(run.proc.kill).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(2_000);
+    providerBridgeActivity.mark(bridgePodId);
+    const bridgeHeartbeat = setInterval(() => providerBridgeActivity.mark(bridgePodId), 30_000);
+    try {
+      await vi.advanceTimersByTimeAsync(2 * 60_000 + 30_000);
+      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 429, retryAfterSeconds: 9 });
+      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 429, reason: 'request rate limit exceeded', retryAfterSeconds: 9 });
+      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 503 });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(providerBridgeActivity.lastActivityAt(bridgePodId)).toBe(Date.now());
+      expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await run.finished;
+      expect(run.activities).toContainEqual({ message: 'Codex is rate-limited, retrying', reportingActivity: 'status' });
+      expect(run.activities).toContainEqual({ message: 'Codex is busy, retrying', reportingActivity: 'status' });
+      expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true, unsafeToFallback: false });
+      expect(run.outcome().message).toMatch(/^Codex stalled: no output for 3 minutes \(rate-limited by OpenAI: request rate limit exceeded\)/);
+    } finally {
+      clearInterval(bridgeHeartbeat);
+    }
+  });
+
+  it('keeps stalling on schedule while the provider publishes 429/503 retries every minute', async() => {
+    // risk: a long rate-limit window keeps the worker "retrying" forever and it neither retries nor fails.
+    const run = await launch();
+    const bridgePodId = 'codex-watchdog-test-pod';
+    for (let minute = 1; minute < 3; minute++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: minute % 2 ? 429 : 503, retryAfterSeconds: 30 });
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
-    expect(run.activities).toContainEqual({ message: 'Codex is rate-limited, retrying', reportingActivity: 'status' });
-    expect(run.activities).toContainEqual({ message: 'Codex is busy, retrying', reportingActivity: 'status' });
-    expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true, unsafeToFallback: false });
-    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes (rate-limited by OpenAI: request rate limit exceeded)');
+    expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true });
   });
 
   it('terminates a silent process at three minutes and settles after teardown', async() => {
@@ -111,11 +148,12 @@ describe('Codex quiet stream watchdog', () => {
     const run = await launch();
     for (let index = 0; index < 25; index++) run.proc.stdout.write(`${ JSON.stringify({ type: 'item.completed', item: { id: `reasoning-${ index }`, type: 'reasoning' } }) }\n`);
     run.proc.stderr.write('Authorization: Bearer synthetic-secret-do-not-persist');
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 30_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     providerBridgeActivity.publishRetryStatus('codex-watchdog-test-pod', { status: 429 });
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 59_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     providerBridgeActivity.publishRetryStatus('codex-watchdog-test-pod', { status: 503 });
-    await vi.advanceTimersByTimeAsync(3 * 60_000 + 30_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
 
@@ -142,6 +180,31 @@ describe('Codex quiet stream watchdog', () => {
     expect(record).toHaveProperty('cgroupMemory');
     expect(run.outcome().message).toContain('check_agent_jobs(jobId="evidence-job")');
     expect(run.outcome().message).toContain('tasks[2].cliStallEvidence');
+  });
+
+  it('still kills and settles a stalled run when the evidence write hangs, after a bounded wait', async() => {
+    // risk: a wedged job store keeps the stalled CLI alive forever, so the turn never settles and never retries.
+    const run = await launch('container', new RecordingEvidenceWriter('hang'));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(run.proc.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
+    await vi.advanceTimersByTimeAsync(5_000);
+    await run.finished;
+    expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true });
+    expect(run.outcome().message).not.toContain('check_agent_jobs');
+  });
+
+  it('kills a stalled run straight away when the evidence write fails, without pointing at missing evidence', async() => {
+    // risk: an evidence failure blocks teardown, or the parent is sent to read evidence that was never saved.
+    const run = await launch('container', new RecordingEvidenceWriter('fail'));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
+    await vi.advanceTimersByTimeAsync(5_000);
+    await run.finished;
+    expect(run.outcome()).toMatchObject({ kind: 'stall' });
+    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes');
+    expect(run.outcome().message).not.toContain('cliStallEvidence');
   });
 
   it('does not persist stall evidence after a normal CLI completion', async() => {

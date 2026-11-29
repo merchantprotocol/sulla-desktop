@@ -2,6 +2,32 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+/** The two time sources a suspend-aware clock compares. */
+export interface ClockTimeSources {
+  /** Wall-clock epoch milliseconds (advances across system sleep). */
+  wallTime(): number;
+  /** Monotonic milliseconds (does not advance while the machine is suspended). */
+  monotonicTime(): number;
+}
+
+/** Production sources: Date.now and process.hrtime. */
+export class ProcessClockTimeSources implements ClockTimeSources {
+  wallTime(): number { return Date.now() }
+  monotonicTime(): number { return Number(process.hrtime.bigint() / 1_000_000n) }
+}
+
+/** Creates one suspend-aware clock per run from injected time sources, so tests can control both. */
+export class SuspendAwareClockFactory {
+  constructor(
+    private readonly sources: ClockTimeSources = new ProcessClockTimeSources(),
+    private readonly clockSkewToleranceMs = 2_000,
+  ) {}
+
+  create(): SuspendAwareClock {
+    return new SuspendAwareClock(() => this.sources.wallTime(), () => this.sources.monotonicTime(), this.clockSkewToleranceMs);
+  }
+}
+
 /** Wall-clock timestamps that exclude gaps where wall time advanced without the monotonic clock. */
 export class SuspendAwareClock {
   private logicalTime: number;
@@ -12,7 +38,7 @@ export class SuspendAwareClock {
   private lastResumeAt: number | null = null;
 
   constructor(
-    private readonly wallTime: () => number = Date.now,
+    private readonly wallTime: () => number = () => Date.now(),
     private readonly monotonicTime: () => number = () => Number(process.hrtime.bigint() / 1_000_000n),
     private readonly clockSkewToleranceMs = 2_000,
   ) {

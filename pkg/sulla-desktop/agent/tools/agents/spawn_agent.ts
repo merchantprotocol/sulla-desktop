@@ -43,7 +43,6 @@ import {
   delegationSituation,
   delegationTaskId,
   safeFinishDelegation,
-  safeFinishDelegationByRef,
   safeMarkDelegationsDelivered,
   safeRejectDelegation,
   safeStartDelegation,
@@ -66,6 +65,7 @@ import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../.
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
 import { workerModelRouting, installWorkerRoute } from '../../services/WorkerModelRouting';
 import { RunActivity } from '../../services/RunActivity';
+import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibilityDecision } from '../../services/TabVisibilityResolver';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 
@@ -783,6 +783,8 @@ export class SpawnAgentWorker extends BaseTool {
         // model chain, not the subconscious observer slot.
         subState.metadata.isSubAgent = true;
         subState.metadata.runtimeRunnerActive = true;
+        // Only a runner actually driving the graph keeps the Mac awake (not the durable row).
+        if (activityJobId) agentJobProvider.workSleepPrevention.taskRunnerStarted(activityJobId, index);
         subState.metadata.modelSlot = 'primary';
         subState.metadata.subAgentDepth = parentDepth + 1;
         subState.metadata.workflowParentChannel = parentChannel;
@@ -1063,6 +1065,11 @@ export class SpawnAgentWorker extends BaseTool {
           if (subStateRef?.metadata) {
             subStateRef.metadata.delegatedRunActive = false;
             subStateRef.metadata.runtimeRunnerActive = false;
+          }
+          if (activityJobId) {
+            agentJobProvider.workSleepPrevention.taskRunnerEnded(activityJobId, index);
+            // Nothing this runner started is still running; drop its live clock and in-flight tools.
+            RunActivity.settle(`${ activityJobId }#${ index }`);
           }
           if (subStateRef && (subStateRef as any).__turnTiming === input.turnTiming) delete (subStateRef as any).__turnTiming;
           notifyAgentCompletionsReady(selector || parentChannel, threadId);

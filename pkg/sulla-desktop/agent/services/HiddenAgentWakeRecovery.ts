@@ -9,7 +9,19 @@ export interface ActiveAgentJobs { list(): Promise<AgentJob[]>; getJob(jobId: st
 export type HiddenWorkerResumeResult = 'accepted' | 'deferred' | 'stale';
 export type HiddenWorkerResume = (job: AgentJob, taskIndex: number, generation: number, threadId: string) => void | HiddenWorkerResumeResult | Promise<void | HiddenWorkerResumeResult>;
 
+export interface PendingDecisionReader { hasPendingDecision(threadId: string): Promise<boolean> }
+
 interface InterruptedHiddenTask { job: AgentJob; taskIndex: number; generation: number; threadId: string }
+
+/** Exponential retry delays with a ceiling, so a long-deferred wake does not poll every second for hours. */
+export class WakeRetryBackoff {
+  constructor(private readonly initialMs = 1_000, private readonly maxMs = 60_000, private readonly factor = 2) {}
+
+  /** Delay before retry number `attempt` (0-based). */
+  delayFor(attempt: number): number {
+    return Math.min(this.maxMs, this.initialMs * this.factor ** Math.max(0, attempt));
+  }
+}
 
 /** Marks and aborts only a live hidden task so its durable running row can be resumed on wake. */
 export class HiddenAgentRunInterrupter {
@@ -37,12 +49,18 @@ export class HiddenAgentWakeRecovery {
     private readonly jobs: ActiveAgentJobs,
     private readonly runs: HiddenAgentRunInterrupter,
     private readonly resumeTask: HiddenWorkerResume,
-    private readonly retryDelayMs = 1_000,
+    private readonly decisions: PendingDecisionReader = { hasPendingDecision: async() => false },
+    private readonly backoff: WakeRetryBackoff = new WakeRetryBackoff(),
   ) {}
 
+  /** A repeated suspend before resume keeps every task interrupted so far, not just the latest capture. */
   suspend(): void {
     this.awake = false;
-    this.suspendedTasks = this.captureInterruptedTasks();
+    const earlier = this.suspendedTasks;
+    const capture = this.captureInterruptedTasks();
+    this.suspendedTasks = earlier
+      ? Promise.all([earlier.catch((): InterruptedHiddenTask[] => []), capture]).then(([first, second]) => this.merge(first, second))
+      : capture;
   }
 
   async resume(): Promise<void> {
@@ -67,12 +85,20 @@ export class HiddenAgentWakeRecovery {
   }
 
   private async resumeUntilSettled(task: InterruptedHiddenTask): Promise<void> {
-    while (true) {
+    for (let attempt = 0; ; attempt++) {
       await this.waitUntilAwake();
       if (!await this.isCurrentOwner(task)) return;
       if (await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId) !== 'deferred') return;
-      await this.waitBeforeRetry();
+      // Decision delivery wakes a worker waiting on a decision; polling here would spin for as long as the human takes.
+      if (await this.decisions.hasPendingDecision(task.threadId).catch(() => false)) return;
+      await this.waitBeforeRetry(this.backoff.delayFor(attempt));
     }
+  }
+
+  private merge(first: InterruptedHiddenTask[], second: InterruptedHiddenTask[]): InterruptedHiddenTask[] {
+    const byIdentity = new Map<string, InterruptedHiddenTask>();
+    for (const task of [...first, ...second]) byIdentity.set(`${ task.job.jobId }#${ task.taskIndex }#${ task.generation }#${ task.threadId }`, task);
+    return [...byIdentity.values()];
   }
 
   private async isCurrentOwner(task: InterruptedHiddenTask): Promise<boolean> {
@@ -87,9 +113,9 @@ export class HiddenAgentWakeRecovery {
     await new Promise<void>(resolve => this.awakeWaiters.add(resolve));
   }
 
-  private waitBeforeRetry(): Promise<void> {
+  private waitBeforeRetry(delayMs: number): Promise<void> {
     return new Promise(resolve => {
-      const timer = setTimeout(resolve, this.retryDelayMs);
+      const timer = setTimeout(resolve, delayMs);
       timer.unref?.();
     });
   }

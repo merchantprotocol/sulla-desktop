@@ -93,10 +93,16 @@ export class AgentJobTaskCliStallEvidenceWriter implements CliStallEvidenceWrite
   }
 }
 
+/** Stall teardown waits at most this long for the evidence write; a wedged job store must not keep a stalled CLI alive. */
+export const CLI_STALL_EVIDENCE_DEADLINE_MS = 5_000;
+
+export type CliStallEvidenceWriteStatus = 'saved' | 'skipped' | 'failed' | 'timed_out';
+
 /** Per-process history and durable evidence writer used by both CLI providers. */
 export class CliStallEvidenceRecorder {
   private readonly events: Array<{ timestamp: string; type: string }> = [];
   private lastProviderRetry: { status: 429 | 503; at: number } | null = null;
+  private savedEvidence?: Pick<AgentCliStallEvidence, 'jobId' | 'taskIndex'>;
 
   constructor(
     private readonly writer: CliStallEvidenceWriter,
@@ -113,6 +119,34 @@ export class CliStallEvidenceRecorder {
   providerRetry(status: 429 | 503, at = this.now()): void {
     this.lastProviderRetry = { status, at };
     this.event(`provider_retry_${ status }`, at);
+  }
+
+  /**
+   * Saves evidence for a stalled run but never makes teardown wait longer than `deadlineMs`.
+   * Never rejects: the caller always proceeds to kill, clean up and settle the stalled run.
+   */
+  async recordRunStallWithin(snapshot: CliStallRunSnapshot, deadlineMs = CLI_STALL_EVIDENCE_DEADLINE_MS): Promise<CliStallEvidenceWriteStatus> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<CliStallEvidenceWriteStatus>(resolve => {
+      timer = setTimeout(() => resolve('timed_out'), deadlineMs);
+      timer.unref?.();
+    });
+    const write = Promise.resolve()
+      .then(() => this.recordRunStall(snapshot))
+      .then((evidence): CliStallEvidenceWriteStatus => evidence ? 'saved' : 'skipped', (): CliStallEvidenceWriteStatus => 'failed');
+    try {
+      return await Promise.race([write, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Appends where the saved evidence can be read, once it is durably on the task row. */
+  withEvidencePointer(message: string): string {
+    const saved = this.savedEvidence;
+    return saved
+      ? `${ message } Stall evidence: check_agent_jobs(jobId="${ saved.jobId }") -> tasks[${ saved.taskIndex }].cliStallEvidence.`
+      : message;
   }
 
   recordRunStall(snapshot: CliStallRunSnapshot): Promise<AgentCliStallEvidence | undefined> {
@@ -161,6 +195,7 @@ export class CliStallEvidenceRecorder {
       appStartedAt: this.iso(this.now() - process.uptime() * 1000),
     };
     await this.writer.save(jobId, taskIndex!, evidence);
+    this.savedEvidence = { jobId, taskIndex: taskIndex! };
     return evidence;
   }
 
