@@ -24,6 +24,7 @@ import {
   type FilesAuthorityIdentityLease,
   type UnlockedFilesAuthorityIdentity,
 } from '../../../../../../services/sulla-vault/src/filesKeyBundleAuthority';
+import { PostgresFilesKeyBundleRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresFilesKeyBundleRepository';
 import * as legacy from '../../Support/E9Legacy/filesKeyBundleAuthority.legacy';
 import { E9Outcome } from '../../Support/E9Legacy/E9FilesKeysOutcome';
 import { E9VaultTestDatabase } from '../../Support/E9Legacy/E9FilesKeysDatabase';
@@ -91,7 +92,7 @@ class Fixture {
   keyId!: string;
   readonly envelopes = new Map<string, FilesKeyBundleEnvelope>();
   readonly legacySide = new Side((db, lease) => new legacy.VaultFilesKeyBundleAuthority(db, lease));
-  readonly nextSide = new Side((db, lease) => new VaultFilesKeyBundleAuthority(db, lease));
+  readonly nextSide = new Side((db, lease) => new VaultFilesKeyBundleAuthority(lease, new PostgresFilesKeyBundleRepository(db)));
 
   ctx(keyVersion: number, epoch: number, collectionId = 'col-a', principalId = PRINCIPAL): FilesKeyBundleContext {
     return { principalId, collectionId, keyVersion, epoch };

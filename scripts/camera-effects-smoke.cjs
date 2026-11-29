@@ -148,7 +148,8 @@ class CameraEffectsSmoke {
       }
       // Include the real speaker integrity/custody services added by main, keeping
       // the isolated smoke bundle on the same production code path.
-      for (const name of ['SpeakerCaptureIntegrity', 'NativeCaptureCustody']) {
+      // The composables' own service classes (stream registries, chunk queue, pause timeline) come too.
+      for (const name of ['SpeakerCaptureIntegrity', 'NativeCaptureCustody', 'CameraStreamRegistry', 'ScreenStreamRegistry', 'RecorderChunkQueue', 'PcmPauseTimeline']) {
         const source = fs.readFileSync(path.resolve('pkg/sulla-desktop/pages/capture-studio/services', name + '.ts'), 'utf8');
         fs.writeFileSync(path.join(this.directory, name + '.js'), ts.transpileModule(source, {
           compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },

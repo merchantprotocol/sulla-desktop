@@ -6,7 +6,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  editorProfileSignature,
+  editorDraftSignature,
   editorFormFromAgent,
   editorPatchFromForm,
   emptyAgentEditorForm,
@@ -101,7 +101,8 @@ describe('agent editor lifecycle contract', () => {
       skillRefs:    ['missing/skill'],
       routineRefs:  ['routine.review'],
     });
-    expect(editorProfileSignature(form)).toBe(editorProfileSignature(editorFormFromAgent(agent as any)));
+    // The profile portion of the draft signature (no model choice, no fallbacks) round-trips through the agent.
+    expect(editorDraftSignature(form, undefined, [])).toBe(editorDraftSignature(editorFormFromAgent(agent as any), undefined, []));
     expect(editorPatchFromForm(form)).not.toHaveProperty('modelChoice');
     const blank = emptyAgentEditorForm();
     expect(blank.canCall).toEqual([]);
