@@ -93,6 +93,16 @@ export class PendingDecisionRepository {
     return rows[0]?.record;
   }
 
+  /** Open Files publish decisions for one file, used to supersede older drafts at request time. */
+  async openPublishApprovalsForFile(fileId: string): Promise<DecisionRecord[]> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE status IN ('pending', 'deferred') AND record->>'kind'='approval'
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,fileId}'=$1
+      ORDER BY (record->>'createdAt')::bigint ASC,id ASC`, [fileId]);
+    return rows.map(row => row.record);
+  }
+
   async openRoutedQuestions(): Promise<DecisionRecord[]> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
       WHERE record->>'kind'='question' AND record#>>'{route,authority}'='any'

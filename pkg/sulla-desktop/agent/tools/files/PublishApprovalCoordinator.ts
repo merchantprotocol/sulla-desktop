@@ -29,6 +29,7 @@ export class PublishApprovalCoordinator {
 
   private async handle(record: DecisionRecord): Promise<void> {
     if (!record.payload?.filesPublishRequestId || record.kind !== 'approval' || !['approved', 'denied', 'expired'].includes(record.status)) return;
+    if (record.status === 'approved' && record.payload.publishApprovalStatus === 'pending') return;
     if (this.pending.has(record.id) || this.delivered.has(record.id)) return;
     this.pending.add(record.id);
     try {

@@ -51,7 +51,8 @@ export class PublishApprovalViewBuilder {
   static fromRecord(record: DecisionRecord): PublishApprovalView {
     const compatible = record as CompatibleDecisionRecord;
     const payload = compatible.payload ?? {};
-    const requesterId = compatible.requestedBy?.id ?? compatible.requestedBy?.agentId;
+    const requesterId = compatible.requestedBy?.id ?? compatible.requestedBy?.agentId
+      ?? (compatible.requestedBy?.jobId ? `job:${ compatible.requestedBy.jobId }` : undefined);
     const requestedBy = requesterId
       ? { id: requesterId, label: compatible.requestedBy?.label ?? requesterId }
       : null;
@@ -97,11 +98,12 @@ export class PublishApprovalViewBuilder {
   }
 
   private static statusFor(record: CompatibleDecisionRecord): PublishApprovalStatus {
-    const payloadStatus = record.payload?.publishApprovalStatus ?? record.status;
+    const payloadStatus = record.payload?.publishApprovalStatus;
     if (payloadStatus === 'pending' || payloadStatus === 'published' || payloadStatus === 'declined'
       || payloadStatus === 'superseded' || payloadStatus === 'expired' || payloadStatus === 'failed') {
       return payloadStatus;
     }
+    if (record.payload?.supersededBy && typeof record.payload.supersededBy === 'object') return 'superseded';
     if (record.status === 'pending' || record.status === 'deferred') return 'pending';
     if (record.status === 'approved' || record.status === 'resolved' && record.outcome?.decision === 'approve') return 'published';
     if (record.status === 'denied' || record.status === 'resolved' && record.outcome?.decision === 'deny') return 'declined';
@@ -109,6 +111,8 @@ export class PublishApprovalViewBuilder {
     return 'failed';
   }
 
+  private static stringOr(value: unknown, fallback: string): string;
+  private static stringOr(value: unknown, fallback: null): string | null;
   private static stringOr(value: unknown, fallback: string | null): string | null {
     return typeof value === 'string' && value.length > 0 ? value : fallback;
   }

@@ -13,6 +13,7 @@ import { FilesPublishDecisionApplier } from './FilesPublishDecisionApplier';
 
 class InlineApprovalFlowHarness {
   readonly records = new Map<string, DecisionRecord>();
+  successfulDurableSettles = 0;
   readonly repository = {
     insert: vi.fn(async(record: DecisionRecord) => { this.records.set(record.id, record) }),
     settle: vi.fn(async(id: string, _action: string, next: DecisionRecord) => {
@@ -24,6 +25,13 @@ class InlineApprovalFlowHarness {
     settleDurablePublish: vi.fn(async(id: string, _action: string, next: DecisionRecord, now: number) => {
       const previous = this.records.get(id);
       if (!previous || previous.status !== 'pending' || now >= previous.expiresAt) return false;
+      this.records.set(id, next);
+      this.successfulDurableSettles += 1;
+      return true;
+    }),
+    updatePublishOutcome: vi.fn(async(id: string, next: DecisionRecord) => {
+      const previous = this.records.get(id);
+      if (!previous || previous.status !== 'approved' || previous.payload?.publishApprovalStatus !== 'pending') return false;
       this.records.set(id, next);
       return true;
     }),
@@ -83,8 +91,9 @@ describe('Files publish decision flow', () => {
       expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F7/approve', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
-      expect(flow.repository.settle).toHaveBeenCalledWith(record.id, 'approved', expect.objectContaining({ status: 'approved', answeredBy: { kind: 'human' } }), expect.any(String));
-      expect(flow.notifications).toEqual([`[Human decision] Jonathon approved publishing "Activate agent 'coding-manager' v1.0.0" (decision ${ record.id }).`]);
+      expect(flow.repository.settleDurablePublish).toHaveBeenCalledWith(record.id, 'approved', expect.objectContaining({ status: 'approved', answeredBy: { kind: 'human' }, payload: expect.objectContaining({ publishApprovalStatus: 'pending' }) }), expect.any(Number));
+      expect(flow.records.get(record.id)).toMatchObject({ payload: { publishApprovalStatus: 'published' }, error: null });
+      expect(flow.notifications).toHaveLength(1);
       expect(flow.errors).toEqual([]);
     } finally { flow.dispose() }
   });
@@ -96,9 +105,57 @@ describe('Files publish decision flow', () => {
       const record = await flow.decide('denied');
       expect(record.route).toBeUndefined();
       expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F7/reject', expect.any(Object));
-      expect(flow.repository.settle).toHaveBeenCalledWith(record.id, 'denied', expect.objectContaining({ status: 'denied', answeredBy: { kind: 'human' } }), expect.any(String));
+      expect(flow.repository.settleDurablePublish).toHaveBeenCalledWith(record.id, 'denied', expect.objectContaining({ status: 'denied', answeredBy: { kind: 'human' }, payload: expect.objectContaining({ publishApprovalStatus: 'declined' }) }), expect.any(Number));
       expect(flow.request).not.toHaveBeenCalledWith(expect.stringMatching(/\/approve$/), expect.anything());
-      expect(flow.notifications).toEqual([`[Human decision] Jonathon denied publishing "Activate agent 'coding-manager' v1.0.0" (decision ${ record.id }).`]);
+      expect(flow.notifications).toHaveLength(1);
+    } finally { flow.dispose() }
+  });
+
+  it('stores the optional decline note and delivers it to the requesting agent', async() => {
+    // risk: consent and agent continuity — the requester must know why its human declined the publication.
+    const flow = new InlineApprovalFlowHarness();
+    try {
+      const { record } = await flow.decisions.request({
+        kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'chat-thread', channel: 'chat-channel',
+        payload: { filesPublishRequestId: 'request/note' },
+      }, 7 * 24 * 60 * 60_000);
+      await flow.decisions.resolve({ id: record.id, conversationId: record.conversationId, action: 'denied', note: 'The manifest still exposes credentials.' }, { kind: 'human' });
+      await vi.waitFor(() => expect(flow.notifications).toHaveLength(1));
+
+      expect(flow.records.get(record.id)).toMatchObject({ note: 'The manifest still exposes credentials.' });
+      expect(flow.notifications[0]).toContain('Note: The manifest still exposes credentials.');
+    } finally { flow.dispose() }
+  });
+
+  it('marks a missing draft as failed instead of reporting it published', async() => {
+    // risk: irreversible side effects — deleted or moved drafts must not produce a false published state.
+    const flow = new InlineApprovalFlowHarness();
+    flow.request.mockResolvedValueOnce({ ok: false, status: 404 });
+    try {
+      const record = await flow.decide('approved');
+      expect(flow.records.get(record.id)).toMatchObject({
+        payload: { publishApprovalStatus: 'failed', error: 'The requested draft was deleted or moved before approval; nothing was published.' },
+        error: 'The requested draft was deleted or moved before approval; nothing was published.',
+      });
+      expect(flow.notifications).toHaveLength(1);
+    } finally { flow.dispose() }
+  });
+
+  it('refuses publication when the file was moved after the approval was requested', async() => {
+    // risk: irreversible side effects — moving a Use Case changes which runtime path approval would activate.
+    const flow = new InlineApprovalFlowHarness();
+    flow.request.mockResolvedValueOnce({ ok: true, status: 200, json: async() => ({ path: 'Use Cases/agents/renamed/manifest.yaml' }) } as any);
+    try {
+      const { record } = await flow.decisions.request({
+        kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'chat-thread', channel: 'chat-channel',
+        payload: { filesPublishRequestId: 'request/moved', fileId: 'file-1', versionId: 'version-1', path: 'Use Cases/agents/original/manifest.yaml' },
+      }, 7 * 24 * 60 * 60_000);
+      await flow.decisions.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' });
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('failed'));
+
+      expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2Fmoved/reject', expect.any(Object));
+      expect(flow.request).not.toHaveBeenCalledWith(expect.stringMatching(/\/approve$/), expect.anything());
+      expect(flow.records.get(record.id)?.error).toMatch(/moved after this approval/);
     } finally { flow.dispose() }
   });
 
@@ -179,7 +236,7 @@ describe('Files publish decision flow', () => {
       await expect(restarted.resolve({ id: record.id, conversationId: 'child-thread', action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
       await vi.waitFor(() => expect(flow.request).toHaveBeenCalledTimes(1));
       expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F7/approve', expect.any(Object));
-      expect(notifications).toEqual([`[Human decision] Jonathon approved publishing "Publish" (decision ${ record.id }).`]);
+      expect(notifications).toHaveLength(1);
     } finally { publisher.dispose(); coordinator.dispose(); flow.dispose() }
   });
 
@@ -189,7 +246,7 @@ describe('Files publish decision flow', () => {
     try {
       const { record, result } = await flow.decisions.request({
         kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'chat-thread', channel: 'chat-channel',
-        payload: { filesPublishRequestId: 'request/7' },
+        payload: { filesPublishRequestId: 'request/7', fileId: 'file-1', versionId: 'version-1' },
       }, 7 * 24 * 60 * 60_000);
       const receipts = await Promise.all([
         flow.decisions.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' }),
@@ -197,7 +254,9 @@ describe('Files publish decision flow', () => {
       ]);
       await expect(result).resolves.toMatchObject({ status: 'approved' });
       await vi.waitFor(() => expect(flow.request).toHaveBeenCalledTimes(1));
-      expect(receipts.filter(receipt => receipt.settled)).toHaveLength(1);
+      expect(receipts.filter(receipt => receipt.settled)).toHaveLength(2);
+      expect(receipts.filter(receipt => receipt.reason === 'This decision was already settled.')).toHaveLength(1);
+      expect(flow.successfulDurableSettles).toBe(1);
     } finally { flow.dispose() }
   });
 

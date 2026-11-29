@@ -17,11 +17,27 @@ export class PublishApprovalOutcomeMessage {
 
   async for(record: DecisionRecord): Promise<string> {
     const subject = `"${ record.title.replace(/\?+\s*$/, '') }" (decision ${ record.id })`;
+    const outcome = record.payload?.publishApprovalStatus;
     if (record.status === 'expired') {
       return `[Human decision] The request to publish ${ subject } expired: request a fresh publish if still needed.`;
     }
-    const verb = record.status === 'approved' ? 'approved' : 'denied';
-    return `[Human decision] ${ await this.decider() } ${ verb } publishing ${ subject }.`;
+    if (outcome === 'superseded') {
+      const replacement = record.payload?.supersededBy as { versionLabel?: unknown } | undefined;
+      const label = typeof replacement?.versionLabel === 'string' ? ` (${ replacement.versionLabel })` : '';
+      return `[Human decision] Publishing ${ subject } was replaced by a newer draft${ label }; the older draft can no longer be approved.`;
+    }
+    const human = await this.decider();
+    if (record.status === 'approved' && outcome === 'failed') {
+      return `[Human decision] ${ human } approved publishing ${ subject }, but Files could not publish it: ${ record.error ?? 'publication was not confirmed' }`;
+    }
+    if (record.status === 'approved' && outcome === 'published') {
+      return `[Human decision] ${ human } approved and published ${ subject }.`;
+    }
+    if (record.status === 'approved') {
+      return `[Human decision] ${ human } approved publishing ${ subject }.`;
+    }
+    const note = typeof record.note === 'string' && record.note.trim() ? ` Note: ${ record.note.trim() }` : '';
+    return `[Human decision] ${ human } declined publishing ${ subject }.${ note }`;
   }
 
   private async decider(): Promise<string> {

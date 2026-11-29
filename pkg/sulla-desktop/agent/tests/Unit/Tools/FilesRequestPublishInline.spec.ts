@@ -30,6 +30,7 @@ import { FilesRequestPublishWorker } from '../../../tools/files/request_publish'
 import { PublishApprovalCoordinator } from '../../../tools/files/PublishApprovalCoordinator';
 import { PublishApprovalOutcomeMessage } from '../../../tools/files/PublishApprovalOutcomeMessage';
 import { PublishApprovalRouter } from '../../../tools/files/PublishApprovalRouter';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 
 const wording = new PublishApprovalOutcomeMessage({ name: async() => 'Jonathon' });
 
@@ -43,6 +44,12 @@ class DecisionServiceFixture {
       this.records.set(id, next);
       return true;
     }),
+    settleDurablePublish: vi.fn(async(id: string, _action: string, next: any, now: number) => {
+      const previous = this.records.get(id);
+      if (!previous || !['pending', 'deferred'].includes(previous.status) || now >= previous.expiresAt) return false;
+      this.records.set(id, next);
+      return true;
+    }),
     expirePending: vi.fn(async(id: string) => {
       const previous = this.records.get(id);
       if (!previous || !['pending', 'deferred'].includes(previous.status)) return undefined;
@@ -53,7 +60,10 @@ class DecisionServiceFixture {
   };
   readonly pendingRepository = {
     ancestry: vi.fn(async() => []),
+    findById: vi.fn(async(id: string) => this.records.get(id)),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value && record.expiresAt > Date.now())),
+    openPublishApprovalsForFile: vi.fn(async(fileId: string) => [...this.records.values()].filter(record =>
+      record.kind === 'approval' && ['pending', 'deferred'].includes(record.status) && record.payload?.fileId === fileId)),
   };
   readonly service = new DecisionService(undefined, { decisions: this.repository as any, pendingDecisions: this.pendingRepository as any });
 }
@@ -75,9 +85,9 @@ class PublishWorkerHarness extends FilesRequestPublishWorker {
   protected override async containerJson<T>(path: string): Promise<T> {
     if (path.includes('publish-request')) {
       this.posted += 1;
-      return { id: 'files-request-7' } as T;
+      return { id: this.posted === 1 ? 'files-request-7' : `files-request-${ 6 + this.posted }` } as T;
     }
-    return { file: { path: 'Use Cases/agents/coding-manager/manifest.yaml' }, content_base64: '' } as T;
+    return { file: { path: 'Use Cases/agents/coding-manager/manifest.yaml', published_version_id: null }, content_base64: '' } as T;
   }
 
   async execute(input: unknown) { return this._validatedCall(input) }
@@ -96,6 +106,11 @@ describe('Files request publish inline approval', () => {
 
       expect(decision).toMatchObject({ request_id: 'files-request-7', status: 'pending' });
       expect(record).toMatchObject({ id: decision.decision_id, kind: 'approval', status: 'pending', conversationId: 'chat-thread', payload: { filesPublishRequestId: 'files-request-7' } });
+      expect(record.payload).toMatchObject({
+        fileId: 'file-7', versionId: 'version-7', path: 'Use Cases/agents/coding-manager/manifest.yaml',
+        itemName: 'coding-manager', itemKind: 'agent', draftVersionLabel: 'draft',
+        publishedVersionId: null, publishedVersionLabel: null, reason: null,
+      });
       expect(record.route).toBeUndefined();
       expect(record.expiresAt - record.createdAt).toBe(7 * 24 * 60 * 60_000);
       expect(record.approvalPresentation).toMatchObject({ reason: 'Publishing this draft will make it available to agents.', command: 'Files draft publication', origin: { kind: 'files_publish' } });
@@ -185,6 +200,30 @@ describe('Files request publish inline approval', () => {
       expect((worker as any).sentMessages[0]).toMatchObject({
         kind: 'tool_approval', extras: { toolApproval: { approvalId: 'decision-10', title: record.title, expiresAt: record.expiresAt } },
       });
+    } finally { coordinator.dispose() }
+  });
+
+  it('supersedes an older draft and refuses a late approval on that record', async() => {
+    // risk: irreversible side effects — a replaced draft must never become active after the newer version was requested.
+    const fixture = new DecisionServiceFixture();
+    const coordinator = new PublishApprovalCoordinator(fixture.service, { deliver: async() => true }, wording);
+    const worker = new PublishWorkerHarness(coordinator, fixture.service);
+    try {
+      const olderResult = await worker.execute({ file_id: 'file-7', version_id: 'version-older' });
+      const olderId = JSON.parse(olderResult.responseString).decision_id;
+      const newerResult = await worker.execute({ file_id: 'file-7', version_id: 'version-newer' });
+      const newerId = JSON.parse(newerResult.responseString).decision_id;
+      const older = fixture.records.get(olderId);
+
+      expect(older).toMatchObject({
+        status: 'denied', payload: { publishApprovalStatus: 'superseded', supersededBy: { decisionId: newerId, versionId: 'version-newer', versionLabel: 'draft' } },
+      });
+      const legacyPendingSuperseded = { ...older, status: 'pending', payload: { ...older.payload } };
+      delete legacyPendingSuperseded.payload.publishApprovalStatus;
+      expect(PublishApprovalViewBuilder.fromRecord(legacyPendingSuperseded as any).status).toBe('superseded');
+      await expect(fixture.service.resolve({ id: olderId, conversationId: older.conversationId, action: 'approved' }, { kind: 'human' }))
+        .resolves.toMatchObject({ settled: false, reason: expect.stringMatching(/replaced by a newer draft/i) });
+      expect(fixture.repository.settleDurablePublish).toHaveBeenCalledWith(olderId, 'denied', expect.objectContaining({ status: 'denied' }), expect.any(Number));
     } finally { coordinator.dispose() }
   });
 

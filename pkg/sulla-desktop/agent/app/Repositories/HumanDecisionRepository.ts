@@ -71,6 +71,16 @@ export class HumanDecisionRepository {
     return rows.length > 0;
   }
 
+  /** Records the confirmed result of Files applying a previously settled publish decision. */
+  async updatePublishOutcome(id: string, next: DecisionRecord): Promise<boolean> {
+    const rows = await this.client.query(`UPDATE human_decisions SET record = $2::jsonb, updated_at = NOW()
+        WHERE id = $1 AND status = 'approved' AND record->>'kind' = 'approval'
+          AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+          AND record#>>'{payload,publishApprovalStatus}' = 'pending' RETURNING id`,
+    [id, JSON.stringify(next)]);
+    return rows.length > 0;
+  }
+
   async expirePending(id: string): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status = 'expired', record = jsonb_set(CASE WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb ELSE record END, '{status}', '"expired"'), updated_at = NOW()
         WHERE id = $1 AND status IN ('pending', 'deferred') RETURNING record`, [id]);

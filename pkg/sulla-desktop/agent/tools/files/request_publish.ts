@@ -8,6 +8,7 @@ import { decisionService } from '../../services/DecisionService';
 import { PublishApprovalCoordinator } from './PublishApprovalCoordinator';
 import type { PublishApprovalRouter } from './PublishApprovalRouter';
 import { PublishApprovalRootChatSender, type PublishApprovalCardSender } from './PublishApprovalRootChatSender';
+import { PublishApprovalPayloadBuilder } from './PublishApprovalPayloadBuilder';
 import { toolRuntime } from '../toolRuntime';
 import type { ToolResponse } from '../base';
 import type { DecisionService } from '../../services/DecisionService';
@@ -16,9 +17,10 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 export class FilesRequestPublishWorker extends FilesTool {
   constructor(
     private readonly approvalCoordinator: PublishApprovalCoordinator = toolRuntime.publishApprovalCoordinator,
-    private readonly decisions: Pick<DecisionService, 'pendingApprovalForPayload' | 'request'> = decisionService,
+    private readonly decisions: Pick<DecisionService, 'pendingApprovalForPayload' | 'requestPublishApproval'> = decisionService,
     private readonly router: PublishApprovalRouter = toolRuntime.publishApprovalRouter,
     private readonly rootChat: PublishApprovalCardSender = new PublishApprovalRootChatSender(),
+    private readonly payloadBuilder: PublishApprovalPayloadBuilder = new PublishApprovalPayloadBuilder(),
   ) {
     super();
     this.approvalCoordinator.start();
@@ -37,25 +39,42 @@ export class FilesRequestPublishWorker extends FilesTool {
     if (boundThreadId && boundThreadId !== conversationId) throw new Error('Approval transport does not match the original conversation. No action was executed.');
     const callerChannel = typeof callerMetadata.wsChannel === 'string' && callerMetadata.wsChannel ? callerMetadata.wsChannel : 'sulla-desktop';
     const requestedBy = await this.router.requester(conversationId);
-    const draft = await this.containerJson<{ file?: { path?: string }; content_base64?: string }>(`/v1/agent-files/${ encodeURIComponent(input.file_id) }?versionId=${ encodeURIComponent(input.version_id) }`, input);
+    const draft = await this.containerJson<{
+      file?: { path?: string; published_version_id?: string | null; publishedVersionId?: string | null };
+      content_base64?: string;
+    }>(`/v1/agent-files/${ encodeURIComponent(input.file_id) }?versionId=${ encodeURIComponent(input.version_id) }`, input);
     const path = draft.file?.path ?? `file ${ input.file_id }`;
-    const match = /^(?:Sulla\/)?Use Cases\/(agents|skills|workflows|functions|recipes)\/([^/]+)/.exec(path);
-    let label = path;
-    if (match) {
-      let version = 'draft';
-      try {
-        const text = Buffer.from(draft.content_base64 ?? '', 'base64').toString('utf8');
-        const parsed = path.endsWith('.yaml') || path.endsWith('.yml') ? (await import('yaml')).parse(text) : path.endsWith('.json') ? JSON.parse(text) : {};
-        version = String(parsed?.version ?? parsed?.metadata?.version ?? 'draft');
-      } catch { /* title remains useful without parsing untrusted draft content */ }
-      label = `Activate ${ match[1].slice(0, -1) } '${ match[2] }' v${ version }`;
+    const publishedVersionIdValue = draft.file?.published_version_id ?? draft.file?.publishedVersionId;
+    const publishedVersionId = typeof publishedVersionIdValue === 'string' && publishedVersionIdValue.length > 0
+      ? publishedVersionIdValue
+      : null;
+    let publishedContentBase64: string | undefined;
+    if (publishedVersionId) {
+      const published = await this.containerJson<{ content_base64?: string }>(
+        `/v1/agent-files/${ encodeURIComponent(input.file_id) }?versionId=${ encodeURIComponent(publishedVersionId) }`, input,
+      );
+      publishedContentBase64 = published.content_base64;
     }
+    const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 2000) : null;
     const request = await this.containerJson<{ id?: string; requestId?: string }>(`/v1/files/${ encodeURIComponent(input.file_id) }/versions/${ encodeURIComponent(input.version_id) }/publish-request`, input, {
       method: 'POST',
-      body: JSON.stringify({ reason: input.reason }),
+      body: JSON.stringify({ reason }),
     });
     const requestId = request?.id || request?.requestId;
     if (!requestId) throw new Error('Files service did not return a publish request id');
+    const payload = await this.payloadBuilder.build({
+      requestId,
+      fileId: input.file_id,
+      versionId: input.version_id,
+      path,
+      draftContentBase64: draft.content_base64,
+      publishedVersionId,
+      publishedContentBase64,
+      reason,
+    });
+    const label = payload.itemKind
+      ? `Activate ${ payload.itemKind } '${ payload.itemName }' ${ payload.draftVersionLabel }`
+      : `Publish '${ payload.itemName }' ${ payload.draftVersionLabel }`;
     const metadata = (this.state as any)?.metadata ?? {};
     const pending = await this.decisions.pendingApprovalForPayload('filesPublishRequestId', requestId);
     if (pending) {
@@ -63,16 +82,16 @@ export class FilesRequestPublishWorker extends FilesTool {
       await this.emitApprovalMessage(pending);
       return { successBoolean: true, responseString: JSON.stringify({ request_id: requestId, decision_id: pending.id, status: 'pending' }) };
     }
-    const { record } = await this.decisions.request({
+    const { record } = await this.decisions.requestPublishApproval({
       kind: 'approval',
       title: `${ label }?`,
       toolName: 'files_request_publish',
       conversationId,
       channel: callerChannel,
-      payload: { filesPublishRequestId: requestId, fileId: input.file_id, versionId: input.version_id },
+      payload,
       requestedBy,
       approvalPresentation: {
-        reason: 'Publishing this draft will make it available to agents.',
+        reason: reason ?? 'Publishing this draft will make it available to agents.',
         command: 'Files draft publication',
         origin: { kind: 'files_publish' },
       },
