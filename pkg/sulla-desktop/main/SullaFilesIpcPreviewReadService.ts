@@ -9,7 +9,7 @@ import { FilesApiError } from './sullaFilesClient';
 import type { SullaFilesIpcApi, SullaFilesIpcRegistrar } from './SullaFilesIpcSupport';
 import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
 
-export type SullaFilesPreviewKind = 'html' | 'markdown' | 'code' | 'csv' | 'image' | 'pdf';
+export type SullaFilesPreviewKind = 'html' | 'markdown' | 'code' | 'csv' | 'image' | 'pdf' | 'audio' | 'video';
 
 export interface SullaFilesPreviewDocument {
   id:string;
@@ -39,6 +39,11 @@ export interface SullaFilesPreviewReadCaps {
   pdf:number;
 }
 
+type SullaFilesPreviewClassification =
+  | { kind:'audio' }
+  | { kind:'video' }
+  | { kind:Exclude<SullaFilesPreviewKind, 'audio' | 'video'>; maxBytes:number };
+
 const DEFAULT_PREVIEW_CAPS:SullaFilesPreviewReadCaps = {
   html:     512 * 1024,
   markdown: 256 * 1024,
@@ -61,6 +66,8 @@ interface BoundedBody {
 
 const IMAGE_MIME = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
 const IMAGE_EXTENSION = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
+const AUDIO_EXTENSIONS:readonly string[] = Object.freeze(['.aac', '.aif', '.aiff', '.flac', '.m4a', '.m4b', '.mp3', '.oga', '.ogg', '.opus', '.wav', '.wave']);
+const VIDEO_EXTENSIONS:readonly string[] = Object.freeze(['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.mpeg', '.mpg', '.ogv', '.webm', '.wmv']);
 const STRUCTURED_TEXT_MIME = new Set(['application/json', 'application/ld+json', 'application/xml', 'application/x-yaml', 'application/yaml']);
 const CODE_EXTENSION = new Set([
   '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log',
@@ -72,7 +79,7 @@ const CODE_EXTENSION = new Set([
 export class SullaFilesPreviewContentClassifier {
   constructor(private readonly caps:SullaFilesPreviewReadCaps = DEFAULT_PREVIEW_CAPS) {}
 
-  classify(file:SullaFilesPreviewDocument):{kind:SullaFilesPreviewKind;maxBytes:number} | undefined {
+  classify(file:SullaFilesPreviewDocument):SullaFilesPreviewClassification | undefined {
     const mime = file.mime.split(';', 1)[0].trim().toLowerCase();
     const extension = path.posix.extname(file.path).toLowerCase();
     const generic = mime === 'application/octet-stream' || mime === 'text/plain' || mime === '';
@@ -82,6 +89,8 @@ export class SullaFilesPreviewContentClassifier {
     if (mime === 'text/csv' || mime === 'application/csv' || mime === 'text/tab-separated-values' || (generic && ['.csv', '.tsv'].includes(extension))) return { kind:'csv', maxBytes:this.caps.csv };
     if ((mime === 'application/pdf' && extension === '.pdf') || (generic && extension === '.pdf')) return { kind:'pdf', maxBytes:this.caps.pdf };
     if (extension !== '.svg' && mime !== 'image/svg+xml' && (IMAGE_MIME.has(mime) || (generic && IMAGE_EXTENSION.has(extension)))) return { kind:'image', maxBytes:this.caps.image };
+    if (mime.startsWith('audio/') || (generic && AUDIO_EXTENSIONS.includes(extension))) return { kind:'audio' };
+    if (mime.startsWith('video/') || (generic && VIDEO_EXTENSIONS.includes(extension))) return { kind:'video' };
 
     if ((mime.startsWith('text/') && !['text/html', 'text/csv', 'text/markdown', 'text/x-markdown', 'text/tab-separated-values'].includes(mime))
       || STRUCTURED_TEXT_MIME.has(mime)
@@ -177,6 +186,10 @@ export class SullaFilesIpcPreviewReadService {
 
     const preview = this.classifier.classify(file);
     if (!preview) return { state:'unsupported', reason:'file-type', document:this.publicDocument(file) };
+    // Media stays behind the existing range-capable Files capability URL; never copy a recording into renderer IPC.
+    if (preview.kind === 'audio' || preview.kind === 'video') {
+      return { state:'ready', kind:preview.kind, document:this.publicDocument(file), content:'', truncated:false };
+    }
     // PDF.js receives only a bounded, authorized in-memory byte array from the renderer's isolated worker.
     if (preview.kind === 'pdf' && file.size > preview.maxBytes) return { state:'too-large', kind:'pdf', document:this.publicDocument(file), maxBytes:preview.maxBytes };
     // Binary image previews must be complete; never issue a Range request or return a prefix.
