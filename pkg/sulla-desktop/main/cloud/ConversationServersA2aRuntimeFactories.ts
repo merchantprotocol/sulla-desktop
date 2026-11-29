@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentDefinitionService } from '../../agent/services/AgentDefinitionService';
+import { CloudOrgMembershipSource } from '../../agent/services/OrgMembershipDirectory';
 import {
   ConversationServerA2aCursorRepository,
   ConversationServerA2aDedupeRepository,
@@ -11,7 +12,7 @@ import {
 } from '../../agent/services/ConversationServerA2aCursorRepository';
 import type { ConversationServerA2aThreadLedgerProvider } from './ConversationServerA2aThreadLedgerProvider';
 import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
-import { AgentDefinitionRoutableAgentSource, ConversationServerOrgIdSource } from './ConversationAgentRegistrarSources';
+import { AgentDefinitionRoutableAgentSource, CloudOrgMembershipOrgIdSource } from './ConversationAgentRegistrarSources';
 import { ConversationServersA2aCloudMessageSource } from './ConversationServersA2aCloudMessageSource';
 import {
   ConversationServersA2aListener,
@@ -21,22 +22,22 @@ import {
 } from './ConversationServersA2aListener';
 import type { ConversationServersCloudClient } from '../ConversationServersCloudClient';
 
-/** Builds the registration service only after the local Postgres readiness gate succeeds. */
+/** Builds registration only after DB migrations and bundled agent seeding complete. */
 export class ConversationServersA2aRegistrarFactory {
   constructor(private readonly dependencies: {
     cloud: ConversationServersCloudClient;
-    ensurePostgres(): Promise<void>;
+    ensureDatabaseReady(): Promise<void>;
     loadAgentDefinitions(): Promise<Pick<AgentDefinitionService, 'list'>>;
     logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>>;
   }) {}
 
   async create(): Promise<ConversationAgentRegistrar> {
-    await this.dependencies.ensurePostgres();
+    await this.dependencies.ensureDatabaseReady();
     const definitions = await this.dependencies.loadAgentDefinitions();
     return new ConversationAgentRegistrar(
       this.dependencies.cloud,
       new AgentDefinitionRoutableAgentSource(definitions),
-      new ConversationServerOrgIdSource(this.dependencies.cloud),
+      new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource()),
       this.dependencies.logger,
     );
   }

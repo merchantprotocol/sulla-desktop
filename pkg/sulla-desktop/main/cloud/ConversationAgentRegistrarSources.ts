@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { ConversationServersCloudClient } from '../ConversationServersCloudClient';
 import type { AgentDefinitionService } from '../../agent/services/AgentDefinitionService';
+import type { OrgMembershipSource } from '../../agent/services/OrgMembershipDirectory';
 import type { ConversationOrgIdSource, EnabledRoutableLocalAgentSource, RoutableLocalAgent } from './ConversationAgentRegistrar';
 
 /** Converts enabled AgentDefinition slugs into the registrar's routable-agent model. */
@@ -19,14 +19,14 @@ export class AgentDefinitionRoutableAgentSource implements EnabledRoutableLocalA
   }
 }
 
-/** Derives the unique organization scope from the current conversation-server inventory. */
-export class ConversationServerOrgIdSource implements ConversationOrgIdSource {
-  constructor(private readonly servers: Pick<ConversationServersCloudClient, 'list'>) {}
+/** Derives organization scope from the signed-in user's Cloud membership list. */
+export class CloudOrgMembershipOrgIdSource implements ConversationOrgIdSource {
+  constructor(private readonly memberships: Pick<OrgMembershipSource, 'organizations'>) {}
 
   async listOrgIds(): Promise<readonly string[]> {
-    const inventory = await this.servers.list();
-    return [...new Set(inventory
-      .map(server => server.orgId)
-      .filter((orgId): orgId is string => typeof orgId === 'string' && !!orgId.trim()))];
+    const organizations = await this.memberships.organizations();
+    return [...new Set(organizations
+      .map(organization => organization.orgId.trim())
+      .filter(Boolean))];
   }
 }
