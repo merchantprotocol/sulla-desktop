@@ -61,8 +61,10 @@
             <template v-if="chartRoot" #aside>
               <WorkerChart
                 :root="chartRoot"
-                :chat-column-width="appWidth"
+                :chat-column-width="chatColumnWidth"
                 :snippet-tick="snippetTick"
+                :action-blips="actionBlips"
+                :now="activityNow"
                 @open-agent="openChartAgent"
               />
             </template>
@@ -333,8 +335,16 @@ onMounted(async() => {
   const threadId = controller.thread.value.backendThreadId;
   if (!threadId) return;
   try {
+    const settlementCutoff = Date.now();
     const running = await ipcRenderer.invoke('chat:run-state', 'sulla-desktop', threadId);
-    if (!running) return;
+    if (running === false) {
+      // This IPC asks the backend for the authoritative state of this thread;
+      // local graphRunning alone starts false on every renderer load.
+      if (controller.isRunning.value) return;
+      controller.settleInterruptedToolSteps(settlementCutoff);
+      return;
+    }
+    if (running !== true) return;
     controller.restoreActiveRun();
     window.dispatchEvent(new CustomEvent('sulla:chat-running', { detail: { tabId: props.tabId, running: true } }));
   } catch (error) {
@@ -475,7 +485,7 @@ const transcriptDecisionIds = computed(() => controller.messages.value.flatMap(m
   return id ? [id] : [];
 }));
 provide('chat:main-decision-transcript', mainDecisionTranscript);
-const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds);
+const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds, mainDecisionTranscript);
 const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
 if (!agentStateClient) throw new Error('AgentStateClient is not provided');
 const threadAgentActivity = useThreadAgentActivity({
@@ -493,6 +503,8 @@ const threadAgentActivity = useThreadAgentActivity({
 });
 const chartRoot = threadAgentActivity.chartRoot;
 const snippetTick = threadAgentActivity.snippetTick;
+const actionBlips = threadAgentActivity.actionBlips;
+const activityNow = () => threadAgentActivity.clock.value;
 provide(THREAD_AGENT_ACTIVITY_KEY, threadAgentActivity);
 
 function openSubAgentConversation(target: SubAgentConversationTarget): void {
@@ -737,14 +749,28 @@ usePushToTalk({
 // Composer resize sync — keep Transcript padding in lockstep with composer height.
 const mainRef     = ref<HTMLElement | null>(null);
 const composerRef = ref<HTMLElement | null>(null);
-const appWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
+const chatColumnWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
+let mainWidthObserver: ResizeObserver | null = null;
 
-function updateAppWidth(): void { appWidth.value = window.innerWidth }
+function updateChatColumnWidth(): void {
+  chatColumnWidth.value = mainRef.value?.clientWidth ?? window.innerWidth;
+}
 // The chart sits in the transcript's right gutter from 900px up; below that it is
 // WorkerChart's 24px overlay rail and the messages keep the full width.
-const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && appWidth.value >= 900);
-onMounted(() => window.addEventListener('resize', updateAppWidth));
-onBeforeUnmount(() => window.removeEventListener('resize', updateAppWidth));
+const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && chatColumnWidth.value >= 900);
+onMounted(() => {
+  updateChatColumnWidth();
+  window.addEventListener('resize', updateChatColumnWidth);
+  if (typeof ResizeObserver !== 'undefined' && mainRef.value) {
+    mainWidthObserver = new ResizeObserver(updateChatColumnWidth);
+    mainWidthObserver.observe(mainRef.value);
+  }
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', updateChatColumnWidth);
+  mainWidthObserver?.disconnect();
+  mainWidthObserver = null;
+});
 
 async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
   const projection = threadAgentActivity.projection.value;
@@ -984,7 +1010,7 @@ onBeforeUnmount(() => {
  * 16px inset), the composer and its backdrop stay to the left of it, where
  * they were when the chart was a column beside the chat.
  */
-.chat-column.chart-gutter { --chart-gutter-w: 116px; }
+.chat-column.chart-gutter { --chart-gutter-w: clamp(300px, 24vw, 360px); }
 .main .chat-column.chart-gutter :deep(.composer-wrap) { right: var(--chart-gutter-w); }
 
 /*

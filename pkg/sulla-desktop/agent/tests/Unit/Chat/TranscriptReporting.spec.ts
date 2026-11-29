@@ -85,6 +85,34 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
 });
 
+// risk: Brief either leaks completed mid-turn narration or hides the turn-ending answer.
+it('hides explicitly interim completed stream segments in Brief and keeps the final answer', () => {
+  const live = new ReportingFixture();
+  live.ctx.graphRunning.value = true;
+  live.emit('assistant_message', { role: 'user', kind: 'user', content: 'Check the timeline' });
+  live.emit('assistant_message', {
+    kind: 'streaming', content: 'Interim narration before the tool.', replyStreamId: 'claude-turn', replySegment: 0,
+  });
+  live.emit('assistant_message', {
+    kind: 'streaming_complete', replyStreamId: 'claude-turn', replySegment: 0, replyDisposition: 'interim',
+  });
+  expect(live.chat.messages.value.find(message => message.kind === 'sulla')).toMatchObject({
+    kind: 'sulla', text: 'Interim narration before the tool.', replyDisposition: 'interim',
+  });
+  expect(live.entries('fatal').filter(entry => entry.kind === 'card').map(entry => entry.message.kind)).toEqual(['user']);
+
+  live.emit('assistant_message', { kind: 'streaming', content: 'Final answer.', replyStreamId: 'claude-turn', replySegment: 1 });
+  live.emit('assistant_message', {
+    kind: 'streaming_complete', replyStreamId: 'claude-turn', replySegment: 1, replyDisposition: 'final',
+  });
+  const briefTexts = live.entries('fatal').flatMap(entry => entry.kind === 'card' &&
+    (entry.message.kind === 'user' || entry.message.kind === 'sulla') ? [entry.message.text] : []);
+  expect(briefTexts).toEqual(['Check the timeline', 'Final answer.']);
+  const standardAssistantTexts = live.entries('info').flatMap(entry =>
+    entry.kind === 'card' && entry.message.kind === 'sulla' ? [entry.message.text] : []);
+  expect(standardAssistantTexts).toEqual(['Interim narration before the tool.', 'Final answer.']);
+});
+
 // risk: text integrity — a completed segment must retain its stream identity so
 // the next text segment gets a paragraph break without crossing reply/card boundaries.
 it('keeps same-stream paragraph breaks after a completed segment and not across other replies', () => {
@@ -635,7 +663,8 @@ it('uses the recorded tool name and full payload through Detailed projection and
 });
 
 
-// risk: the stale waiting row offers to stop a healthy run before any visible reply.
+// risk: duplicate or stale live indicators — every reporting level shows exactly one tail indicator (the typing
+// bubble, never the legacy waiting row beside it), and the waiting row never returns once work arrives.
 it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at both levels', async(kind) => {
   const fixture = new ReportingFixture();
   const userId = asMessageId('waiting-user');
@@ -644,9 +673,12 @@ it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at 
   fixture.chat.transitionRun({ type: 'send', messageId: userId });
   const wrapper = fixture.mount('info');
   const waiting = () => wrapper.find('.chat-turn.waiting').exists();
-  expect(waiting()).toBe(true);
+  const bubble = () => wrapper.findAll('.typing-indicator').length;
+  expect(bubble()).toBe(1);
+  expect(waiting()).toBe(false);
   await wrapper.setProps({ reportingLevel: 'debug' });
-  expect(waiting()).toBe(true);
+  expect(bubble()).toBe(1);
+  expect(waiting()).toBe(false);
 
   const base = { id: asMessageId('work'), createdAt: createdAt + 1 };
   fixture.chat.appendMessage(kind === 'thinking'
@@ -657,8 +689,30 @@ it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at 
   await flushPromises();
   expect(fixture.chat.isRunning.value).toBe(true);
   expect(waiting()).toBe(false);
+  expect(bubble()).toBe(1);
   await wrapper.setProps({ reportingLevel: 'info' });
   expect(waiting()).toBe(false);
+  expect(bubble()).toBe(1);
+});
+
+// risk: missing live feedback — a remote/mobile-driven run shows the typing bubble although the local run is idle.
+it('shows the typing bubble for a remote run at Standard and Detailed and hides it when the run ends', async() => {
+  const fixture = new ReportingFixture();
+  fixture.chat.appendMessage({ id: asMessageId('remote-user'), kind: 'user', text: 'Start on my phone', createdAt: Date.now() });
+  const wrapper = fixture.mount('info');
+  const bubble = () => wrapper.findAll('.typing-indicator').length;
+  expect(bubble()).toBe(0);
+
+  fixture.chat.remoteRunning.value = true;
+  await flushPromises();
+  expect(fixture.chat.isRunning.value).toBe(false);
+  expect(bubble()).toBe(1);
+  await wrapper.setProps({ reportingLevel: 'debug' });
+  expect(bubble()).toBe(1);
+
+  fixture.chat.remoteRunning.value = false;
+  await flushPromises();
+  expect(bubble()).toBe(0);
 });
 
 // risk: closed retained tool payloads consume CPU on every projection; open rows must show full current data.

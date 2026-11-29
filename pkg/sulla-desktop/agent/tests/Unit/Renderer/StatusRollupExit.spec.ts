@@ -36,7 +36,7 @@ describe('StatusRollup ghost exit', () => {
     vi.spyOn(Math, 'random')
       .mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValueOnce(0)
       .mockReturnValueOnce(.999999).mockReturnValueOnce(.999999).mockReturnValueOnce(.999999);
-    wrapper = mount(StatusRollup, { props: { threadId: 'thread-1', checkIns: [] } });
+    wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
     const first = event('one');
     const second = event('two');
     const third = event('three');
@@ -74,7 +74,7 @@ describe('StatusRollup ghost exit', () => {
     vi.useFakeTimers();
     const originalMatchMedia = window.matchMedia;
     window.matchMedia = vi.fn().mockReturnValue({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }) as unknown as typeof window.matchMedia;
-    wrapper = mount(StatusRollup, { props: { threadId: 'thread-1', checkIns: [] } });
+    wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
     const first = event('one');
     const second = event('two');
     await wrapper.setProps({ checkIns: [first] });

@@ -23,6 +23,16 @@ import { RoutedQuestionAnswerRecovery } from './RoutedQuestionAnswerRecovery';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
 
+export interface BlockerDecisionInput {
+  conversationId: string;
+  channel: string;
+  jobId: string;
+  taskIndex: number;
+  label: string;
+  blockers: string[];
+  blockersChanged: boolean;
+}
+
 /** Durable human requests retain their context after execution waiters expire.
  * Late question answers enter the original chat mailbox; expired approvals fail closed.
  * No tool arguments or credentials are copied into cloud snapshots.
@@ -89,17 +99,91 @@ export class DecisionService {
     cleanup: () => void;
   }>();
 
+  /** Keep approval persistence and transcript-time waiter reconciliation in one order. */
+  private approvalLifecycle: Promise<void> = Promise.resolve();
+
+  private withApprovalLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const pending = this.approvalLifecycle.then(operation);
+    this.approvalLifecycle = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
   private questionWrites = Promise.resolve();
+  private blockerWrites = Promise.resolve();
+
+  /** Create, keep, or withdraw the one live decision representing a task's latest blocker. */
+  reconcileBlockerDecision(input: BlockerDecisionInput): Promise<void> {
+    const operation = this.blockerWrites.then(() => this.applyBlockerDecision(input));
+    this.blockerWrites = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  /** Current blocker decisions are the authoritative source for fleet Blocked state. */
+  async openBlockerTaskKeys(jobIds: string[]): Promise<Set<string>> {
+    return await this.pendingDecisions.openBlockerTaskKeys?.(jobIds) ?? new Set();
+  }
+
+  private async applyBlockerDecision(input: BlockerDecisionInput): Promise<void> {
+    const latest = await this.pendingDecisions.latestBlockerForTask?.(input.jobId, input.taskIndex);
+    const isOpen = !!latest && ['pending', 'deferred'].includes(latest.status) &&
+      latest.attention !== 'answered' && latest.attention !== 'dismissed';
+    const text = input.blockers.join('; ');
+
+    if (input.blockers.length === 0) {
+      if (latest && isOpen) {
+        const withdrawn = await this.pendingDecisions.dismissBlockerForTask?.(latest.id, input.jobId, input.taskIndex);
+        if (withdrawn) this.changed(withdrawn);
+      }
+      return;
+    }
+
+    // Retry publication when a prior report persisted its check-in but failed
+    // before its decision row was saved. A matching answered decision is still
+    // terminal: retries must not reopen a question the parent already answered.
+    if (!input.blockersChanged) {
+      if (latest?.payload?.blockerText === text) {
+        if (isOpen && latest.route?.authority === 'any' && latest.route.deliveredAt == null) {
+          await this.escalation.start(latest);
+        }
+        return;
+      }
+    }
+
+    // A changed blocker replaces the old obligation with a fresh decision id.
+    if (latest && isOpen) {
+      const withdrawn = await this.pendingDecisions.dismissBlockerForTask?.(latest.id, input.jobId, input.taskIndex);
+      if (withdrawn) this.changed(withdrawn);
+    }
+
+    const title = `Blocker from ${ input.label } (job ${ input.jobId } task ${ input.taskIndex })`;
+    await this.requestQuestion({
+      conversationId: input.conversationId,
+      channel: input.channel,
+      title,
+      questions: [{
+        question: `${ input.label } reported a blocker for job ${ input.jobId }, task ${ input.taskIndex }: ${ text }\n\nReply with agents/answer_decision; any selected text, including free text, is delivered to the worker.`,
+        header: 'Worker blocker',
+        options: [{ label: 'Acknowledged; continue' }],
+      }],
+      payload: {
+        blockerDecision: 'true',
+        blockerJobId: input.jobId,
+        blockerTaskIndex: String(input.taskIndex),
+        blockerText: text,
+      },
+    }, undefined, { reuseOpenQuestion: false, parkAsker: false });
+  }
 
   /** Human questions outlive tool transports; answers always use the durable mailbox. */
-  requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
+  requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
+    options: { reuseOpenQuestion?: boolean; parkAsker?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
     const operation = this.questionWrites.then(async() => {
       if (signal?.aborted) throw new Error('Request cancelled');
       if (!input.conversationId || !input.channel || !input.questions?.length) throw new Error('A question requires its original conversation and options.');
       const asker = await this.pendingDecisions.taskForThread?.(input.conversationId);
-      const existing = await this.pendingDecisions.findOpenQuestion(input);
+      const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion(input);
       if (existing) {
-        const parked = existing.attention !== 'answered' && await this.askerWaiter.parkQuestionAsker(asker, existing.id);
+        const parked = options.parkAsker !== false && existing.attention !== 'answered' && await this.askerWaiter.parkQuestionAsker(asker, existing.id);
         const startEscalation = existing.kind === 'question' && existing.route?.authority === 'any' && existing.route.chain[existing.route.holderIndex]?.kind === 'agent';
         return { record: existing, reused: true, startEscalation, ...(parked ? { parked: true } : {}) };
       }
@@ -126,7 +210,7 @@ export class DecisionService {
       };
       await this.decisions.insert(record, this.session);
       await this.parentFyiNotifier.notify(record);
-      const parked = await this.askerWaiter.parkQuestionAsker(asker, record.id);
+      const parked = options.parkAsker === false ? false : await this.askerWaiter.parkQuestionAsker(asker, record.id);
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
       return { record, reused: false, startEscalation, ...(parked ? { parked: true } : {}) };
     });
@@ -151,17 +235,21 @@ export class DecisionService {
       ...input, relatedConversationIds,
       id: randomUUID(), status: 'pending', attention: 'active', createdAt: now, expiresAt: now + timeoutMs,
     };
-    await this.decisions.insert(record, this.session);
-    await this.parentFyiNotifier.notify(record);
     let settle!: (value: DecisionOutcome) => void;
     const result = new Promise<DecisionOutcome>(resolve => { settle = resolve });
-    const timer = setTimeout(() => { this.expire(record.id) }, timeoutMs);
-    timer.unref?.();
     const abort = () => { this.expire(record.id) };
-    this.waiting.set(record.id, { record, settle, timer, busy: false, cleanup: () => signal?.removeEventListener('abort', abort) });
-    signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
-    else this.changed(record);
+    const register = async() => {
+      await this.decisions.insert(record, this.session);
+      await this.parentFyiNotifier.notify(record);
+      const timer = setTimeout(() => { this.expire(record.id) }, timeoutMs);
+      timer.unref?.();
+      this.waiting.set(record.id, { record, settle, timer, busy: false, cleanup: () => signal?.removeEventListener('abort', abort) });
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      else this.changed(record);
+    };
+    if (input.kind === 'approval' && !input.payload?.filesPublishRequestId) await this.withApprovalLifecycle(register);
+    else await register();
     return { record, result };
   }
 
@@ -169,7 +257,7 @@ export class DecisionService {
     if (!conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
     await this.reconcileExpired();
     await this.pendingDecisions.preserveAncestry(conversationId);
-    return this.pendingDecisions.listForConversation(conversationId, before);
+    return this.reconcileVisibleApprovals(await this.pendingDecisions.listForConversation(conversationId, before));
   }
 
   async listTranscriptDecisions(conversationId: string, ids: string[]): Promise<DecisionRecord[]> {
@@ -177,7 +265,28 @@ export class DecisionService {
         !Array.isArray(ids) || ids.length > 500 || ids.some(id => typeof id !== 'string' || !id || id.length > 300)) {
       throw new Error('A conversation and valid request IDs are required.');
     }
-    return this.pendingDecisions.listTranscriptDecisions(conversationId, ids);
+    // Resolve ownership first. Caller-supplied IDs must not expire records outside this transcript.
+    return this.reconcileVisibleApprovals(await this.pendingDecisions.listTranscriptDecisions(conversationId, ids));
+  }
+
+  private async reconcileVisibleApprovals(records: DecisionRecord[]): Promise<DecisionRecord[]> {
+    const approvals = records.filter(record => record.kind === 'approval' && !record.payload?.filesPublishRequestId &&
+      ['pending', 'deferred'].includes(record.status));
+    if (approvals.length === 0) return records;
+    return this.withApprovalLifecycle(async() => {
+      const expired = await this.decisions.expireUnavailableApprovals(this.session, approvals.map(record => record.id), [...this.waiting.keys()]);
+      if (expired.length === 0) return records;
+      const expiredById = new Map(expired.map(record => [record.id, record]));
+      for (const record of expired) this.changed(record);
+      return records.map(record => expiredById.get(record.id) ?? record);
+    });
+  }
+
+  /** Bounded history for the human root transcript; exact stored ancestry excludes unrelated chats. */
+  async listTranscriptHistory(conversationId: string): Promise<DecisionRecord[]> {
+    if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
+    // listForConversation snapshots live ancestry before this history request; do not repeat that recursive scan.
+    return this.pendingDecisions.listDescendantTranscriptHistory(conversationId, 1_000);
   }
 
   async dismiss(id: string, conversationId: string): Promise<{ settled: boolean }> {
@@ -258,6 +367,16 @@ export class DecisionService {
       } finally { if (entry) entry.busy = false }
     }
     if (!entry) {
+      // Generic approvals authorize one live operation. A durable row without its waiter is history, not authority.
+      // Files publish approvals are intentionally durable and remain decidable without an in-memory waiter.
+      if (record.kind === 'approval' && actor.kind === 'human' && !record.payload?.filesPublishRequestId &&
+          ['pending', 'deferred'].includes(record.status)) {
+        const unavailable = await this.decisions.expirePending(record.id);
+        if (unavailable) {
+          this.changed(unavailable);
+          return { settled: false, reason: 'Request is no longer waiting.' };
+        }
+      }
       if (record.kind === 'question' && (record.status === 'expired' || record.payload?.answerRoute === 'inbox') && response.action === 'answered') {
         const receipt = await this.lateAnswerHandler.handle({ ...record, answeredBy: actor }, response);
         const updated = await this.pendingDecisions.findById(record.id);

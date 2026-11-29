@@ -47,6 +47,21 @@ describe('StatusRollupQueue live selection', () => {
     expect(fixture.queue.history.map(item => item.key)).toEqual(['event-2', 'event-1', 'event-0']);
   });
 
+  // risk: stale activity — after a run ends, late events are rejected until a new run, and shown keys stay forgotten.
+  it('rejects late events after endRun and keeps shown keys suppressed after the next reset', () => {
+    const fixture = new StatusRollupQueueFixture();
+    const shown = fixture.item('shown', 'Shown during the run', 101);
+    expect(fixture.queue.observe([shown], fixture.threadId, 101, 100)?.key).toBe('shown');
+
+    fixture.queue.endRun();
+    expect(fixture.queue.current).toBeNull();
+    expect(fixture.queue.observe([fixture.item('late', 'Late event', 102)], fixture.threadId, 102, 100)).toBeNull();
+
+    fixture.queue.reset(fixture.threadId);
+    expect(fixture.queue.observe([shown], fixture.threadId, 103, 100)).toBeNull();
+    expect(fixture.queue.observe([fixture.item('next-run', 'Next run', 104)], fixture.threadId, 104, 100)?.key).toBe('next-run');
+  });
+
   // risk: thread isolation and remount recovery — shown statuses must not return when revisiting a thread.
   it('remembers shown keys independently per thread across thread resets', () => {
     const fixture = new StatusRollupQueueFixture();

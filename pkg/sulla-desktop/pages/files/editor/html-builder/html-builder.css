@@ -11,11 +11,11 @@
   --ln2: var(--border-subtle);
   --ac: var(--accent-primary);
   --acs: var(--bg-info);
-  --ok: #2f8f5b;
-  --bad: #d14b4b;
+  --ok: var(--status-success);
+  --bad: var(--status-error);
   --sec: var(--accent-primary);
-  --row: #2f9e83;
-  --mod: #4c5866;
+  --row: var(--status-success);
+  --mod: var(--text-secondary);
   --mono: var(--font-mono)
 }
 
@@ -96,7 +96,7 @@
   width: 30px;
   height: 18px;
   border-radius: 999px;
-  background: #c5cfdb;
+  background: var(--border-default);
   position: relative;
   transition: .2s
 }
@@ -110,7 +110,7 @@
   height: 14px;
   border-radius: 50%;
   background: var(--bg-surface);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .2);
+  box-shadow: var(--elev-rest);
   transition: .2s
 }
 
@@ -194,7 +194,7 @@
   font-size: 11px;
   font-weight: 600;
   color: var(--ok);
-  background: #e6f4ec;
+  background: var(--bg-success);
   border-radius: 999px;
   padding: 1px 8px
 }
@@ -272,7 +272,7 @@
   border-radius: 6px;
   overflow: hidden;
   box-shadow: 0 4px 14px var(--border-default);
-  color: #fff;
+  color: var(--text-on-accent);
   font-size: 11.5px;
   white-space: nowrap
 }
@@ -282,11 +282,13 @@
 }
 
 .shb-dv-tb.row {
-  background: var(--row)
+  background: var(--bg-success);
+  color: var(--status-success)
 }
 
 .shb-dv-tb.mod {
-  background: var(--mod)
+  background: var(--bg-surface-alt);
+  color: var(--text-primary)
 }
 
 .shb-dv-tb span {
@@ -305,12 +307,12 @@
   height: 26px;
   display: inline-grid;
   place-items: center;
-  color: #fff;
+  color: var(--text-on-accent);
   vertical-align: top
 }
 
 .shb-dv-tb button:hover {
-  background: rgba(255, 255, 255, .18)
+  background: color-mix(in srgb, var(--text-on-accent) 18%, transparent)
 }
 
 .shb-dv-plus {
@@ -321,7 +323,7 @@
   height: 30px;
   border-radius: 50%;
   border: 0;
-  color: #fff;
+  color: var(--text-on-accent);
   place-items: center;
   box-shadow: 0 4px 14px var(--border-default);
   transform: translate(-50%, -50%)
@@ -393,7 +395,7 @@
 }
 
 .shb-dv-save.dirty i {
-  background: #b7791f
+  background: var(--status-warning)
 }
 
 .shb-dv-var {
@@ -419,7 +421,7 @@
 
 .shb-dv-var a.on {
   background: var(--tx);
-  color: #fff
+  color: var(--text-on-accent)
 }
 
 /* dock */
@@ -472,14 +474,14 @@
 }
 
 .shb-dv-dock .save {
-  background: var(--ok);
-  color: #fff;
+  background: var(--bg-success);
+  color: var(--status-success);
   font-weight: 600;
   padding: 0 14px
 }
 
 .shb-dv-dock .save:hover {
-  background: #287a4e
+  background: var(--status-success-soft)
 }
 
 .shb-dv-dock.min>*:not(.tog) {
@@ -488,11 +490,11 @@
 
 .shb-dv-dock .tog {
   background: var(--ac);
-  color: #fff
+  color: var(--text-on-accent)
 }
 
 .shb-dv-dock .tog:hover {
-  background: #336f8c
+  background: var(--accent-primary-hover)
 }
 
 /* settings modal */
@@ -529,7 +531,8 @@
   align-items: center;
   gap: 8px;
   padding: 11px 12px 11px 14px;
-  color: #fff;
+  background: var(--accent-primary);
+  color: var(--text-on-accent);
   cursor: move;
   user-select: none
 }
@@ -541,8 +544,8 @@
 
 .shb-dv-mh button {
   border: 0;
-  background: rgba(255, 255, 255, .14);
-  color: #fff;
+  background: color-mix(in srgb, var(--text-on-accent) 14%, transparent);
+  color: var(--text-on-accent);
   width: 26px;
   height: 26px;
   border-radius: 7px;
@@ -694,7 +697,7 @@
   height: 22px;
   border-radius: 6px;
   cursor: pointer;
-  border: 1px solid rgba(0, 0, 0, .08)
+  border: 1px solid var(--border-subtle)
 }
 
 .shb-dv-seg {
@@ -728,7 +731,7 @@
   border: 1px solid var(--ln);
   border-radius: 10px;
   padding: 4px 4px 4px 10px;
-  background: #fafbfd
+  background: var(--bg-surface)
 }
 
 .shb-dv-ask input {
@@ -749,7 +752,7 @@
   display: grid;
   place-items: center;
   background: var(--ac);
-  color: #fff
+  color: var(--text-on-accent)
 }
 
 .shb-dv-prop {
@@ -762,15 +765,15 @@
 
 .shb-dv-prop .o {
   padding: 7px 10px;
-  background: #fdf0f0;
-  color: #8a2f2f;
+  background: var(--bg-error);
+  color: var(--status-error);
   text-decoration: line-through
 }
 
 .shb-dv-prop .n {
   padding: 7px 10px;
-  background: #eef8f1;
-  color: #1f6b40
+  background: var(--bg-success);
+  color: var(--status-success)
 }
 
 .shb-dv-prop .r {
@@ -778,7 +781,7 @@
   justify-content: flex-end;
   gap: 6px;
   padding: 6px;
-  background: #fafbfd;
+  background: var(--bg-surface);
   border-top: 1px solid var(--ln2)
 }
 
@@ -793,7 +796,7 @@
 .shb-dv-prop .r .y {
   background: var(--ac);
   border-color: var(--ac);
-  color: #fff;
+  color: var(--text-on-accent);
   font-weight: 600
 }
 
@@ -807,7 +810,7 @@
   height: 44px;
   display: grid;
   place-items: center;
-  color: #fff
+  color: var(--text-on-accent)
 }
 
 .shb-dv-mf .x {
@@ -815,11 +818,13 @@
 }
 
 .shb-dv-mf .u {
-  background: #6b7a8c
+  background: var(--bg-surface-alt);
+  color: var(--text-primary)
 }
 
 .shb-dv-mf .re {
-  background: #55657a
+  background: var(--bg-surface-alt);
+  color: var(--text-primary)
 }
 
 .shb-dv-mf .ok {
@@ -895,7 +900,7 @@
 
 .shb-dv-lg .th {
   height: 96px;
-  background: #f7f9fc;
+  background: var(--bg-surface);
   border-bottom: 1px solid var(--ln2);
   padding: 12px;
   display: flex;
@@ -908,7 +913,7 @@
   display: block;
   height: 7px;
   border-radius: 4px;
-  background: #d5dde8
+  background: var(--border-default)
 }
 
 .shb-dv-lg .nm {
@@ -1039,7 +1044,7 @@
   align-items: center;
   gap: 8px;
   background: var(--sec);
-  color: #fff;
+  color: var(--text-on-accent);
   padding: 7px 12px;
   font-size: 12.5px;
   font-weight: 600
@@ -1051,8 +1056,8 @@
 
 .shb-dv-wsh button {
   border: 0;
-  background: rgba(255, 255, 255, .15);
-  color: #fff;
+  background: color-mix(in srgb, var(--text-on-accent) 15%, transparent);
+  color: var(--text-on-accent);
   border-radius: 6px;
   width: 24px;
   height: 24px;
@@ -1089,8 +1094,8 @@
 }
 
 .shb-dv-wmod {
-  background: var(--mod);
-  color: #fff;
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
   border-radius: 7px;
   padding: 6px 10px;
   font-size: 12px;
@@ -1111,7 +1116,7 @@
   flex: 0 0 44%;
   min-width: 0;
   flex-direction: column;
-  background: #fcfdfe;
+  background: var(--bg-surface);
   border-right: 1px solid var(--ln2)
 }
 
@@ -1187,7 +1192,7 @@
   padding: 12px 10px 60px 14px;
   text-align: right;
   white-space: pre;
-  color: #bcc5d0;
+  color: var(--text-muted);
   font: 12.5px/20px var(--mono);
   user-select: none
 }
@@ -1237,24 +1242,24 @@
 }
 
 .t-tag {
-  color: #a03a6c
+  color: var(--accent-primary)
 }
 
 .t-at {
-  color: #7a5a12
+  color: var(--status-warning)
 }
 
 .t-st {
-  color: #2f7d4f
+  color: var(--status-success)
 }
 
 .t-cm {
-  color: #9aa6b4;
+  color: var(--text-muted);
   font-style: italic
 }
 
 .t-dt {
-  color: #6b5bb3
+  color: var(--accent-primary-hover)
 }
 
 /* header + menu bar */
@@ -1361,7 +1366,7 @@
 }
 
 .shb-wb-save.dirty i {
-  background: #b7791f
+  background: var(--status-warning)
 }
 
 .shb-wb-menus {
@@ -1524,7 +1529,7 @@
   place-items: center;
   font-size: 10.5px;
   font-weight: 700;
-  color: #fff;
+  color: var(--text-on-accent);
   border: 2px solid var(--card);
   margin-left: -6px
 }
@@ -1673,8 +1678,8 @@
 }
 
 .b-warn {
-  background: #fdf2dd;
-  color: #8a5a10
+  background: var(--bg-warning);
+  color: var(--status-warning)
 }
 
 .b-info {
@@ -1683,8 +1688,8 @@
 }
 
 .b-ok {
-  background: #e6f4ec;
-  color: var(--ok)
+  background: var(--bg-success);
+  color: var(--status-success)
 }
 
 .shb-root.picking .shb-dv-stage {
@@ -1698,7 +1703,7 @@
   transform: translateX(-50%);
   z-index: 9;
   background: var(--tx);
-  color: #fff;
+  color: var(--text-on-accent);
   border-radius: 9px;
   padding: 7px 12px;
   font-size: 12.5px;
@@ -1834,7 +1839,7 @@
   transform: translateX(-50%) translateY(14px);
   opacity: 0;
   background: var(--tx);
-  color: #fff;
+  color: var(--text-on-accent);
   font-size: 12.5px;
   padding: 8px 14px;
   border-radius: 9px;
@@ -1851,7 +1856,7 @@
 .shb-dv-toast button {
   border: 0;
   background: none;
-  color: #8cc0d6;
+  color: var(--accent-primary-hover);
   font-weight: 600;
   margin-left: 10px;
   padding: 0

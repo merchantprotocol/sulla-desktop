@@ -111,12 +111,13 @@ onBeforeUnmount(() => source.release());
 <style scoped>
 .inline-image-preview { min-width: 0; background: var(--bg-surface-alt); }
 .image-trigger { display: block; width: 100%; max-height: 440px; overflow: hidden; padding: 0; border: 0; background: var(--bg-surface-alt); cursor: zoom-in; }
+.image-trigger:hover, .image-trigger:focus-within { overflow-x: hidden; overflow-y: auto; }
 .image-trigger:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; }
-.image-trigger img { display: block; width: 100%; height: auto; max-height: 440px; object-fit: contain; }
+.image-trigger img { display: block; width: auto; max-width: 100%; height: auto; }
 .image-error { margin: 0; padding: 16px; color: var(--status-error); font-size: 12px; }
 .image-lightbox:not([open]) { display: none; }
 .image-lightbox { position: fixed; inset: 3vh 3vw; display: flex; flex-direction: column; width: 94vw; max-width: none; height: 94vh; max-height: none; overflow: hidden; padding: 0; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--elev-float); }
-.image-lightbox::backdrop { background: var(--bg-overlay, rgb(0 0 0 / 55%)); }
+.image-lightbox::backdrop { background: var(--bg-overlay); }
 .lightbox-header { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border-subtle); }
 .lightbox-header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
 .lightbox-spacer { flex: 1; }

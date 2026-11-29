@@ -7,7 +7,8 @@ import { reactive, readonly } from 'vue';
 
 import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { Message } from '../../models/Message';
-import type { RunState } from '../../models/RunState';
+import { isRunning, type RunState } from '../../models/RunState';
+import { asMessageId } from '../../types/chat';
 
 export type TypingIndicatorKind = 'hidden' | 'running' | 'streaming' | 'tool' | 'parked' | 'stalled' | 'error' | 'stopped';
 
@@ -22,6 +23,8 @@ export interface TypingIndicatorAgent {
 
 export interface TypingIndicatorInput {
   readonly runState: RunState;
+  /** A remote/mobile-driven run is live; it counts as running even though the local runState is idle. */
+  readonly remoteRunning?: boolean;
   readonly agents: readonly TypingIndicatorAgent[];
   /** A user message is still waiting for a response, as determined by waitingOn(). */
   readonly waiting: boolean;
@@ -89,6 +92,7 @@ export class TypingIndicatorState {
   private activityKey: string | null = null;
   private lastActivityAt = 0;
   private stallTimer: unknown = null;
+  private remoteRunSince: number | null = null;
 
   constructor(private readonly clock: TypingIndicatorClock = browserTypingIndicatorClock) {}
 
@@ -99,6 +103,8 @@ export class TypingIndicatorState {
       this.lastActivityAt = this.activityKey === null ? sourceAt : Math.max(sourceAt, now);
       this.activityKey = input.activityKey;
     }
+    if (input.remoteRunning) this.remoteRunSince ??= this.clock.now();
+    else this.remoteRunSince = null;
     this.input = input;
     this.recompute();
   }
@@ -113,7 +119,7 @@ export class TypingIndicatorState {
     const input = this.input;
     if (!input) { this.apply('hidden'); return }
 
-    const run = input.runState;
+    const run = this.runStateFor(input);
     const workingAgents = input.agents.filter(agent => agent.state === 'working');
 
     // A completed root turn suppresses its own tail state, but the bubble
@@ -160,7 +166,7 @@ export class TypingIndicatorState {
 
   private scheduleStallCheck(): void {
     const input = this.input;
-    if (!input || !this.isStallable(input.runState)) return;
+    if (!input || !this.isStallable(this.runStateFor(input))) return;
     const remaining = this.lastActivityAt + TypingIndicatorState.stalledAfterMs - this.clock.now();
     if (remaining <= 0) return;
     this.stallTimer = this.clock.setTimeout(() => {
@@ -173,6 +179,12 @@ export class TypingIndicatorState {
     if (this.stallTimer === null) return;
     this.clock.clearTimeout(this.stallTimer);
     this.stallTimer = null;
+  }
+
+  /** A live remote run reads as thinking unless the local controller already reports a running phase. */
+  private runStateFor(input: TypingIndicatorInput): RunState {
+    if (!input.remoteRunning || isRunning(input.runState)) return input.runState;
+    return { phase: 'thinking', startedAt: this.remoteRunSince ?? this.clock.now(), messageId: asMessageId('remote-run') };
   }
 
   private isStallable(run: RunState): boolean {

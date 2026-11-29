@@ -12,6 +12,7 @@
 //   3. Done. TypeScript will force you to handle it everywhere that matters.
 
 import type { AgentResultCardData } from '@pkg/shared/agentResults/AgentResultCard';
+import type { RemoteA2aMessageMetadata } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 
 import type { ArtifactId, AttachmentId, MessageId } from '../types/chat';
 
@@ -46,6 +47,8 @@ export interface MessageBase {
   /** For pinning/bookmarking */
   agentReporting?: 'brief' | 'standard';
   pinned?:            boolean;
+  /** Backend provenance for inbound remote A2A cards; remote text stays in metadata. */
+  metadata?:          RemoteA2aMessageMetadata;
   /** The agent and model that were running when this block arrived (work blocks only). */
   by?:                { agent?: string; model?: string; modelStatus?: import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue };
 }
@@ -85,6 +88,8 @@ export interface SullaMessage extends MessageBase {
   decisionFollowUpId?: string;
   /** Stable identifier shared by completed text segments from one assistant turn. */
   replyStreamId?: string;
+  /** Distinguishes an interim stream segment from the turn-ending answer in Brief mode. */
+  replyDisposition?: 'interim' | 'final';
   kind:            'sulla';
   text:            string;        // markdown-ish; rendered by prose component
   /** Legacy snapshots may contain a selector value, not the model that ran. */
@@ -129,11 +134,24 @@ export interface ToolMessage extends MessageBase {
   tool:          string;        // Standard-view label; Detailed uses recordedToolName
   desc:          string;        // formatter description when available
   status:        'running' | 'ok' | 'error';
-  meta?:         string;
+  meta?:         string | { step?: ToolStepMetadata; [key: string]: unknown };
   input?:        string;        // full serialized arguments
   output?:       string;        // full captured result
   error?:        string;        // failure detail
   outputFormat?: 'text' | 'code' | 'url' | 'json';
+}
+
+/** Safe, durable timing fields attached to a tool card by the backend event contract. */
+export interface ToolStepMetadata {
+  stepId: string;
+  runId: string;
+  provider: 'codex' | 'claude' | 'api' | 'native';
+  source: 'native' | 'codex_cli' | 'claude_cli' | 'mcp';
+  safeLabel: string;
+  startedAt: number;
+  endedAt?: number;
+  durationMs?: number;
+  ok?: boolean;
 }
 
 // ─── Tool approval ────────────────────────────────────────────────

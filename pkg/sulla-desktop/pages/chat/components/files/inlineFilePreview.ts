@@ -5,8 +5,6 @@
  * "Sulla" is a trademark. See TRADEMARK.md.
  */
 
-import DOMPurify from 'dompurify';
-
 export type InlineFileStatus = 'ready' | 'loading' | 'error' | 'access-denied';
 
 export interface InlineArchiveEntryPreview {
@@ -15,8 +13,10 @@ export interface InlineArchiveEntryPreview {
 }
 
 export type InlineFilePreview =
-  | { kind: 'html'; source: string }
+  | { kind: 'html'; source: string; assetBaseUrl?: string }
   | { kind: 'image'; bytes: Uint8Array; mimeType: string; altText?: string }
+  | { kind: 'media'; mediaType: 'audio' | 'video'; source: string }
+  | { kind: 'pdf'; bytes: Uint8Array }
   | { kind: 'archive'; entries: readonly InlineArchiveEntryPreview[]; totalEntries: number }
   | { kind: 'custom' };
 
@@ -51,55 +51,179 @@ export interface InlineFileActionReference {
   path: string;
 }
 
-const HTML_PREVIEW_CSP = [
-  "default-src 'none'",
-  "script-src 'none'",
-  "connect-src 'none'",
-  "img-src data:",
-  "media-src data:",
-  "font-src data:",
-  "style-src 'unsafe-inline'",
-  "object-src 'none'",
-  "frame-src 'none'",
-  "child-src 'none'",
-  "base-uri 'none'",
-  "form-action 'none'",
-  "navigate-to 'none'",
-].join('; ');
-
 export const MAX_INLINE_HTML_SOURCE_CHARACTERS = 256 * 1024;
 
-const SAFE_CSS_SOURCE = /(?:@import\b|url\s*\(|image-set\s*\(|expression\s*\(|-moz-binding\s*:)/i;
+export const INLINE_HTML_PREVIEW_READINESS_TIMEOUT_MS = 8_000;
 
-/**
- * Builds a passive document for an empty-sandbox srcdoc iframe.
- *
- * DOMPurify removes executable markup and URL-bearing attributes outside the
- * narrow local-fragment/data-raster allowlist. A restrictive CSP remains in
- * place as a second boundary for CSS, navigation and resource loads.
- */
-export class InlineHtmlPreviewPolicy {
-  constructor(private readonly purifier: Pick<typeof DOMPurify, 'sanitize'> = DOMPurify) {}
+export interface InlineHtmlPreviewReadinessTimer {
+  now(): number;
+  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void;
+}
 
-  toSrcdoc(source: string): string {
-    const boundedSource = source.slice(0, MAX_INLINE_HTML_SOURCE_CHARACTERS);
-    const cleanMarkup = this.purifier.sanitize(boundedSource, {
-      USE_PROFILES:       { html: true },
-      ADD_TAGS:           ['style'],
-      FORBID_TAGS:        ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'form', 'base', 'meta', 'link', 'portal', 'fencedframe'],
-      FORBID_ATTR:        ['srcdoc', 'srcset', 'ping', 'target', 'action', 'formaction', 'formtarget'],
-      ALLOWED_URI_REGEXP: /^(?:#|data:image\/(?:png|jpeg|gif|webp|avif);base64,)/i,
-    });
-    const passiveMarkup = this.stripCssResourceReferences(cleanMarkup);
-    const csp = '<meta http-equiv="Content-Security-Policy" content="' + HTML_PREVIEW_CSP + '">';
-
-    return '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + csp + '</head><body>' + passiveMarkup + '</body></html>';
+class InlineHtmlPreviewSystemTimer implements InlineHtmlPreviewReadinessTimer {
+  now(): number {
+    return Date.now();
   }
 
-  private stripCssResourceReferences(markup: string): string {
-    return markup
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, block => SAFE_CSS_SOURCE.test(block) ? '' : block)
-      .replace(/\sstyle\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, attribute => SAFE_CSS_SOURCE.test(attribute) ? '' : attribute);
+  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout> {
+    return globalThis.setTimeout(callback, delayMs);
+  }
+
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void {
+    globalThis.clearTimeout(handle);
+  }
+}
+
+interface InlineHtmlPreviewGuestReadiness {
+  generation: number;
+  deadline: number;
+  ready: boolean;
+}
+
+/** Owns one readiness watchdog shared by every mounted guest in a preview. */
+export class InlineHtmlPreviewReadiness {
+  private readonly guests = new Map<string, InlineHtmlPreviewGuestReadiness>();
+  private currentGeneration = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerDeadline: number | undefined;
+
+  constructor(
+    private readonly onTimeout: () => void,
+    private readonly timeoutMs = INLINE_HTML_PREVIEW_READINESS_TIMEOUT_MS,
+    private readonly timers: InlineHtmlPreviewReadinessTimer = new InlineHtmlPreviewSystemTimer(),
+  ) {}
+
+  reset(generation: number): void {
+    this.stop();
+    this.currentGeneration = generation;
+  }
+
+  mountGuest(guestId: string, generation: number): void {
+    if (generation !== this.currentGeneration || this.guests.has(guestId)) return;
+
+    this.guests.set(guestId, {
+      generation,
+      deadline: this.timers.now() + Math.max(0, this.timeoutMs),
+      ready: false,
+    });
+    this.scheduleNextDeadline();
+  }
+
+  unmountGuest(guestId: string, generation: number): void {
+    const guest = this.guests.get(guestId);
+    if (!guest || guest.generation !== generation) return;
+
+    this.guests.delete(guestId);
+    this.scheduleNextDeadline();
+  }
+
+  markReady(guestId: string, generation: number): void {
+    if (generation !== this.currentGeneration) return;
+    if (!this.guests.has(guestId)) this.mountGuest(guestId, generation);
+
+    const guest = this.guests.get(guestId);
+    if (!guest || guest.ready) return;
+
+    guest.ready = true;
+    this.scheduleNextDeadline();
+  }
+
+  stop(): void {
+    this.clearTimer();
+    this.guests.clear();
+  }
+
+  dispose(): void {
+    this.stop();
+  }
+
+  private scheduleNextDeadline(): void {
+    const deadline = [...this.guests.values()]
+      .filter(guest => guest.generation === this.currentGeneration && !guest.ready)
+      .reduce<number | undefined>((earliest, guest) => earliest === undefined
+        ? guest.deadline
+        : Math.min(earliest, guest.deadline), undefined);
+
+    if (deadline === undefined) {
+      this.clearTimer();
+      return;
+    }
+    if (this.timer !== undefined && this.timerDeadline !== undefined && this.timerDeadline <= deadline) return;
+
+    this.clearTimer();
+    this.timerDeadline = deadline;
+    this.timer = this.timers.setTimeout(() => this.handleTimeout(), Math.max(0, deadline - this.timers.now()));
+  }
+
+  private handleTimeout(): void {
+    this.timer = undefined;
+    this.timerDeadline = undefined;
+    const now = this.timers.now();
+    const expired = [...this.guests.values()].some(guest => guest.generation === this.currentGeneration
+      && !guest.ready
+      && guest.deadline <= now);
+    if (!expired) {
+      this.scheduleNextDeadline();
+      return;
+    }
+
+    this.stop();
+    this.onTimeout();
+  }
+
+  private clearTimer(): void {
+    if (this.timer === undefined) return;
+    this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerDeadline = undefined;
+  }
+}
+
+/** Keeps an HTML page intact for an isolated Electron guest and gives relative
+ * resources the same Files preview URL base as the HTML editor. */
+export class InlineHtmlPreviewDocument {
+  constructor(private readonly maxCharacters = MAX_INLINE_HTML_SOURCE_CHARACTERS) {}
+
+  toHtml(source: string, assetBaseUrl?: string): string {
+    const documentSource = this.capSource(source);
+    if (!assetBaseUrl) return documentSource;
+
+    // Match the Files HTML builder: insert its capability URL after an existing
+    // head start. If no head exists, keep the doctype and html start tag in
+    // front so adding the base element cannot switch a standards document to
+    // quirks mode.
+    const baseTag = '<base href="' + this.escapeAttribute(assetBaseUrl) + '">';
+    const head = /<head(?:\s[^>]*)?>/i.exec(documentSource);
+    if (head) {
+      return documentSource.slice(0, head.index + head[0].length) + baseTag + documentSource.slice(head.index + head[0].length);
+    }
+
+    const doctype = /<!doctype\b[^>]*>/i.exec(documentSource);
+    const html = /<html(?:\s[^>]*)?>/i.exec(documentSource);
+    const insertionIndex = Math.max(
+      doctype ? doctype.index + doctype[0].length : 0,
+      html ? html.index + html[0].length : 0,
+    );
+    return documentSource.slice(0, insertionIndex) + baseTag + documentSource.slice(insertionIndex);
+  }
+
+  toDataUrl(source: string, assetBaseUrl?: string): string {
+    return 'data:text/html;charset=utf-8,' + encodeURIComponent(this.toHtml(source, assetBaseUrl));
+  }
+
+  private escapeAttribute(value: string): string {
+    return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  }
+
+  private capSource(source: string): string {
+    let end = Math.min(source.length, Math.max(0, this.maxCharacters));
+    if (end < source.length) {
+      const lastKept = source.charCodeAt(end - 1);
+      const next = source.charCodeAt(end);
+      if (lastKept >= 0xD800 && lastKept <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
+    }
+    return source.slice(0, end);
   }
 }
 

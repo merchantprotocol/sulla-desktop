@@ -130,6 +130,21 @@ export class ThemeStore {
     }
   }
 
+  applyCachedTheme(): void {
+    this.currentTheme.value = this.cachedTheme();
+    this.applyThemeClass(this.currentTheme.value);
+  }
+
+  private cachedTheme(): ThemeName {
+    try {
+      const stored = localStorage.getItem(THEME_STORAGE_KEY);
+      if (ThemeStore.isValidTheme(stored)) return stored;
+      return ThemeStore.migrateLegacyTheme(stored) ?? DEFAULT_THEME;
+    } catch {
+      return DEFAULT_THEME;
+    }
+  }
+
   async loadThemeFromSettings(): Promise<ThemeName> {
     try {
       const saved = await this.settings.get(THEME_SETTING_KEY, null);
@@ -144,29 +159,34 @@ export class ThemeStore {
       // SullaSettingsModel not ready yet — fall through to localStorage
     }
 
-    // Fallback: check localStorage (legacy support)
-    const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    if (ThemeStore.isValidTheme(stored)) {
-      return stored;
-    }
-    const migratedStored = ThemeStore.migrateLegacyTheme(stored);
-    if (migratedStored) {
-      return migratedStored;
-    }
-
-    // Final fallback
-    return DEFAULT_THEME;
+    return this.cachedTheme();
   }
 
   async persistTheme(theme: ThemeName): Promise<void> {
     // Always write localStorage for immediate cross-window sync
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Storage may be disabled in a sandboxed renderer; settings remains durable.
+    }
 
     try {
       await this.settings.set(THEME_SETTING_KEY, theme, 'string');
     } catch {
       // Settings backend not ready — localStorage is sufficient for now
     }
+  }
+
+  /** Apply and persist a user-selected theme immediately, before settings IPC settles. */
+  setTheme(theme: ThemeName): void {
+    this.currentTheme.value = theme;
+    this.applyThemeClass(theme);
+    void this.persistTheme(theme);
+  }
+
+  /** Change only the mode while preserving the selected palette when paired. */
+  toggleTheme(): void {
+    this.setTheme(oppositeModeTheme(this.currentTheme.value));
   }
 
   /** Follow theme changes another window writes to localStorage. */
@@ -203,8 +223,7 @@ export function useTheme() {
   });
 
   function setTheme(theme: ThemeName): void {
-    currentTheme.value = theme;
-    store.persistTheme(theme);
+    store.setTheme(theme);
   }
 
   /** Switch scheme, preserving the current light/dark mode when possible. */
@@ -221,7 +240,7 @@ export function useTheme() {
 
   /** Toggle between light and dark mode within the current scheme. */
   function toggleTheme(): void {
-    setTheme(oppositeModeTheme(currentTheme.value));
+    store.toggleTheme();
   }
 
   // Apply theme class to document.documentElement whenever theme changes

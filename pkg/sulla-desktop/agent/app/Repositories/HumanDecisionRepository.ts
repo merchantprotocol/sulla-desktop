@@ -76,4 +76,16 @@ export class HumanDecisionRepository {
         WHERE id = $1 AND status IN ('pending', 'deferred') RETURNING record`, [id]);
     return rows[0]?.record;
   }
+
+  /** Expire transcript-visible generic approvals without a live waiter; Files publish approvals remain durable. */
+  async expireUnavailableApprovals(sessionId: string, ids: string[], waiterIds: string[]): Promise<DecisionRecord[]> {
+    if (ids.length === 0) return [];
+    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status = 'expired',
+      record = jsonb_set(record, '{status}', '"expired"'), updated_at = NOW()
+      WHERE id = ANY($1::text[]) AND status IN ('pending', 'deferred') AND record->>'kind'='approval'
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NULL
+        AND (session_id <> $2 OR NOT (id = ANY($3::text[])))
+      RETURNING record`, [ids, sessionId, waiterIds]);
+    return rows.map(row => row.record);
+  }
 }

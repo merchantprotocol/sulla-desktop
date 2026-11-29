@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ThreadAgentActivityPresenter } from '@pkg/services/agentState/ThreadAgentActivityPresenter';
+import { ThreadAgentActivityMapper } from '@pkg/pages/chat/composables/ThreadAgentActivityMapper';
+import { ThreadAgentActivitySnapshotScheduler } from '@pkg/pages/chat/composables/ThreadAgentActivitySnapshotScheduler';
+import { WorkerChartActivityBuckets } from '@pkg/pages/chat/components/workerChart/workerChartModel';
+import { RunActivityTracker } from '@pkg/agent/services/RunActivity';
 import type { AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 
 class RowFactory {
   create(key: string, rootThreadId: string | null, parentKey: string | null = null, threadId: string | null = null): AgentStateRow {
@@ -14,7 +19,7 @@ class RowFactory {
       depth: parentKey ? 1 : 0, agentId: 'codex-sol-worker', label: key,
       visibility: 'hidden', state: 'working', stateReason: null, killedByHuman: false,
       waitingOnChildren: 0, startedAt: null, endedAt: null,
-      lastActivityAt: '2026-11-23T17:00:00.000Z', lastCheckinAt: null,
+      lastActivityAt: '2026-11-23T17:00:00.000Z', actionCount: 0, lastCheckinAt: null,
       lastCheckinSummary: null, canMessage: true, canStop: true, canOpen: true,
     };
   }
@@ -80,7 +85,7 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(projection.roots).toEqual([]);
     expect(projection.agents).toEqual([]);
     expect(projection.decisionIds).toEqual([]);
-    expect(projection.pendingDecisionIds).toEqual([]);
+    expect(projection.openDecisionIds).toEqual([]);
   });
 
   it('clears observations on thread switch and rejects stale snapshots', () => {
@@ -101,13 +106,14 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(stale.agents[0].checkins).toEqual([]);
   });
 
-  it('bounds observed check-ins and 150-second activity samples, retaining normalized urgency', () => {
-    // risk: unbounded live-agent memory and incorrectly prioritized status
+  it('bounds check-ins, retains all count deltas in the chart window, and normalizes urgency', () => {
+    // risk: losing real activity counts or incorrectly prioritizing status
     const row = new RowFactory().create('agent:0', 'root');
     const presenter = new ThreadAgentActivityPresenter();
     let projection = presenter.project(snapshot(1, [row]), 'root', at);
     for (let version = 2; version <= 40; version++) {
       row.lastActivityAt = new Date(at - (40 - version) * 1_000).toISOString();
+      row.actionCount = version;
       row.lastCheckinAt = row.lastActivityAt;
       row.lastCheckinSummary = `update ${version}`;
       row.state = version === 40 ? 'blocked' : 'working';
@@ -115,9 +121,9 @@ describe('ThreadAgentActivityPresenter', () => {
     }
     expect(projection.agents[0].checkins).toHaveLength(6);
     expect(projection.agents[0].checkins[0].summary).toBe('update 35');
-    expect(projection.agents[0].activity).toHaveLength(30);
+    expect(projection.agents[0].activity).toHaveLength(39);
     expect(projection.agents[0].state).toBe('blocked');
-    expect(projection.agents[0].urgency).toBe('needs-you');
+    expect(projection.agents[0].urgency).toBe('normal');
     expect(projection.agents[0].initials).toBe('CS');
   });
 
@@ -137,8 +143,220 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(second.initials).toBe(first.initials);
   });
 
-  it('preserves every source state while prioritizing only blocked and failed rows', () => {
-    // risk: incorrect worker state or urgency in the chart/status line
+  it('bins every cumulative action delta, including a 500-action burst, in the worker chart', () => {
+    // risk: activity bursts between snapshots must not collapse or flatten in the chart
+    const row = new RowFactory().create('actions:0', 'root');
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const buckets = new WorkerChartActivityBuckets();
+    presenter.project(snapshot(1, [row]), 'root', at);
+
+    row.actionCount = 4;
+    presenter.project(snapshot(2, [row]), 'root', at + 6_000);
+    row.lastActivityAt = new Date(at + 7_000).toISOString();
+    const unchanged = presenter.project(snapshot(3, [row]), 'root', at + 7_000);
+    expect(unchanged.agents[0].activity).toHaveLength(1);
+    row.actionCount = 507;
+    const projection = presenter.project(snapshot(4, [row]), 'root', at + 10_500);
+    const chart = mapper.chartRoot(projection, 'root')!;
+    const values = buckets.values(chart.children?.[0].activity, at + 10_500);
+
+    expect(values[42]).toBe(4);
+    expect(values[43]).toBe(503);
+    expect(values.reduce((total, value) => total + value, 0)).toBe(507);
+    expect(buckets.scale(5, 503)).toBeGreaterThan(0);
+    expect(buckets.scale(5, 503)).toBeLessThan(1);
+    expect(buckets.scale(503, 503)).toBe(1);
+    expect(buckets.scale(0, 503)).toBe(0.04);
+  });
+
+  it('preserves recorded model and tool boundaries as exact activity-window counts', () => {
+    // risk: activity accuracy — every recorded model request and tool boundary must reach the rolling chart bins
+    let now = at;
+    const taskKey = 'recorded-actions#0';
+    const metadata = { activityKeys: [taskKey] };
+    const tracker = new RunActivityTracker(
+      { acquire: () => undefined, release: () => undefined },
+      { inFlight: () => undefined, clearKey: () => undefined },
+      () => now,
+    );
+    tracker.begin(taskKey);
+    const row = new RowFactory().create('recorded-actions:0', 'root');
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const buckets = new WorkerChartActivityBuckets();
+    let version = 1;
+    let projection = presenter.project(snapshot(version, [row]), 'root', now);
+    const actions = [
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_start', 'shell', 'tool-1'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_end', 'shell', 'tool-1'),
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_start', 'sulla github/get_pr', 'tool-2'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_end', 'sulla github/get_pr', 'tool-2'),
+    ];
+
+    for (const record of actions) {
+      now += 1_000;
+      record();
+      row.actionCount = tracker.actionCount(taskKey);
+      projection = presenter.project(snapshot(++version, [row]), 'root', now);
+    }
+
+    const chart = mapper.chartRoot(projection, 'root')!;
+    const values = buckets.values(chart.children?.[0].activity, now);
+    expect(values.reduce((total, value) => total + value, 0)).toBe(actions.length);
+    tracker.end(taskKey);
+  });
+
+  it('uses only a resolved model on the chart node, including a provider-reported model over a request', () => {
+    // risk: model accuracy — an agent definition or launch request is not proof of the model that actually ran
+    const row = new RowFactory().create('provider-model:0', 'root');
+    row.modelStatus = { model: 'gpt-6-luna', provider: 'codex', effort: 'max', source: 'requested' };
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    let projection = presenter.project(snapshot(1, [row]), 'root', at);
+    expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBeNull();
+
+    row.modelStatus = { model: 'gpt-6.2-sol', provider: 'codex', effort: 'high', source: 'resolved', modelEvidence: 'provider' };
+    projection = presenter.project(snapshot(2, [row]), 'root', at + 1_000);
+    expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBe('gpt-6.2-sol');
+  });
+
+  it('uses the live snapshot count and exact last-action label, then goes quiet when idle', () => {
+    // risk: chat status must show the actual run count and safe current-action label
+    const row = new RowFactory().create('status:0', 'root');
+    row.actionCount = 500;
+    row.lastAction = { kind: 'tool', label: 'Bash', at: new Date(at).toISOString() };
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const active = presenter.project(snapshot(1, [row]), 'root', at);
+
+    expect(mapper.runningActionStatus(active)).toEqual({ running: true, count: 500, label: 'Bash' });
+
+    const idleRow = { ...row, state: 'parked' as const };
+    const idle = presenter.project(snapshot(2, [idleRow]), 'root', at + 1_000);
+    expect(mapper.runningActionStatus(idle)).toEqual({ running: false, count: 0, label: null });
+  });
+
+  it('keeps finished child actions in the running thread count until the remaining worker finishes', () => {
+    // risk: the visible current-run count must never drop as individual children finish
+    const factory = new RowFactory();
+    const manager = factory.create('manager:0', 'root');
+    const child = factory.create('child:0', 'root', manager.key);
+    manager.actionCount = 2;
+    child.actionCount = 5;
+    child.lastAction = { kind: 'tool', label: 'Bash', at: new Date(at).toISOString() };
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const first = presenter.project(snapshot(1, [manager, child]), 'root', at);
+    expect(mapper.runningActionStatus(first).count).toBe(7);
+
+    const childFinished = { ...child, state: 'done' as const };
+    const second = presenter.project(snapshot(2, [manager, childFinished]), 'root', at + 1_000);
+    expect(mapper.runningActionStatus(second)).toMatchObject({ running: true, count: 7 });
+  });
+
+  it('coalesces working snapshots to one-second updates without dropping cumulative counts', () => {
+    // risk: renderer throttling must never lose actions from cumulative snapshots
+    vi.useFakeTimers();
+    try {
+      const factory = new RowFactory();
+      const rows = Array.from({ length: 300 }, (_, index) => factory.create(`scheduled:${index}`, 'root'));
+      const initial = snapshot(1, rows);
+      let shown = initial;
+      let clock = 0;
+      let snapshotPublishes = 0;
+      let clockTicks = 0;
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+        publish: (next, at) => { shown = next; clock = at; snapshotPublishes++; },
+        tick: at => { clock = at; clockTicks++; },
+      });
+      scheduler.observe(initial, 'root');
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(1_000);
+      expect(snapshotPublishes).toBe(1);
+      expect(clockTicks).toBe(1);
+
+      const four = snapshot(2, initial.rows.map(row => row.key === 'scheduled:0' ? { ...row, actionCount: 4 } : row));
+      scheduler.observe(four, 'root');
+      vi.advanceTimersByTime(500);
+      const seven = snapshot(3, initial.rows.map(row => row.key === 'scheduled:0' ? { ...row, actionCount: 7 } : row));
+      scheduler.observe(seven, 'root');
+      expect(shown.rows.find(row => row.key === 'scheduled:0')?.actionCount).toBe(0);
+
+      vi.advanceTimersByTime(500);
+      expect(shown.rows.find(row => row.key === 'scheduled:0')?.actionCount).toBe(7);
+      expect(snapshotPublishes).toBe(2);
+
+      const idle = snapshot(4, initial.rows.map(row => ({ ...row, state: 'parked' as const, actionCount: row.key === 'scheduled:0' ? 507 : 0 })));
+      scheduler.observe(idle, 'root');
+      expect(shown.rows.find(row => row.key === 'scheduled:0')?.actionCount).toBe(507);
+      expect(snapshotPublishes).toBe(3);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(50_000);
+      expect(vi.getTimerCount()).toBe(1);
+      const idleClock = clock;
+      const unrelated = new RowFactory().create('unrelated:0', 'another-root');
+      scheduler.observe(snapshot(5, [...idle.rows.map(row => ({ ...row })), unrelated]), 'root');
+      vi.advanceTimersByTime(2_000);
+      expect(shown.version).toBe(4);
+      expect(clock).toBeGreaterThan(idleClock);
+      scheduler.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('queues one worker-chart avatar blip per action-count delta and none for a zero-delta idle row', () => {
+    // risk: avatars must reflect every real action without faking activity for idle agents
+    vi.useFakeTimers();
+    try {
+      const factory = new RowFactory();
+      const working = factory.create('active:0', 'root');
+      const stopping = factory.create('stopping:0', 'root');
+      const idle = factory.create('idle:0', 'root');
+      stopping.actionCount = 0;
+      idle.state = 'parked';
+      const initial = snapshot(1, [working, stopping, idle]);
+      const blips: string[] = [];
+      let shown = initial;
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+        publish: next => { shown = next; },
+        actionBlips: agentKeys => blips.push(...agentKeys),
+      });
+
+      scheduler.observe(initial, 'root');
+      vi.advanceTimersByTime(500);
+      expect(blips).toEqual([]);
+
+      const burst = snapshot(2, initial.rows.map(row => row.key === 'active:0'
+        ? { ...row, actionCount: 10_000 }
+        : row.key === 'stopping:0' ? { ...row, actionCount: 100 } : row));
+      scheduler.observe(burst, 'root');
+      vi.advanceTimersByTime(100);
+      const stopped = snapshot(3, burst.rows.map(row => row.key === 'stopping:0' ? { ...row, state: 'done' as const } : row));
+      scheduler.observe(stopped, 'root');
+      vi.advanceTimersByTime(900);
+      expect(blips.filter(key => key === 'active:0')).toHaveLength(10);
+      expect(blips.filter(key => key === 'stopping:0')).toHaveLength(1);
+      expect(blips.filter(key => key === 'idle:0')).toHaveLength(0);
+      expect(shown.rows.find(row => row.key === 'active:0')?.actionCount).toBe(10_000);
+      expect(shown.rows.find(row => row.key === 'stopping:0')?.actionCount).toBe(100);
+
+      vi.advanceTimersByTime(5_000);
+      expect(blips.filter(key => key === 'active:0')).toHaveLength(10);
+      expect(blips.filter(key => key === 'stopping:0')).toHaveLength(1);
+      scheduler.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves source states without turning an agent-owned blocker into user attention', () => {
+    // risk: status accuracy — a blocker remains in the agent's history but must not stay on the user's Needs-you chart.
     const states: AgentStateRow['state'][] = ['working', 'queued', 'quiet', 'parked', 'blocked', 'failed', 'lost', 'stopped', 'done'];
     const rows = states.map((state, index) => {
       const row = new RowFactory().create(`state-${ index }:0`, 'root');
@@ -148,7 +366,7 @@ describe('ThreadAgentActivityPresenter', () => {
     const projection = new ThreadAgentActivityPresenter().project(snapshot(1, rows), 'root', at);
 
     expect(projection.agents.map(agent => agent.state)).toEqual(states);
-    expect(projection.agents.map(agent => agent.urgency)).toEqual(['normal', 'normal', 'normal', 'normal', 'needs-you', 'failed', 'normal', 'normal', 'normal']);
+    expect(projection.agents.map(agent => agent.urgency)).toEqual(['normal', 'normal', 'normal', 'normal', 'normal', 'failed', 'normal', 'normal', 'normal']);
   });
 
   it('prioritizes only pending decisions tied to an in-scope agent thread or explicit owner link', () => {
@@ -168,8 +386,55 @@ describe('ThreadAgentActivityPresenter', () => {
     ];
     const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [linked, unlinked]), 'root', at, decisions);
 
-    expect(projection.pendingDecisionIds).toEqual(['owner-decision', 'agent-thread-decision']);
+    expect(projection.openDecisionIds).toEqual(['owner-decision', 'agent-thread-decision']);
     expect(projection.agents.find(agent => agent.row.key === 'linked:0')?.urgency).toBe('needs-you');
     expect(projection.agents.find(agent => agent.row.key === 'unlinked:0')?.urgency).toBe('normal');
+  });
+
+  it('clears chart attention after human or agent answers and finalized decisions, even after rehydrating a blocked row', () => {
+    // risk: status accuracy — a settled decision and an old persisted blocker must not leave an exclamation marker.
+    const row = new RowFactory().create('blocked:0', 'root');
+    row.threadId = 'agent-tab';
+    row.state = 'blocked';
+    const openQuestion: DecisionRecord = {
+      id: 'question-1', conversationId: 'agent-tab', channel: 'agent', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose?', createdAt: at - 1_000, expiresAt: at + 60_000,
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    };
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const presenter = new ThreadAgentActivityPresenter();
+    const originalSnapshot = snapshot(1, [row]);
+    const open = presenter.project(originalSnapshot, 'root', at, [openQuestion]);
+    expect(open.agents[0].urgency).toBe('needs-you');
+    expect(mapper.chartRoot(open, 'root')?.children?.[0].state).toBe('needs-you');
+
+    const humanAnswered: DecisionRecord = {
+      ...openQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'human' },
+      answers: [{ question: 'Which?', selected: ['A'] }],
+    };
+    const afterHuman = presenter.project(originalSnapshot, 'root', at, [humanAnswered]);
+    expect(afterHuman.openDecisionIds).toEqual([]);
+    expect(afterHuman.agents[0].urgency).toBe('normal');
+    expect(mapper.chartRoot(afterHuman, 'root')?.children?.[0].state).toBe('parked');
+
+    const agentAnswered: DecisionRecord = {
+      ...openQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'agent', threadId: 'agent-tab', agentId: 'product-owner' },
+      answers: [{ question: 'Which?', selected: ['A'] }],
+    };
+    const rehydrated = new ThreadAgentActivityPresenter().project(snapshot(1, [row]), 'root', at, [agentAnswered]);
+    expect(rehydrated.agents[0].urgency).toBe('normal');
+    expect(mapper.chartRoot(rehydrated, 'root')?.children?.[0].state).toBe('parked');
+
+    const finalized: DecisionRecord = {
+      id: 'approval-1', conversationId: 'agent-tab', channel: 'agent', kind: 'approval', status: 'approved',
+      title: 'Approve?', createdAt: at - 500, expiresAt: at + 60_000,
+    };
+    const afterFinalize = new ThreadAgentActivityPresenter().project(snapshot(1, [row]), 'root', at, [finalized]);
+    expect(afterFinalize.agents[0].urgency).toBe('normal');
+
+    const newQuestion: DecisionRecord = { ...openQuestion, id: 'question-2', createdAt: at };
+    const reopened = presenter.project(originalSnapshot, 'root', at, [humanAnswered, newQuestion]);
+    expect(reopened.openDecisionIds).toEqual(['question-2']);
+    expect(reopened.agents[0].urgency).toBe('needs-you');
   });
 });

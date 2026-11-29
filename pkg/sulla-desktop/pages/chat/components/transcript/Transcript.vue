@@ -78,12 +78,13 @@
               @resend="resend"
             />
           </div>
-          <TypingBubble
-            v-if="typingIndicator.shouldRender"
-            :state="typingIndicator"
-            @retry="resend"
-          />
         </template>
+        <!-- One tail indicator in every reporting mode; it replaces the waiting row while it renders. -->
+        <TypingBubble
+          v-if="typingIndicator.shouldRender"
+          :state="typingIndicator"
+          @retry="resend"
+        />
       </div>
     </div>
 
@@ -137,6 +138,7 @@ const approvalProjector = new ApprovalTranscriptProjector();
 const traceProjection = new DetailedTraceProjection();
 const timelineProjection = new DetailedTimelineProjection(traceProjection, reporting);
 const citationProjection = new ReplyCitationProjection();
+const mainDecisionTranscript = inject('chat:main-decision-transcript', ref(false));
 const agentState = inject(AGENT_STATE_CLIENT_KEY, undefined);
 const threadAgentActivity = inject(THREAD_AGENT_ACTIVITY_KEY, undefined);
 const { activity: resultActivity } = useResultActivity();
@@ -145,8 +147,19 @@ const transcriptMessages = computed(() => approvalProjector.project(
   controller.messages.value,
   decisions.decisions.value,
   controller.thread.value.backendThreadId ?? controller.thread.value.id,
+  mainDecisionTranscript.value,
 ));
-const transcriptEntries = computed(() => reporting.standardEntries(transcriptMessages.value, props.reportingLevel, item => !!resultActivity(item).decision));
+const transcriptDecisionRecords = computed(() => transcriptMessages.value.flatMap(message => {
+  if (message.kind !== 'tool_question' || !message.questionId) return [];
+  const record = decisions.inlineRecord(message.questionId, 'question');
+  return record ? [record] : [];
+}));
+const transcriptEntries = computed(() => reporting.standardEntries(
+  transcriptMessages.value,
+  props.reportingLevel,
+  item => !!resultActivity(item).decision,
+  transcriptDecisionRecords.value,
+));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
   if (entry.kind !== 'card') return true;
@@ -214,7 +227,7 @@ const detailedTimeline = computed(() => timelineProjection.project(
   transcriptMessages.value,
   transcriptEntries.value,
   agentState?.snapshot.value.rows,
-  waiting.value,
+  typingIndicator.waitingFallbackVisible ? waiting.value : null,
   threadAgentActivity?.traceHistories.value,
 ));
 function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
@@ -244,6 +257,8 @@ const typingState = new TypingIndicatorState();
 const typingIndicator = typingState.state;
 const typingInput = computed(() => {
   const runState = controller.runState.value;
+  // Remote/mobile-driven runs never touch the local runState; the composer's remote session publishes them here.
+  const remoteRunning = controller.remoteRunning.value;
   const messages = controller.messages.value;
   let latestUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -251,7 +266,7 @@ const typingInput = computed(() => {
   }
   const currentTurn = latestUserIndex < 0 ? [] : messages.slice(latestUserIndex + 1);
   const assistantStreaming = currentTurn.some(message => message.kind === 'streaming');
-  const finalReply = TypingIndicatorState.hasTerminalReply(currentTurn, runState);
+  const finalReply = !remoteRunning && TypingIndicatorState.hasTerminalReply(currentTurn, runState);
   const agents = threadAgentActivity?.projection.value.agents ?? [];
   const mappedAgents: TypingIndicatorAgent[] = agents.map(agent => {
     const activityKey = [agent.state, agent.row.lastActivityAt ?? '', agent.row.lastCheckinAt ?? '',
@@ -275,7 +290,7 @@ const typingInput = computed(() => {
     ]),
   );
   const activityKey = JSON.stringify([
-    controller.thread.value.id, runState.phase, runAt,
+    controller.thread.value.id, runState.phase, runAt, remoteRunning,
     runState.phase === 'tool' ? runState.tool : '',
     controller.thread.value.updatedAt,
     mappedAgents.map(agent => [agent.key, agent.activityKey]),
@@ -283,6 +298,7 @@ const typingInput = computed(() => {
   ]);
   return {
     runState,
+    remoteRunning,
     agents: mappedAgents,
     waiting: waiting.value !== null,
     assistantStreaming,

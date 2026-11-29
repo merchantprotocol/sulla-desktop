@@ -51,6 +51,41 @@ export class PendingDecisionRepository {
     return rows[0]?.record;
   }
 
+  /** Latest decision emitted for one delegated task, including an answered or withdrawn one. */
+  async latestBlockerForTask(jobId: string, taskIndex: number): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'kind'='question' AND record#>>'{payload,blockerDecision}'='true'
+        AND record#>>'{payload,blockerJobId}'=$1 AND record#>>'{payload,blockerTaskIndex}'=$2
+      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, [jobId, String(taskIndex)]);
+    return rows[0]?.record;
+  }
+
+  /** Exact task keys with a currently actionable blocker decision. */
+  async openBlockerTaskKeys(jobIds: string[]): Promise<Set<string>> {
+    if (jobIds.length === 0) return new Set();
+    const rows = await this.client.query<{ job_id: string; task_index: string }>(`SELECT DISTINCT
+        record#>>'{payload,blockerJobId}' AS job_id,
+        record#>>'{payload,blockerTaskIndex}' AS task_index
+      FROM human_decisions
+      WHERE record->>'kind'='question' AND record#>>'{payload,blockerDecision}'='true'
+        AND record#>>'{payload,blockerJobId}'=ANY($1::text[])
+        AND status IN ('pending','deferred')
+        AND COALESCE(record->>'attention','active') NOT IN ('answered','dismissed')`, [jobIds]);
+    return new Set(rows.map(row => `${ row.job_id }#${ row.task_index }`));
+  }
+
+  /** Withdraw only an open blocker decision still owned by this exact task. */
+  async dismissBlockerForTask(id: string, jobId: string, taskIndex: number): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
+      SET record=jsonb_set(record, '{attention}', '"dismissed"'), updated_at=NOW()
+      WHERE id=$1 AND record->>'kind'='question' AND record#>>'{payload,blockerDecision}'='true'
+        AND record#>>'{payload,blockerJobId}'=$2 AND record#>>'{payload,blockerTaskIndex}'=$3
+        AND status IN ('pending','deferred')
+        AND COALESCE(record->>'attention','active') NOT IN ('answered','dismissed')
+      RETURNING record`, [id, jobId, String(taskIndex)]);
+    return rows[0]?.record;
+  }
+
   async findById(id: string): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(
       `SELECT record FROM human_decisions WHERE id=$1 LIMIT 1`, [id],
@@ -184,6 +219,24 @@ export class PendingDecisionRepository {
   async listTranscriptDecisions(conversationId: string, ids: string[]): Promise<DecisionRecord[]> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
       WHERE id=ANY($2::text[]) AND (record->>'conversationId'=$1 OR COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1)`, [conversationId, ids]);
+    return rows.map(row => row.record);
+  }
+
+  /** Bounded history for the root transcript: only durable descendants, never a chat-wide inbox dump. */
+  async listDescendantTranscriptHistory(conversationId: string, limit = 1_000): Promise<DecisionRecord[]> {
+    const boundedLimit = Math.max(1, Math.min(1_000, Math.trunc(limit) || 1));
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'conversationId'<>$1
+        AND COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1
+        AND record->>'kind' IN ('approval','question')
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NULL
+        AND NOT (
+          status NOT IN ('answered','approved','denied')
+          AND COALESCE(record->>'attention','') NOT IN ('dismissed','answered')
+          AND ((record->>'kind'='question' AND (record->>'attention'='active' OR status IN ('pending','deferred')))
+            OR (record->>'kind'='approval' AND status IN ('pending','deferred') AND (record->>'expiresAt')::bigint>$3))
+        )
+      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT $2`, [conversationId, boundedLimit, Date.now()]);
     return rows.map(row => row.record);
   }
 

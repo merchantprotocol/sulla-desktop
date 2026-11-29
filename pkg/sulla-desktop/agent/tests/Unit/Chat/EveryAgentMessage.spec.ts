@@ -6,6 +6,7 @@ import { ref } from 'vue';
 
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { ClaudeAssistantMessageStream } from '@pkg/agent/languagemodels/ClaudeCodeService';
+import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingStream';
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
 import { AgentNode } from '@pkg/agent/nodes/AgentNode';
 import { BaseNode } from '@pkg/agent/nodes/BaseNode';
@@ -432,6 +433,71 @@ it('does not repeat Claude text when a stream resumes after tool activity and re
     .toEqual([claudeSegments[claudeSegments.length - 1].replyStreamId]);
 });
 
+// risk: data accuracy — long Claude text_delta Markdown before/after tool_use must survive the real stream dispatcher and remain complete in Standard/Detailed.
+it('keeps long Claude Markdown text_delta segments around tool_use in Standard and Detailed, with only the final segment in Brief', async() => {
+  const fixture = new TranscriptFixture();
+  const words = Array.from({ length: 2_200 }, (_, index) => `retained-word-${ index }`);
+  const first = [
+    `Found it: **Standard** is the Brief / Standard / Detailed toggle. ${ words.join(' ') }`,
+    '| Check | Count |\n| --- | ---: |\n| retained | 7 |',
+    '```ts\nconst marker = "FULL_MARKDOWN";\n```',
+    '1. A numbered item',
+    '> A quoted line',
+  ].join('\n\n');
+  const second = 'Confirmed: the short status lines exist, and this is the final answer.';
+  const fullReply = `${ first }\n\n${ second }`;
+  await fixture.replayAgentProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      const stream = new ClaudeAssistantMessageStream(callbacks);
+      stream.onStreamEvent('message_start');
+      callbacks.onToken(first); // Claude text_delta at content block 0
+      stream.noteText(0, first);
+      callbacks.onActivity('Running Read: fixture.ts', 'tool'); // Claude tool_use boundary
+      callbacks.onToken(second); // Claude text_delta at content block 2
+      stream.noteText(2, second);
+      stream.onStreamEvent('message_stop');
+      expect(stream.projectAssistantBlocks([
+        { type: 'text', text: first },
+        { type: 'tool_use', name: 'Read', id: 'tool-1', input: { file_path: 'fixture.ts' } },
+        { type: 'text', text: second },
+      ])).toEqual([{ type: 'tool_use', name: 'Read', id: 'tool-1', input: { file_path: 'fixture.ts' } }]);
+      return { content: fullReply, metadata: { model: 'fixture-model' } };
+    },
+  }, 'done');
+
+  fixture.expectVisibleReplies([first, second]);
+  const briefReplies = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(briefReplies).toEqual([second]);
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming').map(message => message.replyDisposition))
+    .toEqual(['interim', 'final']);
+});
+
+// risk: data accuracy — native Claude thinking longer than the per-record bound must remain complete in Detailed.
+it('keeps the full native Claude thinking stream in Detailed when it spans multiple records', async() => {
+  const fixture = new TranscriptFixture();
+  const words = Array.from({ length: 1_500 }, (_, index) => `reasoning-word-${ index }`);
+  const fullThinking = words.join(' ');
+  await fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      const stream = new ClaudeThinkingStream(text => callbacks.onActivity(`💭 ${ text }`));
+      stream.append(fullThinking);
+      stream.finishBlock();
+      callbacks.onToken('The final answer.');
+      return { content: 'The final answer.', metadata: { model: 'fixture-model' } };
+    },
+  });
+
+  const standard = fixture.reporting.entries(fixture.chat.messages.value, 'info');
+  const rows = new DetailedTraceProjection().projectRows(fixture.chat.messages.value, standard);
+  const actualWords = rows.filter(row => row.kind === 'thought')
+    .flatMap(row => row.target.match(/reasoning-word-\d+/g) ?? []);
+  expect(actualWords).toEqual(words);
+});
+
 // risk: data accuracy — Codex deltas after a tool must start a fresh UI segment without duplicating the accumulated reply.
 it('does not repeat Codex delta text when a stream resumes after tool activity and preserves history once', async() => {
   const fixture = new TranscriptFixture();
@@ -560,4 +626,22 @@ it('dispatches one final reply when a provider returns text without streaming to
   expect(detailedReplies).toEqual([finalReply]);
   expect(fixture.emitted.filter(message => message.kind === 'text').map(message => message.content)).toEqual([finalReply]);
   expect(fixture.lastStateMessages.filter(message => message.role === 'assistant').map(message => message.content)).toEqual([finalReply]);
+});
+
+// risk: data accuracy — text from a fresh call must not be reconciled with earlier calls' sealed streams.
+it.each([
+  { scenario: 'extends a sealed reply with corrected spacing', streamed: ['Build  checks passed.'], final: 'Build checks passed. CI failed.' },
+])('keeps a fresh unstreamed reply when it $scenario', async({ streamed, final }) => {
+  const fixture = new TranscriptFixture();
+  for (const text of streamed) {
+    await fixture.replayAgentProvider(new ScriptedProvider([{ type: 'token', text }], text));
+  }
+  const sealed = fixture.context.messages.filter(message => message.kind === 'streaming' && (message as any)._completed);
+  expect(sealed.map(message => message.content)).toEqual(streamed);
+  expect(new Set(sealed.map(message => message.replyStreamId)).size).toBe(streamed.length);
+
+  await fixture.replayAgentProvider(new ScriptedProvider([], final));
+
+  expect(fixture.emitted.filter(message => message.kind === 'text').map(message => message.content)).toEqual([final]);
+  expect(fixture.replyTexts()).toEqual([...streamed, final]);
 });

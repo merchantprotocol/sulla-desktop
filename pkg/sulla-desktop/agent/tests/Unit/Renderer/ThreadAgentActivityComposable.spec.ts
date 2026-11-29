@@ -287,7 +287,8 @@ describe('useThreadAgentActivity', () => {
     await nextTick();
     await vi.advanceTimersByTimeAsync(100);
     await nextTick();
-    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Live tool']);
+    // Tool rows show the safe tool label (#2986), never the free-text description.
+    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Edit']);
   });
 
   // risk: privacy — raw serialized tool arguments never leak into primary transcript status text.
@@ -305,7 +306,7 @@ describe('useThreadAgentActivity', () => {
     await nextTick();
     await vi.advanceTimersByTimeAsync(100);
 
-    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Search the public page']);
+    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Browser']);
     expect(JSON.stringify(activity.checkIns.value)).not.toContain(secret);
   });
 
@@ -314,9 +315,9 @@ describe('useThreadAgentActivity', () => {
     vi.useFakeTimers();
     const now = 3_600_000;
     const oldTool = { id: 'old-tool' as Message['id'], kind: 'tool', createdAt: now - 10, tool: 'Read', desc: 'Old', status: 'running' } as Message;
-    const first = { id: 'new-1' as Message['id'], kind: 'tool', createdAt: now + 1, tool: 'Read', desc: 'First update', status: 'running' } as Message;
-    const second = { id: 'new-2' as Message['id'], kind: 'tool', createdAt: now + 2, tool: 'Read', desc: 'Second update', status: 'running' } as Message;
-    const newest = { id: 'new-3' as Message['id'], kind: 'tool', createdAt: now + 3, tool: 'Read', desc: 'Newest update', status: 'running' } as Message;
+    const first = { id: 'new-1' as Message['id'], kind: 'tool', createdAt: now + 1, tool: 'Glob', desc: 'First update', status: 'running' } as Message;
+    const second = { id: 'new-2' as Message['id'], kind: 'tool', createdAt: now + 2, tool: 'Grep', desc: 'Second update', status: 'running' } as Message;
+    const newest = { id: 'new-3' as Message['id'], kind: 'tool', createdAt: now + 3, tool: 'Edit', desc: 'Newest update', status: 'running' } as Message;
     const transcript = ref<readonly Message[]>([oldTool]);
     const activity = useActivityWithConsumer({
       snapshot: ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [] }),
@@ -335,7 +336,7 @@ describe('useThreadAgentActivity', () => {
     expect(activity.checkIns.value).toEqual([]);
 
     await vi.advanceTimersByTimeAsync(1);
-    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Newest update']);
+    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Edit']);
   });
 
   // risk: detached replay — events arriving while no status line is mounted are discarded, not retained for a later mount.
@@ -434,6 +435,112 @@ describe('useThreadAgentActivity', () => {
     expect(activity.rootFallback.value?.key).toBe('job-a:0:fallback');
   });
 
+  // risk: dropped live events — an agent clock behind the renderer must not hide a fresh check-in (A2).
+  it('delivers a live check-in whose agent clock lags the renderer clock', async() => {
+    const rendererNow = Date.parse('2026-11-26T12:00:00.000Z');
+    const row = { ...new RowFactory().create('worker-job:0', 'thread-a', null), lastActivityAt: iso(rendererNow - 60_000) };
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(rendererNow), rows: [row] });
+    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => rendererNow });
+    expect(activity.checkIns.value).toEqual([]);
+
+    const agentClockAt = iso(rendererNow - 8_000);
+    snapshot.value = {
+      version: 2, generatedAt: agentClockAt,
+      rows: [{ ...row, lastCheckinAt: agentClockAt, lastCheckinSummary: 'Fresh from a slow clock' }],
+    };
+    await nextTick();
+
+    expect(activity.checkIns.value.map(item => item.text)).toContain('Fresh from a slow clock');
+  });
+
+  // risk: stale status replay — a delta carrying a source time far older than the skew window stays silent (A1).
+  it('does not deliver a live delta whose source time is far older than the subscription', async() => {
+    const rendererNow = Date.parse('2026-11-26T12:00:00.000Z');
+    const row = { ...new RowFactory().create('worker-job:0', 'thread-a', null), lastActivityAt: iso(rendererNow - 600_000) };
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(rendererNow), rows: [row] });
+    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => rendererNow });
+
+    const oldAt = iso(rendererNow - 300_000);
+    snapshot.value = { version: 2, generatedAt: iso(rendererNow), rows: [{ ...row, lastCheckinAt: oldAt, lastCheckinSummary: 'Hours-old note' }] };
+    await nextTick();
+
+    expect(activity.checkIns.value).toEqual([]);
+  });
+
+  // risk: stale status replay — an old transcript row without its own timestamp is not stamped "now" on open (A1).
+  it('treats an untimestamped transcript row as old on the first read', async() => {
+    vi.useFakeTimers();
+    let clock = 4_000_000;
+    const transcript = ref<readonly Message[]>([]);
+    const activity = useActivityWithConsumer({
+      snapshot: ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(clock), rows: [] }),
+      threadId: ref<string | undefined>('thread-a'), transcript, now: () => clock,
+    });
+    clock += 1_000;
+    transcript.value = [{ id: 'restored' as Message['id'], kind: 'tool', createdAt: Number.NaN, tool: 'Read', desc: 'Restored', status: 'running' } as Message];
+    await settle();
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(activity.checkIns.value).toEqual([]);
+  });
+
+  // risk: truthful chat state — the chat root follows its own turn, even while sub-agents keep the line open.
+  it('shows the chat root as Working only during its own turn while sub-agents can keep the line live', async() => {
+    const now = Date.parse('2026-11-23T17:02:00.000Z');
+    const manager = { ...new RowFactory().create('manager:0', 'thread-a', 'thread-a'), state: 'parked' as const };
+    const worker = { ...new RowFactory().create('worker:0', 'thread-a', null), lastActivityAt: iso(now - 60_000) };
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [manager, worker] });
+    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => now });
+
+    activity.setRunActive(false);
+    expect(activity.chartRoot.value?.state).toBe('idle');
+    activity.setRunActive(true);
+    expect(activity.chartRoot.value?.state).toBe('working');
+
+    // Root idle, a sub-agent still working: the chart root is idle but the line keeps delivering.
+    activity.setRunActive(true, false);
+    expect(activity.chartRoot.value?.state).toBe('idle');
+    const liveAt = iso(now + 1);
+    snapshot.value = { version: 2, generatedAt: liveAt, rows: [manager, { ...worker, lastCheckinAt: liveAt, lastCheckinSummary: 'Sub-agent step' }] };
+    await nextTick();
+    expect(activity.checkIns.value.map(item => item.text)).toContain('Sub-agent step');
+  });
+
+  // risk: stale ticker resurrection — a rapid restart must get a new run generation.
+  it('advances the run epoch once for each fresh active turn', () => {
+    const activity = useThreadAgentActivity({
+      snapshot: ref<AgentStateSnapshot>({ version: 0, generatedAt: '2026-11-23T17:02:00.000Z', rows: [] }),
+      threadId: ref<string | undefined>('thread-a'),
+    });
+
+    expect(activity.runEpoch.value).toBe(0);
+    activity.setRunActive(false);
+    activity.setRunActive(true);
+    activity.setRunActive(true);
+    expect(activity.runEpoch.value).toBe(1);
+
+    activity.setRunActive(false);
+    activity.setRunActive(true);
+    expect(activity.runEpoch.value).toBe(2);
+  });
+
+  // risk: stale activity — when the chat and its sub-agents go idle, buffered and late events are dropped.
+  it('clears the buffered event when the run ends and ignores late activity until the next run', async() => {
+    const now = Date.parse('2026-11-23T17:02:00.000Z');
+    const worker = { ...new RowFactory().create('worker:0', 'thread-a', null), lastActivityAt: iso(now - 60_000) };
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [worker] });
+    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => now });
+    snapshot.value = { version: 2, generatedAt: iso(now + 1), rows: [{ ...worker, lastCheckinAt: iso(now + 1), lastCheckinSummary: 'Before end' }] };
+    await nextTick();
+    expect(activity.checkIns.value.map(item => item.text)).toContain('Before end');
+
+    activity.setRunActive(false);
+    expect(activity.checkIns.value).toEqual([]);
+    snapshot.value = { version: 3, generatedAt: iso(now + 2), rows: [{ ...worker, state: 'done', endedAt: iso(now + 2), lastCheckinAt: iso(now + 2), lastCheckinSummary: 'Late' }] };
+    await nextTick();
+    expect(activity.checkIns.value).toEqual([]);
+  });
+
   // risk: chart role accuracy — task capability, not a model name, determines manager/reviewer roles.
   it('uses child and launch metadata for stable chart roles', async() => {
     const rows = new RowFactory();
@@ -476,16 +583,19 @@ describe('useThreadAgentActivity', () => {
     expect(chartAgent?.task).not.toContain('Check-in');
   });
 
-  // risk: chart data accuracy — an active time window retains all current buckets and rejects samples outside it.
+  // risk: chart data accuracy — action-count deltas stay for the full chart window and are pruned only after it.
   it('retains visible activity samples and prunes only older chart rows', () => {
     const presenter = new ThreadAgentActivityPresenter();
-    const now = Date.parse('2026-11-23T17:02:00.000Z');
-    const row = { ...new RowFactory().create('activity-job:0', 'thread-a', null), lastActivityAt: iso(now - 153_999) };
-    const current = presenter.project({ version: 1, generatedAt: iso(now), rows: [row] }, 'thread-a', now);
-    expect(current.agents[0]?.activity).toContain(row.lastActivityAt);
-    const next = presenter.project({ version: 2, generatedAt: iso(now), rows: [{ ...row, lastActivityAt: iso(now - 154_001) }] }, 'thread-a', now);
-    expect(next.agents[0]?.activity).toContain(row.lastActivityAt);
-    expect(next.agents[0]?.activity).not.toContain(iso(now - 154_001));
+    const sampledAt = Date.parse('2026-11-23T17:00:00.000Z');
+    const row = { ...new RowFactory().create('activity-job:0', 'thread-a', null), actionCount: 1 };
+    presenter.project({ version: 1, generatedAt: iso(sampledAt), rows: [row] }, 'thread-a', sampledAt);
+    presenter.project({ version: 2, generatedAt: iso(sampledAt), rows: [{ ...row, actionCount: 3 }] }, 'thread-a', sampledAt);
+
+    const edge = sampledAt + ThreadAgentActivityPresenter.activityWindowMs;
+    const current = presenter.project({ version: 3, generatedAt: iso(edge), rows: [{ ...row, actionCount: 3 }] }, 'thread-a', edge);
+    expect(current.agents[0]?.activity).toEqual([{ at: sampledAt, count: 2 }]);
+    const next = presenter.project({ version: 4, generatedAt: iso(edge + 2), rows: [{ ...row, actionCount: 3 }] }, 'thread-a', edge + 2);
+    expect(next.agents[0]?.activity).toEqual([]);
   });
 
   // risk: live feedback — each visible status event ticks the matching chart agent exactly once per display.

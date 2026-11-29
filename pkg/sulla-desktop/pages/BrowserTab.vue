@@ -15,7 +15,7 @@
       :toggle-theme="toggleTheme"
     />
 
-    <div v-if="browserActionError" role="alert" class="mx-4 rounded border border-red-500 p-2 text-sm">
+    <div v-if="browserActionError" role="alert" class="mx-4 rounded border border-[var(--border-error)] bg-[var(--bg-error)] p-2 text-sm text-[var(--status-error)]">
       {{ browserActionError }}
       <button type="button" class="ml-3 underline" @click="browserActionError = ''">Dismiss</button>
     </div>
@@ -1267,7 +1267,7 @@ onUnmounted(() => {
 .browser-toolbar {
   background-color: var(--bg-chrome-active);
   border-bottom: 1px solid var(--border-default);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--elev-rest);
   position: relative;
   z-index: 1;
 }
@@ -1389,7 +1389,7 @@ onUnmounted(() => {
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-default));
   border-radius: 1rem;
   background: var(--bg-page);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35), 0 2px 10px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--elev-float);
 }
 
 @media (max-width: 520px) {
@@ -1451,18 +1451,18 @@ onUnmounted(() => {
   font-size: 10px;
   letter-spacing: 0.16em;
   text-transform: uppercase;
-  color: var(--text-secondary);
-  background: rgba(20, 30, 54, 0.82);
-  border: 1px solid rgba(140, 172, 201, 0.4);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
   border-radius: 4px;
   cursor: pointer;
   backdrop-filter: blur(6px);
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 .routines-back-btn:hover {
-  color: white;
-  background: rgba(74, 111, 165, 0.35);
-  border-color: rgba(196, 212, 230, 0.65);
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
 }
  .bg-surface-token { background-color: var(--bg-surface); }
 .text-muted-token { color: var(--text-muted); }

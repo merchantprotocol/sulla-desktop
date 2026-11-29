@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { MessageId } from '../../types/chat';
-import type { Message, SullaMessage, UserMessage } from '../../models/Message';
-import type { RunState } from '../../models/RunState';
-import { waitingOn } from '../../messages/waitingStatus';
-import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from './TypingIndicatorState';
+import type { MessageId } from '@pkg/pages/chat/types/chat';
+import type { Message, SullaMessage, UserMessage } from '@pkg/pages/chat/models/Message';
+import type { RunState } from '@pkg/pages/chat/models/RunState';
+import { waitingOn } from '@pkg/pages/chat/messages/waitingStatus';
+import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from '@pkg/pages/chat/components/transcript/TypingIndicatorState';
 
 const messageId = 'message-1' as MessageId;
 const workingAgent = (key: string, state: TypingIndicatorAgent['state'] = 'working'): TypingIndicatorAgent => ({
@@ -201,6 +201,37 @@ describe('TypingIndicatorState', () => {
     vi.advanceTimersByTime(1);
     expect(state.state.kind).toBe('stalled');
     expect(state.state.toolName).toBe('shell');
+    state.dispose();
+  });
+
+  // risk: missing live feedback — a remote/mobile-driven run shows the bubble although the local runState is idle (T1).
+  it('shows the running bubble for a remote run and hides it as soon as the remote run ends', () => {
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, activityKey: 'remote:on' }));
+    expect(state.state.kind).toBe('running');
+    expect(state.state.bubbleVisible).toBe(true);
+
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, assistantStreaming: true, activityKey: 'remote:stream' }));
+    expect(state.state.kind).toBe('streaming');
+
+    state.update(input({ phase: 'idle' }, { remoteRunning: false, finalReply: true, activityKey: 'remote:off' }));
+    expect(state.state.kind).toBe('hidden');
+    expect(state.state.shouldRender).toBe(false);
+    state.dispose();
+  });
+
+  // risk: false alarm or silent stall — a quiet remote run stalls on the same 60-second rule as a local run.
+  it('stalls a quiet remote run at the approved threshold', () => {
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, activityAt: start, activityKey: 'remote:on' }));
+
+    vi.advanceTimersByTime(59_999);
+    expect(state.state.kind).toBe('running');
+    vi.advanceTimersByTime(1);
+    expect(state.state.kind).toBe('stalled');
     state.dispose();
   });
 });

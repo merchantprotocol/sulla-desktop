@@ -42,6 +42,8 @@
               v-if="statusThreadId && threadActivity"
               class="dock-rollup"
               :thread-id="statusThreadId"
+              :active="isRunActive"
+              :run-epoch="threadActivity?.runEpoch.value ?? 0"
               :check-ins="statusCheckIns"
               :root-fallback="statusRootFallback"
               @consumer-attached="threadActivity?.attachConsumer()"
@@ -184,7 +186,7 @@
           :class="glowClasses" :style="{ '--glow-c': glowColor }"
           :data-glow-level="glow.state.level"
         >
-          <div class="composer-halo composer-halo--breathing" aria-hidden="true" :style="{ animation: glow.state.active && !glow.state.paused ? 'composer-glow-breathe 3.8s ease-in-out infinite alternate' : 'none' }" />
+          <div class="composer-halo composer-halo--breathing" aria-hidden="true" :style="{ animation: glow.state.active && !glow.state.paused ? breathAnimation : 'none' }" />
           <div class="composer-halo" aria-hidden="true" />
           <div class="composer-halo composer-halo--stalled" aria-hidden="true" />
           <div
@@ -317,7 +319,10 @@ const remoteTransport: RemoteChatTransport = {
 const remoteChat = new RemoteChatSession(controller, remoteTransport, text => {
   if (draft.value.trim() === text) draft.value = '';
 }, () => tabActive?.value !== false);
-const isRunActive = computed(() => ComposerGlow.isRunning(remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value, threadActivity?.projection.value.agents ?? []));
+const statusRunActive = computed(() => remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value);
+// The status line, glow and typing bubble share one rule: this chat's own turn or any working sub-agent.
+const isRunActive = computed(() => ComposerGlow.isRunning(statusRunActive.value, threadActivity?.projection.value.agents ?? []));
+watch([isRunActive, statusRunActive], ([active, rootTurn]) => threadActivity?.setRunActive(active, rootTurn), { immediate: true, flush: 'sync' });
 const isDocumentHidden = ref(false);
 function updateDocumentVisibility(): void {
   isDocumentHidden.value = document.visibilityState === 'hidden' || !document.hasFocus();
@@ -327,6 +332,8 @@ function updateDocumentVisibility(): void {
 // Driven only by events the app already emits: ChatController's run state and
 // transcript events, plus the thread's sub-agent check-ins from ChatPage.
 const { primaryColor } = usePrimaryColor(), glow = new ComposerGlow(), glowColor = computed(() => ComposerGlow.resolveColor(primaryColor.value, 'var(--accent)'));
+// Approved mockup: one breath every 4.4s while Sulla works; 7.6s while only its agents work.
+const breathAnimation = computed(() => `composer-glow-breathe ${ statusRunActive.value ? '2.2s' : '3.8s' } ease-in-out infinite alternate`);
 const glowClasses = computed(() => ({
   'is-running':      isRunActive.value,
   'document-hidden': isDocumentHidden.value,
@@ -467,8 +474,8 @@ const filesImportError = ref('');
 
 // ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
-  return controller.isRunning.value
-    ? 'send while Sulla is working — queued'
+  return statusRunActive.value
+    ? 'Message Sulla — it will steer the current turn'
     : 'Ask Sulla anything…';
 });
 
@@ -989,14 +996,16 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
   background: radial-gradient(closest-side, color-mix(in srgb, var(--glow-c) 76%, transparent), color-mix(in srgb, var(--glow-c) 36%, transparent) 55%, transparent);
   opacity: 0; transform: none; transition: opacity 300ms var(--glow-ease), transform 300ms var(--glow-ease); will-change: opacity, transform;
 }
-/* ChatPage clips its column; keep the halo inside the wrapper's safe x padding on narrow panes. */
-@container composer-wrap (max-width: 835px) {
+/* ChatPage clips its column; keep the halo inside the wrapper's safe x padding on narrow panes.
+   At a 760px capsule the wide halo overhangs 45px + 1.5% of 850px ≈ 58px per side, which needs a
+   wrap of at least 876px; below that the -8px halo overhangs at most ≈ 19.6px of the 20px padding. */
+@container composer-wrap (max-width: 880px) {
   .composer-halo { left: -8px; right: -8px; }
 }
 @container composer-wrap (max-width: 680px) {
   .composer-halo { left: -10px; right: -10px; --glow-scale-x: 1; }
 }
-.composer-halo--stalled { --glow-c: var(--status-warning, var(--accent)); }
+.composer-halo--stalled { --glow-c: var(--status-warning); }
 .composer-capsule.glow-on .composer-halo--breathing {
   opacity: var(--glow-o);
   transition-duration: 300ms;
@@ -1009,7 +1018,7 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
   opacity: 1; transform: scale(var(--glow-scale-x), 1.2); transition-duration: 200ms; transition-timing-function: var(--glow-ease-in);
 }
 .composer-capsule.glow-stalled .composer-halo:not(.composer-halo--breathing) { opacity: 0; }
-.composer-capsule.glow-stalled .composer-halo--breathing { --glow-c: var(--status-warning, var(--accent)); --glow-o: .55; }
+.composer-capsule.glow-stalled .composer-halo--breathing { --glow-c: var(--status-warning); --glow-o: .55; }
 .composer-capsule.glow-stalled .composer-halo--stalled { opacity: .55; transition-duration: 1600ms; }
 .composer-capsule.document-hidden .composer-halo { visibility: hidden; transition: none; animation-play-state: paused; }
 @keyframes composer-glow-breathe {
@@ -1019,9 +1028,9 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 .composer {
   position: relative; z-index: 1; display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0;
   min-height: 64px; height: auto; padding: 0 10px; border: 0; border-radius: 32px; background: var(--bg-surface);
-  box-shadow: 0 1px 2px rgba(20,26,44,.07), 0 14px 34px rgba(20,26,44,.12); transition: box-shadow .18s ease;
+  box-shadow: var(--elev-raised); transition: box-shadow .18s ease;
 }
-:global(.dark) .composer { box-shadow: 0 14px 34px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.07); }
+:global(.dark) .composer { box-shadow: var(--elev-raised), inset 0 0 0 1px var(--border-default); }
 .composer.recording .glyph, .glyph { display: none; }
 .composer-tools { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; width: auto; min-width: 0; min-height: 0; padding: 0; border: 0; }
 .hidden-file-input { display: none; }

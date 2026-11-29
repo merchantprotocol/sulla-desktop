@@ -113,6 +113,7 @@ describe('Capsule chat composer', () => {
     threadId: Ref<string | undefined>;
     checkIns: Ref<StatusRollupItem[]>;
     projection: Ref<{ agents: { state: 'working' | 'quiet' | 'done' }[] }>; statusItemShown: ReturnType<typeof vi.fn>;
+    setRunActive: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -126,7 +127,8 @@ describe('Capsule chat composer', () => {
     const statusThreadId = ref<string | undefined>();
     const checkIns = ref<StatusRollupItem[]>([]);
     const statusItemShown = vi.fn(), projection = ref({ agents: [] as { state: 'working' | 'quiet' | 'done' }[] });
-    activityFixture = { threadId: statusThreadId, checkIns, projection, statusItemShown };
+    const setRunActive = vi.fn();
+    activityFixture = { threadId: statusThreadId, checkIns, projection, statusItemShown, setRunActive };
     wrapper = mount(Composer, {
       props: { reportingLevel: 'debug' },
       global: {
@@ -140,6 +142,8 @@ describe('Capsule chat composer', () => {
             detachConsumer: vi.fn(),
             consumeCheckIns: vi.fn(),
             statusItemShown,
+            runEpoch: ref(0),
+            setRunActive,
           },
           'chat:activity-context': { backendThreadId: statusThreadId },
           'chat:is-active': ref(true),
@@ -185,7 +189,8 @@ describe('Capsule chat composer', () => {
 
     const messageId = controller.messages.value[0]!.id;
     ['search', 'write'].forEach(tool => { controller.transitionRun({ type: 'spawnTool', messageId, tool }); expect(controller.isRunning.value).toBe(true); controller.transitionRun({ type: 'toolDone' }); expect(controller.isRunning.value).toBe(true); });
-    expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('composer-glow-breathe 3.8s ease-in-out infinite alternate');
+    expect(capsule().get('.composer-halo--breathing').element.style.animation).toContain('composer-glow-breathe');
+    expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(true, true);
 
     const visibilityState = vi.spyOn(document, 'visibilityState', 'get');
     visibilityState.mockReturnValue('hidden');
@@ -214,18 +219,23 @@ describe('Capsule chat composer', () => {
 
     const remote = fixture.remoteSessions.at(-1);
     activityFixture.projection.value.agents = [{ state: 'working' }]; await flushPromises();
-    expect([capsule().get('.composer-capsule').classes(), capsule().get('.composer-halo--breathing').element.style.animation]).toEqual([expect.arrayContaining(['is-running', 'glow-on']), 'composer-glow-breathe 3.8s ease-in-out infinite alternate']);
+    expect(capsule().get('.composer-capsule').classes()).toEqual(expect.arrayContaining(['is-running', 'glow-on']));
+    expect(capsule().get('.composer-halo--breathing').element.style.animation).toContain('composer-glow-breathe');
+    // Sub-agents only: the status line stays live (same rule as the glow) while the chart root is idle.
+    expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(true, false);
     activityFixture.projection.value.agents = [{ state: 'quiet' }]; remote.remote.value = true; remote.running.value = true;
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).toContain('is-running');
     remote.running.value = false; await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('none');
+    expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(false, false);
   });
 
   it('relays a newly shown mounted roll-up item through the shared chat activity path', async() => {
     // risk: missed live feedback — the status line must notify shared chart activity only when it actually shows an item.
     vi.useFakeTimers();
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    activityFixture.projection.value.agents = [{ state: 'working' }];
     activityFixture.threadId.value = 'thread-1';
     const first: StatusRollupItem = {
       key: 'rollup-one', threadId: 'thread-1', agentId: 'agent-one', agentName: 'Worker One',
@@ -254,7 +264,7 @@ describe('Capsule chat composer', () => {
     // risk: availability — live reply text and queued worker activity keep the capsule responsive without the fallback line.
     capsule().unmount();
     const checkIns = ref<StatusRollupItem[]>([]);
-    const activity = { checkIns, rootFallback: ref(null), projection: ref({}), chartRoot: ref(null) };
+    const activity = { checkIns, rootFallback: ref(null), projection: ref({}), chartRoot: ref(null), runEpoch: ref(0), setRunActive: vi.fn() };
     wrapper = mount(Composer, {
       props: { reportingLevel: 'debug' },
       slots: { 'status-line': '<span class="parent-status">Parent status</span>' },
