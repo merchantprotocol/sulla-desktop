@@ -8,6 +8,7 @@ import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import { toolRegistry } from '@pkg/agent/tools';
 import { toolRuntime } from '@pkg/agent/tools/toolRuntime';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 import { FilesPublishDecisionApplier } from './FilesPublishDecisionApplier';
 /**
  * Sulla approval IPC handlers.
@@ -36,6 +37,7 @@ export function initSullaApprovalEvents(): void {
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed() && /^(file:|app:)/.test(window.webContents.getURL())) window.webContents.send('decisions:changed', record);
     }
+    InternalTabViewManager.getInstance().broadcastDecisionChanged(record);
   });
   // Agent file publish requests: once the human decides in Decide or chat,
   // apply that same decision to Files as the human (agents cannot publish).
