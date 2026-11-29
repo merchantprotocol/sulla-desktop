@@ -4,7 +4,7 @@
 
 import { MessageEnvelope, ParticipantAddress } from '@sulla/domain';
 import { describe, expect, it, vi } from 'vitest';
-import { OrgContactRequestDecisionPrompter, type ContactDecisionStore, type ContactQuestionCardEmitter } from '../../../services/OrgContactRequestDecisionPrompter';
+import { OrgContactRequestDecisionPrompter, type ContactDecisionStore } from '../../../services/OrgContactRequestDecisionPrompter';
 import type { OrgContactPrompt } from '../../../services/OrgMessenger';
 
 function heldMessage() {
@@ -22,39 +22,40 @@ function prompt(resolve: OrgContactPrompt['resolve']): OrgContactPrompt {
 }
 
 function decisions(result: Promise<{ status: string; answers: { selected: string[] }[] }>): ContactDecisionStore {
-  return { request: async () => ({ record: { id: 'decision-1' }, result }), expire: vi.fn(async () => {}) };
+  return { request: vi.fn(async () => ({ record: { id: 'decision-1' }, result })) };
 }
 
 describe('OrgContactRequestDecisionPrompter', () => {
   it('marks first-contact consent as human-only in the durable decision record', async () => {
     // risk: consent — a delegated parent must never grant an organization contact request on the human's behalf.
     const request = vi.fn(async () => ({ record: { id: 'decision-consent' }, result: new Promise<{ status: string; answers: { selected: string[] }[] }>(() => {}) }));
-    const decisionStore = { request, expire: vi.fn(async () => {}) } as unknown as ContactDecisionStore;
-    const service = new OrgContactRequestDecisionPrompter(decisionStore, { emit: async () => true });
+    const decisionStore = { request } as unknown as ContactDecisionStore;
+    const service = new OrgContactRequestDecisionPrompter(decisionStore);
 
     await service.request(prompt(vi.fn(async () => [])));
 
     expect(request).toHaveBeenCalledWith(expect.objectContaining({ payload: { decisionAuthority: 'human' } }), expect.any(Number));
   });
 
-  it('does not resolve a held request when the question card cannot be sent', async () => {
-    // risk: missing UI delivery must never implicitly deny a trusted contact request
+  it('keeps the saved decision open and the request held while the human has not answered', async () => {
+    // risk: consent — card delivery belongs to DecisionService's outbox; the prompter must never expire the saved row or resolve without a human click.
     const resolve = vi.fn(async () => []);
-    const emitter: ContactQuestionCardEmitter = { emit: async () => false };
+    const held = prompt(resolve);
     const decisionStore = decisions(new Promise(() => {}));
-    const service = new OrgContactRequestDecisionPrompter(decisionStore, emitter);
-    await service.request(prompt(resolve));
+    const service = new OrgContactRequestDecisionPrompter(decisionStore);
+    await service.request(held);
     await new Promise(resolveTick => setTimeout(resolveTick, 0));
+    expect(decisionStore.request).toHaveBeenCalledTimes(1);
+    expect(held.shown).toHaveBeenCalledTimes(1);
     expect(resolve).not.toHaveBeenCalled();
-    expect(decisionStore.expire).toHaveBeenCalledWith('decision-1');
+    expect(Object.keys(decisionStore)).toEqual(['request']);
   });
 
   it.each(['expired', 'unanswered'])('does not resolve when the card is %s', async status => {
     // risk: expiry or dismissal must not become an implicit deny/allow decision
     const resolve = vi.fn(async () => []);
-    const emitter: ContactQuestionCardEmitter = { emit: async () => true };
     const decisionStore = decisions(Promise.resolve({ status, answers: [] }));
-    const service = new OrgContactRequestDecisionPrompter(decisionStore, emitter);
+    const service = new OrgContactRequestDecisionPrompter(decisionStore);
     await service.request(prompt(resolve));
     await new Promise(resolveTick => setTimeout(resolveTick, 0));
     expect(resolve).not.toHaveBeenCalled();

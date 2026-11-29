@@ -5,7 +5,9 @@ import { ThreadAgentActivityPresenter } from '@pkg/services/agentState/ThreadAge
 import { ThreadAgentActivityMapper } from '@pkg/pages/chat/composables/ThreadAgentActivityMapper';
 import { ThreadAgentActivitySnapshotScheduler } from '@pkg/pages/chat/composables/ThreadAgentActivitySnapshotScheduler';
 import { WorkerChartActivityBuckets } from '@pkg/pages/chat/components/workerChart/workerChartModel';
+import { RunActivityTracker } from '@pkg/agent/services/RunActivity';
 import type { AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 
 class RowFactory {
   create(key: string, rootThreadId: string | null, parentKey: string | null = null, threadId: string | null = null): AgentStateRow {
@@ -83,7 +85,7 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(projection.roots).toEqual([]);
     expect(projection.agents).toEqual([]);
     expect(projection.decisionIds).toEqual([]);
-    expect(projection.pendingDecisionIds).toEqual([]);
+    expect(projection.openDecisionIds).toEqual([]);
   });
 
   it('clears observations on thread switch and rejects stale snapshots', () => {
@@ -121,7 +123,7 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(projection.agents[0].checkins[0].summary).toBe('update 35');
     expect(projection.agents[0].activity).toHaveLength(39);
     expect(projection.agents[0].state).toBe('blocked');
-    expect(projection.agents[0].urgency).toBe('needs-you');
+    expect(projection.agents[0].urgency).toBe('normal');
     expect(projection.agents[0].initials).toBe('CS');
   });
 
@@ -166,6 +168,60 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(buckets.scale(5, 503)).toBeLessThan(1);
     expect(buckets.scale(503, 503)).toBe(1);
     expect(buckets.scale(0, 503)).toBe(0.04);
+  });
+
+  it('preserves recorded model and tool boundaries as exact activity-window counts', () => {
+    // risk: activity accuracy — every recorded model request and tool boundary must reach the rolling chart bins
+    let now = at;
+    const taskKey = 'recorded-actions#0';
+    const metadata = { activityKeys: [taskKey] };
+    const tracker = new RunActivityTracker(
+      { acquire: () => undefined, release: () => undefined },
+      { inFlight: () => undefined, clearKey: () => undefined },
+      () => now,
+    );
+    tracker.begin(taskKey);
+    const row = new RowFactory().create('recorded-actions:0', 'root');
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const buckets = new WorkerChartActivityBuckets();
+    let version = 1;
+    let projection = presenter.project(snapshot(version, [row]), 'root', now);
+    const actions = [
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_start', 'shell', 'tool-1'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_end', 'shell', 'tool-1'),
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_start', 'sulla github/get_pr', 'tool-2'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_end', 'sulla github/get_pr', 'tool-2'),
+    ];
+
+    for (const record of actions) {
+      now += 1_000;
+      record();
+      row.actionCount = tracker.actionCount(taskKey);
+      projection = presenter.project(snapshot(++version, [row]), 'root', now);
+    }
+
+    const chart = mapper.chartRoot(projection, 'root')!;
+    const values = buckets.values(chart.children?.[0].activity, now);
+    expect(values.reduce((total, value) => total + value, 0)).toBe(actions.length);
+    tracker.end(taskKey);
+  });
+
+  it('uses only a resolved model on the chart node, including a provider-reported model over a request', () => {
+    // risk: model accuracy — an agent definition or launch request is not proof of the model that actually ran
+    const row = new RowFactory().create('provider-model:0', 'root');
+    row.modelStatus = { model: 'gpt-6-luna', provider: 'codex', effort: 'max', source: 'requested' };
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    let projection = presenter.project(snapshot(1, [row]), 'root', at);
+    expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBeNull();
+
+    row.modelStatus = { model: 'gpt-6.2-sol', provider: 'codex', effort: 'high', source: 'resolved', modelEvidence: 'provider' };
+    projection = presenter.project(snapshot(2, [row]), 'root', at + 1_000);
+    expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBe('gpt-6.2-sol');
   });
 
   it('uses the live snapshot count and exact last-action label, then goes quiet when idle', () => {
@@ -299,8 +355,8 @@ describe('ThreadAgentActivityPresenter', () => {
     }
   });
 
-  it('preserves every source state while prioritizing only blocked and failed rows', () => {
-    // risk: incorrect worker state or urgency in the chart/status line
+  it('preserves source states without turning an agent-owned blocker into user attention', () => {
+    // risk: status accuracy — a blocker remains in the agent's history but must not stay on the user's Needs-you chart.
     const states: AgentStateRow['state'][] = ['working', 'queued', 'quiet', 'parked', 'blocked', 'failed', 'lost', 'stopped', 'done'];
     const rows = states.map((state, index) => {
       const row = new RowFactory().create(`state-${ index }:0`, 'root');
@@ -310,7 +366,7 @@ describe('ThreadAgentActivityPresenter', () => {
     const projection = new ThreadAgentActivityPresenter().project(snapshot(1, rows), 'root', at);
 
     expect(projection.agents.map(agent => agent.state)).toEqual(states);
-    expect(projection.agents.map(agent => agent.urgency)).toEqual(['normal', 'normal', 'normal', 'normal', 'needs-you', 'failed', 'normal', 'normal', 'normal']);
+    expect(projection.agents.map(agent => agent.urgency)).toEqual(['normal', 'normal', 'normal', 'normal', 'normal', 'failed', 'normal', 'normal', 'normal']);
   });
 
   it('prioritizes only pending decisions tied to an in-scope agent thread or explicit owner link', () => {
@@ -330,8 +386,55 @@ describe('ThreadAgentActivityPresenter', () => {
     ];
     const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [linked, unlinked]), 'root', at, decisions);
 
-    expect(projection.pendingDecisionIds).toEqual(['owner-decision', 'agent-thread-decision']);
+    expect(projection.openDecisionIds).toEqual(['owner-decision', 'agent-thread-decision']);
     expect(projection.agents.find(agent => agent.row.key === 'linked:0')?.urgency).toBe('needs-you');
     expect(projection.agents.find(agent => agent.row.key === 'unlinked:0')?.urgency).toBe('normal');
+  });
+
+  it('clears chart attention after human or agent answers and finalized decisions, even after rehydrating a blocked row', () => {
+    // risk: status accuracy — a settled decision and an old persisted blocker must not leave an exclamation marker.
+    const row = new RowFactory().create('blocked:0', 'root');
+    row.threadId = 'agent-tab';
+    row.state = 'blocked';
+    const openQuestion: DecisionRecord = {
+      id: 'question-1', conversationId: 'agent-tab', channel: 'agent', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose?', createdAt: at - 1_000, expiresAt: at + 60_000,
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    };
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const presenter = new ThreadAgentActivityPresenter();
+    const originalSnapshot = snapshot(1, [row]);
+    const open = presenter.project(originalSnapshot, 'root', at, [openQuestion]);
+    expect(open.agents[0].urgency).toBe('needs-you');
+    expect(mapper.chartRoot(open, 'root')?.children?.[0].state).toBe('needs-you');
+
+    const humanAnswered: DecisionRecord = {
+      ...openQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'human' },
+      answers: [{ question: 'Which?', selected: ['A'] }],
+    };
+    const afterHuman = presenter.project(originalSnapshot, 'root', at, [humanAnswered]);
+    expect(afterHuman.openDecisionIds).toEqual([]);
+    expect(afterHuman.agents[0].urgency).toBe('normal');
+    expect(mapper.chartRoot(afterHuman, 'root')?.children?.[0].state).toBe('parked');
+
+    const agentAnswered: DecisionRecord = {
+      ...openQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'agent', threadId: 'agent-tab', agentId: 'product-owner' },
+      answers: [{ question: 'Which?', selected: ['A'] }],
+    };
+    const rehydrated = new ThreadAgentActivityPresenter().project(snapshot(1, [row]), 'root', at, [agentAnswered]);
+    expect(rehydrated.agents[0].urgency).toBe('normal');
+    expect(mapper.chartRoot(rehydrated, 'root')?.children?.[0].state).toBe('parked');
+
+    const finalized: DecisionRecord = {
+      id: 'approval-1', conversationId: 'agent-tab', channel: 'agent', kind: 'approval', status: 'approved',
+      title: 'Approve?', createdAt: at - 500, expiresAt: at + 60_000,
+    };
+    const afterFinalize = new ThreadAgentActivityPresenter().project(snapshot(1, [row]), 'root', at, [finalized]);
+    expect(afterFinalize.agents[0].urgency).toBe('normal');
+
+    const newQuestion: DecisionRecord = { ...openQuestion, id: 'question-2', createdAt: at };
+    const reopened = presenter.project(originalSnapshot, 'root', at, [humanAnswered, newQuestion]);
+    expect(reopened.openDecisionIds).toEqual(['question-2']);
+    expect(reopened.agents[0].urgency).toBe('needs-you');
   });
 });

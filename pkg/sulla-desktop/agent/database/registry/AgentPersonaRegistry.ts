@@ -32,6 +32,8 @@ export interface ChatMessage {
   replyStreamId?: string;
   /** Text segment of the reply stream; a closed bubble reopens only for its own segment. */
   replySegment?: number;
+  /** Whether this closed text segment is a turn-ending answer or interim narration. */
+  replyDisposition?: 'interim' | 'final';
   replyAttribution?: { agent?: string; model?: string };
   modelStatus?:      import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue;
   voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number };
@@ -146,6 +148,10 @@ export interface ChatMessage {
       question:     string;
       header?:      string;
       multiSelect?: boolean;
+      task?:        boolean;
+      command?:     string;
+      /** Open-text question: answered in the human's own words, may have no options. */
+      freeText?:    boolean;
       options:      Array<{ label: string; description?: string }>;
     }>;
   };

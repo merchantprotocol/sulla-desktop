@@ -141,7 +141,7 @@ describe('E9 Files keys: injected collaborators', () => {
     const cipher: FilesKeyBundleCipher = { open: async() => { throw new Error('envelope not sealed to this identity') }, rewrapForDevice: async() => { throw new Error('unused') } };
     const policy = new FilesKeyBundlePolicy();
     const identity = { principalId: PRINCIPAL, publicKey: 'cHVi', privateKey: new Uint8Array(32), generation: 1, assertCurrent: () => undefined };
-    const authority = new VaultFilesKeyBundleAuthority({} as Database, { withUnlockedIdentity: operation => operation(identity) }, repository, cipher, policy);
+    const authority = new VaultFilesKeyBundleAuthority({ withUnlockedIdentity: operation => operation(identity) }, repository, cipher, policy);
     const context = fx.ctx(1, 1);
     await expect(authority.registerBundle({ context, authorityKeyId: policy.authorityKeyId(identity), envelope: fx.envelope(context) })).rejects.toThrow('envelope not sealed to this identity');
     expect(touched).toEqual([]);
@@ -155,7 +155,7 @@ describe('E9 Files keys: injected collaborators', () => {
       findSyncState: async() => { calls.push('state'); return undefined },
     } as unknown as PostgresFilesCloudEscrowRepository;
     const authority = { withUnlockedUserKey: async() => { throw new Error('unused') }, sullaCloudRequest: async() => { throw new Error('unused') } };
-    const service = new FilesCloudEscrowService({} as Database, authority, undefined, undefined, repository, new FilesEscrowKeyCrypto());
+    const service = new FilesCloudEscrowService(authority, repository, undefined, undefined, new FilesEscrowKeyCrypto());
     await expect(service.key('5b6c7d8e-9f0a-4b1c-9d2e-3f4a5b6c7d8e', 'AAAA')).rejects.toMatchObject({ code: 'no_cloud_vault', status: 409 });
     expect(calls).toEqual(['ensureSchema', 'configured']);
   });

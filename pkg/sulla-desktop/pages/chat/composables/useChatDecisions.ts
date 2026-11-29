@@ -176,9 +176,14 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       if (descendantHistoryLoadingGeneration === version) descendantHistoryLoadingGeneration = -1;
     }
   }
-  async function run(record: DecisionRecord, operation: () => Promise<void>): Promise<void> {
+  async function run(record: DecisionRecord, action: DecisionResponse['action'] | 'dismiss', operation: () => Promise<void>): Promise<void> {
     const current = inlineRecords.value.get(record.id) ?? record;
-    if (inFlight.has(record.id) || unverified.has(record.id) || !DecisionAttention.humanActionable(current, now.value)) throw new Error('This request is no longer available or is already being saved.');
+    const answerable = action === 'answered'
+      ? DecisionAttention.acceptsHumanAnswer(current, now.value)
+      : action === 'dismiss'
+        ? DecisionAttention.canDismiss(current, now.value)
+        : DecisionAttention.humanActionable(current, now.value);
+    if (inFlight.has(record.id) || unverified.has(record.id) || !answerable) throw new Error('This request is no longer available or is already being saved.');
     const token = Symbol();
     const version = generation;
     const owner = threadId.value;
@@ -208,8 +213,19 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
         unverified.delete(record.id);
         checking.delete(record.id);
       }
-      if (!more) firstPageLoaded.value = true;
-      const past = records.filter(record => !DecisionAttention.active(record, now.value)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      if (!more) {
+        // The first page is authoritative for active decisions; the backend
+        // returns every open item but only the newest 100 settled records.
+        // Drop cached open items omitted from that successful snapshot so a
+        // stale answer cannot keep a tab marked Needs you after reload. Keep
+        // events that arrived after this read began to avoid losing a new ask.
+        const returned = new Set(records.map(record => record.id));
+        decisions.value = decisions.value.filter(record => returned.has(record.id) ||
+          !DecisionAttention.active(record, now.value) || (changedAt.get(record.id) ?? 0) > events);
+        firstPageLoaded.value = true;
+      }
+      // Mirror the server's unpaginated `active` split; expiry-only liveness would move retained rows into the cursor.
+      const past = records.filter(record => !DecisionAttention.retained(record, now.value)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
       hasMore.value = past.length >= 100;
       cursor = past.length ? { at: past[0].createdAt, id: past[0].id } : undefined;
       if (!more && revalidate) await readTranscript(true, new Set(records.map(record => record.id)));
@@ -256,10 +272,12 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
   }, { immediate: true });
   if (transcriptIds) watch([transcriptIds, firstPageLoaded], () => { void readTranscript(); }, { immediate: true });
   ipcRenderer.on('decisions:changed', onChanged);
+  const onHostReload = () => { void refresh() };
+  ipcRenderer.on('decisions:refresh', onHostReload);
   const clock = setInterval(() => { now.value = Date.now() }, 1000);
   const focus = () => { void refresh(); };
   onMounted(() => window.addEventListener('focus', focus));
-  onBeforeUnmount(() => { generation++; refreshRequested = false; clearTimeout(reconnectTimer); clearInterval(clock); clearTimeout(refreshTimer); ipcRenderer.removeListener('decisions:changed', onChanged); window.removeEventListener('focus', focus) });
+  onBeforeUnmount(() => { generation++; refreshRequested = false; clearTimeout(reconnectTimer); clearInterval(clock); clearTimeout(refreshTimer); ipcRenderer.removeListener('decisions:changed', onChanged); ipcRenderer.removeListener('decisions:refresh', onHostReload); window.removeEventListener('focus', focus) });
   return {
     selectedId,
     inlineRecord(id, kind) {
@@ -287,7 +305,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       return drafts.get(record.id)!;
     },
     resolve(record, action, answers) {
-      return run(record, async() => {
+      return run(record, action, async() => {
         const owner = threadId.value; const version = generation; const started = eventVersion;
         const result = await ipcRenderer.invoke('decisions:resolve', { id: record.id, conversationId: record.conversationId, action, ...(answers ? { answers } : {}) });
         if (!result?.settled || result.closed) throw new Error(result?.reason || 'Your answer was not recorded. Please retry.');
@@ -298,7 +316,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       });
     },
     dismiss(record) {
-      return run(record, async() => {
+      return run(record, 'dismiss', async() => {
         const owner = threadId.value; const version = generation; const started = eventVersion;
         const result = await ipcRenderer.invoke('decisions:dismiss', record.id, record.conversationId);
         if (!result?.settled) throw new Error('This request changed. Refresh For You before dismissing it.');

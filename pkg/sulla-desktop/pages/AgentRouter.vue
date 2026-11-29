@@ -44,7 +44,12 @@
       />
 
       <div class="agent-router-content flex flex-col">
-        <AgentHeader v-if="processPerTab && activeTabMode !== 'browser'" class="internal-shell-header" />
+        <AgentHeader
+          v-if="processPerTab && activeTabMode !== 'browser'"
+          class="internal-shell-header"
+          :is-dark="isDark"
+          :toggle-theme="toggleTheme"
+        />
         <NoAiConnectedBanner />
         <!--
           Non-browser routes use keep-alive normally.
@@ -110,7 +115,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch, onMounted, onUnmounted, provide } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { isNavigationFailure, NavigationFailureType, useRoute, useRouter } from 'vue-router';
 
 import AgentHeader from './agent/AgentHeader.vue';
 import StartupOverlay from './agent/StartupOverlay.vue';
@@ -124,6 +129,7 @@ import { ConversationShellPolicy } from './conversations/ConversationShellPolicy
 import { getHumanPresenceTracker } from '@pkg/agent/services/HumanPresenceTracker';
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
 import { isStudioSection, railSubTabFor } from '@pkg/components/routines/studioSections';
+import { useTheme } from '@pkg/composables/useTheme';
 import { TabGroupReveal } from '@pkg/composables/TabGroupReveal';
 import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
@@ -135,9 +141,11 @@ import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinatio
 import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
+import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
+const { isDark, toggleTheme } = useTheme();
 
 const hookPromptLabels:Record<string,string>={on_user_message:'Read your messages',after_model_response:'Read Sulla’s replies',after_tool_call:'See tool results',on_memory_write:'See what Sulla saves to memory',on_workflow_node_start:'See workflow steps start',on_workflow_node_finish:'See workflow steps finish',on_agent_job_start:'See agents start',on_agent_job_finish:'See agents finish',before_tool_call:'Check tool calls before they run',before_model_call:'Check what Sulla sends to the AI model'};
 const permissionPrompt=ref<{event:{extensionId:string;hook:any};name:string;label:string}>();
@@ -151,6 +159,11 @@ async function answerPermission(granted:boolean){const prompt=permissionPrompt.v
 
 const route = useRoute();
 const router = useRouter();
+const ownerChatNavigation = new OwnerChatNavigationHandler(
+  ipcRenderer as unknown as OwnerChatNavigationIpc,
+  restoreChatFromHistory,
+  tabId => router.push(`/Browser/${ tabId }`).then(failure => !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)),
+);
 const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
 const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
 const filesOpenCommandHandler = new FilesOpenCommandHandler({
@@ -792,6 +805,7 @@ const presenceTracker = getHumanPresenceTracker();
 
 
 onMounted(async() => {
+  ownerChatNavigation.start();
   window.addEventListener('sulla:chrome-ready', onChromeReady, { once: true });
   ipcRenderer.on('app:shutting-down' as any, onAppShuttingDown as any);
   ipcRenderer.on('internal-tab-view:crashed' as any, onInternalTabCrashed as any);
@@ -839,6 +853,7 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  ownerChatNavigation.stop();
   window.removeEventListener('sulla:chrome-ready', onChromeReady);
   ipcRenderer.removeListener('app:shutting-down' as any, onAppShuttingDown as any);
   window.removeEventListener('sulla:no-ai-banner', onNoAiBannerChange);

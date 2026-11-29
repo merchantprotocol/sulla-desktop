@@ -148,6 +148,31 @@ describe('DetailedTraceProjection', () => {
     expect(JSON.stringify(messages)).toBe(before);
   });
 
+  it('shows a typed status once as a status row instead of repeating it as a thought', () => {
+    // risk: a single status is rendered twice in Detailed, once as "Status" and again as a paraphrase.
+    const status = {
+      id: asMessageId('status'), kind: 'thinking', createdAt: 2, thoughts: ['Preparing your turn…'],
+      reportingActivity: 'status', startedAt: 2, completed: true,
+    } satisfies Message;
+
+    const rows = new DetailedTraceProjection().projectRows([status], []);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'activity', verb: 'Status', target: 'Preparing your turn…' });
+  });
+
+  it('hides exact zero-duration internal completion lines but keeps substantive thoughts', () => {
+    // risk: empty pre-turn work is presented as a completed Detailed step and obscures real activity.
+    const messages = [
+      { id: asMessageId('zero-step'), kind: 'thinking', createdAt: 1, thoughts: ['Recalling skills done (0.0s)'], startedAt: 1, completed: true },
+      { id: asMessageId('real-step'), kind: 'thinking', createdAt: 2, thoughts: ['Searching the workspace'], startedAt: 2, completed: true },
+    ] satisfies Message[];
+
+    const rows = new DetailedTraceProjection().projectRows(messages, []);
+
+    expect(rows.map(row => row.target)).toEqual(['Searching the workspace']);
+  });
+
   it('keeps complete tool payload behind disclosure while visible labels omit arguments', () => {
     // risk: privacy — arguments and tool output must not leak into the visible activity row.
     const messages = [

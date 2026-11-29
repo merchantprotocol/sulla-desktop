@@ -55,17 +55,10 @@ async dismissJobTask(jobId: string, parentThreadId: string, taskIndex: number): 
   });
   return true;
 }
-/** Keep a job's dead-run watcher until releaseJobWatcher (tab this.runtime.jobs). */
-registerJobWatcher(jobId: string, stop: () => void): void {
-  this.runtime.watchers.get(jobId)?.();
-  this.runtime.watchers.set(jobId, stop);
-}
-releaseJobWatcher(jobId: string): void {
-  this.runtime.watchers.get(jobId)?.();
-  this.runtime.watchers.delete(jobId);
-}
 /** The task-specific abort signal wired into exactly one delegated runner. */
 getTaskAbortSignal(jobId: string, taskIndex: number): AbortSignal | undefined { return this.runtime.abortScopes.get(jobId)?.taskSignal(taskIndex); }
+/** Ensure restart-recovered dispatches can be cancelled by the normal stop service. */
+ensureTaskAbortSignal(jobId: string, taskIndex: number): AbortSignal { return this.runtime.ensureAbortScope(jobId).taskSignal(taskIndex); }
 abortJob(jobId: string, principal: StopPrincipalValue, reason: string): 'stopped' | 'not-found' | 'already-finished' { return this.stops.abortJob(jobId, principal, reason); }
 async stopJobTask(jobId: string, taskIndex: number, principal: StopPrincipalValue, reason: string): Promise<'stopped' | 'not-found' | 'already-finished' | 'forbidden'> { return this.stops.stopTask(jobId, taskIndex, principal, reason); }
 async authorizeJobStop(jobId: string, principal: StopPrincipalValue): Promise<'allowed' | 'not-found' | 'forbidden'> { return this.stops.authorize(jobId, principal); }
@@ -149,19 +142,37 @@ async recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobRes
   this.wrapUp.taskSettled(jobId, taskIndex);
   await this.states.mutateJob(jobId, job => {
     if (!job.tasks[taskIndex]) return job;
-    const task = job.tasks[taskIndex];
-    const responseModels = AgentModelStatusRegistry.responsesFor(task.threadId || result.threadId);
-    job.results[taskIndex] = result;
-    job.tasks[taskIndex] = { ...job.tasks[taskIndex],
-
-      status: job.tasks[taskIndex].status === 'stopped' ? 'stopped' : result.status,
-
-      threadId: result.threadId || job.tasks[taskIndex].threadId,
-      finishedAt: job.tasks[taskIndex].finishedAt ?? this.clock.now().getTime(),
-      completion: result,
-      ...(responseModels?.length ? { responseModels } : {}) };
-    return job;
+    return this.withTaskCompletion(job, taskIndex, result);
   });
+}
+/**
+ * Compare-and-set completion: records `result` only when the task has no
+ * completion yet, inside the per-job mutation queue. True when this call
+ * recorded it, so exactly one of several racing settlers delivers it.
+ */
+async recordTaskCompletionOnce(jobId: string, taskIndex: number, result: AgentJobResult): Promise<boolean> {
+  let recorded = false;
+  await this.states.mutateJob(jobId, job => {
+    if (!job.tasks[taskIndex] || job.tasks[taskIndex].completion) return undefined;
+    recorded = true;
+    return this.withTaskCompletion(job, taskIndex, result);
+  });
+  if (recorded) this.wrapUp.taskSettled(jobId, taskIndex);
+  return recorded;
+}
+private withTaskCompletion(job: AgentJob, taskIndex: number, result: AgentJobResult): AgentJob {
+  const task = job.tasks[taskIndex];
+  const responseModels = AgentModelStatusRegistry.responsesFor(task.threadId || result.threadId);
+  job.results[taskIndex] = result;
+  job.tasks[taskIndex] = { ...task,
+
+    status: task.status === 'stopped' ? 'stopped' : result.status,
+
+    threadId: result.threadId || task.threadId,
+    finishedAt: task.finishedAt ?? this.clock.now().getTime(),
+    completion: result,
+    ...(responseModels?.length ? { responseModels } : {}) };
+  return job;
 }
 /** Acknowledge only the task whose contract actually entered a parent turn. */
 async markTaskCompletionDelivered(jobId: string, taskIndex: number): Promise<void> {

@@ -69,7 +69,8 @@ export class AgentTaskActivityProjector {
       task.returnedAt ?? 0,
       // A tool still running is activity right now (up to the ceiling), so every
       // reader of lastActivityAt (directory "stalled", alerts) sees a busy agent.
-      task.status === 'running' && this.isBusy(tool) ? this.now() : 0,
+      // A blocked task (open blocker, still running a call) gets the same hold.
+      (task.status === 'running' || task.status === 'blocked') && this.isBusy(tool) ? this.now() : 0,
     );
     return { lastActivityAt, state: this.state(job, task, checkin ?? null, lastActivityAt, answeredAt ?? null, tool, openBlockerDecision) };
   }

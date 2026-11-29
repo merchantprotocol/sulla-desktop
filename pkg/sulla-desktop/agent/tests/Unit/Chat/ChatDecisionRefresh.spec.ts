@@ -8,12 +8,18 @@ import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTr
 import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
-const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>() }));
+const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>(), refreshListeners: new Set<(event: unknown) => void>() }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
     invoke: ipc.invoke,
-    on: (channel: string, listener: (event: unknown, record: DecisionRecord) => void) => { if (channel === 'decisions:changed') ipc.listeners.add(listener) },
-    removeListener: (_channel: string, listener: (event: unknown, record: DecisionRecord) => void) => ipc.listeners.delete(listener),
+    on: (channel: string, listener: (event: unknown, record: DecisionRecord) => void) => {
+      if (channel === 'decisions:changed') ipc.listeners.add(listener);
+      if (channel === 'decisions:refresh') ipc.refreshListeners.add(listener as (event: unknown) => void);
+    },
+    removeListener: (channel: string, listener: (event: unknown, record: DecisionRecord) => void) => {
+      if (channel === 'decisions:changed') ipc.listeners.delete(listener);
+      if (channel === 'decisions:refresh') ipc.refreshListeners.delete(listener as (event: unknown) => void);
+    },
   },
 }));
 
@@ -31,9 +37,94 @@ describe('ChatDecisions invalidation', () => {
     wrapper?.unmount();
     wrapper = undefined;
     ipc.listeners.clear();
+    ipc.refreshListeners.clear();
     ipc.invoke.mockReset();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('clears settled decisions that roll out of the first history page after host reload, then lights only a new question', async() => {
+    // risk: status accuracy — answered questions or finalized approvals must not leave a tab marked Needs you after reload.
+    const expiresAt = Date.now() + 60_000;
+    const question = (id: string): DecisionRecord => ({
+      id, conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose a direction', createdAt: 100, expiresAt, questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    });
+    const approval: DecisionRecord = {
+      id: 'root-approval', conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'pending',
+      title: 'Approve this action', createdAt: 101, expiresAt,
+    };
+    const humanQuestion = question('human-question');
+    const agentQuestion = question('agent-question');
+    let durableRecords: DecisionRecord[] = [humanQuestion, agentQuestion, approval];
+    ipc.invoke.mockImplementation((channel: string) => channel === 'decisions:conversation' ? Promise.resolve(durableRecords) : Promise.resolve(undefined));
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    const mountStore = () => mount(defineComponent({
+      setup() { store = ChatDecisions.provide(ref<string | undefined>('root-thread')); return () => h('div') },
+    }));
+
+    wrapper = mountStore();
+    await flushPromises();
+    expect(store.openCount.value).toBe(3);
+
+    // Once settled, older decisions can fall beyond the backend's 100-record
+    // past-page limit; the authoritative first page then omits them entirely.
+    durableRecords = Array.from({ length: 100 }, (_, index) => ({
+      id: `newer-history-${index}`, conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'approved',
+      title: 'A newer completed action', createdAt: 1_000 + index, expiresAt,
+    } as DecisionRecord));
+    // A fresh shell asks the isolated store to re-read durable state. A merge-only refresh wrongly retains the old open records.
+    for (const listener of ipc.refreshListeners) listener({});
+    await flushPromises();
+    expect(store.openCount.value).toBe(0);
+
+    wrapper.unmount();
+    wrapper = mountStore();
+    await flushPromises();
+    expect(store.openCount.value).toBe(0);
+
+    const nextQuestion = question('new-question');
+    for (const listener of ipc.listeners) listener({}, nextQuestion);
+    expect(store.openCount.value).toBe(1);
+  });
+
+  it('derives tab attention from decision events for human answers, agent answers, and finalized approvals', async() => {
+    // risk: status accuracy — each settlement source must clear its own attention marker immediately.
+    const expiresAt = Date.now() + 60_000;
+    const question = (id: string): DecisionRecord => ({
+      id, conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose a direction', createdAt: 100, expiresAt, questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    });
+    const humanQuestion = question('human-question');
+    const agentQuestion = question('agent-question');
+    const approval: DecisionRecord = {
+      id: 'root-approval', conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'pending',
+      title: 'Approve this action', createdAt: 101, expiresAt,
+    };
+    let durableRecords: DecisionRecord[] = [humanQuestion, agentQuestion, approval];
+    ipc.invoke.mockImplementation((channel: string) => channel === 'decisions:conversation'
+      ? Promise.resolve(durableRecords) : Promise.resolve({ settled: true }));
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() { store = ChatDecisions.provide(ref<string | undefined>('root-thread')); return () => h('div') },
+    }));
+    await flushPromises();
+    expect(store.openCount.value).toBe(3);
+
+    const humanAnswered = { ...humanQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'human' } } as DecisionRecord;
+    durableRecords = durableRecords.map(record => record.id === humanAnswered.id ? humanAnswered : record);
+    for (const listener of ipc.listeners) listener({}, humanAnswered);
+    expect(store.openCount.value).toBe(2);
+
+    const agentAnswered = { ...agentQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'agent', threadId: 'root-thread', agentId: 'product-owner' } } as DecisionRecord;
+    durableRecords = durableRecords.map(record => record.id === agentAnswered.id ? agentAnswered : record);
+    for (const listener of ipc.listeners) listener({}, agentAnswered);
+    expect(store.openCount.value).toBe(1);
+
+    const finalized = { ...approval, status: 'approved' } as DecisionRecord;
+    durableRecords = durableRecords.map(record => record.id === finalized.id ? finalized : record);
+    for (const listener of ipc.listeners) listener({}, finalized);
+    expect(store.openCount.value).toBe(0);
   });
 
   it('re-reads after a descendant decision changes while the list read is in flight', async() => {
@@ -76,6 +167,36 @@ describe('ChatDecisions invalidation', () => {
     expect(store!.decisions.value).toEqual([child]);
     expect(wrapper!.find(`[data-decision-id="${child.id}"]`).exists()).toBe(true);
     expect(wrapper!.text()).toContain('Approve the new migration?');
+  });
+
+  it('lets the chat submit an unanswered expired question through the late-answer route', async() => {
+    // risk: answerability — the submit guard must not block a question the main process can queue as a late answer.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const expiredQuestion: DecisionRecord = {
+      id: 'expired-chat-question', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Pick a path?', createdAt: 1, expiresAt: 9_999,
+      questions: [{ question: 'Pick a path?', options: [{ label: 'A' }] }],
+    };
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([expiredQuestion]);
+      if (channel === 'decisions:resolve') return Promise.resolve({ settled: true, late: true });
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    await expect(store.resolve(expiredQuestion, 'answered', [{ question: 'Pick a path?', selected: ['A'] }])).resolves.toBeUndefined();
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
+      id: expiredQuestion.id, conversationId: expiredQuestion.conversationId, action: 'answered',
+      answers: [{ question: 'Pick a path?', selected: ['A'] }],
+    });
   });
 
   it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {
@@ -184,5 +305,109 @@ describe('ChatDecisions invalidation', () => {
     expect(ipc.invoke.mock.calls.filter(([channel]) => channel === 'decisions:resolve')).toEqual([
       ['decisions:resolve', { id: approval.id, conversationId: approval.conversationId, action: 'approved' }],
     ]);
+  });
+
+  it('pages history with the server active split, keeping an old expired attention-active question out of the cursor', async() => {
+    // risk: data accuracy — the server returns retained questions unpaginated; counting one as past moves the cursor and hasMore off the server's split.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000_000);
+    const oldQuestion = { id: 'weeks-old-question', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Old open question', createdAt: 1, expiresAt: 2 } as DecisionRecord;
+    const past = (count: number) => Array.from({ length: count }, (_, index) => ({
+      id: `past-${1_000 + index}`, conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'approved',
+      title: `Past ${index}`, createdAt: 1_000 + index, expiresAt: 5_000,
+    }) as DecisionRecord);
+    let page: DecisionRecord[] = [oldQuestion, ...past(100)];
+    const cursors: unknown[] = [];
+    ipc.invoke.mockImplementation((channel: string, _owner: string, before?: unknown) => {
+      if (channel === 'decisions:conversation') { cursors.push(before); return Promise.resolve(page) }
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+    expect(store.hasMore.value).toBe(true);
+    page = [];
+    await store.loadMore();
+    expect(cursors[1]).toEqual({ at: 1_000, id: 'past-1000' });
+
+    // 99 past rows plus the retained question is a short page: no more history exists on the server.
+    page = [oldQuestion, ...past(99)];
+    await store.refresh();
+    await flushPromises();
+    expect(store.hasMore.value).toBe(false);
+  });
+
+  it('dismisses an expired question that still accepts a late answer, and refuses to defer it', async() => {
+    // risk: answerability — the late-answer card tells the human to dismiss it; deferring an expired request is refused by the main process.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const expiredQuestion: DecisionRecord = {
+      id: 'expired-dismissable', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Pick a path?', createdAt: 1, expiresAt: 9_999,
+      questions: [{ question: 'Pick a path?', options: [{ label: 'A' }] }],
+    };
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([expiredQuestion]);
+      if (channel === 'decisions:dismiss') return Promise.resolve({ settled: true });
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    await expect(store.resolve(expiredQuestion, 'deferred')).rejects.toThrow('no longer available');
+    expect(ipc.invoke.mock.calls.some(([channel]) => channel === 'decisions:resolve')).toBe(false);
+
+    await expect(store.dismiss(expiredQuestion)).resolves.toBeUndefined();
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:dismiss', expiredQuestion.id, expiredQuestion.conversationId);
+  });
+
+  it('shows a late-answerable question in For You outside the Active count with a working Dismiss', async() => {
+    // risk: answerability — a question the main process keeps active forever must stay reachable to answer or clear.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const expiredQuestion: DecisionRecord = {
+      id: 'late-question', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Pick a late path?', createdAt: 1, expiresAt: 9_999,
+      questions: [{ question: 'Pick a late path?', options: [{ label: 'A' }] }],
+    };
+    const liveApproval: DecisionRecord = {
+      id: 'live-approval', conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'pending',
+      title: 'Run the tool?', createdAt: 2, expiresAt: 60_000,
+    };
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([expiredQuestion, liveApproval]);
+      if (channel === 'decisions:dismiss') return Promise.resolve({ settled: true });
+      return Promise.resolve(undefined);
+    });
+    wrapper = mount(defineComponent({
+      setup() {
+        ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h(ForYouPanel);
+      },
+    }), { global: { provide: {
+      [ChatControllerKey as symbol]: { thread: ref({ id: 'root-ui-thread' }), messages: ref([]) } as any,
+      'chat:activity-context': { backendThreadId: ref('root-thread') },
+    } } });
+    await flushPromises();
+
+    expect(wrapper.find('[data-group="active"]').text()).toContain('1');
+    expect(wrapper.find('[data-group="late"]').exists()).toBe(true);
+    const card = wrapper.find('[data-decision-id="late-question"].fy-request');
+    expect(card.exists()).toBe(true);
+    await card.find('.fy-dismiss').trigger('click');
+    await flushPromises();
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:dismiss', 'late-question', 'root-thread');
   });
 });

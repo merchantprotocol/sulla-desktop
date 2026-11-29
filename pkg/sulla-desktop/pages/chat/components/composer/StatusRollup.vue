@@ -8,18 +8,22 @@
 <template>
   <div
     ref="rootElement"
-    v-if="displayItem || trailItems.length || (pinned && historyItems.length)"
+    v-if="isRunActive && (displayItem || trailItems.length || (pinned && historyItems.length))"
     class="status-rollup"
     :class="{ 'is-pinned': pinned, 'is-reduced-motion': reducedMotion, 'is-document-hidden': !documentVisible }"
     @mouseenter="hovered = true"
     @mouseleave="hovered = false"
   >
-    <TransitionGroup v-if="trailItems.length" name="rollup-trail" tag="div" class="status-rollup__trail" aria-hidden="true">
+    <div
+      v-if="trailItems.length"
+      class="status-rollup__trail"
+      aria-hidden="true"
+    >
       <div
         v-for="(item, index) in trailItems"
         :key="item.key"
         class="status-rollup__trail-item"
-        :class="index === 0 ? 'is-older' : 'is-newer'" :style="{ '--rollup-exit-stagger': `${ Math.max(0, trailItems.length - index - 1) * 24 }ms`, '--rollup-exit-drift': `${ index % 2 ? 3 : -3 }px` }"
+        :class="index === 0 ? 'is-older' : 'is-newer'"
       >
         <span class="status-rollup__dot" :data-role="item.role" />
         <span class="status-rollup__who">{{ item.agentName }}</span>
@@ -27,7 +31,7 @@
         <span class="status-rollup__separator">·</span>
         <span class="status-rollup__text">{{ item.text }}</span>
       </div>
-    </TransitionGroup>
+    </div>
 
     <button
       v-if="displayItem"
@@ -95,6 +99,10 @@ import { ToolStepClock } from '../transcript/ToolStepClock';
 const props = defineProps<{
   /** Active chat-thread identifier; records for any other thread are ignored. */
   threadId: string;
+  /** Hides and clears transient activity when this chat's turn is not running. */
+  active: boolean;
+  /** Distinguishes a fresh turn when a stop and restart are batched between renders. */
+  runEpoch: number;
   /** Check-ins already scoped by the presenter to this root and its descendants. */
   checkIns: readonly StatusRollupItem[];
   /** Current root-agent status shown when no queued check-in is visible. */
@@ -112,6 +120,7 @@ const queue = new StatusRollupQueue();
 const activityContext = inject<{ toolStepClock?: ToolStepClock } | undefined>('chat:activity-context', undefined);
 const toolStepClock = activityContext ? (activityContext.toolStepClock ??= new ToolStepClock()) : new ToolStepClock();
 const rootElement = ref<HTMLElement | null>(null);
+const runEnded = ref(false);
 const currentItem = ref<StatusRollupItem | null>(null);
 const activeToolStep = ref<StatusRollupItem | null>(null);
 const toolStepNow = ref(toolStepClock.nowMs);
@@ -125,23 +134,31 @@ const mounted = ref(false);
 const typedText = ref('');
 const dotPopping = ref(false);
 let activeThreadId = '';
+let lastActive = props.active;
+let activeRunEpoch = props.runEpoch;
 let timer: number | undefined;
 let typingTimer: number | undefined;
 let dotTimer: number | undefined;
 let motionQuery: MediaQueryList | undefined;
 
 const isPaused = computed(() => hovered.value || pinned.value || !documentVisible.value);
-const fallbackItem = computed(() => props.rootFallback
+const isRunActive = computed(() => props.active && !runEnded.value);
+const fallbackItem = computed(() => isRunActive.value && props.rootFallback
   ? queue.present({ ...props.rootFallback, role: 'root' }, props.threadId, Date.now())
   : null);
-const urgentCheckIn = computed(() => props.checkIns.slice().reverse().find(item =>
-  item.urgency === 'needs-you' || item.urgency === 'failed') ?? null);
-const displaySelection = computed(() => toolStepClock.selectDisplayItem(
-  props.threadId,
-  urgentCheckIn.value ?? currentItem.value ?? queue.current,
-  fallbackItem.value,
-  activeToolStep.value,
-));
+const urgentCheckIn = computed(() => {
+  if (!isRunActive.value) return null;
+  return props.checkIns.slice().reverse().find(item =>
+    item.urgency === 'needs-you' || item.urgency === 'failed') ?? null;
+});
+const displaySelection = computed(() => isRunActive.value
+  ? toolStepClock.selectDisplayItem(
+    props.threadId,
+    urgentCheckIn.value ?? currentItem.value ?? queue.current,
+    fallbackItem.value,
+    activeToolStep.value,
+  )
+  : { item: null, toolStep: false, urgent: false });
 const displayItem = computed(() => {
   const selection = displaySelection.value;
   if (!selection.item || !selection.toolStep) return selection.item;
@@ -211,6 +228,11 @@ const showItem = (item: StatusRollupItem | null, fromQueue = false, animateText 
 };
 
 const refresh = (): void => {
+  if (!isRunActive.value) {
+    queue.endRun();
+    clearVisualState();
+    return;
+  }
   const now = Date.now();
   const shownItems = queue.pumpDue(now, isPaused.value);
   const animateText = queue.shouldAnimateTypewriter(shownItems.length);
@@ -219,19 +241,54 @@ const refresh = (): void => {
   historyItems.value = queue.history;
 };
 
+const clearVisualState = (): void => {
+  if (typingTimer !== undefined && typeof window !== 'undefined') window.clearTimeout(typingTimer);
+  if (dotTimer !== undefined && typeof window !== 'undefined') window.clearTimeout(dotTimer);
+  typingTimer = undefined;
+  dotTimer = undefined;
+  currentItem.value = null;
+  activeToolStep.value = null;
+  trailItems.value = [];
+  historyItems.value = [];
+  typedText.value = '';
+  dotPopping.value = false;
+  pinned.value = false;
+  hovered.value = false;
+};
+
+const clearRun = (): void => {
+  runEnded.value = true;
+  emit('consumed');
+  queue.endRun();
+  toolStepClock.reset();
+  clearVisualState();
+};
+
 const syncInput = (): void => {
   const now = Date.now();
   const threadChanged = activeThreadId !== props.threadId;
   if (threadChanged) {
     activeThreadId = props.threadId;
     toolStepClock.reset();
-    activeToolStep.value = null;
     queue.reset(activeThreadId);
-    showItem(null);
-    trailItems.value = [];
-    historyItems.value = [];
-    pinned.value = false;
-    hovered.value = false;
+    clearVisualState();
+  }
+
+  if (props.active && (!lastActive || props.runEpoch !== activeRunEpoch)) {
+    lastActive = true;
+    activeRunEpoch = props.runEpoch;
+    runEnded.value = false;
+    queue.reset(props.threadId);
+    clearVisualState();
+  }
+
+  if (!isRunActive.value) {
+    if (!props.active) lastActive = false;
+    if (props.checkIns.length) emit('consumed');
+    queue.endRun();
+    toolStepClock.reset();
+    clearVisualState();
+    return;
   }
 
   toolStepClock.observe([...props.checkIns, ...(props.rootFallback ? [props.rootFallback] : [])]);
@@ -286,12 +343,11 @@ const syncReducedMotion = (event?: MediaQueryListEvent): void => {
 const onChatRunEnded = (event: Event): void => {
   const detail = (event as CustomEvent<{ threadId?: string }>).detail;
   if (detail?.threadId !== props.threadId) return;
-  toolStepClock.endRootRun(props.threadId);
-  activeToolStep.value = toolStepClock.currentStep(props.threadId);
+  clearRun();
 };
 
 watch(
-  () => [props.threadId, props.checkIns, props.rootFallback] as const,
+  () => [props.threadId, props.checkIns, props.rootFallback, props.active, props.runEpoch] as const,
   syncInput,
   { deep: true, immediate: true },
 );
@@ -551,19 +607,6 @@ onBeforeUnmount(() => {
 .status-rollup__history-text { flex: 1; min-width: 0; overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .status-rollup__history time { flex: none; padding-left: 4px; color: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 
-.rollup-trail-move {
-  transition: transform 420ms cubic-bezier(.22, 1, .36, 1), opacity 700ms cubic-bezier(.22, 1, .36, 1);
-}
-
-.rollup-trail-enter-active,
-.rollup-trail-leave-active {
-  transition: transform 420ms cubic-bezier(.22, 1, .36, 1), opacity 700ms cubic-bezier(.22, 1, .36, 1);
-}
-
-.rollup-trail-enter-from { opacity: 0; transform: translateY(22px); }
-.rollup-trail-leave-to { opacity: 0; transform: translateY(-22px) translateX(var(--rollup-exit-drift, 0px)); }
-.rollup-trail-leave-active { position: absolute; left: 0; right: 0; transition-delay: var(--rollup-exit-stagger, 0ms), 0ms; }
-
 .rollup-history-enter-active,
 .rollup-history-leave-active {
   transition: opacity 160ms ease, transform 160ms ease;
@@ -575,37 +618,24 @@ onBeforeUnmount(() => {
   transform: translateY(5px);
 }
 
-.is-document-hidden .rollup-trail-move,
-.is-document-hidden .rollup-trail-enter-active,
-.is-document-hidden .rollup-trail-leave-active,
 .is-document-hidden .rollup-history-enter-active,
 .is-document-hidden .rollup-history-leave-active {
   transition: none;
 }
 
-.is-reduced-motion .rollup-trail-move,
-.is-reduced-motion .rollup-trail-enter-active,
-.is-reduced-motion .rollup-trail-leave-active,
 .is-reduced-motion .rollup-history-enter-active,
 .is-reduced-motion .rollup-history-leave-active {
   transition: opacity 160ms ease;
 }
 
-.is-reduced-motion .rollup-trail-enter-from,
-.is-reduced-motion .rollup-trail-leave-to,
 .is-reduced-motion .rollup-history-enter-from,
 .is-reduced-motion .rollup-history-leave-to {
   transform: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rollup-trail-move,
-  .rollup-trail-enter-active,
-  .rollup-trail-leave-active,
   .rollup-history-enter-active,
   .rollup-history-leave-active { transition: opacity 160ms ease; }
-  .rollup-trail-enter-from,
-  .rollup-trail-leave-to,
   .rollup-history-enter-from,
   .rollup-history-leave-to { transform: none; }
 }

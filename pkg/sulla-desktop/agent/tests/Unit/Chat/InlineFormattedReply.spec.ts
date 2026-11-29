@@ -132,6 +132,32 @@ describe('formatted replies stay in the chat transcript', () => {
   });
 
   it.each([
+    {
+      name: 'markdown table', isolated: false,
+      content: '| Date | Description |\n| --- | --- |\n| Nov 4–11 | A thoughtful description that should remain free to wrap. |',
+    },
+    {
+      name: 'isolated HTML table', isolated: true,
+      content: '<html><body><table><tbody><tr><td>Nov 4–11</td><td>A thoughtful description that should remain free to wrap.</td></tr></tbody></table></body></html>',
+    },
+  ])('marks short values but leaves long sentences wrappable in a $name', async({ content, isolated }) => {
+    // risk: dates/counts split across lines in reply tables, or long descriptions lose their natural wrapping.
+    const chat = new SyntheticChat();
+    const transcript = chat.mount();
+    chat.send('assistant_message', { kind: 'text', content });
+    await nextTick();
+
+    const shadow = transcript.element.querySelector('.iso-host')?.shadowRoot ?? null;
+    expect(Boolean(shadow)).toBe(isolated);
+    const rendered = shadow ?? transcript.element;
+    const [shortCell, sentenceCell] = rendered.querySelectorAll('td');
+
+    expect(shortCell?.textContent?.trim()).toBe('Nov 4–11');
+    expect(shortCell?.classList.contains('short-value-cell')).toBe(true);
+    expect(sentenceCell?.classList.contains('short-value-cell')).toBe(false);
+  });
+
+  it.each([
     { title: 'wrapper with literal HTML', literal: '<html>…</html>', wrap: doneWrapped, wrapped: true },
     { title: 'wrapper with no HTML tag', literal: 'sample text', wrap: doneWrapped, wrapped: true },
     { title: 'literal HTML with no wrapper', literal: '<html>…</html>', wrap: (answer: string) => answer + '\n\n' + citations, wrapped: false },

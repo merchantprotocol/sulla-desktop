@@ -75,6 +75,6 @@ const label = computed(() => waitingLabel(now.value - props.since));
   border: 1px solid var(--border-strong, var(--text-secondary));
   background: transparent; color: var(--text-primary);
 }
-.waiting-btn.primary { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--bg-primary, #0b1320); }
+.waiting-btn.primary { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--bg-primary); }
 .waiting-btn:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
 </style>
