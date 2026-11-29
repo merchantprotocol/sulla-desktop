@@ -64,10 +64,17 @@ export class TranscriptReporting {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       for (const entry of this.project(message, level, needsHumanDecision)) {
-        if (entry.essential || rank[entry.level] <= rank[level]) entries.push(entry);
+        if (this.isVisibleAtLevel(entry, level)) entries.push(entry);
       }
     }
     return entries;
+  }
+
+  private isVisibleAtLevel(entry: TranscriptEntry, level: ReportingLevel): boolean {
+    // A live stream is mid-turn text, not a final answer. Its `essential`
+    // classification must not bypass the Brief mode filter.
+    if (level === 'fatal' && entry.kind === 'card' && entry.message.kind === 'streaming') return false;
+    return !!entry.essential || rank[entry.level] <= rank[level];
   }
 
   /** Stable Standard projection shared by Standard and Detailed; Brief remains filtered. */
