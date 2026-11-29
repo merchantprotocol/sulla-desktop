@@ -77,7 +77,108 @@
         <svg v-else class="decision-route-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 3 4.3v3.6c0 2.7 2 4.8 5 5.6 3-.8 5-2.9 5-5.6V4.3z" /><path d="M8 6v2.5M8 10.4v.1" /></svg>
         <div class="decision-route-main"><b>{{ item.record.title }}</b><small>from <code>{{ item.record.requestedBy?.agentId || item.presentation.requesterLabel }}</code><template v-if="item.presentation.answerSummary"> · {{ item.presentation.answerSummary }}</template></small></div>
         <DecisionHolderLine class="decision-route-holder" :presentation="item.presentation" compact />
-        <button type="button" class="decision-route-action" :class="{ 'decision-primary': item.presentation.turn === 'yours' }" @click="openConversation(item.record)">{{ routeButton(item.record, item.presentation.turn) }}</button>
+        <button
+          type="button"
+          class="decision-route-action"
+          :class="{ 'decision-primary': item.presentation.turn === 'yours' }"
+          :aria-expanded="item.presentation.turn !== 'settled' && answerPanel.isOpen(item.record)"
+          :aria-controls="item.presentation.turn === 'settled' ? undefined : `decision-panel-${item.record.id}`"
+          @click="item.presentation.turn === 'settled' ? openConversation(item.record) : answerPanel.toggle(item.record)"
+        >
+          {{ routeButton(item.record, item.presentation.turn) }}
+        </button>
+        <div
+          v-if="answerPanel.isOpen(item.record)"
+          :id="`decision-panel-${item.record.id}`"
+          class="decision-route-panel"
+          :data-decision-panel="item.record.id"
+        >
+          <header class="decision-route-panel-heading">
+            <h3>{{ answerPanel.canAnswer(item.record) ? 'Respond to request' : 'Decision details' }}</h3>
+            <button type="button" @click="answerPanel.toggle(item.record)">Close</button>
+          </header>
+          <p v-if="answerPanel.errorFor(item.record)" class="decision-route-error" role="alert">{{ answerPanel.errorFor(item.record) }}</p>
+          <p v-if="answerPanel.confirmationFor(item.record)" role="status">{{ answerPanel.confirmationFor(item.record) }}</p>
+          <template v-if="answerPanel.canAnswer(item.record)">
+            <template v-if="item.record.kind === 'approval'">
+              <p>Review the original tool call before approving. Approval resumes only that waiting call.</p>
+              <p v-if="item.record.approvalPresentation?.reason">{{ item.record.approvalPresentation.reason }}</p>
+              <pre v-if="item.record.approvalPresentation?.command">{{ item.record.approvalPresentation.command }}</pre>
+            </template>
+            <fieldset v-for="(question, index) in item.record.questions || []" :key="index">
+              <legend>{{ question.header || question.question }}</legend>
+              <label v-for="option in question.options" :key="option.label" class="option">
+                <input
+                  :type="question.multiSelect ? 'checkbox' : 'radio'"
+                  :name="`${item.record.id}-${index}`"
+                  :checked="answerPanel.selected(item.record, index).includes(option.label)"
+                  :disabled="answerPanel.isBusy"
+                  @change="answerPanel.select(item.record, index, option.label, !!question.multiSelect)"
+                >
+                {{ option.label }} <small>{{ option.description }}</small>
+              </label>
+              <textarea
+                :value="answerPanel.note(item.record, index)"
+                aria-label="Your own answer"
+                placeholder="Your own answer"
+                :disabled="answerPanel.isBusy"
+                @input="answerPanel.setNote(item.record, index, ($event.target as HTMLTextAreaElement).value)"
+              />
+            </fieldset>
+            <div class="actions">
+              <button
+                v-if="item.record.kind === 'approval'"
+                type="button"
+                :disabled="answerPanel.isBusy"
+                class="decision-primary"
+                @click="answerPanel.submit(item.record, 'approved')"
+              >
+                Approve
+              </button>
+              <button
+                v-if="item.record.kind === 'approval'"
+                type="button"
+                :disabled="answerPanel.isBusy"
+                @click="answerPanel.submit(item.record, 'denied')"
+              >
+                Deny
+              </button>
+              <button
+                v-if="item.record.kind === 'question'"
+                type="button"
+                :disabled="answerPanel.isBusy"
+                class="decision-primary"
+                @click="answerPanel.submit(item.record, 'answered')"
+              >
+                Send answer
+              </button>
+              <button
+                type="button"
+                :disabled="answerPanel.isBusy"
+                @click="answerPanel.submit(item.record, 'deferred')"
+              >
+                Defer
+              </button>
+            </div>
+            <small>Expires {{ new Date(item.record.expiresAt).toLocaleTimeString() }}. Deferring keeps the request waiting until then.</small>
+          </template>
+          <template v-else>
+            <p><strong>Outcome:</strong> {{ item.record.status }}</p>
+            <template v-if="item.record.kind === 'approval'">
+              <p v-if="item.record.approvalPresentation?.reason">{{ item.record.approvalPresentation.reason }}</p>
+              <pre v-if="item.record.approvalPresentation?.command">{{ item.record.approvalPresentation.command }}</pre>
+            </template>
+            <section v-if="item.record.kind === 'question' && item.record.questions?.length" class="decision-route-answer">
+              <div v-for="(question, index) in item.record.questions" :key="index">
+                <h4>{{ question.header || question.question }}</h4>
+                <pre v-if="question.command">{{ question.command }}</pre>
+                <p><strong>Answer:</strong> {{ answerPanel.recordedAnswer(item.record, question, index) }}</p>
+              </div>
+            </section>
+            <p v-else-if="item.record.kind === 'question'">No question details were recorded.</p>
+          </template>
+          <a href="#" class="decision-route-chat" :aria-label="`Open chat for ${item.record.title}`" @click.prevent="openConversation(item.record)">Open chat</a>
+        </div>
       </li>
       </ul>
       </section>
@@ -90,6 +191,8 @@
       >
         <header><h2>{{ item.title }}</h2><span>{{ item.status }}</span></header>
         <p>Conversation {{ item.conversationId }} · {{ new Date(item.createdAt).toLocaleString() }}</p>
+        <p v-if="answerPanel.errorFor(item)" role="alert">{{ answerPanel.errorFor(item) }}</p>
+        <p v-if="answerPanel.confirmationFor(item)" role="status">{{ answerPanel.confirmationFor(item) }}</p>
         <p v-if="item.kind === 'approval'">
           Review the original tool call before approving. Approval resumes only that waiting call.
         </p>
@@ -107,49 +210,51 @@
               <input
                 :type="question.multiSelect ? 'checkbox' : 'radio'"
                 :name="`${item.id}-${index}`"
-                :checked="selected(item.id, index).includes(option.label)"
-                @change="select(item.id, index, option.label, !!question.multiSelect)"
+                :checked="answerPanel.selected(item, index).includes(option.label)"
+                :disabled="answerPanel.isBusy"
+                @change="answerPanel.select(item, index, option.label, !!question.multiSelect)"
               >
               {{ option.label }} <small>{{ option.description }}</small>
             </label>
-            <input
-              :value="other[item.id + ':' + index] || ''"
+            <textarea
+              :value="answerPanel.note(item, index)"
               aria-label="Your own answer"
               placeholder="Your own answer"
-              @input="other[item.id + ':' + index] = ($event.target as HTMLInputElement).value"
-            >
+              :disabled="answerPanel.isBusy"
+              @input="answerPanel.setNote(item, index, ($event.target as HTMLTextAreaElement).value)"
+            />
           </fieldset>
           <div class="actions">
             <button
               v-if="item.kind === 'approval'"
               type="button"
-              :disabled="!!busy"
+              :disabled="answerPanel.isBusy"
               class="decision-primary"
-              @click="answer(item, 'approved')"
+              @click="answerPanel.submit(item, 'approved')"
             >
               Approve
             </button>
             <button
               v-if="item.kind === 'approval'"
               type="button"
-              :disabled="!!busy"
-              @click="answer(item, 'denied')"
+              :disabled="answerPanel.isBusy"
+              @click="answerPanel.submit(item, 'denied')"
             >
               Deny
             </button>
             <button
               v-if="item.kind === 'question'"
               type="button"
-              :disabled="!!busy"
+              :disabled="answerPanel.isBusy"
               class="decision-primary"
-              @click="answer(item, 'answered')"
+              @click="answerPanel.submit(item, 'answered')"
             >
               Send answer
             </button>
             <button
               type="button"
-              :disabled="!!busy"
-              @click="answer(item, 'deferred')"
+              :disabled="answerPanel.isBusy"
+              @click="answerPanel.submit(item, 'deferred')"
             >
               Defer
             </button>
@@ -168,17 +273,21 @@
 </template>
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { useRouter } from 'vue-router';
 
 import { useDecisions } from '@pkg/composables/useDecisions';
-import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { DecisionConversationTargetResolver } from '@pkg/pages/chat/decisions/DecisionConversationTargetResolver';
+import { OwnerChatNavigationClient } from '@pkg/pages/chat/decisions/OwnerChatNavigationClient';
+import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 import { useDecisionRoutePresenter } from '@pkg/pages/chat/decisions/useDecisionRoutePresenter';
 import DecisionHolderLine from '@pkg/pages/chat/components/tool/DecisionHolderLine.vue';
-import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { DecisionRouteTurn } from '@pkg/pages/chat/decisions/DecisionRoutePresenter';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 const { records, pending, error, refresh } = useDecisions();
+const answerPanel = new DecideAnswerPanelController(
+  { invoke: (channel, response) => ipcRenderer.invoke(channel, response) },
+  refresh,
+);
 const routePresenter = useDecisionRoutePresenter({ now: () => Date.now() });
 const conversationTarget = new DecisionConversationTargetResolver();
 const routeGroups = computed(() => routePresenter.group(records.value));
@@ -191,23 +300,16 @@ const routeSections = computed(() => [
 ].filter(group => group.items.length));
 const legacyRecords = computed(() => records.value.filter(record => !record.route));
 const legacyPendingCount = computed(() => pending.value.filter(record => !record.route).length);
-const router = useRouter();
 const settings = ref(false);
 const search = ref('');
 const busy = ref('');
 const actionError = ref('');
 interface Policy { name: string; category: string; description: string; required: boolean }
 const policies = ref<Policy[]>([]);
-const choices = ref<Record<string, string[]>>({});
-const other = ref<Record<string, string>>({});
 const filtered = computed(() => policies.value.filter(p => `${ p.category } ${ p.name } ${ p.description }`.toLowerCase().includes(search.value.toLowerCase())));
 const categories = computed(() => [...new Set(filtered.value.map(p => p.category))].sort());
-function selected(id: string, index: number) { return choices.value[id + ':' + index] || [] }
-function select(id: string, index: number, label: string, multiple: boolean) {
-  const previous = selected(id, index);
-  choices.value[id + ':' + index] = multiple ? (previous.includes(label) ? previous.filter(v => v !== label) : [...previous, label]) : [label];
-}
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+const ownerChatNavigation = new OwnerChatNavigationClient((channel, request) => ipcRenderer.invoke(channel, request));
 async function openSettings() {
   try { policies.value = await ipcRenderer.invoke('decisions:policies'); settings.value = true; actionError.value = '' } catch (e) { actionError.value = `Could not load approval settings: ${ reason(e) }` }
 }
@@ -215,28 +317,14 @@ async function setPolicy(policy: Policy, required: boolean) {
   busy.value = policy.name;
   try { await ipcRenderer.invoke('decisions:set-policy', policy.name, required); policy.required = required; actionError.value = '' } catch (e) { actionError.value = `Policy was not saved: ${ reason(e) }` } finally { busy.value = '' }
 }
-function openConversation(item: DecisionRecord) {
+async function openConversation(item: DecisionRecord) {
   const rootConversationId = conversationTarget.resolve(item);
-  const tab = restoreChatFromHistory({ id: rootConversationId, thread_id: rootConversationId, type: 'graph', title: item.title });
-  router.push(`/Browser/${ tab.id }`).catch(() => { actionError.value = 'Could not open the original conversation.' });
-}
-async function answer(item: DecisionRecord, action: DecisionResponse['action']) {
-  busy.value = item.id;
-  try {
-    const result = await ipcRenderer.invoke('decisions:resolve', {
-      id:             item.id,
-      conversationId: item.conversationId,
-      action,
-      answers:        item.questions?.map((q, i) => ({
-        question: q.question,
-        selected: other.value[item.id + ':' + i]?.trim() ? [other.value[item.id + ':' + i].trim()] : selected(item.id, i),
-      })),
-    });
-    if (!result.settled) throw new Error(result.reason || 'Request was not accepted.');
-    actionError.value = '';
-    await refresh();
-    if (action !== 'deferred') openConversation(item);
-  } catch (e) { actionError.value = reason(e) || 'Decision was not accepted.' } finally { busy.value = '' }
+  const result = await ownerChatNavigation.open(rootConversationId, item.title);
+  actionError.value = result.ok ? '' : result.reason === 'missing'
+    ? 'Could not open the original conversation: it is missing from chat history.'
+    : result.reason === 'archived'
+      ? 'Could not open the original conversation: it has been archived.'
+      : 'Could not open the original conversation.';
 }
 function routeButton(record: DecisionRecord, turn: DecisionRouteTurn): string {
   if (turn === 'settled') return 'View';
@@ -355,6 +443,16 @@ small { display: block; margin: 5px 0; } fieldset { margin: 14px 0; padding: 12p
 .decision-route-main code { font: 11.5px var(--font-mono); }
 .decision-route-row .decision-route-action { justify-self: end; height: 28px; padding: 0 12px; margin: 0; border: 1px solid var(--border-default); border-radius: 8px; color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; }
 .decision-route-row .decision-route-action.decision-primary { border-color: var(--accent); background: var(--accent); color: var(--text-on-accent); }
+.decision-route-panel { grid-column: 1 / -1; min-width: 0; padding: 16px 18px; margin: 4px 0 10px 36px; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); }
+.decision-route-panel-heading { margin-bottom: 8px; }
+.decision-route-panel-heading h3 { flex: 1; margin: 0; color: var(--text-primary); font-size: 15px; font-weight: 500; }
+.decision-route-panel fieldset { margin: 10px 0; padding: 12px; border: 0; border-radius: 12px; background: color-mix(in srgb, var(--bg-page) 66%, transparent); box-shadow: inset 0 0 0 1px var(--border-subtle); }
+.decision-route-panel textarea,
+.decision textarea { box-sizing: border-box; width: 100%; min-height: 72px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: 10px; resize: vertical; background: color-mix(in srgb, var(--bg-page) 66%, transparent); color: var(--text-primary); font: inherit; }
+.decision-route-panel pre { max-width: 100%; margin: 8px 0; padding: 10px 12px; overflow-wrap: anywhere; white-space: pre-wrap; border-radius: 8px; background: color-mix(in srgb, var(--bg-page) 66%, transparent); color: var(--text-primary); font: 12px var(--font-mono); }
+.decision-route-answer h4 { margin: 10px 0 4px; color: var(--text-primary); font-size: 13px; }
+.decision-route-error { color: var(--status-danger, var(--status-warning)) !important; }
+.decision-route-chat { display: inline-block; margin-top: 10px; color: var(--accent-hover); font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
 @keyframes decide-noir-enter { from { opacity: 0; transform: translateY(8px); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
 @media (prefers-reduced-motion: reduce) {
   .decision { animation: none; transition: none; }
