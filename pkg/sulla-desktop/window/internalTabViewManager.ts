@@ -6,6 +6,7 @@ import Electron, { WebContentsView } from 'electron';
 
 import { agentWindowUrl } from './agentWindowUrl';
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '../shared/ChatTabActivity';
+import type { DecisionRecord } from '../shared/decisions';
 import { DURABLE_FILE_ID_PATTERN } from '../shared/filesReferences';
 
 import { STARTUP_BACKGROUND } from '@pkg/config/theme';
@@ -92,8 +93,23 @@ export class InternalTabViewManager {
     for (const [tabId, tab] of this.tabs) {
       if (tab.owner !== owner || tab.crashed) continue;
       if (tab.visible) this.attach(tab);
+      this.refreshChatDecisions(tab);
       this.forwardChatActivity(tabId, tab);
     }
+  }
+
+  /** Decision changes must reach isolated chat renderers as well as the host shell. */
+  broadcastDecisionChanged(record: DecisionRecord): void {
+    for (const tab of this.tabs.values()) {
+      if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || tab.view.webContents.isDestroyed()) continue;
+      tab.view.webContents.send('decisions:changed', record);
+    }
+  }
+
+  /** Reconcile cached tab badges against the durable decision store after the shell reloads. */
+  private refreshChatDecisions(tab: InternalTabView): void {
+    if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || tab.view.webContents.isDestroyed()) return;
+    tab.view.webContents.send('decisions:refresh');
   }
 
   private armChromeReadyFallback(owner: Electron.BrowserWindow): void {

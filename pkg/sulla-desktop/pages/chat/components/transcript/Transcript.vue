@@ -140,7 +140,17 @@ const transcriptMessages = computed(() => approvalProjector.project(
   controller.thread.value.backendThreadId ?? controller.thread.value.id,
   mainDecisionTranscript.value,
 ));
-const transcriptEntries = computed(() => reporting.standardEntries(transcriptMessages.value, props.reportingLevel, item => !!resultActivity(item).decision));
+const transcriptDecisionRecords = computed(() => transcriptMessages.value.flatMap(message => {
+  if (message.kind !== 'tool_question' || !message.questionId) return [];
+  const record = decisions.inlineRecord(message.questionId, 'question');
+  return record ? [record] : [];
+}));
+const transcriptEntries = computed(() => reporting.standardEntries(
+  transcriptMessages.value,
+  props.reportingLevel,
+  item => !!resultActivity(item).decision,
+  transcriptDecisionRecords.value,
+));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
   if (entry.kind !== 'card') return true;
