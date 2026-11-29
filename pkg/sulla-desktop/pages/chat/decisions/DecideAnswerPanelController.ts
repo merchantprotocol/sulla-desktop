@@ -22,6 +22,9 @@ export interface DecisionResolveIpc {
 
 /** Holds the editable draft and guarded human response flow for one open Decide panel. */
 export class DecideAnswerPanelController {
+  /** Mirrors the main-process answer limit so the user sees the problem before the IPC refuses it. */
+  static readonly MAX_ANSWER_LENGTH = 10_000;
+
   readonly state = reactive({
     openDecisionId: null as string | null,
     busyDecisionId: null as string | null,
@@ -41,8 +44,14 @@ export class DecideAnswerPanelController {
 
   isOpen(record: DecisionRecord): boolean { return this.state.openDecisionId === record.id }
 
-  toggle(record: DecisionRecord): void {
-    this.state.openDecisionId = this.isOpen(record) ? null : record.id;
+  /** Row actions only ever open; repeated clicks keep the same panel open. */
+  open(record: DecisionRecord): void {
+    this.state.openDecisionId = record.id;
+  }
+
+  /** The panel's Close button is the only way to close it. */
+  close(): void {
+    this.state.openDecisionId = null;
   }
 
   canAnswer(record: DecisionRecord): boolean {
@@ -51,6 +60,23 @@ export class DecideAnswerPanelController {
 
   canDefer(record: DecisionRecord): boolean {
     return this.actionability.isHumanActionable(record);
+  }
+
+  isExpired(record: DecisionRecord): boolean {
+    return this.actionability.isExpired(record);
+  }
+
+  /** The expiry hint is only meaningful while the request is live, has a deadline and can still be deferred. */
+  showsExpiry(record: DecisionRecord): boolean {
+    return this.actionability.shouldShowExpiryLabel(record) && this.canDefer(record);
+  }
+
+  /** Who holds a request that is currently with an agent, and until when; null when the human may act. */
+  agentHold(record: DecisionRecord): { agent: string; until?: number } | null {
+    if (!this.actionability.isHeldByAgent(record)) return null;
+    const route = record.route!;
+    const holder = route.chain[route.holderIndex];
+    return { agent: holder.label || holder.agentId || 'an agent', until: route.holderDeadline ?? undefined };
   }
 
   selected(record: DecisionRecord, index: number): string[] {
@@ -89,13 +115,31 @@ export class DecideAnswerPanelController {
   }
 
   async submit(record: DecisionRecord, action: DecisionResponse['action']): Promise<boolean> {
-    if (this.isBusy || !this.canAnswer(record) || !this.isActionAllowed(record, action)) return false;
+    if (this.isBusy) {
+      this.state.errors.set(record.id, this.state.busyDecisionId === record.id
+        ? 'This answer is already being saved.'
+        : 'Another answer is already being saved. Try again in a moment.');
+      return false;
+    }
+    const rejection = this.rejectionFor(record, action);
+    if (rejection) {
+      this.state.confirmations.delete(record.id);
+      this.state.errors.set(record.id, rejection);
+      await this.refreshAfterFailure(record);
+      return false;
+    }
+    const answers = record.kind === 'question' && action === 'answered' ? this.answersFor(record) : undefined;
+    const invalid = answers ? this.validate(record, answers) : null;
+    if (invalid) {
+      this.state.confirmations.delete(record.id);
+      this.state.errors.set(record.id, invalid);
+      return false;
+    }
 
     this.state.busyDecisionId = record.id;
     this.state.errors.delete(record.id);
     this.state.confirmations.delete(record.id);
     try {
-      const answers = record.kind === 'question' && action === 'answered' ? this.answersFor(record) : undefined;
       const response: DecisionResponse = {
         id: record.id,
         conversationId: record.conversationId,
@@ -109,6 +153,7 @@ export class DecideAnswerPanelController {
         return false;
       }
 
+      this.state.errors.delete(record.id);
       this.state.confirmations.set(record.id, result.reason?.trim() || (action === 'deferred' ? 'Decision deferred.' : 'Decision recorded.'));
       try {
         await this.refresh();
@@ -130,6 +175,33 @@ export class DecideAnswerPanelController {
       question: question.question,
       selected: answerSelection(this.selected(record, index), this.note(record, index), !!question.multiSelect),
     }));
+  }
+
+  /** Explains why the guard refuses an action so a click is never silently dropped. */
+  private rejectionFor(record: DecisionRecord, action: DecisionResponse['action']): string | null {
+    if (!this.isActionAllowed(record, action)) {
+      if (action === 'deferred' && this.isExpired(record)) return 'This request expired, so it can no longer be deferred.';
+      if (action === 'deferred' && this.canAnswer(record)) return 'This request can no longer be deferred.';
+      if (this.canAnswer(record)) return 'That action is not available for this request.';
+    }
+    if (this.canAnswer(record)) return null;
+    if (this.isExpired(record)) return 'This request expired.';
+    const hold = this.agentHold(record);
+    if (hold) return `This request is with ${ hold.agent } right now.`;
+    return 'This request is already settled.';
+  }
+
+  private validate(record: DecisionRecord, answers: NonNullable<DecisionResponse['answers']>): string | null {
+    for (const [index, question] of (record.questions ?? []).entries()) {
+      const name = `"${ question.header || question.question }"`;
+      const selected = answers[index]?.selected ?? [];
+      if (!selected.length || selected.some(value => !value.trim())) return `Answer ${ name } before sending.`;
+      if (!question.multiSelect && selected.length !== 1) return `Choose exactly one answer for ${ name }.`;
+      if (selected.some(value => value.length > DecideAnswerPanelController.MAX_ANSWER_LENGTH)) {
+        return `The answer to ${ name } is too long (10,000 characters max).`;
+      }
+    }
+    return null;
   }
 
   private isActionAllowed(record: DecisionRecord, action: DecisionResponse['action']): boolean {

@@ -56,6 +56,7 @@ describe('DecideAnswerPanelController', () => {
     // risk: permissions — approval actions must cross the first-party human IPC, never an agent-answer path.
     const ipc = successfulIpc();
     const panel = controller(ipc);
+    if (record.kind === 'question') panel.select(record, 0, 'Staging', false);
 
     await panel.submit(record, action);
 
@@ -86,12 +87,16 @@ describe('DecideAnswerPanelController', () => {
     };
     const panel = controller(ipc);
 
+    panel.select(question, 0, 'Staging', false);
     const first = panel.submit(question, 'answered');
     const second = await panel.submit(question, 'answered');
     expect(second).toBe(false);
     expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    expect(panel.errorFor(question)).toBe('This answer is already being saved.');
     settle({ settled: true });
     await first;
+    expect(panel.errorFor(question)).toBeUndefined();
+    expect(panel.confirmationFor(question)).toBe('Decision recorded.');
   });
 
   it('keeps a non-settled reason beside the row and refreshes the list', async() => {
@@ -100,6 +105,7 @@ describe('DecideAnswerPanelController', () => {
     const refresh = vi.fn(async() => {});
     const panel = controller(ipc, refresh);
 
+    panel.select(question, 0, 'Staging', false);
     await panel.submit(question, 'answered');
 
     expect(panel.errorFor(question)).toBe('Already answered on mobile.');
@@ -114,6 +120,7 @@ describe('DecideAnswerPanelController', () => {
 
     expect(panel.canAnswer(expiredQuestion)).toBe(true);
     expect(panel.canDefer(expiredQuestion)).toBe(false);
+    panel.select(expiredQuestion, 0, 'Staging', false);
     await panel.submit(expiredQuestion, 'answered');
     expect(ipc.invoke).toHaveBeenCalledTimes(1);
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({
@@ -132,8 +139,9 @@ describe('DecideAnswerPanelController', () => {
     const panel = controller(ipc, vi.fn(async() => {}), new DecisionActionability({ now: () => 10_001 }));
 
     expect(panel.canAnswer(record)).toBe(false);
-    await panel.submit(record, action);
+    expect(await panel.submit(record, action)).toBe(false);
     expect(ipc.invoke).not.toHaveBeenCalled();
+    expect(panel.errorFor(record)).toBeTruthy();
   });
 
   it('shows a closed late-answer reason as an error even when settled is true', async() => {
@@ -141,6 +149,7 @@ describe('DecideAnswerPanelController', () => {
     const ipc: DecisionResolveIpc = { invoke: vi.fn(async() => ({ settled: true, late: true, closed: true, reason: 'The original chat is no longer available.' })) };
     const panel = controller(ipc);
 
+    panel.select(question, 0, 'Staging', false);
     expect(await panel.submit(question, 'answered')).toBe(false);
 
     expect(panel.errorFor(question)).toBe('The original chat is no longer available.');
@@ -152,6 +161,7 @@ describe('DecideAnswerPanelController', () => {
     const ipc: DecisionResolveIpc = { invoke: vi.fn(async() => ({ settled: true, late: true, reason: 'Answer queued in the original chat.' })) };
     const panel = controller(ipc);
 
+    panel.select(question, 0, 'Staging', false);
     expect(await panel.submit(question, 'answered')).toBe(true);
 
     expect(panel.confirmationFor(question)).toBe('Answer queued in the original chat.');
@@ -163,9 +173,118 @@ describe('DecideAnswerPanelController', () => {
     const refresh = vi.fn(async() => { throw new Error('renderer disconnected'); });
     const panel = controller(ipc, refresh);
 
+    panel.select(question, 0, 'Staging', false);
     expect(await panel.submit(question, 'answered')).toBe(true);
 
     expect(panel.confirmationFor(question)).toBe('Decision recorded.');
     expect(panel.errorFor(question)).toBe('Decision recorded, but the list could not be refreshed: renderer disconnected');
+  });
+});
+
+describe('DecideAnswerPanelController for route-less and guarded rows', () => {
+  const legacyQuestion: DecisionRecord = { ...question, id: 'legacy-question', route: undefined };
+  const legacyApproval: DecisionRecord = { ...approval, id: 'legacy-approval', route: undefined };
+
+  it('answers a legacy route-less question exactly once through decisions:resolve', async() => {
+    // risk: answer routing — top-level ask_user_question rows carry no route and must still reach the human resolve IPC.
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+    panel.open(legacyQuestion);
+    panel.select(legacyQuestion, 0, 'Production', false);
+
+    expect(await panel.submit(legacyQuestion, 'answered')).toBe(true);
+
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
+      id: legacyQuestion.id, conversationId: legacyQuestion.conversationId, action: 'answered',
+      answers: [{ question: 'Where?', selected: ['Production'] }],
+    });
+  });
+
+  it('refuses an approval whose deadline passed while the panel was open, with an explicit error and a refresh', async() => {
+    // risk: permissions — a stale Approve click must never resume an expired tool call, and must not fail silently.
+    let now = 1;
+    const ipc = successfulIpc();
+    const refresh = vi.fn(async() => {});
+    const panel = controller(ipc, refresh, new DecisionActionability({ now: () => now }));
+    panel.open(legacyApproval);
+    expect(panel.canAnswer(legacyApproval)).toBe(true);
+
+    now = legacyApproval.expiresAt + 1;
+    expect(await panel.submit(legacyApproval, 'approved')).toBe(false);
+
+    expect(ipc.invoke).not.toHaveBeenCalled();
+    expect(panel.errorFor(legacyApproval)).toBe('This request expired.');
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(panel.canAnswer(legacyApproval)).toBe(false);
+    expect(panel.isOpen(legacyApproval)).toBe(true);
+  });
+
+  it('keeps the panel open when the row action is clicked twice; only Close closes it', () => {
+    // risk: dead click — a double-click on Answer/View must not toggle the panel shut.
+    const panel = controller(successfulIpc());
+
+    panel.open(legacyQuestion);
+    panel.open(legacyQuestion);
+    expect(panel.isOpen(legacyQuestion)).toBe(true);
+
+    panel.close();
+    expect(panel.isOpen(legacyQuestion)).toBe(false);
+  });
+
+  it('never sends an agent pass for a human-only approval; only approve/deny reach the human IPC', async() => {
+    // risk: permissions — a human-only approval must not be answerable through an agent action.
+    const humanOnly: DecisionRecord = {
+      ...approval, id: 'human-only-approval',
+      route: { authority: 'human', chain: [
+        { threadId: 'worker', channel: 'codex-sol-worker', agentId: 'codex-sol-worker', kind: 'agent' },
+        { threadId: 'human-root', channel: 'sulla-desktop', agentId: 'sulla', kind: 'human' },
+      ], holderIndex: 0, holderSince: 1, history: [] },
+    };
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+
+    expect(panel.agentHold(humanOnly)).toBeNull();
+    expect(await panel.submit(humanOnly, 'passed')).toBe(false);
+    expect(await panel.submit(humanOnly, 'answered')).toBe(false);
+    expect(ipc.invoke).not.toHaveBeenCalled();
+
+    expect(await panel.submit(humanOnly, 'denied')).toBe(true);
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', { id: humanOnly.id, conversationId: humanOnly.conversationId, action: 'denied' });
+  });
+
+  it('shows the holding agent and refuses a direct answer while an any-authority request is with that agent', async() => {
+    // risk: permissions — while an agent holds the request, Decide is read-only and says who has it.
+    const held: DecisionRecord = {
+      ...question, id: 'held-question',
+      route: { authority: 'any', chain: [
+        { threadId: 'manager', channel: 'coding-manager', agentId: 'coding-manager', label: 'Coding manager', kind: 'agent' },
+        { threadId: 'human-root', channel: 'sulla-desktop', agentId: 'sulla', kind: 'human' },
+      ], holderIndex: 0, holderSince: 1, holderDeadline: 5_000, history: [] },
+    };
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+    panel.select(held, 0, 'Staging', false);
+
+    expect(panel.agentHold(held)).toEqual({ agent: 'Coding manager', until: 5_000 });
+    expect(await panel.submit(held, 'answered')).toBe(false);
+    expect(panel.errorFor(held)).toBe('This request is with Coding manager right now.');
+    expect(ipc.invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no answer', (panel: DecideAnswerPanelController) => {}, 'Answer "Where?" before sending.'],
+    ['an over-long note', (panel: DecideAnswerPanelController) => panel.setNote(legacyQuestion, 0, 'x'.repeat(10_001)), 'The answer to "Where?" is too long (10,000 characters max).'],
+  ] as const)('names the question and sends nothing when the draft has %s', async(_name, draft, message) => {
+    // risk: data accuracy — an invalid answer must be fixed before the IPC, which would otherwise refuse it opaquely.
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+    draft(panel);
+
+    expect(await panel.submit(legacyQuestion, 'answered')).toBe(false);
+
+    expect(panel.errorFor(legacyQuestion)).toBe(message);
+    expect(ipc.invoke).not.toHaveBeenCalled();
   });
 });
