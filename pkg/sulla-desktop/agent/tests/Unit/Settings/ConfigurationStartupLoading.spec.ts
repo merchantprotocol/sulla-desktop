@@ -125,6 +125,7 @@ describe('configuration startup', () => {
   it('starts a fresh open on Retry after the watchdog and clears the fallback when ready', async() => {
     // risk: the user must recover without reopening the tab after a hung open request
     let resolveFirst!: (result: { state: string }) => void;
+    invoke.mockResolvedValue(undefined);
     openVault.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
       .mockResolvedValueOnce({ state: 'opened' });
     vault = mount(VaultPage);
@@ -139,10 +140,72 @@ describe('configuration startup', () => {
 
     expect(invoke).toHaveBeenCalledWith('vault:view-hide', ownerId);
     expect(openVault).toHaveBeenCalledTimes(2);
+    expect(openVault.mock.calls[1][1]).toMatchObject({ ownerId, retry: true });
     expect(vault.find('[role=alert]').exists()).toBe(false);
     expect(vault.find('[role=status]').exists()).toBe(false);
-    resolveFirst({ state: 'opened' });
+    // The superseded first request settling late must not bring the fallback back.
+    resolveFirst({ state: 'cancelled' });
     await flushPromises();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(vault.find('[role=alert]').exists()).toBe(false);
+    expect(openVault).toHaveBeenCalledTimes(2);
+  });
+
+  it('still retries when the hide IPC returns no promise', async() => {
+    // risk: a non-promise hide reply threw and left Retry dead
+    invoke.mockReturnValue(undefined);
+    openVault.mockImplementationOnce(() => new Promise(() => undefined)).mockResolvedValueOnce({ state: 'opened' });
+    vault = mount(VaultPage);
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    await vault.get('[role=alert] button').trigger('click');
+    await flushPromises();
+    expect(openVault).toHaveBeenCalledTimes(2);
+    expect(vault.find('[role=alert]').exists()).toBe(false);
+  });
+
+  it('never shows the unavailable state when the open succeeds right at the 10s edge', async() => {
+    // risk: a stale watchdog covered a vault that main had already attached
+    openVault.mockImplementationOnce(() => new Promise(resolve => { setTimeout(() => resolve({ state: 'opened' }), 10_000) }));
+    vault = mount(VaultPage);
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushPromises();
+
+    expect(vault.find('[role=alert]').exists()).toBe(false);
+    expect(vault.find('[role=status]').exists()).toBe(false);
+  });
+
+  it('keeps the vault shown when main attached it before the open reply arrived', async() => {
+    // risk: the watchdog fired between attach and the IPC reply and flipped a shown vault to an error
+    openVault.mockImplementation(() => new Promise(() => undefined));
+    invoke.mockImplementation((channel: string) => Promise.resolve(channel === 'vault:view-owned'));
+    vault = mount(VaultPage);
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushPromises();
+
+    expect(invoke).toHaveBeenCalledWith('vault:view-owned', openVault.mock.calls[0][1].ownerId);
+    expect(vault.find('[role=alert]').exists()).toBe(false);
+    expect(vault.find('[role=status]').exists()).toBe(false);
+  });
+
+  it('logs how long the open ran when the tab is hidden mid-open', async() => {
+    // risk: hide-time cancellation always reported elapsedMs=0, hiding slow opens in the logs
+    let now = 1_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    invoke.mockResolvedValue(undefined);
+    openVault.mockImplementation(() => new Promise(() => undefined));
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    vault = mount(VaultPage);
+    await flushPromises();
+    now += 4_000;
+    await vault.setProps({ active: false });
+    await flushPromises();
+
+    const line = info.mock.calls.map(([entry]) => String(entry)).find(entry => entry.includes('reason=renderer hid the vault view'));
+    expect(line).toBe('[VaultView] renderer open cancelled reason=renderer hid the vault view elapsedMs=4000');
   });
 
   it('waits for the restored Vault tab to have a usable size before opening the native view', async() => {

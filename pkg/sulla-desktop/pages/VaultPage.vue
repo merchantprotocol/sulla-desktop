@@ -76,6 +76,27 @@ type VaultOpenRetryReason =
   | 'the open request was cancelled'
   | 'the vault service may still be starting';
 
+/** Vault view IPC calls the page fires and forgets; a missing or non-promise reply never throws. */
+class VaultViewChannel {
+  constructor(private readonly ownerId: string) {}
+
+  async hide(): Promise<void> {
+    try {
+      await ipcRenderer.invoke('vault:view-hide', this.ownerId);
+    } catch {
+      // Hiding is best effort; the next open reserves the view again.
+    }
+  }
+
+  async owned(): Promise<boolean> {
+    try {
+      return (await ipcRenderer.invoke('vault:view-owned', this.ownerId)) === true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 /** Keeps the loading state bounded even when no open IPC promise ever settles. */
 class VaultOpenRecovery {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -83,10 +104,12 @@ class VaultOpenRecovery {
   private startedAt: number | null = null;
   private timedOut = false;
   private reason = '';
+  /** Bumped by every reset, so a watchdog armed for an earlier open can never act later. */
+  private generation = 0;
 
   constructor(
     private readonly timers: VaultOpenTimerDriver,
-    private readonly onTimeout: (reason: string) => void,
+    private readonly onTimeout: (reason: string, isCurrent: () => boolean) => void,
     private readonly logger: Pick<Console, 'info'>,
     private readonly timeoutMs = 10_000,
   ) {}
@@ -94,13 +117,15 @@ class VaultOpenRecovery {
   begin(): void {
     if (this.watchdogTimer !== null || this.timedOut) return;
     this.startedAt = this.timers.now();
+    const generation = this.generation;
     this.watchdogTimer = this.timers.set(() => {
+      if (generation !== this.generation) return;
       this.watchdogTimer = null;
       this.timedOut = true;
       this.clearRetry();
       const elapsedMs = this.elapsedMs();
       this.logger.info(`[VaultView] renderer open cancelled reason=10s watchdog expired elapsedMs=${ elapsedMs }`);
-      this.onTimeout(this.reason);
+      this.onTimeout(this.reason, () => generation === this.generation);
     }, this.timeoutMs);
   }
 
@@ -124,6 +149,7 @@ class VaultOpenRecovery {
   }
 
   reset(): void {
+    this.generation += 1;
     this.clearRetry();
     if (this.watchdogTimer !== null) this.timers.clear(this.watchdogTimer);
     this.watchdogTimer = null;
@@ -136,25 +162,42 @@ class VaultOpenRecovery {
     return startedAt === null ? 0 : Math.max(0, Math.round(this.timers.now() - startedAt));
   }
 
-  logExit(reason: VaultOpenExitReason, startedAt: number): void {
+  /** Defaults to the start of the current open, so a hide reports how long that open ran. */
+  logExit(reason: VaultOpenExitReason, startedAt: number | null = this.startedAt): void {
     this.logger.info(`[VaultView] renderer open cancelled reason=${ reason } elapsedMs=${ this.elapsedMs(startedAt) }`);
   }
 }
 
+const viewChannel = new VaultViewChannel(ownerId);
 const recovery = new VaultOpenRecovery(
   {
     now: () => performance.now(),
     set: (callback, delayMs) => setTimeout(callback, delayMs),
     clear: timer => clearTimeout(timer),
   },
-  reason => {
+  async(reason, isCurrent) => {
     if (!props.active || viewHolder() !== claimant || document.hidden || !(loading.value || starting.value)) return;
+    // Main may have attached the view just before its reply reached this page.
+    const shown = await viewChannel.owned();
+    if (!isCurrent() || !(loading.value || starting.value)) return;
+    if (shown) {
+      showOpened();
+      return;
+    }
     loading.value = false;
     starting.value = false;
     error.value = `The vault didn't load${ reason ? `: ${ reason }` : ''}. Try again.`;
   },
   console,
 );
+
+/** The native vault view is attached: drop the watchdog and any fallback it already showed. */
+function showOpened(): void {
+  recovery.reset();
+  loading.value = false;
+  starting.value = false;
+  error.value = '';
+}
 
 function canOpen(): boolean {
   return props.active && viewHolder() === claimant && !document.hidden;
@@ -209,7 +252,7 @@ async function open(options: VaultOpenOptions = {}): Promise<void> {
   try {
     if (options.retry) {
       recovery.noteReason('the prior attempt was cancelled');
-      await ipcRenderer.invoke('vault:view-hide', ownerId).catch(() => undefined);
+      await viewChannel.hide();
     }
     await nextTick();
     if (!canOpen() || generation !== lifecycleGeneration) {
@@ -240,16 +283,17 @@ async function open(options: VaultOpenOptions = {}): Promise<void> {
         recovery.logExit('renderer generation superseded while IPC was pending', startedAt);
         return;
       }
+      if (result?.state === 'opened') {
+        showOpened();
+        return;
+      }
       if (result?.state === 'cancelled') {
         recovery.noteReason('the open request was cancelled');
         recovery.logExit('main process cancelled the open request', startedAt);
         retryWhenVisible();
         return;
       }
-      if (result?.state !== 'opened') throw new Error('Vault open returned no view');
-      recovery.reset();
-      loading.value = false;
-      starting.value = false;
+      throw new Error('Vault open returned no view');
     } catch (cause) {
       if (generation !== lifecycleGeneration) {
         recovery.logExit('renderer generation superseded after IPC failure', startedAt);
@@ -282,11 +326,11 @@ watch(currentTheme, async() => {
 });
 
 function hide(): void {
-  if (opening || recovery.hasPendingWork()) recovery.logExit('renderer hid the vault view', performance.now());
+  if (opening || recovery.hasPendingWork()) recovery.logExit('renderer hid the vault view');
   lifecycleGeneration += 1;
   opening = false;
   recovery.reset();
-  void ipcRenderer.invoke('vault:view-hide', ownerId);
+  void viewChannel.hide();
 }
 
 function activate(): void {
