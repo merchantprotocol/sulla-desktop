@@ -308,3 +308,60 @@ describe('chips never keep a URL query, fragment or URL-like title', () => {
     expect(record.label).toBe('Q3 board review: draft 2');
   });
 });
+
+describe('artifact chips never keep a URL-like title', () => {
+  let h: Harness;
+  beforeEach(() => { h = new Harness() });
+  const SECRET = 'SECRET-TOKEN-4410';
+  const unsafeTitles = [
+    ['a data: URI', `data:text/plain,${ SECRET }`],
+    ['a javascript: URI', `javascript:fetch('/x?t=${ SECRET }')`],
+    ['a query URL', `https://example.com/cb?token=${ SECRET }`],
+  ] as const;
+
+  it.each(unsafeTitles)('drops %s typed as the title and labels the chip with the artifact name', async(_label, title) => {
+    // risk: secrets — show_in_pane accepts any title for an artifact; it becomes the saved, rendered chip label.
+    const root = h.desk.openChat('tab-root', 'thread-root');
+    const store = (h.artifacts as any).store as InMemoryChatArtifactStore;
+    const plan = await store.create({ threadId: 'thread-root', name: 'Plan', kind: 'markdown', content: '# plan', status: 'working' });
+
+    const body = await h.call('thread-root', { artifactId: plan.id, title }, 'call-art');
+
+    expect(body.status).toBe('shown');
+    const chips = h.chipsSentTo(root);
+    expect(chips).toHaveLength(1);
+    expect(chips[0]).toMatchObject({ label: 'Plan', item: { kind: 'artifact', artifactId: plan.id, title: 'Plan' } });
+    expect(JSON.stringify(h.allChips())).not.toContain(SECRET);
+  });
+
+  it('falls back to the neutral label when the artifact name is URL-like too', async() => {
+    // risk: secrets — the stored artifact name is agent input as well and must pass the same filter.
+    const root = h.desk.openChat('tab-root', 'thread-root');
+    const store = (h.artifacts as any).store as InMemoryChatArtifactStore;
+    const art = await store.create({ threadId: 'thread-root', name: `session=${ SECRET }`, kind: 'markdown', content: 'x', status: 'working' });
+
+    await h.call('thread-root', { artifactId: art.id, title: `data:text/plain,${ SECRET }` }, 'call-art');
+
+    expect(h.chipsSentTo(root)[0]).toMatchObject({ label: 'Artifact', item: { kind: 'artifact', artifactId: art.id } });
+    expect(h.chipsSentTo(root)[0].item).not.toHaveProperty('title');
+    expect(JSON.stringify(h.allChips())).not.toContain(SECRET);
+  });
+
+  it.each(unsafeTitles)('the factory drops %s on an artifact item at record time and at parse', (_label, title) => {
+    // risk: secrets — the factory is the single filter for live intake and load-time hydration.
+    const factory = new ChatPaneReferenceFactory();
+    const record = factory.create({ threadId: 't', toolCallId: 'c', status: 'shown', createdAt: 1, item: { kind: 'artifact', artifactId: 'a-1', title } });
+    expect(record.item).toEqual({ kind: 'artifact', artifactId: 'a-1' });
+    expect(record.label).toBe('Artifact');
+
+    const parsed = factory.parse({ ...record, label: title, item: { kind: 'artifact', artifactId: 'a-1', title } });
+    expect(parsed).toEqual(record);
+    expect(JSON.stringify(parsed)).not.toContain(SECRET);
+  });
+
+  it('keeps an ordinary artifact title', () => {
+    // risk: data accuracy — the filter must not strip normal artifact titles.
+    const record = new ChatPaneReferenceFactory().create({ threadId: 't', toolCallId: 'c', status: 'shown', createdAt: 1, item: { kind: 'artifact', artifactId: 'a-1', title: 'Q3 plan: draft 2' } });
+    expect(record).toMatchObject({ label: 'Q3 plan: draft 2', item: { title: 'Q3 plan: draft 2' } });
+  });
+});

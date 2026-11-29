@@ -87,3 +87,23 @@ describe('stored chips are sanitized when a chat loads from the database', () =>
     expect(page[1].item).toEqual({ kind: 'url', url: 'https://example.com/share/doc' });
   }, 60_000);
 });
+
+describe('stored artifact chips are sanitized when a chat loads from the database', () => {
+  it('drops data:, javascript: and query-URL titles from artifact chips on load', async() => {
+    // risk: secrets — an artifact chip title is saved as its label; a token there must not survive hydration.
+    const titles = [`data:text/plain,${ SECRET }`, `javascript:alert('${ SECRET }')`, `https://example.com/cb?token=${ SECRET }`];
+    const chips = titles.map((title, index) => legacyChip(`call-art-${ index }`, { kind: 'artifact', artifactId: `art-${ index }`, title }, title));
+    await saveThreadStateWith(db, 'ui-art', { thread: { id: 'ui-art', title: 'Chat', backendThreadId: 'thread-root', messages: [user, ...chips] } } as any);
+    const raw = await pg.query(`SELECT payload FROM conversation_messages WHERE id LIKE '%call-art-%'`);
+    expect(JSON.stringify(raw.rows)).toContain(SECRET);
+
+    const messages = (await loadThreadStateWith(db, 'ui-art'))!.thread.messages as any[];
+
+    expect(messages.map(message => message.id)).toEqual(['m-user', ...chips.map(chip => chip.id)]);
+    expect(JSON.stringify(messages)).not.toContain(SECRET);
+    messages.slice(1).forEach((chip, index) => {
+      expect(chip.label).toBe('Artifact');
+      expect(chip.item).toEqual({ kind: 'artifact', artifactId: `art-${ index }` });
+    });
+  }, 60_000);
+});

@@ -74,6 +74,20 @@ describe('URL-like chip titles', () => {
       expect(record.label).toBe('example.com/doc');
     });
 
+  it.each(['data:text/plain,token-abc', 'javascript:alert(1)', 'https://example.com/cb?token=token-abc'])(
+    'drops the title %s from a stored artifact chip and renders the neutral label', (title) => {
+      // risk: secrets — artifact chips must pass the same title filter when restored and rendered.
+      const stored = { ...legacyChip('call-art', { kind: 'artifact', artifactId: 'art-1', title }), label: title };
+      const pane = new PaneHarness();
+      const wrapper = mount(PaneReferenceChip, { props: { msg: stored as any }, global: { provide: { [CHAT_PANE_CONTROLLER_KEY as symbol]: pane.handle } } });
+
+      expect(factory.parse(stored)).toMatchObject({ label: 'Artifact', item: { kind: 'artifact', artifactId: 'art-1' } });
+      expect(factory.parse(stored)!.item).not.toHaveProperty('title');
+      expect(wrapper.get('.pane-ref-name').text()).toBe('Artifact');
+      expect(wrapper.html()).not.toContain('token-abc');
+      expect(wrapper.html()).not.toContain('alert(1)');
+    });
+
   it('keeps an ordinary page title', () => {
     // risk: data accuracy — the filter must not strip normal titles.
     const record = factory.create({ threadId: 'thread-root', toolCallId: 'call-1', status: 'shown', createdAt: 1, item: { kind: 'url', url: 'https://example.com/doc', title: 'Quarterly plan' } });

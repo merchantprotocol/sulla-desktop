@@ -42,10 +42,36 @@ const MAX_URL_LENGTH = 4096;
 const URL_LIKE_TITLE: readonly RegExp[] = Object.freeze([/[?=@#]/, /^[a-z][a-z0-9+.-]*:/i, /:\/\//, /^www\./i, /[\w-]+\.[a-z]{2,}\//i]);
 
 /**
+ * The one rule for an agent-supplied chip title (every non-Files kind: web page
+ * and artifact). A title becomes the chip label, which is rendered and saved in
+ * the ordinary transcript, so anything that looks like a URL or a query (`?`,
+ * `=`, `@`, `#`), starts with a URI scheme (`data:`, `javascript:`, `blob:`,
+ * `file:`, `mailto:` …) or names a host is dropped; a token pasted as the title
+ * therefore never reaches the transcript. Files chips keep their Files name.
+ */
+export class ChatPaneChipTitlePolicy {
+  /** A clean, clipped title, or undefined when it is empty or URL-like. */
+  safe(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const title = value.trim();
+    if (!title || URL_LIKE_TITLE.some(pattern => pattern.test(title))) return undefined;
+    return this.clip(title);
+  }
+
+  clip(value: string): string {
+    return value.length > MAX_LABEL_LENGTH ? `${ value.slice(0, MAX_LABEL_LENGTH - 1) }…` : value;
+  }
+}
+
+/**
  * Builds and re-validates chip records. Records are rebuilt from known fields
  * only, so nothing extra (and no URL user name or password) is ever stored.
+ * Every titled item goes through the same title policy, so live intake and
+ * load-time hydration (`parse`) share one filter.
  */
 export class ChatPaneReferenceFactory {
+  constructor(private readonly titles = new ChatPaneChipTitlePolicy()) {}
+
   messageId(threadId: string, toolCallId: string): string {
     return `pane-ref:${ threadId }:${ toolCallId }`;
   }
@@ -92,8 +118,7 @@ export class ChatPaneReferenceFactory {
   private item(value: unknown): ChatPaneItem | null {
     if (!value || typeof value !== 'object') return null;
     const item = value as Record<string, unknown>;
-    const title = this.title(item.title);
-    const urlTitle = this.urlTitle(item.title);
+    const title = this.titles.safe(item.title);
     if (item.kind === 'file') {
       const fileId = this.id(item.fileId);
       if (!fileId || typeof item.path !== 'string' || typeof item.name !== 'string') return null;
@@ -107,7 +132,7 @@ export class ChatPaneReferenceFactory {
     if (item.kind === 'url') {
       const url = this.url(item.url);
       if (!url) return null;
-      return { kind: 'url', url, ...(urlTitle ? { title: urlTitle } : {}) };
+      return { kind: 'url', url, ...(title ? { title } : {}) };
     }
     return null;
   }
@@ -136,26 +161,8 @@ export class ChatPaneReferenceFactory {
     return this.clip(`${ url.host }${ url.pathname === '/' ? '' : url.pathname }`);
   }
 
-  private title(value: unknown): string | undefined {
-    return typeof value === 'string' && value.trim() ? this.clip(value.trim()) : undefined;
-  }
-
-  /**
-   * A web page title is agent input that becomes the chip label. Anything that
-   * looks like a URL or a query (`?`, `=`, `@`, `#`), starts with a URI scheme
-   * (`data:`, `javascript:`, `blob:`, `file:`, `mailto:` …) or names a host is
-   * dropped, so a token pasted as the title never reaches the transcript; the
-   * label then falls back to host + path.
-   */
-  private urlTitle(value: unknown): string | undefined {
-    const title = this.title(value);
-    if (!title) return undefined;
-    if (URL_LIKE_TITLE.some(pattern => pattern.test(title))) return undefined;
-    return title;
-  }
-
   private clip(value: string): string {
-    return value.length > MAX_LABEL_LENGTH ? `${ value.slice(0, MAX_LABEL_LENGTH - 1) }…` : value;
+    return this.titles.clip(value);
   }
 
   private id(value: unknown): string {
