@@ -222,6 +222,24 @@ export class PendingDecisionRepository {
     return rows.map(row => row.record);
   }
 
+  /** Bounded history for the root transcript: only durable descendants, never a chat-wide inbox dump. */
+  async listDescendantTranscriptHistory(conversationId: string, limit = 1_000): Promise<DecisionRecord[]> {
+    const boundedLimit = Math.max(1, Math.min(1_000, Math.trunc(limit) || 1));
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'conversationId'<>$1
+        AND COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1
+        AND record->>'kind' IN ('approval','question')
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NULL
+        AND NOT (
+          status NOT IN ('answered','approved','denied')
+          AND COALESCE(record->>'attention','') NOT IN ('dismissed','answered')
+          AND ((record->>'kind'='question' AND (record->>'attention'='active' OR status IN ('pending','deferred')))
+            OR (record->>'kind'='approval' AND status IN ('pending','deferred') AND (record->>'expiresAt')::bigint>$3))
+        )
+      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT $2`, [conversationId, boundedLimit, Date.now()]);
+    return rows.map(row => row.record);
+  }
+
   async dismiss(id: string, conversationId: string): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
       SET record = jsonb_set(record, '{attention}', '"dismissed"'), updated_at = NOW()

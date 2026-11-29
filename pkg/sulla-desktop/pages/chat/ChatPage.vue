@@ -485,7 +485,7 @@ const transcriptDecisionIds = computed(() => controller.messages.value.flatMap(m
   return id ? [id] : [];
 }));
 provide('chat:main-decision-transcript', mainDecisionTranscript);
-const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds);
+const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds, mainDecisionTranscript);
 const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
 if (!agentStateClient) throw new Error('AgentStateClient is not provided');
 const threadAgentActivity = useThreadAgentActivity({
