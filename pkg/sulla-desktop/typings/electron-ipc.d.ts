@@ -1435,6 +1435,8 @@ export interface IpcRendererEvents {
   'capture-studio:recording-state': (status: { recording: boolean }) => void;
   'chat-artifacts:changed': (change: import('@pkg/shared/chatArtifacts').ChatArtifactChangedEvent) => void;
   'decisions:changed': (record: import('@pkg/shared/decisions').DecisionRecord) => void;
+  /** The host shell reloaded; refresh persisted attention before reusing a cached tab badge. */
+  'decisions:refresh': () => void;
   /** The database answered again after an outage; reload lists that came back empty. */
   'database:available': () => void;
   'claude-oauth:progress':          (text: string) => void;

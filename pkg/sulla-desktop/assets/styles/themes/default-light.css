@@ -1712,3 +1712,19 @@ html.theme-default-light.has-primary-color-override .strip .btn.primary:hover {
   border-color: var(--accent-primary-hover) !important;
   color: var(--text-on-accent-hover) !important;
 }
+
+/* Legacy chat/card tokens now resolve to the active theme palette. */
+.theme-default-light {
+  --bg: var(--bg-page);
+  --surface-1: var(--bg-surface);
+  --surface-2: var(--bg-surface-alt);
+  --surface-3: var(--bg-surface-hover);
+  --text: var(--text-primary);
+  --border-muted: var(--border-subtle);
+  --info: var(--status-info);
+  --success: var(--status-success);
+  --warning: var(--status-warning);
+  --danger: var(--status-error);
+  --green: var(--status-success);
+  --green-bright: var(--status-success);
+}

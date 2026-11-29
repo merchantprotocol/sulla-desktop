@@ -8,12 +8,18 @@ import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTr
 import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
-const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>() }));
+const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>(), refreshListeners: new Set<(event: unknown) => void>() }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
     invoke: ipc.invoke,
-    on: (channel: string, listener: (event: unknown, record: DecisionRecord) => void) => { if (channel === 'decisions:changed') ipc.listeners.add(listener) },
-    removeListener: (_channel: string, listener: (event: unknown, record: DecisionRecord) => void) => ipc.listeners.delete(listener),
+    on: (channel: string, listener: (event: unknown, record: DecisionRecord) => void) => {
+      if (channel === 'decisions:changed') ipc.listeners.add(listener);
+      if (channel === 'decisions:refresh') ipc.refreshListeners.add(listener as (event: unknown) => void);
+    },
+    removeListener: (channel: string, listener: (event: unknown, record: DecisionRecord) => void) => {
+      if (channel === 'decisions:changed') ipc.listeners.delete(listener);
+      if (channel === 'decisions:refresh') ipc.refreshListeners.delete(listener as (event: unknown) => void);
+    },
   },
 }));
 
@@ -31,9 +37,94 @@ describe('ChatDecisions invalidation', () => {
     wrapper?.unmount();
     wrapper = undefined;
     ipc.listeners.clear();
+    ipc.refreshListeners.clear();
     ipc.invoke.mockReset();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('clears settled decisions that roll out of the first history page after host reload, then lights only a new question', async() => {
+    // risk: status accuracy — answered questions or finalized approvals must not leave a tab marked Needs you after reload.
+    const expiresAt = Date.now() + 60_000;
+    const question = (id: string): DecisionRecord => ({
+      id, conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose a direction', createdAt: 100, expiresAt, questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    });
+    const approval: DecisionRecord = {
+      id: 'root-approval', conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'pending',
+      title: 'Approve this action', createdAt: 101, expiresAt,
+    };
+    const humanQuestion = question('human-question');
+    const agentQuestion = question('agent-question');
+    let durableRecords: DecisionRecord[] = [humanQuestion, agentQuestion, approval];
+    ipc.invoke.mockImplementation((channel: string) => channel === 'decisions:conversation' ? Promise.resolve(durableRecords) : Promise.resolve(undefined));
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    const mountStore = () => mount(defineComponent({
+      setup() { store = ChatDecisions.provide(ref<string | undefined>('root-thread')); return () => h('div') },
+    }));
+
+    wrapper = mountStore();
+    await flushPromises();
+    expect(store.openCount.value).toBe(3);
+
+    // Once settled, older decisions can fall beyond the backend's 100-record
+    // past-page limit; the authoritative first page then omits them entirely.
+    durableRecords = Array.from({ length: 100 }, (_, index) => ({
+      id: `newer-history-${index}`, conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'approved',
+      title: 'A newer completed action', createdAt: 1_000 + index, expiresAt,
+    } as DecisionRecord));
+    // A fresh shell asks the isolated store to re-read durable state. A merge-only refresh wrongly retains the old open records.
+    for (const listener of ipc.refreshListeners) listener({});
+    await flushPromises();
+    expect(store.openCount.value).toBe(0);
+
+    wrapper.unmount();
+    wrapper = mountStore();
+    await flushPromises();
+    expect(store.openCount.value).toBe(0);
+
+    const nextQuestion = question('new-question');
+    for (const listener of ipc.listeners) listener({}, nextQuestion);
+    expect(store.openCount.value).toBe(1);
+  });
+
+  it('derives tab attention from decision events for human answers, agent answers, and finalized approvals', async() => {
+    // risk: status accuracy — each settlement source must clear its own attention marker immediately.
+    const expiresAt = Date.now() + 60_000;
+    const question = (id: string): DecisionRecord => ({
+      id, conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose a direction', createdAt: 100, expiresAt, questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    });
+    const humanQuestion = question('human-question');
+    const agentQuestion = question('agent-question');
+    const approval: DecisionRecord = {
+      id: 'root-approval', conversationId: 'root-thread', channel: 'sulla', kind: 'approval', status: 'pending',
+      title: 'Approve this action', createdAt: 101, expiresAt,
+    };
+    let durableRecords: DecisionRecord[] = [humanQuestion, agentQuestion, approval];
+    ipc.invoke.mockImplementation((channel: string) => channel === 'decisions:conversation'
+      ? Promise.resolve(durableRecords) : Promise.resolve({ settled: true }));
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() { store = ChatDecisions.provide(ref<string | undefined>('root-thread')); return () => h('div') },
+    }));
+    await flushPromises();
+    expect(store.openCount.value).toBe(3);
+
+    const humanAnswered = { ...humanQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'human' } } as DecisionRecord;
+    durableRecords = durableRecords.map(record => record.id === humanAnswered.id ? humanAnswered : record);
+    for (const listener of ipc.listeners) listener({}, humanAnswered);
+    expect(store.openCount.value).toBe(2);
+
+    const agentAnswered = { ...agentQuestion, status: 'answered', attention: 'answered', answeredBy: { kind: 'agent', threadId: 'root-thread', agentId: 'product-owner' } } as DecisionRecord;
+    durableRecords = durableRecords.map(record => record.id === agentAnswered.id ? agentAnswered : record);
+    for (const listener of ipc.listeners) listener({}, agentAnswered);
+    expect(store.openCount.value).toBe(1);
+
+    const finalized = { ...approval, status: 'approved' } as DecisionRecord;
+    durableRecords = durableRecords.map(record => record.id === finalized.id ? finalized : record);
+    for (const listener of ipc.listeners) listener({}, finalized);
+    expect(store.openCount.value).toBe(0);
   });
 
   it('re-reads after a descendant decision changes while the list read is in flight', async() => {

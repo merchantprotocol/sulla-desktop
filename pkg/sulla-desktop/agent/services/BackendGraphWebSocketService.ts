@@ -20,7 +20,7 @@ import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryServi
 import { agentWaitProvider } from './AgentWaitServices';
 import { RunActivity } from './RunActivity';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
-import { parkedAgentRehydrator } from './ParkedAgentRehydrator';
+import { parkedAgentRehydrator, type RuntimeWakeRecoveryClaim } from './ParkedAgentRehydrator';
 import { ChatErrorDiagnostics } from './ChatErrorDiagnostics';
 import { getSchedulerService } from './SchedulerService';
 import { getWebSocketClientService, type WebSocketMessage } from './WebSocketClientService';
@@ -58,6 +58,9 @@ import { DecisionAnswerDelivery, type DecisionAnswerDeliveryInput } from './Deci
 import { workerModelRouting, installWorkerRoute, detachTerminalWorkerChat, isWorkerMappingHumanTurn } from './WorkerModelRouting';
 import { ConversationThreadStore } from '../database/models/ConversationThreadStore';
 import { AgentTurnStopper } from './AgentTurnStopper';
+import { AbortSignalBridge } from '../app/Services/AbortSignalBridge';
+import { RecoveredAgentTaskDispatcher } from './RecoveredAgentTaskDispatcher';
+import { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery, type HiddenWorkerResumeResult } from './HiddenAgentWakeRecovery';
 import { AgentOrchestratorMessageFormatter } from './AgentOrchestratorMessageFormatter';
 import { AgentRunLocationResolver } from './AgentRunLocationResolver';
 import { DesktopOrgCloudSession } from './CloudOrgMessagingTransport';
@@ -154,6 +157,12 @@ export class BackendGraphWebSocketService {
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
   private readonly recoveryAbort = new AbortController();
+  private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({
+    list: () => agentJobProvider.jobs.jobsForList(1, false),
+    getJob: jobId => agentJobProvider.jobs.job(jobId),
+  }, new HiddenAgentRunInterrupter({ get: threadId => GraphRegistry.get(threadId)?.state }), (job, taskIndex, generation, threadId) =>
+    this.resumeInterruptedTask(job, taskIndex, { jobId: job.jobId, taskIndex, generation, threadId }),
+  { hasPendingDecision: threadId => this.hasPendingDecision(threadId) });
   private recoveryStarted = false;
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
@@ -1059,7 +1068,7 @@ export class BackendGraphWebSocketService {
     for (const [, abort] of this.activeAborts) {
       abort.abort();
     }
-    for (const key of this.activeAborts.keys()) releaseChatActivity(`graph:${ key }`);
+    for (const key of this.activeAborts.keys()) { releaseChatActivity(`graph:${ key }`); agentJobProvider.workSleepPrevention.chatRunEnded(key); }
     this.activeAborts.clear();
     this.suspendedRuns.clear();
     this.resumeContexts.clear();
@@ -1071,10 +1080,9 @@ export class BackendGraphWebSocketService {
     this.conversationContainers.clear();
     this.subscribedChannels.clear();
   }
-
   /** Stamp only runs actually in flight when macOS suspends. */
   handleSuspend(): void {
-    this.suspendedRuns = new Set(this.activeAborts.keys());
+    this.suspendedRuns = new Set(this.activeAborts.keys()); this.hiddenWorkerWakeRecovery.suspend();
     console.log(`[BackendGraphWS] System suspending with ${ this.suspendedRuns.size } in-flight chat run(s)`);
   }
 
@@ -1090,7 +1098,7 @@ export class BackendGraphWebSocketService {
       .map(key => this.resumeContexts.get(key))
       .filter((context): context is NonNullable<typeof context> => !!context);
     this.suspendedRuns.clear();
-    this.reinitialize();
+    this.reinitialize(); void this.hiddenWorkerWakeRecovery.resume().catch(err => console.error('[BackendGraphWS] Failed to continue hidden workers after resume:', err));
     if (interrupted.length) console.log(`[BackendGraphWS] Continuing ${ interrupted.length } chat thread(s) interrupted by system sleep`);
     for (const context of interrupted) {
       // Give the aborted runs a moment to unwind their finally blocks first.
@@ -1104,7 +1112,6 @@ export class BackendGraphWebSocketService {
       }, RESUME_CONTINUE_DELAY_MS);
     }
   }
-
   private async conversationContainer(
     channelId: string,
     threadId: string,
@@ -1460,23 +1467,32 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number): void {
-    const run = (async() => {
-      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
-      const task = job.tasks[taskIndex];
-      const channel = job.parentChannel || 'sulla-desktop';
-      const checkin = await this.restartResumeCheckin(job.jobId, taskIndex);
-      if (this.recoveryAbort.signal.aborted) return;
-      const receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-        agentRestartResumePacket(job, task, taskIndex, checkin),
+  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<HiddenWorkerResumeResult> {
+    const claimedTask = job.tasks[taskIndex];
+    if (!claimedTask?.threadId) return Promise.resolve('stale');
+    const expected = { threadId: wakeClaim?.threadId ?? claimedTask.threadId, generation: wakeClaim?.generation ?? (claimedTask.generation ?? 1) };
+    let receipt: AgentInboxDeliveryReceipt = 'deferred';
+    const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
+      const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
+      if (task.threadId !== expected.threadId || (task.generation ?? 1) !== expected.generation || task.returnedAt || controller.signal.aborted || this.recoveryAbort.signal.aborted) {
+        receipt = 'failed';
+        return;
+      }
+      const checkin = await this.restartResumeCheckin(current.jobId, index);
+      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return }
+      receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+        agentRestartResumePacket(current, task, index, checkin),
         task.threadId, undefined, task.agentId, 'system', {
-          source: 'runtime_restart_recovery', delegatedJobId: job.jobId, delegatedTaskIndex: taskIndex, generation: task.generation ?? 1,
-        });
+          source: 'runtime_restart_recovery', delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
+          ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
+        }, undefined, controller);
       if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
-    })();
+    });
+    const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal), expected);
     this.dispatchedRuns.add(run);
-    run.catch(error => {
+    return run.then(dispatched => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch(error => {
       if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
+      return 'stale';
     }).finally(() => this.dispatchedRuns.delete(run));
   }
 
@@ -2082,7 +2098,7 @@ export class BackendGraphWebSocketService {
     let turnTimingLifecycle: TurnTimingDispatchLifecycle | undefined;
     let turnOutcome: TurnTimingOutcome = 'ok';
     const abortKey = this.abortKey(channelId, threadId);
-    let runAbort: AbortService | undefined;
+    let runAbort: AbortService | undefined, relayAbortBridge: AbortSignalBridge | undefined;
     // Set only for a dormant parked job (no live in-process waiter) this turn
     // is waking. Re-parked in the finally block if the turn ends without the
     // job completing, so job/task status stays truthful for the turn's whole
@@ -2097,7 +2113,8 @@ export class BackendGraphWebSocketService {
     };
 
     try {
-      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn);
+      const wakeClaim = restartTurn ? metadata?.runtimeWakeRecovery as RuntimeWakeRecoveryClaim | undefined : undefined;
+      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim);
       if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
         parkedIdentity.taskIndex !== metadata?.delegatedTaskIndex || (parkedIdentity.task.generation ?? 1) !== metadata?.generation ||
         parkedIdentity.task.status !== 'running' || parkedIdentity.task.returnedAt || await this.hasPendingDecision(threadId))) return 'deferred';
@@ -2108,7 +2125,7 @@ export class BackendGraphWebSocketService {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
         runAbort = new AbortService();
-        this.activeAborts.set(abortKey, runAbort);
+        this.activeAborts.set(abortKey, runAbort); agentJobProvider.workSleepPrevention.chatRunStarted(abortKey);
       }
 
       if (restartTurn && metadata?.source !== 'sub_agent_completion') {
@@ -2244,10 +2261,11 @@ export class BackendGraphWebSocketService {
       // Create abort service for this run.
       // Set state first so stop_run can't race between activeAborts and state.
       const abort = runAbort ?? new AbortService();
-      runAbort = abort;
+      runAbort = abort; if (relaySignal) relayAbortBridge = new AbortSignalBridge(relaySignal, abort);
       state.metadata.options.abort = abort;
       delete state.metadata.reportingDecisionFollowUp;
       this.activeAborts.set(abortKey, abort);
+      agentJobProvider.workSleepPrevention.chatRunStarted(abortKey);
       this.activeCompletionConsumptions.set(abortKey, completionConsumption);
       const initialSteerRevision = state.metadata.reportingSteerRevision;
       this.resumeContexts.set(abortKey, {
@@ -2482,6 +2500,7 @@ export class BackendGraphWebSocketService {
       }
     } finally {
       try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }
+      relayAbortBridge?.dispose();
       if (state && isCurrentRun()) delete state.metadata.reportingDecisionFollowUp;
       if (decisionTurn && !turnConsumedInput) {
         try { const { decisionService } = await import('./DecisionService'); await decisionService.finishAnswers(answerInputs, threadId, false) } catch { /* Lease recovery restores the saved answer without replaying it. */ }
@@ -2535,6 +2554,7 @@ export class BackendGraphWebSocketService {
           if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
           if (decisionTurn && !isCurrentRun()) return;
           this.activeAborts.delete(abortKey);
+          agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
           if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
           this.resumeContexts.delete(abortKey);
           releaseChatActivity(`graph:${ abortKey }`);

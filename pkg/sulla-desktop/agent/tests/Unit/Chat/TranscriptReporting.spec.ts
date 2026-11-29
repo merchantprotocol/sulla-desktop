@@ -85,6 +85,34 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
 });
 
+// risk: Brief either leaks completed mid-turn narration or hides the turn-ending answer.
+it('hides explicitly interim completed stream segments in Brief and keeps the final answer', () => {
+  const live = new ReportingFixture();
+  live.ctx.graphRunning.value = true;
+  live.emit('assistant_message', { role: 'user', kind: 'user', content: 'Check the timeline' });
+  live.emit('assistant_message', {
+    kind: 'streaming', content: 'Interim narration before the tool.', replyStreamId: 'claude-turn', replySegment: 0,
+  });
+  live.emit('assistant_message', {
+    kind: 'streaming_complete', replyStreamId: 'claude-turn', replySegment: 0, replyDisposition: 'interim',
+  });
+  expect(live.chat.messages.value.find(message => message.kind === 'sulla')).toMatchObject({
+    kind: 'sulla', text: 'Interim narration before the tool.', replyDisposition: 'interim',
+  });
+  expect(live.entries('fatal').filter(entry => entry.kind === 'card').map(entry => entry.message.kind)).toEqual(['user']);
+
+  live.emit('assistant_message', { kind: 'streaming', content: 'Final answer.', replyStreamId: 'claude-turn', replySegment: 1 });
+  live.emit('assistant_message', {
+    kind: 'streaming_complete', replyStreamId: 'claude-turn', replySegment: 1, replyDisposition: 'final',
+  });
+  const briefTexts = live.entries('fatal').flatMap(entry => entry.kind === 'card' &&
+    (entry.message.kind === 'user' || entry.message.kind === 'sulla') ? [entry.message.text] : []);
+  expect(briefTexts).toEqual(['Check the timeline', 'Final answer.']);
+  const standardAssistantTexts = live.entries('info').flatMap(entry =>
+    entry.kind === 'card' && entry.message.kind === 'sulla' ? [entry.message.text] : []);
+  expect(standardAssistantTexts).toEqual(['Interim narration before the tool.', 'Final answer.']);
+});
+
 // risk: text integrity — a completed segment must retain its stream identity so
 // the next text segment gets a paragraph break without crossing reply/card boundaries.
 it('keeps same-stream paragraph breaks after a completed segment and not across other replies', () => {

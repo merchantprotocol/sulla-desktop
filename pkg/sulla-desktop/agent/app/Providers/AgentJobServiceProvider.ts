@@ -43,6 +43,9 @@ import { GraphRegistryTopLevelConversationRegistry } from '../Services/GraphRegi
 import { GraphRegistryOwnerPresence } from '../Services/GraphRegistryOwnerPresence';
 import { JobTaskCustodyLineage, MainCustodyOwnerLiveness, MainStrandedOwnerDetector } from '../Services/MainCustodyOwnerLiveness';
 import { NoopCustodyChangeNotifier } from '../Services/JobCustodyTypes';
+import { AgentWorkSleepPrevention, type AgentWorkPowerHold } from '../Services/AgentWorkSleepPrevention';
+import { LazySleepPreventionHold } from '../Services/LazySleepPreventionHold';
+import { SettledAgentWorkCleanup, type SettledRunActivity } from '../Services/SettledAgentWorkCleanup';
 
 export class AgentJobServiceProvider {
   readonly jobs: AgentJobRepository;
@@ -53,6 +56,8 @@ export class AgentJobServiceProvider {
   readonly runtime: JobRuntimeRegistry;
   readonly service: AgentJobService;
   readonly states: AgentStateService;
+  readonly workSleepPrevention: AgentWorkSleepPrevention;
+  readonly settledWorkCleanup: SettledAgentWorkCleanup;
   readonly fleet: AgentFleetProjectionService;
   readonly activity: AgentTaskActivityProjector;
   readonly stranded: StrandedManagerScheduler;
@@ -64,7 +69,7 @@ export class AgentJobServiceProvider {
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
 
-  constructor(runActivity: RunActivityReader = RunActivity) {
+  constructor(runActivity: RunActivityReader & SettledRunActivity = RunActivity, powerHold: AgentWorkPowerHold = new LazySleepPreventionHold()) {
     const connection = new DesktopPostgresConnection(postgresClient);
     this.jobs = new AgentJobRepository(connection);
     this.children = new AgentJobChildrenQuery(connection);
@@ -75,6 +80,8 @@ export class AgentJobServiceProvider {
     const clock = new SystemClock();
     this.runtime = new JobRuntimeRegistry();
     this.states = new AgentStateService(this.jobs, this.runtime, Date.now, new AgentJobMutationQueue(), new AgentJobFailureLogger({ error: message => Logging.background.error(message) }));
+    this.workSleepPrevention = new AgentWorkSleepPrevention(this.states, powerHold);
+    this.settledWorkCleanup = new SettledAgentWorkCleanup(this.states, runActivity, this.runtime);
     this.activity = new AgentTaskActivityProjector(runActivity);
     const titles = new ConversationTitleRepository(connection);
     const strandedEpisodes = new StrandedEpisodeRepository(connection);

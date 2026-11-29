@@ -296,7 +296,7 @@ onBeforeUnmount(() => {
   background: var(--text-secondary); transition: transform 0.15s, background 0.15s;
 }
 .heartbeat-switch.enabled .track { background: var(--accent); border-color: var(--accent); }
-.heartbeat-switch.enabled .thumb { transform: translateX(14px); background: var(--text-on-accent, #fff); }
+.heartbeat-switch.enabled .thumb { transform: translateX(14px); background: var(--text-on-accent); }
 .heartbeat-switch:focus-visible .track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .heartbeat-error { margin-top: 10px; color: var(--status-warning); }
 .heartbeat-popover {
@@ -316,5 +316,5 @@ textarea { resize: vertical; line-height: 1.4; }
 .heartbeat-actions { display: flex; justify-content: space-between; gap: 8px; margin-top: 12px; }
 .heartbeat-actions button { border: 1px solid var(--border-default); border-radius: 8px; padding: 7px 10px; font: inherit; cursor: pointer; }
 .off-button { background: var(--bg-surface); color: var(--text-muted); }
-.save-button { background: var(--accent); color: var(--text-on-accent, #fff); border-color: var(--accent); }
+.save-button { background: var(--accent); color: var(--text-on-accent); border-color: var(--accent); }
 </style>
