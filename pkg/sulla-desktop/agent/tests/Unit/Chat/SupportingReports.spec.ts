@@ -76,6 +76,7 @@ describe('supporting report citation formats', () => {
         }
         throw Error("Error invoking remote method 'sulla-files:metadata': Error: file not found");
       }
+      if (channel === 'files-ui:download-file') return true;
       throw Error('Unexpected request');
     });
     return new SupportingReportResolver({ invoke: f.invoke });
@@ -152,6 +153,26 @@ describe('supporting report citation formats', () => {
     await wrapper.find('button').trigger('click'); await flushPromises();
     expect(wrapper.find('[role=alert]').exists()).toBe(false);
     expect(f.openTab).toHaveBeenCalledWith({ mode: 'paper', documentFile: { fileId: 'pm', path: report, collectionId: 'files' } });
+    wrapper.unmount();
+  });
+
+  // risk: data accuracy — the citation's native save must use the authorized file's basename and pinned version.
+  it('downloads a pinned folder citation using its resolved report name and version', async() => {
+    files({ reports: [{ id: 'report', path: 'Reports/Actual Report.md' }] });
+    const folderSource = {
+      num: 1,
+      title: 'Misleading title.pdf',
+      origin: 'Reports',
+      url: 'sulla-file://report?version=version-older&path=Reports%2FActual%20Report.md&name=Wrong%20name.pdf',
+    };
+    const wrapper = mount(CitationRow, { props: { msg: { id: 'citation', kind: 'citation', sources: [folderSource] } as any } });
+
+    await wrapper.find('button[aria-label="Download Misleading title.pdf"]').trigger('click');
+    await flushPromises();
+
+    expect(f.invoke).toHaveBeenCalledWith('files-ui:download-file', {
+      fileId: 'report', name: 'Actual Report.md', versionId: 'version-older',
+    });
     wrapper.unmount();
   });
 });
