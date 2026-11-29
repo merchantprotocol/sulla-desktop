@@ -43,6 +43,8 @@ export interface ThreadAgentActivity {
   /** Monotonic, per-agent blip sequences emitted from cumulative action-count deltas. */
   readonly actionBlips: Readonly<Ref<ReadonlyMap<string, number>>>;
   readonly actionStatus: ComputedRef<ThreadAgentRunningActionStatus>;
+  /** Monotonic identity for each run, including rapid stop→restart transitions. */
+  readonly runEpoch: Readonly<Ref<number>>;
   /** Shared cumulative action deltas so opening a surface does not reset its meter history. */
   readonly activityTrail: ActivityTrail;
   /** Undelivered events for this chat's own transcript and proven sub-agent tree, oldest first. */
@@ -55,6 +57,8 @@ export interface ThreadAgentActivity {
   detachConsumer(): void;
   /** Removes events after the status queue has taken ownership of them. */
   consumeCheckIns(): void;
+  /** Gates transient events for the active local or remote chat turn. */
+  setRunActive(active: boolean): void;
   readonly rootFallback: ComputedRef<StatusRollupItem | null>;
   readonly chartRoot: ComputedRef<WorkerChartAgent | null>;
   readonly snippetTick: Readonly<Ref<WorkerChartSnippetTick | null>>;
@@ -121,6 +125,9 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   let pendingTranscript: { threadId: string; messages: readonly Message[]; agentName: string } | undefined;
   let snippetSequence = 0;
   const snippetTick = ref<WorkerChartSnippetTick | null>(null);
+  const runEpoch = ref(0);
+  let runActive = true;
+  const chatTurnActive = ref(false);
 
   watch(() => [sources.threadId.value, sources.snapshot.value] as const, ([threadId, snapshot]) => {
     snapshotScheduler.observe(snapshot, threadId);
@@ -155,7 +162,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   };
 
   const append = (item: StatusRollupItem): void => {
-    if (!activeThreadId || item.threadId !== activeThreadId) return;
+    if (!runActive || !activeThreadId || item.threadId !== activeThreadId) return;
     if (consumerAttached) eventBuffer.append(item);
     else eventBuffer.appendNewest(item);
   };
@@ -377,6 +384,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     snapshotClock,
     actionBlips,
     actionStatus,
+    runEpoch: readonly(runEpoch),
     activityTrail,
     checkIns: computed(() => eventItems.value),
     traceHistories,
@@ -386,8 +394,14 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       eventBuffer.retainNewest();
     },
     consumeCheckIns: () => eventBuffer.consume(),
+    setRunActive: (active: boolean) => {
+      if (active && !runActive) runEpoch.value++;
+      runActive = active;
+      chatTurnActive.value = active;
+      if (!active) eventBuffer.clear();
+    },
     rootFallback: computed(() => mapper.rootFallback(projection.value, sources.threadId.value, snapshotClockValue.value)),
-    chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value)),
+    chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value, chatTurnActive.value)),
     snippetTick,
     statusItemShown: (event: StatusRollupShownEvent) => {
       if (!event.agentId || event.threadId !== sources.threadId.value) return;

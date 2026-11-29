@@ -1431,7 +1431,10 @@ export interface IpcRendererEvents {
   'files-ui:native-runtime-changed': (status: import('@pkg/utils/sullaFilesNativeSource').SullaFilesNativeRuntimeStatus) => void;
   'capture-studio:recording-state': (status: { recording: boolean }) => void;
   'chat-artifacts:changed': (change: import('@pkg/shared/chatArtifacts').ChatArtifactChangedEvent) => void;
+  'chat-pane:show': (event: import('@pkg/shared/chatPane').ChatPaneShowEvent) => void;
   'decisions:changed': (record: import('@pkg/shared/decisions').DecisionRecord) => void;
+  /** The host shell reloaded; refresh persisted attention before reusing a cached tab badge. */
+  'decisions:refresh': () => void;
   /** The database answered again after an outage; reload lists that came back empty. */
   'database:available': () => void;
   'claude-oauth:progress':          (text: string) => void;

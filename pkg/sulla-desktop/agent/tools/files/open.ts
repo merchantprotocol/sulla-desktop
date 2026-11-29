@@ -15,6 +15,7 @@ import { recentFileOpenRegistry } from './RecentFileOpenRegistry';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 
 import type { RecentFileOpenCoordinator } from './RecentFileOpenRegistry';
+import type { ChatPaneShowPort } from '@pkg/main/chatPane/ChatPaneContracts';
 
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
@@ -29,6 +30,8 @@ type OpenCallInput = Record<string, any> & { [OPEN_CALL_SIGNAL]?:AbortSignal };
 
 const SULLA_FILES_ROOT = '/mnt/sulla-files/';
 const INLINE_FOLDER_ERROR = 'Inline cards are for files; that path is a folder. Open it with placement "tab" or use files/list.';
+const PANE_FOLDER_ERROR = 'The chat pane shows files; that path is a folder. Open it with placement "tab" or use files/list.';
+const loadSharedChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPane/ChatPaneRouterFactory')).ChatPaneRouterFactory.shared();
 
 class FilesOpenPathNormalizer {
   normalize(value:string):string {
@@ -59,6 +62,7 @@ export class FilesOpenWorker extends FilesTool {
     private readonly recentOpenRegistry:RecentFileOpenCoordinator = recentFileOpenRegistry,
     private readonly openBudgetFactory:() => FilesOpenCallBudget = () => new FilesOpenCallBudget(),
     private readonly openDestinationRouter = new FilesOpenDestinationRouter(),
+    private readonly paneRouter:() => Promise<ChatPaneShowPort> = loadSharedChatPaneRouter,
   ) {
     super();
   }
@@ -90,6 +94,7 @@ export class FilesOpenWorker extends FilesTool {
       const absolutePath = this.pathNormalizer.normalize(String(input.path));
       if (absolutePath === SULLA_FILES_ROOT) {
         if (input.placement === 'inline') throw new Error(INLINE_FOLDER_ERROR);
+        if (input.placement === 'pane') throw new Error(PANE_FOLDER_ERROR);
         throw new Error('That Sulla Files path is a folder. Use files/list to view its contents.');
       }
       let resolved;
@@ -103,6 +108,7 @@ export class FilesOpenWorker extends FilesTool {
       collectionId = resolved.collectionId;
       const isFolder = resolved.kind === 'folder';
       if (isFolder && input.placement === 'inline') throw new Error(INLINE_FOLDER_ERROR);
+      if (isFolder && input.placement === 'pane') throw new Error(PANE_FOLDER_ERROR);
       fileId = resolved.fileId ?? '';
       const requested = absolutePath.slice(SULLA_FILES_ROOT.length);
       if (isFolder) {
@@ -146,7 +152,7 @@ export class FilesOpenWorker extends FilesTool {
     if (fileKind === 'folder' && input.placement !== 'tab' && decision.kind === 'inline') {
       decision = this.routePolicy.route('tab', context);
     }
-    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.reason }`);
+    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
     if (decision.kind === 'reject') throw new Error(decision.message);
     const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
     const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit']) : '';
@@ -165,6 +171,7 @@ export class FilesOpenWorker extends FilesTool {
       const name = resolvedPath.slice(resolvedPath.lastIndexOf('/') + 1);
       return { successBoolean: true, responseString: JSON.stringify({ opened: true, placement: 'inline', fileId, path: resolvedPath, name }) };
     }
+    if (decision.kind === 'pane') return this.presentInPane(decision.threadId, fileId, resolvedPath, budget);
 
     const agentWindow = getActiveAgentWindow();
     if (!agentWindow) {
@@ -184,6 +191,26 @@ export class FilesOpenWorker extends FilesTool {
         ? 'Inline cards only appear in a visible Desktop chat; this hidden sub-agent call was opened in the Files tab instead.'
         : 'Inline cards only appear in a visible Desktop chat; this call was opened in the Files tab instead.';
     return { successBoolean: true, responseString: JSON.stringify({ ...result, ...(reason ? { reason } : {}) }) };
+  }
+
+  /** Pane route: main delivers to the owning chat if it is open; nothing is focused or opened otherwise. */
+  private async presentInPane(threadId:string, fileId:string, resolvedPath:string, budget:FilesOpenCallBudget):Promise<ToolResponse> {
+    const name = resolvedPath.slice(resolvedPath.lastIndexOf('/') + 1);
+    const router = await budget.run('loading the chat pane router', () => this.paneRouter());
+    const result = await budget.run('showing the file in the chat pane', () => router.show({
+      callerThreadId: threadId,
+      scope:          'ancestry',
+      toolCallId:     randomUUID(),
+      item:           { kind: 'file', fileId, path: resolvedPath, name },
+    }));
+    if (result.status === 'rejected') throw new Error(result.message);
+    const reason = result.status === 'recorded_not_visible'
+      ? 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.'
+      : undefined;
+    return {
+      successBoolean: true,
+      responseString: JSON.stringify({ opened: result.status === 'shown', placement: 'pane', status: result.status, fileId, path: resolvedPath, name, ...(reason ? { reason } : {}) }),
+    };
   }
 
   private requestOpenResult(

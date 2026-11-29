@@ -61,7 +61,7 @@
             <template v-if="chartRoot" #aside>
               <WorkerChart
                 :root="chartRoot"
-                :chat-column-width="appWidth"
+                :chat-column-width="chatColumnWidth"
                 :snippet-tick="snippetTick"
                 :action-blips="actionBlips"
                 :now="activityNow"
@@ -749,14 +749,28 @@ usePushToTalk({
 // Composer resize sync — keep Transcript padding in lockstep with composer height.
 const mainRef     = ref<HTMLElement | null>(null);
 const composerRef = ref<HTMLElement | null>(null);
-const appWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
+const chatColumnWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
+let mainWidthObserver: ResizeObserver | null = null;
 
-function updateAppWidth(): void { appWidth.value = window.innerWidth }
+function updateChatColumnWidth(): void {
+  chatColumnWidth.value = mainRef.value?.clientWidth ?? window.innerWidth;
+}
 // The chart sits in the transcript's right gutter from 900px up; below that it is
 // WorkerChart's 24px overlay rail and the messages keep the full width.
-const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && appWidth.value >= 900);
-onMounted(() => window.addEventListener('resize', updateAppWidth));
-onBeforeUnmount(() => window.removeEventListener('resize', updateAppWidth));
+const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && chatColumnWidth.value >= 900);
+onMounted(() => {
+  updateChatColumnWidth();
+  window.addEventListener('resize', updateChatColumnWidth);
+  if (typeof ResizeObserver !== 'undefined' && mainRef.value) {
+    mainWidthObserver = new ResizeObserver(updateChatColumnWidth);
+    mainWidthObserver.observe(mainRef.value);
+  }
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', updateChatColumnWidth);
+  mainWidthObserver?.disconnect();
+  mainWidthObserver = null;
+});
 
 async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
   const projection = threadAgentActivity.projection.value;
@@ -996,7 +1010,7 @@ onBeforeUnmount(() => {
  * 16px inset), the composer and its backdrop stay to the left of it, where
  * they were when the chart was a column beside the chat.
  */
-.chat-column.chart-gutter { --chart-gutter-w: 116px; }
+.chat-column.chart-gutter { --chart-gutter-w: clamp(300px, 24vw, 360px); }
 .main .chat-column.chart-gutter :deep(.composer-wrap) { right: var(--chart-gutter-w); }
 
 /*
