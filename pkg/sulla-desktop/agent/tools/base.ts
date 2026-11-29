@@ -14,50 +14,13 @@ import type { ChatToolActivity } from './ChatToolReporting';
 import type { ToolExecutionContext } from './executionContext';
 import type { HumanWaitScope } from '../services/HumanWaitAwareDeadline';
 
-export type ToolOperation = 'read' | 'create' | 'update' | 'delete' | 'execute';
+import type { FieldSchema, InputSchemaDef, ToolMetadata, ToolResponse } from './ToolTypes';
 
-export interface ToolMetadata extends Record<string, unknown> {
-  category:          string;
-  requiresApproval?: boolean;
-  isReadOnly?:       boolean;
-  operationTypes?:   ToolOperation[];
-}
-
-type FieldType = 'string' | 'number' | 'boolean' | 'enum' | 'array' | 'object' | 'any';
-
-export interface FieldSchema {
-  type:         FieldType;
-  enum?:        string[];
-  items?:       FieldSchema;
-  properties?:  Record<string, FieldSchema>;
-  description?: string;
-  default?:     unknown;
-  optional?:    boolean;
-  nullable?:    boolean;
-}
-
-export type InputSchemaDef = Record<string, FieldSchema>;
+export type { ToolOperation, ToolMetadata, FieldSchema, InputSchemaDef, ToolResponse, ToolRegistration } from './ToolTypes';
 
 type ParsedInput = Record<string, unknown>;
 
 export class ToolInputValidationError extends Error {}
-
-export interface ToolResponse {
-  successBoolean: boolean;
-  responseString: string;
-  errorCode?:     ToolResult['errorCode'];
-  /** Optional structured payload; BaseTool exposes it without double encoding. */
-  result?: unknown;
-}
-
-export interface ToolRegistration {
-  name:            string;
-  description:     string;
-  category:        string;
-  schemaDef?:      InputSchemaDef;
-  workerClass:     new () => BaseTool;
-  operationTypes?: ToolOperation[];
-}
 
 interface ChatToolReportingState {
   metadata?: {
