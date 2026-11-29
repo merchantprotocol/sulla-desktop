@@ -66,6 +66,9 @@ describe('chat/show_in_pane', () => {
     'chrome://settings',
     'https://user:pass@example.com/',
     'https://token@example.com/',
+    'https://@example.com/',
+    'https://:@example.com/',
+    'https:@example.com/',
     '/relative/path',
   ])('rejects %s', async(url) => {
     // risk: security — only plain http(s) pages without embedded credentials may reach the pane.
@@ -102,15 +105,45 @@ describe('chat/show_in_pane', () => {
     expect(other.sent).toEqual([]);
   });
 
-  it('rejects a hidden worker\'s own artifact rather than pushing it into the root chat', async() => {
-    // risk: isolation — the root chat cannot load a child thread's artifact, so it must not be shown there.
+  it('keeps a hidden worker\'s own artifact in its own chat: recorded_not_visible, never pushed to the root', async() => {
+    // risk: isolation — artifacts are authorized against the caller's own thread; the root chat cannot load a child's artifact.
     const root = h.desk.openChat('tab-root', 'thread-root');
     h.desk.delegate('thread-worker', 'thread-root');
     const own = await h.store.create({ threadId: 'thread-worker', name: 'Notes', kind: 'markdown', content: 'x', status: 'working' });
 
     const result = await h.call('thread-worker', { artifactId: own.id });
 
-    expect(result.body).toMatchObject({ status: 'rejected', reason: 'artifact-other-chat' });
+    expect(result.body).toMatchObject({ shown: false, status: 'recorded_not_visible' });
+    expect(h.desk.allEvents()).toEqual([]);
+    expect(root.sent).toEqual([]);
+  });
+
+  it('shows a worker\'s own artifact when its own chat is open as a tab', async() => {
+    // risk: routing — the caller's own visible chat receives its own artifact.
+    const mine = h.desk.openAgentChat('tab-worker', 'thread-worker');
+    const root = h.desk.openChat('tab-root', 'thread-root');
+    h.desk.delegate('thread-worker', 'thread-root');
+    const own = await h.store.create({ threadId: 'thread-worker', name: 'Notes', kind: 'markdown', content: 'x', status: 'working' });
+
+    const result = await h.call('thread-worker', { artifactId: own.id });
+
+    expect(result.body).toMatchObject({ shown: true, status: 'shown' });
+    expect(mine.sent.map(entry => entry.payload.item)).toEqual([{ kind: 'artifact', artifactId: own.id, title: 'Notes' }]);
+    expect(root.sent).toEqual([]);
+  });
+
+  it.each(['thread-lead', 'thread-root'])('refuses a worker borrowing an artifact owned by its ancestor %s, even when that chat is open', async(owner) => {
+    // risk: isolation — authorization is against the caller's own thread, never an intermediate lead or the root.
+    const lead = h.desk.openAgentChat('tab-lead', 'thread-lead');
+    const root = h.desk.openChat('tab-root', 'thread-root');
+    h.desk.delegate('thread-worker', 'thread-lead');
+    h.desk.delegate('thread-lead', 'thread-root');
+    const theirs = await h.store.create({ threadId: owner, name: 'Lead plan', kind: 'markdown', content: 'x', status: 'working' });
+
+    const result = await h.call('thread-worker', { artifactId: theirs.id });
+
+    expect(result).toMatchObject({ ok: false, body: { status: 'rejected', reason: 'artifact-other-chat' } });
+    expect(lead.sent).toEqual([]);
     expect(root.sent).toEqual([]);
   });
 

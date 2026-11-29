@@ -22,44 +22,56 @@ import type { VisibleChat, VisibleChatLocator } from './VisibleChatLocator';
 export interface ChatPaneRouterLogger { log(message: string): void }
 
 export interface ChatPaneRouterOptions {
-  /** Identical requests for the same chat inside this window produce one event. */
-  dedupeWindowMs?:  number;
   now?:             () => number;
   createRequestId?: () => string;
   logger?:          ChatPaneRouterLogger;
   urls?:            ChatPaneUrlPolicy;
+  /** Hard cap on requests tracked for coalescing; beyond it requests simply aren't coalesced. */
+  maxInFlight?:     number;
 }
 
-interface RecentDelivery { result: Exclude<ChatPaneShowResult, ChatPaneRejection>; expiresAt: number }
+type DeliveryResult = Exclude<ChatPaneShowResult, ChatPaneRejection>;
+type Target = { threadId: string; visible: VisibleChat | null } | ChatPaneRejection;
 
 const MAX_ID_LENGTH = 512;
 const MAX_TITLE_LENGTH = 200;
 
 /**
  * Delivers pane requests to the chat that owns them. The receiving chat comes
- * from the trusted caller thread and its persisted ancestry; delivery is a
- * single `chat-pane:show` send to the renderer(s) already showing that chat.
+ * from the trusted caller thread and its persisted ancestry: the caller's own
+ * chat if it is open, otherwise only its proven root chat. Delivery is a single
+ * `chat-pane:show` send to the renderer(s) already showing that chat.
  * This path never focuses, shows or activates a window or tab, never opens a
  * Files tab, and opens nothing at all when the chat isn't on screen.
+ *
+ * Identical requests that are in flight at the same time share one delivery.
+ * Completed results are never cached, so a re-show after it finishes (for
+ * example after the human closed the pane, or once the root chat opened)
+ * always produces a new event.
  */
 export class ChatPaneRouter implements ChatPaneShowPort {
-  private readonly recent = new Map<string, RecentDelivery>();
-  private readonly dedupeWindowMs:  number;
+  private readonly inFlight = new Map<string, Promise<ChatPaneShowResult>>();
   private readonly now:             () => number;
   private readonly createRequestId: () => string;
   private readonly logger:          ChatPaneRouterLogger;
   private readonly urls:            ChatPaneUrlPolicy;
+  private readonly maxInFlight:     number;
 
   constructor(
     private readonly roots: RootChatResolver,
     private readonly locator: VisibleChatLocator,
     options: ChatPaneRouterOptions = {},
   ) {
-    this.dedupeWindowMs = options.dedupeWindowMs ?? 2_000;
     this.now = options.now ?? Date.now;
     this.createRequestId = options.createRequestId ?? randomUUID;
     this.logger = options.logger ?? { log: message => console.log(message) };
     this.urls = options.urls ?? new ChatPaneUrlPolicy();
+    this.maxInFlight = options.maxInFlight ?? 256;
+  }
+
+  /** Number of requests currently being coalesced; completed requests are not retained. */
+  get inFlightCount(): number {
+    return this.inFlight.size;
   }
 
   async show(request: ChatPaneShowRequest): Promise<ChatPaneShowResult> {
@@ -68,13 +80,29 @@ export class ChatPaneRouter implements ChatPaneShowPort {
     const invalid = this.invalidItem(request.item);
     if (invalid) return invalid;
 
-    const chain = request.scope === 'own-thread' ? [callerThreadId] : await this.roots.ancestry(callerThreadId);
-    const visible = await this.locator.locateFirst(chain);
-    const targetThreadId = visible?.threadId ?? chain[chain.length - 1] ?? callerThreadId;
+    const key = JSON.stringify([callerThreadId, request.scope, this.itemKey(request.item)]);
+    const pending = this.inFlight.get(key);
+    if (pending) {
+      const shared = await pending;
+      return 'requestId' in shared ? { ...shared, deduplicated: true } : shared;
+    }
+    const run = this.route(callerThreadId, request);
+    if (this.inFlight.size >= this.maxInFlight) return run;
+    this.inFlight.set(key, run);
+    try {
+      return await run;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  private async route(callerThreadId: string, request: ChatPaneShowRequest): Promise<ChatPaneShowResult> {
+    const target = await this.resolveTarget(callerThreadId, request.scope);
+    if ('status' in target) return target;
 
     let item = request.item;
     if (request.authorize) {
-      const authorization = await request.authorize(targetThreadId);
+      const authorization = await request.authorize(target.threadId);
       if ('status' in authorization) {
         this.logger.log(`[chat-pane] rejected kind=${ item.kind } reason=${ authorization.reason }`);
         return authorization;
@@ -86,21 +114,37 @@ export class ChatPaneRouter implements ChatPaneShowPort {
       }
     }
 
-    // Everything from here to the send is synchronous, so two concurrent
-    // identical requests cannot both pass the dedupe check.
-    const key = JSON.stringify([targetThreadId, this.itemKey(item)]);
-    const now = this.now();
-    this.prune(now);
-    const previous = this.recent.get(key);
-    if (previous) return { ...previous.result, deduplicated: true };
-
-    const result = this.deliver(targetThreadId, visible, item, request.toolCallId);
-    this.recent.set(key, { result, expiresAt: now + this.dedupeWindowMs });
-    this.logger.log(`[chat-pane] ${ result.status } kind=${ item.kind } thread=${ targetThreadId } caller=${ callerThreadId }${ item.kind === 'url' ? ` origin=${ this.urls.redact(item.url) }` : '' }`);
+    const result = this.deliver(target.threadId, target.visible, item, request.toolCallId);
+    this.logger.log(`[chat-pane] ${ result.status } kind=${ item.kind } thread=${ target.threadId } caller=${ callerThreadId }${ item.kind === 'url' ? ` origin=${ this.urls.redact(item.url) }` : '' }`);
     return result;
   }
 
-  private deliver(threadId: string, visible: VisibleChat | null, item: ChatPaneItem, toolCallId?: string): Exclude<ChatPaneShowResult, ChatPaneRejection> {
+  /**
+   * The caller's own chat when it is open; otherwise (ancestry scope only) the
+   * proven root chat. Never a chat in between, and never a guess when the
+   * ancestry or the tab lookup can't be read.
+   */
+  private async resolveTarget(callerThreadId: string, scope: ChatPaneShowRequest['scope']): Promise<Target> {
+    const own = await this.locator.locate(callerThreadId);
+    if (own.status === 'lookup-failed') return this.unresolved(callerThreadId, 'tab-lookup-failed');
+    if (own.status === 'visible') return { threadId: callerThreadId, visible: own.chat };
+    if (scope === 'own-thread') return { threadId: callerThreadId, visible: null };
+
+    const root = await this.roots.resolve(callerThreadId);
+    if (!root.ok) return this.unresolved(callerThreadId, root.reason);
+    if (root.rootThreadId === callerThreadId) return { threadId: callerThreadId, visible: null };
+    const located = await this.locator.locate(root.rootThreadId);
+    if (located.status === 'lookup-failed') return this.unresolved(callerThreadId, 'tab-lookup-failed');
+    return { threadId: root.rootThreadId, visible: located.status === 'visible' ? located.chat : null };
+  }
+
+  /** Fail closed: nothing is sent, and the log names the cause (thread ids only, no item content). */
+  private unresolved(callerThreadId: string, cause: string): ChatPaneRejection {
+    this.logger.log(`[chat-pane] rejected reason=target-unresolved cause=${ cause } caller=${ callerThreadId }`);
+    return this.reject('target-unresolved', 'Could not prove which chat this belongs to, so nothing was shown.');
+  }
+
+  private deliver(threadId: string, visible: VisibleChat | null, item: ChatPaneItem, toolCallId?: string): DeliveryResult {
     const requestId = this.createRequestId();
     if (!visible) return { status: 'recorded_not_visible', requestId, threadId, deduplicated: false };
 
@@ -158,10 +202,6 @@ export class ChatPaneRouter implements ChatPaneShowPort {
     if (item.kind === 'file') return `file:${ item.fileId }`;
     if (item.kind === 'artifact') return `artifact:${ item.artifactId }`;
     return `url:${ item.url }`;
-  }
-
-  private prune(now: number): void {
-    for (const [key, entry] of this.recent) if (entry.expiresAt <= now) this.recent.delete(key);
   }
 
   private reject(reason: ChatPaneRejection['reason'], message: string): ChatPaneRejection {

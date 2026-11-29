@@ -52,9 +52,8 @@ describe('chat/artifact_* tools present in the chat pane', () => {
     await service.reopen('thread-1', 'Quiet');
     await service.update('thread-1', 'Quiet', { content: 'c', focus: true });
     await settle();
-    // reopen and the focused update both show it; the second is coalesced as the same item.
+    // reopen and the focused update race; the concurrent duplicate is coalesced into one event.
     expect(chat.sent).toHaveLength(1);
-    desk.clock += 5_000;
     await service.focus('thread-1', 'Quiet');
     await settle();
     expect(chat.sent).toHaveLength(2);

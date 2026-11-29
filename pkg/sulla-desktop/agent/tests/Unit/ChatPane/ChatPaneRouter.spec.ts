@@ -81,49 +81,6 @@ describe('ChatPaneRouter root-chat routing', () => {
     expect(parent.sent).toEqual([]);
   });
 
-  it('coalesces two concurrent identical requests into one event', async() => {
-    // risk: duplicate items — two agents showing the same item at the same moment must produce one pane event.
-    const desk = new ChatPaneTestDesk();
-    const root = desk.openChat('tab-root', 'thread-root');
-    desk.delegate('thread-worker-a', 'thread-root');
-    desk.delegate('thread-worker-b', 'thread-root');
-
-    const [first, second] = await Promise.all([
-      desk.router.show({ callerThreadId: 'thread-worker-a', scope: 'ancestry', item: report }),
-      desk.router.show({ callerThreadId: 'thread-worker-b', scope: 'ancestry', item: report }),
-    ]);
-
-    expect(root.sent).toHaveLength(1);
-    expect(first.status).toBe('shown');
-    expect(second.status).toBe('shown');
-    expect([first, second].map(result => (result as any).requestId)).toEqual(['request-1', 'request-1']);
-    expect([first, second].filter(result => (result as any).deduplicated)).toHaveLength(1);
-  });
-
-  it('shows the same item again once the dedupe window has passed, and different items immediately', async() => {
-    // risk: data accuracy — dedupe must not swallow a genuinely new show request.
-    const desk = new ChatPaneTestDesk();
-    const root = desk.openChat('tab-root', 'thread-root');
-
-    await desk.router.show({ callerThreadId: 'thread-root', scope: 'ancestry', item: report });
-    await desk.router.show({ callerThreadId: 'thread-root', scope: 'ancestry', item: { ...report, fileId: 'file-2' } });
-    desk.clock += 2_001;
-    await desk.router.show({ callerThreadId: 'thread-root', scope: 'ancestry', item: report });
-
-    expect(root.sent.map(entry => (entry.payload.item as any).fileId)).toEqual(['file-1', 'file-2', 'file-1']);
-  });
-
-  it('stops climbing on an ancestry cycle instead of hanging', async() => {
-    // risk: reliability — corrupt job ancestry must not loop forever.
-    const desk = new ChatPaneTestDesk();
-    desk.delegate('thread-a', 'thread-b');
-    desk.delegate('thread-b', 'thread-a');
-
-    const result = await desk.router.show({ callerThreadId: 'thread-a', scope: 'ancestry', item: report });
-
-    expect(result).toMatchObject({ status: 'recorded_not_visible', threadId: 'thread-b' });
-  });
-
   it('skips a tab renderer that has been destroyed', async() => {
     // risk: reliability — a closed tab must not count as showing the item.
     const desk = new ChatPaneTestDesk();
@@ -145,5 +102,181 @@ describe('ChatPaneRouter root-chat routing', () => {
 
     expect(desk.logs.join('\n')).toContain('origin=https://example.com');
     expect(desk.logs.join('\n')).not.toMatch(/s3cr3t|private|frag/);
+  });
+});
+
+describe('ChatPaneRouter targeting: own chat, otherwise only the proven root', () => {
+  // Every lead/root visibility combination for a hidden worker -> lead -> root chain.
+  it.each([
+    { lead: false, root: false, expected: { status: 'recorded_not_visible', threadId: 'thread-root' }, receives: [] as string[] },
+    { lead: false, root: true, expected: { status: 'shown', threadId: 'thread-root' }, receives: ['tab-root'] },
+    { lead: true, root: false, expected: { status: 'recorded_not_visible', threadId: 'thread-root' }, receives: [] as string[] },
+    { lead: true, root: true, expected: { status: 'shown', threadId: 'thread-root' }, receives: ['tab-root'] },
+  ])('hidden worker with lead open=$lead, root open=$root never lands in the lead', async({ lead, root, expected, receives }) => {
+    // risk: isolation — a visible intermediate lead chat must never receive a hidden worker's item; only the root may.
+    const desk = new ChatPaneTestDesk();
+    const leadTab = lead ? desk.openAgentChat('tab-lead', 'thread-lead') : undefined;
+    const rootTab = root ? desk.openChat('tab-root', 'thread-root') : undefined;
+    desk.delegate('thread-worker', 'thread-lead');
+    desk.delegate('thread-lead', 'thread-root');
+
+    const result = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject(expected);
+    expect(leadTab?.sent ?? []).toEqual([]);
+    expect(desk.tabs.filter(tab => tab.sent.length > 0).map(tab => tab.tabId)).toEqual(receives);
+    if (rootTab && receives.length) expect(rootTab.sent[0].payload.threadId).toBe('thread-root');
+    desk.expectNothingActivated(expect);
+  });
+
+  it.each([
+    { root: false, receives: ['tab-worker'] },
+    { root: true, receives: ['tab-worker'] },
+  ])('a worker whose own chat is open as a tab gets it in its own chat only (root open=$root)', async({ root, receives }) => {
+    // risk: isolation — the caller's own visible chat wins and nothing is duplicated into the root.
+    const desk = new ChatPaneTestDesk();
+    desk.openAgentChat('tab-worker', 'thread-worker');
+    desk.openAgentChat('tab-lead', 'thread-lead');
+    if (root) desk.openChat('tab-root', 'thread-root');
+    desk.delegate('thread-worker', 'thread-lead');
+    desk.delegate('thread-lead', 'thread-root');
+
+    const result = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject({ status: 'shown', threadId: 'thread-worker', tabIds: ['tab-worker'] });
+    expect(desk.tabs.filter(tab => tab.sent.length > 0).map(tab => tab.tabId)).toEqual(receives);
+  });
+
+  it('fails closed on an ancestry cycle: rejected, nothing sent, cause logged', async() => {
+    // risk: isolation — corrupt ancestry must not pick a partial node as the root (or hang).
+    const desk = new ChatPaneTestDesk();
+    const a = desk.openChat('tab-a', 'thread-a');
+    const b = desk.openChat('tab-b', 'thread-b');
+    desk.delegate('thread-worker', 'thread-a');
+    desk.delegate('thread-a', 'thread-b');
+    desk.delegate('thread-b', 'thread-a');
+
+    const result = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject({ status: 'rejected', reason: 'target-unresolved' });
+    expect(a.sent).toEqual([]);
+    expect(b.sent).toEqual([]);
+    expect(desk.logs.join('\n')).toContain('cause=cycle');
+  });
+
+  it('fails closed when a parent lookup errors instead of treating the last node read as root', async() => {
+    // risk: isolation — a job-store error part way up must not deliver to the visible lead.
+    const desk = new ChatPaneTestDesk();
+    const lead = desk.openAgentChat('tab-lead', 'thread-lead');
+    const root = desk.openChat('tab-root', 'thread-root');
+    desk.delegate('thread-worker', 'thread-lead');
+    desk.delegate('thread-lead', 'thread-root');
+    desk.brokenLookups.add('thread-lead');
+
+    const result = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject({ status: 'rejected', reason: 'target-unresolved' });
+    expect(lead.sent).toEqual([]);
+    expect(root.sent).toEqual([]);
+    expect(desk.logs.join('\n')).toContain('cause=lookup-failed');
+  });
+
+  it('fails closed when the ancestry is deeper than the walk allows', async() => {
+    // risk: isolation — a truncated walk must not deliver to whatever chat it stopped at.
+    const desk = new ChatPaneTestDesk();
+    const stoppedAt = desk.openChat('tab-16', 'thread-16');
+    const realRoot = desk.openChat('tab-20', 'thread-20');
+    for (let i = 0; i < 20; i++) desk.delegate(`thread-${ i }`, `thread-${ i + 1 }`);
+
+    const result = await desk.router.show({ callerThreadId: 'thread-0', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject({ status: 'rejected', reason: 'target-unresolved' });
+    expect(stoppedAt.sent).toEqual([]);
+    expect(realRoot.sent).toEqual([]);
+    expect(desk.logs.join('\n')).toContain('cause=too-deep');
+  });
+
+  it('treats a parent with no job record as the root (the human\'s chat) and delivers there', async() => {
+    // risk: routing — a missing parent record is the top of the chain, not an error.
+    const desk = new ChatPaneTestDesk();
+    const root = desk.openChat('tab-root', 'thread-root');
+    desk.delegate('thread-worker', 'thread-root');
+
+    const result = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject({ status: 'shown', threadId: 'thread-root' });
+    expect(root.sent).toHaveLength(1);
+  });
+
+  it('fails closed when tab threads cannot be read, rather than guessing the caller is not open', async() => {
+    // risk: isolation — a history lookup error must not reroute the item to the root chat.
+    const desk = new ChatPaneTestDesk();
+    const mine = desk.openChat('tab-worker', 'thread-worker');
+    const root = desk.openAgentChat('tab-root', 'thread-root');
+    desk.delegate('thread-worker', 'thread-root');
+    desk.historyFails = true;
+
+    const result = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(result).toMatchObject({ status: 'rejected', reason: 'target-unresolved' });
+    expect(mine.sent).toEqual([]);
+    expect(root.sent).toEqual([]);
+    expect(desk.logs.join('\n')).toContain('cause=tab-lookup-failed');
+  });
+});
+
+describe('ChatPaneRouter dedupe: concurrent duplicates only', () => {
+  it('coalesces concurrent identical requests into one event and keeps nothing afterwards', async() => {
+    // risk: duplicate items — the same request fired twice at once must produce one pane event, with bounded memory.
+    const desk = new ChatPaneTestDesk();
+    const root = desk.openChat('tab-root', 'thread-root');
+    desk.delegate('thread-worker', 'thread-root');
+
+    const results = await Promise.all([1, 2, 3].map(() => desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report })));
+
+    expect(root.sent).toHaveLength(1);
+    expect(results.map(result => (result as any).requestId)).toEqual(['request-1', 'request-1', 'request-1']);
+    expect(results.filter(result => (result as any).deduplicated)).toHaveLength(2);
+    expect(desk.router.inFlightCount).toBe(0);
+  });
+
+  it('re-showing the same item right after a completed show produces a new event', async() => {
+    // risk: data accuracy — an agent re-show (e.g. after the human closed the pane) must not be swallowed.
+    const desk = new ChatPaneTestDesk();
+    const root = desk.openChat('tab-root', 'thread-root');
+
+    const first = await desk.router.show({ callerThreadId: 'thread-root', scope: 'ancestry', item: report });
+    const second = await desk.router.show({ callerThreadId: 'thread-root', scope: 'ancestry', item: report });
+
+    expect(root.sent.map(entry => entry.payload.requestId)).toEqual(['request-1', 'request-2']);
+    expect([first, second].map(result => (result as any).deduplicated)).toEqual([false, false]);
+  });
+
+  it('a retry after the root chat becomes visible delivers instead of replaying recorded_not_visible', async() => {
+    // risk: data accuracy — a stale "not visible" result must not suppress delivery once the chat is open.
+    const desk = new ChatPaneTestDesk();
+    desk.delegate('thread-worker', 'thread-root');
+
+    const before = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+    const root = desk.openChat('tab-root', 'thread-root');
+    const after = await desk.router.show({ callerThreadId: 'thread-worker', scope: 'ancestry', item: report });
+
+    expect(before.status).toBe('recorded_not_visible');
+    expect(after).toMatchObject({ status: 'shown', threadId: 'thread-root', deduplicated: false });
+    expect(root.sent).toHaveLength(1);
+  });
+
+  it('stops coalescing past the in-flight cap instead of growing without bound', async() => {
+    // risk: memory — a burst of distinct requests must not be retained beyond the cap.
+    const desk = new ChatPaneTestDesk();
+    const root = desk.openChat('tab-root', 'thread-root');
+    const capped = desk.buildRouter({ maxInFlight: 2 });
+
+    const pending = [1, 2, 3, 4].map(n => capped.show({ callerThreadId: 'thread-root', scope: 'ancestry', item: { ...report, fileId: `file-${ n }` } }));
+    expect(capped.inFlightCount).toBe(2);
+    await Promise.all(pending);
+
+    expect(root.sent).toHaveLength(4);
+    expect(capped.inFlightCount).toBe(0);
   });
 });

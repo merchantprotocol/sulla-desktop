@@ -12,7 +12,9 @@ export type ChatPaneRejectReason =
   | 'invalid-url'
   | 'invalid-item'
   | 'artifact-not-found'
-  | 'artifact-other-chat';
+  | 'artifact-other-chat'
+  /** The caller's chat or its root could not be proven (ancestry cycle, lookup error, too deep). */
+  | 'target-unresolved';
 
 export interface ChatPaneRejection { status: 'rejected'; reason: ChatPaneRejectReason; message: string }
 
@@ -28,8 +30,11 @@ export type ChatPaneShowResult =
 
 /**
  * Which chats may receive the item:
- * - 'ancestry': the caller's own chat or, for a hidden delegated agent, the
- *   nearest chat above it in its persisted job ancestry that is open.
+ * - 'ancestry': the caller's own chat if it is open in a tab; otherwise only
+ *   the ROOT chat at the top of the caller's complete persisted job ancestry,
+ *   if that root is open. A visible intermediate lead chat never receives it.
+ *   If the root can't be proven (cycle, lookup error, too deep) the request is
+ *   rejected with 'target-unresolved' and nothing is sent.
  * - 'own-thread': only the caller's own chat (thread-scoped records such as
  *   chat artifacts can only be loaded by the chat that owns them).
  */
