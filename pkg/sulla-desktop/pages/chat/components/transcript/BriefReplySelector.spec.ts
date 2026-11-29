@@ -28,6 +28,42 @@ describe('Brief reply selection', () => {
     expect(projectedIds(messages, 'info')).toEqual(messages.map(message => message.id));
   });
 
+  const wakeMessages = {
+    'sub-agent result': { id: asMessageId('wake'), kind: 'subagent_exchange', createdAt: 300, direction: 'from_agent',
+      agentId: 'opus-worker', label: 'Worker', summary: 'Worker finished', detail: 'Result.', status: 'done', jobId: 'job-1' },
+    'channel message': { id: asMessageId('wake'), kind: 'channel', createdAt: 300, agent: 'heartbeat', channel: 'heartbeat',
+      text: 'Status check.' },
+  } satisfies Record<string, Message>;
+
+  it.each(Object.keys(wakeMessages) as (keyof typeof wakeMessages)[])('shows both summaries when a %s wakes the agent after its DONE reply', wake => {
+    // risk: the woken turn's outcome is swallowed by the earlier turn's qualifying reply.
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Start the worker.' },
+      { id: asMessageId('first-done'), kind: 'sulla', createdAt: 200, text: 'Worker started.', agentReporting: 'brief' },
+      wakeMessages[wake],
+      { id: asMessageId('woken-narration'), kind: 'sulla', createdAt: 400, text: 'Reviewing the worker result.' },
+      { id: asMessageId('second-done'), kind: 'sulla', createdAt: 500, text: 'The worker result is merged.' },
+    ] satisfies Message[];
+
+    const brief = projectedIds(messages, 'fatal');
+    expect(brief).toEqual(expect.arrayContaining(['first-done', 'second-done']));
+    expect(brief).not.toContain('woken-narration');
+  });
+
+  it('does not split an unfinished turn at a sub-agent result delivered mid-turn', () => {
+    // risk: narration before a synchronous spawn leaks into Brief as a fake outcome.
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Run the worker.' },
+      { id: asMessageId('narration'), kind: 'sulla', createdAt: 200, text: 'Launching the worker now.' },
+      wakeMessages['sub-agent result'],
+      { id: asMessageId('summary'), kind: 'sulla', createdAt: 400, text: 'The worker finished cleanly.' },
+    ] satisfies Message[];
+
+    const brief = projectedIds(messages, 'fatal');
+    expect(brief).toContain('summary');
+    expect(brief).not.toContain('narration');
+  });
+
   it('keeps a tagged HTML summary reply visible without exposing preceding narration', () => {
     // risk: a final HTML response is dropped or an essential HTML narration bubble leaks into Brief.
     const messages = [

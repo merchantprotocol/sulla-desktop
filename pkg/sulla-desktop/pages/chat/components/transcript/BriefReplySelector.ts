@@ -30,6 +30,15 @@ export class BriefReplySelector {
         closeTurn();
         continue;
       }
+      // A channel message or sub-agent result can wake the agent for a new
+      // turn. It closes the current turn only once that turn has its outcome,
+      // so a reply in the woken turn is not swallowed by the earlier outcome,
+      // while a result delivered mid-turn (a synchronous spawn) leaves the
+      // unfinished turn intact.
+      if (this.isWakeBoundary(message) && turn.replies.some(reply => this.isQualifyingReply(reply))) {
+        closeTurn();
+        continue;
+      }
       if (!this.isAssistantReply(message)) continue;
 
       turn.replies.push(message);
@@ -104,5 +113,12 @@ export class BriefReplySelector {
     if (message.kind === 'tool_question') return message.status !== 'pending';
     if (message.kind === 'tool_approval') return message.decision !== 'pending';
     return false;
+  }
+
+  /** Agent-to-agent messages and settled sub-agent results that may start a new turn. */
+  private isWakeBoundary(message: Message): boolean {
+    if (message.kind === 'channel') return true;
+    if (message.kind === 'subagent_exchange') return message.direction === 'from_agent' && message.status !== 'running';
+    return message.kind === 'subagent' && message.status !== 'running';
   }
 }

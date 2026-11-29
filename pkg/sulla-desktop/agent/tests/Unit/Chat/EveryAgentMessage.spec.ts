@@ -97,8 +97,11 @@ class TranscriptFixture {
     return { reply, state, node };
   }
 
-  async replayProviderCalls(providers: readonly { getModel(): string; chatStream(messages: ChatMessage[], callbacks: any): Promise<any> }[]): Promise<any[]> {
-    const node = this.createNode(BaseNode.prototype, 'text');
+  async replayProviderCalls(
+    providers: readonly { getModel(): string; chatStream(messages: ChatMessage[], callbacks: any): Promise<any> }[],
+    prototype: object = BaseNode.prototype,
+  ): Promise<any[]> {
+    const node = this.createNode(prototype, 'text');
     const state = { metadata: { threadId: 'fixture-thread', wsChannel: 'fixture-agent' }, messages: [] } as any;
     const replies: any[] = [];
     for (const provider of providers) {
@@ -480,6 +483,34 @@ it('keeps native tool-call narration interim until a later provider call ends th
     .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   expect(standard).toEqual([narration, summary]);
   expect(brief).toEqual([summary]);
+});
+
+// risk: data accuracy — native API providers return DONE/BLOCKED with the closing tool call; that summary ends the turn.
+it('marks a DONE or BLOCKED reply that arrives with tool calls final, and plain narration with tool calls interim', async() => {
+  const fixture = new TranscriptFixture();
+  const narration = 'I am checking the job before returning.';
+  const done = 'The sub-PR is ready.\n\n<AGENT_DONE>\nThe sub-PR is ready.\nNeeds user input: no\n</AGENT_DONE>';
+  const blocked = 'I need the deploy token.\n\n<AGENT_BLOCKED>\n<BLOCKER_REASON>Missing token</BLOCKER_REASON>\n<UNBLOCK_REQUIREMENTS>Set the token</UNBLOCK_REQUIREMENTS>\n</AGENT_BLOCKED>';
+  const toolCall = (name: string) => ({ id: `${ name }-1`, name, args: {} });
+  const call = (text: string, name: string) => ({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages: ChatMessage[], callbacks: any) {
+      callbacks.onToken(text);
+      return { content: text, metadata: { model: 'fixture-model', tool_calls: [toolCall(name)] } };
+    },
+  });
+  await fixture.replayProviderCalls([
+    call(narration, 'check_agent_jobs'), call(done, 'return_result'), call(blocked, 'ask_user_question'),
+  ], AgentNode.prototype);
+
+  const closures = fixture.emitted.filter(message => message.kind === 'streaming_complete');
+  expect(closures.map(message => [message.replyDisposition, message.agentReporting])).toEqual([
+    ['interim', undefined], ['final', 'brief'], ['final', 'brief'],
+  ]);
+  const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla');
+  expect(brief).toHaveLength(2);
+  expect(brief.some(entry => entry.kind === 'card' && entry.message.kind === 'sulla' && entry.message.text.includes(narration))).toBe(false);
 });
 
 // risk: a stale final sentinel must not turn a different narration segment into the turn-ending answer.

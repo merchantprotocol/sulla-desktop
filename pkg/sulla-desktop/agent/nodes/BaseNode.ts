@@ -2023,11 +2023,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // Address the last emitted segment explicitly; replySegment advances
         // after a segment closes, so the current index may not exist yet.
         // Only a successful terminal response is the final answer; text left
-        // open by a Stop or provider failure stays visible as interim.
+        // open by a Stop or provider failure stays visible as interim. Text
+        // beside tool calls is narration, unless it carries DONE/BLOCKED:
+        // native API providers return that outcome with ask_user_question or
+        // return_result in the same call, and it always ends the graph.
+        const endsTurn = !!reply && (!reply.metadata.tool_calls?.length || agentReporting === 'brief');
         if ((reply && streamingWsSent) || streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
             replyStreamId, replySegment: completedReplySegment,
-            replyDisposition: reply && !reply.metadata.tool_calls?.length ? 'final' : 'interim', reportedModel, agentReporting,
+            replyDisposition: endsTurn ? 'final' : 'interim', reportedModel, agentReporting,
           });
           streamingOpen = false;
         }
