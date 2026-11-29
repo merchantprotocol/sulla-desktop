@@ -116,6 +116,100 @@ describe('useThreadAgentActivity', () => {
     expect(activity.rootFallback.value).toBeNull();
   });
 
+  it('deduplicates a source event even after it has fallen out of ticker history', () => {
+    // risk: ticker accuracy — repeated projections must never replay a tool/check-in row.
+    const queue = new StatusRollupQueue();
+    const items = Array.from({ length: StatusRollupQueue.historyLimit + 1 }, (_, index): StatusRollupItem => ({
+      key: `source-event-${index}`,
+      threadId: 'thread-a',
+      agentId: 'agent-a',
+      agentName: 'Agent A',
+      text: `Event ${index}`,
+      observedAt: index * StatusRollupQueue.quietGapMs,
+    }));
+
+    items.forEach((item, index) => {
+      const now = index * StatusRollupQueue.quietGapMs;
+      queue.observe([item], 'thread-a', now);
+      expect(queue.pump(now)?.key).toBe(item.key);
+    });
+    expect(queue.history.map(item => item.key)).not.toContain(items[0]?.key);
+
+    queue.observe([items[0]!], 'thread-a', items.length * StatusRollupQueue.quietGapMs);
+
+    expect(queue.pending).toEqual([]);
+    expect(queue.current?.key).toBe(items.at(-1)?.key);
+  });
+
+  it.each([
+    ['turn completion', 'done'],
+    ['stop', 'stopped'],
+    ['error', 'failed'],
+  ] as const)('clears ticker state on %s and ignores late child activity after remount', async(_ending, terminalState) => {
+    // risk: stale activity — a terminal parent turn must clear child events and must not replay on tab remount.
+    const liveChild = new RowFactory().create('worker-job:0', 'thread-a', null);
+    const snapshot = ref<AgentStateSnapshot>({
+      version: 1,
+      generatedAt: '2026-11-23T17:02:00.000Z',
+      rows: [liveChild],
+    });
+    const threadId = ref<string | undefined>('thread-a');
+    const now = () => Date.parse('2026-11-23T17:02:00.000Z');
+    const activity = useActivityWithConsumer({ snapshot, threadId, now });
+    const initialEvents = [...activity.checkIns.value];
+    const queue = new StatusRollupQueue();
+    queue.observe(initialEvents, 'thread-a', now());
+    activity.consumeCheckIns();
+
+    expect(initialEvents.length).toBeGreaterThan(0);
+    expect(queue.pending.length).toBeGreaterThan(0);
+
+    activity.setRunActive(false);
+    queue.endRun();
+
+    expect(activity.checkIns.value).toEqual([]);
+    expect(queue.current).toBeNull();
+    expect(queue.pending).toEqual([]);
+    expect(queue.history).toEqual([]);
+
+    snapshot.value = {
+      version: 2,
+      generatedAt: '2026-11-23T17:03:00.000Z',
+      rows: [{
+        ...liveChild,
+        state: terminalState,
+        endedAt: '2026-11-23T17:03:00.000Z',
+        lastActivityAt: '2026-11-23T17:03:00.000Z',
+      }],
+    };
+    await nextTick();
+    queue.observe(initialEvents, 'thread-a', now() + 1);
+
+    const remountedActivity = useThreadAgentActivity({ snapshot, threadId, now });
+    remountedActivity.setRunActive(false);
+    expect(activity.checkIns.value).toEqual([]);
+    expect(queue.pending).toEqual([]);
+    expect(remountedActivity.checkIns.value).toEqual([]);
+  });
+
+  it('advances the run epoch once for each fresh active turn', () => {
+    // risk: stale ticker resurrection — a rapid restart must get a new queue generation.
+    const activity = useThreadAgentActivity({
+      snapshot: ref<AgentStateSnapshot>({ version: 0, generatedAt: '2026-11-23T17:02:00.000Z', rows: [] }),
+      threadId: ref<string | undefined>('thread-a'),
+    });
+
+    expect(activity.runEpoch.value).toBe(0);
+    activity.setRunActive(false);
+    activity.setRunActive(true);
+    activity.setRunActive(true);
+    expect(activity.runEpoch.value).toBe(1);
+
+    activity.setRunActive(false);
+    activity.setRunActive(true);
+    expect(activity.runEpoch.value).toBe(2);
+  });
+
   it('uses definition/child metadata for stable chart roles, regardless of model', async() => {
     // risk: misleading agent identity — model overrides must not turn coding workers into reviewers.
     const rows = new RowFactory();

@@ -66,15 +66,18 @@ export class StatusRollupQueue {
   static readonly maximumDrainMs = 3_000;
   static readonly urgentHoldMs = 2_600;
   static readonly historyLimit = 6;
+  private static readonly dedupeKeyLimit = 4_096;
   private static readonly textLimit = 180;
   private static readonly labelLimit = 80;
 
   private threadId = '';
+  private acceptingItems = true;
   private queued: QueuedStatusRollupItem[] = [];
   private visible: VisibleStatusRollupItem | null = null;
   private lastShownAt: number | null = null;
   private burstGapMs: number | null = null;
   private sequence = 0;
+  private readonly seenKeys = new Set<string>();
   private historyItems: StatusRollupItem[] = [];
 
   get current(): StatusRollupItem | null {
@@ -96,11 +99,23 @@ export class StatusRollupQueue {
 
   reset(threadId: string): void {
     this.threadId = threadId;
+    this.acceptingItems = true;
+    this.clear();
+  }
+
+  /** Clears all UI state and rejects late source events until the next run starts. */
+  endRun(): void {
+    this.acceptingItems = false;
+    this.clear();
+  }
+
+  clear(): void {
     this.queued = [];
     this.visible = null;
     this.lastShownAt = null;
     this.burstGapMs = null;
     this.sequence = 0;
+    this.seenKeys.clear();
     this.historyItems = [];
   }
 
@@ -142,6 +157,7 @@ export class StatusRollupQueue {
     displayedItem: StatusRollupItem | null = null,
   ): void {
     if (threadId !== this.threadId) this.reset(threadId);
+    if (!this.acceptingItems) return;
     const startingLength = this.queued.length;
     const ordered = [...items]
       .filter(item => item.threadId === threadId)
@@ -152,7 +168,8 @@ export class StatusRollupQueue {
       if (!item) continue;
 
       const alreadyQueuedOrVisible = this.updateExistingItem(item);
-      if (item.updateOnly || alreadyQueuedOrVisible) continue;
+      if (item.updateOnly || alreadyQueuedOrVisible || this.seenKeys.has(item.key)) continue;
+      this.rememberKey(item.key);
 
       this.historyItems.unshift(item);
       this.historyItems = this.historyItems.slice(0, StatusRollupQueue.historyLimit);
@@ -173,12 +190,13 @@ export class StatusRollupQueue {
   seed(items: readonly StatusRollupItem[], threadId: string, now: number): StatusRollupItem | null {
     // A single initial item can render during setup/SSR; with a real backlog,
     // keep FIFO playback intact instead of jumping to the newest event.
-    if (this.visible || !threadId || this.queued.length > 1) return this.current;
+    if (!this.acceptingItems || this.visible || !threadId || this.queued.length > 1) return this.current;
     const newest = [...items]
       .filter(item => item.threadId === threadId)
       .sort((left, right) => right.observedAt - left.observedAt)[0];
     const item = this.present(newest, threadId, now);
     if (!item) return null;
+    this.rememberKey(item.key);
     this.queued = this.queued.filter(entry => entry.item.key !== item.key);
     const holdMs = this.isUrgent(item) ? StatusRollupQueue.urgentHoldMs : 0;
     this.visible = { item, holdUntil: now + holdMs };
@@ -229,6 +247,14 @@ export class StatusRollupQueue {
 
   private isUrgent(item: StatusRollupItem): boolean {
     return item.urgency === 'needs-you' || item.urgency === 'failed';
+  }
+
+  private rememberKey(key: string): void {
+    this.seenKeys.add(key);
+    if (this.seenKeys.size > StatusRollupQueue.dedupeKeyLimit) {
+      const oldest = this.seenKeys.values().next().value;
+      if (oldest) this.seenKeys.delete(oldest);
+    }
   }
 
   private updateExistingItem(item: StatusRollupItem): boolean {
