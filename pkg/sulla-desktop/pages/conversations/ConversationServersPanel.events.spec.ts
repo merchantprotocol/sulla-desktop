@@ -13,10 +13,21 @@ import ConversationServersPanel from './components/ConversationServersPanel.vue'
 
 const publicServer = { id: 'public', name: 'Public', visibility: 'public', ownerUserId: 'owner', notificationDefault: 'all' };
 const orgServer = { id: 'org', name: 'Organization', visibility: 'organization', orgId: 'org-id', ownerUserId: 'owner', notificationDefault: 'all' };
+const secondOrgServer = { id: 'second-org', name: 'Second organization', visibility: 'organization', orgId: 'second-org-id', ownerUserId: 'owner', notificationDefault: 'all' };
 const channels = {
   public: [{ id: 'public-channel', serverId: 'public', name: 'general', kind: 'text', private: false, notificationLevel: 'all' }],
   org: [{ id: 'org-channel', serverId: 'org', name: 'team', kind: 'text', private: false, notificationLevel: 'all' }],
+  secondOrg: [{ id: 'second-org-channel', serverId: 'second-org', name: 'second-team', kind: 'text', private: false, notificationLevel: 'all' }],
 };
+
+class Deferred<T> {
+  promise: Promise<T>;
+  resolve!: (value: T) => void;
+
+  constructor() {
+    this.promise = new Promise<T>((resolve) => { this.resolve = resolve; });
+  }
+}
 
 function invokeResult(channel: string, arg?: unknown): unknown {
   if (channel === 'org-conversations:organizations') return [{ orgId: 'org-id', name: 'Organization' }];
@@ -156,7 +167,7 @@ describe('ConversationServersPanel composer events', () => {
   });
 
   it('opens the selected server channel view and pins Back to the bottom of the rail', async () => {
-    // risk: navigation; server selection must load that server's channels without losing the rail exit
+    // risk: navigation; an org server opens Cloud-style channels instead of nesting the old four-column inbox
     const wrapper = mount(ConversationServersPanel, { props: { orgId: 'org-id', currentUserId: 'user', people: [] } });
     await flushPromises();
     await wrapper.get('[aria-label="Organization server"]').trigger('click');
@@ -165,6 +176,105 @@ describe('ConversationServersPanel composer events', () => {
     expect(wrapper.get('.cs-rail').element.lastElementChild?.getAttribute('aria-label')).toBe('Back');
     await wrapper.get('[aria-label="Back"]').trigger('click');
     expect(wrapper.emitted('exit')).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it('drops an old organization directory response after the selected server switches organizations', async () => {
+    // risk: tenant isolation; delayed members and channels from the prior organization must not render in the current server
+    const oldDirectory = new Deferred<{ directory: { people: { userId: string; displayName: string }[] } }>();
+    const oldMemberships = new Deferred<{ memberships: { userId: string; role: string }[] }>();
+    let delayOldOrganization = false;
+    invoke.mockImplementation((channel: string, arg?: unknown) => {
+      if (channel === 'org-conversations:organizations') return Promise.resolve([
+        { orgId: 'org-id', name: 'Organization' },
+        { orgId: 'second-org-id', name: 'Second organization' },
+      ]);
+      if (channel === 'conversation-servers:list') {
+        if (arg === 'org-id') return Promise.resolve([orgServer]);
+        if (arg === 'second-org-id') return Promise.resolve([secondOrgServer]);
+        return Promise.resolve([publicServer]);
+      }
+      if (channel === 'conversation-servers:channels') {
+        if (arg === 'org') return Promise.resolve(channels.org);
+        if (arg === 'second-org') return Promise.resolve(channels.secondOrg);
+        return Promise.resolve(channels.public);
+      }
+      if (channel === 'conversation-servers:members' || channel === 'conversation-servers:unread') {
+        return Promise.resolve(channel.endsWith(':unread') ? { channels: [] } : []);
+      }
+      if (channel === 'conversation-servers:channel-preference') return Promise.resolve({ preference: null, channelOverride: null });
+      if (channel === 'org-conversations:directory' && arg === 'org-id') {
+        return delayOldOrganization
+          ? oldDirectory.promise
+          : Promise.resolve({ directory: { people: [{ userId: 'old-member', displayName: 'Old organization member' }] } });
+      }
+      if (channel === 'org-conversations:memberships' && arg === 'org-id') {
+        return delayOldOrganization ? oldMemberships.promise : Promise.resolve({ memberships: [{ userId: 'old-member', role: 'member' }] });
+      }
+      if (channel === 'org-conversations:directory' && arg === 'second-org-id') {
+        return Promise.resolve({ directory: { people: [{ userId: 'second-member', displayName: 'Second organization member' }] } });
+      }
+      if (channel === 'org-conversations:memberships' && arg === 'second-org-id') {
+        return Promise.resolve({ memberships: [{ userId: 'second-member', role: 'owner' }] });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const wrapper = mount(ConversationServersPanel, {
+      props: { orgId: 'second-org-id', currentUserId: 'owner', people: [{ userId: 'second-member', displayName: 'Second organization member', role: 'owner' }] },
+    });
+    await flushPromises();
+    delayOldOrganization = true;
+
+    await wrapper.get('[aria-label="Organization server"]').trigger('click');
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith('org-conversations:directory', 'org-id');
+
+    await wrapper.get('[aria-label="Second organization server"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.find('[aria-label="second-team, notifications All messages"]').exists()).toBe(true));
+    expect(wrapper.findAll('.cs-member-name').map((member) => member.text())).toContain('Second organization member');
+
+    oldDirectory.resolve({ directory: { people: [{ userId: 'old-member', displayName: 'Old organization member' }] } });
+    oldMemberships.resolve({ memberships: [{ userId: 'old-member', role: 'member' }] });
+    await flushPromises();
+
+    expect(wrapper.find('[aria-label="second-team, notifications All messages"]').exists()).toBe(true);
+    expect(wrapper.findAll('.cs-member-name').map((member) => member.text())).toContain('Second organization member');
+    expect(wrapper.findAll('.cs-member-name').map((member) => member.text())).not.toContain('Old organization member');
+    wrapper.unmount();
+  });
+
+  it.each([
+    { groupId: 'team', kind: 'text', privateChannel: false },
+    { groupId: 'private', kind: 'text', privateChannel: true },
+    { groupId: 'announcements', kind: 'announcement', privateChannel: false },
+    { groupId: 'agents', kind: 'a2a', privateChannel: false },
+  ])('creates a $groupId channel through the validated channel-admin IPC path', async ({ groupId, kind, privateChannel }) => {
+    // risk: tenant isolation and data integrity; channel creation must target the selected server with the group’s kind
+    invoke.mockImplementation((channel: string, arg?: unknown) => {
+      if (channel !== 'conversation-servers:create-channel') return Promise.resolve(invokeResult(channel, arg));
+      const input = arg as { serverId: string; name: string; kind: string; private: boolean; memberUserIds?: string[] };
+      return Promise.resolve({
+        id: 'new-channel', serverId: input.serverId, name: input.name, kind: input.kind,
+        private: input.private, memberUserIds: input.memberUserIds ?? [],
+      });
+    });
+    const wrapper = mount(ConversationServersPanel, { props: {
+      orgId: 'org-id', currentUserId: 'owner', people: [{ userId: 'member', displayName: 'Lee', role: 'member' }],
+    } });
+    await flushPromises();
+    await wrapper.get('[aria-label="Organization server"]').trigger('click');
+    await wrapper.get(`[aria-label="Create ${groupId} channel"]`).trigger('click');
+    const dialog = wrapper.get(`[role="dialog"][aria-label="Create ${groupId} channel"]`);
+    await dialog.get('input').setValue('  roadmap  ');
+    if (privateChannel) await dialog.get('input[type="checkbox"]').setValue(true);
+    await dialog.trigger('submit');
+    await flushPromises();
+
+    expect(invoke).toHaveBeenCalledWith('conversation-servers:create-channel', {
+      serverId: 'org', name: 'roadmap', kind, private: privateChannel,
+      ...(privateChannel ? { memberUserIds: ['member'] } : {}),
+    });
     wrapper.unmount();
   });
 
