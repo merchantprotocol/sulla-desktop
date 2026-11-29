@@ -550,7 +550,7 @@ export class ConversationServersA2aListener {
     return [...targets.values()];
   }
 
-  private async lookupRegistration(registrationId: string): Promise<ConversationServersA2aRegistrationResult> {
+  private async lookupRegistration(registrationId: string): Promise<Exclude<ConversationServersA2aRegistrationResult, { status: 'not_ready' }>> {
     const result = await this.dependencies.localRegistrations.lookup(registrationId);
     if (result.status === 'not_ready') throw new ConversationServersA2aRegistrarNotReadyError();
     return result;
