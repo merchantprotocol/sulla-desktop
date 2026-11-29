@@ -42,7 +42,7 @@
               v-if="statusThreadId && threadActivity"
               class="dock-rollup"
               :thread-id="statusThreadId"
-              :active="statusRunActive.value"
+              :active="statusRunActive"
               :run-epoch="threadActivity?.runEpoch.value ?? 0"
               :check-ins="statusCheckIns"
               :root-fallback="statusRootFallback"
