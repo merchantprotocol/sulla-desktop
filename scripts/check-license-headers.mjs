@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { extname } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const SOURCE_EXTENSIONS = new Set([
   '.applescript', '.bash', '.c', '.cc', '.cjs', '.conf', '.cpp', '.css', '.entitlements',
@@ -23,53 +24,77 @@ const THIRD_PARTY_NOTICE_ALLOWLIST = new Set([
   'LICENSES/Apache-2.0.txt',
   'NOTICE.md',
 ]);
-// Shipped Files migrations are hash-pinned: MigrationCatalog hashes each migration's raw SQL and
-// IsolatedRestoreService refuses a backup whose recorded hash differs, so adding a header to one of
-// these would break restore of every existing Files backup. Exactly these files, no glob; a new
-// migration still needs its header before it ships.
-const HASH_PINNED_SHIPPED_MIGRATIONS = new Set([
-  'services/sulla-files/migrations/064_fuse_directory_paging.sql',
-  'services/sulla-files/migrations/066_chunk_metadata_integrity.sql',
-  'services/sulla-files/migrations/070_cloud_sync_org_key_status.sql',
-  'services/sulla-files/migrations/071_fuse_change_journal.sql',
-  'services/sulla-files/migrations/072_fuse_journal_snapshot_cursor.sql',
-  'services/sulla-files/migrations/073_chunk_quarantine_audit.sql',
-]);
 const FAIR_CODE_PATTERN = new RegExp(['Sulla', 'Fair-Code'].join('[ -]'), 'i');
 const SPDX_PATTERN = /SPDX-License-Identifier:\s*([^\s*<>]+)/;
 
-const tracked = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
-  .split('\0')
-  .filter(Boolean);
-const errors = [];
-
-for (const file of tracked) {
-  let contents;
-  try {
-    contents = readFileSync(file, 'utf8');
-  } catch {
-    continue; // Binary file.
+/**
+ * Checks that every tracked source file declares a GPL-compatible SPDX identifier, either in its
+ * first 40 lines or in a REUSE-style `<file>.license` sidecar. The sidecar exists for files whose
+ * bytes can't change (shipped migrations are hash-pinned by backup restore); it is held to the
+ * same identifier rules as an inline header.
+ */
+export class LicenseHeaderScanner {
+  /** @param {{ read(file: string): string | null }} files  `read` returns null for a missing or binary file. */
+  constructor(files) {
+    this.files = files;
   }
 
-  if (!THIRD_PARTY_NOTICE_ALLOWLIST.has(file) && FAIR_CODE_PATTERN.test(contents)) {
-    errors.push(`${file}: mentions the removed non-GPL license`);
-  }
-  if (!SOURCE_EXTENSIONS.has(extname(file).toLowerCase()) || HASH_PINNED_SHIPPED_MIGRATIONS.has(file)) {
-    continue;
+  scan(tracked) {
+    const errors = [];
+    for (const file of tracked) {
+      const contents = this.files.read(file);
+      if (contents === null) continue;
+
+      if (!THIRD_PARTY_NOTICE_ALLOWLIST.has(file) && FAIR_CODE_PATTERN.test(contents)) {
+        errors.push(`${file}: mentions the removed non-GPL license`);
+      }
+      if (!SOURCE_EXTENSIONS.has(extname(file).toLowerCase())) continue;
+
+      const declaration = this.declaration(file, contents);
+      if (!declaration) {
+        errors.push(`${file}: tracked source file has no SPDX-License-Identifier in its first 40 lines or in ${file}.license`);
+      } else if (!GPL_COMPATIBLE_IDENTIFIERS.has(declaration.identifier)) {
+        errors.push(`${declaration.source}: SPDX identifier ${declaration.identifier} is not on the GPL-compatible allowlist`);
+      }
+    }
+    return errors;
   }
 
-  const header = contents.split(/\r?\n/, 40).join('\n');
-  const match = header.match(SPDX_PATTERN);
-  if (!match) {
-    errors.push(`${file}: tracked source file has no SPDX-License-Identifier in its first 40 lines`);
-  } else if (!GPL_COMPATIBLE_IDENTIFIERS.has(match[1])) {
-    errors.push(`${file}: SPDX identifier ${match[1]} is not on the GPL-compatible allowlist`);
+  /** The inline header wins; otherwise the `<file>.license` sidecar, if one exists. */
+  declaration(file, contents) {
+    const inline = this.identifierIn(contents);
+    if (inline) return { identifier: inline, source: file };
+    const sidecar = this.files.read(`${file}.license`);
+    const fromSidecar = sidecar === null ? null : this.identifierIn(sidecar);
+    return fromSidecar ? { identifier: fromSidecar, source: `${file}.license` } : null;
+  }
+
+  identifierIn(text) {
+    const match = text.split(/\r?\n/, 40).join('\n').match(SPDX_PATTERN);
+    return match ? match[1] : null;
   }
 }
 
-if (errors.length) {
-  console.error(`License scan failed with ${errors.length} issue(s):`);
-  for (const error of errors) console.error(`- ${error}`);
-  process.exit(1);
+class GitWorkingTreeFiles {
+  read(file) {
+    try {
+      return readFileSync(file, 'utf8');
+    } catch {
+      return null; // Missing or binary file.
+    }
+  }
 }
-console.log(`License scan passed: ${tracked.length} tracked files; source headers and Fair-Code references verified.`);
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const tracked = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
+    .split('\0')
+    .filter(Boolean);
+  const errors = new LicenseHeaderScanner(new GitWorkingTreeFiles()).scan(tracked);
+
+  if (errors.length) {
+    console.error(`License scan failed with ${errors.length} issue(s):`);
+    for (const error of errors) console.error(`- ${error}`);
+    process.exit(1);
+  }
+  console.log(`License scan passed: ${tracked.length} tracked files; source headers and Fair-Code references verified.`);
+}

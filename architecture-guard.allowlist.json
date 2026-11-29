@@ -3015,6 +3015,12 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/pages/chat/composables/useThreadAgentActivity.ts": {
+      "rules": {
+        "long-file": 412
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/pages/chat/controller/ChatController.ts": {
       "rules": {
         "long-file": 872
@@ -3340,6 +3346,12 @@
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/window/internalTabViewManager.ts": {
+      "rules": {
+        "long-file": 406
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/window/processManager.ts": {
       "rules": {
         "mutable-state": 3,
@@ -3362,7 +3374,7 @@
     },
     "scripts/check-license-headers.mjs": {
       "rules": {
-        "mutable-state": 4
+        "mutable-state": 3
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
