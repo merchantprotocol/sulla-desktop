@@ -12,12 +12,15 @@ import type { VaultBrokerFetch } from '@pkg/vault-broker';
 export class SilentVaultRestoreTransport {
   private restoring: Promise<boolean> | undefined;
 
+  readonly fetch: VaultBrokerFetch;
+
   constructor(
     private readonly fetcher: VaultBrokerFetch,
     private readonly restore: () => Promise<boolean>,
-  ) {}
-
-  readonly fetch: VaultBrokerFetch = this.wrap(this.fetcher);
+  ) {
+    // Assigned here, not as a field initializer, so it runs after the parameter properties exist.
+    this.fetch = this.wrap(fetcher);
+  }
 
   /** Wrap another transport while sharing this instance's restore coalescer. */
   wrap(fetcher: VaultBrokerFetch): VaultBrokerFetch {

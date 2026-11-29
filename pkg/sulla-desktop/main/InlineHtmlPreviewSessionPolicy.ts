@@ -7,19 +7,28 @@ import { createHash } from 'node:crypto';
 
 import type { App, Event as ElectronEvent, Session, WebContents, WebPreferences } from 'electron';
 
+interface InlineHtmlPreviewSessionPolicyLogger {
+  warn(message: string): void;
+}
+
 const WEB_PREFERENCES = {
   nodeIntegration: false,
   contextIsolation: true,
   sandbox: true,
   webSecurity: true,
   disableDialogs: true,
+  disablePopups: true,
+  experimentalFeatures: false,
+  plugins: false,
+  enableBlinkFeatures: '',
+  navigateOnDragDrop: false,
   nodeIntegrationInSubFrames: false,
   nodeIntegrationInWorker: false,
   allowRunningInsecureContent: false,
   webviewTag: false,
   devTools: false,
 } as const;
-const WEB_PREFERENCES_ATTRIBUTE = 'nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no';
+const WEB_PREFERENCES_ATTRIBUTE = 'nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,disablePopups=yes,experimentalFeatures=no,plugins=no,enableBlinkFeatures=,navigateOnDragDrop=no,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no';
 const LINK_WINDOW_MS = 60_000;
 const LINK_LIMIT_PER_WINDOW = 5;
 const USER_GESTURE_WINDOW_MS = 1_000;
@@ -38,6 +47,7 @@ export class InlineHtmlPreviewSessionPolicy {
     private readonly openUrlInApp: (url: string) => void,
     private readonly isAllowedCapabilityOrigin: (url: URL) => boolean,
     private readonly partition: string,
+    private readonly logger: InlineHtmlPreviewSessionPolicyLogger,
     private readonly now: () => number = () => Date.now(),
   ) {
     this.blockedNetworks.addSubnet('0.0.0.0', 8, 'ipv4');
@@ -73,7 +83,6 @@ export class InlineHtmlPreviewSessionPolicy {
 
     this.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     this.session.setPermissionCheckHandler(() => false);
-    this.session.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
     this.session.on('will-download', event => event.preventDefault());
     this.session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
       void this.shouldBlockRequest(details.url)
@@ -98,23 +107,28 @@ export class InlineHtmlPreviewSessionPolicy {
     // existing policy.
     if (!isPreviewGuest) return;
 
-    const hasPopups = Object.prototype.hasOwnProperty.call(params, 'allowpopups');
-    const isUnsafe = preferences.nodeIntegration === true
-      || preferences.contextIsolation === false
-      || preferences.sandbox === false
-      || preferences.webSecurity === false
-      || preferences.disableDialogs === false
-      || preferences.nodeIntegrationInSubFrames === true
-      || preferences.nodeIntegrationInWorker === true
-      || preferences.allowRunningInsecureContent === true
-      || preferences.webviewTag === true
-      || preferences.devTools === true
-      || Boolean(preferences.preload || params.preload)
-      || hasPopups
-      || !this.isAllowedInitialSource(source);
+    const allowPopups = (params as Record<string, unknown>).allowpopups;
+    const disablePopups = (preferences as WebPreferences & { disablePopups?: unknown }).disablePopups;
+    const failedChecks: string[] = [];
+    if (requestedPartition !== this.partition) failedChecks.push('partition');
+    if (preferences.nodeIntegration === true) failedChecks.push('nodeIntegration');
+    if (preferences.contextIsolation === false) failedChecks.push('contextIsolation');
+    if (preferences.sandbox === false) failedChecks.push('sandbox');
+    if (preferences.webSecurity === false) failedChecks.push('webSecurity');
+    if (preferences.disableDialogs === false) failedChecks.push('disableDialogs');
+    if (preferences.nodeIntegrationInSubFrames === true) failedChecks.push('nodeIntegrationInSubFrames');
+    if (preferences.nodeIntegrationInWorker === true) failedChecks.push('nodeIntegrationInWorker');
+    if (preferences.allowRunningInsecureContent === true) failedChecks.push('allowRunningInsecureContent');
+    if (preferences.webviewTag === true) failedChecks.push('webviewTag');
+    if (preferences.devTools === true) failedChecks.push('devTools');
+    if (Boolean(preferences.preload || params.preload)) failedChecks.push('preload');
+    if (disablePopups !== true) failedChecks.push('disablePopups');
+    if (allowPopups === true || allowPopups === 'true' || allowPopups === '') failedChecks.push('allowpopups');
+    if (!this.isAllowedInitialSource(source)) failedChecks.push('source');
 
-    if (requestedPartition !== this.partition || isUnsafe) {
+    if (failedChecks.length > 0) {
       event.preventDefault();
+      this.logger.warn(`[InlineHtmlPreview] rejected webview attachment; failed checks=${JSON.stringify(failedChecks)}`);
     }
 
     // Do not rely on renderer-supplied attributes even when rejecting this
@@ -144,6 +158,7 @@ export class InlineHtmlPreviewSessionPolicy {
   }
 
   private protectPreviewContents(contents: WebContents): void {
+    contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
     contents.on('input-event', (_event, input) => {
       if (input.type === 'mouseUp' || input.type === 'keyDown') this.recentUserInputAt.set(contents, this.now());
     });

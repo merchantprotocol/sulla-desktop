@@ -84,6 +84,7 @@ describe('FilesOpenWorker', () => {
     const browserRouter = new FilesBrowserOpenDecision(previewRouter, documentEditorTypeIdForPath);
     const chatOpen = {
       openHtmlInEditor: vi.fn(),
+      openInFileManager: vi.fn(async() => undefined),
       openWithDefaultApp: vi.fn(async() => undefined),
     };
     const chatAction = new ChatFileOpenAction(destinationRouter, chatOpen);
@@ -128,9 +129,11 @@ describe('FilesOpenWorker', () => {
     expect(JSON.parse(viewerResponse.responseString)).toMatchObject({ opened: true, how: 'file-manager-viewer' });
 
     expect(chatOpen.openHtmlInEditor).toHaveBeenCalledTimes(2);
+    expect(chatOpen.openInFileManager).not.toHaveBeenCalled();
     expect(chatOpen.openWithDefaultApp).not.toHaveBeenCalled();
     await chatAction.open({ fileId: 'text-file', path: 'notes.md', collectionId: 'collection-1', versionId: 'version-2' });
-    expect(chatOpen.openWithDefaultApp).toHaveBeenCalledWith({ fileId: 'text-file', versionId: 'version-2' });
+    expect(chatOpen.openInFileManager).toHaveBeenCalledWith({ fileId: 'text-file', path: 'notes.md', collectionId: 'collection-1', versionId: 'version-2' });
+    expect(chatOpen.openWithDefaultApp).not.toHaveBeenCalled();
     expect(destinationRouter.resolve('notes.md', 'view')).toEqual({ destination: 'file-manager', mode: 'view' });
 
     const htmlEntry = { id: 'html-file', key: 'html-file', name: 'page.html', path: 'page.html', mime: 'text/html', folder: false, currentVersionId: 'version-1' } as any;
@@ -150,5 +153,35 @@ describe('FilesOpenWorker', () => {
     await browserNavigation.openDetail();
     expect(browserState.emit).toHaveBeenCalledWith('open-editor', htmlEntry, 'collection-1');
     expect(source.openFile).not.toHaveBeenCalled();
+  });
+
+  it('opens every non-HTML inline file kind in a Sulla File Manager tab, never the OS opener', async() => {
+    // risk: file routing — a chat card must stay inside Sulla instead of launching an OS default handler.
+    const chatOpen = {
+      openHtmlInEditor: vi.fn(),
+      openInFileManager: vi.fn(async() => undefined),
+      // Trap for the former port; keeping it here proves the old route is never selected.
+      openWithDefaultApp: vi.fn(async() => undefined),
+    };
+    const chatAction = new ChatFileOpenAction(new FilesOpenDestinationRouter(), chatOpen);
+    const samples = [
+      { fileId: 'jpg-1', path: 'image.jpg', versionId: 'v-jpg' },
+      { fileId: 'webm-1', path: 'video.webm', versionId: 'v-webm' },
+      { fileId: 'wav-1', path: 'audio.wav', versionId: 'v-wav' },
+      { fileId: 'json-1', path: 'manifest.json', versionId: 'v-json' },
+      { fileId: 'txt-1', path: 'notes.txt', versionId: 'v-txt' },
+      { fileId: 'pdf-1', path: 'report.pdf', versionId: 'v-pdf' },
+    ];
+
+    for (const sample of samples) {
+      await chatAction.open({ ...sample, collectionId: 'collection-1' });
+    }
+
+    expect(chatOpen.openInFileManager).toHaveBeenCalledTimes(samples.length);
+    for (const [index, sample] of samples.entries()) {
+      expect(chatOpen.openInFileManager).toHaveBeenNthCalledWith(index + 1, { ...sample, collectionId: 'collection-1' });
+    }
+    expect(chatOpen.openHtmlInEditor).not.toHaveBeenCalled();
+    expect(chatOpen.openWithDefaultApp).not.toHaveBeenCalled();
   });
 });

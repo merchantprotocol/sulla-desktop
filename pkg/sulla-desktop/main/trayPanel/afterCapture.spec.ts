@@ -3,19 +3,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
+import { createContext, runInNewContext, Script } from 'node:vm';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 class FakeElement {
   hidden = false;
+  checked = false;
+  value = '';
   textContent = '';
   innerHTML = '';
   className = '';
+  dataset:Record<string, string> = {};
   listeners = new Map<string, (...args:any[]) => unknown>();
   classes = new Set<string>();
+  style = { setProperty: (_name:string, _value:string, _priority?:string) => undefined, removeProperty: (_name:string) => undefined };
   classList = {
     add: (name:string) => this.classes.add(name),
     remove: (name:string) => this.classes.delete(name),
@@ -29,6 +33,14 @@ class FakeElement {
 
   addEventListener(name:string, listener:(...args:any[]) => unknown):void { this.listeners.set(name, listener) }
   click():Promise<unknown> | unknown { return this.listeners.get('click')?.({ preventDefault: () => undefined }) }
+  getContext():Record<string, unknown> { return {} }
+  getBoundingClientRect():{ left:number; top:number; width:number; height:number } { return { left: 0, top: 0, width: 1, height: 1 } }
+  setAttribute(_name:string, _value:string):void {}
+  matches(_selector:string):boolean { return false }
+  querySelectorAll():FakeElement[] { return [] }
+  appendChild(_child:unknown):void {}
+  setPointerCapture(_pointerId:number):void {}
+  toDataURL():string { return 'data:image/png;base64,' }
 }
 
 const script = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'afterCapture.js'), 'utf8');
@@ -65,6 +77,86 @@ function createHarness(preferences:Record<string, unknown>, responses:Record<str
   runInNewContext(script, { require: () => ({ ipcRenderer }), document, window, setTimeout, clearTimeout, setInterval, clearInterval, URL, encodeURI, Math, Number, String, RegExp });
 
   return { elements, ipcHandlers, ipcInvocations, ipcMessages, documentListeners };
+}
+
+class TrayScriptHarness {
+  private readonly directory = path.dirname(fileURLToPath(import.meta.url));
+  private readonly elements = new Map<string, FakeElement>();
+  private readonly ipcRenderer = {
+    on: (_channel:string, _listener:(...args:any[]) => unknown) => undefined,
+    send: (_channel:string, ..._args:unknown[]) => undefined,
+    invoke: (channel:string, ..._args:unknown[]) => Promise.resolve(this.responseFor(channel)),
+  };
+  private readonly documentElement = new FakeElement();
+  private readonly document = {
+    documentElement: this.documentElement,
+    body: new FakeElement(),
+    getElementById: (id:string) => this.element(id),
+    querySelector: (_selector:string) => new FakeElement(),
+    querySelectorAll: (_selector:string) => [] as FakeElement[],
+    addEventListener: (_name:string, _listener:(...args:any[]) => unknown) => undefined,
+    createElement: (_tag:string) => new FakeElement(),
+  };
+  private readonly window = {
+    location: { search: '?file=%2Ftmp%2Fshot.png' },
+    requestAnimationFrame: (callback:() => void) => callback(),
+    addEventListener: (_name:string, _listener:(...args:any[]) => unknown) => undefined,
+    Image: class { onload?:() => void; onerror?:() => void; set src(_value:string) {} },
+    close: () => undefined,
+    prompt: (_message:string) => null,
+  };
+
+  runPage(page:string):void {
+    const htmlPath = path.join(this.directory, `${ page }.html`);
+    const html = readFileSync(htmlPath, 'utf8');
+    const scripts = [...html.matchAll(/<script\b([^>]*)>/gi)]
+      .flatMap(([,_attributes], order) => {
+        const attributes = _attributes ?? '';
+        const src = /\bsrc\s*=\s*(["'])(.*?)\1/i.exec(attributes)?.[2];
+        return src ? [{ src, deferred: /\bdefer\b/i.test(attributes), order }] : [];
+      })
+      .sort((first, second) => Number(first.deferred) - Number(second.deferred) || first.order - second.order);
+    if (scripts.length === 0) throw new Error(`${ page }.html has no external scripts`);
+
+    const context = createContext({
+      require: (name:string) => {
+        if (name === 'electron') return { ipcRenderer: this.ipcRenderer };
+        if (name === 'node:url') return { pathToFileURL };
+        if (name === 'node:fs') return { writeFileSync: () => undefined };
+        return {};
+      },
+      document: this.document,
+      window: this.window,
+      localStorage: { getItem: (_key:string) => null, setItem: () => undefined, removeItem: () => undefined },
+      process: { platform: 'linux' },
+      URLSearchParams,
+      setTimeout: () => 0,
+      clearTimeout: () => undefined,
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+      console: { log: () => undefined, warn: () => undefined, error: () => undefined },
+      Buffer,
+    });
+
+    for (const { src } of scripts) {
+      const filename = path.join(this.directory, src);
+      new Script(readFileSync(filename, 'utf8'), { filename }).runInContext(context);
+    }
+  }
+
+  private element(id:string):FakeElement {
+    if (!this.elements.has(id)) this.elements.set(id, new FakeElement());
+    return this.elements.get(id)!;
+  }
+
+  private responseFor(channel:string):unknown {
+    if (channel === 'tray-panel:files-status') return { state: 'synced', pendingFiles: 0, lastError: '' };
+    if (channel === 'tray-panel:get-settings') return { autoStart: false, startInBackground: false };
+    if (channel === 'tray-panel:files-preferences-get' || channel === 'tray-panel:files-preferences-set') return {};
+    if (channel === 'tray-panel:files-dashboard') return { status: {}, files: [], preferences: {}, shares: [] };
+    if (channel === 'sulla-settings-get') return null;
+    return {};
+  }
 }
 
 afterEach(() => vi.useRealTimers());
@@ -136,5 +228,12 @@ describe('after-capture tray actions', () => {
 
     expect(harness.ipcInvocations).toContainEqual(['tray-panel:copy-capture-path']);
     expect(harness.ipcInvocations.some(([name]) => name === 'tray-panel:share-popup-capture')).toBe(false);
+  });
+});
+
+describe('tray panel script loading', () => {
+  // risk: reliability — classic scripts share one global lexical scope, so duplicate top-level declarations freeze the window before its controls initialize.
+  it.each(['index', 'afterCapture', 'preferences', 'markup'])('loads the %s page scripts in browser execution order', page => {
+    expect(() => new TrayScriptHarness().runPage(page)).not.toThrow();
   });
 });

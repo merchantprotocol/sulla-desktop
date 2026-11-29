@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { A2aSender } from '@pkg/shared/conversationServerA2a';
+
 const MARKER = /⟦SULLA_A2A:([A-Za-z0-9_-]+)⟧/g;
 
 export interface A2aAgentMessage {
@@ -68,6 +70,20 @@ export class A2aCardMarkup {
     });
   }
 
+  /** Render inbound remote text with the same card frame as local A2A, plus its sender provenance. */
+  renderRemote(body: string, sender?: A2aSender): string {
+    const senderLabel = sender ? [
+      escapeHtml(sender.ownerDisplayName || 'Unknown person'),
+      escapeHtml(sender.displayName || 'Agent'),
+      escapeHtml(this.deviceLabel(sender)),
+    ].join(' · ') : '';
+    const senderLine = senderLabel
+      ? `<div class="a2a-inline-head"><span>${senderLabel}</span></div>`
+      : '';
+
+    return `<div class="a2a-inline-card"><div class="a2a-inline-head"><b>Agent message</b></div>${senderLine}<div class="a2a-inline-body">${escapeHtml(body)}</div></div>`;
+  }
+
   updateStatus(text: string, update: { messageId: string; status: 'sent' | 'delivered' | 'failed'; reason?: string }): string {
     return text.replace(MARKER, (marker, encoded: string) => {
       try {
@@ -86,5 +102,14 @@ export class A2aCardMarkup {
     const decoded: unknown = JSON.parse(new TextDecoder().decode(Uint8Array.from(binary, char => char.charCodeAt(0))));
     if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw new Error('Invalid agent message card');
     return decoded as Record<string, unknown>;
+  }
+
+  private deviceLabel(sender: A2aSender): string {
+    const label = sender.deviceLabel?.trim();
+    if (label) return label;
+
+    const deviceId = sender.deviceId.trim();
+    if (!deviceId) return 'Unknown device';
+    return deviceId.length > 8 ? `${deviceId.slice(0, 8)}…` : deviceId;
   }
 }

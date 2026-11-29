@@ -14,10 +14,10 @@ export interface ChatFileOpenReference {
 
 export interface ChatFileOpenPorts {
   openHtmlInEditor(request:Pick<ChatFileOpenReference, 'fileId' | 'path' | 'collectionId'>):Promise<unknown> | unknown;
-  openWithDefaultApp(request:Pick<ChatFileOpenReference, 'fileId' | 'versionId'>):Promise<unknown>;
+  openInFileManager(request:ChatFileOpenReference):Promise<unknown> | unknown;
 }
 
-/** Sends HTML card actions to the full-page editor without changing other card open behavior. */
+/** Routes inline card opens to Sulla's editor or File Manager tab, never the OS opener. */
 export class ChatFileOpenAction {
   constructor(
     private readonly destinationRouter:FilesOpenDestinationRouter,
@@ -25,11 +25,12 @@ export class ChatFileOpenAction {
   ) {}
 
   async open(reference:ChatFileOpenReference):Promise<void> {
-    if (this.destinationRouter.isHtmlPath(reference.path)) {
+    const destination = this.destinationRouter.resolve(reference.path, 'view');
+    if (destination.destination === 'document-editor') {
       await this.ports.openHtmlInEditor({ fileId: reference.fileId, path: reference.path, collectionId: reference.collectionId });
       return;
     }
 
-    await this.ports.openWithDefaultApp({ fileId: reference.fileId, versionId: reference.versionId });
+    await this.ports.openInFileManager(reference);
   }
 }
