@@ -241,7 +241,7 @@ describe('ThreadAgentActivityPresenter', () => {
         () => actionAt,
         undefined,
         500,
-        { runAction: () => undefined, clearTaskKey: () => undefined },
+        { spawnTaskKey: () => undefined, runAction: () => undefined, publishRow: () => undefined, clearTaskKey: () => undefined },
       );
       tracker.begin(taskKey);
       for (let index = 0; index < 6; index++) tracker.recordAction(taskKey, 'request_start');
