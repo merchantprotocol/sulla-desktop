@@ -119,8 +119,8 @@ describe('transcript routing keeps inline file cards unchanged', () => {
     const pane = mount(MessageRouter, { props: { msg: fileChip as any }, global: { stubs } });
 
     expect(inline.find('[data-test="inline-card"]').text()).toBe('file-1');
-    expect(inline.find('.pane-chip').exists()).toBe(false);
-    expect(pane.find('.pane-chip').exists()).toBe(true);
+    expect(inline.find('.pane-ref-button').exists()).toBe(false);
+    expect(pane.find('.pane-ref-button').exists()).toBe(true);
     expect(pane.find('[data-test="inline-card"]').exists()).toBe(false);
   });
 });

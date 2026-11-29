@@ -10,18 +10,18 @@
   The chip stays even if the item is gone; the pane shows its error state.
 -->
 <template>
-  <div class="pane-chip-row chat-fade-in">
+  <div class="pane-ref-row chat-fade-in">
     <button
       type="button"
-      class="pane-chip"
+      class="pane-ref-button"
       :aria-pressed="pressed ? 'true' : 'false'"
       :title="msg.label"
       @click="onClick"
     >
       <ChatPaneIcon :name="activation.icon(msg.item)" />
-      <span class="pane-chip-text">
-        <small class="pane-chip-caption">Showing in pane</small>
-        <span class="pane-chip-name">{{ msg.label }}</span>
+      <span class="pane-ref-text">
+        <small class="pane-ref-caption">Showing in pane</small>
+        <span class="pane-ref-name">{{ msg.label }}</span>
       </span>
     </button>
   </div>
@@ -58,18 +58,19 @@ function onClick(): void {
 </script>
 
 <style scoped>
-.pane-chip-row { display: flex; margin: 4px 0; }
-.pane-chip {
+/* Class names avoid "chip"/"tag": light themes force a highlight on [class*="chip"] and [class*="tag"]. */
+.pane-ref-row { display: flex; margin: 4px 0; }
+.pane-ref-button {
   display: inline-flex; align-items: center; justify-content: flex-start; gap: 7px;
   max-width: 100%; padding: 7px; border-radius: 8px; cursor: pointer;
   text-align: left; line-height: 1.35;
   background: var(--bg-surface); border: 1px solid var(--border-strong);
   color: var(--text-primary); font: inherit; font-size: 13px;
 }
-.pane-chip:hover { background: var(--bg-surface-hover); }
-.pane-chip:focus-visible { outline: 2px solid var(--accent-primary, var(--accent)); outline-offset: 0; }
-.pane-chip[aria-pressed='true'] { border-color: var(--text-secondary); }
-.pane-chip-text { display: block; min-width: 0; }
-.pane-chip-caption { display: block; font-size: 12px; color: var(--text-secondary); }
-.pane-chip-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-ref-button:hover { background: var(--bg-surface-hover); }
+.pane-ref-button:focus-visible { outline: 2px solid var(--accent-primary, var(--accent)); outline-offset: 0; }
+.pane-ref-button[aria-pressed='true'] { border-color: var(--text-secondary); }
+.pane-ref-text { display: block; min-width: 0; }
+.pane-ref-caption { display: block; font-size: 12px; color: var(--text-secondary); }
+.pane-ref-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
