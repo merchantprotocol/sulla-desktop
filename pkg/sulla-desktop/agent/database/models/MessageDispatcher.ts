@@ -738,9 +738,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   // ── Streaming: update in-place, but respect segment boundaries ──
   if (kind === 'streaming' && role === 'assistant') {
     // Streaming chunks carry the FULL accumulated text-so-far, not deltas.
-    // First preference: an open streaming bubble — replace its content.
-    let existingIdx = -1;
-    for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    // First preference: the bubble this chunk's numbered segment already
+    // owns. replyStreamId + replySegment is the bubble's identity, so a later
+    // chunk updates it in place even after a tool card sealed it. A provider
+    // tool card is sent a microtask after the text around it and can land
+    // between two chunks of one segment; arrival order must never copy the
+    // reply into a second bubble. (An unnumbered id may span several bubbles
+    // split by boundaries, so it keeps the open-bubble rule below.)
+    let existingIdx = replySegment === undefined ? -1 : ctx.messages.findLastIndex(m =>
+      m.kind === 'streaming' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
+      m.replyStreamId === replyStreamId && m.replySegment === replySegment);
+    // Next: an open streaming bubble of this reply — replace its content.
+    for (let i = ctx.messages.length - 1; existingIdx === -1 && i >= 0; i--) {
       const m = ctx.messages[i];
       if (replyBoundary(m)) break;
       if (m.kind === 'streaming' && m.role === 'assistant' && m.threadId === msgThreadId && belongsToReply(m) && !(m as any)._completed) {

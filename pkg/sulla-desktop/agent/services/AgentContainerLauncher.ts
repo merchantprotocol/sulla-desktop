@@ -2038,7 +2038,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           recoveryWorkspacePath: cleanupReceipt.recoveryWorkspacePath,
         });
       };
-      const emitProvider = async(content: string, kind: string, replyStreamId?: string, replyDisposition?: 'interim' | 'final') => {
+      const emitProvider = async(content: string, kind: string, replyStreamId?: string, replyDisposition?: 'interim' | 'final', replySegment?: number) => {
         const metadata = run.state.metadata as any;
         const channel = metadata.parentWsChannel || metadata.wsChannel;
         const threadId = metadata.parentConversationId || metadata.threadId;
@@ -2048,6 +2048,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           data: {
             content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now(),
             ...(replyStreamId ? { replyStreamId } : {}),
+            ...(replyStreamId && replySegment !== undefined ? { replySegment } : {}),
             ...(replyDisposition ? { replyDisposition } : {}),
           },
         }).catch(() => {});
@@ -2068,7 +2069,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       proc.once('close', () => { void activeStepRecorder.closeOpenSteps() });
       // Same segment rules as BaseNode: one bubble per continuous reply, one id per bubble.
       const replyStream = new ContainerReplyStream(
-        (content, kind, replyStreamId, replyDisposition) => { emitProvider(content, kind, replyStreamId, replyDisposition).catch(() => {}) },
+        (content, kind, replyStreamId, replyDisposition, replySegment) => { emitProvider(content, kind, replyStreamId, replyDisposition, replySegment).catch(() => {}) },
         new StreamSegmentPolicy(() => crypto.randomUUID()),
       );
       const processProviderLine = (line: string) => {

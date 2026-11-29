@@ -14,6 +14,7 @@ export type ContainerReplyEmit = (
   kind: 'streaming' | 'streaming_complete' | 'thinking',
   replyStreamId?: string,
   replyDisposition?: ContainerReplyDisposition,
+  replySegment?: number,
 ) => void;
 
 /**
@@ -27,6 +28,12 @@ export type ContainerReplyEmit = (
  */
 export class ContainerReplyStream {
   private static readonly THROTTLE_MS = 50;
+  /**
+   * Every bubble has its own id, so each is segment 0 of that id. Numbering it
+   * lets the chat treat id + segment as the bubble's identity: a chunk that
+   * arrives after another tool card sealed the bubble updates it, never copies it.
+   */
+  private static readonly SEGMENT = 0;
 
   private text = '';
   private lastFlushAt = 0;
@@ -92,7 +99,7 @@ export class ContainerReplyStream {
     const finalId = visible.includes(this.segments.currentSegmentId) ? this.segments.currentSegmentId : visible.at(-1);
     if (finalId && finalId !== this.finalizedId) {
       this.finalizedId = finalId;
-      this.emit('', 'streaming_complete', finalId, 'final');
+      this.emit('', 'streaming_complete', finalId, 'final', ContainerReplyStream.SEGMENT);
     }
     this.text = '';
     this.segments.rotate();
@@ -102,7 +109,7 @@ export class ContainerReplyStream {
   private closeForToolWork(): void {
     this.flush(true);
     if (this.segments.visibleSegmentIds.includes(this.segments.currentSegmentId)) {
-      this.emit('', 'streaming_complete', this.segments.currentSegmentId, 'interim');
+      this.emit('', 'streaming_complete', this.segments.currentSegmentId, 'interim', ContainerReplyStream.SEGMENT);
     }
     this.text = '';
     this.segments.rotate();
@@ -118,7 +125,7 @@ export class ContainerReplyStream {
     this.lastFlushAt = at;
     const content = stripProtocolTagsStreaming(this.text);
     if (!content.trim()) return;
-    this.emit(content, 'streaming', this.segments.currentSegmentId);
+    this.emit(content, 'streaming', this.segments.currentSegmentId, undefined, ContainerReplyStream.SEGMENT);
     this.segments.markVisible();
   }
 
