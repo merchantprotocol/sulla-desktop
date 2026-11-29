@@ -132,13 +132,17 @@ export class Wsl2DockerRuntime {
     let processError: Error | undefined;
     // Kept for the child's whole lifetime: an unhandled late 'error' would crash the main process.
     const onError = (error: Error) => { processError ??= error; };
+    // The listener assigns processError between awaits; read it through a call so TypeScript does not keep a stale narrowing.
+    const currentProcessError = (): Error | undefined => processError;
 
     child.on('error', onError);
     this.childErrorListener = onError;
 
     try {
       while (Date.now() < readyBy) {
-        if (processError) throw new Error(`Could not start rootless Docker: ${ processError.message }`);
+        const startupError = currentProcessError();
+
+        if (startupError) throw new Error(`Could not start rootless Docker: ${ startupError.message }`);
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(`Rootless Docker exited before becoming ready (${ child.signalCode ?? `code ${ child.exitCode }` })`);
         }
@@ -149,7 +153,9 @@ export class Wsl2DockerRuntime {
           await this.sleep(Math.min(pollMs, Math.max(0, readyBy - Date.now())));
           continue;
         }
-        if (processError) throw new Error(`Could not start rootless Docker: ${ processError.message }`);
+        const lateStartupError = currentProcessError();
+
+        if (lateStartupError) throw new Error(`Could not start rootless Docker: ${ lateStartupError.message }`);
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(`Rootless Docker exited while the readiness probe completed (${ child.signalCode ?? `code ${ child.exitCode }` })`);
         }
