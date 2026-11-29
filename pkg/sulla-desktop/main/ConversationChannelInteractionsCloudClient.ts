@@ -111,7 +111,7 @@ export class ConversationChannelInteractionsCloudClient {
     this.assertChannelScope(input);
     const servers = input.orgId === undefined
       ? await this.joinedServerList()
-      : await this.requireOrganizationServer(input);
+      : await this.requireOrganizationServer({ ...input, orgId: input.orgId });
     const capabilities = this.readCapabilities(servers);
     if (!capabilities[capability]) return { supported: false, capability };
     return { supported: true, value: await request() };
