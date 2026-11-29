@@ -41,8 +41,11 @@ describe('StatusRollup ghost exit', () => {
     const second = event('two');
     const third = event('three');
 
+    // Spaced beyond the burst window, so each displaced status keeps its own slow float.
     await wrapper.setProps({ checkIns: [first] });
+    await vi.advanceTimersByTimeAsync(300);
     await wrapper.setProps({ checkIns: [first, second] });
+    await vi.advanceTimersByTimeAsync(300);
     await wrapper.setProps({ checkIns: [first, second, third] });
     await nextTick();
 
@@ -55,12 +58,13 @@ describe('StatusRollup ghost exit', () => {
     expect(initial[0]?.style.getPropertyValue('--rollup-duration')).toBe('1500ms');
     expect(initial[1]?.style.getPropertyValue('--rollup-duration')).toBe('2600ms');
 
-    await vi.advanceTimersByTimeAsync(1_500);
+    // The first ghost started 300 ms before the second.
+    await vi.advanceTimersByTimeAsync(1_200);
     await nextTick();
     expect(wrapper.text()).not.toContain(first.text);
     expect(wrapper.text()).toContain(second.text);
 
-    await vi.advanceTimersByTimeAsync(1_099);
+    await vi.advanceTimersByTimeAsync(1_399);
     await nextTick();
     expect(wrapper.text()).toContain(second.text);
     await vi.advanceTimersByTimeAsync(1);

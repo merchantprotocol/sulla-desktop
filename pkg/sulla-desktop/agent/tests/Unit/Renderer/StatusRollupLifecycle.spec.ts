@@ -192,8 +192,45 @@ describe('StatusRollup live lifecycle', () => {
 
     expect(mostGhosts).toBeLessThanOrEqual(StatusRollupGhostPool.maxGhosts);
     const ghostTexts = wrapper.findAll('.status-rollup__ghost .status-rollup__text').map(ghost => ghost.text());
-    expect(ghostTexts).toEqual(['Action burst-55', 'Action burst-56', 'Action burst-57', 'Action burst-58']);
+    expect(ghostTexts).toEqual(['Action burst-57', 'Action burst-58']);
     expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action burst-59');
+  });
+
+  // risk: lingering backlog — within about a second after a burst ends, only the latest live line is visible (A5).
+  it('clears every burst ghost within a second after the burst ends', async() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const start = Date.now();
+    const events: StatusRollupItem[] = [];
+    for (let index = 0; index < 60; index += 1) {
+      events.push(createItem(`burst-${index}`, 'thread-1', start + index + 1));
+      await wrapper.setProps({ checkIns: [...events] });
+      await vi.advanceTimersByTimeAsync(16);
+    }
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wrapper.findAll('.status-rollup__ghost')).toHaveLength(0);
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action burst-59');
+  });
+
+  // risk: approved motion — a single, spaced status keeps the mockup's slow independent float.
+  it('keeps the full float for a status replaced after a quiet gap', async() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const first = createItem('first', 'thread-1', Date.now() + 1);
+    await wrapper.setProps({ checkIns: [first] });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = createItem('second', 'thread-1', Date.now() + 1);
+    await wrapper.setProps({ checkIns: [first, second] });
+
+    await vi.advanceTimersByTimeAsync(1_400);
+    expect(wrapper.findAll('.status-rollup__ghost .status-rollup__text').map(ghost => ghost.text())).toEqual(['Action first']);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(wrapper.findAll('.status-rollup__ghost')).toHaveLength(0);
   });
 
   // risk: stale activity — with nothing working the line hides, and events seen while idle never replay on the next run.
