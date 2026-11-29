@@ -147,14 +147,13 @@ const conversationOpener = new DecisionConversationOpener(
 );
 const routeGroups = computed(() => routePresenter.group(records.value));
 const routeCount = computed(() => routeGroups.value.yourTurn.length + routeGroups.value.withAgent.length + routeGroups.value.settled.length);
-const routeCounts = computed(() => routePresenter.counts(records.value, legacyPendingCount.value));
+const routeCounts = computed(() => routePresenter.counts(records.value));
 const routeSections = computed(() => [
   { key: 'yours', label: `Your turn · ${routeGroups.value.yourTurn.length}`, items: routeGroups.value.yourTurn },
   { key: 'with-agent', label: `With an agent · ${routeGroups.value.withAgent.length}`, items: routeGroups.value.withAgent },
   { key: 'settled', label: `Settled today · ${routeGroups.value.settled.length}`, items: routeGroups.value.settled },
 ].filter(group => group.items.length));
 const legacyRecords = computed(() => records.value.filter(record => !record.route));
-const legacyPendingCount = computed(() => pending.value.filter(record => !record.route).length);
 const settings = ref(false);
 const search = ref('');
 const busy = ref('');
