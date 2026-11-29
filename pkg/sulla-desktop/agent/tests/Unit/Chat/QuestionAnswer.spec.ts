@@ -15,6 +15,10 @@ describe('question card answers', () => {
       .toEqual(['A. billing_admin on qa-finance only (grant it for one day)']);
   });
 
+  it('keeps the selected option when no own-answer note is entered', () => {
+    expect(answerSelection(['Staging'], '', false)).toEqual(['Staging']);
+  });
+
   it('sends the typed answer alone when no option is chosen', () => {
     expect(answerSelection([], '  test locally  ', false)).toEqual(['test locally']);
   });
