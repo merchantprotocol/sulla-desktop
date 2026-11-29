@@ -188,7 +188,7 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
     try {
       const json = await client.get(this.key(thread));
       const value = json ? JSON.parse(json) as Record<string, unknown> : null;
-      return this.pointerKind(value) === 'file' ? value.id as string : undefined;
+      return value !== null && this.pointerKind(value) === 'file' ? value.id as string : undefined;
     } catch {
       // GC is best-effort; a failed read must never prevent the foreground SETEX/DEL.
       return;
