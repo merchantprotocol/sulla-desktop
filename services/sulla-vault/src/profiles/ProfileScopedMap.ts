@@ -27,17 +27,17 @@ export class ProfileScopedMap<Value> extends Map<string, Value> {
     for (const key of super.keys()) if (key.startsWith(`${this.profileId}\0`)) super.delete(key);
   }
 
-  override *keys(): IterableIterator<string> {
+  override *keys(): MapIterator<string> {
     for (const key of super.keys()) if (key.startsWith(`${this.profileId}\0`)) yield key.slice(this.profileId.length + 1);
   }
 
-  override *values(): IterableIterator<Value> {
+  override *values(): MapIterator<Value> {
     for (const key of super.keys()) if (key.startsWith(`${this.profileId}\0`)) yield super.get(key)!;
   }
 
-  override *entries(): IterableIterator<[string, Value]> {
+  override *entries(): MapIterator<[string, Value]> {
     for (const key of super.keys()) if (key.startsWith(`${this.profileId}\0`)) yield [key.slice(this.profileId.length + 1), super.get(key)!];
   }
 
-  override [Symbol.iterator](): IterableIterator<[string, Value]> { return this.entries(); }
+  override [Symbol.iterator](): MapIterator<[string, Value]> { return this.entries(); }
 }
