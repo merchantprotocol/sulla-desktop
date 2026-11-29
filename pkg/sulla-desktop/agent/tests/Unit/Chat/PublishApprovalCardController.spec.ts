@@ -101,6 +101,13 @@ describe('PublishApprovalCardController', () => {
     expect(controller.settled(failed)).toBe(true);
     const published = PublishApprovalViewBuilder.fromRecord(record({ status: 'approved' }, { publishOutcome: { state: 'published' } }));
     expect(controller.display(published)).toBe('published');
+    // The one decision funnel settles as resolved/approve; Files still has to confirm before it reads Published.
+    const resolvedApprove = { status: 'resolved', outcome: { decision: 'approve' } } as unknown as Partial<DecisionRecord>;
+    const resolvedNotYetPublished = PublishApprovalViewBuilder.fromRecord(record(resolvedApprove));
+    expect(controller.display(resolvedNotYetPublished)).toBe('publishing');
+    expect(controller.canAct(resolvedNotYetPublished, true)).toBe(false);
+    const resolvedPublished = PublishApprovalViewBuilder.fromRecord(record(resolvedApprove, { publishOutcome: { state: 'published' } }));
+    expect(controller.display(resolvedPublished)).toBe('published');
   });
 
   it('cannot approve a draft that failed to load but can still decline it', async() => {

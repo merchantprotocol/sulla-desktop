@@ -103,9 +103,11 @@ export class PublishApprovalViewBuilder {
     const outcomeState = outcome && typeof outcome === 'object'
       ? (outcome as Record<string, unknown>).state
       : undefined;
-    if (record.status === 'approved') {
-      if (outcomeState === 'published' || payloadStatus === 'published') return 'published';
+    const approvalResolved = record.status === 'approved'
+      || record.status === 'resolved' && record.outcome?.decision === 'approve';
+    if (approvalResolved) {
       if (outcomeState === 'failed' || payloadStatus === 'failed') return 'failed';
+      if (outcomeState === 'published' || payloadStatus === 'published') return 'published';
       return 'publishing';
     }
     if (record.payload?.supersededBy && typeof record.payload.supersededBy === 'object') return 'superseded';
@@ -113,7 +115,6 @@ export class PublishApprovalViewBuilder {
     if (payloadStatus === 'declined') return 'declined';
     if (payloadStatus === 'expired') return 'expired';
     if (record.status === 'pending' || record.status === 'deferred') return 'pending';
-    if (record.status === 'resolved' && record.outcome?.decision === 'approve') return 'published';
     if (record.status === 'denied' || record.status === 'resolved' && record.outcome?.decision === 'deny') return 'declined';
     if (record.status === 'expired') return 'expired';
     return 'failed';
