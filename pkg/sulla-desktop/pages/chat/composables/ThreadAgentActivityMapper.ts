@@ -151,11 +151,13 @@ export class ThreadAgentActivityMapper {
     return { running, count, label };
   }
 
-  chartRoot(projection: ThreadAgentActivityProjection, threadId: string | undefined): WorkerChartAgent | null {
+  chartRoot(projection: ThreadAgentActivityProjection, threadId: string | undefined, chatTurnActive = false): WorkerChartAgent | null {
     if (!threadId || projection.scope === 'empty' || !projection.roots.length) return null;
 
     const roots = projection.roots.map(node => this.chartNode(node));
-    if (projection.scope === 'child' && roots.length === 1) return { ...roots[0], role: 'main' };
+    if (projection.scope === 'child' && roots.length === 1) {
+      return { ...roots[0], role: 'main', ...(chatTurnActive ? { state: 'working' as const } : {}) };
+    }
 
     // A root chat can launch several independent top-level jobs. Keep every
     // scoped tree visible under the chat's virtual root instead of dropping siblings.
@@ -164,7 +166,7 @@ export class ThreadAgentActivityMapper {
       name: 'Sulla',
       initials: 'S',
       role: 'main',
-      state: this.aggregateState(roots),
+      state: chatTurnActive ? 'working' : 'idle',
       children: roots,
     };
   }
@@ -275,7 +277,7 @@ export class ThreadAgentActivityMapper {
       role: this.chartRole(agent, node.children.length > 0),
       lane: agent.lane,
       state: this.chartState(agent),
-      model: row.modelStatus?.model ?? null,
+      model: row.modelStatus?.source === 'resolved' ? row.modelStatus.model : null,
       task: row.label?.trim() || undefined,
       startedAt: this.timestamp(row.startedAt),
       finishedAt: this.timestamp(row.endedAt),
@@ -298,19 +300,9 @@ export class ThreadAgentActivityMapper {
     if (agent.urgency === 'failed' || agent.state === 'lost') return 'failed';
     if (agent.urgency === 'needs-you') return 'needs-you';
     if (agent.state === 'quiet') return 'idle';
-    if (agent.state === 'queued' || agent.state === 'parked') return 'parked';
+    if (agent.state === 'queued' || agent.state === 'parked' || agent.state === 'blocked') return 'parked';
     if (agent.state === 'done' || agent.state === 'stopped') return 'done';
     return 'working';
-  }
-
-  private aggregateState(roots: readonly WorkerChartAgent[]): WorkerChartState {
-    const states = roots.map(root => root.state);
-    if (states.includes('failed')) return 'failed';
-    if (states.includes('needs-you')) return 'needs-you';
-    if (states.includes('working')) return 'working';
-    if (states.includes('parked')) return 'parked';
-    if (states.includes('idle')) return 'idle';
-    return 'done';
   }
 
   private stateLabel(state: PresentedThreadAgent['state']): string {

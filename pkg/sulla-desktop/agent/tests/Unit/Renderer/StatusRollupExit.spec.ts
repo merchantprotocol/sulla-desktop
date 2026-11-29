@@ -23,48 +23,75 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('StatusRollup trail exit', () => {
-  // risk: missed/lingering activity — a displaced item must enter its leave animation and be removed when it ends.
-  it('floats and fades displaced items with independent stagger/drift, then removes them', async() => {
-    vi.useFakeTimers();
-    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-    vi.spyOn(window, 'getComputedStyle').mockReturnValue({
-      transform: 'matrix(1, 0, 0, 1, 0, 0)',
-      transitionProperty: 'transform, opacity',
-      transitionDuration: '0.42s, 0.7s',
-      transitionDelay: '0.024s, 0s',
-      getPropertyValue: () => '',
-    } as CSSStyleDeclaration);
-    const items: StatusRollupItem[] = Array.from({ length: 4 }, (_, index) => ({
-      key: `item-${ index }`, threadId: 'thread-1', agentId: `agent-${ index }`, agentName: `Worker ${ index }`,
-      text: `Work ${ index }`, observedAt: Date.now() + index,
-    }));
+class RollupRun {
+  readonly items: StatusRollupItem[] = Array.from({ length: 4 }, (_, index) => ({
+    key: `item-${ index }`, threadId: 'thread-1', agentId: `agent-${ index }`, agentName: `Worker ${ index }`,
+    text: `Work ${ index }`, observedAt: Date.now() + index,
+  }));
 
+  async start(): Promise<VueWrapper> {
     wrapper = mount(StatusRollup, {
       attachTo: document.body,
-      props: { threadId: 'thread-1', checkIns: [items[0]!] },
-      global: { stubs: { TransitionGroup: false } },
+      props: { threadId: 'thread-1', active: true, runEpoch: 0, checkIns: [this.items[0]!] },
     });
     await nextTick();
-    for (let count = 2; count <= items.length; count += 1) {
-      await wrapper.setProps({ checkIns: items.slice(0, count) });
+    for (let count = 2; count <= this.items.length; count += 1) {
+      await wrapper.setProps({ checkIns: this.items.slice(0, count) });
       await vi.advanceTimersByTimeAsync(1_300);
       await nextTick();
-      if (count === 3) {
-        const staged = Array.from(wrapper.element.querySelectorAll<HTMLElement>('.status-rollup__trail-item'));
-        expect(staged.map(item => [item.style.getPropertyValue('--rollup-exit-stagger'), item.style.getPropertyValue('--rollup-exit-drift')]))
-          .toEqual([['24ms', '-3px'], ['0ms', '3px']]);
-      }
     }
 
-    const leaving = wrapper.element.querySelector<HTMLElement>('.rollup-trail-leave-active');
-    expect(leaving?.classList.contains('rollup-trail-leave-to')).toBe(true);
-    expect(leaving?.textContent).toContain(items[0]!.text);
-    expect(leaving?.style.getPropertyValue('--rollup-exit-stagger')).toBe('24ms');
-    expect(leaving?.style.getPropertyValue('--rollup-exit-drift')).toBe('-3px');
+    return wrapper;
+  }
 
-    await vi.advanceTimersByTimeAsync(701);
+  visibleTexts(view: VueWrapper): string[] {
+    return this.items.map(item => item.text).filter(text => view.text().includes(text));
+  }
+}
+
+describe('StatusRollup trail exit', () => {
+  // risk: lingering activity — displaced check-ins leave the trail instead of piling up beside the live line.
+  it('keeps only the live line and the two most recent displaced check-ins', async() => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    const run = new RollupRun();
+    const view = await run.start();
+
+    expect(run.visibleTexts(view)).toEqual(['Work 1', 'Work 2', 'Work 3']);
+  });
+
+  // risk: lingering activity — a finished run must not leave its status trail over the next reply.
+  it('clears the live line and trail when the run ends, and a new run starts without the old trail', async() => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    const run = new RollupRun();
+    const view = await run.start();
+
+    await view.setProps({ active: false });
     await nextTick();
-    expect(wrapper.element.textContent).not.toContain(items[0]!.text);
+    expect(run.visibleTexts(view)).toEqual([]);
+
+    const fresh: StatusRollupItem = { ...run.items[0]!, key: 'fresh', text: 'Fresh run work', observedAt: Date.now() };
+    await view.setProps({ active: true, runEpoch: 1, checkIns: [fresh] });
+    await vi.advanceTimersByTimeAsync(1_300);
+    await nextTick();
+    expect(view.text()).toContain('Fresh run work');
+    expect(run.visibleTexts(view)).toEqual([]);
+  });
+
+  // risk: lingering activity — Stop/run-end signalled for this thread clears the roll-up even before props update.
+  it('clears immediately on this thread’s run-ended event and ignores other threads', async() => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    const run = new RollupRun();
+    const view = await run.start();
+
+    window.dispatchEvent(new CustomEvent('sulla:chat-run-ended', { detail: { threadId: 'other-thread' } }));
+    await nextTick();
+    expect(run.visibleTexts(view)).toEqual(['Work 1', 'Work 2', 'Work 3']);
+
+    window.dispatchEvent(new CustomEvent('sulla:chat-run-ended', { detail: { threadId: 'thread-1' } }));
+    await nextTick();
+    expect(run.visibleTexts(view)).toEqual([]);
   });
 });

@@ -39,9 +39,18 @@
       <header class="lightbox-header">
         <strong>{{ name }}</strong>
         <span class="lightbox-spacer" />
+        <button
+          type="button"
+          :aria-label="'Download ' + name"
+          :disabled="downloadBusy"
+          @click="emit('download')"
+        >
+          Download
+        </button>
         <button type="button" @click="openInTab">Open in tab</button>
         <button type="button" aria-label="Close preview" @click="closeFullscreen">Close</button>
       </header>
+      <p v-if="downloadError" class="lightbox-error" role="alert">{{ downloadError }}</p>
       <webview
         v-if="fullscreenOpen && !renderError"
         :key="'fullscreen-' + previewGeneration"
@@ -77,7 +86,9 @@ import {
 } from './inlineFilePreview';
 
 const props = defineProps<{
-  fileId: string;
+  fileId:         string;
+  downloadBusy?:  boolean;
+  downloadError?: string;
   name: string;
   path: string;
   source: string;
@@ -86,6 +97,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  download:      [];
   'open-in-tab': [reference: InlineFileActionReference];
 }>();
 
@@ -242,6 +254,7 @@ defineExpose({ openFullscreen });
 </script>
 
 <style scoped>
+.lightbox-error { margin: 0; padding: 8px 12px; color: var(--text-primary); font-size: 12px; }
 .inline-html-preview { min-width: 0; }
 .html-stage { display: flex; justify-content: center; min-height: 400px; background: var(--bg-surface-alt); }
 .html-stage webview { display: flex; width: 100%; height: 400px; border: 0; background: #fff; }
@@ -252,7 +265,7 @@ defineExpose({ openFullscreen });
 .html-stage.view-phone webview { width: 375px; max-width: 100%; height: 560px; box-shadow: 0 0 0 1px var(--border-default); }
 .html-lightbox:not([open]) { display: none; }
 .html-lightbox { position: fixed; inset: 3vh 3vw; width: 94vw; max-width: none; height: 94vh; max-height: none; overflow: hidden; padding: 0; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--elev-float); }
-.html-lightbox::backdrop { background: var(--bg-overlay, rgb(0 0 0 / 55%)); }
+.html-lightbox::backdrop { background: var(--bg-overlay); }
 .lightbox-header { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border-subtle); }
 .lightbox-header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
 .lightbox-spacer { flex: 1; }

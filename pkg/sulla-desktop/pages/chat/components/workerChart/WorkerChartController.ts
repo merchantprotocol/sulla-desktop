@@ -90,7 +90,11 @@ export class WorkerChartController {
   public get selected(): boolean { return this.interaction.selected }
 
   public rowStyle(row: WorkerChartRow): Record<string, string> {
-    return { left: `${this.isRail ? 7.5 : 8 + row.x}px`, top: `${row.y}px` };
+    return {
+      left: `${this.isRail ? 7.5 : 8 + row.x}px`,
+      top: `${row.y}px`,
+      '--worker-chart-name-max-width': `calc(var(--chart-gutter-w, 116px) - 47px - ${row.x}px)`,
+    };
   }
 
   public pulseSequence(row: WorkerChartRow): number {
