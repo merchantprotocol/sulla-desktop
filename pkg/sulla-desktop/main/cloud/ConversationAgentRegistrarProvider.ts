@@ -9,6 +9,9 @@ export class ConversationAgentRegistrarProvider {
   private registrar: ConversationAgentRegistrar | null = null;
 
   set(registrar: ConversationAgentRegistrar): void {
+    if (this.registrar && this.registrar !== registrar) {
+      throw new Error('The shared ConversationAgentRegistrar is already configured; reuse that instance across sign-ins.');
+    }
     this.registrar = registrar;
   }
 

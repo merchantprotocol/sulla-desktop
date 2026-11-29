@@ -667,4 +667,19 @@ describe('ConversationServersA2aListener', () => {
     await tick();
     expect(channels.listCalls).toBe(1);
   });
+
+  it('restarts the singleton listener after a later Cloud sign-in', async() => { // risk: delivery; sign-out must stop catch-up without permanently disabling future sessions
+    const channels = new ChannelSourceFake();
+    const source = new MessageSourceFake(() => ({ messages: [], hasMore: false, latestSeq: 3 }));
+    const { listener } = buildListener({ source, channelSource: channels });
+
+    listener.stop();
+    await listener.onConnected();
+    expect(channels.listCalls).toBe(0);
+
+    listener.start();
+    await listener.onConnected();
+    expect(channels.listCalls).toBe(1);
+    expect(source.calls).toHaveLength(1);
+  });
 });

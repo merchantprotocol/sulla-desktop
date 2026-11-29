@@ -660,10 +660,23 @@ export class BackendGraphWebSocketService {
         senderLabel: (envelope as A2aInboundEnvelope).sender.displayName,
         ids: { messageId, remoteA2a: envelope as A2aInboundEnvelope },
       };
-    return this.agentInbox.receive({
+    const receipt = await this.agentInbox.receive({
       envelope: inboxEnvelope,
       target: { ...target, agentId: localAgentId },
     }, { returnAfterDurableEnqueue: true });
+    if (receipt !== 'duplicate') {
+      const metadata = stop
+        ? { remoteA2aStop: {
+          serverId: stop.serverId,
+          channelId: stop.channelId,
+          threadRootId: stop.threadRootId,
+          maxHops: stop.maxHops,
+          cloudMessageId: stop.cloudMessageId,
+        } }
+        : { remoteA2a: envelope as A2aInboundEnvelope };
+      this.emitMessage(localAgentId, 'remote_a2a_card', { threadId: localThreadId, metadata });
+    }
+    return receipt;
   }
 
   /** Durably surfaces a permanent poison-message skip in its isolated local A2A thread. */
