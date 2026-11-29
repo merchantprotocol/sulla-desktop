@@ -76,6 +76,14 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',
     'pkg/sulla-desktop/pages/conversations/MemberRailGrouper.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationA2aInfoViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationComposerEditor.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationScreenStore.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationServersController.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationChannelSession.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationChannelPaneBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationServerViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryController.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/conversations-no-demo-data.spec.ts',
   ];
 }
 

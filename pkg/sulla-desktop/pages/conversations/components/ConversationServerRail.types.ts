@@ -15,6 +15,11 @@ export interface ConversationServerRailProps {
   homeBadgeCount?: number | null;
   publicServers: readonly ConversationRailServerViewModel[];
   organizationServers: readonly ConversationRailServerViewModel[];
+  /**
+   * The app hides its own mode rail while Conversations is open, so the page needs a way back.
+   * Not in the standalone mockup; drawn with its `.srv.ghost` primitive at the foot of the rail.
+   */
+  showExit?: boolean;
 }
 
 export interface ConversationRailServerTileViewModel extends ConversationRailServerViewModel {

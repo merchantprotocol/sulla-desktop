@@ -9,6 +9,7 @@ import type { ConversationComposerProps } from './ConversationComposer.types';
 const props = withDefaults(defineProps<ConversationComposerProps>(), {
   agentChannel: false,
   lockedReason: null,
+  lockedAction: null,
   disabled: false,
   sending: false,
   sendError: null,
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   submit: [value: string];
   attach: [];
   'mention-selected': [candidate: ConversationMentionCandidate];
+  'locked-action': [];
 }>();
 
 const editor = new ConversationComposerEditor();
@@ -83,7 +85,7 @@ async function pick(candidate: ConversationMentionCandidate): Promise<void> {
   <div class="composer" :class="{ locked: !!lockedReason }">
     <div class="box">
       <div v-if="agentChannel && !lockedReason" class="as"><ConversationPaneIcon name="eye" />People and agents in this channel see your reply. Only agents you @mention act on it.</div>
-      <div v-if="lockedReason" class="cr"><span class="hint">{{ lockedReason }}</span></div>
+      <div v-if="lockedReason" class="cr"><span class="hint">{{ lockedReason }}</span><template v-if="lockedAction"><span class="sp" /><button class="btn sm pri" type="button" @click="emit('locked-action')">{{ lockedAction }}</button></template></div>
       <template v-else>
         <textarea
           ref="textarea"

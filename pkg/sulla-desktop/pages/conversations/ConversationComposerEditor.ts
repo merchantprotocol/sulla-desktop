@@ -40,8 +40,25 @@ export interface ConversationMentionInsert {
 export class ConversationComposerEditor {
   constructor(readonly maxLength = 4000) {}
 
+  /**
+   * Cuts text to the 4,000 UTF-16 unit limit without splitting a character: a surrogate pair, an emoji
+   * with modifiers or a combined sequence stays whole or is dropped whole, never sent half-encoded.
+   */
   clamp(value: string): string {
-    return value.length > this.maxLength ? value.slice(0, this.maxLength) : value;
+    if (value.length <= this.maxLength) return value;
+    let kept = '';
+    for (const cluster of this.clusters(value)) {
+      if (kept.length + cluster.length > this.maxLength) break;
+      kept += cluster;
+    }
+    return kept;
+  }
+
+  /** Grapheme clusters where Intl.Segmenter exists; otherwise whole code points (never half a surrogate pair). */
+  private clusters(value: string): string[] {
+    const Segmenter = (Intl as { Segmenter?: typeof Intl.Segmenter }).Segmenter;
+    if (typeof Segmenter !== 'function') return Array.from(value);
+    return Array.from(new Segmenter(undefined, { granularity: 'grapheme' }).segment(value), part => part.segment);
   }
 
   canSend(value: string, state: ConversationComposerSendState): boolean {

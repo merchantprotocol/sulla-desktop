@@ -38,6 +38,8 @@ export interface ConversationChannelSidebarChannelViewModel {
   notificationPreference?: NotificationLevel | null;
   /** Effective fallback after channel/server defaults; shown by the reset action. */
   serverDefaultLevel?: NotificationLevel;
+  /** The channel's default for every member (owners/admins set it); null when it inherits the server default. */
+  channelDefaultLevel?: NotificationLevel | null;
   notificationMenuOpen?: boolean;
 }
 

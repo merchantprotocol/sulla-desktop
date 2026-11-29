@@ -30,6 +30,7 @@ const emit = defineEmits<{
   notifications: [];
   search: [query: string];
   'toggle-members': [];
+  'locked-action': [];
 }>();
 
 const copy = new ConversationChannelPaneCopy();
@@ -92,6 +93,7 @@ function onSearch(event: Event): void {
       @submit="emit('send', $event)"
       @attach="emit('attach')"
       @mention-selected="emit('mention-selected', $event)"
+      @locked-action="emit('locked-action')"
     />
   </main>
 </template>

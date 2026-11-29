@@ -14,6 +14,7 @@ const emit = defineEmits<{
   (event: 'set-server-notification', level: NotificationLevel): void;
   (event: 'toggle-channel-notifications', channelId: string): void;
   (event: 'set-channel-notification', payload: { channelId: string; level: NotificationLevel | null }): void;
+  (event: 'set-channel-default', payload: { channelId: string; level: NotificationLevel | null }): void;
   (event: 'open-settings'): void;
 }>();
 
@@ -95,6 +96,14 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
               {{ level.label }}<template v-if="channel.notificationLevel === level.id"> · selected</template>
             </button>
             <button v-if="channel.notificationPreference && channel.serverDefaultLevel" class="reset" role="menuitem" @click="emit('set-channel-notification', { channelId: channel.id, level: null })">Use server default · {{ notificationLevels.find(level => level.id === channel.serverDefaultLevel)?.label }}</button>
+            <template v-if="canCreateChannels">
+              <strong class="menu-group">Default for everyone</strong>
+              <small>{{ channel.channelDefaultLevel ? 'Set for this channel' : 'Inherits the server default' }}</small>
+              <button v-for="level in notificationLevels" :key="`default-${level.id}`" role="menuitemradio" :aria-checked="channel.channelDefaultLevel === level.id" @click="emit('set-channel-default', { channelId: channel.id, level: level.id })">
+                {{ level.label }}<template v-if="channel.channelDefaultLevel === level.id"> · selected</template>
+              </button>
+              <button v-if="channel.channelDefaultLevel" class="reset" role="menuitem" @click="emit('set-channel-default', { channelId: channel.id, level: null })">Use server default for everyone</button>
+            </template>
           </div>
         </span>
       </div>
@@ -150,6 +159,7 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
 .bell .i{width:14px;height:14px}
 .notify-menu{position:absolute;top:calc(100% + 5px);right:0;z-index:30;width:225px;padding:8px;background:var(--card-solid);border:1px solid var(--line-2);border-radius:10px;box-shadow:var(--shadow-lg);color:var(--text)}
 .notify-menu strong{display:block;padding:4px 7px 2px;font-size:11px}
+.notify-menu .menu-group{margin-top:6px;padding-top:8px;border-top:1px solid var(--line)}
 .notify-menu small{display:block;padding:0 7px 6px;color:var(--dim);font-size:10.5px}
 .notify-menu button{width:100%;border:0;background:transparent;text-align:left;padding:6px 7px;border-radius:6px;font-size:11.5px}
 .notify-menu button:hover,.notify-menu button[aria-checked="true"]{background:var(--accent-soft);color:var(--accent-2)}

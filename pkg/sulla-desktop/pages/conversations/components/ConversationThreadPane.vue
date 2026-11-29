@@ -2,7 +2,7 @@
 <!--
   An opened thread. The approved mockup shows thread summaries (`.tsum`) but no opened-thread
   layout, so this uses only mockup primitives: the `.side` panel with `h3` headings, `.msg` rows /
-  `.a2a-wrap` cards, `.sys` pills and the `.composer`. Flagged to Jonathon as a design gap.
+  `.a2a-wrap` cards, `.sys` pills and the `.composer`. Flagged as a design gap for review.
 -->
 <script setup lang="ts">
 import { computed } from 'vue';

@@ -148,7 +148,7 @@ function confirm(): void {
         <div class="toggle">
           <div class="tx">
             <b><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg> Private channel</b>
-            <small>{{ draft.private ? 'Only people you add can see it.' : `Everyone in ${ server.name } can see it.` }}</small>
+            <small>{{ draft.private ? 'Only you and people you add can see it.' : `Everyone in ${ server.name } can see it.` }}</small>
           </div>
           <button
             type="button"

@@ -148,7 +148,7 @@ export class MemberRailGrouper {
   private personRow(placed: PlacedMember, currentUserId: string | undefined, tag?: RowTag): ConversationMemberRailRow {
     const { member, person } = placed;
     const isSelf = member.userId === currentUserId;
-    const name = person?.displayName.trim() || member.userId;
+    const name = person?.displayName.trim() || 'Member';
     const presence = person?.presence;
     const subtitle = presence && presence !== 'offline' ? PRESENCE_LABEL[presence] : undefined;
     return {

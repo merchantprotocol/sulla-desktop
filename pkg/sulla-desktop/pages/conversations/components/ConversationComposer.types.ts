@@ -17,6 +17,8 @@ export interface ConversationComposerProps {
   agentChannel?: boolean;
   /** When set, the composer is the mockup's `.composer.locked` with this line instead of a textarea. */
   lockedReason?: string | null;
+  /** A real action beside the locked line (e.g. "Join server"); emitted as `locked-action`. */
+  lockedAction?: string | null;
   disabled?: boolean;
   sending?: boolean;
   sendError?: string | null;
