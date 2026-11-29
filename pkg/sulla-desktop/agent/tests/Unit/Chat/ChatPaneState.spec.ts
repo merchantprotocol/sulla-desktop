@@ -143,4 +143,34 @@ describe('chat pane per-chat state', () => {
     ipc.emit(CHAT_PANE_SHOW_CHANNEL, show('thread-a', review, 'user'));
     expect(mine.snapshot().item).toEqual(playbook);
   });
+
+  it('shows A again after A → B → A with distinct requestIds', () => {
+    // risk: data accuracy — the pane stuck on B because A was "already shown" earlier
+    const controller = new ChatPaneController('thread-a', new ChatPaneStateStore(new MemoryStorage()));
+    expect(controller.apply(show('thread-a', playbook, 'agent', 'req-a1'))).toBe('shown');
+    expect(controller.apply(show('thread-a', review, 'agent', 'req-b'))).toBe('shown');
+    expect(controller.apply(show('thread-a', playbook, 'agent', 'req-a2'))).toBe('shown');
+    expect(controller.snapshot()).toMatchObject({ item: playbook, open: true, showCount: 3 });
+    // A user chip click for B afterwards also brings B back.
+    expect(controller.apply(show('thread-a', review, 'user', 'req-b2'))).toBe('shown');
+    expect(controller.snapshot().item).toEqual(review);
+  });
+
+  it('a chat with no backend thread id yet accepts no pane events and persists nothing', () => {
+    // risk: tenant isolation — every not-yet-created chat sharing one '' pane state
+    const storage = new MemoryStorage();
+    const ipc = new FakeIpc();
+    const pending = new ChatPaneController('', new ChatPaneStateStore(storage));
+    const forwarded: string[] = [];
+    const listener = new ChatPaneShowListener(ipc, pending, outcome => forwarded.push(outcome));
+    listener.start();
+
+    ipc.emit(CHAT_PANE_SHOW_CHANNEL, show('', playbook, 'agent'));
+    expect(pending.apply(show('', review, 'user'))).toBe('other-thread');
+    pending.setRatio(45);
+    expect(pending.snapshot()).toMatchObject({ item: null, open: false });
+    expect(forwarded).toEqual([]);
+    expect(storage.values.size).toBe(0);
+    listener.stop();
+  });
 });

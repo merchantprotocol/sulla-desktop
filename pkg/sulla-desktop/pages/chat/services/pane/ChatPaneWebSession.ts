@@ -17,25 +17,44 @@ export interface ChatPaneWebState {
   loadedAt:     string | null;
 }
 
-/** Console marker the wrapper document logs each time its page frame loads. */
-export const CHAT_PANE_WEB_FRAME_LOADED = 'sulla-pane:frame-load';
+/**
+ * What the web body must do to its guest:
+ * - `load`: point the existing guest at a new address,
+ * - `reload`: reload the page the guest is showing,
+ * - `remount`: the guest is gone; create a fresh one starting at `url`.
+ */
+export type ChatPaneWebCommand =
+  | { type: 'load'; url: string }
+  | { type: 'reload' }
+  | { type: 'remount'; url: string };
+
+type ErrorCause = 'none' | 'address' | 'load' | 'timeout' | 'gone';
 
 /**
- * Builds the isolated web document and tracks navigation for the pane's web body.
+ * Tracks navigation for the pane's web body.
  *
- * The page runs in the same partition and policy as inline HTML previews
- * (sandboxed webview, no Node, private network blocked, no downloads, popups
- * only after a gesture). That policy only admits data: guests, so the page is
- * hosted in a sandboxed iframe (no allow-popups/top-navigation/downloads)
- * inside a fixed data: wrapper.
+ * The page is the pane's own top-level `<webview>` guest in the dedicated
+ * `sulla-chat-pane-web` partition (sandboxed, no Node, private network blocked,
+ * no downloads, popups only after a gesture and only as in-app tabs; see
+ * main/InlineHtmlPreviewSessionPolicy). Because the page is the guest's main
+ * frame, only main-frame events move the address bar or the status: nested
+ * iframes navigating inside the page never do.
+ *
+ * The guest always exists. When the first address is refused it starts on
+ * about:blank, so a valid address typed afterwards loads into it.
  */
 export class ChatPaneWebSession {
   static readonly LOAD_TIMEOUT_MS = 15_000;
+  static readonly BLANK = 'about:blank';
   static readonly PRIVATE_MESSAGE = 'This address is blocked in the pane (private or local network).';
+  static readonly INVALID_MESSAGE = 'Only public http and https addresses open in the pane.';
 
+  /** The first address the guest loads, or '' when it was refused. */
   readonly initialUrl: string;
   private state: ChatPaneWebState;
-  private awaitingFrameCommit = true;
+  private errorCause: ErrorCause = 'none';
+  /** The page the guest's main frame last committed (credential-free), '' for none. */
+  private committedUrl = '';
   private loadTimer: unknown = null;
   private readonly listeners = new Set<(state: ChatPaneWebState) => void>();
 
@@ -48,12 +67,14 @@ export class ChatPaneWebSession {
     const normalized = this.address.normalize(initialUrl);
     const blocked = normalized !== null && this.address.isObviouslyPrivate(normalized);
     this.initialUrl = normalized && !blocked ? normalized : '';
-    this.state = {
-      address: normalized ?? '', status: this.initialUrl ? 'loading' : 'error',
-      error: blocked ? ChatPaneWebSession.PRIVATE_MESSAGE : this.initialUrl ? '' : 'This web address can’t be shown. Only public http and https pages open in the pane.',
-      canGoBack: false, canGoForward: false, loadedAt: null,
-    };
+    this.state = { address: normalized ?? '', status: 'loading', error: '', canGoBack: false, canGoForward: false, loadedAt: null };
     if (this.initialUrl) this.armTimeout();
+    else this.fail('address', blocked ? ChatPaneWebSession.PRIVATE_MESSAGE : 'This web address can’t be shown. Only public http and https pages open in the pane.');
+  }
+
+  /** The guest's starting `src`: the page, or a blank document the user can navigate from. */
+  initialSource(): string {
+    return this.initialUrl || ChatPaneWebSession.BLANK;
   }
 
   snapshot(): ChatPaneWebState { return { ...this.state } }
@@ -63,78 +84,80 @@ export class ChatPaneWebSession {
     return () => { this.listeners.delete(listener) };
   }
 
-  /** The data: wrapper for the webview `src`; built once per mount. */
-  wrapperDataUrl(): string {
-    const src = this.escapeAttribute(this.initialUrl || 'about:blank');
-    const html = '<!doctype html><html><head><meta charset="utf-8">'
-      + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; frame-src http: https:; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'">'
-      + '<style>html,body{margin:0;height:100%;background:#fff}iframe{display:block;width:100%;height:100%;border:0}</style></head><body>'
-      + `<iframe id="page" src="${ src }" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer" allow=""></iframe>`
-      + `<script>document.getElementById('page').addEventListener('load',function(){console.log('${ CHAT_PANE_WEB_FRAME_LOADED }')})</script>`
-      + '</body></html>';
-    return `data:text/html;charset=utf-8,${ encodeURIComponent(html) }`;
-  }
-
-  /**
-   * Validates an address-bar entry. Returns the script that points the page
-   * frame at it, or null (with an error state) when the address isn't allowed.
-   */
-  navigate(input: string): string | null {
+  /** Validates an address-bar entry; returns the guest command, or null (with an error state) when refused. */
+  navigate(input: string): ChatPaneWebCommand | null {
     const normalized = this.address.normalize(input);
     if (!normalized) {
-      this.update({ status: 'error', error: 'Only public http and https addresses open in the pane.' });
+      this.fail('address', ChatPaneWebSession.INVALID_MESSAGE);
       return null;
     }
     if (this.address.isObviouslyPrivate(normalized)) {
-      this.update({ address: normalized, status: 'error', error: ChatPaneWebSession.PRIVATE_MESSAGE });
+      this.fail('address', ChatPaneWebSession.PRIVATE_MESSAGE, normalized);
       return null;
     }
-    this.awaitingFrameCommit = true;
-    this.update({ address: normalized, status: 'loading', error: '' });
-    this.armTimeout();
-    return `document.getElementById('page').src = ${ JSON.stringify(normalized) };`;
+    const replaceGuest = this.errorCause === 'gone';
+    this.startLoading(normalized);
+    return replaceGuest ? { type: 'remount', url: normalized } : { type: 'load', url: normalized };
   }
 
-  /** Reload re-points the frame at the current address (the frame is cross-origin to the wrapper). */
-  reload(): string | null {
-    return this.navigate(this.state.address || this.initialUrl);
+  /** Reload: the guest reloads its page; a refused or never-loaded address is re-validated and loaded. */
+  reload(): ChatPaneWebCommand | null {
+    const target = this.state.address || this.initialUrl;
+    if (this.errorCause === 'gone') return this.navigate(target);
+    if (this.committedUrl && this.committedUrl === target) {
+      this.startLoading(target);
+      return { type: 'reload' };
+    }
+    return this.navigate(target);
   }
 
-  /** Back/forward are driven by the webview's joint session history. */
+  /** Back/forward are driven by the guest's own session history. */
   historyChanged(canGoBack: boolean, canGoForward: boolean): void {
     if (canGoBack === this.state.canGoBack && canGoForward === this.state.canGoForward) return;
     this.update({ canGoBack, canGoForward });
   }
 
-  /** `did-frame-navigate`: the first sub-frame commit after a navigation request is the page frame. */
-  frameNavigated(url: string, isMainFrame: boolean): void {
-    if (isMainFrame || !this.awaitingFrameCommit) return;
+  /** `did-start-navigation`: a new main-frame document (link click, redirect, back/forward) is loading. */
+  navigationStarted(url: string, isMainFrame: boolean, isInPlace: boolean): void {
+    if (!isMainFrame || isInPlace) return;
     const normalized = this.address.normalize(url);
     if (!normalized) return;
-    this.awaitingFrameCommit = false;
-    if (this.state.status !== 'loading') this.armTimeout();
-    this.update({ address: normalized, status: 'loading', error: '' });
+    this.startLoading(normalized);
   }
 
-  /** The wrapper reported its page frame loaded. A later in-frame navigation commits first again. */
-  frameLoaded(): void {
+  /** `did-navigate` (main frame only): the page at `url` committed. */
+  navigated(url: string): void {
+    const normalized = this.address.normalize(url);
+    if (!normalized) return;
+    this.committedUrl = normalized;
+    if (normalized !== this.state.address) this.update({ address: normalized });
+  }
+
+  /** `did-navigate-in-page`: hash/pushState changes; only the page's own frame moves the address. */
+  navigatedInPage(url: string, isMainFrame: boolean): void {
+    if (!isMainFrame) return;
+    this.navigated(url);
+  }
+
+  /** `did-finish-load` (main frame only). A late finish also clears a load timeout. */
+  loadFinished(): void {
+    if (!this.committedUrl) return; // the blank starting document
+    if (this.state.status === 'error' && this.errorCause !== 'timeout') return;
     this.clearTimeout();
-    this.awaitingFrameCommit = true;
-    if (this.state.status === 'error') return;
+    this.errorCause = 'none';
     this.update({ status: 'ready', error: '', loadedAt: this.now().toISOString() });
   }
 
-  /** `did-fail-load`; aborted loads (-3) are not failures. */
+  /** `did-fail-load`; only the page's own (main) frame fails the pane, and aborted loads (-3) are not failures. */
   loadFailed(errorCode: number, validatedUrl: string, isMainFrame: boolean): void {
-    if (errorCode === -3) return;
-    if (!isMainFrame && !this.isPageUrl(validatedUrl)) return;
-    this.clearTimeout();
-    this.update({ status: 'error', error: this.describeFailure(errorCode) });
+    if (errorCode === -3 || !isMainFrame) return;
+    const normalized = this.address.normalize(validatedUrl);
+    this.fail('load', this.describeFailure(errorCode), normalized ?? undefined);
   }
 
   guestGone(): void {
-    this.clearTimeout();
-    this.update({ status: 'error', error: 'The page stopped unexpectedly. Reload to try again.' });
+    this.committedUrl = '';
+    this.fail('gone', 'The page stopped unexpectedly. Reload to try again.');
   }
 
   dispose(): void {
@@ -142,14 +165,19 @@ export class ChatPaneWebSession {
     this.listeners.clear();
   }
 
-  private isPageUrl(url: string): boolean {
-    const normalized = this.address.normalize(url);
-    if (!normalized) return false;
-    return normalized === this.state.address || normalized === this.initialUrl;
+  private startLoading(normalized: string): void {
+    this.armTimeout();
+    this.errorCause = 'none';
+    this.update({ address: normalized, status: 'loading', error: '' });
+  }
+
+  private fail(cause: ErrorCause, message: string, address?: string): void {
+    this.clearTimeout();
+    this.errorCause = cause;
+    this.update({ ...(address ? { address } : {}), status: 'error', error: message });
   }
 
   private describeFailure(code: number): string {
-    if (code === -27) return 'This site doesn’t allow being shown inside another app. Open it in a tab instead.';
     if (code === -20) return ChatPaneWebSession.PRIVATE_MESSAGE;
     if (code === -105 || code === -137) return 'This site couldn’t be found. Check the address.';
     if (code === -106) return 'You’re offline. Reload when you’re connected.';
@@ -160,7 +188,7 @@ export class ChatPaneWebSession {
     this.clearTimeout();
     this.loadTimer = this.timers.setTimeout(() => {
       this.loadTimer = null;
-      if (this.state.status === 'loading') this.update({ status: 'error', error: 'This page took too long to load. Reload to try again, or open it in a tab.' });
+      if (this.state.status === 'loading') this.fail('timeout', 'This page took too long to load. Reload to try again, or open it in a tab.');
     }, ChatPaneWebSession.LOAD_TIMEOUT_MS);
   }
 
@@ -172,9 +200,5 @@ export class ChatPaneWebSession {
   private update(patch: Partial<ChatPaneWebState>): void {
     this.state = { ...this.state, ...patch };
     for (const listener of [...this.listeners]) listener(this.snapshot());
-  }
-
-  private escapeAttribute(value: string): string {
-    return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 }

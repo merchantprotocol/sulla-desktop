@@ -25,19 +25,20 @@
     </form>
     <div class="cpane-web-stage">
       <webview
-        v-if="mounted"
         ref="guest"
         :key="'web-' + generation"
         :partition="partition"
-        :src="wrapperUrl"
+        :src="source"
+        allowpopups
         :aria-label="'Web page: ' + state.address"
-        webpreferences="nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,disablePopups=yes,experimentalFeatures=no,plugins=no,enableBlinkFeatures=,navigateOnDragDrop=no,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no"
-        @did-frame-navigate="onFrameNavigate"
-        @did-navigate-in-page="syncHistory"
+        webpreferences="nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,disablePopups=no,experimentalFeatures=no,plugins=no,enableBlinkFeatures=,navigateOnDragDrop=no,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no"
+        @dom-ready="onDomReady"
+        @did-start-navigation="onStartNavigation"
+        @did-navigate="onNavigate"
+        @did-navigate-in-page="onNavigateInPage"
+        @did-finish-load="onFinishLoad"
         @did-fail-load="onFailLoad"
-        @console-message="onConsole"
         @render-process-gone="session.guestGone()"
-        @unresponsive="session.guestGone()"
       />
       <div v-if="state.status === 'loading'" class="cpane-web-loading" role="status">Loading page…</div>
       <ChatPaneNotice v-if="state.status === 'error'" class="cpane-web-error" tone="error" :message="state.error">
@@ -51,10 +52,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 
-import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
+import { CHAT_PANE_WEB_PARTITION } from '@pkg/shared/chatPaneWeb';
 import type { ChatPaneBodyMeta } from '@pkg/pages/chat/services/pane/ChatPaneBodyMeta';
 import type { ChatPaneServices } from '@pkg/pages/chat/services/pane/ChatPaneServices';
-import { CHAT_PANE_WEB_FRAME_LOADED, type ChatPaneWebState } from '@pkg/pages/chat/services/pane/ChatPaneWebSession';
+import type { ChatPaneWebCommand, ChatPaneWebState } from '@pkg/pages/chat/services/pane/ChatPaneWebSession';
 
 import ChatPaneNotice from './ChatPaneNotice.vue';
 
@@ -63,23 +64,28 @@ interface WebviewElement extends HTMLElement {
   canGoForward(): boolean;
   goBack(): void;
   goForward(): void;
-  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+  reload(): void;
+  loadURL(url: string): Promise<void>;
 }
+type GuestEvent = Event & { url?: string; isMainFrame?: boolean; isInPlace?: boolean; errorCode?: number; validatedURL?: string };
 
 const props = defineProps<{ url: string; title?: string; services: ChatPaneServices }>();
 const emit = defineEmits<{ meta: [meta: ChatPaneBodyMeta]; 'open-in-tab': [] }>();
 
-// Same partition and preferences the inline HTML preview policy pins for every guest.
-const partition = INLINE_HTML_PREVIEW_PARTITION;
+// The pane browser's own in-memory partition; the main-process policy pins its isolation.
+const partition = CHAT_PANE_WEB_PARTITION;
 
 const session = props.services.createWebSession(props.url);
-const wrapperUrl = session.wrapperDataUrl();
 const state = ref<ChatPaneWebState>(session.snapshot());
 const draft = ref(state.value.address);
 const editing = ref(false);
 const guest = ref<WebviewElement | null>(null);
-const mounted = ref(false);
+// Set once per guest: changing a webview's src attribute would navigate it behind the session's back.
+const source = ref(session.initialSource());
 const generation = ref(0);
+// Guest methods throw until the guest has attached; a command issued before then waits for dom-ready.
+let guestReady = false;
+let queued: ChatPaneWebCommand | null = null;
 const display = computed(() => props.services.address.display(state.value.address));
 // The agent's title names the page it opened; after the user navigates elsewhere, name the host instead.
 const pageName = computed(() => (props.title && state.value.address === session.initialUrl ? props.title : props.services.address.host(state.value.address)));
@@ -90,52 +96,70 @@ const stop = session.subscribe(next => {
   emit('meta', { name: pageName.value, location: display.value, updatedAt: next.loadedAt, icon: 'browser', canOpenInTab: !!next.address, address: next.address });
 });
 
-/** Runs an address-bar/reload navigation for the user's own click or Enter (a real gesture, so history keeps the entry). */
-function run(script: string | null): void {
-  if (!script || !guest.value) return;
-  void guest.value.executeJavaScript(script, true).catch(() => undefined);
+function run(command: ChatPaneWebCommand | null): void {
+  if (!command) return;
+  if (command.type === 'remount') {
+    guestReady = false;
+    queued = null;
+    source.value = command.url;
+    generation.value++;
+    return;
+  }
+  const view = guest.value;
+  if (!view || !guestReady) {
+    queued = command;
+    return;
+  }
+  if (command.type === 'reload') view.reload();
+  else void view.loadURL(command.url).catch(() => undefined); // failures arrive as did-fail-load
 }
 function go(): void {
   editing.value = false;
   (document.activeElement as HTMLElement | null)?.blur?.();
   run(session.navigate(draft.value));
 }
-function reload(): void {
-  if (state.value.status === 'error' && !guest.value) {
-    generation.value++;
-    return;
-  }
-  run(session.reload());
-}
+function reload(): void { run(session.reload()) }
 function cancelEdit(): void {
   draft.value = state.value.address;
   (document.activeElement as HTMLElement | null)?.blur?.();
 }
-function back(): void { guest.value?.goBack() }
-function forward(): void { guest.value?.goForward() }
+function back(): void { if (guestReady) guest.value?.goBack() }
+function forward(): void { if (guestReady) guest.value?.goForward() }
 function syncHistory(): void {
   const view = guest.value;
-  if (!view) return;
-  try { session.historyChanged(view.canGoBack(), view.canGoForward()) } catch { /* guest not attached yet */ }
+  if (!view || !guestReady) return;
+  try { session.historyChanged(view.canGoBack(), view.canGoForward()) } catch { /* guest detached */ }
 }
-function onFrameNavigate(event: Event): void {
-  const detail = event as Event & { url?: string; isMainFrame?: boolean };
-  session.frameNavigated(String(detail.url ?? ''), detail.isMainFrame === true);
+function onDomReady(): void {
+  guestReady = true;
+  const pending = queued;
+  queued = null;
+  run(pending);
+  syncHistory();
+}
+function onStartNavigation(event: Event): void {
+  const detail = event as GuestEvent;
+  session.navigationStarted(String(detail.url ?? ''), detail.isMainFrame === true, detail.isInPlace === true);
+}
+function onNavigate(event: Event): void {
+  session.navigated(String((event as GuestEvent).url ?? ''));
+  syncHistory();
+}
+function onNavigateInPage(event: Event): void {
+  const detail = event as GuestEvent;
+  session.navigatedInPage(String(detail.url ?? ''), detail.isMainFrame === true);
+  syncHistory();
+}
+function onFinishLoad(): void {
+  session.loadFinished();
   syncHistory();
 }
 function onFailLoad(event: Event): void {
-  const detail = event as Event & { errorCode?: number; validatedURL?: string; isMainFrame?: boolean };
+  const detail = event as GuestEvent;
   session.loadFailed(Number(detail.errorCode ?? 0), String(detail.validatedURL ?? ''), detail.isMainFrame === true);
-}
-function onConsole(event: Event): void {
-  const detail = event as Event & { message?: string };
-  if (detail.message !== CHAT_PANE_WEB_FRAME_LOADED) return;
-  session.frameLoaded();
-  syncHistory();
 }
 
 onMounted(() => {
-  mounted.value = !!session.initialUrl;
   emit('meta', { name: pageName.value, location: display.value, updatedAt: null, icon: 'browser', canOpenInTab: !!state.value.address, address: state.value.address });
 });
 onBeforeUnmount(() => {
