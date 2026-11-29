@@ -39,6 +39,7 @@ export interface ConversationAgentRegistrarSyncPairResult {
 export class ConversationAgentRegistrar {
   private registrationsByPair = new Map<string, AgentRegistration>();
   private localAgentsByRegistration = new Map<string, LocalAgentRegistration>();
+  private readonly loggedCloudUnreachableCauses = new Set<string>();
   private operationTail: Promise<void> = Promise.resolve();
   private snapshotReady = false;
 
@@ -102,7 +103,7 @@ export class ConversationAgentRegistrar {
             // Flag-disabled and forbidden organizations are resolved as not registered. They must
             // not make otherwise-valid organizations unreadable to the inbound listener.
           } else {
-            this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message}${ status }`);
+            this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message}${ status }${ this.cloudUnreachableCauseSuffix(error) }`);
             if (cached?.status === 'active') {
               nextByPair.set(pairKey, cached);
               nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
@@ -121,7 +122,7 @@ export class ConversationAgentRegistrar {
         results.push({ ...pair, status: 'archived' });
       } catch (error) {
         const message = this.errorMessage(error);
-        this.logger.warn(`[ConversationAgentRegistrar] Archival failed for org=${ pair.orgId }, agent=${ pair.localAgentId }: ${ message }`);
+        this.logger.warn(`[ConversationAgentRegistrar] Archival failed for org=${ pair.orgId }, agent=${ pair.localAgentId }: ${ message }${ this.cloudUnreachableCauseSuffix(error) }`);
         results.push({ ...pair, status: 'archive_failed', error: message });
       }
     }
@@ -213,6 +214,15 @@ export class ConversationAgentRegistrar {
 
   private errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  private cloudUnreachableCauseSuffix(error: unknown): string {
+    if (!(error instanceof A2aCloudError) || error.code !== 'cloud_unreachable' || !error.diagnosticCause) return '';
+    const cause = error.diagnosticCause;
+    const key = JSON.stringify(cause);
+    if (this.loggedCloudUnreachableCauses.has(key)) return '';
+    this.loggedCloudUnreachableCauses.add(key);
+    return ` (cause: ${ cause.name }: ${ cause.message })`;
   }
 
   private definitiveRefusalStatus(error: unknown): 403 | 404 | null {

@@ -153,9 +153,7 @@ export class SullaCloudService {
       injections: [], responseType: input.responseType ?? 'json',
     };
     const { credential, item } = await this.freshSullaCloudAccessToken(request, true);
-    const allowedHeaders = new Set(['accept', 'content-type', 'x-sulla-timestamp', 'x-sulla-device-signature', 'x-sulla-support-token']);
-    const headers = Object.fromEntries(Object.entries(input.headers ?? {})
-      .filter(([name, value]) => allowedHeaders.has(name.toLowerCase()) && typeof value === 'string'));
+    const headers = SullaCloudDesktopRoutePolicy.filterRequestHeaders(input.headers);
     headers.authorization = `Bearer ${ credential }`;
     const body = input.bodyEncoding === 'base64' && typeof input.body === 'string' ? Buffer.from(input.body, 'base64') : input.body;
     const pinned = await this.host.parts.upstream.validateTarget(target.toString());
