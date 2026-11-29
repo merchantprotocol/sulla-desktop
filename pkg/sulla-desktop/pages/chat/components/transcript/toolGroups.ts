@@ -78,7 +78,7 @@ export class TranscriptReporting {
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
-      for (const entry of this.project(message, level, needsHumanDecision)) {
+      for (const entry of this.project(message, level, needsHumanDecision, viewLevel)) {
         if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById, legacyFinalReplyIds)) entries.push(entry);
       }
     }
@@ -140,7 +140,12 @@ export class TranscriptReporting {
     return false;
   }
 
-  private *project(message: Message, level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): Iterable<TranscriptEntry> {
+  private *project(
+    message: Message,
+    level: ReportingLevel,
+    needsHumanDecision?: (item: AgentResultItem) => boolean,
+    viewLevel: ReportingLevel = level,
+  ): Iterable<TranscriptEntry> {
     const base = { id: message.id, sourceId: message.id, createdAt: message.createdAt };
     if (message.kind === 'thinking') {
       if (message.chatToolActivity) {
@@ -186,10 +191,12 @@ export class TranscriptReporting {
     if (message.kind === 'subagent' || message.kind === 'subagent_exchange') return;
     if (message.kind === 'proactive') {
       if (message.result) {
-        // Preserve a path to child approvals/questions, but never keep unrelated
-        // tasks from the same result batch in the Standard transcript.
+        // A result is a sub-agent's returned contract: Detailed shows the whole
+        // card. Brief and Standard keep only the items that need the human, so
+        // approvals/questions stay reachable without unrelated batch tasks.
         const items = message.result.items.filter(item => item.decisionIds?.length || needsHumanDecision?.(item));
-        if (items.length) yield { ...base, kind: 'card', label: 'Result', level: 'fatal',
+        if (viewLevel === 'debug') yield { ...base, kind: 'card', label: 'Result', level: items.length ? 'fatal' : 'info', message };
+        else if (items.length) yield { ...base, kind: 'card', label: 'Result', level: 'fatal',
           message: { ...message, result: { ...message.result, items } } };
         return;
       }

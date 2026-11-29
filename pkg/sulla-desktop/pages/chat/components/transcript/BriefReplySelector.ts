@@ -42,7 +42,10 @@ export class BriefReplySelector {
       if (!this.isAssistantReply(message)) continue;
 
       turn.replies.push(message);
+      // A settled legacy reply (no producer disposition) after a stream means
+      // that stream was left open by an old producer, not that the run is live.
       if (message.kind === 'streaming') turn.hasLiveReply = true;
+      else if (this.replyDisposition(message) === undefined && this.isNormalReply(message)) turn.hasLiveReply = false;
     }
 
     if (turn.replies.length) turns.push(turn);
