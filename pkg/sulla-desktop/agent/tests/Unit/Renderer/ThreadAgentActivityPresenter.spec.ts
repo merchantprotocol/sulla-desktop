@@ -306,8 +306,17 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(total(presenter.project(snapshot(1, [row, other]), 'root', at), at)).toBe(4);
     presenter.project(snapshot(2, [row, other]), 'other-chat', at + 1_000);
     const back = presenter.project(snapshot(3, [row, other]), 'root', at + 2_000);
-
     expect(total(back, at + 2_000)).toBe(4);
+
+    // Two more actions while the popup showed another chat: only that delta is new.
+    row.actionCount = 6;
+    row.lastAction = { kind: 'tool', label: 'shell', at: new Date(at + 2_500).toISOString() };
+    presenter.project(snapshot(4, [row, other]), 'other-chat', at + 2_600);
+    const later = presenter.project(snapshot(5, [row, other]), 'root', at + 3_000);
+    const values = buckets.values(mapper.chartRoot(later, 'root')!.children?.[0].activity, at + 3_000);
+
+    expect(values.reduce((sum, value) => sum + value, 0)).toBe(6);
+    expect(values.filter(value => value === 4)).toHaveLength(1);
   });
 
   it('treats a stale first-observed count as baseline and counts only subsequent deltas', () => {
