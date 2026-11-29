@@ -88,10 +88,15 @@ export class TranscriptReporting {
     if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
     // Brief excludes live and explicitly interim assistant segments; only the
     // turn-ending segment is marked final by the stream-completion sentinel.
-    if (level === 'fatal' && entry.kind === 'card' &&
+    if (!this.showsStreamingText(level) && entry.kind === 'card' &&
       (entry.message.kind === 'streaming' ||
         (entry.message.kind === 'sulla' && entry.message.replyDisposition === 'interim'))) return false;
     return !!entry.essential || rank[entry.level] <= rank[level];
+  }
+
+  /** Brief shows only the turn-ending reply; Standard and Detailed show text as it streams. */
+  showsStreamingText(level: ReportingLevel): boolean {
+    return level !== 'fatal';
   }
 
   /** Hide questions while an agent holds them, and after an agent has answered. */

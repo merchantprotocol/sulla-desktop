@@ -137,7 +137,6 @@ describe('Capsule chat composer', () => {
           [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ rows: [] }) },
           [THREAD_AGENT_ACTIVITY_KEY as symbol]: {
             checkIns, projection,
-            rootFallback: ref<StatusRollupItem | null>(null),
             attachConsumer: vi.fn(),
             detachConsumer: vi.fn(),
             consumeCheckIns: vi.fn(),
@@ -212,16 +211,28 @@ describe('Capsule chat composer', () => {
     expectBreathing('2.2s');
     visibilityState.mockRestore();
 
+    // risk: availability (G1) — Sulla visible while another app has focus is still watched; the glow keeps breathing.
     focus?.mockReturnValue(false);
     window.dispatchEvent(new Event('blur'));
     await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
     expect(capsule().get('.composer-capsule').classes()).toContain('is-running');
+    expectBreathing('2.2s');
+
+    // Hidden while unfocused still pauses.
+    const hiddenAgain = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushPromises();
+    expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expectBreathing(false);
+    hiddenAgain.mockRestore();
+    document.dispatchEvent(new Event('visibilitychange'));
 
     focus?.mockReturnValue(true);
     window.dispatchEvent(new Event('focus'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
+    expectBreathing('2.2s');
     controller.stop();
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expectBreathing(false);
@@ -273,7 +284,7 @@ describe('Capsule chat composer', () => {
     // risk: availability — live reply text and queued worker activity keep the capsule responsive without the fallback line.
     capsule().unmount();
     const checkIns = ref<StatusRollupItem[]>([]);
-    const activity = { checkIns, rootFallback: ref(null), projection: ref({}), chartRoot: ref(null), runEpoch: ref(0), setRunActive: vi.fn() };
+    const activity = { checkIns, projection: ref({}), chartRoot: ref(null), runEpoch: ref(0), setRunActive: vi.fn() };
     wrapper = mount(Composer, {
       props: { reportingLevel: 'debug' },
       slots: { 'status-line': '<span class="parent-status">Parent status</span>' },
@@ -394,14 +405,10 @@ describe('Capsule chat composer', () => {
   it('removes visibility listeners when the composer unmounts', () => {
     // risk: resource lifecycle — remounted chats must not retain stale visibility handlers.
     const removeDocumentListener = vi.spyOn(document, 'removeEventListener');
-    const removeWindowListener = vi.spyOn(window, 'removeEventListener');
     capsule().unmount();
     wrapper = undefined;
     expect(removeDocumentListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
-    expect(removeWindowListener).toHaveBeenCalledWith('blur', expect.any(Function));
-    expect(removeWindowListener).toHaveBeenCalledWith('focus', expect.any(Function));
     removeDocumentListener.mockRestore();
-    removeWindowListener.mockRestore();
   });
 
   it('opens attachment controls, toggles mic, sends, and stops through their real components', async() => {

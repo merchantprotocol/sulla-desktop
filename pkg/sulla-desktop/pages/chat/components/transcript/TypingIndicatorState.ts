@@ -29,6 +29,12 @@ export interface TypingIndicatorInput {
   /** A user message is still waiting for a response, as determined by waitingOn(). */
   readonly waiting: boolean;
   readonly assistantStreaming: boolean;
+  /**
+   * Whether live streaming text renders in the tail at the current reporting
+   * level. Brief hides streaming and interim segments, so there the bubble
+   * keeps the tail until a visible final reply lands.
+   */
+  readonly streamingTextVisible: boolean;
   /** A terminal assistant reply for the latest user turn is already in the transcript. */
   readonly finalReply: boolean;
   readonly retryAvailable: boolean;
@@ -160,7 +166,8 @@ export class TypingIndicatorState {
       this.apply('tool', { toolName: this.toolName(run.tool) });
       return;
     }
-    if (run.phase === 'streaming' || input.assistantStreaming) { this.apply('streaming'); return }
+    const streaming = run.phase === 'streaming' || input.assistantStreaming;
+    if (streaming && input.streamingTextVisible) { this.apply('streaming'); return }
     this.apply('running');
   }
 

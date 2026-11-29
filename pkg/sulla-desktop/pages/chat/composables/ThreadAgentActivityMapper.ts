@@ -116,17 +116,6 @@ export class ThreadAgentActivityMapper {
     return this.statusItem(agent, threadId, agent.row.stateReason?.trim() || this.stateLabel(agent.state), at, key, 'status');
   }
 
-  rootFallback(projection: ThreadAgentActivityProjection, threadId: string | undefined, now: number): StatusRollupItem | null {
-    if (!threadId || projection.scope === 'empty') return null;
-    const ownRows = projection.agents.filter(agent => agent.row.threadId === threadId);
-    // A fallback is only safe when the active thread identifies exactly one of its own agent rows.
-    if (ownRows.length !== 1) return null;
-    const ownRoot = ownRows[0];
-    const lastText = ownRoot.row.lastCheckinSummary?.trim() || ownRoot.row.stateReason?.trim() || this.stateLabel(ownRoot.row.state);
-    const observedAt = this.timestamp(ownRoot.row.lastCheckinAt ?? ownRoot.row.lastActivityAt, now) ?? now;
-    return this.statusItem(ownRoot, threadId, lastText, observedAt, `${ownRoot.row.key}:fallback`, 'status', 'root');
-  }
-
   runningActionStatus(projection: ThreadAgentActivityProjection): ThreadAgentRunningActionStatus {
     let count = 0;
     let label: string | null = null;

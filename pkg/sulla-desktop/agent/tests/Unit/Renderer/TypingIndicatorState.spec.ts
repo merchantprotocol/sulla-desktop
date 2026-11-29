@@ -19,6 +19,7 @@ function input(runState: RunState, overrides: Partial<TypingIndicatorInput> = {}
     agents: [],
     waiting: false,
     assistantStreaming: false,
+    streamingTextVisible: true,
     finalReply: false,
     retryAvailable: false,
     activityAt,
@@ -49,6 +50,21 @@ describe('TypingIndicatorState', () => {
     expect(state.state.kind).toBe('tool');
     expect(state.state.toolName).toBe('read_file');
     expect(state.state.bubbleVisible).toBe(true);
+    state.dispose();
+  });
+
+  // risk: blank tail (T1) — when streaming text is hidden (Brief) the running bubble must stay.
+  it('keeps the running bubble when streaming text is not visible', () => {
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'streaming', startedAt: Date.now(), messageId }, { streamingTextVisible: false }));
+    expect(state.state.kind).toBe('running');
+    expect(state.state.bubbleVisible).toBe(true);
+
+    state.update(input({ phase: 'thinking', startedAt: Date.now(), messageId }, { assistantStreaming: true, streamingTextVisible: false }));
+    expect(state.state.kind).toBe('running');
+
+    state.update(input({ phase: 'idle' }, { streamingTextVisible: false, finalReply: true }));
+    expect(state.state.kind).toBe('hidden');
     state.dispose();
   });
 

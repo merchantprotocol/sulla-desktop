@@ -766,11 +766,15 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       existingIdx = -1;
     }
     if (existingIdx !== -1) {
+      // A late chunk of a segment a tool card already sealed only updates its
+      // text; the thinking that followed that tool card is still live.
+      const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
       ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
-      // Text resumed in the same bubble after thinking: that thinking is over.
-      for (let i = existingIdx + 1; i < ctx.messages.length; i++) {
+      // Text resumed in the same open bubble after thinking: this agent's thinking is over.
+      for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
         const m = ctx.messages[i];
-        if (m.kind === 'thinking' && m.role === 'assistant' && m.threadId === msgThreadId && !(m as any)._completed) {
+        if (m.kind === 'thinking' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
+          !(m as any)._completed) {
           (ctx.messages[i] as any)._completed = true;
         }
       }

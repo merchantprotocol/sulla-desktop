@@ -322,8 +322,10 @@ const statusRunActive = computed(() => remoteChat.remote.value ? remoteChat.runn
 const isRunActive = computed(() => ComposerGlow.isRunning(statusRunActive.value, threadActivity?.projection.value.agents ?? []));
 watch([isRunActive, statusRunActive], ([active, rootTurn]) => threadActivity?.setRunActive(active, rootTurn), { immediate: true, flush: 'sync' });
 const isDocumentHidden = ref(false);
+// Only a truly hidden window pauses the glow; Sulla visible beside another
+// focused app is still being watched, so the halo keeps breathing.
 function updateDocumentVisibility(): void {
-  isDocumentHidden.value = document.visibilityState === 'hidden' || !document.hasFocus();
+  isDocumentHidden.value = document.visibilityState === 'hidden';
 }
 
 // ─── Breathing glow (approved Capsule mockup) ───────────────────────
@@ -850,8 +852,6 @@ onBeforeUnmount(() => {
   controller.openRemoteDiscovery = undefined;
   clearInterval(remoteRefreshTimer);
   document.removeEventListener('visibilitychange', updateDocumentVisibility);
-  window.removeEventListener('blur', updateDocumentVisibility);
-  window.removeEventListener('focus', updateDocumentVisibility);
   window.removeEventListener('online', resumeRemote);
   window.removeEventListener('focus', resumeRemote);
   voiceAdapter.dispose();
@@ -916,8 +916,6 @@ async function prefillFirstRunStarter(): Promise<void> {
 onMounted(() => {
   updateDocumentVisibility();
   document.addEventListener('visibilitychange', updateDocumentVisibility);
-  window.addEventListener('blur', updateDocumentVisibility);
-  window.addEventListener('focus', updateDocumentVisibility);
   remoteChat.mount();
   controller.openRemoteDiscovery = id => { void openDiscoveredThread(id) };
   if (activityContext.tabId) {
