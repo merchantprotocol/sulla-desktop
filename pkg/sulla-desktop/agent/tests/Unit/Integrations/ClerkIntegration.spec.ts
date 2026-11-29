@@ -53,6 +53,7 @@ import { ToolApprovalGate } from '../../../tools/ToolApprovalGate';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { BaseTool } from '../../../tools/base';
 import { currentAgentContainerRuntime } from '../../../services/AgentContainerRuntimeRegistry';
+import { GraphRegistry } from '../../../services/GraphRegistry';
 
 import type { DecisionOutcome, DecisionRecord } from '@pkg/shared/decisions';
 
@@ -1071,6 +1072,86 @@ describe('Clerk guarded egress', () => {
     expect(refreshed).toHaveBeenCalledTimes(3);
     expect(f.authorize).toHaveBeenCalledTimes(1);
     expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('sets the forwarded Clerk worker state from its verified live graph before calling it', async() => {
+    const name = 'clerk_get_user';
+    const threadId = 'verified-forwarded-thread';
+    const binding = {
+      podId: 'forwarded-pod', subject: context.sub, agentId: 'forwarded-agent', jobId: 'forwarded-job',
+      taskIndex: 0, threadId, deviceId: 'forwarded-device', workspacePath: '/fixture',
+    };
+    const state = { metadata: { agentId: binding.agentId, threadId, wsChannel: 'verified-channel', allowedToolNames: [name] } } as BaseThreadState;
+    const host = getMCPServerHost();
+    const originalPort = host['port'];
+    host['port'] = 1;
+    const serviceBearer = 'fixture-desktop';
+    const key = deriveCapabilitySigningKey(serviceBearer);
+    const session = host.registerSession(state, 120_000, binding);
+    const leases = new ContainerSessionLeases(binding, host, [name], 'forwarded-lifecycle', key, 60_000, {
+      replace: async() => {},
+      remove:  async() => {},
+    });
+    const unregister = agentContainerRuntimeRegistry.register(binding, leases);
+    const graphLookup = vi.spyOn(GraphRegistry, 'get').mockImplementation((requestedThreadId) => requestedThreadId === threadId
+      ? { graph: {} as any, state }
+      : null);
+    const now = Math.floor(Date.now() / 1_000);
+    const brokerContext = {
+      v: 1 as const, iss: 'sulla-desktop', aud: 'sulla-tools' as const, sub: binding.subject, agent_id: binding.agentId,
+      pod_id: binding.podId, job_id: binding.jobId, task_index: binding.taskIndex, thread_id: threadId,
+      device_id: binding.deviceId, scopes: [name], iat: now, exp: now + 300, jti: 'broker-jti', request_id: 'broker-request',
+    } as ToolExecutionContext;
+    const localContext = vi.spyOn(configuredVaultBrokerProvider, 'issueLocalBrokerContext').mockResolvedValue(brokerContext);
+    const worker: any = {
+      name,
+      deadlineAt: undefined,
+      state: null,
+      bindClerkCaller: vi.fn(),
+      setState: vi.fn(function(this: any, next: BaseThreadState) { this.state = next }),
+      call: vi.fn(async() => ({ success: true, result: 'fixture result' })),
+    };
+    let stateAtCall: BaseThreadState | null = null;
+    worker.call.mockImplementation(async() => {
+      stateAtCall = worker.state;
+      return { success: true, result: 'fixture result' };
+    });
+    toolRegistry.registerManifests(clerkToolManifests);
+    const createWorker = vi.spyOn(toolRegistry, 'createToolForCategory').mockResolvedValue(worker);
+    const server = new ChatCompletionsServer();
+    server['apiToken'] = serviceBearer;
+    const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
+      layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
+    const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, async(url, init) => {
+      const [, , , category, tool] = new URL(String(url)).pathname.split('/');
+      const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
+      const res = proxyResponse();
+      const result = await endpoint(req, res);
+      return Response.json(result, { status: vi.mocked(res.status).mock.calls.at(-1)?.[0] ?? 200 });
+    });
+    try {
+      const lease = leases.issue(session.id);
+      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
+      await expect(http.execute({ ...claims, request_id: 'forwarded-request' }, 'clerk', 'get_user', { user_id: 'user_a' },
+        { deadlineMs: 10_000, clerkToolSession: session.id })).resolves.toMatchObject({ success: true,
+        result: { success: true, result: 'fixture result' } });
+
+      expect(graphLookup).toHaveBeenCalledExactlyOnceWith(threadId);
+      expect(worker.setState).toHaveBeenCalledExactlyOnceWith(state);
+      expect(stateAtCall).toBe(state);
+      expect(worker.bindClerkCaller).toHaveBeenCalledTimes(1);
+      expect(localContext).toHaveBeenCalledWith(expect.objectContaining({ threadId }));
+      expect(createWorker).toHaveBeenCalledExactlyOnceWith('clerk', 'get_user');
+    } finally {
+      session.revoke();
+      unregister();
+      await leases.close();
+      graphLookup.mockRestore();
+      localContext.mockRestore();
+      createWorker.mockRestore();
+      host['port'] = originalPort;
+    }
   });
 
   it('denies mismatched forwarded Clerk pairs before broker access', async() => {

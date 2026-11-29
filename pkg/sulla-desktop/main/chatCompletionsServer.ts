@@ -539,8 +539,9 @@ export class ChatCompletionsServer {
           const disconnected = new AbortController();
           res.once('close', () => { if (!res.writableEnded) disconnected.abort(); });
           if (res.destroyed) disconnected.abort();
+          let verifiedThreadId: string;
           try {
-            await this.clerkSessionResolver().bindForwarded(worker, toolName, req.headers['x-sulla-tool-session'], ctx,
+            verifiedThreadId = await this.clerkSessionResolver().bindForwarded(worker, toolName, req.headers['x-sulla-tool-session'], ctx,
               AbortSignal.any([deadline, disconnected.signal]));
           } catch (error) {
             if (error instanceof Error && error.message.startsWith(`${ CLERK_CONTAINER_DENIAL }:`)) {
@@ -548,6 +549,8 @@ export class ChatCompletionsServer {
             }
             throw error;
           }
+          const graph = GraphRegistry.get(verifiedThreadId);
+          if (graph?.state) worker.setState?.(graph.state);
         } else {
           try {
             runtime = containerRuntimeForForwardedExecution(ctx, toolRegistry.getExecutionTarget(toolName));
