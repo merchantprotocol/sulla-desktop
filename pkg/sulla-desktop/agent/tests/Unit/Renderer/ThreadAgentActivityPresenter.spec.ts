@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 
+import '../../Support/TestHomeEnv';
+
 import { ThreadAgentActivityPresenter } from '@pkg/services/agentState/ThreadAgentActivityPresenter';
 import { ThreadAgentActivityMapper } from '@pkg/pages/chat/composables/ThreadAgentActivityMapper';
 import { ThreadAgentActivitySnapshotScheduler } from '@pkg/pages/chat/composables/ThreadAgentActivitySnapshotScheduler';
@@ -171,7 +173,7 @@ describe('ThreadAgentActivityPresenter', () => {
   });
 
   it('preserves recorded model and tool boundaries as exact activity-window counts', () => {
-    // risk: activity accuracy — every recorded model request and tool boundary must reach the rolling chart bins
+    // risk: activity accuracy — only each model request and tool start should reach the rolling chart bins
     let now = at;
     const taskKey = 'recorded-actions#0';
     const metadata = { activityKeys: [taskKey] };
@@ -196,17 +198,19 @@ describe('ThreadAgentActivityPresenter', () => {
       () => tracker.recordActionForMetadata(metadata, 'tool_start', 'sulla github/get_pr', 'tool-2'),
       () => tracker.recordActionForMetadata(metadata, 'tool_end', 'sulla github/get_pr', 'tool-2'),
     ];
+    const expectedCounts = [1, 2, 3, 3, 4, 5, 5];
 
-    for (const record of actions) {
+    for (let index = 0; index < actions.length; index++) {
       now += 1_000;
-      record();
+      actions[index]();
       row.actionCount = tracker.actionCount(taskKey);
+      expect(row.actionCount).toBe(expectedCounts[index]);
       projection = presenter.project(snapshot(++version, [row]), 'root', now);
     }
 
     const chart = mapper.chartRoot(projection, 'root')!;
     const values = buckets.values(chart.children?.[0].activity, now);
-    expect(values.reduce((total, value) => total + value, 0)).toBe(actions.length);
+    expect(values.reduce((total, value) => total + value, 0)).toBe(5);
     tracker.end(taskKey);
   });
 
@@ -222,6 +226,144 @@ describe('ThreadAgentActivityPresenter', () => {
     row.modelStatus = { model: 'gpt-6.2-sol', provider: 'codex', effort: 'high', source: 'resolved', modelEvidence: 'provider' };
     projection = presenter.project(snapshot(2, [row]), 'root', at + 1_000);
     expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBe('gpt-6.2-sol');
+  });
+
+  it('bins a recent first-observed count at the real last-action timestamp without blipping it', () => {
+    // risk: recent work must not disappear when a popup opens, and must not become a live avatar burst
+    vi.useFakeTimers();
+    vi.setSystemTime(at);
+    try {
+      const actionAt = at - 8_000;
+      const taskKey = 'recent#0';
+      const tracker = new RunActivityTracker(
+        { acquire: () => undefined, release: () => undefined },
+        { inFlight: () => undefined, clearKey: () => undefined },
+        () => actionAt,
+        undefined,
+        500,
+        { spawnTaskKey: () => undefined, runAction: () => undefined, publishRow: () => undefined, clearTaskKey: () => undefined },
+      );
+      tracker.begin(taskKey);
+      for (let index = 0; index < 6; index++) tracker.recordAction(taskKey, 'request_start');
+
+      const row = new RowFactory().create('recent:0', 'root');
+      row.actionCount = tracker.actionCount(taskKey);
+      row.lastAction = tracker.lastAction(taskKey);
+      const initial = snapshot(1, [row]);
+      const presenter = new ThreadAgentActivityPresenter();
+      const mapper = new ThreadAgentActivityMapper({} as any);
+      const buckets = new WorkerChartActivityBuckets();
+      const projection = presenter.project(initial, 'root', at);
+      const chart = mapper.chartRoot(projection, 'root')!;
+      const values = buckets.values(chart.children?.[0].activity, at);
+      const blips: string[] = [];
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+        publish: () => undefined,
+        actionBlips: agentKeys => blips.push(...agentKeys),
+      });
+
+      scheduler.observe(initial, 'root');
+      vi.advanceTimersByTime(1_000);
+
+      expect(row.actionCount).toBe(6);
+      expect(row.lastAction?.at).toBe(new Date(actionAt).toISOString());
+      expect(values.reduce((total, value) => total + value, 0)).toBe(6);
+      expect(values[41]).toBe(6);
+      expect(values[43]).toBe(0);
+      expect(blips).toEqual([]);
+      scheduler.dispose();
+      tracker.end(taskKey);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats a first-observed count with no last-action timestamp as a silent baseline', () => {
+    // risk: activity accuracy — undated cumulative history must not appear as a fresh spike when a popup opens
+    const row = new RowFactory().create('undated:0', 'root');
+    row.actionCount = 6;
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const buckets = new WorkerChartActivityBuckets();
+    const chart = mapper.chartRoot(presenter.project(snapshot(1, [row]), 'root', at), 'root')!;
+
+    expect(buckets.values(chart.children?.[0].activity, at).reduce((total, value) => total + value, 0)).toBe(0);
+  });
+
+  it('does not re-bin a first-observed count after switching thread scope and back', () => {
+    // risk: activity accuracy — every chat switch would otherwise add the full cumulative count again
+    const factory = new RowFactory();
+    const row = factory.create('scoped:0', 'root');
+    row.actionCount = 4;
+    row.lastAction = { kind: 'tool', label: 'shell', at: new Date(at - 5_000).toISOString() };
+    const other = factory.create('other:0', 'other-chat');
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const buckets = new WorkerChartActivityBuckets();
+    const total = (projection: ReturnType<ThreadAgentActivityPresenter['project']>, now: number): number =>
+      buckets.values(mapper.chartRoot(projection, 'root')!.children?.[0].activity, now).reduce((sum, value) => sum + value, 0);
+
+    expect(total(presenter.project(snapshot(1, [row, other]), 'root', at), at)).toBe(4);
+    presenter.project(snapshot(2, [row, other]), 'other-chat', at + 1_000);
+    const back = presenter.project(snapshot(3, [row, other]), 'root', at + 2_000);
+    expect(total(back, at + 2_000)).toBe(4);
+
+    // Two more actions while the popup showed another chat: only that delta is new.
+    row.actionCount = 6;
+    row.lastAction = { kind: 'tool', label: 'shell', at: new Date(at + 2_500).toISOString() };
+    presenter.project(snapshot(4, [row, other]), 'other-chat', at + 2_600);
+    const later = presenter.project(snapshot(5, [row, other]), 'root', at + 3_000);
+    const values = buckets.values(mapper.chartRoot(later, 'root')!.children?.[0].activity, at + 3_000);
+
+    expect(values.reduce((sum, value) => sum + value, 0)).toBe(6);
+    expect(values.filter(value => value === 4)).toHaveLength(1);
+  });
+
+  it('treats a stale first-observed count as baseline and counts only subsequent deltas', () => {
+    // risk: an idle worker's old cumulative history must not create a false spike on popup open or reload
+    vi.useFakeTimers();
+    vi.setSystemTime(at);
+    try {
+      const row = new RowFactory().create('stale:0', 'root');
+      row.actionCount = 500;
+      row.lastActivityAt = new Date(at).toISOString();
+      row.lastAction = {
+        kind: 'tool', label: 'shell',
+        at: new Date(at - ThreadAgentActivityPresenter.activityWindowMs - 1_000).toISOString(),
+      };
+      const initial = snapshot(1, [row]);
+      const presenter = new ThreadAgentActivityPresenter();
+      const mapper = new ThreadAgentActivityMapper({} as any);
+      const buckets = new WorkerChartActivityBuckets();
+      const initialProjection = presenter.project(initial, 'root', at);
+      const initialChart = mapper.chartRoot(initialProjection, 'root')!;
+      const blips: string[] = [];
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+        publish: () => undefined,
+        actionBlips: agentKeys => blips.push(...agentKeys),
+      });
+
+      scheduler.observe(initial, 'root');
+      vi.advanceTimersByTime(1_000);
+      expect(buckets.values(initialChart.children?.[0].activity, at).reduce((total, value) => total + value, 0)).toBe(0);
+      expect(blips).toEqual([]);
+
+      row.actionCount = 502;
+      row.lastAction = { kind: 'tool', label: 'shell', at: new Date(at + 1_000).toISOString() };
+      const next = snapshot(2, [row]);
+      const nextProjection = presenter.project(next, 'root', at + 2_000);
+      const nextChart = mapper.chartRoot(nextProjection, 'root')!;
+      scheduler.observe(next, 'root');
+      vi.advanceTimersByTime(1_000);
+
+      const nextValues = buckets.values(nextChart.children?.[0].activity, at + 2_000);
+      expect(nextValues.reduce((total, value) => total + value, 0)).toBe(2);
+      expect(nextValues[43]).toBe(2);
+      expect(blips).toEqual(['stale:0', 'stale:0']);
+      scheduler.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('uses the live snapshot count and exact last-action label, then goes quiet when idle', () => {
