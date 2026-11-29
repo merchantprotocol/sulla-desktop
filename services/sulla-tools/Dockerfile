@@ -25,6 +25,7 @@ COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJ
 # the rest of shared/ and main/ stay out of the container.
 COPY pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts ./pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts
 COPY pkg/sulla-desktop/shared/filesReferences.ts ./pkg/sulla-desktop/shared/filesReferences.ts
+COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJobNames.ts
 # Preserve the root ESM package boundary for TypeScript imported from pkg/.
 # Without it, tsx loads those modules as CommonJS and named imports fail.
 COPY package.json ./package.json
@@ -33,6 +34,12 @@ COPY package.json ./package.json
 # instead of copying the Electron-only store (and its entire main-process graph).
 COPY services/sulla-tools/src/pendingCredentials.container.ts ./pkg/sulla-desktop/main/firstRun/pendingCredentials.ts
 COPY tsconfig.json ./tsconfig.json
+# Private checkouts can have owner-only permissions. Make copied source readable
+# by the runtime user while keeping it root-owned and leaving installed deps alone.
+RUN find /app -name node_modules -prune -o -type d ! -perm -005 -exec chmod a+rx {} + \
+  && find /app -name node_modules -prune -o -type f ! -perm -004 -exec chmod a+r {} +
+USER node
+RUN test -r services/sulla-tools/package.json && test -r services/sulla-tools/src/index.ts
 # Keep the container authority inert even as Desktop's first-run module evolves.
 RUN ./node_modules/.bin/tsx -e "import('/app/pkg/sulla-desktop/main/firstRun/pendingCredentials.ts').then(m=>{if(m.getPendingCredential('grok')!==undefined||m.hasPendingCredential('grok'))process.exit(1)})"
 # Import the real catalog entrypoint so every manifest/registry dependency must
@@ -44,7 +51,6 @@ RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').then(async({initializeCatalog,listTools})=>{await initializeCatalog();const{toolRegistry}=await import('./pkg/sulla-desktop/agent/tools/registry.ts');for(const name of ['files_history','files_versions','files_collections','files_search','files_list']){if(listTools('files').find(tool=>tool.name===name)?.executionTarget!=='catalog')throw new Error(name+' is not a catalog tool');await toolRegistry.createTool(name)}}).catch(error=>{console.error(error);process.exit(1)})"
 ENV NODE_ENV=production
 WORKDIR /app/services/sulla-tools
-USER node
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=3s --retries=3 CMD wget -q -O- http://127.0.0.1:3000/healthz >/dev/null || exit 1
 CMD ["/app/node_modules/.bin/tsx", "src/index.ts"]
