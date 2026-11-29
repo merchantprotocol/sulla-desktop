@@ -126,6 +126,21 @@ describe('ApprovalTranscriptProjector', () => {
     expect(reloaded[0].id).toBe(first.id);
   });
 
+  it('rebuilds an expired active question as a late-answerable chat card', () => {
+    // risk: answerability — reloading a transcript must not turn an accepted late answer into a disabled timed-out card.
+    const expiredQuestion: DecisionRecord = {
+      id: 'expired-child-question', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-sol-worker', kind: 'question', status: 'expired', attention: 'active',
+      title: 'Pick a path?', createdAt: 100, expiresAt: Date.now() - 1,
+      questions: [{ question: 'Pick a path?', options: [{ label: 'A' }] }],
+    };
+
+    const projected = new ApprovalTranscriptProjector().project([], [expiredQuestion], 'root-thread', true);
+
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: 'tool_question', questionId: expiredQuestion.id, status: 'pending' });
+  });
+
   it('places rebuilt child cards in the conversation timeline, not after the latest message', () => {
     // risk: human consent context — a request must appear next to the conversation it was raised in.
     const question: DecisionRecord = {

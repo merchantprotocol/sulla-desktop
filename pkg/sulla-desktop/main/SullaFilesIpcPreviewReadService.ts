@@ -64,19 +64,20 @@ interface BoundedBody {
   overflow:boolean;
 }
 
-const IMAGE_MIME = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
-const IMAGE_EXTENSION = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
 const AUDIO_EXTENSIONS:readonly string[] = Object.freeze(['.aac', '.aif', '.aiff', '.flac', '.m4a', '.m4b', '.mp3', '.oga', '.ogg', '.opus', '.wav', '.wave']);
 const VIDEO_EXTENSIONS:readonly string[] = Object.freeze(['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.mpeg', '.mpg', '.ogv', '.webm', '.wmv']);
-const STRUCTURED_TEXT_MIME = new Set(['application/json', 'application/ld+json', 'application/xml', 'application/x-yaml', 'application/yaml']);
-const CODE_EXTENSION = new Set([
-  '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log',
-  '.mjs', '.cjs', '.mdx', '.php', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx',
-  '.vue', '.xml', '.yaml', '.yml',
-]);
 
 /** Classifies only inert read representations; SVG and unknown/binary types stay non-previewable. */
 export class SullaFilesPreviewContentClassifier {
+  private static readonly IMAGE_MIME: ReadonlySet<string> = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
+  private static readonly IMAGE_EXTENSION: ReadonlySet<string> = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
+  private static readonly STRUCTURED_TEXT_MIME: ReadonlySet<string> = new Set(['application/json', 'application/ld+json', 'application/xml', 'application/x-yaml', 'application/yaml']);
+  private static readonly CODE_EXTENSION: ReadonlySet<string> = new Set([
+    '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log',
+    '.mjs', '.cjs', '.mdx', '.php', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx',
+    '.vue', '.xml', '.yaml', '.yml',
+  ]);
+
   constructor(private readonly caps:SullaFilesPreviewReadCaps = DEFAULT_PREVIEW_CAPS) {}
 
   classify(file:SullaFilesPreviewDocument):SullaFilesPreviewClassification | undefined {
@@ -88,13 +89,13 @@ export class SullaFilesPreviewContentClassifier {
     if (mime === 'text/markdown' || mime === 'text/x-markdown' || (generic && ['.md', '.markdown'].includes(extension))) return { kind:'markdown', maxBytes:this.caps.markdown };
     if (mime === 'text/csv' || mime === 'application/csv' || mime === 'text/tab-separated-values' || (generic && ['.csv', '.tsv'].includes(extension))) return { kind:'csv', maxBytes:this.caps.csv };
     if ((mime === 'application/pdf' && extension === '.pdf') || (generic && extension === '.pdf')) return { kind:'pdf', maxBytes:this.caps.pdf };
-    if (extension !== '.svg' && mime !== 'image/svg+xml' && (IMAGE_MIME.has(mime) || (generic && IMAGE_EXTENSION.has(extension)))) return { kind:'image', maxBytes:this.caps.image };
+    if (extension !== '.svg' && mime !== 'image/svg+xml' && (SullaFilesPreviewContentClassifier.IMAGE_MIME.has(mime) || (generic && SullaFilesPreviewContentClassifier.IMAGE_EXTENSION.has(extension)))) return { kind:'image', maxBytes:this.caps.image };
     if (mime.startsWith('audio/') || (generic && AUDIO_EXTENSIONS.includes(extension))) return { kind:'audio' };
     if (mime.startsWith('video/') || (generic && VIDEO_EXTENSIONS.includes(extension))) return { kind:'video' };
 
     if ((mime.startsWith('text/') && !['text/html', 'text/csv', 'text/markdown', 'text/x-markdown', 'text/tab-separated-values'].includes(mime))
-      || STRUCTURED_TEXT_MIME.has(mime)
-      || (generic && CODE_EXTENSION.has(extension))) return { kind:'code', maxBytes:this.caps.code };
+      || SullaFilesPreviewContentClassifier.STRUCTURED_TEXT_MIME.has(mime)
+      || (generic && SullaFilesPreviewContentClassifier.CODE_EXTENSION.has(extension))) return { kind:'code', maxBytes:this.caps.code };
 
     return undefined;
   }

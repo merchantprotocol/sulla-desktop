@@ -359,7 +359,8 @@ export class AgentPersonaService {
     }
   }
 
-  private async sendWithRetry(channelId: string, message: WebSocketMessage): Promise<{ delivered: boolean; error: string }> {
+  /** The message bus assigns the message id, so callers send everything but `id`. */
+  private async sendWithRetry(channelId: string, message: Omit<WebSocketMessage, 'id'>): Promise<{ delivered: boolean; error: string }> {
     let lastError = 'send was not accepted';
     for (let attempt = 0; attempt <= this.sendRetryDelays.length; attempt++) {
       if (attempt > 0) await new Promise(resolve => setTimeout(resolve, this.sendRetryDelays[attempt - 1]));

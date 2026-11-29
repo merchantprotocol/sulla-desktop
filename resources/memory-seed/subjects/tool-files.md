@@ -14,7 +14,7 @@ Sulla Files tools search and inspect the versioned human-facing file surface. Th
 - The `files` category also registers `files_open`: it opens a Files item in Sulla Desktop the same way a File Manager click does (document editor for editable documents, File Manager viewer for other types, File Manager folder view for folders), reuses tabs, respects Files permissions, and returns only `{opened, tabId, path, how}`, never file content. It needs `path` (Files-relative or `/mnt/sulla-files/...`) or `file_id`; optional `mode` (`edit` or `view`) and `focus`.
 - `files_where` requires `what`; `files_search` requires `query`; `files_create_folder` requires `collection_id`, `path`, and `description`; `files_versions` requires `file_id`; `files_request_publish` requires `file_id` and `version_id`; `files_restore` requires `version_id` plus `path` or `file_id`; `files_revoke_link` requires `id`.
 - Path arguments accepted by the file tools resolve under `/mnt/sulla-files`; path-based history, restore, and share examples should use that absolute prefix.
-- `files_request_publish` creates a Decide approval request; it does not publish a file by itself.
+- `files_request_publish` creates one approval request shown as a card in the chat thread and on Decide; both surfaces share the same decision id and settlement. It does not publish a file by itself.
 - `files_link` creates a public share and `files_revoke_link` revokes one; both are externally consequential and require the human's action under the core rules.
 
 ## Rules

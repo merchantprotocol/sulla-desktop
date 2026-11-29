@@ -10,6 +10,7 @@ import path from 'node:path';
 
 import yaml from 'yaml';
 
+import { isRetiredCodingManagerSlug } from '@pkg/agent/builtinAgents/index';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { RedisUseCaseChangePublisherFactory } from '@pkg/agent/useCases/RedisUseCaseChangePublisherFactory';
 import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBus';
@@ -23,8 +24,6 @@ import { IntegrationPackageLoader, integrationGrantStore, resolveTrustedPublishe
 import type { IntegrationPackage, IntegrationSignatureVerifier } from '@pkg/agent/integrations/packageLoader';
 
 export type InstallableKind = 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe';
-
-const retiredCodingManagerSlugs = new Set(['coding-manager-sol', 'coding-manager-grok', 'coding-manager-gpt']);
 
 /**
  * Post-commit hints to the suggestion index. The publisher is injected (tests
@@ -297,7 +296,7 @@ async function installArtifact(
   overwrite: boolean,
 ): Promise<{ installed: boolean; reason?: string }> {
   const slug = safeSlug(input.slug);
-  if (input.kind === 'agent' && retiredCodingManagerSlugs.has(slug)) {
+  if (input.kind === 'agent' && isRetiredCodingManagerSlug(slug)) {
     const reason = 'retired Coding Manager agents are not installable';
     console.info(`Skipping marketplace agent "${ slug }": ${ reason }.`);
     return { installed: false, reason };

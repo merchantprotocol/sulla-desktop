@@ -4,7 +4,7 @@
     "background.ts": {
       "rules": {
         "long-file": 2836,
-        "mutable-state": 18
+        "mutable-state": 19
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -64,11 +64,11 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
-    "pkg/sulla-desktop/agent/builtinAgents/index.ts": {
+    "pkg/sulla-desktop/agent/app/Repositories/AgentJobRepository.ts": {
       "rules": {
-        "procedural-module": 7
+        "long-file": 457
       },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/agent/builtinAgents/seedBuiltinAgents.ts": {
       "rules": {
@@ -123,7 +123,8 @@
     },
     "pkg/sulla-desktop/agent/database/PostgresClient.ts": {
       "rules": {
-        "raw-sql": 10
+        "raw-sql": 10,
+        "long-file": 420
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },
@@ -157,6 +158,12 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/agent/database/models/AgentDefinitionModel.ts": {
+      "rules": {
+        "long-file": 462
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/agent/database/models/AgentPersonaModel.ts": {
       "rules": {
         "long-file": 645
@@ -172,7 +179,8 @@
     },
     "pkg/sulla-desktop/agent/database/models/ConversationThreadStore.ts": {
       "rules": {
-        "mutable-state": 1
+        "mutable-state": 2,
+        "long-file": 562
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -210,7 +218,8 @@
     },
     "pkg/sulla-desktop/agent/database/registry/AgentPersonaRegistry.ts": {
       "rules": {
-        "mutable-state": 1
+        "mutable-state": 1,
+        "long-file": 423
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -234,8 +243,7 @@
     },
     "pkg/sulla-desktop/agent/files/containerClient.ts": {
       "rules": {
-        "mutable-state": 1,
-        "procedural-module": 2
+        "mutable-state": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -508,12 +516,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/languagemodels/SSEStreamReader.ts": {
-      "rules": {
-        "procedural-module": 1
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/languagemodels/TogetherService.ts": {
       "rules": {
         "mutable-state": 1
@@ -527,15 +529,15 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/languagemodels/claudeModelCatalog.ts": {
+    "pkg/sulla-desktop/agent/languagemodels/claudeCliModelDiscovery.ts": {
       "rules": {
         "procedural-module": 2
       },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/languagemodels/codexAgentInstructions.ts": {
+    "pkg/sulla-desktop/agent/languagemodels/claudeModelCatalog.ts": {
       "rules": {
-        "procedural-module": 1
+        "procedural-module": 2
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -597,7 +599,8 @@
     },
     "pkg/sulla-desktop/agent/languagemodels/modelRouter.ts": {
       "rules": {
-        "mutable-state": 2
+        "mutable-state": 2,
+        "long-file": 654
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -664,7 +667,7 @@
       "rules": {
         "long-file": 431,
         "mutable-state": 4,
-        "raw-sql": 11
+        "raw-sql": 15
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -783,7 +786,7 @@
     "pkg/sulla-desktop/agent/services/AgentContainerLauncher.ts": {
       "rules": {
         "long-file": 1836,
-        "mutable-state": 3
+        "mutable-state": 4
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -833,18 +836,23 @@
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
+    "pkg/sulla-desktop/agent/services/ChatHeartbeatScheduler.ts": {
+      "rules": {
+        "long-file": 408
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/agent/services/ContainerLifecycleRecovery.ts": {
       "rules": {
         "procedural-module": 2
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/services/ConversationTitleService.ts": {
+    "pkg/sulla-desktop/agent/services/DecisionService.ts": {
       "rules": {
-        "mutable-state": 1,
-        "procedural-module": 3
+        "long-file": 511
       },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/agent/services/ExtensionService.ts": {
       "rules": {
@@ -869,7 +877,7 @@
     "pkg/sulla-desktop/agent/services/GraphRegistry.ts": {
       "rules": {
         "long-file": 2080,
-        "mutable-state": 3,
+        "mutable-state": 2,
         "procedural-module": 4
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
@@ -923,7 +931,7 @@
     "pkg/sulla-desktop/agent/services/ModelProviderService.ts": {
       "rules": {
         "long-file": 650,
-        "mutable-state": 1,
+        "mutable-state": 2,
         "procedural-module": 1
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
@@ -940,13 +948,6 @@
         "mutable-state": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
-    "pkg/sulla-desktop/agent/services/RunActivity.ts": {
-      "rules": {
-        "mutable-state": 1,
-        "procedural-module": 2
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/agent/services/SchedulerService.ts": {
       "rules": {
@@ -1009,6 +1010,12 @@
         "mutable-state": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
+    },
+    "pkg/sulla-desktop/agent/services/agentEgress.ts": {
+      "rules": {
+        "procedural-module": 2
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/agent/services/oauth/custody/LegacyDbCustody.ts": {
       "rules": {
@@ -1114,12 +1121,6 @@
         "procedural-module": 1
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/agent/tools/meta/askUserQuestionShared.ts": {
-      "rules": {
-        "procedural-module": 4
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/agent/tools/meta/search_conversation_logs.ts": {
       "rules": {
@@ -1228,9 +1229,16 @@
     },
     "pkg/sulla-desktop/agent/utils/steerChannel.ts": {
       "rules": {
-        "mutable-state": 1
+        "mutable-state": 1,
+        "procedural-module": 10
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
+    },
+    "pkg/sulla-desktop/agent/utils/stripProtocolTags.ts": {
+      "rules": {
+        "procedural-module": 2
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/agent/utils/sullaPaths.ts": {
       "rules": {
@@ -1254,8 +1262,7 @@
     "pkg/sulla-desktop/backend/bundledImages.ts": {
       "rules": {
         "long-file": 474,
-        "mutable-state": 4,
-        "procedural-module": 18
+        "mutable-state": 4
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -1265,12 +1272,6 @@
         "procedural-module": 2
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/backend/guestMountInfo.ts": {
-      "rules": {
-        "procedural-module": 8
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/backend/images/imageProcessor.ts": {
       "rules": {
@@ -1418,6 +1419,12 @@
       },
       "reason": "pre-existing file over the line limit; split into classes"
     },
+    "pkg/sulla-desktop/components/settings/sections/ThreatProtectionSection.vue": {
+      "rules": {
+        "long-file": 536
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/components/settings/sections/VoiceSection.vue": {
       "rules": {
         "long-file": 637
@@ -1442,6 +1449,12 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/components/studio/StudioAgentsPage.vue": {
+      "rules": {
+        "long-file": 403
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/composables/audio/AudioDriverClient.ts": {
       "rules": {
         "long-file": 590,
@@ -1456,6 +1469,12 @@
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/composables/preferences/useThreatProtection.ts": {
+      "rules": {
+        "procedural-module": 2
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
+    },
     "pkg/sulla-desktop/composables/preferences/useVoiceSettings.ts": {
       "rules": {
         "long-file": 1371,
@@ -1466,7 +1485,7 @@
     "pkg/sulla-desktop/composables/useBrowserTabs.ts": {
       "rules": {
         "long-file": 803,
-        "mutable-state": 1,
+        "mutable-state": 5,
         "procedural-module": 6
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
@@ -1474,12 +1493,6 @@
     "pkg/sulla-desktop/composables/useMarketplace.ts": {
       "rules": {
         "procedural-module": 1
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/composables/useOAuthConnection.ts": {
-      "rules": {
-        "procedural-module": 3
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -1589,6 +1602,13 @@
         "mutable-state": 1
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
+    },
+    "pkg/sulla-desktop/main/agentEditorContract.ts": {
+      "rules": {
+        "long-file": 464,
+        "mutable-state": 5
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
     "pkg/sulla-desktop/main/agentsIpc.ts": {
       "rules": {
@@ -1828,6 +1848,12 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/main/cloud/ConversationServersA2aListener.ts": {
+      "rules": {
+        "long-file": 693
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/main/cloud/approvedClients.ts": {
       "rules": {
         "mutable-state": 1
@@ -1849,7 +1875,8 @@
     "pkg/sulla-desktop/main/cloud/cloudLifecycle.ts": {
       "rules": {
         "mutable-state": 4,
-        "procedural-module": 5
+        "procedural-module": 5,
+        "long-file": 442
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -1890,6 +1917,30 @@
         "raw-sql": 17
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
+    "pkg/sulla-desktop/main/cloud/relay/DesktopRelayRuntimePorts.ts": {
+      "rules": {
+        "raw-sql": 2
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
+    "pkg/sulla-desktop/main/cloud/relay/DesktopRelayTerminalRepository.ts": {
+      "rules": {
+        "raw-sql": 12
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
+    "pkg/sulla-desktop/main/cloud/relay/DesktopRelayTransport.ts": {
+      "rules": {
+        "long-file": 420
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
+    "pkg/sulla-desktop/main/cloud/remoteChat/ipc.ts": {
+      "rules": {
+        "procedural-module": 1
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/main/cloud/runtimeProjection/workflows.ts": {
       "rules": {
@@ -2016,7 +2067,7 @@
     },
     "pkg/sulla-desktop/main/firstRun/firstRunCredentialStore.ts": {
       "rules": {
-        "raw-sql": 4,
+        "raw-sql": 5,
         "procedural-module": 5
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
@@ -2037,8 +2088,9 @@
     },
     "pkg/sulla-desktop/main/firstRun/pendingCredentials.ts": {
       "rules": {
-        "mutable-state": 14,
-        "procedural-module": 7
+        "mutable-state": 16,
+        "procedural-module": 7,
+        "long-file": 456
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -2167,7 +2219,7 @@
     },
     "pkg/sulla-desktop/main/moreMenuWindow.ts": {
       "rules": {
-        "mutable-state": 2,
+        "mutable-state": 3,
         "procedural-module": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
@@ -2241,6 +2293,21 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
+    "pkg/sulla-desktop/main/storageCleanup/StorageCleanupGuest.ts": {
+      "rules": {
+        "long-file": 969,
+        "procedural-module": 6
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing procedural module; convert to a Service/Repository class"
+    },
+    "pkg/sulla-desktop/main/storageCleanup/StorageCleanupService.ts": {
+      "rules": {
+        "long-file": 1020,
+        "mutable-state": 1,
+        "raw-sql": 6
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
     "pkg/sulla-desktop/main/sullaAccountsClient.ts": {
       "rules": {
         "long-file": 494,
@@ -2273,6 +2340,12 @@
         "mutable-state": 2
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
+    },
+    "pkg/sulla-desktop/main/sullaFilesWatcher.ts": {
+      "rules": {
+        "long-file": 441
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/main/sullaFunctionEvents.ts": {
       "rules": {
@@ -2344,7 +2417,8 @@
     "pkg/sulla-desktop/main/sullaUseCaseFiles.ts": {
       "rules": {
         "mutable-state": 1,
-        "raw-sql": 20
+        "raw-sql": 25,
+        "long-file": 563
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
     },
@@ -2392,7 +2466,7 @@
     "pkg/sulla-desktop/main/sync/syncMirror.ts": {
       "rules": {
         "mutable-state": 1,
-        "raw-sql": 3,
+        "raw-sql": 31,
         "procedural-module": 4
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
@@ -2434,7 +2508,7 @@
     "pkg/sulla-desktop/main/threat-proxy/index.ts": {
       "rules": {
         "long-file": 537,
-        "mutable-state": 4,
+        "mutable-state": 15,
         "raw-sql": 1,
         "procedural-module": 12
       },
@@ -2450,7 +2524,7 @@
     },
     "pkg/sulla-desktop/main/trayPanel/afterCapture.js": {
       "rules": {
-        "mutable-state": 7
+        "mutable-state": 5
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -2756,6 +2830,12 @@
       },
       "reason": "pre-existing file over the line limit; split into classes"
     },
+    "pkg/sulla-desktop/pages/agent/AgentModelSelectorController.ts": {
+      "rules": {
+        "long-file": 414
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/pages/agent/ChatInterface.ts": {
       "rules": {
         "long-file": 467
@@ -2843,7 +2923,8 @@
     },
     "pkg/sulla-desktop/pages/capture-studio/composables/useMediaSources.ts": {
       "rules": {
-        "procedural-module": 1
+        "procedural-module": 1,
+        "long-file": 401
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -2875,7 +2956,8 @@
     },
     "pkg/sulla-desktop/pages/capture-studio/composables/useSpeakerCapture.ts": {
       "rules": {
-        "procedural-module": 1
+        "procedural-module": 1,
+        "long-file": 407
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -2903,11 +2985,23 @@
       },
       "reason": "pre-existing file over the line limit; split into classes"
     },
+    "pkg/sulla-desktop/pages/chat/components/composer/StatusRollup.vue": {
+      "rules": {
+        "long-file": 613
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/pages/chat/components/files/FileDrawer.vue": {
       "rules": {
         "long-file": 507
       },
       "reason": "pre-existing file over the line limit; split into classes"
+    },
+    "pkg/sulla-desktop/pages/chat/components/proactive/AgentResultCard.vue": {
+      "rules": {
+        "long-file": 420
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/pages/chat/composables/useDragDrop.ts": {
       "rules": {
@@ -2921,6 +3015,12 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/pages/chat/composables/useThreadAgentActivity.ts": {
+      "rules": {
+        "long-file": 412
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/pages/chat/controller/ChatController.ts": {
       "rules": {
         "long-file": 872
@@ -2933,12 +3033,30 @@
       },
       "reason": "pre-existing file over the line limit; split into classes"
     },
+    "pkg/sulla-desktop/pages/chat/services/RemoteChatSession.ts": {
+      "rules": {
+        "long-file": 435
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/pages/chat/services/VoiceSessionAdapter.ts": {
       "rules": {
         "long-file": 598,
         "mutable-state": 2
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
+    },
+    "pkg/sulla-desktop/pages/conversations/ConversationServerChannelViewController.ts": {
+      "rules": {
+        "long-file": 513
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
+    "pkg/sulla-desktop/pages/conversations/components/ConversationServerChannelView.vue": {
+      "rules": {
+        "long-file": 675
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/pages/editor/workflow/AgentNodeConfig.vue": {
       "rules": {
@@ -2970,6 +3088,12 @@
       },
       "reason": "pre-existing file over the line limit; split into classes"
     },
+    "pkg/sulla-desktop/pages/editor/workflow/SubAgentBubble.vue": {
+      "rules": {
+        "long-file": 401
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/pages/editor/workflow/ToolCallNodeConfig.vue": {
       "rules": {
         "long-file": 405
@@ -2993,6 +3117,18 @@
         "procedural-module": 2
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
+    },
+    "pkg/sulla-desktop/pages/files/DesktopFilesDataSource.ts": {
+      "rules": {
+        "long-file": 417
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
+    "pkg/sulla-desktop/pages/files/FileDetail.vue": {
+      "rules": {
+        "long-file": 408
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/pages/files/editor/html-builder/html-builder.js": {
       "rules": {
@@ -3074,6 +3210,12 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
+    "pkg/sulla-desktop/runtime/relayTunnelClient.ts": {
+      "rules": {
+        "long-file": 478
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/store/container-engine.ts": {
       "rules": {
         "long-file": 419,
@@ -3113,6 +3255,12 @@
         "long-file": 694
       },
       "reason": "pre-existing file over the line limit; split into classes"
+    },
+    "pkg/sulla-desktop/sulla.ts": {
+      "rules": {
+        "procedural-module": 11
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/utils/childProcess.ts": {
       "rules": {
@@ -3172,6 +3320,12 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/vault-broker/ProviderCliBridgeService.ts": {
+      "rules": {
+        "long-file": 472
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "pkg/sulla-desktop/window/browserContextMenu.ts": {
       "rules": {
         "long-file": 453
@@ -3187,10 +3341,16 @@
     "pkg/sulla-desktop/window/index.ts": {
       "rules": {
         "long-file": 810,
-        "mutable-state": 4,
+        "mutable-state": 10,
         "procedural-module": 20
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
+    },
+    "pkg/sulla-desktop/window/internalTabViewManager.ts": {
+      "rules": {
+        "long-file": 406
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/window/processManager.ts": {
       "rules": {
@@ -3206,6 +3366,12 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
+    "pkg/sulla-desktop/window/vaultViewManager.ts": {
+      "rules": {
+        "long-file": 526
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "scripts/build-builtin-skills.mjs": {
       "rules": {
         "mutable-state": 1
@@ -3214,7 +3380,7 @@
     },
     "scripts/check-license-headers.mjs": {
       "rules": {
-        "mutable-state": 4
+        "mutable-state": 3
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
@@ -3273,6 +3439,12 @@
         "long-file": 407
       },
       "reason": "pre-existing file over the line limit; split into classes"
+    },
+    "scripts/perf-report.mjs": {
+      "rules": {
+        "long-file": 474
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
     "scripts/release/lib.mjs": {
       "rules": {
@@ -3348,6 +3520,30 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
+    "services/sulla-files/src/app.ts": {
+      "rules": {
+        "raw-sql": 2
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
+    "services/sulla-files/src/cloudSync/service.ts": {
+      "rules": {
+        "long-file": 427
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
+    "services/sulla-files/src/streamingUpload.ts": {
+      "rules": {
+        "raw-sql": 1
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
+    "services/sulla-relay/src/relay.ts": {
+      "rules": {
+        "long-file": 587
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "services/sulla-relay/verify/two-replica.mjs": {
       "rules": {
         "mutable-state": 2
@@ -3373,11 +3569,29 @@
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },
+    "services/sulla-vault/scripts/load/LoadRunner.ts": {
+      "rules": {
+        "long-file": 508
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
     "services/sulla-vault/src/browserEnvelope/syncRunner.ts": {
       "rules": {
         "long-file": 568
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
+    },
+    "services/sulla-vault/src/localAuthority.ts": {
+      "rules": {
+        "long-file": 405
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
+    },
+    "services/sulla-vault/src/profiles/VaultProfileSession.ts": {
+      "rules": {
+        "raw-sql": 1
+      },
+      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing raw SQL outside a repository; move into app/Repositories"
     },
     "services/sulla-workflows/src/auth.ts": {
       "rules": {

@@ -133,7 +133,7 @@ function onNewChat(): void {
 }
 .reply-quote {
   margin-bottom: 8px; padding: 6px 10px; border-radius: 8px;
-  background: color-mix(in srgb, var(--text-on-accent, #fff) 14%, transparent);
+  background: color-mix(in srgb, var(--text-on-accent) 14%, transparent);
   font-size: 0.9em; line-height: 1.45; opacity: 0.9;
   white-space: pre-line;
   display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;

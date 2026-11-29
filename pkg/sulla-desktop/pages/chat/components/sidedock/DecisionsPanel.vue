@@ -233,5 +233,5 @@ function openDecision(record: DecisionRecord): void {
 .dc-route-origin b { color: var(--text-primary); font-weight: 500; }
 .dc-route-origin small { display: block; color: var(--text-muted); font-size: 12px; line-height: 18px; }
 .dc-route-item .dc-btn { border-color: var(--border-strong); border-radius: 8px; }
-.dc-route-item .dc-pri { border-color: var(--accent); background: var(--accent); color: var(--text-on-accent, #fff); font-weight: 600; }
+.dc-route-item .dc-pri { border-color: var(--accent); background: var(--accent); color: var(--text-on-accent); font-weight: 600; }
 </style>

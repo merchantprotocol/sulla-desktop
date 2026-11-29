@@ -11,17 +11,16 @@ interface ContactQuestion {
   options: { label: string; description: string }[];
 }
 
-/** The slice of DecisionService the prompter needs; injected so the trust decision is testable. */
+/**
+ * The slice of DecisionService the prompter needs; injected so the trust decision is testable.
+ * DecisionService saves the human-only question with its one chat card (same id) and
+ * delivers/replays that card itself, so the prompter never emits a card.
+ */
 export interface ContactDecisionStore {
   request(input: { kind: 'question'; title: string; questions: ContactQuestion[]; channel: string; conversationId: string; payload?: DecisionRecord['payload'] }, timeoutMs: number): Promise<{
     record: { id: string };
     result: Promise<{ status: string; answers: { selected: string[] }[] }>;
   }>;
-  expire(id: string): Promise<void>;
-}
-
-export interface ContactQuestionCardEmitter {
-  emit(channel: string, conversationId: string, questionId: string, questions: ContactQuestion[]): Promise<boolean>;
 }
 
 class DesktopContactDecisionStore implements ContactDecisionStore {
@@ -29,26 +28,15 @@ class DesktopContactDecisionStore implements ContactDecisionStore {
     const { decisionService } = await import('./DecisionService');
     return decisionService.request(input as any, timeoutMs) as any;
   }
-
-  async expire(id: string): Promise<void> {
-    const { decisionService } = await import('./DecisionService');
-    await decisionService.expire(id);
-  }
-}
-
-class DesktopContactQuestionCardEmitter implements ContactQuestionCardEmitter {
-  async emit(channel: string, conversationId: string, questionId: string, questions: ContactQuestion[]): Promise<boolean> {
-    const { emitQuestionCardViaWs } = await import('../tools/meta/askUserQuestionShared');
-    return emitQuestionCardViaWs(channel, conversationId, questionId, questions as any);
-  }
 }
 
 /**
  * Reuses the existing durable Ask/Decide question surface; no org-specific UI is introduced.
  *
  * Trust rule: only an explicit human click resolves a held contact request. A card that
- * cannot be shown, expires, or is dismissed changes nothing — the request stays held on
- * the host and the messenger may ask again later.
+ * has not reached the chat yet stays saved and is replayed by DecisionService; a request
+ * that expires or is dismissed changes nothing — the messages stay held on the host and
+ * the messenger may ask again later.
  */
 export class OrgContactRequestDecisionPrompter implements OrgContactRequestPrompter {
   private readonly active = new Map<string, Promise<OrgContactPromptOutcome>>();
@@ -60,7 +48,6 @@ export class OrgContactRequestDecisionPrompter implements OrgContactRequestPromp
 
   constructor(
     private readonly decisions: ContactDecisionStore = new DesktopContactDecisionStore(),
-    private readonly cards: ContactQuestionCardEmitter = new DesktopContactQuestionCardEmitter(),
     private readonly channel = 'sulla-desktop',
     private readonly timeoutMs = 30 * 60_000,
   ) {}
@@ -97,11 +84,7 @@ export class OrgContactRequestDecisionPrompter implements OrgContactRequestPromp
       conversationId: first.data.conversationId,
       payload: { decisionAuthority: 'human' },
     }, this.timeoutMs);
-    const shown = await this.cards.emit(this.channel, first.data.conversationId, record.id, questions);
-    if (!shown) {
-      await this.decisions.expire(record.id);
-      return 'unsent';
-    }
+    // The decision and its chat card were saved together; the held messages are now awaiting this card.
     await prompt.shown();
     const answer = await result;
     const selected = answer.status === 'answered' ? answer.answers[0]?.selected[0] : undefined;

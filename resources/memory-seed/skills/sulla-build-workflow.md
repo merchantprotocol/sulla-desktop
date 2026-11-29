@@ -14,7 +14,7 @@ scope: [sulla-workflows]
 2. Use `manual` or `schedule` for the trigger. A trigger config must include `triggerType` and `triggerDescription`.
 3. Use an `agent` node only where judgment is needed. Its config requires `agentId`, `agentName`, `additionalPrompt`, `orchestratorInstructions`, `successCriteria`, and `completionContract`.
 4. Use a `function` or `tool-call` node for deterministic work. Use a router for one model-selected route and a condition for true/false evaluation.
-5. Put a `user-input` node before an approval-gated action. Set `promptText` to the exact decision needed. Follow with a condition when the answer selects approve or deny.
+5. Put a `user-input` node before an approval-gated action. Set `promptText` to the exact open-text question. It creates one decision shown as a card in the chat thread and on Decide; an answer in either place settles the same id and resumes the workflow. Follow with a condition when the answer selects approve or deny.
 6. Pass data with `{{trigger}}`, `{{node-123.result}}`, or `{{node-123.threadId}}`. Unresolved values remain literal, so use stable node ids and inspect the live output.
 7. Give loops a finite `maxIterations`. Connect entry to the loop with `targetHandle: loop-entry`, body with `sourceHandle: loop-start`, body return with `targetHandle: loop-back`, and exit with `sourceHandle: loop-exit`.
 8. Validate: `sulla meta/validate_sulla_workflow '{"filePath":"/mnt/worktrees/<job>/routine.yaml"}'`.

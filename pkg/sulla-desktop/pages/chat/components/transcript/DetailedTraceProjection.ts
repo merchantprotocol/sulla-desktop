@@ -144,11 +144,19 @@ export class DetailedTraceProjection {
   }
 
   private rowsForThinking(message: ThinkingMessage, anchor: string): TraceRow[] {
-    return message.thoughts.map((thought, index) => {
+    const thoughts = message.thoughts.filter(thought => !this.isZeroDurationInternalStep(thought));
+    // Typed status text is projected by TranscriptReporting as one Status row;
+    // its internal thought copy would otherwise render that same status twice.
+    if (message.reportingActivity === 'status') return [];
+    return thoughts.map((thought, index) => {
       const row = this.row(`${message.id}:thought:${index}`, 'thought', 'Thought', thought, 'ok', anchor, message.createdAt, undefined, undefined,
         new TracePayload([message.thoughts, message.summary], () => this.serializer.serialize({ thoughts: message.thoughts, summary: message.summary })));
       return { ...row, target: thought };
     });
+  }
+
+  private isZeroDurationInternalStep(thought: string): boolean {
+    return /^.+\s+done\s+\(0+(?:\.0+)?s\)$/i.test(thought.trim());
   }
 
   private rowsForTool(message: ToolMessage, anchor: string): TraceRow[] {
