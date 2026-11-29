@@ -108,7 +108,7 @@ describe('DetailedTimelineProjection', () => {
 
     expect(items.filter(item => item.kind === 'message' && item.entry.kind === 'activity')
       .map(item => item.entry.sourceId)).toEqual(['status']);
-    expect(items.filter(item => item.kind === 'trace').map(item => item.row.kind)).toEqual(['tool', 'thought']);
+    expect(items.filter(item => item.kind === 'trace').map(item => item.row.kind)).toEqual(['tool']);
   });
 
   it('keeps Standard cards and adds detailed-only events once, in timestamp order', () => {
@@ -152,6 +152,36 @@ describe('DetailedTimelineProjection', () => {
     expect(items.filter(item => item.kind === 'message').map(item => item.entry.id)).toEqual(['user', 'reply-one', 'reply-two']);
     expect(items.filter(item => item.kind === 'message' && item.entry.kind === 'card' && item.entry.message.kind === 'sulla')
       .map(item => item.entry.message.text)).toEqual(['First answer.', 'A separate follow-up answer.']);
+  });
+
+  it('keeps long streamed Markdown intact in Standard and Detailed, but hides the live stream in Brief', () => {
+    // risk: long interim assistant text disappears or Brief is indistinguishable from Standard mid-turn.
+    const longParagraph = Array.from({ length: 2_000 }, (_, index) => `retained-word-${index}`).join(' ');
+    const markdown = [
+      `LONG_START ${longParagraph} LONG_END`,
+      '| Check | Count |\n| --- | ---: |\n| retained | 7 |',
+      '```ts\nconst marker = "CODE_MARKER";\n```',
+      '1. A numbered item',
+      '> A quoted line',
+    ].join('\n\n');
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'show the live update' },
+      { id: asMessageId('long-stream'), kind: 'streaming', createdAt: 200, startedAt: 200, text: markdown, replyStreamId: 'stream-1' },
+      { id: asMessageId('final'), kind: 'sulla', createdAt: 300, text: 'The final answer.' },
+    ] satisfies Message[];
+    const reporting = new TranscriptReporting();
+    const standardEntries = reporting.standardEntries(messages, 'info');
+    const briefEntries = reporting.standardEntries(messages, 'fatal');
+    const detailed = new DetailedTimelineProjection(undefined, reporting).project(messages, standardEntries);
+
+    expect(standardEntries.map(entry => entry.sourceId)).toEqual(['user', 'long-stream', 'final']);
+    expect(standardEntries.find(entry => entry.sourceId === 'long-stream')).toMatchObject({
+      kind: 'card', message: { kind: 'streaming', text: markdown },
+    });
+    expect(briefEntries.map(entry => entry.sourceId)).toEqual(['user', 'final']);
+    expect(detailed.find(item => item.kind === 'message' && item.entry.sourceId === 'long-stream')).toMatchObject({
+      kind: 'message', entry: { kind: 'card', message: { text: markdown } },
+    });
   });
 
   it('preserves streaming paragraph continuity while projecting entries by id', () => {

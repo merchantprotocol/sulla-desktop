@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { computed, ref, watch } from 'vue';
+import { computed, ref, watch, type Ref } from 'vue';
 
 import type { ChatController } from '../controller/ChatController';
 import type { Message } from '../models/Message';
@@ -35,7 +35,8 @@ export class RemoteChatSession {
   readonly status = ref<State>('Offline');
   readonly note = ref('');
   readonly available = ref(false);
-  readonly running = ref(false);
+  /** Shared with the controller so the transcript's typing bubble and the composer read one running source. */
+  readonly running: Ref<boolean>;
   readonly bound = computed(() => this.chat.thread.value.remote);
   readonly chosen = computed(() => this.devices.value.find(device => device.id === (this.bound.value?.deviceId ?? this.selected.value?.id)));
   readonly remote = computed(() => Boolean(this.bound.value || this.selected.value));
@@ -62,6 +63,7 @@ export class RemoteChatSession {
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
     private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean) {
     this.history = new RemoteChatHistory((...args) => transport.history(...args));
+    this.running = chat.remoteRunning;
   }
 
   mount(): void {

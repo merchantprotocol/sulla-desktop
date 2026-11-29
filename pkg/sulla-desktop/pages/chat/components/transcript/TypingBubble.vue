@@ -104,8 +104,14 @@ const toolShown = computed(() => Boolean(props.state.toolName) && (props.state.k
 @keyframes typing-indicator-dot { 0%, 56%, 100% { opacity: .3; transform: translateY(0); } 28% { opacity: .78; transform: translateY(-2px); } }
 @keyframes typing-indicator-tool { from { opacity: .45; transform: scale(.9); } to { opacity: .88; transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) {
-  .typing-indicator, .typing-indicator__dot, .typing-indicator__tool { animation: none; }
-  .typing-indicator__layer { transform: none; transition: opacity 160ms cubic-bezier(.22, 1, .36, 1); }
-  .typing-indicator__dot { opacity: .65; transform: none; }
+  /* Static dots and tool icon (T3). These repeat the animated selectors so they win on specificity. */
+  .typing-indicator,
+  .typing-indicator__dot,
+  .typing-indicator__tool,
+  .typing-indicator__layer--shown .typing-indicator__dot,
+  .typing-indicator__tool.typing-indicator__layer--shown { animation: none !important; }
+  .typing-indicator__layer, .typing-indicator__layer--shown { transform: none; transition: opacity 160ms cubic-bezier(.22, 1, .36, 1); }
+  .typing-indicator__dot, .typing-indicator__layer--shown .typing-indicator__dot { opacity: .65; transform: none; }
+  .typing-indicator__bubble--stalled .typing-indicator__layer--shown .typing-indicator__dot { opacity: .95; }
 }
 </style>

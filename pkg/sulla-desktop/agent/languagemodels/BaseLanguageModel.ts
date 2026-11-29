@@ -76,6 +76,8 @@ export interface ChatMessage {
 export interface StreamCallbacks {
   /** Called for each text token/delta as it arrives from the LLM. */
   onToken:      (token: string) => void;
+  /** Called at each visible outbound provider-request boundary. */
+  onModelRequestStart?: () => void;
   /**
    * Called for non-text status events from the underlying provider —
    * e.g. "Running Bash…", "Thinking…", "Reading /etc/hosts". Lets the UI
@@ -137,6 +139,8 @@ export interface NormalizedResponse {
     prompt_tokens?:          number;
     completion_tokens?:      number;
     model?:                  string;
+    /** Model identity supplied by the provider on this response. */
+    reportedModel?:          string;
     tool_calls?:             { id?: string; name: string; args: any }[];
     finish_reason?:          FinishReason;
     reasoning?:              string;
@@ -345,6 +349,7 @@ export abstract class BaseLanguageModel {
       profileId?:        string;
       usageEventId?:     string;
       executionContext?: ToolExecutionContext;
+      onModelRequestStart?: () => void;
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
@@ -469,6 +474,7 @@ export abstract class BaseLanguageModel {
       profileId?:        string;
       usageEventId?:     string;
       executionContext?: ToolExecutionContext;
+      onModelRequestStart?: () => void;
       /** Calling graph state. Used by ClaudeCodeService to mint an MCP
        *  session so the in-VM CLI can call back into native tools that
        *  mutate state.metadata on this exact graph instance. Ignored by
@@ -506,6 +512,7 @@ export abstract class BaseLanguageModel {
       const streamResponse = await this.sendStreamRequest(messages, {
         ...options,
         model: effectiveModel,
+        onModelRequestStart: callbacks.onModelRequestStart,
       });
 
       if (streamResponse?.body) {
@@ -551,7 +558,7 @@ export abstract class BaseLanguageModel {
       }
 
       // Provider does not support streaming — fall back to chat()
-      const response = await this.chat(messages, options);
+      const response = await this.chat(messages, { ...options, onModelRequestStart: callbacks.onModelRequestStart });
 
       if (response?.content) {
         callbacks.onToken(response.content);
@@ -876,6 +883,7 @@ export abstract class BaseLanguageModel {
         prompt_tokens:     usage.prompt_tokens ?? usage.input_tokens ?? 0,
         completion_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
         model:             this.model,
+        reportedModel:     typeof raw.model === 'string' ? raw.model : undefined,
         tool_calls:        toolCalls.length > 0 ? toolCalls : undefined,
         finish_reason:     this.normalizeFinishReason(finishReason),
         reasoning:         reasoning.trim() || undefined,

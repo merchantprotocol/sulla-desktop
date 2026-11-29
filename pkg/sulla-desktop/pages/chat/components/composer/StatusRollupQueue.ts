@@ -16,12 +16,19 @@ export interface StatusRollupItem {
   readonly agentId: string;
   readonly agentName: string;
   readonly lane?: string;
+  /** Short action label shown between the agent name and the activity text. */
   readonly kind?: StatusRollupKind;
+  /** Start/result pairing for glow depth tracking; never used as rendered content. */
   readonly phase?: StatusRollupPhase;
   readonly correlationId?: string;
   readonly text: string;
   /** Unix epoch milliseconds. */
   readonly observedAt: number;
+  /** Persisted tool start/result timestamps; observation time may be later. */
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  /** Clears an agent's active tool step when its row becomes terminal. */
+  readonly agentTerminal?: boolean;
   /** A stable thought-key revision; update an active thought without replaying an expired one. */
   readonly updateOnly?: boolean;
   readonly urgency?: StatusRollupUrgency;
@@ -95,6 +102,7 @@ export class StatusRollupQueue {
   private static readonly labelLimit = 80;
 
   private threadId = '';
+  private acceptingItems = true;
   private currentItem: StatusRollupItem | null = null;
   private historyItems: StatusRollupItem[] = [];
   private readonly seenKeysByThread = new BoundedThreadKeyLedger();
@@ -114,8 +122,17 @@ export class StatusRollupQueue {
     }
   }
 
+  /** Starts a fresh run boundary. The shown-key ledger survives so nothing replays. */
   reset(threadId: string): void {
     this.threadId = threadId;
+    this.acceptingItems = true;
+    this.currentItem = null;
+    this.historyItems = [];
+  }
+
+  /** Clears the visible state and rejects late source events until the next run starts. */
+  endRun(): void {
+    this.acceptingItems = false;
     this.currentItem = null;
     this.historyItems = [];
   }
@@ -138,6 +155,9 @@ export class StatusRollupQueue {
       ...(item.correlationId ? { correlationId: item.correlationId } : {}),
       text,
       observedAt: Number.isFinite(item.observedAt) ? item.observedAt : now,
+      ...(Number.isFinite(item.startedAt) ? { startedAt: item.startedAt } : {}),
+      ...(Number.isFinite(item.endedAt) ? { endedAt: item.endedAt } : {}),
+      ...(item.agentTerminal ? { agentTerminal: true } : {}),
       ...(item.updateOnly ? { updateOnly: true } : {}),
       urgency: this.normalizeUrgency(item.urgency),
       role: this.normalizeRole(item.role),
@@ -157,6 +177,7 @@ export class StatusRollupQueue {
   ): StatusRollupItem | null {
     if (!threadId) return null;
     if (threadId !== this.threadId) this.reset(threadId);
+    if (!this.acceptingItems) return null;
     const ordered = [...items].filter(item => item.threadId === threadId)
       .sort((left, right) => left.observedAt - right.observedAt);
     let newest: StatusRollupItem | null = null;

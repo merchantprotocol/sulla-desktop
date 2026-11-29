@@ -7,7 +7,7 @@
 <!-- A live-only status line; the chat presenter owns scoped source data and subscription freshness. -->
 <template>
   <div
-    v-if="displayItem || ghosts.length || (pinned && historyItems.length)"
+    v-if="isRunActive && (displayItem || ghosts.length || (pinned && historyItems.length))"
     class="status-rollup"
     :class="{ 'is-pinned': pinned, 'is-reduced-motion': reducedMotion }"
   >
@@ -17,7 +17,7 @@
         :key="ghost.id"
         class="status-rollup__ghost"
         :style="{ '--rollup-dx': `${ ghost.dx }px`, '--rollup-dy': `${ ghost.dy }px`, '--rollup-duration': `${ ghost.durationMs }ms` }"
-        @animationend="removeGhost(ghost.id)"
+        @animationend="ghostPool.remove(ghost.id)"
       >
         <span class="status-rollup__dot" :data-role="ghost.item.role" />
         <span class="status-rollup__who">{{ ghost.item.agentName }}</span>
@@ -85,25 +85,22 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import { StatusRollupGhostPool } from './StatusRollupGhostPool';
 import { StatusRollupQueue, type StatusRollupItem, type StatusRollupShownEvent } from './StatusRollupQueue';
-
-interface StatusRollupGhost {
-  readonly id: number;
-  readonly item: StatusRollupItem;
-  readonly dx: number;
-  readonly dy: number;
-  readonly durationMs: number;
-}
+import { StatusSubscriptionWindow } from './StatusSubscriptionWindow';
+import { ToolStepClock } from '../transcript/ToolStepClock';
 
 const props = defineProps<{
   /** Active chat-thread identifier; records for any other thread are ignored. */
   threadId: string;
+  /** Hides and clears transient activity when neither this chat's turn nor any of its sub-agents is working. */
+  active: boolean;
+  /** Distinguishes a fresh turn when a stop and restart are batched between renders. */
+  runEpoch: number;
   /** Check-ins already scoped by the presenter to this root and its descendants. */
   checkIns: readonly StatusRollupItem[];
-  /** Retained for composer compatibility; idle fallback state is intentionally not rendered. */
-  rootFallback?: StatusRollupItem | null;
 }>();
 
 const emit = defineEmits<{
@@ -113,23 +110,38 @@ const emit = defineEmits<{
   'consumer-detached': [];
 }>();
 
+/** How long a shown status stays before it floats away on its own. */
+const dwellMs = 2_000;
+
 const queue = new StatusRollupQueue();
+const subscription = new StatusSubscriptionWindow();
+const ghostPool = new StatusRollupGhostPool();
+const activityContext = inject<{ toolStepClock?: ToolStepClock } | undefined>('chat:activity-context', undefined);
+const toolStepClock = activityContext ? (activityContext.toolStepClock ??= new ToolStepClock()) : new ToolStepClock();
 const currentItem = ref<StatusRollupItem | null>(null);
-const ghosts = ref<StatusRollupGhost[]>([]);
+const activeToolStep = ref<StatusRollupItem | null>(null);
+const toolStepNow = ref(toolStepClock.nowMs);
+const ghosts = ghostPool.ghosts;
 const historyItems = ref<readonly StatusRollupItem[]>([]);
 const pinned = ref(false);
 const reducedMotion = ref(false);
 const mounted = ref(false);
 const dotPopping = ref(false);
 let activeThreadId = '';
-let subscribedAt: number | null = null;
+let lastActive = props.active;
+let activeRunEpoch = props.runEpoch;
 let dwellTimer: number | undefined;
 let dotTimer: number | undefined;
-let nextGhostId = 0;
-const ghostTimers = new Map<number, number>();
 let motionQuery: MediaQueryList | undefined;
 
-const displayItem = computed(() => currentItem.value);
+const isRunActive = computed(() => props.active);
+// The tool-step clock only decorates the line already shown; it never pins an older step over newer events.
+const displayItem = computed(() => {
+  const item = currentItem.value;
+  const step = activeToolStep.value;
+  if (!item || !step || !step.correlationId || step.correlationId !== item.correlationId || step.agentId !== item.agentId) return item;
+  return { ...item, text: `${ item.text } · ${ toolStepClock.durationLabel(toolStepClock.elapsed(step, toolStepNow.value)) }` };
+});
 
 const emitShown = (item: StatusRollupItem): void => {
   emit('shown', {
@@ -148,32 +160,14 @@ const clearDwellTimer = (): void => {
   dwellTimer = undefined;
 };
 
-const removeGhost = (id: number): void => {
-  const timer = ghostTimers.get(id);
-  if (timer !== undefined) window.clearTimeout(timer);
-  ghostTimers.delete(id);
-  ghosts.value = ghosts.value.filter(ghost => ghost.id !== id);
-};
-
-const createGhost = (item: StatusRollupItem): void => {
-  const id = ++nextGhostId;
-  const ghost: StatusRollupGhost = reducedMotion.value
-    ? { id, item, dx: 0, dy: 0, durationMs: 260 }
-    : {
-      id,
-      item,
-      dx: (Math.random() * 2 - 1) * 18,
-      dy: 22 + Math.random() * 30,
-      durationMs: Math.round(1_500 + Math.random() * 1_100),
-    };
-  ghosts.value = [...ghosts.value, ghost];
-  ghostTimers.set(id, window.setTimeout(() => removeGhost(id), ghost.durationMs));
-};
-
-const clearGhosts = (): void => {
-  for (const timer of ghostTimers.values()) window.clearTimeout(timer);
-  ghostTimers.clear();
-  ghosts.value = [];
+/** Lets the shown line go: it becomes an independent ghost and is forgotten. */
+const releaseCurrent = (): void => {
+  const shown = currentItem.value;
+  clearDwellTimer();
+  if (!shown) return;
+  currentItem.value = null;
+  queue.clearCurrent(shown.key);
+  ghostPool.add(shown, reducedMotion.value);
 };
 
 const showItem = (item: StatusRollupItem): void => {
@@ -182,7 +176,7 @@ const showItem = (item: StatusRollupItem): void => {
     if (previous.text !== item.text) currentItem.value = item;
     return;
   }
-  if (previous) createGhost(previous);
+  if (previous) ghostPool.add(previous, reducedMotion.value);
   clearDwellTimer();
   currentItem.value = item;
   queue.markShown(item);
@@ -193,27 +187,50 @@ const showItem = (item: StatusRollupItem): void => {
   const shownKey = item.key;
   dwellTimer = window.setTimeout(() => {
     dwellTimer = undefined;
-    const shown = currentItem.value;
-    if (!shown || shown.key !== shownKey) return;
-    currentItem.value = null;
-    queue.clearCurrent(shown.key);
-    createGhost(shown);
-  }, 2_000);
+    if (currentItem.value?.key === shownKey) releaseCurrent();
+  }, dwellMs);
+};
+
+const clearVisualState = (): void => {
+  clearDwellTimer();
+  if (dotTimer !== undefined && typeof window !== 'undefined') window.clearTimeout(dotTimer);
+  dotTimer = undefined;
+  currentItem.value = null;
+  activeToolStep.value = null;
+  ghostPool.clear();
+  historyItems.value = [];
+  dotPopping.value = false;
+  pinned.value = false;
 };
 
 const syncInput = (): void => {
   const now = Date.now();
-  const threadChanged = activeThreadId !== props.threadId;
-  if (threadChanged) {
+  if (activeThreadId !== props.threadId) {
     activeThreadId = props.threadId;
+    toolStepClock.reset();
     queue.reset(activeThreadId);
-    clearDwellTimer();
-    currentItem.value = null;
-    dotPopping.value = false;
-    clearGhosts();
-    historyItems.value = [];
-    pinned.value = false;
-    subscribedAt = mounted.value ? now : null;
+    clearVisualState();
+    if (mounted.value) subscription.open();
+    else subscription.close();
+  }
+
+  if (props.active && (!lastActive || props.runEpoch !== activeRunEpoch)) {
+    lastActive = true;
+    activeRunEpoch = props.runEpoch;
+    queue.reset(props.threadId);
+    clearVisualState();
+    if (mounted.value) subscription.open();
+  }
+
+  if (!props.active) {
+    lastActive = false;
+    // Anything that arrives while nothing is working is forgotten, never replayed by the next run.
+    queue.prime(props.checkIns, props.threadId);
+    if (props.checkIns.length) emit('consumed');
+    queue.endRun();
+    toolStepClock.reset();
+    clearVisualState();
+    return;
   }
 
   if (!mounted.value) {
@@ -221,11 +238,22 @@ const syncInput = (): void => {
     return;
   }
 
-  const item = queue.observe(props.checkIns, props.threadId, now, subscribedAt ?? now);
+  toolStepClock.observe(props.checkIns);
+  const item = queue.observe(props.checkIns, props.threadId, now, subscription.liveBoundary);
   if (props.checkIns.length) emit('consumed');
   if (item) showItem(item);
   historyItems.value = queue.history;
+  activeToolStep.value = toolStepClock.currentStep(props.threadId);
 };
+
+watch(activeToolStep, (step, _, onCleanup) => {
+  toolStepNow.value = toolStepClock.nowMs;
+  if (step) onCleanup(toolStepClock.subscribe(now => { toolStepNow.value = now; }));
+}, { immediate: true });
+
+watch(toolStepNow, () => {
+  activeToolStep.value = toolStepClock.currentStep(props.threadId);
+});
 
 const togglePinned = (): void => {
   pinned.value = !pinned.value;
@@ -235,26 +263,30 @@ const syncReducedMotion = (event?: MediaQueryListEvent): void => {
   reducedMotion.value = event?.matches ?? motionQuery?.matches ?? false;
   if (reducedMotion.value) {
     dotPopping.value = false;
-    ghosts.value = ghosts.value.map(ghost => {
-      const timer = ghostTimers.get(ghost.id);
-      if (timer !== undefined) window.clearTimeout(timer);
-      const reducedGhost = { ...ghost, dx: 0, dy: 0, durationMs: 260 };
-      ghostTimers.set(ghost.id, window.setTimeout(() => removeGhost(ghost.id), reducedGhost.durationMs));
-      return reducedGhost;
-    });
+    ghostPool.reduceMotion();
   }
 };
 
+/** The root turn ended: stop its tool timers and let its line go; working sub-agents keep reporting. */
+const onChatRunEnded = (event: Event): void => {
+  const detail = (event as CustomEvent<{ threadId?: string }>).detail;
+  if (detail?.threadId !== props.threadId) return;
+  toolStepClock.endRootRun(props.threadId);
+  activeToolStep.value = toolStepClock.currentStep(props.threadId);
+  if (currentItem.value?.role === 'root') releaseCurrent();
+};
+
 watch(
-  () => [props.threadId, props.checkIns] as const,
+  () => [props.threadId, props.checkIns, props.active, props.runEpoch] as const,
   syncInput,
   { deep: true, immediate: true },
 );
 
 onMounted(() => {
   mounted.value = true;
-  subscribedAt = Date.now();
+  subscription.open();
   emit('consumer-attached');
+  window.addEventListener('sulla:chat-run-ended', onChatRunEnded);
   if (typeof window.matchMedia === 'function') {
     motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     syncReducedMotion();
@@ -265,9 +297,11 @@ onMounted(() => {
 onBeforeUnmount(() => {
   emit('consumer-detached');
   mounted.value = false;
+  subscription.close();
+  window.removeEventListener('sulla:chat-run-ended', onChatRunEnded);
   clearDwellTimer();
   if (dotTimer !== undefined) window.clearTimeout(dotTimer);
-  clearGhosts();
+  ghostPool.clear();
   motionQuery?.removeEventListener('change', syncReducedMotion);
 });
 </script>

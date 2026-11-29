@@ -1,0 +1,98 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { Message, StreamingMessage } from '../../models/Message';
+import type { RunState } from '../../models/RunState';
+import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from './TypingIndicatorState';
+
+/** The scoped sub-agent fields the typing bubble reads (a PresentedThreadAgent satisfies it). */
+export interface TypingIndicatorAgentSource {
+  readonly state: AgentRowState;
+  readonly initials: string;
+  readonly agentId: string | null;
+  readonly lane: string;
+  readonly row: {
+    readonly key: string;
+    readonly lastActivityAt?: string | null;
+    readonly lastCheckinAt?: string | null;
+    readonly toolInFlight?: { readonly name: string; readonly since: string } | null;
+  };
+}
+
+/** Everything live the transcript knows about the current turn. */
+export interface TypingIndicatorSource {
+  readonly threadId: string;
+  readonly threadUpdatedAt: number;
+  readonly runState: RunState;
+  /** A remote/mobile-driven run is live; the local runState stays idle. */
+  readonly remoteRunning: boolean;
+  readonly messages: readonly Message[];
+  readonly agents: readonly TypingIndicatorAgentSource[];
+  readonly waiting: boolean;
+  readonly retryAvailable: boolean;
+}
+
+/**
+ * Turns transcript, run and sub-agent state into the typing bubble's input.
+ * The activity key changes only when a real run, token or agent event arrives,
+ * which is what resets the bubble's 60-second stall timer.
+ */
+export class TypingIndicatorInputBuilder {
+  build(source: TypingIndicatorSource): TypingIndicatorInput {
+    const { runState, remoteRunning } = source;
+    const currentTurn = this.currentTurn(source.messages);
+    const streaming = currentTurn.filter((message): message is StreamingMessage => message.kind === 'streaming');
+    const agents = source.agents.map(agent => this.agent(agent));
+    const runAt = 'startedAt' in runState ? runState.startedAt : 'at' in runState ? runState.at : 0;
+    const activityAt = Math.max(
+      runAt,
+      source.threadUpdatedAt,
+      ...source.agents.flatMap(agent => [
+        TypingIndicatorState.timestamp(agent.row.lastActivityAt),
+        TypingIndicatorState.timestamp(agent.row.lastCheckinAt),
+        TypingIndicatorState.timestamp(agent.row.toolInFlight?.since),
+      ]),
+    );
+    const activityKey = JSON.stringify([
+      source.threadId, runState.phase, runAt, remoteRunning,
+      runState.phase === 'tool' ? runState.tool : '',
+      source.threadUpdatedAt,
+      agents.map(agent => [agent.key, agent.activityKey]),
+      streaming.map(message => [message.id, message.text.length]),
+    ]);
+    return {
+      runState,
+      remoteRunning,
+      agents,
+      waiting: source.waiting,
+      assistantStreaming: streaming.length > 0,
+      finalReply: !remoteRunning && TypingIndicatorState.hasTerminalReply(currentTurn, runState),
+      retryAvailable: source.retryAvailable,
+      activityAt,
+      activityKey,
+    };
+  }
+
+  /** Messages after the latest user message. */
+  private currentTurn(messages: readonly Message[]): readonly Message[] {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index]!.kind === 'user') return messages.slice(index + 1);
+    }
+    return [];
+  }
+
+  private agent(agent: TypingIndicatorAgentSource): TypingIndicatorAgent {
+    const { row } = agent;
+    return {
+      key: row.key,
+      initials: agent.initials,
+      name: agent.agentId ?? agent.lane,
+      state: agent.state,
+      activityKey: [agent.state, row.lastActivityAt ?? '', row.lastCheckinAt ?? '',
+        row.toolInFlight?.since ?? '', row.toolInFlight?.name ?? ''].join(':'),
+    };
+  }
+}

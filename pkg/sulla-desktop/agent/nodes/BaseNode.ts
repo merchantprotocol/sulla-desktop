@@ -5,6 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import path from 'node:path'; // used by enrichPrompt for active_projects_file
+import { performance } from 'node:perf_hooks';
 
 import { prepareProviderMessages } from './contextBudget';
 import { ChatController, type ChatMode } from '../controllers/ChatController';
@@ -12,6 +13,7 @@ import { ToolExecutor } from '../controllers/ToolExecutor';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { SystemPromptSectionModel } from '../database/models/SystemPromptSectionModel';
 import { getServiceByProvider } from '../languagemodels';
+import { ReplyStreamThrottle } from './ReplyStreamThrottle';
 import { BaseLanguageModel, ChatMessage, NormalizedResponse, FinishReason, isCliManagedLoop, type StreamCallbacks } from '../languagemodels/BaseLanguageModel';
 import { extensionHooks } from '../extensions/HookRegistry';
 import { ModelRecoveryPolicy } from '../languagemodels/ModelRecoveryPolicy';
@@ -47,12 +49,14 @@ import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 
 import type { BaseThreadState, NodeResult } from './Graph';
 import type { ModelDecision } from '../languagemodels/modelPrecedence';
+import { SafeToolLabel, type TurnTiming } from '../services/TurnTiming';
 import type { StreamContext } from '../controllers/Extractor';
 import { turnAgentDefinitionMemo } from './turnAgentDefinitionMemo';
 import { turnProviderResolver } from './TurnProviderResolver';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { turnProviderMemo } from './turnProviderMemo';
 import { templateSnapshotCache } from './TemplateSnapshotCache';
+import { LoopProviderResolution } from './LoopProviderResolution';
 import type { WebSocketMessageHandler } from '../services/WebSocketClientService';
 import type { ToolResult, ThreadState } from '../types';
 import '../prompts/sections/index'; // Register all sections on import
@@ -105,6 +109,8 @@ export interface NodeRunContext {
   hadToolCalls:    boolean;
   hadUserMessages: boolean;
   policy:          Required<NodeRunPolicy>;
+  /** Per-turn runtime sink; never serialized with graph state. */
+  turnTiming?:     TurnTiming;
 }
 
 export interface LLMResponse {
@@ -511,7 +517,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   protected parallelToolCalls = false;
   private routingCandidates: ModelCandidate[] = [];
 
-  constructor(id: string, name: string, private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy()) {
+  constructor(
+    id: string,
+    name: string,
+    private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
+  ) {
     this.id = id;
     this.name = name;
   }
@@ -519,20 +530,30 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   /** Resolve the provider that owns this graph turn. */
   protected async resolveLoopProvider(state: BaseThreadState): Promise<BaseLanguageModel> {
     const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
-    if (workerRoute) {
-      // Same handle contract as throwIfAborted: an AbortService or a raw AbortSignal.
-      const runAbort = state.metadata?.options?.abort as any;
-      this.routingCandidates = await workerModelRouting.resolveRoute(workerRoute, isAbortSignal(runAbort) ? runAbort : runAbort?.signal);
-      const selected = this.routingCandidates[0];
-      await workerModelRouting.persistSelection(state, selected);
-      const service = await getServiceByProvider(selected.provider, selected.model, selected.effort);
-      await this.persistModelDecision(state, service);
-      return service;
-    }
-    const resolved = await turnProviderResolver.resolve(state);
-    this.routingCandidates = resolved.candidates;
-    await this.persistModelDecision(state, resolved.provider);
-    return resolved.provider;
+    const runAbort = state.metadata?.options?.abort as any;
+    const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
+    return this.loopProviderResolution.run(async({ stage, signal }) => {
+      if (workerRoute) {
+        this.routingCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
+        const selected = this.routingCandidates[0];
+        await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
+        const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
+        await stage('modelDecision.persist', () => this.persistModelDecision(state, service));
+        return service;
+      }
+      const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state));
+      this.routingCandidates = resolved.candidates;
+      await stage('modelDecision.persist', () => this.persistModelDecision(state, resolved.provider));
+      if ((state.metadata as any).delegatedJobId) {
+        const service = resolved.provider;
+        const provider = service.getProviderId?.();
+        const model = service.getModel();
+        const effort = service.getEffort?.();
+        const selected = resolved.candidates[0] ?? (provider && model ? { provider, model, ...(effort ? { effort } : {}) } : undefined);
+        if (selected) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, selected));
+      }
+      return resolved.provider;
+    }, runSignal);
   }
 
   private recordModelStatus(state: BaseThreadState, service: BaseLanguageModel): void {
@@ -664,9 +685,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const agentId = resolveAgentIdentity(state.metadata);
     const agentMeta = (state.metadata as any).agent as AgentConfig | undefined;
     const timing: Record<string, number> = {};
+    const wallTiming: Record<string, number> = {};
     const measured = async <T>(key: string, work: Promise<T>): Promise<T> => {
-      const started = Date.now();
-      try { return await work; } finally { timing[key] = Date.now() - started; }
+      const monotonicStarted = performance.now();
+      const wallStarted = Date.now();
+      try { return await work; } finally {
+        timing[key] = performance.now() - monotonicStarted;
+        wallTiming[key] = Date.now() - wallStarted;
+      }
     };
     const templateVarsPromise = measured('templateVars', getTemplateVariables(String(state.metadata.threadId || 'unknown')));
     const definitionPromise = agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId)) : undefined;
@@ -704,6 +730,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         if (agentData.genericPrompt) {
           agentConfig = { ...agentConfig, prompt: agentData.genericPrompt };
         }
+    }
+
+    // This labels existing handoffs. The agent keeps its own prompt, tools, and decisions.
+    const workflowGuidance = agentId === 'account-manager' && !state.metadata.isSubAgent
+      ? 'For feature handoffs, set workflowStep on agents/spawn_agent: mockup for UI design, build for the coding lead, and acceptance for UI acceptance. Omit it for other assignments.'
+      : state.metadata.productOwnerWorkflowStep === 'build'
+        ? 'For this build, set workflowStep to implementation on coding handoffs and review on independent code review. For review, pass the exact implementation result as followUpOf. Omit the field for other assignments.'
+        : '';
+    if (workflowGuidance) {
+      agentConfig = { ...agentConfig, prompt: [agentConfig?.prompt, workflowGuidance].filter(Boolean).join('\n\n') };
     }
 
     // Refresh template variables from the effective loaded config. The graph
@@ -801,7 +837,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     // Build the prompt using the section-based builder
     const built = await measured('SystemPromptBuilder.build', SystemPromptBuilder.build(buildCtx));
-    perf.log(`[PreModelSubTiming] threadId=${ String(state.metadata.threadId || 'unknown') } enrichPrompt ${ Object.entries(timing).map(([key, ms]) => `${ key }=${ ms }ms`).join(' ') }`);
+    perf.log(`[PreModelSubTiming] threadId=${ String(state.metadata.threadId || 'unknown') } enrichPrompt ${ Object.entries(timing).flatMap(([key, ms]) => [
+      `${ key }=${ Math.round(ms) }ms`,
+      `${ key }Wall=${ Math.round(wallTiming[key] ?? ms) }ms`,
+    ]).join(' ') }`);
     (state.metadata as any).__promptSectionTimings = built.sectionTimings || [];
 
     // The human's Personality notes are contextual, not system instructions.
@@ -1389,6 +1428,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       let lastRecovery = classifyLLMFailure(err);
       const recoveryPolicy = new ModelRecoveryPolicy();
       const failedFirst = candidates[0];
+      const firstFailureKind = lastRecovery.kind;
       firstRunTrace('chat', 'provider call failed', { provider: failedFirst.provider, model: failedFirst.model, recoveryKind: lastRecovery.kind, error: redactLLMFailureMessage(err) });
       if (!recoveryPolicy.canAdvance(lastRecovery) && !lastRecovery.retryPrimary) throw err;
 
@@ -1435,12 +1475,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
               service,
               `Fallback after ${ failedFirst.provider }/${ failedFirst.model } failed: ${ redactLLMFailureMessage(lastErr) }`,
             );
+            if ((state.metadata as any).delegatedJobId && !(state.metadata as any).workerModelRoute) await workerModelRouting.recordInheritedSelection(state, candidate);
             this.recordModelStatus(state, service);
             const reply = await this.callLLMStreaming(state, retryMessages, {
               maxTokens: options.maxTokens, format: options.format, temperature: options.temperature,
               signal: abortSignal, tools: llmTools, conversationId, nodeName, routingOwnedRetry: true,
               profileId: (state.metadata as any).profileId,
-            }, nodeRunContext, service);
+            }, nodeRunContext, service, index > 0 ? { provider: failedFirst.provider, model: failedFirst.model, reason: firstFailureKind } : undefined);
             if (reply?.metadata.reusedAssistantMessage) return reply;
             if (!reply || (!reply.content?.trim() && !reply.metadata.tool_calls?.length)) throw new Error(`LLM returned empty response (provider=${ candidate.provider }, model=${ candidate.model })`);
             if (index > 0) {
@@ -1556,6 +1597,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       hadToolCalls:    false,
       hadUserMessages: false,
       policy,
+      turnTiming:      (state as any).__turnTiming,
     };
   }
 
@@ -1674,6 +1716,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     options: any,
     nodeRunContext: any,
     provider: BaseLanguageModel = this.llm!,
+    fallbackFrom?: NonNullable<import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue['fallbackFrom']>,
   ): Promise<NormalizedResponse | null> {
     const actionable = DeferredStallInput.actionableMessages(state, messages);
     const controller = this.getChatController();
@@ -1691,7 +1734,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Text streaming state — throttle at ~50ms to avoid flooding the WebSocket
     let contentBuffer = '';
     let displayBuffer = '';
-    let lastStreamFlush = 0;
     let streamingWsSent = false;
     let streamingOpen = false;
     let thinkingOpen = false;
@@ -1710,15 +1752,40 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     let lastWsStreamingSendAt = 0;
     const replyStreamId = randomUUID();
     const replyAttribution = this.recordedReplyAttribution(state, provider.getModel());
+    // Distinguish open segments of this reply even if a close event was missed.
+    let replySegment = 0;
     const sendStreamingUpdate = (content: string): void => {
+      nodeRunContext?.turnTiming?.markFirstVisibleText();
       wsStreamingSendCount++;
       lastWsStreamingSendAt = Date.now();
-      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replyAttribution });
+      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment, replyAttribution })
+        .catch(error => console.warn(`[${ this.name }] live reply send failed:`, error));
       streamingOpen = true;
     };
-    const flushStreamingSegment = (): void => {
-      if (isVoiceMode) return;
-      if (contentBuffer.trim()) {
+    // Leading update at once, then at most one per window. The held tail of a
+    // burst is published when the window ends instead of waiting for the next
+    // token, which during a long tool run could be minutes away.
+    // Runs from a timer for the held tail, outside the provider's onToken
+    // try/catch, so it must not throw.
+    const streamThrottle = new ReplyStreamThrottle(() => {
+      try {
+        const stripped = stripProtocolTagsStreaming(displayBuffer);
+        if (!stripped.trim()) return false;
+        sendStreamingUpdate(stripped);
+        streamingWsSent = true;
+
+        return true;
+      } catch (error) {
+        console.warn(`[${ this.name }] live reply update failed:`, error);
+
+        return false;
+      }
+    }, STREAM_THROTTLE_MS);
+    const flushStreamingSegment = (): boolean => {
+      streamThrottle.reset();
+      if (isVoiceMode) return false;
+      const hadText = contentBuffer.trim().length > 0;
+      if (hadText) {
         const stripped = stripProtocolTagsStreaming(displayBuffer);
         if (stripped.trim()) {
           sendStreamingUpdate(stripped);
@@ -1726,11 +1793,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
       }
       if (streamingOpen) {
-        this.wsChatMessage(state, '', 'assistant', 'streaming_complete', { replyStreamId });
+        this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
+          replyStreamId, replySegment, replyDisposition: 'interim',
+        });
       }
       streamingOpen = false;
       contentBuffer = '';
       displayBuffer = '';
+      if (hadText) replySegment++;
+
+      return hadText;
     };
 
     const onToken = (token: string): void => {
@@ -1761,17 +1833,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // like `<AGENT_DONE` (closing tag hasn't arrived yet) is truncated
       // immediately instead of leaking into the bubble.
       if (!cleaned) suppressedDeltaCount++;
-      if (!isVoiceMode && cleaned) {
-        const now = Date.now();
-        if (now - lastStreamFlush >= STREAM_THROTTLE_MS) {
-          lastStreamFlush = now;
-          const stripped = stripProtocolTagsStreaming(displayBuffer);
-          if (stripped.trim()) {
-            sendStreamingUpdate(stripped);
-            streamingWsSent = true;
-          }
-        }
-      }
+      if (!isVoiceMode && cleaned) streamThrottle.changed();
     };
 
     // Activity channel for providers that emit rich events (e.g. Claude Code
@@ -1786,7 +1848,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // think → message → think → message instead of merging everything.
     let lastActivity = '';
     const onActivity = (message: string, reportingActivity?: 'status' | 'tool'): void => {
-      if (!message || message === lastActivity) return;
+      if (!message) return;
+      // Back-to-back tools of one kind report the same line ("Running a shell
+      // command"). When narration ran between them, that is still a boundary:
+      // skipping it left the bubble on its first update and glued the next
+      // paragraph onto it. Other repeated lines (status heartbeats) stay
+      // suppressed and don't split the reply.
+      const hasText = !isVoiceMode && stripProtocolTagsStreaming(displayBuffer).trim().length > 0;
+      if (message === lastActivity && !(reportingActivity === 'tool' && hasText)) return;
+      const flushedStreaming = flushStreamingSegment();
       if (!firstActivitySeen) { firstActivitySeen = true; TurnHopTiming.firstEvent(state, 'first.stream'); }
       lastActivity = message;
 
@@ -1794,9 +1864,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // is happening even if raw tokens are sparse (long Claude Code turns).
       state.metadata.lastActivityMs = Date.now();
       RunActivity.touch(state.metadata);
-
-      const flushedStreaming = !isVoiceMode && contentBuffer.trim().length > 0;
-      flushStreamingSegment();
 
       const parentWsCh = (state.metadata as any).parentWsChannel;
       const willForward = !!(parentWsCh && (state.metadata as any).isSubAgent);
@@ -1830,9 +1897,24 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       this.wsChatMessage(state, '', 'assistant', 'file_patch', { filePatch: info });
     };
 
-    // Provider-CLI tool calls (Claude Code, Codex) bypass ToolExecutor: forward their full call and result events.
-    const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String((state.metadata as any).runId ?? state.metadata.threadId ?? this.name),
-      this.emitToolCallEvent.bind(this, state), this.emitToolResultEvent.bind(this, state),
+    // One recorder owns safe IDs, labels and timestamps for provider and native tools in this run.
+    const { ToolStepRecorder } = require('../services/ToolStepRecorder') as typeof import('../services/ToolStepRecorder');
+    const metadata = state.metadata as any;
+    const turnTiming = (state as any).__turnTiming ?? metadata.turnTiming;
+    const providerId = String(provider.getProviderId?.() ?? '').toLowerCase();
+    const stepProvider = providerId.includes('codex') ? 'codex' : providerId.includes('claude') ? 'claude' : 'api';
+    metadata.toolStepProvider = stepProvider;
+    const stepRunId = typeof turnTiming?.runId === 'string' ? turnTiming.runId
+      : typeof metadata.runId === 'string' ? metadata.runId : require('node:crypto').randomUUID();
+    const toolStepRecorder = ToolStepRecorder.attachedTo(metadata, stepRunId, stepProvider) ?? new ToolStepRecorder({
+      runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing: turnTiming,
+      signal: metadata.options?.abort?.signal,
+    }).attachTo(metadata);
+
+    // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
+    const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),
+      (toolRunId, toolName, input, kind) => this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, input, kind),
+      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result),
       (name, input, result, toolCallId) => this.logConversationToolCall(state, name, input, result, toolCallId), (message, error) => console.warn(`[${ this.name }] ${ message }`, error)));
     const onContextCompaction = (event: { provider: string; at: number; source: string }): void => {
       const meta = state.metadata as any;
@@ -1846,7 +1928,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // keep the dead-run reaper and No-progress alerts from calling it silent.
     const toolActivity = new TurnToolActivity(state.metadata);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
-    const onLiveness = (): void => {
+    const onLiveness = (event?: { type?: string; spanId?: string }): void => {
+      if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);
+      else if (event?.spanId && event.type === 'reasoning_end') toolStepRecorder.finishReasoningSpan(event.spanId);
       state.metadata.lastActivityMs = Date.now();
       RunActivity.touch(state.metadata);
     };
@@ -1854,13 +1938,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       providerToolStarted = true;
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
-      providerTools.finished(event);
+      providerTools.finished({ ...event, toolName: SafeToolLabel.forNamedTool(event.toolName) });
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
-      toolActivity.started(event?.toolUseId, event?.toolName);
+      const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
+      toolActivity.started(event?.toolUseId, safeToolName);
       new TurnOutputCounter(state.metadata as any).record();
-      if (event?.toolUseId) providerTools.started(event);
+      if (event?.toolUseId) providerTools.started({ ...event, toolName: safeToolName });
     };
 
     let reply: NormalizedResponse | null = null;
@@ -1895,8 +1980,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.
       TurnHopTiming.mark(state, 'provider.chatStream.start');
+      nodeRunContext?.turnTiming?.markPreModelEnd();
       reply = await provider.chatStream(messages, {
         onToken, onActivity, onMessageBoundary: () => flushStreamingSegment(),
+        onModelRequestStart: () => RunActivity.recordActionForMetadata(state.metadata, 'request_start'),
         onFilePatch, onContextCompaction, onToolEvent, onToolStarted, onLiveness,
       }, { ...options, state, executionContext });
       TurnHopTiming.mark(state, 'provider.chatStream.end');
@@ -1917,6 +2004,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       //
       // Close only bubbles opened by this attempt; a suppressed stale wake
       // must not emit a completion sentinel into someone else's stream.
+      streamThrottle.stop();
       if (!isVoiceMode) {
         if (contentBuffer.trim()) {
           const stripped = stripProtocolTagsStreaming(displayBuffer);
@@ -1935,7 +2023,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // propagates model attribution/completion across every segment.
         if ((reply && streamingWsSent) || streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, reportedModel, agentReporting,
+            replyStreamId, replySegment, replyDisposition: 'final', reportedModel, agentReporting,
           });
           streamingOpen = false;
         }
@@ -1947,6 +2035,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     if (!reply) {
       return null;
+    }
+
+    if (reply.content?.trim() || reply.metadata.tool_calls?.length) {
+      const used = { model: reply.metadata.reportedModel || provider.getModel(), modelEvidence: reply.metadata.reportedModel ? 'provider' as const : 'unconfirmed' as const, provider: provider.getProviderId?.() || provider.getProviderName?.() || 'unknown', effort: provider.getEffort?.() ?? null, source: 'resolved' as const };
+      const prior = state.metadata.workflowResponseModels ?? [];
+      const sameModel = (model: import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue) => model.provider === used.provider && model.model === used.model && model.effort === used.effort && model.modelEvidence === used.modelEvidence;
+      const fallback = fallbackFrom ?? prior.find(sameModel)?.fallbackFrom;
+      const models = [...prior.filter(model => !sameModel(model)), { ...used, ...(fallback ? { fallbackFrom: fallback } : {}) }];
+      state.metadata.workflowResponseModels = models;
+      AgentModelStatusRegistry.recordResponse(state.metadata.threadId, models);
     }
 
     if (streamingWsSent) {

@@ -12,6 +12,7 @@ import { renderToString } from '@vue/server-renderer';
 import StatusRollup from '@pkg/pages/chat/components/composer/StatusRollup.vue';
 import type { StatusRollupItem } from '@pkg/pages/chat/components/composer/StatusRollupQueue';
 import { ComposerGlow } from '@pkg/pages/chat/components/composer/ComposerGlow';
+import { StatusRollupGhostPool } from '@pkg/pages/chat/components/composer/StatusRollupGhostPool';
 
 const createItem = (key: string, threadId = 'thread-1', observedAt = Date.now() + 1): StatusRollupItem => ({
   key,
@@ -38,12 +39,12 @@ describe('StatusRollup live lifecycle', () => {
     const historical = createItem('history', 'thread-1', Date.now() - 10_000);
     const onShown = vi.fn();
     const html = await renderToString(createSSRApp(StatusRollup, {
-      threadId: 'thread-1', checkIns: [historical], onShown,
+      active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [historical], onShown,
     }));
     expect(html).not.toContain(historical.text);
 
     const wrapper = mount(StatusRollup, {
-      props: { threadId: 'thread-1', checkIns: [historical] },
+      props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [historical] },
     });
     wrappers.push(wrapper);
     await nextTick();
@@ -58,7 +59,7 @@ describe('StatusRollup live lifecycle', () => {
   // risk: action latency — a newly arriving event appears synchronously without waiting for a pump or interval.
   it('shows a live event immediately, within the 150 ms budget', async() => {
     vi.useFakeTimers();
-    const wrapper = mount(StatusRollup, { props: { threadId: 'thread-1', checkIns: [] } });
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
     wrappers.push(wrapper);
     const before = Date.now();
     const live = createItem('live', 'thread-1', before + 1);
@@ -73,7 +74,7 @@ describe('StatusRollup live lifecycle', () => {
   // risk: burst backlog replay — fifty rapid events leave only the newest visible after the burst and later dwell.
   it('keeps only the latest event from a 50-event burst and never cycles older items', async() => {
     vi.useFakeTimers();
-    const wrapper = mount(StatusRollup, { props: { threadId: 'thread-1', checkIns: [] } });
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
     wrappers.push(wrapper);
     const start = Date.now();
     const events: StatusRollupItem[] = [];
@@ -96,7 +97,7 @@ describe('StatusRollup live lifecycle', () => {
   it('clears the current line after its dwell and removes the final ghost independently', async() => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    const wrapper = mount(StatusRollup, { props: { threadId: 'thread-1', checkIns: [] } });
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
     wrappers.push(wrapper);
     const live = createItem('idle', 'thread-1', Date.now() + 1);
     await wrapper.setProps({ checkIns: [live] });
@@ -114,7 +115,7 @@ describe('StatusRollup live lifecycle', () => {
   // risk: stale-status revival — switching away/back or remounting cannot surface a status already shown.
   it('does not re-show a shown key after thread switching or a later mount', async() => {
     vi.useFakeTimers();
-    const wrapper = mount(StatusRollup, { props: { threadId: 'thread-a', checkIns: [] } });
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-a', checkIns: [] } });
     wrappers.push(wrapper);
     const old = createItem('shown-a', 'thread-a', Date.now() + 1);
     await wrapper.setProps({ checkIns: [old] });
@@ -126,7 +127,7 @@ describe('StatusRollup live lifecycle', () => {
     expect(wrapper.find('.status-rollup__line').exists()).toBe(false);
 
     wrapper.unmount();
-    const remounted = mount(StatusRollup, { props: { threadId: 'thread-a', checkIns: [old] } });
+    const remounted = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-a', checkIns: [old] } });
     wrappers.push(remounted);
     await nextTick();
     expect(remounted.find('.status-rollup__line').exists()).toBe(false);
@@ -144,7 +145,7 @@ describe('StatusRollup live lifecycle', () => {
     });
     const finished = vi.spyOn(glow, 'toolFinished');
     const wrapper = mount(StatusRollup, {
-      props: { threadId: 'thread-1', checkIns: [], onShown },
+      props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [], onShown },
     });
     wrappers.push(wrapper);
 
@@ -173,6 +174,123 @@ describe('StatusRollup live lifecycle', () => {
     glow.dispose();
   });
 
+  // risk: burst pile-up — a 60-event-per-second burst never stacks more than the newest few exit ghosts (A5).
+  it('caps simultaneous exit ghosts during a burst and keeps only the newest ones', async() => {
+    vi.useFakeTimers();
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const start = Date.now();
+    const events: StatusRollupItem[] = [];
+    let mostGhosts = 0;
+
+    for (let index = 0; index < 60; index += 1) {
+      events.push(createItem(`burst-${index}`, 'thread-1', start + index + 1));
+      await wrapper.setProps({ checkIns: [...events] });
+      await vi.advanceTimersByTimeAsync(16);
+      mostGhosts = Math.max(mostGhosts, wrapper.findAll('.status-rollup__ghost').length);
+    }
+
+    expect(mostGhosts).toBeLessThanOrEqual(StatusRollupGhostPool.maxGhosts);
+    const ghostTexts = wrapper.findAll('.status-rollup__ghost .status-rollup__text').map(ghost => ghost.text());
+    expect(ghostTexts).toEqual(['Action burst-57', 'Action burst-58']);
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action burst-59');
+  });
+
+  // risk: lingering backlog — within about a second after a burst ends, only the latest live line is visible (A5).
+  it('clears every burst ghost within a second after the burst ends', async() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const start = Date.now();
+    const events: StatusRollupItem[] = [];
+    for (let index = 0; index < 60; index += 1) {
+      events.push(createItem(`burst-${index}`, 'thread-1', start + index + 1));
+      await wrapper.setProps({ checkIns: [...events] });
+      await vi.advanceTimersByTimeAsync(16);
+    }
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wrapper.findAll('.status-rollup__ghost')).toHaveLength(0);
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action burst-59');
+  });
+
+  // risk: approved motion — a single, spaced status keeps the mockup's slow independent float.
+  it('keeps the full float for a status replaced after a quiet gap', async() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const first = createItem('first', 'thread-1', Date.now() + 1);
+    await wrapper.setProps({ checkIns: [first] });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = createItem('second', 'thread-1', Date.now() + 1);
+    await wrapper.setProps({ checkIns: [first, second] });
+
+    await vi.advanceTimersByTimeAsync(1_400);
+    expect(wrapper.findAll('.status-rollup__ghost .status-rollup__text').map(ghost => ghost.text())).toEqual(['Action first']);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(wrapper.findAll('.status-rollup__ghost')).toHaveLength(0);
+  });
+
+  // risk: stale activity — with nothing working the line hides, and events seen while idle never replay on the next run.
+  it('hides while inactive and does not replay events that arrived while idle', async() => {
+    vi.useFakeTimers();
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const shown = createItem('shown', 'thread-1', Date.now() + 1);
+    await wrapper.setProps({ checkIns: [shown] });
+    expect(wrapper.find('.status-rollup__line').exists()).toBe(true);
+
+    await wrapper.setProps({ active: false });
+    expect(wrapper.find('.status-rollup').exists()).toBe(false);
+    const late = createItem('late', 'thread-1', Date.now() + 2);
+    await wrapper.setProps({ checkIns: [shown, late] });
+    expect(wrapper.find('.status-rollup').exists()).toBe(false);
+
+    await wrapper.setProps({ active: true, runEpoch: 1 });
+    expect(wrapper.find('.status-rollup__line').exists()).toBe(false);
+    const fresh = createItem('fresh', 'thread-1', Date.now() + 3);
+    await wrapper.setProps({ checkIns: [shown, late, fresh] });
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action fresh');
+  });
+
+  // risk: pinned stale step — a running tool's timer decorates only the shown line and never hides newer events (A2/A3).
+  it('decorates a shown tool start with its elapsed time but lets newer events replace it', async() => {
+    vi.useFakeTimers();
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const toolStart = { ...createItem('tool-start', 'thread-1', Date.now() + 1), kind: 'tool' as const,
+      phase: 'start' as const, correlationId: 'tool-1', startedAt: Date.now() - 5_000 };
+    await wrapper.setProps({ checkIns: [toolStart] });
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action tool-start · 5s');
+
+    const newer = createItem('newer', 'thread-1', Date.now() + 2);
+    await wrapper.setProps({ checkIns: [toolStart, newer] });
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action newer');
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(wrapper.find('.status-rollup__line').exists()).toBe(false);
+  });
+
+  // risk: dishonest status — a root line goes when the root turn ends, while a working sub-agent's line stays.
+  it('releases a root line on run end and keeps a sub-agent line', async() => {
+    vi.useFakeTimers();
+    const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
+    wrappers.push(wrapper);
+    const rootStep = { ...createItem('root-step', 'thread-1', Date.now() + 1), role: 'root' as const };
+    await wrapper.setProps({ checkIns: [rootStep] });
+    window.dispatchEvent(new CustomEvent('sulla:chat-run-ended', { detail: { threadId: 'thread-1' } }));
+    await nextTick();
+    expect(wrapper.find('.status-rollup__line').exists()).toBe(false);
+
+    const workerStep = { ...createItem('worker-step', 'thread-1', Date.now() + 2), role: 'worker' as const };
+    await wrapper.setProps({ checkIns: [rootStep, workerStep] });
+    window.dispatchEvent(new CustomEvent('sulla:chat-run-ended', { detail: { threadId: 'thread-1' } }));
+    await nextTick();
+    expect(wrapper.find('.status-rollup__line .status-rollup__text').text()).toBe('Action worker-step');
+  });
+
   // risk: component lifecycle leaks — unmount detaches its consumer, media listener and every dwell/ghost timer.
   it('detaches and clears all owned timers and its matchMedia listener on unmount', async() => {
     vi.useFakeTimers();
@@ -183,7 +301,7 @@ describe('StatusRollup live lifecycle', () => {
     Object.defineProperty(window, 'matchMedia', { configurable: true, value: vi.fn(() => mediaQuery) });
 
     try {
-      const wrapper = mount(StatusRollup, { props: { threadId: 'thread-1', checkIns: [] } });
+      const wrapper = mount(StatusRollup, { props: { active: true, runEpoch: 0, threadId: 'thread-1', checkIns: [] } });
       wrappers.push(wrapper);
       await nextTick();
       const first = createItem('first', 'thread-1', Date.now() + 1);

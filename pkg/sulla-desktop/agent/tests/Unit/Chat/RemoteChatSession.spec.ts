@@ -69,6 +69,9 @@ describe('Remote Desktop chat', () => {
       transport.emit(ack);
       expect(cleared).toEqual(['hello']);
       expect(viewer.running.value).toBe(true);
+      // risk: missing live feedback — the transcript's typing bubble reads the same remote running source.
+      expect(chat.remoteRunning.value).toBe(true);
+      expect(chat.isRunning.value).toBe(false);
       chat.stop();
       expect(transport.sent.at(-1)).toMatchObject({ type: 'cancel', clientRunId: sent.userMessageId, targetDeviceId: 'mac' });
       expect(local).toEqual([]);

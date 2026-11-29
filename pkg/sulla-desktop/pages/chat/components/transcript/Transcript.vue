@@ -78,12 +78,13 @@
               @resend="resend"
             />
           </div>
-          <TypingBubble
-            v-if="typingIndicator.shouldRender"
-            :state="typingIndicator"
-            @retry="resend"
-          />
         </template>
+        <!-- One tail indicator in every reporting mode; it replaces the waiting row while it renders. -->
+        <TypingBubble
+          v-if="typingIndicator.shouldRender"
+          :state="typingIndicator"
+          @retry="resend"
+        />
       </div>
     </div>
 
@@ -126,7 +127,8 @@ import { waitingOn } from '../../messages/waitingStatus';
 import { TranscriptJump } from '../../messages/transcriptJump';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 import type { UserMessage } from '../../models/Message';
-import { TypingIndicatorState, type TypingIndicatorAgent } from './TypingIndicatorState';
+import { TypingIndicatorState } from './TypingIndicatorState';
+import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
@@ -137,6 +139,7 @@ const approvalProjector = new ApprovalTranscriptProjector();
 const traceProjection = new DetailedTraceProjection();
 const timelineProjection = new DetailedTimelineProjection(traceProjection, reporting);
 const citationProjection = new ReplyCitationProjection();
+const mainDecisionTranscript = inject('chat:main-decision-transcript', ref(false));
 const agentState = inject(AGENT_STATE_CLIENT_KEY, undefined);
 const threadAgentActivity = inject(THREAD_AGENT_ACTIVITY_KEY, undefined);
 const { activity: resultActivity } = useResultActivity();
@@ -145,8 +148,19 @@ const transcriptMessages = computed(() => approvalProjector.project(
   controller.messages.value,
   decisions.decisions.value,
   controller.thread.value.backendThreadId ?? controller.thread.value.id,
+  mainDecisionTranscript.value,
 ));
-const transcriptEntries = computed(() => reporting.standardEntries(transcriptMessages.value, props.reportingLevel, item => !!resultActivity(item).decision));
+const transcriptDecisionRecords = computed(() => transcriptMessages.value.flatMap(message => {
+  if (message.kind !== 'tool_question' || !message.questionId) return [];
+  const record = decisions.inlineRecord(message.questionId, 'question');
+  return record ? [record] : [];
+}));
+const transcriptEntries = computed(() => reporting.standardEntries(
+  transcriptMessages.value,
+  props.reportingLevel,
+  item => !!resultActivity(item).decision,
+  transcriptDecisionRecords.value,
+));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
   if (entry.kind !== 'card') return true;
@@ -214,7 +228,7 @@ const detailedTimeline = computed(() => timelineProjection.project(
   transcriptMessages.value,
   transcriptEntries.value,
   agentState?.snapshot.value.rows,
-  waiting.value,
+  typingIndicator.waitingFallbackVisible ? waiting.value : null,
   threadAgentActivity?.traceHistories.value,
 ));
 function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
@@ -242,56 +256,18 @@ const canRetryLatestUserMessage = computed(() => {
 
 const typingState = new TypingIndicatorState();
 const typingIndicator = typingState.state;
-const typingInput = computed(() => {
-  const runState = controller.runState.value;
-  const messages = controller.messages.value;
-  let latestUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index--) {
-    if (messages[index].kind === 'user') { latestUserIndex = index; break }
-  }
-  const currentTurn = latestUserIndex < 0 ? [] : messages.slice(latestUserIndex + 1);
-  const assistantStreaming = currentTurn.some(message => message.kind === 'streaming');
-  const finalReply = TypingIndicatorState.hasTerminalReply(currentTurn, runState);
-  const agents = threadAgentActivity?.projection.value.agents ?? [];
-  const mappedAgents: TypingIndicatorAgent[] = agents.map(agent => {
-    const activityKey = [agent.state, agent.row.lastActivityAt ?? '', agent.row.lastCheckinAt ?? '',
-      agent.row.toolInFlight?.since ?? '', agent.row.toolInFlight?.name ?? ''].join(':');
-    return {
-      key: agent.row.key,
-      initials: agent.initials,
-      name: agent.agentId ?? agent.lane,
-      state: agent.state,
-      activityKey,
-    };
-  });
-  const runAt = 'startedAt' in runState ? runState.startedAt : 'at' in runState ? runState.at : 0;
-  const activityAt = Math.max(
-    runAt,
-    controller.thread.value.updatedAt,
-    ...agents.flatMap(agent => [
-      TypingIndicatorState.timestamp(agent.row.lastActivityAt),
-      TypingIndicatorState.timestamp(agent.row.lastCheckinAt),
-      TypingIndicatorState.timestamp(agent.row.toolInFlight?.since),
-    ]),
-  );
-  const activityKey = JSON.stringify([
-    controller.thread.value.id, runState.phase, runAt,
-    runState.phase === 'tool' ? runState.tool : '',
-    controller.thread.value.updatedAt,
-    mappedAgents.map(agent => [agent.key, agent.activityKey]),
-    currentTurn.filter(message => message.kind === 'streaming').map(message => [message.id, message.text.length]),
-  ]);
-  return {
-    runState,
-    agents: mappedAgents,
-    waiting: waiting.value !== null,
-    assistantStreaming,
-    finalReply,
-    retryAvailable: canRetryLatestUserMessage.value,
-    activityAt,
-    activityKey,
-  };
-});
+const typingInputBuilder = new TypingIndicatorInputBuilder();
+const typingInput = computed(() => typingInputBuilder.build({
+  threadId: controller.thread.value.id,
+  threadUpdatedAt: controller.thread.value.updatedAt,
+  runState: controller.runState.value,
+  // Remote/mobile-driven runs never touch the local runState; the composer's remote session publishes them here.
+  remoteRunning: controller.remoteRunning.value,
+  messages: controller.messages.value,
+  agents: threadAgentActivity?.projection.value.agents ?? [],
+  waiting: waiting.value !== null,
+  retryAvailable: canRetryLatestUserMessage.value,
+}));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
 onBeforeUnmount(() => typingState.dispose());
 
