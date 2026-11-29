@@ -11,6 +11,7 @@ import {
 import type { cloudRequest } from './cloud/cloudFetch';
 
 type CloudRequester = typeof cloudRequest;
+type CloudClientLogger = Pick<Console, 'warn'>;
 type ChannelCreateBody = {
   name: string;
   kind: ConversationChannelKind;
@@ -20,7 +21,10 @@ type ChannelCreateBody = {
 
 /** Creates Cloud channels through the authenticated main-process Cloud requester. */
 export class ConversationChannelAdminCloudClient {
-  constructor(private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args)) {}
+  constructor(
+    private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
+    private readonly logger: CloudClientLogger = console,
+  ) {}
 
   /** Mirrors channel creation from www-sulladesktop js/cloud/conversations/servers-api.js at 07533f4. */
   async createChannel(input: ConversationChannelCreateInput): Promise<ConversationChannelCreated> {
@@ -31,8 +35,9 @@ export class ConversationChannelAdminCloudClient {
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         body: JSON.stringify(request.body),
       });
-    } catch {
-      throw new Error('Could not reach Sulla Cloud to create the channel.');
+    } catch (error) {
+      this.logger.warn('[ConversationChannelAdminCloudClient] Cloud channel create transport failed:', this.transportErrorDetails(error));
+      throw error;
     }
     if (!response.ok) throw new Error(await this.errorMessage(response));
 
@@ -103,12 +108,57 @@ export class ConversationChannelAdminCloudClient {
       case 'not_found': return 'This server is unavailable in the selected organization.';
     }
 
-    if (response.status === 401) return 'Sign in to Sulla Cloud again to create a channel.';
-    if (response.status === 403) return 'You do not have permission to create channels in this server.';
-    if (response.status === 404) return 'This server is unavailable in the selected organization.';
-    if (response.status === 409) return 'A channel with that name already exists in this server.';
-    if (response.status === 400) return 'Channel details were rejected by Sulla Cloud.';
-    return 'Could not create the channel. Try again later.';
+    if (response.status === 401 && !code) return 'Sign in to Sulla Cloud again to create a channel.';
+    if (response.status === 403 && !code) return 'You do not have permission to create channels in this server.';
+    if (response.status === 404 && !code) return 'This server is unavailable in the selected organization.';
+    if (response.status === 409 && !code) return 'A channel with that name already exists in this server.';
+    if (response.status === 400 && !code) return 'Channel details were rejected by Sulla Cloud.';
+
+    const safeCode = this.safeErrorCode(code);
+    const reason = safeCode ? `: ${ safeCode }` : '';
+    return `Sulla Cloud rejected channel creation (HTTP ${ response.status }${ reason }).`;
+  }
+
+  private transportErrorDetails(error: unknown): Record<string, unknown> {
+    const record = this.asObject(error);
+    const cause = this.asObject(record?.cause);
+    const name = this.safeErrorName(record?.name ?? (error instanceof Error ? error.name : undefined));
+    const message = this.redactErrorMessage(typeof record?.message === 'string' ? record.message : String(error));
+    const code = this.safeErrorCode(record?.code);
+    return {
+      name,
+      message,
+      ...(code ? { code } : {}),
+      ...(cause ? {
+        cause: {
+          name: this.safeErrorName(cause.name),
+          message: this.redactErrorMessage(typeof cause.message === 'string' ? cause.message : String(record?.cause)),
+          ...(this.safeErrorCode(cause.code) ? { code: this.safeErrorCode(cause.code) } : {}),
+        },
+      } : {}),
+    };
+  }
+
+  private safeErrorName(value: unknown): string {
+    return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(value) ? value : 'Error';
+  }
+
+  private safeErrorCode(value: unknown): string | undefined {
+    const code = typeof value === 'string' ? value : typeof value === 'number' ? String(value) : undefined;
+    if (!code || code.length > 64) return undefined;
+    return /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+      || /^[a-z][a-z0-9_-]{0,63}$/.test(code)
+      ? code
+      : undefined;
+  }
+
+  private redactErrorMessage(message: string): string {
+    return message
+      .replace(/\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer\s+)?[^\s,;]+/gi, 'authorization=[redacted]')
+      .replace(/\bbearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+      .replace(/\b(access[_-]?token|refresh[_-]?token|password|client[_-]?secret|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+      .replace(/([?&](?:access[_-]?token|refresh[_-]?token|token|secret|key)=)[^&\s]+/gi, '$1[redacted]')
+      .slice(0, 500);
   }
 
   private readCreatedChannel(value: unknown, serverId: string, requested: ChannelCreateBody): ConversationChannelCreated {
