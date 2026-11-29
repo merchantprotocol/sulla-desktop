@@ -9,6 +9,8 @@ import { answerSelection } from '@pkg/pages/chat/messages/questionAnswer';
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 
+type DecisionQuestion = NonNullable<DecisionRecord['questions']>[number];
+
 interface DecisionResolveResult {
   settled: boolean;
   reason?: string;
@@ -80,6 +82,11 @@ export class DecideAnswerPanelController {
     return { agent: holder.label || holder.agentId || 'an agent', until: route.holderDeadline ?? undefined };
   }
 
+  /** A question with nothing to pick from is answered in the human's own words, like the chat card's own answer. */
+  isFreeText(question: DecisionQuestion): boolean {
+    return !!question.freeText || !question.options?.length;
+  }
+
   selected(record: DecisionRecord, index: number): string[] {
     return this.state.choices.get(record.id)?.get(index) ?? [];
   }
@@ -110,7 +117,7 @@ export class DecideAnswerPanelController {
 
   confirmationFor(record: DecisionRecord): string | undefined { return this.state.confirmations.get(record.id) }
 
-  recordedAnswer(record: DecisionRecord, question: NonNullable<DecisionRecord['questions']>[number], index: number): string {
+  recordedAnswer(record: DecisionRecord, question: DecisionQuestion, index: number): string {
     const answer = record.answers?.find(item => item.question === question.question) ?? record.answers?.[index];
     return answer?.selected.length ? answer.selected.join(', ') : 'No answer was recorded.';
   }
@@ -174,7 +181,11 @@ export class DecideAnswerPanelController {
   private answersFor(record: DecisionRecord): DecisionResponse['answers'] {
     return record.questions?.map((question, index) => ({
       question: question.question,
-      selected: answerSelection(this.selected(record, index), this.note(record, index), !!question.multiSelect),
+      selected: answerSelection(
+        this.isFreeText(question) ? [] : this.selected(record, index),
+        this.note(record, index),
+        !!question.multiSelect,
+      ),
     }));
   }
 
@@ -196,6 +207,7 @@ export class DecideAnswerPanelController {
     for (const [index, question] of (record.questions ?? []).entries()) {
       const name = `"${ question.header || question.question }"`;
       const selected = answers[index]?.selected ?? [];
+      if (this.isFreeText(question) && !selected.length) return `Write an answer to ${ name } before sending.`;
       if (!selected.length || selected.some(value => !value.trim())) return `Answer ${ name } before sending.`;
       if (!question.multiSelect && selected.length !== 1) return `Choose exactly one answer for ${ name }.`;
       if (selected.some(value => value.length > DecideAnswerPanelController.MAX_ANSWER_LENGTH)) {

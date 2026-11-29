@@ -27,24 +27,37 @@
         <legend>{{ question.header || question.question }}</legend>
         <p v-if="question.header && question.header !== question.question">{{ question.question }}</p>
         <pre v-if="question.command">{{ question.command }}</pre>
-        <label v-for="option in question.options" :key="option.label" class="option">
-          <input
-            :type="question.multiSelect ? 'checkbox' : 'radio'"
-            :name="`${record.id}-${index}`"
-            :checked="panel.selected(record, index).includes(option.label)"
-            :disabled="panel.isBusy"
-            @change="panel.select(record, index, option.label, !!question.multiSelect)"
-          >
-          {{ option.label }} <small>{{ option.description }}</small>
-        </label>
         <textarea
+          v-if="panel.isFreeText(question)"
           :value="panel.note(record, index)"
-          aria-label="Your own answer"
-          placeholder="Your own answer"
+          :aria-label="`Your answer to: ${question.question}`"
+          placeholder="Write your answer"
+          rows="4"
           maxlength="10000"
+          required
           :disabled="panel.isBusy"
           @input="panel.setNote(record, index, ($event.target as HTMLTextAreaElement).value)"
         />
+        <template v-else>
+          <label v-for="option in question.options" :key="option.label" class="option">
+            <input
+              :type="question.multiSelect ? 'checkbox' : 'radio'"
+              :name="`${record.id}-${index}`"
+              :checked="panel.selected(record, index).includes(option.label)"
+              :disabled="panel.isBusy"
+              @change="panel.select(record, index, option.label, !!question.multiSelect)"
+            >
+            {{ option.label }} <small>{{ option.description }}</small>
+          </label>
+          <textarea
+            :value="panel.note(record, index)"
+            aria-label="Your own answer"
+            placeholder="Your own answer"
+            maxlength="10000"
+            :disabled="panel.isBusy"
+            @input="panel.setNote(record, index, ($event.target as HTMLTextAreaElement).value)"
+          />
+        </template>
       </fieldset>
       <div class="actions">
         <template v-if="record.kind === 'approval'">

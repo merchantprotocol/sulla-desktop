@@ -299,3 +299,75 @@ describe('DecideAnswerPanelController for route-less and guarded rows', () => {
     expect(ipc.invoke).not.toHaveBeenCalled();
   });
 });
+
+describe('DecideAnswerPanelController free-text questions', () => {
+  const freeText: DecisionRecord = {
+    ...question, id: 'hidden-free-text', title: 'Workflow needs input',
+    questions: [{ question: 'What should the release note say?', header: 'Release note', freeText: true, options: [] }],
+  };
+  const optionless: DecisionRecord = {
+    ...freeText, id: 'hidden-optionless',
+    questions: [{ question: 'Why is the worker blocked?', options: [] }],
+  };
+
+  it.each([
+    ['a freeText question', freeText],
+    ['a question with no options', optionless],
+  ] as const)('answers %s from Decide with exactly one resolve carrying the typed text', async(_name, record) => {
+    // risk: data accuracy — open-text decisions must be answerable from Decide with the human's own words, once.
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+    panel.setNote(record, 0, '  Ship the Decide fixes  ');
+
+    expect(await panel.submit(record, 'answered')).toBe(true);
+
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
+      id: record.id, conversationId: record.conversationId, action: 'answered',
+      answers: [{ question: record.questions![0].question, selected: ['Ship the Decide fixes'] }],
+    });
+  });
+
+  it.each([
+    ['an empty freeText answer', freeText, '', 'Release note'],
+    ['a whitespace-only freeText answer', freeText, '   \n ', 'Release note'],
+    ['an empty answer to a question with no options', optionless, '', 'Why is the worker blocked?'],
+  ] as const)('refuses %s with an error naming the question', async(_name, record, text, name) => {
+    // risk: data accuracy — a blank answer must never resolve a decision.
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+    panel.setNote(record, 0, text);
+
+    expect(await panel.submit(record, 'answered')).toBe(false);
+
+    expect(ipc.invoke).not.toHaveBeenCalled();
+    expect(panel.errorFor(record)).toBe(`Write an answer to "${ name }" before sending.`);
+  });
+
+  it('refuses a free-text answer over 10,000 characters before calling the IPC', async() => {
+    // risk: data accuracy — the main process would refuse it with a vague error and the typed answer would look lost.
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+    panel.setNote(freeText, 0, 'x'.repeat(DecideAnswerPanelController.MAX_ANSWER_LENGTH + 1));
+
+    expect(await panel.submit(freeText, 'answered')).toBe(false);
+
+    expect(ipc.invoke).not.toHaveBeenCalled();
+    expect(panel.errorFor(freeText)).toContain('"Release note" is too long');
+  });
+
+  it('keeps choice controls for a question with options and sends the chosen option unchanged', async() => {
+    // risk: data accuracy — adding free text must not turn an options question into a text-only one.
+    const ipc = successfulIpc();
+    const panel = controller(ipc);
+
+    expect(panel.isFreeText(question.questions![0])).toBe(false);
+    panel.select(question, 0, 'Production', false);
+    expect(await panel.submit(question, 'answered')).toBe(true);
+
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({
+      answers: [{ question: 'Where?', selected: ['Production'] }],
+    }));
+  });
+});
