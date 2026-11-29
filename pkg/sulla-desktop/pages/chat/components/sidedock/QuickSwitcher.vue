@@ -130,7 +130,7 @@ onMounted(() => nextTick(() => inputEl.value?.focus()));
 
 <style scoped>
 .qsw { position: fixed; inset: 0; z-index: 80; display: grid; place-items: start center; padding-top: 14vh; background: color-mix(in srgb, var(--bg-page) 60%, transparent); }
-.qsw-box { width: min(620px, 92vw); overflow: hidden; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-surface); box-shadow: var(--elev-float, 0 30px 70px -20px rgba(0, 0, 0, .7)); font-family: var(--font-body); }
+.qsw-box { width: min(620px, 92vw); overflow: hidden; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-surface); box-shadow: var(--elev-float); font-family: var(--font-body); }
 .qsw-input { width: 100%; height: 52px; padding: 0 18px; border: 0; border-bottom: 1px solid var(--border-default); background: none; color: var(--text-primary); font: inherit; font-size: 16px; outline: none; }
 .qsw-list { max-height: 52vh; overflow: auto; padding-bottom: 6px; }
 .qsw-h { margin: 10px 18px 4px; color: color-mix(in srgb, var(--text-primary) 58%, var(--bg-surface)); font-size: 11px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }

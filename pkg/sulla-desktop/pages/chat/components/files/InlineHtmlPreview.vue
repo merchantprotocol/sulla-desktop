@@ -173,7 +173,7 @@ defineExpose({ openFullscreen });
 .html-stage.view-phone webview { width: 375px; max-width: 100%; height: 560px; box-shadow: 0 0 0 1px var(--border-default); }
 .html-lightbox:not([open]) { display: none; }
 .html-lightbox { position: fixed; inset: 3vh 3vw; width: 94vw; max-width: none; height: 94vh; max-height: none; overflow: hidden; padding: 0; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--elev-float); }
-.html-lightbox::backdrop { background: var(--bg-overlay, rgb(0 0 0 / 55%)); }
+.html-lightbox::backdrop { background: var(--bg-overlay); }
 .lightbox-header { display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border-subtle); }
 .lightbox-header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
 .lightbox-spacer { flex: 1; }

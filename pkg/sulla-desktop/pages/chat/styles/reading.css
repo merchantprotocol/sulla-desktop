@@ -203,7 +203,7 @@
   place-items: center;
   border-radius: 50%;
   color: var(--text-on-accent);
-  background: linear-gradient(135deg, #a8c0dc, var(--accent));
+  background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent));
   box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 35%, transparent);
   font: 700 11px var(--font-display);
   letter-spacing: 0;
@@ -490,11 +490,11 @@
   place-items: center;
   border-radius: 50%;
   color: var(--text-on-accent);
-  background: linear-gradient(135deg, #8aa6c8, var(--accent));
+  background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent));
   font: 700 11px var(--font-display);
 }
 .subagent .head::before {
-  background: linear-gradient(135deg, var(--accent-hover), var(--accent));
+  background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent));
 }
 .subagent .head .name { color: var(--text-primary); }
 .subagent .head .desc {
@@ -686,7 +686,7 @@
 .approval .actions button:active { transform: scale(.94); }
 .approval .actions .approve {
   border: 0;
-  background: linear-gradient(180deg, var(--accent-hover), var(--accent));
+  background: linear-gradient(180deg, var(--accent-primary-hover), var(--accent));
   box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 40%, transparent);
 }
 .approval .actions .deny { color: var(--text-secondary); border-color: var(--border-default); }

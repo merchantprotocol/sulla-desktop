@@ -117,7 +117,7 @@ onBeforeUnmount(() => source.release());
 .image-error { margin: 0; padding: 16px; color: var(--status-error); font-size: 12px; }
 .image-lightbox:not([open]) { display: none; }
 .image-lightbox { position: fixed; inset: 3vh 3vw; display: flex; flex-direction: column; width: 94vw; max-width: none; height: 94vh; max-height: none; overflow: hidden; padding: 0; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--elev-float); }
-.image-lightbox::backdrop { background: var(--bg-overlay, rgb(0 0 0 / 55%)); }
+.image-lightbox::backdrop { background: var(--bg-overlay); }
 .lightbox-header { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border-subtle); }
 .lightbox-header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
 .lightbox-spacer { flex: 1; }

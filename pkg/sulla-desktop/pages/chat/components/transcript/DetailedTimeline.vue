@@ -126,8 +126,8 @@ function registerLine(id: string, element: unknown): void { props.registerElemen
 .dtr-message-label { display: block; margin: 0 0 4px; color: var(--text-muted); font: 10px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em; text-transform: uppercase; }
 .dtr-message[data-kind="user"] { display: flex; justify-content: flex-end; margin: 24px 0 16px; padding: 0; }
 .dtr-message[data-kind="user"] .dtr-message-content { margin-left: 0; }
-.dtr-message[data-kind="user"] :deep(.chat-turn.you) { box-sizing: border-box; width: fit-content; max-width: min(620px, 86%); padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--accent); box-shadow: 0 1px 2px rgb(20 40 60 / 12%); text-align: left; }
-.dtr-message[data-kind="user"] :deep(.chat-turn.you .chat-body) { color: var(--text-on-accent, #fff); font-family: var(--font-body); font-size: 14px; font-style: normal; line-height: 1.5; }
+.dtr-message[data-kind="user"] :deep(.chat-turn.you) { box-sizing: border-box; width: fit-content; max-width: min(620px, 86%); padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--accent); box-shadow: var(--elev-rest); text-align: left; }
+.dtr-message[data-kind="user"] :deep(.chat-turn.you .chat-body) { color: var(--text-on-accent); font-family: var(--font-body); font-size: 14px; font-style: normal; line-height: 1.5; }
 .dtr-message[data-kind="user"] :deep(.chat-turn.you .noir-time) { display: none; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"]) { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 10px; margin-top: 10px; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"])::before { content: ''; grid-column: 1; grid-row: 1; z-index: 1; width: 24px; height: 24px; margin: 0 auto; border-radius: 50%; background: var(--bg-page); }
