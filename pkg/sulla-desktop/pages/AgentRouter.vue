@@ -182,6 +182,8 @@ const filesOpenCommandHandler = new FilesOpenCommandHandler({
   },
   reply: (requestId, result) => ipcRenderer.send(`agent-command-result:${ requestId }` as any, result),
 }, filesOpenDestinationRouter);
+const shutdownMode = ref(false);
+const onAppShuttingDown = () => { shutdownMode.value = true; };
 const { tryAutoLogin, invalidateStatus, statusResolved: vaultStatusResolved, loggedIn: vaultLoggedIn, waitingOnUnlock } = useVaultUnlock();
 const { tabGroupModel, isTabPinned } = useBrowserTabs();
 const windowTabStrip = new WindowTabStripState(window, ipcRenderer);
@@ -193,6 +195,7 @@ const vaultUnlockVisible = computed(() => shouldShowVaultUnlockOverlay({
   statusResolved: vaultStatusResolved.value,
   loggedIn: vaultLoggedIn.value,
   waitingOnUnlock: waitingOnUnlock.value,
+  shuttingDown: shutdownMode.value,
 }));
 watch(vaultUnlockVisible, (visible) => {
   if (visible) void ipcRenderer.invoke('vault:unlock-required' as any).catch(() => undefined);
@@ -217,8 +220,6 @@ watch(sidePanelBlocked, (blocked) => {
 });
 
 const isBrowserRoute = computed(() => route.path.startsWith('/Browser/'));
-const shutdownMode = ref(false);
-const onAppShuttingDown = () => { shutdownMode.value = true; };
 const chromePainted = ref(false);
 let tabViewsRevealed = false;
 const onChromeReady = () => { chromePainted.value = true; };
