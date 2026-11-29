@@ -244,7 +244,7 @@ defineExpose({ openFullscreen });
 <style scoped>
 .inline-html-preview { min-width: 0; }
 .html-stage { display: flex; justify-content: center; min-height: 400px; background: var(--bg-surface-alt); }
-.html-stage webview { display: block; width: 100%; height: 400px; border: 0; background: #fff; }
+.html-stage webview { display: flex; width: 100%; height: 400px; border: 0; background: #fff; }
 .preview-error { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-top: 1px solid var(--border-subtle); color: var(--status-error); font-size: 12px; }
 .preview-error button { padding: 4px 9px; border: 1px solid var(--border-default); border-radius: 6px; background: var(--bg-surface); color: var(--text-primary); cursor: pointer; font: inherit; }
 .preview-error button:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
@@ -258,6 +258,6 @@ defineExpose({ openFullscreen });
 .lightbox-spacer { flex: 1; }
 .lightbox-header button { min-height: 28px; padding: 0 9px; border: 1px solid var(--border-default); border-radius: 7px; background: var(--bg-surface); color: var(--text-secondary); font: inherit; font-size: 12px; }
 .lightbox-header button:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
-.html-lightbox webview { display: block; width: 100%; height: calc(100% - 42px); border: 0; background: #fff; }
+.html-lightbox webview { display: flex; width: 100%; height: calc(100% - 42px); border: 0; background: #fff; }
 @media (max-width: 600px) { .html-lightbox { inset: 0; width: 100vw; height: 100vh; border-radius: 0; } }
 </style>
