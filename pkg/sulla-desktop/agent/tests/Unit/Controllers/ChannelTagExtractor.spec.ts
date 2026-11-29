@@ -8,7 +8,7 @@ const { send } = vi.hoisted(() => ({ send: vi.fn() }));
 vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send }) }));
 
 import { ChannelTagExtractor } from '../../../controllers/ChannelTagExtractor';
-import { a2aMarkersToText, stripProtocolTagsForUi } from '../../../utils/stripProtocolTags';
+import { a2aMarkersToText, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../../../utils/stripProtocolTags';
 import { A2aCardMarkup } from '../../../../pages/chat/messages/a2aCardMarkup';
 
 describe('ChannelTagExtractor', () => {
@@ -20,6 +20,7 @@ describe('ChannelTagExtractor', () => {
     const marker = `⟦SULLA_A2A:${encoded}⟧`;
     expect(a2aMarkersToText(`sent ${marker}`)).toBe('sent [a2a → coding-manager#abc: Review the patch]');
     expect(stripProtocolTagsForUi(marker)).toBe(marker);
+    expect(stripProtocolTagsStreaming(marker)).toBe(marker);
     expect(new A2aCardMarkup().render(marker)).toContain('Review the patch');
     expect(marker).toContain('⟦SULLA_A2A:');
   });
@@ -111,6 +112,55 @@ describe('ChannelTagExtractor', () => {
     expect(rest).toMatch(/⟦SULLA_A2A:/);
     expect(rest).not.toBe('answer ');
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds an opened channel body across chunks until it can route the complete block', () => { // risk: private agent traffic flashes in a human-visible stream
+    const extractor = new ChannelTagExtractor();
+    const ctx = { channel: 'worker', threadId: 't', state: {} } as any;
+    const body = 'private body for account-manager';
+    const first = extractor.processChunk('before <channel:account-manager#thread_1795978651107_mc9l63>private body', ctx);
+    const second = extractor.processChunk(' for account-manager', ctx);
+
+    expect(first).toBe('before ');
+    expect(second).toBe('');
+    expect(`${ first }${ second }`).not.toContain(body);
+    expect(send).not.toHaveBeenCalled();
+
+    const last = extractor.processChunk('</channel:account-manager#thread_1795978651107_mc9l63> after', ctx);
+    expect(last).toContain('⟦SULLA_A2A:');
+    expect(last).toContain(' after');
+    expect(last).not.toContain('<channel:');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1].data.envelope).toMatchObject({
+      targetId: 'thread_1795978651107_mc9l63',
+      body,
+    });
+  });
+
+  it('routes two channel blocks in one reply once each and leaves only durable markers', () => { // risk: dropped or duplicated agent-to-agent deliveries
+    const extractor = new ChannelTagExtractor();
+    const reply = { content: 'before <channel:manager#thread-a>first task</channel:manager#thread-a> <channel:reviewer#thread-b>second task</channel:reviewer#thread-b> after' } as any;
+    const rendered = extractor.processComplete(reply, { channel: 'worker', threadId: 't', state: {} } as any);
+
+    expect(rendered).toMatch(/^before ⟦SULLA_A2A:/);
+    expect(rendered.match(/⟦SULLA_A2A:/g)).toHaveLength(2);
+    expect(rendered).toContain(' after');
+    expect(rendered).not.toContain('<channel:');
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls.map(call => call[1].data.envelope)).toMatchObject([
+      { targetId: 'thread-a', body: 'first task' },
+      { targetId: 'thread-b', body: 'second task' },
+    ]);
+  });
+
+  it('releases an unclosed channel candidate literally at stream end instead of swallowing the reply', () => { // risk: malformed output is silently lost after a long-running stream
+    const extractor = new ChannelTagExtractor();
+    const ctx = { channel: 'worker', threadId: 't', state: {} } as any;
+    const input = 'Visible first. <channel:reviewer>unclosed body and later prose';
+
+    expect(extractor.processChunk(input, ctx)).toBe('Visible first. ');
+    expect(extractor.flushStream()).toBe('<channel:reviewer>unclosed body and later prose');
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('routes a spawned child channel message to its parent session thread, not another same-channel session', () => { // risk: cross-session message isolation
