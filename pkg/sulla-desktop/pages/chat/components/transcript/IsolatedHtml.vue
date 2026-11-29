@@ -58,9 +58,9 @@ let lastMarkup = '';
 const BASE_STYLES = `
   :host {
     display: block;
-    font-family: var(--font-body);
-    font-size: var(--fs-body, 14px);
-    line-height: 1.55;
+    font-family: inherit;
+    font-size: inherit;
+    line-height: inherit;
     --bg: var(--bg-page);
     --surface-1: var(--bg-surface);
     --surface-2: var(--bg-surface-alt);
@@ -80,7 +80,14 @@ const BASE_STYLES = `
   a { color: var(--text-link); }
   pre, code { font-family: var(--font-mono); }
   img, svg, video { max-width: 100%; height: auto; }
-  table { border-collapse: collapse; }
+  ol { list-style-type: decimal; padding-inline-start: 1.5em; }
+  ul { list-style-type: disc; padding-inline-start: 1.5em; }
+  li { display: list-item; }
+  table { max-width: 100%; border-collapse: collapse; table-layout: auto; }
+  :is(th, td) { min-width: 0; vertical-align: top; overflow-wrap: anywhere; }
+  tr > :first-child { min-width: 9ch; }
+  tr > :last-child { min-width: 6ch; }
+  :is(th[align="right"], td[align="right"]) { min-width: 5ch; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
 `;
 
 // Collected once per session — adopting the main document's sheets
