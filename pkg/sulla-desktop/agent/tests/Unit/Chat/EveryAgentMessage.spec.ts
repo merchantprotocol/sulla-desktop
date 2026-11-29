@@ -148,7 +148,7 @@ class TranscriptFixture {
     node.name = 'fixture-agent';
     node.getChatController = () => ({
       getMode: () => mode, buildContext: () => ({}), reset() {},
-      processChunk: (token: string) => token, processComplete() {},
+      processChunk: (token: string) => token, processComplete() {}, flushStream: () => '',
     });
     node.voiceLog = () => {};
     node.recordedReplyAttribution = () => ({ model: 'fixture-model' });
