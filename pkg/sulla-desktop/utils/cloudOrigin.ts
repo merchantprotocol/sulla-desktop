@@ -9,8 +9,6 @@ export const PRODUCTION_CLOUD_ORIGIN = 'https://sulla-workers.merchantprotocol.w
 /** Env var that points Desktop at a non-production Cloud (staging or a Wrangler preview). */
 export const CLOUD_ORIGIN_ENV = 'SULLA_CLOUD_ORIGIN';
 
-const LOCAL_HTTP_HOSTS = new Set(['localhost', '127.0.0.1']);
-
 export interface CloudOriginLogger {
   log(message: string): void;
   warn(message: string): void;
@@ -36,6 +34,8 @@ export interface CloudOriginSelection {
  *   production origin is used, and the reason is reported.
  */
 export class CloudOriginResolver {
+  private static readonly LOCAL_HTTP_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
+
   readonly selection: CloudOriginSelection;
   private readonly logger: CloudOriginLogger;
 
@@ -89,7 +89,7 @@ export class CloudOriginResolver {
     const isBareOrigin = (url.pathname === '' || url.pathname === '/') && !url.search && !url.hash && !url.username && !url.password;
     if (!isBareOrigin) return 'the value must be an origin only (no path, query, hash or credentials)';
     if (url.protocol === 'https:') return null;
-    if (url.protocol === 'http:' && LOCAL_HTTP_HOSTS.has(url.hostname)) return null;
+    if (url.protocol === 'http:' && CloudOriginResolver.LOCAL_HTTP_HOSTS.has(url.hostname)) return null;
     if (url.protocol === 'http:') return 'plain http is only allowed for localhost or 127.0.0.1';
     return 'the value must be an https:// URL';
   }

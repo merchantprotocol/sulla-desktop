@@ -40,3 +40,10 @@ test('rejects a bundled Files image missing a lifecycle migration', () => { // r
 test('rejects a Files image from an unrelated commit', () => { // risk: release integrity
   assert.throws(() => new BundledFilesGuardFixture(new FakeRepository({ ancestor: false })).verify(), /not an ancestor/);
 });
+
+test('ignores REUSE .license sidecars but still requires every bundled migration', () => { // risk: release integrity
+  const sidecarOnly = new FakeRepository({ current: ['001_base.sql', '001_base.sql.license'] });
+  assert.doesNotThrow(() => new BundledFilesGuardFixture(sidecarOnly).verify());
+  const missingSql = new FakeRepository({ current: ['001_base.sql', '002_next.sql', '002_next.sql.license'] });
+  assert.throws(() => new BundledFilesGuardFixture(missingSql).verify(), /missing migrations: 002_next\.sql$/);
+});
