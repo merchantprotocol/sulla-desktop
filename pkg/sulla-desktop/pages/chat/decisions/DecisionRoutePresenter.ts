@@ -26,6 +26,7 @@ export interface DecisionRouteTrailRow {
 export interface DecisionRoutePresentation {
   hasRoute: boolean;
   turn: DecisionRouteTurn;
+  acceptsLateAnswer: boolean;
   holderLabel?: string;
   holderKind: 'agent' | 'human';
   holderInitial: string;
@@ -68,11 +69,11 @@ export class DecisionRoutePresenter {
 
   present(record: DecisionRecord): DecisionRoutePresentation {
     const now = this.clock.now();
-    const active = this.actionability.isActionable(record, now);
+    const live = this.actionability.isLive(record, now);
     const expired = this.actionability.isExpired(record, now);
     const route = record.route;
     const holder = route?.chain[route.holderIndex];
-    const turn: DecisionRouteTurn = !active ? 'settled' : this.actionability.isHumanActionable(record, now) ? 'yours' : 'with-agent';
+    const turn: DecisionRouteTurn = !live ? 'settled' : this.actionability.isHumanActionable(record, now) ? 'yours' : 'with-agent';
     const deadlineAt = route?.holderDeadline ?? (this.actionability.hasExpiry(record) ? record.expiresAt : undefined);
     const deadline = deadlineAt === undefined ? '' : this.formatTime(deadlineAt);
     const showExpiryLabel = this.actionability.shouldShowExpiryLabel(record, now);
@@ -106,6 +107,7 @@ export class DecisionRoutePresenter {
     return {
       hasRoute: !!route,
       turn,
+      acceptsLateAnswer: this.actionability.acceptsLateAnswer(record, now),
       holderLabel,
       holderKind,
       holderInitial,

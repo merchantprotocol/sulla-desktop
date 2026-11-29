@@ -178,6 +178,25 @@ describe('DecisionRoutePresenter', () => {
     expect(presenter.counts(records, 0).yourTurn).toBe(railItems.length);
   });
 
+  it('counts an expired active question as settled while exposing its late-answer capability', () => {
+    // risk: data accuracy — an expired request is not a live turn or rail count even when its chat answer remains valid.
+    const expiredQuestion = record({
+      id: 'expired-question', status: 'expired', attention: 'active', expiresAt: now - 1,
+      route: { ...record().route!, holderIndex: 2 },
+    });
+    const actionability = new DecisionActionability({ now: () => now });
+    const groups = presenter.group([expiredQuestion]);
+    const presentation = presenter.present(expiredQuestion);
+
+    expect(actionability.isHumanActionable(expiredQuestion)).toBe(false);
+    expect(actionability.filterHumanActionable([expiredQuestion])).toEqual([]);
+    expect(groups.yourTurn).toEqual([]);
+    expect(groups.settled.map(item => item.record.id)).toEqual(['expired-question']);
+    expect(presenter.counts([expiredQuestion]).yourTurn).toBe(0);
+    expect(presentation).toMatchObject({ turn: 'settled', statusLabel: 'Expired', acceptsLateAnswer: true });
+    expect(presentation.secondaryLine).not.toMatch(/^Expires /);
+  });
+
   it('punctuates an automatic timeout as a completed escalation note', () => {
     // risk: accountability — a timeout must read as an automatic move, not an action by the human.
     const timedOut = record({ route: { ...record().route!, history: [{

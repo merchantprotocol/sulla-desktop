@@ -176,9 +176,12 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       if (descendantHistoryLoadingGeneration === version) descendantHistoryLoadingGeneration = -1;
     }
   }
-  async function run(record: DecisionRecord, operation: () => Promise<void>): Promise<void> {
+  async function run(record: DecisionRecord, action: DecisionResponse['action'] | 'dismiss', operation: () => Promise<void>): Promise<void> {
     const current = inlineRecords.value.get(record.id) ?? record;
-    if (inFlight.has(record.id) || unverified.has(record.id) || !DecisionAttention.humanActionable(current, now.value)) throw new Error('This request is no longer available or is already being saved.');
+    const answerable = action === 'answered'
+      ? DecisionAttention.acceptsHumanAnswer(current, now.value)
+      : DecisionAttention.humanActionable(current, now.value);
+    if (inFlight.has(record.id) || unverified.has(record.id) || !answerable) throw new Error('This request is no longer available or is already being saved.');
     const token = Symbol();
     const version = generation;
     const owner = threadId.value;
@@ -287,7 +290,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       return drafts.get(record.id)!;
     },
     resolve(record, action, answers) {
-      return run(record, async() => {
+      return run(record, action, async() => {
         const owner = threadId.value; const version = generation; const started = eventVersion;
         const result = await ipcRenderer.invoke('decisions:resolve', { id: record.id, conversationId: record.conversationId, action, ...(answers ? { answers } : {}) });
         if (!result?.settled || result.closed) throw new Error(result?.reason || 'Your answer was not recorded. Please retry.');
@@ -298,7 +301,7 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       });
     },
     dismiss(record) {
-      return run(record, async() => {
+      return run(record, 'dismiss', async() => {
         const owner = threadId.value; const version = generation; const started = eventVersion;
         const result = await ipcRenderer.invoke('decisions:dismiss', record.id, record.conversationId);
         if (!result?.settled) throw new Error('This request changed. Refresh For You before dismissing it.');

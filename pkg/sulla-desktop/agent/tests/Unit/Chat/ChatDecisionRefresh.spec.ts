@@ -78,6 +78,36 @@ describe('ChatDecisions invalidation', () => {
     expect(wrapper!.text()).toContain('Approve the new migration?');
   });
 
+  it('lets the chat submit an unanswered expired question through the late-answer route', async() => {
+    // risk: answerability — the submit guard must not block a question the main process can queue as a late answer.
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const expiredQuestion: DecisionRecord = {
+      id: 'expired-chat-question', conversationId: 'root-thread', channel: 'sulla', kind: 'question', status: 'expired',
+      attention: 'active', title: 'Pick a path?', createdAt: 1, expiresAt: 9_999,
+      questions: [{ question: 'Pick a path?', options: [{ label: 'A' }] }],
+    };
+    ipc.invoke.mockImplementation((channel: string) => {
+      if (channel === 'decisions:conversation') return Promise.resolve([expiredQuestion]);
+      if (channel === 'decisions:resolve') return Promise.resolve({ settled: true, late: true });
+      return Promise.resolve(undefined);
+    });
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({
+      setup() {
+        store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
+        return () => h('div');
+      },
+    }));
+    await flushPromises();
+
+    await expect(store.resolve(expiredQuestion, 'answered', [{ question: 'Pick a path?', selected: ['A'] }])).resolves.toBeUndefined();
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
+      id: expiredQuestion.id, conversationId: expiredQuestion.conversationId, action: 'answered',
+      answers: [{ question: 'Pick a path?', selected: ['A'] }],
+    });
+  });
+
   it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {
     vi.useFakeTimers();
     const history = Array.from({ length: 125 }, (_, index) => ({

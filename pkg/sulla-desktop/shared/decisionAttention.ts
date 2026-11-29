@@ -33,7 +33,7 @@ export class DecisionAttention {
   }
 
   static active(record: DecisionRecord, now = Date.now()): boolean {
-    return this.actionability(now).isActionable(record, now);
+    return this.actionability(now).isLive(record, now);
   }
 
   /** A human can act only when an any-authority request is not currently held by an agent. */
@@ -43,6 +43,11 @@ export class DecisionAttention {
 
   static humanActionable(record: DecisionRecord, now = Date.now()): boolean {
     return this.actionability(now).isHumanActionable(record, now);
+  }
+
+  /** Chat cards may still submit an active, unanswered question through the durable late-answer route. */
+  static acceptsHumanAnswer(record: DecisionRecord, now = Date.now()): boolean {
+    return this.actionability(now).acceptsHumanAnswer(record, now);
   }
 
   static label(record: DecisionRecord, now = Date.now()): string {
@@ -57,7 +62,7 @@ export class DecisionAttention {
     if (record.answerDelivery === 'queued') return 'Answer queued';
     if (record.answerDelivery === 'delivered') return 'Answered';
     if (record.attention === 'answered' || record.status === 'answered') return 'Answered';
-    if (actionability.isActionable(record, now)) return record.kind === 'approval' ? 'Approval needed' : 'Needs your answer';
+    if (actionability.isLive(record, now)) return record.kind === 'approval' ? 'Approval needed' : 'Needs your answer';
     if (actionability.isExpired(record, now)) return 'Expired';
     return record.kind === 'approval' ? 'Approval closed' : 'No answer recorded';
   }
