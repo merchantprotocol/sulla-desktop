@@ -10,9 +10,8 @@ import { OrgCollectionEnrollment, type OrgCollectionLevel } from '../Services/Or
 import type { CloudSyncService } from '../cloudSync/service.js';
 
 /** Desktop-control-only enrollment API; agent and job capabilities are explicitly refused. */
-const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-
 export class OrgCollectionRoutes {
+  private static readonly LOOPBACK_ADDRESSES: ReadonlySet<string> = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
   constructor(private readonly config:Pick<Config,'mode'>,private readonly enrollment:OrgCollectionEnrollment,private readonly cloudSync?:CloudSyncService,
     private readonly profileCaches?:{ invalidateCurrent():void }) {}
   register(app:express.Express):void {
@@ -51,7 +50,7 @@ export class OrgCollectionRoutes {
     // Files derives the partition itself: Desktop never sends a profile id. Desktop-control capability plus loopback only.
     app.post('/v1/desktop/org-profiles/invalidate-current',route(async(request,response)=>{
       if(!this.profileCaches) throw Object.assign(new Error('profile key caches are not configured'),{status:503});
-      if(!LOOPBACK_ADDRESSES.has(request.socket.remoteAddress ?? '')) throw Object.assign(new Error('loopback required'),{status:403});
+      if(!OrgCollectionRoutes.LOOPBACK_ADDRESSES.has(request.socket.remoteAddress ?? '')) throw Object.assign(new Error('loopback required'),{status:403});
       this.profileCaches.invalidateCurrent();
       response.sendStatus(204);
     }));
