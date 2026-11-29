@@ -77,8 +77,10 @@ jobs:
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       # Informational, not a gate: lists the files this change touches so the
       # typecheck gate names new errors in them first (GitHub keeps only ~10
-      # annotations per level per step). PRs diff against the PR base; other
-      # events against main (empty on main itself). Pass/fail never depends on it.
+      # annotations per level per step). PRs diff the PR merge commit against
+      # the PR base; other events diff against their merge-base with main
+      # (empty on main itself, and when no merge-base is within reach).
+      # Pass/fail never depends on it.
       - name: List files this change touches (orders typecheck annotations)
         id: changed-files
         if: env.WRITE_BASELINE == 'false'
@@ -87,8 +89,15 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           list="$RUNNER_TEMP/typecheck-changed-files.txt"
-          if [[ -n "$BASE_SHA" ]]; then git fetch --no-tags --depth=1 origin "$BASE_SHA"; else git fetch --no-tags --depth=1 origin main; fi
-          git diff --name-only FETCH_HEAD HEAD > "$list"
+          : > "$list"
+          if [[ -n "$BASE_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            git diff --name-only "$BASE_SHA" HEAD > "$list"
+          else
+            git fetch --no-tags --deepen=300 origin "$GITHUB_SHA"
+            git fetch --no-tags --depth=300 origin +refs/heads/main:refs/remotes/origin/main
+            if base=$(git merge-base origin/main HEAD); then git diff --name-only "$base" HEAD > "$list"; fi
+          fi
           echo "TYPECHECK_GATE_CHANGED_FILES=$list" >> "$GITHUB_ENV"
           echo "$(wc -l < "$list") changed file(s)"
       - name: Type-check agent runtime graph
