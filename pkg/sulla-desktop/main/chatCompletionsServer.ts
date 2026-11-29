@@ -537,10 +537,11 @@ export class ChatCompletionsServer {
           operationTypes = toolRegistry.getOperationTypes(registeredName);
         }
         if (category === 'clerk') {
-          // Clerk keeps one absolute budget (capped by its session and approval expiry)
-          // that a human wait does not extend; the caller going away still ends it.
-          const executionDeadlineAt = Date.now() + Math.min(requestedDeadlineMs, CLERK_DEADLINE_MS);
-          deadlineMs = Math.max(1, executionDeadlineAt - Date.now());
+          // Clerk keeps one absolute budget from request arrival (capped by its session and
+          // approval expiry) that a human wait does not extend; the caller going away still ends it.
+          const executionDeadlineAt = startedAt + Math.min(requestedDeadlineMs, CLERK_DEADLINE_MS);
+          if (executionDeadlineAt <= Date.now()) throw new Error('Desktop executor deadline exceeded before Clerk dispatch');
+          deadlineMs = executionDeadlineAt - Date.now();
           worker.deadlineAt = executionDeadlineAt;
           const deadline = AbortSignal.timeout(deadlineMs);
           let verifiedState: Awaited<ReturnType<ClerkToolSessionResolver['bindForwarded']>>;
@@ -599,7 +600,9 @@ export class ChatCompletionsServer {
         return reply.send(200, { success: true, result });
       } catch (error) {
         if (error instanceof ToolInputValidationError) {
-          return reply.send(400, { success: false, error: { code: 'invalid_tool_input', message: error.message } });
+          return reply.send(400, { success: false, error: { code: 'invalid_tool_input', message: error.message,
+            // A committed human-wait reply keeps its 200, so Clerk callers read the logical status from the body.
+            ...(category === 'clerk' ? { details: { httpStatus: 400 } } : {}) } });
         }
         const timedOut = error instanceof Error && /deadline exceeded/i.test(error.message);
         // One line per failed tool call, so routine tool errors can be told apart from platform outages.
@@ -609,7 +612,10 @@ export class ChatCompletionsServer {
           error: {
             code: timedOut ? 'deadline_exceeded' : 'desktop_execution_failed',
             message: error instanceof Error ? error.message : String(error),
-            ...(timedOut ? { details: this.toolDeadlinePolicy.timeoutDetails(toolName, deadlineMs, Date.now() - startedAt, operationTypes) } : {}),
+            ...(timedOut || category === 'clerk' ? { details: {
+              ...(timedOut ? this.toolDeadlinePolicy.timeoutDetails(toolName, deadlineMs, Date.now() - startedAt, operationTypes) : {}),
+              ...(category === 'clerk' ? { httpStatus: timedOut ? 504 : 500 } : {}),
+            } } : {}),
           },
         });
       } finally {

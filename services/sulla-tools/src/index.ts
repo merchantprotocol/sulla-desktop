@@ -108,6 +108,9 @@ app.get('/v1/tools/help/:category', (request, response) => {
 app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   const requestId = String(request.header('X-Request-Id') ?? crypto.randomUUID());
   response.setHeader('X-Request-Id', requestId);
+  // Track the caller from route entry, so a disconnect during verification is not missed.
+  const callerGone = new AbortController();
+  response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
   if (request.params.slug !== 'clerk') {
     return response.status(501).json({ success: false, error: { code: 'proxy_unavailable', message: 'Generic integration proxy is unavailable from this tool endpoint; use sulla slack/* for Slack Web API calls.' }, request_id: requestId });
   }
@@ -131,9 +134,8 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   try {
     ctx = await scopeToolExecutionContext(ctx, tool, args);
     const deadlineMs = toolDeadlines.deadlineMs(tool.name, tool.operationTypes, { category: tool.category, manifestDeadlineMs: tool.deadlineMs, args });
-    // Same as the tool route: a disconnected caller ends the Desktop call and any approval wait.
-    const callerGone = new AbortController();
-    response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
+    // A disconnected caller ends the Desktop call and any approval wait; one already gone sends nothing.
+    if (callerGone.signal.aborted || response.destroyed) return;
     const result = await desktop.execute(ctx, 'clerk', 'raw_request', args, { deadlineMs, operationTypes: tool.operationTypes, signal: callerGone.signal, clerkToolSession: request.header('X-Sulla-Tool-Session') });
     if (!result.success) {
       const details = result.error?.details && typeof result.error.details === 'object' ? result.error.details as Record<string, unknown> : {};
@@ -142,7 +144,7 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
         ? details.httpStatus
         : typeof resultStatus === 'number' && Number.isInteger(resultStatus) && resultStatus >= 400 && resultStatus <= 599
           ? resultStatus
-        : result.error?.code === 'deadline_exceeded' ? 504 : 503;
+        : toolRequestRejectionStatus(result.error?.code) ?? (result.error?.code === 'deadline_exceeded' ? 504 : 503);
       const retry = details.retryAfter ?? (result as typeof result & { retryAfter?: unknown }).retryAfter;
       const retryAfter = typeof retry === 'string' && /^\d{1,15}$/.test(retry) && Number.isSafeInteger(Number(retry)) && Number(retry) > 0
         ? String(Number(retry))
@@ -158,6 +160,10 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
 
 app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => {
   const requestId = String(request.header('X-Request-Id') ?? crypto.randomUUID());
+  // A stopped or disconnected caller ends a forwarded Desktop call, including an approval wait it is in.
+  // Tracked from route entry, so a disconnect during verification is not missed.
+  const callerGone = new AbortController();
+  response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
   response.setHeader('X-Request-Id', requestId);
   const category = String(request.params.category);
   const requested = String(request.params.tool);
@@ -195,9 +201,6 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
   }
 
   let status = 200;
-  // A stopped or disconnected caller ends a forwarded Desktop call, including an approval wait it is in.
-  const callerGone = new AbortController();
-  response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
   const deadlineMs = toolDeadlines.deadlineMs(tool.name, tool.operationTypes, { category: tool.category, manifestDeadlineMs: tool.deadlineMs, args });
   const startedAt = Date.now();
   try {

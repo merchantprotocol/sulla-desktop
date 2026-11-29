@@ -51,7 +51,7 @@ import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
 import { clerkToolManifests } from '../../../tools/clerk/manifests';
 import { ToolApprovalGate } from '../../../tools/ToolApprovalGate';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
-import { BaseTool } from '../../../tools/base';
+import { BaseTool, ToolInputValidationError } from '../../../tools/base';
 import { currentAgentContainerRuntime } from '../../../services/AgentContainerRuntimeRegistry';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 
@@ -1160,6 +1160,29 @@ describe('Clerk guarded egress', () => {
       }));
       expect(localContext).toHaveBeenCalledWith(expect.objectContaining({ threadId }));
       expect(createWorker).toHaveBeenCalledExactlyOnceWith('clerk', 'get_user');
+
+      // A rejected input keeps its logical 400 in the body, so the proxy can report it instead of 503.
+      worker.call.mockRejectedValueOnce(new ToolInputValidationError('path is required'));
+      await expect(http.execute({ ...claims, request_id: 'forwarded-invalid' }, 'clerk', 'get_user', { user_id: 'user_a' },
+        { deadlineMs: 10_000, clerkToolSession: session.id })).resolves.toMatchObject({ success: false,
+        error: { code: 'invalid_tool_input', details: { httpStatus: 400 } } });
+
+      // Clerk's 15 s budget starts when the request arrives: a slow worker load is charged, and nothing is admitted late.
+      const realNow = Date.now.bind(Date);
+      let skew = 0;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + skew);
+      createWorker.mockImplementationOnce(async() => { skew = 16_000; return worker });
+      const callsBefore = worker.call.mock.calls.length;
+      const bindsBefore = worker.bindClerkCaller.mock.calls.length;
+      try {
+        await expect(http.execute({ ...claims, request_id: 'forwarded-late' }, 'clerk', 'get_user', { user_id: 'user_a' },
+          { deadlineMs: 10_000, clerkToolSession: session.id })).resolves.toMatchObject({ success: false,
+          error: { code: 'deadline_exceeded', details: { httpStatus: 504 } } });
+      } finally {
+        clock.mockRestore();
+      }
+      expect(worker.call.mock.calls.length).toBe(callsBefore);
+      expect(worker.bindClerkCaller.mock.calls.length).toBe(bindsBefore);
     } finally {
       session.revoke();
       unregister();
