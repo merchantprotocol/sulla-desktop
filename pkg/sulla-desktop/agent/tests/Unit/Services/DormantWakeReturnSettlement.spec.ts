@@ -27,11 +27,12 @@ class MemoryJobs {
       getJob:               jobId => Promise.resolve(this.job(jobId)),
       liveJobs:             () => Promise.resolve(this.jobs.filter(job => ['running', 'parked'].includes(job.status))),
       resultFor:            (task, label, threadId) => ({ label, status: 'completed', output: JSON.stringify(task.result), threadId, contract: 'result', result: task.result }),
-      recordTaskCompletion: (jobId, taskIndex, result) => {
+      recordTaskCompletionOnce: (jobId, taskIndex, result) => {
         const job = this.job(jobId)!;
+        if (job.tasks[taskIndex].completion) return Promise.resolve(false);
         job.results[taskIndex] = result;
         job.tasks[taskIndex] = { ...job.tasks[taskIndex], status: result.status, completion: result, finishedAt: 1 };
-        return Promise.resolve();
+        return Promise.resolve(true);
       },
       deliver:       (job, results, taskIndex) => { this.delivered.push({ jobId: job.jobId, taskIndex, results }); return Promise.resolve(true) },
       completeJob:   (jobId, results) => { this.completed.push({ jobId, results }); this.job(jobId)!.status = 'completed'; return Promise.resolve() },

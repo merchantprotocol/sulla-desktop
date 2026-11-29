@@ -237,7 +237,7 @@ export function renderBuiltinAgent(spec: BuiltinAgentSpec, home = os.homedir(), 
  * create, update and read. The agent's model lives in model_choice/config.modelChoice
  * (and any owner worker binding), which the seeder preserves and never hashes.
  */
-const POLICY_REWRITTEN_FIELDS = new Set<string>(['provider', 'model', 'model_slot', 'model_priority']);
+const POLICY_REWRITTEN_FIELDS: readonly string[] = ['provider', 'model', 'model_slot', 'model_priority'];
 
 /**
  * Current builtin_hash format: content as the definition model stores and returns it.
@@ -260,7 +260,7 @@ export class BuiltinAgentHasher {
   private static hashFields(content: BuiltinManagedContent | AgentDefinition, fields: readonly (keyof BuiltinManagedContent)[]): string {
     const picked: Record<string, unknown> = {};
     for (const field of fields) {
-      if (POLICY_REWRITTEN_FIELDS.has(field)) continue;
+      if (POLICY_REWRITTEN_FIELDS.includes(field)) continue;
       const value = (content as any)[field];
       picked[field] = field === 'config' ? this.managedConfig(value) : field === 'cost_tier' ? (value || null) : value;
     }

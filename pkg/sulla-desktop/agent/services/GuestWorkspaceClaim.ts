@@ -251,9 +251,6 @@ raise SystemExit(64)
 /** Identity of this Desktop main process; Electron's single-instance lock makes it unique per guest. */
 export const WORKSPACE_CLAIM_INSTANCE = crypto.randomUUID();
 
-const liveClaims = new Map<string, Map<string, number>>();
-let claimSequence = 0;
-
 export interface WorkspaceClaimSnapshot {
   instance:   string;
   liveTokens: string[];
@@ -280,74 +277,95 @@ export function guestWorkspaceClaimId(workspacePath:string):string {
   return crypto.createHash('sha256').update(workspacePath.replace(/\/+$/, '')).digest('hex');
 }
 
-/** Launch claims this process holds for one workspace, as of the returned sequence. */
-export function liveWorkspaceClaimSnapshot(workspacePath:string, instance = WORKSPACE_CLAIM_INSTANCE):WorkspaceClaimSnapshot {
-  return { instance, liveTokens: [...liveClaims.get(guestWorkspaceClaimId(workspacePath))?.keys() ?? []], sequence: claimSequence };
-}
-
 function exitCode(error:unknown):number | undefined {
   const value = (error as { exitCode?: unknown; code?: unknown })?.exitCode ?? (error as { code?: unknown })?.code;
   return typeof value === 'number' ? value : undefined;
 }
 
 /**
- * Shared launch/use claim. Concurrent launches of one workspace coexist; a
- * confirmed cleanup excludes them. A launch that finds cleanup in progress
- * waits within a bounded window instead of failing the chat turn.
+ * The launch claims this Desktop process holds, keyed by workspace claim id, and the
+ * sequence that orders them against a cleanup's snapshot.
  */
-export async function claimGuestWorkspace(workspacePath:string, container:string, options:GuestWorkspaceClaimOptions = {}):Promise<GuestWorkspaceClaim> {
-  const roots = options.roots ?? [GUEST_AGENT_WORKSPACES_ROOT, GUEST_CONVERSATIONS_ROOT];
-  const normalized = workspacePath.replace(/\/+$/, '');
-  if (!roots.some(root => normalized === root || normalized.startsWith(`${ root }/`))) {
-    throw new Error('Workspace claim escaped the guest runtime roots');
+export class GuestWorkspaceClaims {
+  private readonly liveClaims = new Map<string, Map<string, number>>();
+  private claimSequence = 0;
+
+  /** Launch claims this process holds for one workspace, as of the returned sequence. */
+  snapshot(workspacePath:string, instance = WORKSPACE_CLAIM_INSTANCE):WorkspaceClaimSnapshot {
+    return { instance, liveTokens: [...this.liveClaims.get(guestWorkspaceClaimId(workspacePath))?.keys() ?? []], sequence: this.claimSequence };
   }
-  const runner = options.runner ?? runGuest;
-  const sleep = options.sleep ?? ((ms:number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-  const key = guestWorkspaceClaimId(normalized);
-  const token = crypto.randomUUID();
-  const sequence = ++claimSequence;
-  const request = (action:'acquire' | 'release') => JSON.stringify({
-    action,
-    workspace:  normalized,
-    token,
-    container,
-    sequence,
-    instance:   options.instance ?? WORKSPACE_CLAIM_INSTANCE,
-    claimsRoot: options.claimsRoot ?? GUEST_WORKSPACE_CLAIM_ROOT,
-    roots,
-  });
-  const deadline = Date.now() + (options.waitMs ?? 120_000);
-  // Register before acquiring: a cleanup that observes this holder must see it as live.
-  const tokens = liveClaims.get(key) ?? new Map<string, number>();
-  tokens.set(token, sequence);
-  liveClaims.set(key, tokens);
-  const forget = () => {
-    tokens.delete(token);
-    if (!tokens.size && liveClaims.get(key) === tokens) liveClaims.delete(key);
-  };
-  for (let delay = 500; ; delay = Math.min(delay * 2, 5_000)) {
-    try {
-      // The same token makes a transport retry of a completed acquire idempotent.
-      await runner(['python3', '-c', CLAIM_SCRIPT, request('acquire')]);
-      break;
-    } catch (error) {
-      if (exitCode(error) !== 75 || Date.now() + delay > deadline) {
-        forget();
-        throw new Error(exitCode(error) === 75
-          ? 'Workspace cleanup is still in progress; try again shortly'
-          : `Workspace claim could not be acquired: ${ (error as Error)?.message ?? error }`);
-      }
-      await sleep(delay);
+
+  /**
+   * Shared launch/use claim. Concurrent launches of one workspace coexist; a
+   * confirmed cleanup excludes them. A launch that finds cleanup in progress
+   * waits within a bounded window instead of failing the chat turn.
+   */
+  async claim(workspacePath:string, container:string, options:GuestWorkspaceClaimOptions = {}):Promise<GuestWorkspaceClaim> {
+    const roots = options.roots ?? [GUEST_AGENT_WORKSPACES_ROOT, GUEST_CONVERSATIONS_ROOT];
+    const normalized = workspacePath.replace(/\/+$/, '');
+    if (!roots.some(root => normalized === root || normalized.startsWith(`${ root }/`))) {
+      throw new Error('Workspace claim escaped the guest runtime roots');
     }
+    const runner = options.runner ?? runGuest;
+    const sleep = options.sleep ?? ((ms:number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    const key = guestWorkspaceClaimId(normalized);
+    const token = crypto.randomUUID();
+    const sequence = ++this.claimSequence;
+    const request = (action:'acquire' | 'release') => JSON.stringify({
+      action,
+      workspace:  normalized,
+      token,
+      container,
+      sequence,
+      instance:   options.instance ?? WORKSPACE_CLAIM_INSTANCE,
+      claimsRoot: options.claimsRoot ?? GUEST_WORKSPACE_CLAIM_ROOT,
+      roots,
+    });
+    const deadline = Date.now() + (options.waitMs ?? 120_000);
+    // Register before acquiring: a cleanup that observes this holder must see it as live.
+    const tokens = this.liveClaims.get(key) ?? new Map<string, number>();
+    tokens.set(token, sequence);
+    this.liveClaims.set(key, tokens);
+    const forget = () => {
+      tokens.delete(token);
+      if (!tokens.size && this.liveClaims.get(key) === tokens) this.liveClaims.delete(key);
+    };
+    for (let delay = 500; ; delay = Math.min(delay * 2, 5_000)) {
+      try {
+        // The same token makes a transport retry of a completed acquire idempotent.
+        await runner(['python3', '-c', CLAIM_SCRIPT, request('acquire')]);
+        break;
+      } catch (error) {
+        if (exitCode(error) !== 75 || Date.now() + delay > deadline) {
+          forget();
+          throw new Error(exitCode(error) === 75
+            ? 'Workspace cleanup is still in progress; try again shortly'
+            : `Workspace claim could not be acquired: ${ (error as Error)?.message ?? error }`);
+        }
+        await sleep(delay);
+      }
+    }
+    let released = false;
+    return {
+      async release() {
+        if (released) return;
+        released = true;
+        // The owner has ended either way; a leftover holder file is reclaimable.
+        forget();
+        await runner(['python3', '-c', CLAIM_SCRIPT, request('release')]);
+      },
+    };
   }
-  let released = false;
-  return {
-    async release() {
-      if (released) return;
-      released = true;
-      // The owner has ended either way; a leftover holder file is reclaimable.
-      forget();
-      await runner(['python3', '-c', CLAIM_SCRIPT, request('release')]);
-    },
-  };
+}
+
+/** This Desktop process's claims; cleanup and launches must share one set. */
+export const guestWorkspaceClaims = new GuestWorkspaceClaims();
+
+/** Launch claims this process holds for one workspace, as of the returned sequence. */
+export function liveWorkspaceClaimSnapshot(workspacePath:string, instance = WORKSPACE_CLAIM_INSTANCE):WorkspaceClaimSnapshot {
+  return guestWorkspaceClaims.snapshot(workspacePath, instance);
+}
+
+export function claimGuestWorkspace(workspacePath:string, container:string, options:GuestWorkspaceClaimOptions = {}):Promise<GuestWorkspaceClaim> {
+  return guestWorkspaceClaims.claim(workspacePath, container, options);
 }

@@ -84,10 +84,10 @@ describe('GuestServiceSecretInstallState', () => {
 
     docker.stored = 'Stored_Secret';
     docker.startFailure = new Error('Error response from daemon: container is marked for removal');
-    const error = await state(docker).readDatabaseSecret().catch((caught: unknown) => caught as Error);
+    const read = state(docker).readDatabaseSecret();
 
-    expect(error.message).toMatch(/PostgreSQL \(sulla_postgres\) must be started/);
-    expect(error.message).not.toContain('Stored_Secret');
+    await expect(read).rejects.toThrow(/PostgreSQL \(sulla_postgres\) must be started/);
+    await expect(read).rejects.not.toThrow(/Stored_Secret/);
   });
 
   // risk: sign-in — the stored secret is read in the guest, after PostgreSQL is healthy, byte for byte

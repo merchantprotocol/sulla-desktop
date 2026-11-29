@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
 interface DecisionQueryClient {
   query<T>(sql: string, params?: unknown[]): Promise<T[]>;
@@ -127,6 +128,15 @@ export class PendingDecisionRepository {
       WHERE job.parent_thread_id IS NOT NULL
     ) SELECT id FROM ancestors`, [conversationId]);
     return rows.map(row => row.id);
+  }
+
+  /** One ancestry step for card placement: whether this delegated thread has its own visible tab, and its parent chat. */
+  async cardHop(threadId: string): Promise<DecisionCardHop | null> {
+    const rows = await this.client.query<DecisionCardHop>(`SELECT j.parent_thread_id AS "parentThreadId", j.parent_channel AS "parentChannel",
+        (j.visibility = 'tab' OR task.value->>'visibility' = 'tab' OR COALESCE((task.value->>'promotedToTab')::boolean, FALSE)) AS visible
+      FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) AS task(value)
+      WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
+    return rows[0] ?? null;
   }
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
@@ -278,7 +288,10 @@ export class PendingDecisionRepository {
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
         AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb))
+          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
+          -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
+          -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
+          OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($8::jsonb->>'kind'='human' OR ($11::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$11 AND record#>>ARRAY['route','chain',$11::text,'threadId']=$13))

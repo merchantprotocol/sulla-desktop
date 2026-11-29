@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import type { DecisionChatCard } from '../../services/DecisionChatCard';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from '../../repositories/DecisionRouteTransitionSqlBuilder';
 
 export interface HumanDecisionQueryClient {
@@ -14,9 +15,18 @@ export interface HumanDecisionQueryClient {
 export class HumanDecisionRepository {
   constructor(private readonly client: HumanDecisionQueryClient, private readonly transitions = new DecisionRouteTransitionSqlBuilder()) {}
 
-  async insert(record: DecisionRecord, sessionId: string): Promise<void> {
-    await this.client.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
-      [record.id, sessionId, record.status, JSON.stringify(record)]);
+  /**
+   * Save a decision and its chat card in one statement: a Decide row never
+   * exists without the outbox entry that puts its card in the chat thread.
+   * Only DecisionService calls this.
+   */
+  async insert(record: DecisionRecord, sessionId: string, card: DecisionChatCard): Promise<void> {
+    if (!card || card.decisionId !== record.id) throw new Error('A decision is saved only with its own chat card.');
+    await this.client.query(`WITH decision AS (
+        INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb) RETURNING id
+      ) INSERT INTO decision_chat_cards (decision_id, channel, thread_id, kind, card)
+        SELECT id, $5, $6, $7, $8::jsonb FROM decision`,
+    [record.id, sessionId, record.status, JSON.stringify(record), card.channel, card.threadId, card.kind, JSON.stringify(card.card)]);
   }
 
   /** Rows from another process session, or past their deadline, are expired as evidence. */

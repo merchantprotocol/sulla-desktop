@@ -269,6 +269,7 @@ describe('conversation_servers agent tools', () => {
 
   it('does not let a refused org registration prevent a send to a separately registered org', async() => {
     // risk: org isolation and delivery; a disabled Cloud org flag cannot make unrelated valid orgs unsendable
+    const fixture = new ConversationServersHttpFixture();
     const calls: RequestCapture[] = [];
     const cloud = new ConversationServersCloudClient(async(method, path, init) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;

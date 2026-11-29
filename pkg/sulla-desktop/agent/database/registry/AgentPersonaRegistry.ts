@@ -148,6 +148,10 @@ export interface ChatMessage {
       question:     string;
       header?:      string;
       multiSelect?: boolean;
+      task?:        boolean;
+      command?:     string;
+      /** Open-text question: answered in the human's own words, may have no options. */
+      freeText?:    boolean;
       options:      Array<{ label: string; description?: string }>;
     }>;
   };

@@ -7,19 +7,16 @@ import { FilesTool } from './common';
 import { decisionService } from '../../services/DecisionService';
 import { PublishApprovalCoordinator } from './PublishApprovalCoordinator';
 import type { PublishApprovalRouter } from './PublishApprovalRouter';
-import { PublishApprovalRootChatSender, type PublishApprovalCardSender } from './PublishApprovalRootChatSender';
 import { PublishApprovalPayloadBuilder } from './PublishApprovalPayloadBuilder';
 import { toolRuntime } from '../toolRuntime';
 import type { ToolResponse } from '../base';
 import type { DecisionService } from '../../services/DecisionService';
-import type { DecisionRecord } from '@pkg/shared/decisions';
 
 export class FilesRequestPublishWorker extends FilesTool {
   constructor(
     private readonly approvalCoordinator: PublishApprovalCoordinator = toolRuntime.publishApprovalCoordinator,
-    private readonly decisions: Pick<DecisionService, 'pendingApprovalForPayload' | 'requestPublishApproval'> = decisionService,
+    private readonly decisions: Pick<DecisionService, 'pendingApprovalForPayload' | 'request'> = decisionService,
     private readonly router: PublishApprovalRouter = toolRuntime.publishApprovalRouter,
-    private readonly rootChat: PublishApprovalCardSender = new PublishApprovalRootChatSender(),
     private readonly payloadBuilder: PublishApprovalPayloadBuilder = new PublishApprovalPayloadBuilder(),
   ) {
     super();
@@ -75,14 +72,13 @@ export class FilesRequestPublishWorker extends FilesTool {
     const label = payload.itemKind
       ? `Activate ${ payload.itemKind } '${ payload.itemName }' ${ payload.draftVersionLabel }`
       : `Publish '${ payload.itemName }' ${ payload.draftVersionLabel }`;
-    const metadata = (this.state as any)?.metadata ?? {};
     const pending = await this.decisions.pendingApprovalForPayload('filesPublishRequestId', requestId);
     if (pending) {
       if (pending.conversationId !== conversationId) throw new Error('This file version already has an approval pending in its original conversation. No approval was moved or executed.');
-      await this.emitApprovalMessage(pending);
+      // Same decision, same card: DecisionService already saved it and replays it until delivered.
       return { successBoolean: true, responseString: JSON.stringify({ request_id: requestId, decision_id: pending.id, status: 'pending' }) };
     }
-    const { record } = await this.decisions.requestPublishApproval({
+    const { record } = await this.decisions.request({
       kind: 'approval',
       title: `${ label }?`,
       toolName: 'files_request_publish',
@@ -96,23 +92,7 @@ export class FilesRequestPublishWorker extends FilesTool {
         origin: { kind: 'files_publish' },
       },
     }, 7 * 24 * 60 * 60_000);
-    await this.emitApprovalMessage(record);
+    // DecisionService saved this approval with its one chat card (in the nearest visible chat) and delivers it.
     return { successBoolean: true, responseString: JSON.stringify({ request_id: requestId, decision_id: record.id, status: 'pending' }) };
-  }
-
-  private async emitApprovalMessage(record: DecisionRecord): Promise<void> {
-    const toolApproval = {
-      approvalId: record.id,
-      title: record.title,
-      expiresAt: record.expiresAt,
-      reason: record.approvalPresentation?.reason ?? 'Publishing this draft will make it available to agents.',
-      command: record.approvalPresentation?.command ?? 'Files draft publication',
-      origin: record.approvalPresentation?.origin ?? { kind: 'files_publish' },
-    };
-    const target = await this.router.cardTarget(record);
-    const delivered = target.kind === 'requester_chat'
-      ? await this.emitMessage('', 'tool_approval', { toolApproval })
-      : await this.rootChat.send({ channel: target.channel, threadId: target.threadId }, toolApproval);
-    if (!delivered) throw new Error(`Files publish request ${ record.id } was saved, but its inline approval card could not be delivered. It remains available in Decide.`);
   }
 }

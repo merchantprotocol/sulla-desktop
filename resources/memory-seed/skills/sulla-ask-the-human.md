@@ -12,8 +12,10 @@ scope: [sulla-chat]
 **Do:**
 1. Ask one focused question with the smallest useful set of choices.
 2. Use `sulla meta/ask_user_question '{"questions":[{"header":"Decision","question":"<question>","options":[{"label":"<choice>","description":"<impact>"},{"label":"<choice>","description":"<impact>"}]}]}'` (under Claude Code, the `mcp__sulla-native__ask_user_question` tool takes the same `questions` array) when an interactive answer is needed.
-3. End the reply with `<AGENT_BLOCKED>` naming the exact blocker and required input.
+3. A decision appears both as a card in its chat thread and on Decide. They are the same request with the same id; an answer in either place settles both.
+4. End the reply with `<AGENT_BLOCKED>` naming the exact blocker and required input.
 
 **Don't:**
 - Ask for approval for a reversible action you can safely execute.
+- Post a separate copy of a decision question or re-ask one that is still live. Keep waiting on the existing request until it is answered, denied, or expired.
 - send, post, pay, delete, or expose secrets without the human's tap.

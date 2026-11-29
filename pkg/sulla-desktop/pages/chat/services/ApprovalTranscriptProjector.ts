@@ -82,9 +82,10 @@ export class ApprovalTranscriptProjector {
 
       if (existingQuestions.has(record.id) || !record.questions?.length) return [];
       const answered = record.status === 'answered' || record.attention === 'answered' || !!record.answers?.length;
+      const acceptsAnswer = DecisionAttention.acceptsHumanAnswer(record);
       const status: ToolQuestionMessage['status'] = answered
         ? 'answered'
-        : record.status === 'expired' || !DecisionAttention.humanActionable(record) ? 'timed_out' : 'pending';
+        : acceptsAnswer ? 'pending' : 'timed_out';
       return [{
         id: asMessageId(`decision-question-${ record.id }`),
         kind: 'tool_question',

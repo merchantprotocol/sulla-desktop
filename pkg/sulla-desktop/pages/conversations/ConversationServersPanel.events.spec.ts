@@ -199,7 +199,7 @@ describe('ConversationServersPanel composer events', () => {
     expect(compass.attributes('title')).toBe('Discover public servers');
     expect((compass.element as HTMLElement).tagName).toBe('BUTTON');
     await compass.trigger('click');
-    expect(wrapper.get('[role="dialog"][aria-label="Discover public servers"]').exists()).toBe(true);
+    expect(wrapper.find('[role="dialog"][aria-label="Discover public servers"]').exists()).toBe(true);
     expect(wrapper.findAll('.cs-discover-results li').map(row => row.text())).toEqual(['PU Public Open']);
     await wrapper.get('input[type="search"]').setValue('hidden');
     expect(wrapper.findAll('.cs-discover-results li')).toHaveLength(0);
@@ -236,7 +236,7 @@ describe('ConversationServersPanel composer events', () => {
       ? Promise.resolve({ id: 'created-public', name: 'Open community', visibility: 'public', ownerUserId: 'user' })
       : Promise.resolve(invokeResult(channel, arg)));
     await wrapper.get('.cs-server-add').trigger('click');
-    expect(wrapper.get('form[aria-label="Create server"]').exists()).toBe(true);
+    expect(wrapper.find('form[aria-label="Create server"]').exists()).toBe(true);
     await wrapper.get('input').setValue('  Open community  ');
     await wrapper.get('form[aria-label="Create server"]').trigger('submit');
     expect(invoke).toHaveBeenCalledWith('conversation-servers:create', { name: 'Open community', visibility: 'public' });

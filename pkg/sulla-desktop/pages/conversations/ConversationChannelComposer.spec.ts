@@ -13,7 +13,7 @@ describe('ConversationChannelComposer', () => {
     const newTarget = { serverId: 'server-a', channelId: 'channel-b' };
     composer.updateDraft(oldTarget, '  private note  ');
     const submission = composer.capture(oldTarget, composer.draft(oldTarget));
-    const sendMessage = vi.fn(async () => undefined);
+    const sendMessage = vi.fn(async (_submission: NonNullable<typeof submission>) => undefined);
 
     await sendMessage(submission!);
 
