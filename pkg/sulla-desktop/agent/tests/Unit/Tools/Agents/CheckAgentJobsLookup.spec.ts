@@ -12,7 +12,7 @@ import type { AgentFleetProjectionService } from '../../../../app/Services/Agent
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
-  call(input: unknown) { return this._validatedCall(input); }
+  runValidated(input: unknown) { return this._validatedCall(input); }
 }
 
 class FakeFleet {
@@ -41,7 +41,7 @@ function harness() {
 describe('check_agent_jobs by-id lookup', () => {
   it.each(['failed', 'stopped', 'blocked', 'completed'])('reads a %s job as a successful lookup with the job record as payload', async(jobId) => {
     // risk: a failed job read reported as a tool failure makes managers relaunch or misreport finished work
-    const response = await harness().call({ jobId });
+    const response = await harness().runValidated({ jobId });
     expect(response.successBoolean).toBe(true);
     const payload = JSON.parse(response.responseString);
     expect(payload.jobId).toBe(jobId);
@@ -50,14 +50,14 @@ describe('check_agent_jobs by-id lookup', () => {
 
   it('keeps the failed job status and error in the payload so callers can still see the failure', async() => {
     // risk: making the read succeed must not hide that the job itself failed
-    const payload = JSON.parse((await harness().call({ jobId: 'failed' })).responseString);
+    const payload = JSON.parse((await harness().runValidated({ jobId: 'failed' })).responseString);
     expect(payload).toMatchObject({ status: 'failed', error: 'Error: provider transport failed' });
     expect(payload.results[0].status).toBe('error');
   });
 
   it('still fails the lookup when the job id does not exist', async() => {
     // risk: an unknown job id silently looks like a real job
-    const response = await harness().call({ jobId: 'agent-job-missing' });
+    const response = await harness().runValidated({ jobId: 'agent-job-missing' });
     expect(response.successBoolean).toBe(false);
     expect(response.responseString).toContain('agent-job-missing');
   });

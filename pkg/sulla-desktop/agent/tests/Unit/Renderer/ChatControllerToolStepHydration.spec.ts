@@ -91,11 +91,11 @@ describe('ChatController tool-step hydration', () => {
     const cutoff = 2_000;
     const earlier = {
       id: asMessageId('tool-before-cutoff'), kind: 'tool', createdAt: 1_000, tool: 'Shell', recordedToolName: 'exec',
-      status: 'running', meta: { step: { stepId: 'step-before', startedAt: 1_000 } },
+      status: 'running', meta: { step: { stepId: 'step-before', runId: 'run-fixture', provider: 'native', source: 'native', safeLabel: 'Shell', startedAt: 1_000 } },
     } satisfies Message;
     const later = {
       id: asMessageId('tool-after-cutoff'), kind: 'tool', createdAt: 3_000, tool: 'Shell', recordedToolName: 'exec',
-      status: 'running', meta: { step: { stepId: 'step-after', startedAt: 3_000 } },
+      status: 'running', meta: { step: { stepId: 'step-after', runId: 'run-fixture', provider: 'native', source: 'native', safeLabel: 'Shell', startedAt: 3_000 } },
     } satisfies Message;
     const controller = new ChatController();
     vi.spyOn(Date, 'now').mockReturnValue(5_000);
@@ -116,7 +116,7 @@ describe('ChatController tool-step hydration', () => {
     const startedAt = 1_000;
     const tool = {
       id: asMessageId('tool-locally-running'), kind: 'tool', createdAt: startedAt, tool: 'Shell', recordedToolName: 'exec',
-      status: 'running', meta: { step: { stepId: 'step-local', startedAt } },
+      status: 'running', meta: { step: { stepId: 'step-local', runId: 'run-fixture', provider: 'native', source: 'native', safeLabel: 'Shell', startedAt } },
     } satisfies Message;
     const controller = new ChatController();
     controller.hydrate({ ...state, thread: { ...state.thread, messages: [tool] } });

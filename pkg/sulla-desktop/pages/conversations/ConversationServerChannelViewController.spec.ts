@@ -121,7 +121,7 @@ function message(id: string, seq: number): ConversationChannelMessage {
   };
 }
 
-function selection(orgId: string, serverId: string, channelId: string | null, name = 'general'): ConversationServerChannelSelection {
+function selection(orgId: string | null, serverId: string, channelId: string | null, name = 'general'): ConversationServerChannelSelection {
   return {
     orgId,
     serverId,

@@ -7,10 +7,13 @@ import { expect, it } from 'vitest';
 
 import { formatToolResult } from '@pkg/agent/tools/toolCardFormatters';
 import { ToolResultCardProjector } from '@pkg/agent/database/models/ToolResultCardProjector';
+import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
+
+type ToolCard = NonNullable<ChatMessage['toolCard']>;
 
 // risk: performance and data accuracy — a 5 MB result must remain complete in the durable log, not duplicated inline in chat state.
 it('keeps a 5 MB result as a bounded reference with no second card copy', () => {
-  const card = { toolRunId: 'run-5mb', toolName: 'exec', status: 'running' as const, args: {} };
+  const card: ToolCard = { toolRunId: 'run-5mb', toolName: 'exec', status: 'running', args: {} };
   const result = `RESULT_START:${ 'x'.repeat(5_000_000) }:RESULT_END`;
 
   new ToolResultCardProjector(formatToolResult).project(card, { success: true, result, payloadThreadId: 'thread-5mb', payloadPersisted: true }, 'thread-5mb');
@@ -23,7 +26,7 @@ it('keeps a 5 MB result as a bounded reference with no second card copy', () => 
 
 // risk: image visibility — even a small inline image must stay in the durable log and load as an image on expansion, not persist as base64 text.
 it('stores inline image blocks by reference even below the text payload threshold', () => {
-  const card = { toolRunId: 'run-image', toolName: 'browser', status: 'running' as const, args: {} };
+  const card: ToolCard = { toolRunId: 'run-image', toolName: 'browser', status: 'running', args: {} };
   const image = 'IMAGE_BYTES_DO_NOT_PERSIST';
   const result = { content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: image } }] };
 
@@ -40,9 +43,9 @@ it('keeps small confirmed results inline and only points large results to confir
   const projector = new ToolResultCardProjector(formatToolResult);
   const smallResult = `SMALL_RESULT:${ 's'.repeat(2_000) }:END`;
   const largeResult = `LARGE_RESULT:${ 'l'.repeat(5_000_000) }:END`;
-  const small = { toolRunId: 'run-small', toolName: 'exec', status: 'running' as const, args: {} };
-  const confirmedLarge = { toolRunId: 'run-confirmed', toolName: 'exec', status: 'running' as const, args: {} };
-  const unconfirmedLarge = { toolRunId: 'run-unconfirmed', toolName: 'exec', status: 'running' as const, args: {} };
+  const small: ToolCard = { toolRunId: 'run-small', toolName: 'exec', status: 'running', args: {} };
+  const confirmedLarge: ToolCard = { toolRunId: 'run-confirmed', toolName: 'exec', status: 'running', args: {} };
+  const unconfirmedLarge: ToolCard = { toolRunId: 'run-unconfirmed', toolName: 'exec', status: 'running', args: {} };
 
   projector.project(small, { success: true, result: smallResult, payloadThreadId: 'thread-small', payloadPersisted: true }, 'thread-small');
   projector.project(confirmedLarge, { success: true, result: largeResult, payloadThreadId: 'thread-confirmed', payloadPersisted: true }, 'thread-confirmed');
@@ -60,9 +63,9 @@ it('keeps small confirmed results inline and only points large results to confir
 it('keeps the full result inline when persistence or its thread association is unconfirmed', () => {
   const result = `INLINE_RESULT:${ 'x'.repeat(5_000_000) }:END`;
   const projector = new ToolResultCardProjector(formatToolResult);
-  const failedWrite = { toolRunId: 'run-write-failed', toolName: 'exec', status: 'running' as const, args: {} };
-  const missingAssociation = { toolRunId: 'run-no-association', toolName: 'exec', status: 'running' as const, args: {} };
-  const unconfirmedWrite = { toolRunId: 'run-not-confirmed', toolName: 'exec', status: 'running' as const, args: {} };
+  const failedWrite: ToolCard = { toolRunId: 'run-write-failed', toolName: 'exec', status: 'running', args: {} };
+  const missingAssociation: ToolCard = { toolRunId: 'run-no-association', toolName: 'exec', status: 'running', args: {} };
+  const unconfirmedWrite: ToolCard = { toolRunId: 'run-not-confirmed', toolName: 'exec', status: 'running', args: {} };
 
   projector.project(failedWrite, { success: true, result }, 'thread-failed');
   projector.project(missingAssociation, { success: true, result, payloadPersisted: true }, 'thread-missing');

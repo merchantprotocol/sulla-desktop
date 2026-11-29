@@ -127,11 +127,11 @@ describe('ConversationChannelMessageList', () => {
     expect(wrapper.get('.stored-card').text()).toBe('Studio Agent');
 
     await wrapper.setProps({ messages: [], loading: true });
-    expect(wrapper.get('[role="status"]').exists()).toBe(true);
+    expect(wrapper.find('[role="status"]').exists()).toBe(true);
     await wrapper.setProps({ loading: false });
     expect(wrapper.find('.cc-welcome').exists()).toBe(true);
     await wrapper.setProps({ historyError: 'Could not refresh history' });
-    expect(wrapper.get('[role="status"]').exists()).toBe(true);
+    expect(wrapper.find('[role="status"]').exists()).toBe(true);
     await wrapper.get('button').trigger('click');
     expect(wrapper.emitted('retry-history')).toEqual([[]]);
     await wrapper.setProps({ historyError: null, channelName: '' });
