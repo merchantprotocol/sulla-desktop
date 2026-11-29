@@ -122,6 +122,16 @@ describe('PendingDecisionRepository', () => {
     expect(jobSql).toContain('$5::integer IS NOT NULL');
   });
 
+  it('admits one human retry of an answered row whose delivery was interrupted', async() => {
+    // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
+    const query = vi.fn(async() => []);
+    await new PendingDecisionRepository({ query }).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
+      [{ question: 'Q', selected: ['A'] }], 'retry');
+    const [sql] = query.mock.calls[0] as unknown as [string];
+    expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
+    expect(sql).toContain("jsonb_build_object('attention','answered','answerDelivery','queued'");
+  });
+
   it('marks a successfully sent delegated answer delivered only while queued', async() => {
     // risk: user communication — a successful job-mailbox send must not leave a permanently queued decision receipt.
     const query = vi.fn(async() => [{ id: 'decision-1' }]);
@@ -170,6 +180,33 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     await expect(repository.recordJobAnswer(settled!, answers)).resolves.toMatchObject({
       status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers,
     });
+  });
+
+  it('re-queues an interrupted answered row exactly once for a human retry', async() => {
+    // risk: data accuracy — a recovered-as-interrupted answer can be retried once; a concurrent second retry must not double-deliver.
+    const id = `interrupted-retry-${ randomUUID() }`;
+    const record: DecisionRecord = {
+      id, conversationId: `interrupted-chat-${ id }`, channel: 'chat', title: 'Which?', kind: 'question', status: 'answered', attention: 'active',
+      answerDelivery: 'interrupted', createdAt: 1, expiresAt: 10, answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
+      payload: { answerRoute: 'inbox' }, questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }],
+      route: { authority: 'any', holderIndex: 0, holderSince: 1, chain: [
+        { threadId: 'parent', channel: 'chat', agentId: 'manager', kind: 'agent' },
+        { threadId: 'root', channel: 'chat', agentId: 'human', kind: 'human' },
+      ], history: [] },
+    };
+    await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [id, 'retry-session', 'answered', JSON.stringify(record)]);
+    const answers = [{ question: 'Which?', selected: ['B'] }];
+
+    const [first, second] = await Promise.all([
+      repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry one'),
+      repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry two'),
+    ]);
+
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
+    const inbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1 AND delivered_at IS NULL', [`decision-answer:${ id }`]);
+    expect(inbox).toHaveLength(1);
+    await expect(repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry three')).resolves.toBeUndefined();
   });
 
   it('recovers only answered routed questions whose mailbox delivery was never queued', async() => {
