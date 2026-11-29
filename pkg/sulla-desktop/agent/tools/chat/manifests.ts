@@ -80,8 +80,20 @@ export const chatToolManifests: ToolManifest[] = [
     loader:         () => import('./set_heartbeat'),
   },
   {
+    name:        'show_in_pane',
+    description: 'Show a web page or an existing chat artifact in the chat pane: the large viewer beside the chat (about 70% of the width), one item at a time. Give exactly one of url or artifactId. Use the pane when the human should read, review or watch something; use inline cards (files/open default) for a quick look in the transcript, and the Files tab (files/open placement:"tab") to edit a file. For a Sulla Files document use files/open with placement:"pane" instead. url must be http or https with no user name or password in it; never put secrets or tokens in it (logs keep only the origin). The page runs isolated: no Node, no private-network requests, no downloads, popups only after a click. artifactId must be an artifact of the chat the pane belongs to. Routing: it goes to the chat you belong to; a hidden sub-agent request lands in its root chat only if that chat is open in a Desktop window, never in another chat. It never switches tabs, focuses a window or opens a new one: if the chat is not open the result is status "recorded_not_visible" and nothing opens. If the human closed the pane it stays closed; your item is still recorded in the transcript. Showing the same item twice at once shows it once.',
+    category:    'chat',
+    schemaDef:   {
+      url:        { type: 'string', optional: true, description: 'http(s) URL of a web page to show. Supply url or artifactId, not both.' },
+      artifactId: { type: 'string', optional: true, description: 'Id or exact name of an existing artifact in this chat. Supply url or artifactId, not both.' },
+      title:      { type: 'string', optional: true, description: 'Optional short title for the pane header (max 200 characters).' },
+    },
+    operationTypes: ['read'],
+    loader:         () => import('./show_in_pane'),
+  },
+  {
     name:        'artifact_list',
-    description: 'List sidebar artifacts for this chat. Plans and working docs should live in ONE named artifact that you keep updating in place.',
+    description: 'List artifacts for this chat. Plans and working docs should live in ONE named artifact that you keep updating in place.',
     category:    'chat',
     schemaDef:   { includeClosed: { type: 'boolean', optional: true, description: 'Include closed artifacts. Deleted artifacts stay hidden.' } },
     operationTypes: ['read'],
@@ -89,7 +101,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_create',
-    description: 'Create and focus a sidebar artifact for this chat. If its name already exists, updates that same artifact instead of opening a duplicate. Keep ONE plan artifact per chat and update it as work progresses.',
+    description: 'Create an artifact for this chat and show it in the chat pane (the large viewer beside the chat). If its name already exists, updates that same artifact instead of opening a duplicate. Keep ONE plan artifact per chat and update it as work progresses.',
     category:    'chat',
     schemaDef:   {
       name:     { type: 'string', description: 'Stable artifact name, such as Plan.' },
@@ -98,7 +110,7 @@ export const chatToolManifests: ToolManifest[] = [
       status:   { type: 'enum', enum: ['working', 'done', 'error', 'viewing', 'editing'], optional: true, description: 'Initial status; defaults to working.' },
       language: { type: 'string', optional: true, description: 'Code language when kind is code.' },
       path:     { type: 'string', optional: true, description: 'Displayed file path when kind is code.' },
-      focus:    { type: 'boolean', optional: true, default: true, description: 'Focus the sidebar tab; defaults to true.' },
+      focus:    { type: 'boolean', optional: true, default: true, description: 'Show it in the chat pane; defaults to true. The pane never steals focus, and stays closed if the human closed it.' },
       expectedVersion: { type: 'number', optional: true, description: 'When updating an existing artifact by name, reject unless this is still the current version.' },
       project_slug: { type: 'string', optional: true, description: 'Project folder slug. Saves the document under Projects/<slug>/ in Files.' },
       project_name: { type: 'string', optional: true, description: 'Optional display name for the project folder.' },
@@ -116,11 +128,11 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_open',
-    description: 'Open an existing Sulla Files file in this chat artifact sidebar. Edits save back to the same versioned file with conflict protection.',
+    description: 'Open an existing Sulla Files file as an artifact of this chat and show it in the chat pane. For a read-only view prefer files/open with placement:"pane". Edits save back to the same versioned file with conflict protection.',
     category:    'chat',
     schemaDef:   {
       file_id: { type: 'string', description: 'Sulla Files file id.' },
-      focus: { type: 'boolean', optional: true, default: true, description: 'Focus the sidebar tab.' },
+      focus: { type: 'boolean', optional: true, default: true, description: 'Show it in the chat pane; defaults to true.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./artifact_open'),
@@ -135,7 +147,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_update',
-    description: 'Replace an artifact content and/or rename or change its status. Updates the existing sidebar tab in place; do not create a new copy of a plan.',
+    description: 'Replace an artifact content and/or rename or change its status. Updates the existing artifact in place (the pane refreshes if it is showing it); do not create a new copy of a plan.',
     category:    'chat',
     schemaDef:   {
       ...artifactTarget,
@@ -144,7 +156,7 @@ export const chatToolManifests: ToolManifest[] = [
       status:   { type: 'enum', enum: ['working', 'done', 'error', 'viewing', 'editing'], optional: true, description: 'New status.' },
       language: { type: 'string', optional: true, description: 'Code language.' },
       path:     { type: 'string', optional: true, description: 'Displayed code path.' },
-      focus:    { type: 'boolean', optional: true, description: 'Focus the artifact after updating it.' },
+      focus:    { type: 'boolean', optional: true, description: 'Also show the artifact in the chat pane after updating it.' },
     },
     operationTypes: ['update'],
     loader:         () => import('./artifact_update'),
@@ -172,7 +184,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_append',
-    description: 'Append text to an existing sidebar artifact, such as a notes or progress log section.',
+    description: 'Append text to an existing artifact, such as a notes or progress log section.',
     category:    'chat',
     schemaDef:   { ...artifactTarget, text: { type: 'string', description: 'Text to append verbatim.' } },
     operationTypes: ['update'],
@@ -180,7 +192,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_focus',
-    description: 'Focus an existing open sidebar artifact without changing its content or version.',
+    description: 'Show an existing open artifact in the chat pane without changing its content or version. Same as chat/show_in_pane with artifactId.',
     category:    'chat',
     schemaDef:   { idOrName: artifactTarget.idOrName },
     operationTypes: ['read'],
@@ -188,7 +200,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_close',
-    description: 'Close an artifact sidebar tab while preserving its content and revision history.',
+    description: 'Mark an artifact closed while preserving its content and revision history.',
     category:    'chat',
     schemaDef:   artifactTarget,
     operationTypes: ['update'],
@@ -196,7 +208,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'artifact_reopen',
-    description: 'Reopen and focus a previously closed artifact in this chat.',
+    description: 'Reopen a previously closed artifact in this chat and show it in the chat pane.',
     category:    'chat',
     schemaDef:   artifactTarget,
     operationTypes: ['update'],

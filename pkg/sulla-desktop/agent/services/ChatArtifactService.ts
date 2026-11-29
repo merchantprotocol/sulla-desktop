@@ -6,6 +6,7 @@
 import { webContents } from 'electron';
 
 import { ChatArtifactModel } from '../database/models/ChatArtifactModel';
+import { ChatArtifactPaneRouterPresenter, type ChatArtifactPanePresenter } from './ChatArtifactPanePresenter';
 
 import Logging from '@pkg/utils/logging';
 
@@ -118,6 +119,7 @@ export class ChatArtifactService {
     private readonly store: ChatArtifactStore = ChatArtifactModel,
     private bookmarkSync: ArtifactBookmarkSync | null = configuredBookmarkSync,
     private filesRegistration: ArtifactFilesRegistration | null = configuredFilesRegistration,
+    private readonly panePresenter: ChatArtifactPanePresenter = new ChatArtifactPaneRouterPresenter(),
   ) {}
 
   setBookmarkSync(sync: ArtifactBookmarkSync): void {
@@ -369,6 +371,11 @@ export class ChatArtifactService {
       try {
         if (!contents.isDestroyed()) contents.send('chat-artifacts:changed', payload);
       } catch { /* A disposed window must not turn a committed DB write into a tool failure. */ }
+    }
+    // What used to focus the sidebar now shows the artifact in its chat's pane (never stealing focus).
+    if (focus && artifact.isOpen && !artifact.isDeleted) {
+      this.panePresenter.present(threadId, artifact)
+        .catch(err => console.warn(`[ChatArtifactService] Pane show failed for ${ artifact.id }:`, err instanceof Error ? err.message : String(err)));
     }
   }
 
