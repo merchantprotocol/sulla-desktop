@@ -26,4 +26,16 @@ describe('ConversationServersLiveEventBridge', () => {
     expect(publish).toHaveBeenCalledTimes(2);
     expect(changed).toHaveBeenCalledTimes(1);
   });
+
+  it('refreshes registration and listener scope on org invalidations and local server creation', () => { // risk: permissions and delivery; new org/server membership must be reflected before catch-up
+    const bridge = new ConversationServersLiveEventBridge(vi.fn());
+    const changed = vi.fn();
+    bridge.onServersChanged(changed);
+
+    bridge.dispatch({ type: 'changed', topic: 'conversations', orgId: 'org-1' });
+    bridge.dispatch({ type: 'changed', topic: 'files', orgId: 'org-2' });
+    bridge.notifyServersChanged();
+
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
 });

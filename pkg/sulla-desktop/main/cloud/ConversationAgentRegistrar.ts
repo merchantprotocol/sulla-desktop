@@ -38,15 +38,22 @@ export interface ConversationAgentRegistrarSyncPairResult {
 export class ConversationAgentRegistrar {
   private registrationsByPair = new Map<string, AgentRegistration>();
   private localAgentsByRegistration = new Map<string, LocalAgentRegistration>();
+  private operationTail: Promise<void> = Promise.resolve();
+  private snapshotReady = false;
 
   constructor(
     private readonly cloud: ConversationAgentRegistrarCloud,
     private readonly agents: EnabledRoutableLocalAgentSource,
     private readonly organizations: ConversationOrgIdSource,
-    private readonly logger: Pick<Console, 'warn'> = console,
+    private readonly logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>> = console,
   ) {}
 
   async syncAll(): Promise<ConversationAgentRegistrarSyncPairResult[]> {
+    return this.serialize(() => this.syncAllSerialized());
+  }
+
+  private async syncAllSerialized(): Promise<ConversationAgentRegistrarSyncPairResult[]> {
+    this.snapshotReady = false;
     const [agents, orgIds] = await Promise.all([
       this.agents.listEnabledRoutableAgents(),
       this.organizations.listOrgIds(),
@@ -62,6 +69,7 @@ export class ConversationAgentRegistrar {
     const uniqueOrgIds = [...new Set(orgIds.map(orgId => orgId.trim()).filter(Boolean))];
     const results: ConversationAgentRegistrarSyncPairResult[] = [];
     const failedPairs = new Set<string>();
+    const unresolvedPairs = new Set<string>();
 
     for (const orgId of uniqueOrgIds) {
       for (const agent of uniqueAgents.values()) {
@@ -75,6 +83,7 @@ export class ConversationAgentRegistrar {
           nextByPair.set(pairKey, registration);
           nextByRegistration.set(registration.registrationId, { orgId, localAgentId: agent.localAgentId });
           results.push({ orgId, localAgentId: agent.localAgentId, status: cached?.displayName === agent.displayName ? 'cached' : 'registered' });
+          this.logger.log?.(`[ConversationAgentRegistrar] Registration active: org=${ orgId }, localAgentId=${ agent.localAgentId }, registrationId=${ registration.registrationId }`);
         } catch (error) {
           failedPairs.add(pairKey);
           const message = this.errorMessage(error);
@@ -82,7 +91,7 @@ export class ConversationAgentRegistrar {
           if (cached?.status === 'active') {
             nextByPair.set(pairKey, cached);
             nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
-          }
+          } else unresolvedPairs.add(pairKey);
           results.push({ orgId, localAgentId: agent.localAgentId, status: 'failed', error: message });
         }
       }
@@ -103,11 +112,16 @@ export class ConversationAgentRegistrar {
 
     this.registrationsByPair = nextByPair;
     this.localAgentsByRegistration = nextByRegistration;
+    this.snapshotReady = unresolvedPairs.size === 0;
     return results;
   }
 
   /** Resolves only the requested sender pair, registering it once on a cache miss. */
   async ensureRegistration(orgId: string, localAgentId: string): Promise<AgentRegistration | null> {
+    return this.serialize(() => this.ensureRegistrationSerialized(orgId, localAgentId));
+  }
+
+  private async ensureRegistrationSerialized(orgId: string, localAgentId: string): Promise<AgentRegistration | null> {
     const normalizedOrgId = orgId.trim();
     const normalizedAgentId = localAgentId.trim();
     if (!normalizedOrgId || !normalizedAgentId) return null;
@@ -126,6 +140,24 @@ export class ConversationAgentRegistrar {
     this.cacheRegistration(registration);
     return registration;
   }
+
+  /** Lookup stays indeterminate until a complete current-device sync has loaded its authoritative snapshot. */
+  async lookup(registrationId: string): Promise<{ status: 'mine'; localAgentId: string } | { status: 'not_mine' } | { status: 'not_ready' }> {
+    if (!this.snapshotReady) return { status: 'not_ready' };
+    const local = this.localAgentsByRegistration.get(registrationId);
+    return local ? { status: 'mine', localAgentId: local.localAgentId } : { status: 'not_mine' };
+  }
+
+  /** Clears sign-out state while preserving this one registrar instance for the next sign-in. */
+  async clear(): Promise<void> {
+    await this.serialize(async() => {
+      this.registrationsByPair.clear();
+      this.localAgentsByRegistration.clear();
+      this.snapshotReady = false;
+    });
+  }
+
+  isReady(): boolean { return this.snapshotReady }
 
   registrationFor(orgId: string, localAgentId: string): AgentRegistration | null {
     return this.registrationsByPair.get(this.pairKey(orgId, localAgentId)) ?? null;
@@ -155,6 +187,12 @@ export class ConversationAgentRegistrar {
     if (prior && prior.registrationId !== registration.registrationId) this.localAgentsByRegistration.delete(prior.registrationId);
     this.registrationsByPair.set(pairKey, registration);
     this.localAgentsByRegistration.set(registration.registrationId, { orgId: registration.orgId, localAgentId: registration.localAgentId });
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const current = this.operationTail.then(operation, operation);
+    this.operationTail = current.then(() => undefined, () => undefined);
+    return current;
   }
 
   private errorMessage(error: unknown): string {

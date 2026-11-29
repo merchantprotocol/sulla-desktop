@@ -7,6 +7,7 @@ import { AgentInbox, type AgentInboxClaim, type AgentInboxDeliveryReceipt, type 
 import { BackendGraphWebSocketService } from '../../../services/BackendGraphWebSocketService';
 import { ReceiverRunGuard } from '../../../services/ReceiverRunGuard';
 import type { A2aInboundEnvelope } from '../../../../shared/conversationServerA2a';
+import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
@@ -86,6 +87,7 @@ function createService(repository = new MemoryInboxRepository()) {
   };
   const guard = new ReceiverRunGuard();
   service.inboxRunGuard = guard;
+  service.wsService = { send: vi.fn() };
   service.agentInbox = new AgentInbox(repository, delivery, guard, 8, 30_000, scheduler);
   service.inboxReceiverResolver = {
     resolve: async(channel: string) => ({ channel, agentId: channel }),
@@ -99,6 +101,7 @@ function createIdleDispatchService(repository = new MemoryInboxRepository()) {
   const guard = new ReceiverRunGuard();
   const dispatchToAgent = vi.fn(async(): Promise<AgentInboxDeliveryReceipt> => 'accepted');
   service.inboxRunGuard = guard;
+  service.wsService = { send: vi.fn() };
   service.hasActiveRun = () => false;
   service.inboxThread = () => undefined;
   service.dispatchToAgent = dispatchToAgent;
@@ -127,6 +130,31 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect(scheduler.callbacks).toHaveLength(1);
   });
 
+  it('durably enqueues then emits one dedicated card event that dispatches to the addressed thread', async() => { // risk: data accuracy and prompt provenance; remote cards must appear once in the intended local chat only after durable enqueue
+    const { service, repository } = createService();
+    const sent: Array<{ channel: string; message: any }> = [];
+    service.wsService = { send: (channel: string, message: unknown) => sent.push({ channel, message }) };
+
+    expect(await service.receiveRemoteA2a(inbound())).toBe('queued');
+    expect(repository.rows.has('cloud-a2a:cloud-id-1')).toBe(true);
+    expect(await service.receiveRemoteA2a(inbound())).toBe('duplicate');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].channel).toBe('local-agent');
+    expect(sent[0].message).toMatchObject({
+      type: 'remote_a2a_card',
+      data: { threadId: 'remote-thread-1', metadata: { remoteA2a: { cloudMessageId: 'cloud-id-1' } } },
+    });
+
+    const context = { messages: [] } as any;
+    createMessageDispatcher().dispatch(context, 'local-agent', 'default-thread', sent[0].message);
+
+    expect(context.messages).toHaveLength(1);
+    expect(context.messages[0]).toMatchObject({
+      channelId: 'local-agent', threadId: 'remote-thread-1', role: 'system', content: '',
+      metadata: { remoteA2a: { cloudMessageId: 'cloud-id-1', recipientLocalAgentId: 'local-agent' } },
+    });
+  });
+
   it('rejects invalid local-agent routing instead of enqueuing an arbitrary remote target', async() => { // risk: remote-controlled local channel injection
     const { service, repository } = createService();
 
@@ -137,6 +165,8 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
 
   it('uses a separate stop namespace and persists the local thread with structured stop metadata', async() => { // risk: stop notice collides with inbox IDs or appears in the wrong local thread
     const { service, repository } = createService();
+    const sent: Array<{ channel: string; message: any }> = [];
+    service.wsService = { send: (channel: string, message: unknown) => sent.push({ channel, message }) };
 
     await service.receiveRemoteA2a({
       serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', localThreadId: 'remote-thread-1',
@@ -149,6 +179,18 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
       serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', maxHops: 10, cloudMessageId: 'cloud-stop-1',
     });
     expect(stored.entry.envelope.ids.messageId).toBe('cloud-a2a-stop:cloud-stop-1:local-agent');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].channel).toBe('local-agent');
+    expect(sent[0].message).toMatchObject({
+      type: 'remote_a2a_card',
+      data: { threadId: 'remote-thread-1', metadata: { remoteA2aStop: { cloudMessageId: 'cloud-stop-1', maxHops: 10 } } },
+    });
+    const context = { messages: [] } as any;
+    createMessageDispatcher().dispatch(context, 'local-agent', 'default-thread', sent[0].message);
+    expect(context.messages).toMatchObject([{
+      channelId: 'local-agent', threadId: 'remote-thread-1', role: 'system', content: '',
+      metadata: { remoteA2aStop: { cloudMessageId: 'cloud-stop-1', maxHops: 10 } },
+    }]);
 
     await service.receiveRemoteA2a({
       serverId: 'server-1', channelId: 'channel-1', threadRootId: 'root-1', localThreadId: 'remote-thread-2',

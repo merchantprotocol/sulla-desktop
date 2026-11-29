@@ -26,9 +26,9 @@ import { stripProtocolTagsForUi, stripProtocolTagsStreaming } from '@pkg/agent/u
 import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
-import type { A2aInboundEnvelope } from '@pkg/shared/conversationServerA2a';
+import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
 
-import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata, RemoteA2aStopMetadata } from '../registry/AgentPersonaRegistry';
+import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata } from '../registry/AgentPersonaRegistry';
 import type { Ref } from 'vue';
 
 const MAX_THINKING_CHARS    = 10_000;
@@ -115,18 +115,22 @@ export type MessageHandler = (
 type RemoteA2aMetadataRead =
   | { kind: 'none' }
   | { kind: 'invalid' }
-  | { kind: 'valid'; metadata: RemoteA2aMessageMetadata };
+  | { kind: 'valid'; threadId: string; metadata: RemoteA2aMessageMetadata };
 
-/** Reads only listener-authored remote A2A provenance from a backend message record. */
+/** Accepts remote A2A provenance only on the dedicated backend event with an explicit chat thread. */
 class RemoteA2aMetadataReader {
-  read(payload: unknown): RemoteA2aMetadataRead {
+  read(type: string, payload: unknown): RemoteA2aMetadataRead {
+    if (type !== 'remote_a2a_card') return { kind: 'none' };
     const data = this.asRecord(payload);
     const rawMetadata = this.asRecord(data?.metadata);
     if (!rawMetadata) return { kind: 'none' };
+    const threadId = typeof data?.threadId === 'string' ? data.threadId.trim() : '';
+    if (!threadId) return { kind: 'invalid' };
 
     const hasRemoteA2a = Object.prototype.hasOwnProperty.call(rawMetadata, 'remoteA2a');
     const hasRemoteA2aStop = Object.prototype.hasOwnProperty.call(rawMetadata, 'remoteA2aStop');
     if (!hasRemoteA2a && !hasRemoteA2aStop) return { kind: 'none' };
+    if (hasRemoteA2a && hasRemoteA2aStop) return { kind: 'invalid' };
 
     const remoteA2a = rawMetadata.remoteA2a;
     const remoteA2aStop = rawMetadata.remoteA2aStop;
@@ -135,6 +139,7 @@ class RemoteA2aMetadataReader {
 
     return {
       kind: 'valid',
+      threadId,
       metadata: {
         ...(hasRemoteA2a ? { remoteA2a: remoteA2a as A2aInboundEnvelope } : {}),
         ...(hasRemoteA2aStop ? { remoteA2aStop: remoteA2aStop as RemoteA2aStopMetadata } : {}),
@@ -184,13 +189,13 @@ export class MessageDispatcher {
   }
 
   dispatch(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage): void {
-    const remoteA2a = this.remoteA2aMetadataReader.read(msg.data);
+    const remoteA2a = this.remoteA2aMetadataReader.read(msg.type, msg.data);
     if (remoteA2a.kind === 'invalid') {
       console.warn('[MessageDispatcher] Invalid remote A2A message metadata dropped');
       return;
     }
     if (remoteA2a.kind === 'valid') {
-      this.appendRemoteA2aMessage(ctx, agentId, threadId, remoteA2a.metadata);
+      this.appendRemoteA2aMessage(ctx, agentId, remoteA2a.threadId, remoteA2a.metadata);
       return;
     }
 
@@ -224,7 +229,7 @@ export class MessageDispatcher {
       id,
       channelId: agentId,
       threadId,
-      role: 'assistant',
+      role: 'system',
       kind: 'text',
       content: '',
       metadata,
@@ -1114,15 +1119,17 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
     console.log(`[MessageDispatcher] Restoring ${ restoredMessages.length } messages from thread ${ data.threadId }`);
     for (const m of restoredMessages) {
       if ((m.metadata)?._conversationSummary) continue;
-      const role = m.role === 'user' ? 'user' : 'assistant';
+      const remoteA2a = new RemoteA2aMetadataReader().read('remote_a2a_card', { threadId: msgThreadId, metadata: m.metadata });
+      const role = remoteA2a.kind === 'valid' ? 'system' : m.role === 'user' ? 'user' : m.role === 'system' ? 'system' : 'assistant';
       const content = stripProtocolTagsForUi(contentToString(m.content));
-      if (!content.trim()) continue;
+      if (!content.trim() && remoteA2a.kind !== 'valid') continue;
       ctx.messages.push({
         id:        m.id || `restored_${ Date.now() }_${ Math.random().toString(36).slice(2, 6) }`,
         channelId: agentId,
         threadId:  msgThreadId,
         role,
         content,
+        ...(remoteA2a.kind === 'valid' ? { metadata: remoteA2a.metadata } : {}),
         ...(typeof m.kind === 'string' && m.kind ? { kind: m.kind } : {}),
       });
     }

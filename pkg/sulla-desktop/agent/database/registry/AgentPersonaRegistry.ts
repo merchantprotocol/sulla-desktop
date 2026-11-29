@@ -8,16 +8,7 @@ import { computed, reactive } from 'vue';
 
 import type { PersonaEmotion, PersonaStatus, PersonaTemplateId } from '@pkg/agent';
 import { AgentPersonaService } from '@pkg/agent';
-import type { A2aInboundEnvelope } from '@pkg/shared/conversationServerA2a';
-
-/** Hop-cap system message metadata returned by the cross-Desktop listener. */
-export interface RemoteA2aStopMetadata {
-  serverId: string;
-  channelId: string;
-  threadRootId: string;
-  maxHops: number;
-  cloudMessageId: string;
-}
+import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
 
 /** The only remote A2A metadata the chat transcript is allowed to consume. */
 export interface RemoteA2aMessageMetadata {

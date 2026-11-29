@@ -111,7 +111,7 @@ export interface ConversationServersA2aScheduler {
   schedule(callback: () => void, delayMs: number): ConversationServersA2aScheduledTask;
 }
 
-class TimeoutConversationServersA2aScheduler implements ConversationServersA2aScheduler {
+export class TimeoutConversationServersA2aScheduler implements ConversationServersA2aScheduler {
   schedule(callback: () => void, delayMs: number): ConversationServersA2aScheduledTask {
     const timer = setTimeout(callback, delayMs);
     timer.unref?.();
@@ -181,6 +181,14 @@ export class ConversationServersA2aListener {
     this.bodyPolicy = dependencies.bodyPolicy ?? new DefaultA2aBodyPolicy();
     this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
+  }
+
+  /** Re-enables this singleton listener after a later Cloud sign-in. */
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.watchedChannelsCache = undefined;
+    this.knownChannelIdsCache = undefined;
   }
 
   async onConnected(): Promise<void> {

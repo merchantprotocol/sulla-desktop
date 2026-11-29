@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { ConversationServersCloudClient } from '../ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
+import { ConversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
 
 describe('ConversationAgentRegistrar', () => {
   it('isolates refused org registrations, logs the failed pair, and summarizes later successful pairs', async() => {
@@ -108,5 +109,80 @@ describe('ConversationAgentRegistrar', () => {
     await registrar.syncAll();
     expect(labels).toEqual(['Before', 'After']);
     expect(registrar.registrationFor('org', 'agent')).toMatchObject({ registrationId: 'stable-registration', displayName: 'After' });
+  });
+
+  it('keeps registration lookup indeterminate until every pair in the initial snapshot resolves', async() => { // risk: tenant isolation; a partial inventory must not classify an unregistered local recipient as remote or another Desktop's
+    let failAgentTwo = true;
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, displayName) => {
+        if (localAgentId === 'agent-2' && failAgentTwo) throw new Error('temporary Cloud failure');
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
+      },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => [
+        { localAgentId: 'agent-1', displayName: 'Agent One' },
+        { localAgentId: 'agent-2', displayName: 'Agent Two' },
+      ],
+    }, { listOrgIds: async() => ['org'] });
+
+    await registrar.syncAll();
+    expect(await registrar.lookup('org::agent-1')).toEqual({ status: 'not_ready' });
+    expect(await registrar.lookup('unknown-registration')).toEqual({ status: 'not_ready' });
+
+    failAgentTwo = false;
+    await registrar.syncAll();
+    expect(await registrar.lookup('org::agent-1')).toEqual({ status: 'mine', localAgentId: 'agent-1' });
+    expect(await registrar.lookup('unknown-registration')).toEqual({ status: 'not_mine' });
+  });
+
+  it('serializes syncAll archival and ensureRegistration so a sender created during sync is not archived', async() => { // risk: permissions and delivery; a concurrent inventory refresh must not archive a registration used by an in-flight send
+    let orgIds = ['org-old'];
+    let archiveStarted!: () => void;
+    let releaseArchive!: () => void;
+    const archiveEntered = new Promise<void>(resolve => { archiveStarted = resolve });
+    const archiveGate = new Promise<void>(resolve => { releaseArchive = resolve });
+    let holdArchive = false;
+    const calls: string[] = [];
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, displayName) => {
+        calls.push(`register:${ orgId }:${ localAgentId }`);
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
+      },
+      archiveAgent: async(registrationId) => {
+        calls.push(`archive:${ registrationId }`);
+        if (holdArchive) { archiveStarted(); await archiveGate }
+      },
+    }, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'sender', displayName: 'Sender' }],
+    }, { listOrgIds: async() => orgIds });
+
+    await registrar.syncAll();
+    orgIds = [];
+    holdArchive = true;
+    const sync = registrar.syncAll();
+    await archiveEntered;
+    const ensure = registrar.ensureRegistration('org-new', 'sender');
+    expect(calls).not.toContain('register:org-new:sender');
+    releaseArchive();
+    const [, registration] = await Promise.all([sync, ensure]);
+
+    expect(registration?.registrationId).toBe('org-new::sender');
+    expect(calls).toContain('archive:org-old::sender');
+    expect(calls).not.toContain('archive:org-new::sender');
+    expect(registrar.registrationFor('org-new', 'sender')?.registrationId).toBe('org-new::sender');
+  });
+
+  it('allows only the first registrar instance to be installed in the shared provider', () => { // risk: identity divergence; tools and the listener must not silently capture different registrar caches
+    const provider = new ConversationAgentRegistrarProvider();
+    const source = { listEnabledRoutableAgents: async() => [] };
+    const orgs = { listOrgIds: async() => [] };
+    const first = new ConversationAgentRegistrar({ registerAgent: async() => { throw new Error('unused') }, archiveAgent: async() => undefined }, source, orgs);
+    const second = new ConversationAgentRegistrar({ registerAgent: async() => { throw new Error('unused') }, archiveAgent: async() => undefined }, source, orgs);
+
+    provider.set(first);
+    provider.set(first);
+    expect(() => provider.set(second)).toThrow('already configured');
+    expect(provider.get()).toBe(first);
   });
 });

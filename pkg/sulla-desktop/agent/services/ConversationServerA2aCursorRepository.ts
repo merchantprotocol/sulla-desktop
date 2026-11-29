@@ -145,18 +145,34 @@ export class ConversationServerA2aThreadLedgerRepository {
   async bindLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string, localThreadId: string): Promise<string> {
     this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
     if (!localThreadId) throw new Error('A2A local thread id is required');
-    return this.withLock(this.channelLockKey(serverId, channelId), async() => {
-      const state = await this.load(serverId, channelId, threadRootId);
-      const existing = state.localThreadIds[localAgentId];
-      if (existing) {
-        await this.touchRoot(serverId, channelId, threadRootId);
-        return existing;
-      }
-      state.localThreadIds[localAgentId] = localThreadId;
-      await this.write(serverId, channelId, threadRootId, state);
+    return this.withLock(this.channelLockKey(serverId, channelId), () =>
+      this.bindLocalThreadIdSerialized(serverId, channelId, threadRootId, localAgentId, localThreadId));
+  }
+
+  /** Holds the channel ledger lock across a root send so an echo catch-up cannot mint a competing local thread. */
+  async withLocalThreadBinding<T>(
+    serverId: string,
+    channelId: string,
+    operation: (bindLocalThreadId: (threadRootId: string, localAgentId: string, localThreadId: string) => Promise<string>) => Promise<T>,
+  ): Promise<T> {
+    return this.withLock(this.channelLockKey(serverId, channelId), () => operation((threadRootId, localAgentId, localThreadId) => {
+      this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
+      if (!localThreadId) throw new Error('A2A local thread id is required');
+      return this.bindLocalThreadIdSerialized(serverId, channelId, threadRootId, localAgentId, localThreadId);
+    }));
+  }
+
+  private async bindLocalThreadIdSerialized(serverId: string, channelId: string, threadRootId: string, localAgentId: string, localThreadId: string): Promise<string> {
+    const state = await this.load(serverId, channelId, threadRootId);
+    const existing = state.localThreadIds[localAgentId];
+    if (existing) {
       await this.touchRoot(serverId, channelId, threadRootId);
-      return localThreadId;
-    });
+      return existing;
+    }
+    state.localThreadIds[localAgentId] = localThreadId;
+    await this.write(serverId, channelId, threadRootId, state);
+    await this.touchRoot(serverId, channelId, threadRootId);
+    return localThreadId;
   }
 
   async rememberLocalThreadParticipant(

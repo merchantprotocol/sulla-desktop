@@ -11,9 +11,11 @@ export class AgentDefinitionRoutableAgentSource implements EnabledRoutableLocalA
   constructor(private readonly definitions: Pick<AgentDefinitionService, 'list'>) {}
 
   async listEnabledRoutableAgents(): Promise<readonly RoutableLocalAgent[]> {
-    return (await this.definitions.list())
-      .filter(agent => agent.enabled && agent.status !== 'archive' && agent.slug.trim())
-      .map(agent => ({ localAgentId: agent.slug, displayName: agent.name.trim() || agent.slug }));
+    return (await this.definitions.list()).flatMap(agent => {
+      const localAgentId = agent.slug.trim();
+      if (!agent.enabled || agent.status === 'archive' || !localAgentId) return [];
+      return [{ localAgentId, displayName: agent.name.trim() || localAgentId }];
+    });
   }
 }
 

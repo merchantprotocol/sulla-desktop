@@ -23,7 +23,14 @@ export type CreateConversationServerInput = { name: string; visibility: 'public'
 export type ConversationChannelSummary = ConversationChannelDto;
 type ConversationServerDto = { id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: ConversationServerNotificationLevel };
 type ConversationChannelDto = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[] };
-export type ConversationChannelMessage = { id: string; seq: number; authorUserId: string; authorAgentId?: string | null; kind: string; body: string; createdAt: string };
+export type ConversationChannelMessage = {
+  id: string; seq: number; authorUserId: string; authorAgentId?: string | null; kind: string; body: string; createdAt: string;
+  serverId?: string; channelId?: string; mentions?: string[]; editedAt?: string | null; threadRootId?: string | null;
+  replyCount?: number; reactions?: Array<{ emoji: string; count: number; reactedByMe: boolean }>; pinnedAt?: string | null;
+  agentCard?: { registrationId: string; displayName: string | null; ownerDisplayName: string | null; deviceId: string; deviceLabel: string | null } | null;
+  recipientAgentId?: string | null; originDeviceId?: string | null; clientMessageId?: string | null; a2aHopCount?: number | null;
+  systemKind?: string | null; maxHops?: number | null; recipient?: { registrationId: string; displayName: string | null } | null;
+};
 type ConversationServerMemberDto = { userId: string; role: string };
 
 /** Sender tools need an id and reason when Cloud may have accepted an unconfirmed post. */
@@ -111,9 +118,11 @@ export class ConversationServersCloudClient {
     channelId: string,
     before?: number,
     after?: number,
-    options: { includeReplies?: boolean } = {},
-  ): Promise<{ messages: ConversationChannelMessage[]; nextBefore?: number | null; latestSeq?: number }> {
-    const query = new URLSearchParams({ limit: '50' });
+    options: { includeReplies?: boolean; limit?: number } = {},
+  ): Promise<{ messages: ConversationChannelMessage[]; nextBefore?: number | null; latestSeq?: number; hasMore?: boolean }> {
+    const limit = options.limit ?? 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Message limit must be between 1 and 100');
+    const query = new URLSearchParams({ limit: String(limit) });
     if (before !== undefined) query.set('before', String(before));
     if (after !== undefined) query.set('after', String(after));
     if (options.includeReplies) query.set('includeReplies', '1');
