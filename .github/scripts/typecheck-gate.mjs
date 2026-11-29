@@ -59,10 +59,156 @@ export class TypeScriptDiagnostic {
   }
 }
 
+/**
+ * Files the change under test touches (one repo-relative path per line, written by the
+ * workflow from `git diff --name-only <base> HEAD`). New errors in these files are the
+ * ones the author most likely caused, so they are named first.
+ */
+export class ChangedFiles {
+  constructor(paths = []) {
+    this.paths = new Set(paths);
+  }
+
+  static readFrom(path) {
+    if (!path || !existsSync(path)) return new ChangedFiles();
+    return new ChangedFiles(readFileSync(path, 'utf8').split('\n').map((line) => line.trim()).filter(Boolean));
+  }
+
+  has(file) {
+    return this.paths.has(file);
+  }
+}
+
+/**
+ * GitHub keeps only the first 10 error, 10 warning and 10 notice annotations per step
+ * (and about 50 per job, across the three graph steps), so each graph step spends at most
+ * `total` annotations and never more than 10 of one level.
+ */
+export class AnnotationBudget {
+  static PER_LEVEL = 10;
+
+  constructor(total) {
+    this.remaining = total;
+    this.used = { error: 0, warning: 0, notice: 0 };
+  }
+
+  /** Reserves the most severe level still free, or null when the step's budget is spent. */
+  take() {
+    if (this.remaining <= 0) return null;
+    for (const level of ['error', 'warning', 'notice']) {
+      if (this.used[level] < AnnotationBudget.PER_LEVEL) {
+        this.used[level]++;
+        this.remaining--;
+        return level;
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Packs a graph's new errors into a few list annotations, grouped by file, with errors in
+ * changed files first. GitHub cuts an annotation message at 4096 characters, so each part
+ * stays under MAX_MESSAGE; when the list will not fit the parts it may use, messages are
+ * shortened (down to just `L<line> <code>`) until every new error is named.
+ */
+export class NewErrorDigest {
+  static MAX_MESSAGE = 3900;
+  static HEADER_RESERVE = 300;
+  static MESSAGE_LENGTHS = [200, 120, 60, 0];
+
+  constructor(project, diagnostics, changedFiles = new ChangedFiles()) {
+    this.project = project;
+    this.changedFiles = changedFiles;
+    const changed = diagnostics.filter((d) => changedFiles.has(d.file));
+    this.changedCount = changed.length;
+    this.ordered = [...changed, ...diagnostics.filter((d) => !changedFiles.has(d.file))];
+  }
+
+  /** @returns {{ parts: string[], messageLength: number, unlisted: number }} */
+  parts(maxParts) {
+    let packed;
+    for (const messageLength of NewErrorDigest.MESSAGE_LENGTHS) {
+      packed = this.pack(messageLength);
+      if (packed.length <= maxParts) return { parts: this.withHeaders(packed, messageLength, 0), messageLength, unlisted: 0 };
+    }
+    const kept = packed.slice(0, maxParts);
+    const unlisted = this.ordered.length - kept.reduce((sum, part) => sum + part.count, 0);
+    kept[kept.length - 1].text += `\n... and ${unlisted} more new error(s) not listed here: see the step summary`;
+    return { parts: this.withHeaders(kept, 0, unlisted), messageLength: 0, unlisted };
+  }
+
+  groups() {
+    const groups = new Map();
+    for (const diagnostic of this.ordered) {
+      if (!groups.has(diagnostic.file)) groups.set(diagnostic.file, []);
+      groups.get(diagnostic.file).push(diagnostic);
+    }
+    return groups;
+  }
+
+  pack(messageLength) {
+    const limit = NewErrorDigest.MAX_MESSAGE - NewErrorDigest.HEADER_RESERVE;
+    const parts = [];
+    let current = { text: '', count: 0 };
+    const flush = () => {
+      if (current.count) parts.push(current);
+      current = { text: '', count: 0 };
+    };
+    for (const [file, diagnostics] of this.groups()) {
+      const label = `${file}${this.changedFiles.has(file) ? ' (changed in this diff)' : ''}`;
+      const entries = diagnostics.map((d) => this.entryFor(d, messageLength));
+      const separator = messageLength === 0 ? ', ' : '\n  ';
+      let block = `${label}:${messageLength === 0 ? ' ' : '\n  '}`;
+      let blockCount = 0;
+      for (const entry of entries) {
+        const piece = `${blockCount ? separator : ''}${entry}`;
+        if (current.text.length + block.length + piece.length + 1 > limit && (current.count || blockCount)) {
+          if (blockCount) {
+            current.text += `${current.text ? '\n' : ''}${block}`;
+            current.count += blockCount;
+          }
+          flush();
+          if (blockCount) block = `${label} (cont.):${messageLength === 0 ? ' ' : '\n  '}`;
+          blockCount = 0;
+        }
+        block += `${blockCount ? separator : ''}${entry}`;
+        blockCount++;
+      }
+      current.text += `${current.text ? '\n' : ''}${block}`;
+      current.count += blockCount;
+    }
+    flush();
+    return parts;
+  }
+
+  entryFor(diagnostic, messageLength) {
+    const head = `L${diagnostic.line} ${diagnostic.code}`;
+    if (messageLength === 0) return head;
+    const message = diagnostic.message.length > messageLength ? `${diagnostic.message.slice(0, messageLength - 1)}…` : diagnostic.message;
+    return `${head} ${message}`;
+  }
+
+  withHeaders(parts, messageLength, unlisted) {
+    const total = this.ordered.length;
+    return parts.map((part, index) => {
+      const lead = index === 0
+        ? `${total} new error(s) not in the baseline; ${this.changedCount} in files this diff changes (listed first)${messageLength ? '' : '; messages omitted to fit'}${unlisted ? `; ${unlisted} not listed` : ''}.\n`
+        : '';
+      return `${lead}${part.text}`;
+    });
+  }
+}
+
 export class GitHubAnnotationReporter {
-  constructor({ githubActions, summaryPath, commandWriter = (value) => process.stdout.write(value), summaryAppender = appendFileSync }) {
+  // 14 per graph step: three graph steps plus the job's own annotations stay under ~50 per job.
+  static STEP_BUDGET = 14;
+
+  constructor({ githubActions, summaryPath, changedFiles = new ChangedFiles(), stepBudget = GitHubAnnotationReporter.STEP_BUDGET, commandWriter = (value) => process.stdout.write(value), summaryAppender = appendFileSync }) {
     this.githubActions = githubActions;
     this.summaryPath = summaryPath;
+    this.changedFiles = changedFiles;
+    this.stepBudget = stepBudget;
     this.commandWriter = commandWriter;
     this.summaryAppender = summaryAppender;
   }
@@ -72,32 +218,37 @@ export class GitHubAnnotationReporter {
   }
 
   report(project, diagnostics, staleFingerprints) {
-    if (this.githubActions) {
-      // GitHub keeps only the first 10 error annotations per step, so one list of every
-      // new error goes first; per-line annotations follow for the diff view.
-      if (diagnostics.length > 0) this.commandWriter(`${this.listAnnotationFor(project, diagnostics)}\n`);
-      for (const diagnostic of diagnostics) this.commandWriter(`${this.annotationFor(diagnostic)}\n`);
+    const digest = new NewErrorDigest(project, diagnostics, this.changedFiles);
+    if (this.githubActions && diagnostics.length > 0) {
+      for (const command of this.commandsFor(digest)) this.commandWriter(`${command}\n`);
     }
-    if (this.summaryPath) this.summaryAppender(this.summaryPath, this.summaryFor(project, diagnostics, staleFingerprints));
+    if (this.summaryPath) this.summaryAppender(this.summaryPath, this.summaryFor(project, digest.ordered, staleFingerprints));
   }
 
-  annotationFor(diagnostic) {
+  /**
+   * List parts first (they name every new error), then per-line annotations on the most
+   * relevant errors with whatever budget is left, so the diff view marks them too.
+   */
+  commandsFor(digest) {
+    const budget = new AnnotationBudget(this.stepBudget);
+    const reservedForLines = Math.min(3, digest.ordered.length);
+    const { parts } = digest.parts(Math.max(1, this.stepBudget - reservedForLines));
+    const commands = parts.map((text, index) => {
+      const level = budget.take();
+      const title = `typecheck-gate ${digest.project}: ${digest.ordered.length} new error(s), part ${index + 1}/${parts.length}`;
+      return `::${level} title=${this.escapeProperty(title)}::${this.escapeData(text)}`;
+    });
+    for (const diagnostic of digest.ordered) {
+      const level = budget.take();
+      if (!level) break;
+      commands.push(this.annotationFor(diagnostic, level));
+    }
+    return commands;
+  }
+
+  annotationFor(diagnostic, level = 'error') {
     const title = `typecheck-gate new error ${diagnostic.code}`;
-    return `::error file=${this.escapeProperty(diagnostic.file)},line=${diagnostic.line},title=${this.escapeProperty(title)}::${this.escapeData(diagnostic.message)}`;
-  }
-
-  listAnnotationFor(project, diagnostics, maxLength = 60_000) {
-    const title = `typecheck-gate ${diagnostics.length} new error(s) in ${project}`;
-    let list = '';
-    let shown = 0;
-    for (const diagnostic of diagnostics) {
-      const line = `${diagnostic.file}:${diagnostic.line} ${diagnostic.code} ${diagnostic.message}\n`;
-      if (list.length + line.length > maxLength) break;
-      list += line;
-      shown++;
-    }
-    if (shown < diagnostics.length) list += `... and ${diagnostics.length - shown} more (see the step summary)\n`;
-    return `::error title=${this.escapeProperty(title)}::${this.escapeData(list.trimEnd())}`;
+    return `::${level} file=${this.escapeProperty(diagnostic.file)},line=${diagnostic.line},title=${this.escapeProperty(title)}::${this.escapeData(diagnostic.message)}`;
   }
 
   summaryFor(project, diagnostics, staleFingerprints) {
@@ -276,6 +427,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const reporter = new GitHubAnnotationReporter({
     githubActions: process.env.GITHUB_ACTIONS === 'true',
     summaryPath: process.env.GITHUB_STEP_SUMMARY,
+    changedFiles: ChangedFiles.readFrom(process.env.TYPECHECK_GATE_CHANGED_FILES),
   });
   const gate = new TypecheckBaselineGate({ ...options, reporter });
   process.exitCode = gate.run();

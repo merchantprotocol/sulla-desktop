@@ -68,11 +68,29 @@ jobs:
         with:
           node-version: 22.22.0
           cache: yarn
+      - name: Typecheck gate annotation tests
+        run: node --test .github/scripts/typecheck-gate.test.mjs
       - name: Install dependencies (no lifecycle scripts, no Electron download)
         id: dependencies
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      # Informational, not a gate: lists the files this change touches so the
+      # typecheck gate names new errors in them first (GitHub keeps only ~10
+      # annotations per level per step). PRs diff against the PR base; other
+      # events against main (empty on main itself). Pass/fail never depends on it.
+      - name: List files this change touches (orders typecheck annotations)
+        id: changed-files
+        if: env.WRITE_BASELINE == 'false'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          list="$RUNNER_TEMP/typecheck-changed-files.txt"
+          if [[ -n "$BASE_SHA" ]]; then git fetch --no-tags --depth=1 origin "$BASE_SHA"; else git fetch --no-tags --depth=1 origin main; fi
+          git diff --name-only FETCH_HEAD HEAD > "$list"
+          echo "TYPECHECK_GATE_CHANGED_FILES=$list" >> "$GITHUB_ENV"
+          echo "$(wc -l < "$list") changed file(s)"
       - name: Type-check agent runtime graph
         id: typecheck-agent
         if: env.WRITE_BASELINE == 'false'
