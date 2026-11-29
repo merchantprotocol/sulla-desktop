@@ -5,14 +5,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { computed, nextTick, ref } from 'vue';
 
 import ThreadStatusLine from '@pkg/pages/chat/components/composer/ThreadStatusLine.vue';
-import AgentLanes from '@pkg/pages/chat/components/sidedock/AgentLanes.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve([])), send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/chat/composables/useChatDecisions', () => ({ ChatDecisions: { useChatDecisions: () => ({ openCount: ref(0), show: vi.fn() }) } }));
 
-describe('the two agent status views', () => {
+describe('the agent status line', () => {
   it('uses last activity rather than launch time and follows the same snapshot update', async() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-16T23:00:00Z'));
@@ -20,28 +19,20 @@ describe('the two agent status views', () => {
     const client = { snapshot: ref({ version: 1, generatedAt: '', rows: [row] }), apply: vi.fn() };
     const controller = { messages: computed(() => []), isRunning: computed(() => false), heartbeat: ref({ intervalMinutes: null }) };
     const global = { provide: { [ChatControllerKey as symbol]: controller, [AGENT_STATE_CLIENT_KEY as symbol]: client, 'chat:activity-context': { tabId: 'timing-tab', backendThreadId: ref('timing-thread') } } };
-    const lanes = mount(AgentLanes, { global });
     const line = mount(ThreadStatusLine, { global });
     try {
       await line.find('.ta-line').trigger('click');
-      expect(lanes.find('.ln-time').text()).toBe('last active 38s ago');
       expect(line.find('.ta-when').text()).toBe('38s');
-      expect(lanes.find('.ln-sum').text()).toContain('No progress');
       expect(line.find('.ta-line').text()).toContain('No progress');
       client.snapshot.value = { version: 2, generatedAt: '', rows: [{ ...row, state: 'working', lastActivityAt: new Date().toISOString() }] };
       await nextTick();
-      expect(lanes.find('.ln-time').text()).toBe('last active 0s ago');
       expect(line.find('.ta-when').text()).toBe('0s');
-      expect(lanes.find('.ln-sum').text()).not.toContain('No progress');
-      expect(lanes.find('.ln-sum b').text()).toBe('Working');
       expect(line.find('.ta-line').text()).toContain('Working');
       client.snapshot.value = { version: 3, generatedAt: '', rows: [] };
       controller.heartbeat.value.intervalMinutes = 20 as any;
       await nextTick();
-      expect(lanes.find('.ln-sum b').text()).toBe('Waiting');
       expect(line.find('.ta-line').text()).toContain('Waiting');
-      expect(lanes.find('.ln-sum').text()).toContain('20');
       expect(line.find('.ta-line').text()).not.toContain('No progress');
-    } finally { lanes.unmount(); line.unmount(); vi.useRealTimers() }
+    } finally { line.unmount(); vi.useRealTimers() }
   });
 });

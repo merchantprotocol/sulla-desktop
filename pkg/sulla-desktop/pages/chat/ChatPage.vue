@@ -21,8 +21,7 @@
 <template>
   <div
     class="chat-root"
-    :class="{ 'artifact-open': !dockSide && hasArtifact && !artifactCollapsed, 'history-open': historyOpen, 'artifact-expanded': !dockSide && artifactExpanded, 'chat-files-open': !dockSide && chatFilesOpen, 'dock-side': dockSide }"
-    :style="{ '--side-ratio': String(sideRatio) }"
+    :class="{ 'history-open': historyOpen }"
   >
     <Canvas />
 
@@ -40,68 +39,51 @@
       />
 
       <main ref="mainRef" class="main">
-        <div class="chat-column" :class="{ 'chart-gutter': chartInGutter }">
-          <!--
-            Composer backdrop: bottom fade so transcript
-            content scrolling up doesn't fight the composer. Masked on the
-            right (left over from the removed Canvas glow; kept so the
-            bottom edge looks the same).
-          -->
-          <div class="composer-backdrop" aria-hidden="true" />
-          <ChatHeader v-model:reporting-level="reportingLevel" />
-          <SearchBar />
+        <!--
+          The chat column sits beside one large artifact pane (mockup revision 2).
+          The pane follows this chat's backend thread; a brand-new chat has none
+          yet, so it stays full width until its first reply creates the thread.
+          ChatArtifactPane provides the pane handle to the transcript inside its slot.
+        -->
+        <ChatArtifactPane
+          ref="paneRef"
+          :thread-id="paneThreadId"
+        >
+          <template #chat>
+            <div ref="chatColumnRef" class="chat-column" :class="{ 'chart-gutter': chartInGutter }">
+              <!--
+                Composer backdrop: bottom fade so transcript
+                content scrolling up doesn't fight the composer. Masked on the
+                right (left over from the removed Canvas glow; kept so the
+                bottom edge looks the same).
+              -->
+              <div class="composer-backdrop" aria-hidden="true" />
+              <ChatHeader v-model:reporting-level="reportingLevel" />
+              <SearchBar />
 
-          <EmptyState
-            v-if="!hasTranscript"
-            :suggestions="suggestions"
-            @pick="onSuggestion"
-          />
-          <Transcript v-else :reporting-level="reportingLevel">
-            <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
-            <template v-if="chartRoot" #aside>
-              <WorkerChart
-                :root="chartRoot"
-                :chat-column-width="chatColumnWidth"
-                :snippet-tick="snippetTick"
-                :action-blips="actionBlips"
-                :now="activityNow"
-                @open-agent="openChartAgent"
+              <EmptyState
+                v-if="!hasTranscript"
+                :suggestions="suggestions"
+                @pick="onSuggestion"
               />
-            </template>
-          </Transcript>
-          <Composer v-if="!props.supportSendBlocked" />
-        </div>
+              <Transcript v-else :reporting-level="reportingLevel">
+                <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
+                <template v-if="chartRoot" #aside>
+                  <WorkerChart
+                    :root="chartRoot"
+                    :chat-column-width="chatColumnWidth"
+                    :snippet-tick="snippetTick"
+                    :action-blips="actionBlips"
+                    :now="activityNow"
+                    @open-agent="openChartAgent"
+                  />
+                </template>
+              </Transcript>
+              <Composer v-if="!props.supportSendBlocked" />
+            </div>
+          </template>
+        </ChatArtifactPane>
       </main>
-
-      <template v-if="!dockSide">
-        <ArtifactSidebar
-          :collapsed="artifactCollapsed"
-          @toggle-collapse="artifactCollapsed = !artifactCollapsed"
-        />
-        <ChatFilesDrawer
-          :open="chatFilesOpen"
-          @close="setChatFilesOpen(false)"
-          @open-files="openFiles"
-        />
-      </template>
-      <SideDock
-        v-else
-        ref="sideDock"
-      >
-        <template #files>
-          <ChatFilesDrawer
-            :open="true"
-            @close="sideDock?.selectTab('sulla')"
-            @open-files="openFiles"
-          />
-        </template>
-        <template #artifacts>
-          <ArtifactSidebar
-            :collapsed="false"
-            @toggle-collapse="sideDock?.selectTab('sulla')"
-          />
-        </template>
-      </SideDock>
     </div>
     <QuickSwitcher
       v-if="switcherOpen"
@@ -124,7 +106,7 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
 
-import ArtifactSidebar   from './components/artifact/ArtifactSidebar.vue';
+import ChatArtifactPane   from './components/artifact/pane/ChatArtifactPane.vue';
 import Canvas             from './components/chrome/Canvas.vue';
 import ChatHeader         from './components/chrome/ChatHeader.vue';
 import DropOverlay        from './components/chrome/DropOverlay.vue';
@@ -138,17 +120,15 @@ import Composer          from './components/composer/Composer.vue';
 import WorkerChart       from './components/workerChart/WorkerChart.vue';
 import HistoryRail       from './components/history/HistoryRail.vue';
 import EmptyState        from './components/empty/EmptyState.vue';
-import ChatFilesDrawer from './components/files/ChatFilesDrawer.vue';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
-import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
 import { ChatDecisions } from './composables/useChatDecisions';
-import { DockPositions } from './composables/useDockPosition';
 import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
 import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
 
 import { restoreChatFromHistory } from './services/historyRestore';
+import { CHAT_PANE_LOCAL_ARTIFACTS_KEY, ChatPaneLocalArtifactBridge } from './services/pane/ChatPaneLocalArtifactBridge';
 
 import { AgentModelSelectorController } from '@pkg/pages/agent/AgentModelSelectorController';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
@@ -463,16 +443,6 @@ const onSupportPrompt = (event:Event) => {
 window.addEventListener('sulla:support-chat-prompt', onSupportPrompt);
 onBeforeUnmount(() => window.removeEventListener('sulla:support-chat-prompt', onSupportPrompt));
 
-// Side panels can be tucked away to a tab on the edge; the choice
-// sticks across tabs and restarts.
-const COLLAPSE_KEY = 'sulla.chat.collapsedPanels';
-function readCollapsed(): { subagents?: boolean; artifact?: boolean } {
-  try { return JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '{}') } catch { return {} }
-}
-const artifactCollapsed  = ref(!!readCollapsed().artifact);
-watch(artifactCollapsed, artifact => {
-  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify({ ...readCollapsed(), artifact })) } catch { /* storage full/unavailable */ }
-});
 const subAgentTarget = ref<SubAgentConversationTarget | null>(null);
 const subAgentParentThreadId = computed(() => adapter.backendThreadId);
 // The composer's activity line reads this thread's agents and reports its state to the tab strip.
@@ -518,8 +488,22 @@ onBeforeUnmount(() => {
   modelSelector.dispose();
 });
 
+// ─── Artifact pane ────────────────────────────────────────────────
+// The pane is keyed by the chat's backend thread. A brand-new chat has no backend
+// thread until its first send, so the pane stays hidden (chat full width) until then.
+const paneThreadId = computed(() => subAgentParentThreadId.value ?? '');
+const paneRef = ref<InstanceType<typeof ChatArtifactPane> | null>(null);
+// Workflow-run and patch views are local (unsaved) artifacts; they show in the pane too.
+const localArtifacts = new ChatPaneLocalArtifactBridge(
+  controller.artifacts,
+  () => paneThreadId.value,
+  event => paneRef.value?.show(event),
+);
+provide(CHAT_PANE_LOCAL_ARTIFACTS_KEY, localArtifacts);
+localArtifacts.start();
+onBeforeUnmount(() => localArtifacts.stop());
+
 // ─── Derived state ────────────────────────────────────────────────
-const hasArtifact      = computed(() => controller.artifacts.value.list.length > 0);
 // The persona's hasSentMessage lives in a per-tab localStorage scope that is
 // LRU-evicted after 20 tabs, so a conversation reopened from History (its
 // transcript hydrated from the thread store / DB) would otherwise be hidden
@@ -528,13 +512,6 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
   chatDecisionStore.decisions.value.some(record => record.kind === 'approval' && record.payload?.filesPublishRequestId &&
     ['pending', 'deferred'].includes(record.status) &&
     (record.conversationId === subAgentParentThreadId.value || record.relatedConversationIds?.includes(subAgentParentThreadId.value ?? '') === true)));
-const artifactExpanded = ref(false);
-
-function onArtifactExpand(ev: Event): void {
-  artifactExpanded.value = (ev as CustomEvent<{ expanded: boolean }>).detail.expanded;
-}
-// Reset when all artifacts close.
-watch(hasArtifact, v => { if (!v) artifactExpanded.value = false; });
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
 const activeThreadId = computed(() => controller.thread.value.id);
 // App-wide conversation history (Postgres-backed, shared across every
@@ -748,12 +725,14 @@ usePushToTalk({
 
 // Composer resize sync — keep Transcript padding in lockstep with composer height.
 const mainRef     = ref<HTMLElement | null>(null);
+const chatColumnRef = ref<HTMLElement | null>(null);
 const composerRef = ref<HTMLElement | null>(null);
 const chatColumnWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
 let mainWidthObserver: ResizeObserver | null = null;
 
+// The chat column, not the whole main area: beside the pane it is only ~30% wide.
 function updateChatColumnWidth(): void {
-  chatColumnWidth.value = mainRef.value?.clientWidth ?? window.innerWidth;
+  chatColumnWidth.value = chatColumnRef.value?.clientWidth || mainRef.value?.clientWidth || window.innerWidth;
 }
 // The chart sits in the transcript's right gutter from 900px up; below that it is
 // WorkerChart's 24px overlay rail and the messages keep the full width.
@@ -761,9 +740,10 @@ const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.va
 onMounted(() => {
   updateChatColumnWidth();
   window.addEventListener('resize', updateChatColumnWidth);
-  if (typeof ResizeObserver !== 'undefined' && mainRef.value) {
+  const measured = chatColumnRef.value ?? mainRef.value;
+  if (typeof ResizeObserver !== 'undefined' && measured) {
     mainWidthObserver = new ResizeObserver(updateChatColumnWidth);
-    mainWidthObserver.observe(mainRef.value);
+    mainWidthObserver.observe(measured);
   }
 });
 onBeforeUnmount(() => {
@@ -849,14 +829,7 @@ function onForkEvent(ev: Event): void {
 }
 
 const { createTab, tabs, updateTab } = useBrowserTabs();
-const chatFilesOpen = ref(false);
 
-// ─── Dock position: bottom of the chat, or the right-hand side column ───
-const { position: dockPosition, sideRatio } = DockPositions.use();
-const dockSide = computed(() => dockPosition.value === 'side');
-const sideDock = ref<InstanceType<typeof SideDock> | null>(null);
-// The right drawer (side dock) holds the agent lanes, results, decisions and files.
-// It never takes the message box: that stays at the bottom of the chat.
 // Find chat (⌘P): past chats, pins, and this chat's decisions and results.
 // The Electron menu item is display-only for its shortcut; ChatPage owns ⌘P
 // in chat tabs, while the menu click remains an explicit `sulla:find-chat` event.
@@ -886,14 +859,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('sulla:toggle-chat-history', onToggleChatHistory);
 });
 
-function setChatFilesOpen(open:boolean):void {
-  chatFilesOpen.value = open;
-  window.dispatchEvent(new CustomEvent('sulla:chat-files-state-changed', { detail: { open } }));
-}
-
+// The left rail's File Explorer button: the chat's files drawer is gone, so it opens
+// the Files tab (its own app destination). Only the visible chat answers.
 function onToggleChatFiles():void {
   if (props.isActive === false) return;
-  setChatFilesOpen(!chatFilesOpen.value);
+  openFiles();
 }
 
 function openFiles():void {
@@ -929,9 +899,6 @@ watch(
   },
   { immediate: true },
 );
-watch(() => props.isActive, (active) => {
-  if (active) window.dispatchEvent(new CustomEvent('sulla:chat-files-state-changed', { detail: { open: chatFilesOpen.value } }));
-});
 
 // A tab opened by /resume carries a one-time handoff: start on the shelved
 // note with the same persona, then mark the note resumed.
@@ -958,13 +925,11 @@ onMounted(() => {
   startShelfResume();
   window.addEventListener('chat:new-chat',          onNewChatEvent);
   window.addEventListener('chat:fork',              onForkEvent);
-  window.addEventListener('chat:artifact-expand',   onArtifactExpand);
   window.addEventListener('sulla:toggle-chat-files', onToggleChatFiles);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('chat:new-chat',          onNewChatEvent);
   window.removeEventListener('chat:fork',              onForkEvent);
-  window.removeEventListener('chat:artifact-expand',   onArtifactExpand);
   window.removeEventListener('sulla:toggle-chat-files', onToggleChatFiles);
 });
 </script>
@@ -1002,6 +967,7 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
   height: 100%;
   overflow: hidden;
 }
@@ -1050,46 +1016,12 @@ onBeforeUnmount(() => {
 }
 
 .chat-root.history-open   .main { left: 260px; }
-.chat-root.artifact-open  .main { right: 436px; }
-.chat-root.artifact-open.artifact-expanded .main { right: 70vw; }
-.chat-root.chat-files-open .main { right: 300px; }
-.chat-root.chat-files-open.artifact-open .main { right: 736px; }
-.chat-root.chat-files-open.artifact-open.artifact-expanded .main { right: calc(70vw + 300px); }
 
-/* Rails float over the left/right edges at fixed widths. */
+/* The history rail floats over the left edge at a fixed width. */
 .shell :deep(.history) {
   position: absolute;
   top: 0; bottom: 0; left: 0;
   width: 260px;
   z-index: 6;
-}
-/* The drawer sizes itself (420px + 8px margins = the 436px .main leaves free);
-   this only docks it to the right edge. */
-.shell :deep(.sd-artifact-panel) {
-  position: absolute;
-  top: 0; right: 0;
-  z-index: 6;
-}
-.chat-root.chat-files-open .shell :deep(.sd-artifact-panel) { right: 300px; }
-
-@media (max-width: 1200px) {
-}
-@media (max-width: 1000px) {
-  .shell :deep(.chat-files-drawer) { display: none; }
-  .chat-root.chat-files-open .main { right: 0; }
-  .chat-root.chat-files-open.artifact-open .main { right: 436px; }
-  .chat-root.chat-files-open.artifact-open.artifact-expanded .main { right: 70vw; }
-  .chat-root.chat-files-open .shell :deep(.artifact) { right: 0; }
-}
-
-/* ─── Side dock: the right drawer holds the tabs; the message box stays at the bottom ─── */
-/* Its width is a saved share of the chat area (dragged on its edge), kept between 340px and 70%. */
-.chat-root { --side-dock-w: clamp(340px, calc(var(--side-ratio, 0.32) * 100%), 70%); }
-.chat-root.dock-side .main { right: var(--side-dock-w, 440px); }
-.chat-root.dock-side .shell :deep(.sdk-embed .chat-files-drawer) {
-  position: static; display: flex; width: auto; height: 100%; border-left: 0; background: none; backdrop-filter: none;
-}
-.chat-root.dock-side .shell :deep(.sdk-embed .sd-artifact-panel) {
-  position: static; width: auto !important; height: 100%; margin: 0; border-radius: 0; box-shadow: none; background: none; backdrop-filter: none;
 }
 </style>

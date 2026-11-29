@@ -4,7 +4,6 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, provide, ref } from 'vue';
 
-import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import MessageRouter from '@pkg/pages/chat/components/transcript/MessageRouter.vue';
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import ToolQuestion from '@pkg/pages/chat/components/tool/ToolQuestion.vue';
@@ -93,39 +92,14 @@ function fixture(main = true, includeLegacy = false) {
       provide(ChatControllerKey, controller as unknown as ChatController);
       provide('chat:main-decision-transcript', ref(main));
       provide('chat:activity-context', { backendThreadId: thread });
-      return () => h('div', [
-        h(TranscriptHarness),
-        h(ForYouPanel),
-      ]);
+      return () => h('div', [h(TranscriptHarness)]);
     },
   }));
   mounted.add(wrapper);
-  return { controller, wrapper, transcript: wrapper.getComponent(TranscriptHarness), drawer: wrapper.getComponent(ForYouPanel) };
+  return { controller, wrapper, transcript: wrapper.getComponent(TranscriptHarness) };
 }
 
 describe('For You from the original transcript', () => {
-  it('shares the question selection and sends only one late answer when both surfaces submit', async() => {
-    // risk: sending two human messages to a parked agent
-    const { transcript, drawer, controller } = fixture();
-    await flushPromises();
-    const inline = transcript.getComponent(ToolQuestion);
-    const inDrawer = drawer.getComponent(ToolQuestion);
-    await inline.get('[role=radio]').trigger('click');
-    expect(inDrawer.get('[role=radio]').attributes('aria-checked')).toBe('true');
-    let release!: () => void;
-    beforeResolve = () => new Promise<void>(resolve => { release = resolve; });
-    const inlineClick = inline.get('button.qc-submit').trigger('click');
-    const drawerClick = inDrawer.get('button.qc-submit').trigger('click');
-    await Promise.all([inlineClick, drawerClick]);
-    expect(submissions()).toEqual([['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }] }]]);
-    release();
-    await flushPromises();
-    expect(inline.props('msg')).toMatchObject({ status: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }] });
-    expect(drawer.findComponent(ToolQuestion).exists()).toBe(false);
-    expect(controller.answerQuestion).not.toHaveBeenCalled();
-    expect(controller.send).not.toHaveBeenCalled();
-  });
-
   it.each(['Done', 'Preview is good'])('saves task %s and restores the original result after reload', async(reply) => {
     // risk: losing a recorded task acknowledgement or bypassing the durable route
     const { wrapper, transcript, controller } = fixture();
@@ -151,21 +125,18 @@ describe('For You from the original transcript', () => {
     expect(saved.props('msg')).toMatchObject({ id: 'original-task', status: 'answered', answers: [{ question: task.title, selected: [reply] }] });
     expect(saved.get('code').text()).toBe(task.questions![0].command);
     expect(saved.find('footer').exists()).toBe(false);
-    expect(reloaded.drawer.findComponent(ToolTask).exists()).toBe(false);
     expect(submissions()).toHaveLength(1);
   });
 
-  it.each(['approved', 'denied'] as const)('does not send opposing approval actions; restores %s outside the first drawer page', async(action) => {
+  it.each(['approved', 'denied'] as const)('sends one %s action and restores it outside the first inbox page', async(action) => {
     // risk: executing an approval twice or reopening a decided operation
-    const { wrapper, transcript, drawer, controller } = fixture();
+    const { wrapper, transcript, controller } = fixture();
     await flushPromises();
     const card = transcript.getComponent(ToolApproval);
     const index = action === 'approved' ? 0 : 1;
     let release!: () => void;
     beforeResolve = () => new Promise<void>(resolve => { release = resolve; });
-    const firstClick = card.findAll('button')[index].trigger('click');
-    const otherClick = drawer.get(`[data-decision-id="${ approval.id }"]`).findAll('.fy-actions button')[1 - index].trigger('click');
-    await Promise.all([firstClick, otherClick]);
+    await card.findAll('button')[index].trigger('click');
     expect(submissions()).toEqual([['decisions:resolve', { id: approval.id, conversationId: owner, action }]]);
     release();
     await flushPromises();
@@ -186,7 +157,7 @@ describe('For You from the original transcript', () => {
 
   it('shows a durable answer from another surface instead of a stale local choice, and restores it on interruption', async() => {
     // risk: showing an unsubmitted choice as the user's recorded answer
-    const { transcript, drawer } = fixture();
+    const { transcript } = fixture();
     await flushPromises();
     const card = transcript.getComponent(ToolQuestion);
     await card.get('[role=radio]').trigger('click');
@@ -201,13 +172,12 @@ describe('For You from the original transcript', () => {
     await flushPromises();
     expect(card.props('msg').status).toBe('pending');
     expect(card.findAll('[role=radio]').map(option => option.attributes('aria-checked'))).toEqual(['false', 'true']);
-    expect(drawer.getComponent(ToolQuestion).findAll('[role=radio]')[1].attributes('aria-checked')).toBe('true');
     expect(submissions()).toHaveLength(0);
   });
 
-  it('shows a failed save in both surfaces, then accepts a retry without changing the draft', async() => {
+  it('shows a failed save, then accepts a retry without changing the draft', async() => {
     // risk: silently dropping an answer or trapping it after a transient IPC failure
-    const { transcript, drawer } = fixture();
+    const { transcript } = fixture();
     await flushPromises();
     const card = transcript.getComponent(ToolQuestion);
     await card.get('[role=radio]').trigger('click');
@@ -215,10 +185,9 @@ describe('For You from the original transcript', () => {
     await card.get('.qc-submit').trigger('click');
     await flushPromises();
     expect(card.props('msg')).toMatchObject({ status: 'pending', resolutionError: 'Could not save' });
-    expect(drawer.get('[role=alert]').text()).toBe('Could not save');
     expect(card.get('[role=radio]').attributes('aria-checked')).toBe('true');
     beforeResolve = async() => {};
-    await drawer.getComponent(ToolQuestion).get('.qc-submit').trigger('click');
+    await card.get('.qc-submit').trigger('click');
     await flushPromises();
     expect(card.props('msg')).toMatchObject({ status: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }] });
     expect(submissions()).toHaveLength(2);
@@ -250,11 +219,11 @@ describe('For You from the original transcript', () => {
     expect(submissions()).toHaveLength(0);
   });
 
-  it('honors drawer dismissal inline without sending anything, including on reopen', async() => {
+  it('honors a dismissal from Decide inline without sending anything, including on reopen', async() => {
     // risk: reviving a dismissed request from stale transcript data
-    const { wrapper, transcript, drawer } = fixture();
+    const { wrapper, transcript } = fixture();
     await flushPromises();
-    await drawer.get(`[data-decision-id="${ task.id }"] .fy-dismiss`).trigger('click');
+    publish({ ...records.find(record => record.id === task.id)!, attention: 'dismissed' });
     await flushPromises();
     expect(transcript.getComponent(ToolTask).find('footer').exists()).toBe(false);
     wrapper.unmount();
@@ -278,7 +247,6 @@ describe('For You from the original transcript', () => {
     expect(linked.transcript.findComponent(ToolQuestion).exists()).toBe(false);
     expect(linked.transcript.findComponent(ToolTask).exists()).toBe(false);
     expect(linked.transcript.findComponent(ToolApproval).exists()).toBe(false);
-    expect(linked.drawer.findComponent(ToolQuestion).exists()).toBe(true);
     expect(submissions()).toHaveLength(0);
   });
 });

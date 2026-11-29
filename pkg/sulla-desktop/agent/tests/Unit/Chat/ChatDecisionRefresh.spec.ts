@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, ref } from 'vue';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTranscriptProjector';
-import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>(), refreshListeners: new Set<(event: unknown) => void>() }));
@@ -145,7 +144,7 @@ describe('ChatDecisions invalidation', () => {
     wrapper = mount(defineComponent({
       setup() {
         store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
-        return () => h(ForYouPanel);
+        return () => h('div');
       },
     }), { global: { provide: {
       [ChatControllerKey as symbol]: { thread: ref({ id: 'root-ui-thread' }), messages: ref([]) } as any,
@@ -165,8 +164,6 @@ describe('ChatDecisions invalidation', () => {
 
     expect(reads).toBe(2);
     expect(store!.decisions.value).toEqual([child]);
-    expect(wrapper!.find(`[data-decision-id="${child.id}"]`).exists()).toBe(true);
-    expect(wrapper!.text()).toContain('Approve the new migration?');
   });
 
   it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {

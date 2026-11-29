@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { openWorkspaceTab } from '@pkg/composables/useBrowserTabs';
+import { openWorkspaceTab, shouldPersistTabList, useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { ChatFileOpenAction } from '@pkg/pages/chat/components/files/ChatFileOpenAction';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -30,6 +30,20 @@ export class ChatPaneRendererServices {
     });
   }
 
+  /**
+   * "Open in tab" for a web page: a browser tab in this chat's own window, opened
+   * from the user's click. A tab-host renderer has no tab list of its own, so it
+   * asks the main process to open the page in the app instead.
+   */
+  private openUrlInTab(ipc: ChatPaneIpc, url: string): void {
+    if (typeof window === 'undefined' || !shouldPersistTabList(window.location.search)) {
+      ipc.send('open-url-in-app', url);
+      return;
+    }
+    const tab = useBrowserTabs().createTab(url, { mode: 'browser' });
+    window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+  }
+
   private storage(): Storage | null {
     try { return typeof window !== 'undefined' ? window.localStorage : null } catch { return null }
   }
@@ -44,8 +58,7 @@ export class ChatPaneRendererServices {
     });
     return {
       openFile: reference => files.open(reference),
-      // The app's own browser tab (works from both the main window and tab hosts).
-      openUrl:  url => ipc.send('open-url-in-app', url),
+      openUrl:  url => this.openUrlInTab(ipc, url),
     };
   }
 }
