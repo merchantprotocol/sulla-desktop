@@ -16,6 +16,8 @@ import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionH
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
+import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
+import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
 import { agentWaitProvider } from './AgentWaitServices';
 import { RunActivity } from './RunActivity';
@@ -1278,7 +1280,16 @@ export class BackendGraphWebSocketService {
     const subscriptionGeneration = this.decisionAnswerGeneration;
     import('./DecisionService').then(({ decisionService }) => {
       if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
+      const workflowResumer = new WorkflowDecisionResumer(new GraphRegistryWorkflowResumeThreads(), decisionService);
       this.unsubscribes.push(decisionService.subscribe(record => {
+        // An answered workflow question resumes its workflow directly, without a chat message.
+        // If the workflow is not loaded here, the answer stays queued and the mailbox wakes it.
+        if (workflowResumer.accepts(record)) {
+          void workflowResumer.handle(record)
+            .catch(() => false)
+            .then(owned => { if (!owned && record.answerDelivery === 'queued') this.retryDecisionAnswers() });
+          return;
+        }
         if (record.answerDelivery === 'queued') this.retryDecisionAnswers();
       }));
     });

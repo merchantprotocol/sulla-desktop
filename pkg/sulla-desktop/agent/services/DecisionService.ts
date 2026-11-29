@@ -23,6 +23,7 @@ import { RoutedQuestionAnswerRecovery } from './RoutedQuestionAnswerRecovery';
 import { DecisionChatCardComposer, type DecisionChatCard } from './DecisionChatCard';
 import { DecisionCardTargetResolver } from './DecisionCardTargetResolver';
 import { DecisionChatCardWriter } from './DecisionChatCardWriter';
+import { DecisionCardBackfill, type DecisionCardBackfillStore } from './DecisionCardBackfill';
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
@@ -57,6 +58,7 @@ export class DecisionService {
   private readonly parentFyiNotifier: DecisionParentFyiNotifier;
   private readonly cardTargets: DecisionCardTargetResolver;
   private readonly cardWriter: DecisionChatCardWriter;
+  private readonly cardBackfill: DecisionCardBackfill;
   private readonly cardComposer = new DecisionChatCardComposer();
   private readonly escalation: Pick<DecisionEscalationService, 'start' | 'reconcile' | 'answerAsAgent' | 'answerAsHuman' | 'authorize' | 'passFromResolveAs' | 'historyForAction'>;
 
@@ -74,6 +76,8 @@ export class DecisionService {
       parentFyiNotifier?: DecisionParentFyiNotifier;
       cardTargets?: DecisionCardTargetResolver;
       cardWriter?: DecisionChatCardWriter;
+      /** Where live decisions without a chat card are found and given one; defaults to the card outbox table. */
+      cardBackfillStore?: DecisionCardBackfillStore;
     } = {},
   ) {
     this.pendingDecisions = repositories.pendingDecisions ?? new PendingDecisionRepository(postgresClient);
@@ -84,7 +88,9 @@ export class DecisionService {
     this.askerWaiter = repositories.askerWaiter ?? new DecisionAskerWaiter();
     this.parentFyiNotifier = repositories.parentFyiNotifier ?? new DecisionParentFyiNotifier(undefined, this.authorityPolicy);
     this.cardTargets = repositories.cardTargets ?? new DecisionCardTargetResolver(this.pendingDecisions);
-    this.cardWriter = repositories.cardWriter ?? new DecisionChatCardWriter(new DecisionChatCardOutboxRepository(postgresClient), async() => getWebSocketClientService());
+    const outbox = new DecisionChatCardOutboxRepository(postgresClient);
+    this.cardWriter = repositories.cardWriter ?? new DecisionChatCardWriter(outbox, async() => getWebSocketClientService());
+    this.cardBackfill = new DecisionCardBackfill(repositories.cardBackfillStore ?? outbox, this.cardComposer, this.cardTargets);
     this.lateAnswerHandler = lateAnswerHandler ?? new LateDecisionAnswerHandler(
       this.pendingDecisions,
       { find: conversationId => this.pendingDecisions.findConversation(conversationId) },
@@ -140,6 +146,20 @@ export class DecisionService {
   /** Retry undelivered decision cards, optionally only those shown in one conversation. */
   async replayCards(conversationId?: string): Promise<string[]> {
     try { return await this.cardWriter.replay(conversationId) } catch { return [] }
+  }
+
+  /**
+   * Give every live decision without a chat card (one saved before the card
+   * outbox existed) its one card. Settled history is left alone; replay then
+   * delivers the new entries.
+   */
+  private async backfillCards(): Promise<void> {
+    try { await this.cardBackfill.run() } catch { /* The next sweep retries. */ }
+  }
+
+  /** The card a reused live question is missing, created now; undefined when it already has one. */
+  private async ensureCard(record: DecisionRecord): Promise<DecisionChatCard | undefined> {
+    try { return await this.cardBackfill.ensure(record) } catch { return undefined }
   }
 
   private questionWrites = Promise.resolve();
@@ -223,7 +243,9 @@ export class DecisionService {
       if (existing) {
         const parked = options.parkAsker !== false && existing.attention !== 'answered' && await this.askerWaiter.parkQuestionAsker(asker, existing.id);
         const startEscalation = existing.kind === 'question' && existing.route?.authority === 'any' && existing.route.chain[existing.route.holderIndex]?.kind === 'agent';
-        return { record: existing, reused: true, startEscalation, ...(parked ? { parked: true } : {}) };
+        // A question saved before the card outbox may have no chat card; reusing it must still show it in chat.
+        const card = await this.ensureCard(existing);
+        return { record: existing, reused: true, startEscalation, ...(card ? { card } : {}), ...(parked ? { parked: true } : {}) };
       }
       const relatedConversationIds = await this.pendingDecisions.ancestry(input.conversationId);
       if (signal?.aborted) throw new Error('Request cancelled');
@@ -299,7 +321,7 @@ export class DecisionService {
     if (!conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
     await this.reconcileExpired();
     await this.pendingDecisions.preserveAncestry(conversationId);
-    // Opening a conversation retries any of its decision cards that have not reached it yet.
+    // reconcileExpired above gave live decisions their missing cards; retry any card that has not reached this conversation yet.
     await this.replayCards(conversationId);
     return this.reconcileVisibleApprovals(await this.pendingDecisions.listForConversation(conversationId, before));
   }
@@ -351,7 +373,8 @@ export class DecisionService {
     for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, Date.now())) this.changed(record);
     await new RoutedQuestionAnswerRecovery(this.pendingDecisions, this.lateAnswerHandler, record => this.changed(record)).reconcile();
     await this.escalation.reconcile();
-    // Startup and every sweep retry undelivered decision cards.
+    // Startup and every sweep give live decisions their missing cards, then retry undelivered cards.
+    await this.backfillCards();
     await this.replayCards();
   }
 

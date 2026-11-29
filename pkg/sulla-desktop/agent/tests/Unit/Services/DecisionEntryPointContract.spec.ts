@@ -55,6 +55,8 @@ import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/to
 import { FilesRequestPublishWorker } from '../../../tools/files/request_publish';
 import { PublishApprovalRouter } from '../../../tools/files/PublishApprovalRouter';
 import { WorkflowHumanInputRequester } from '../../../workflow/WorkflowHumanInputRequester';
+import { WorkflowDecisionResumer } from '../../../workflow/WorkflowDecisionResumer';
+import type { DecisionCardBackfillStore } from '../../../services/DecisionCardBackfill';
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
 
 import type { DecisionChatCard } from '../../../services/DecisionChatCard';
@@ -77,6 +79,7 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'agent/app/Repositories/HumanDecisionRepository.ts', scope: 'HumanDecisionRepository.insert', signal: 'insert', why: 'Only DecisionService calls it; writes row + card outbox in one statement.' },
   { file: 'agent/services/DecisionChatCard.ts', scope: 'DecisionChatCardComposer.compose', signal: 'card:tool_question', why: 'The one card builder used by DecisionService.' },
   { file: 'agent/services/DecisionChatCard.ts', scope: 'DecisionChatCardComposer.compose', signal: 'card:tool_approval', why: 'The one card builder used by DecisionService.' },
+  { file: 'agent/repositories/DecisionChatCardOutboxRepository.ts', scope: 'DecisionChatCardOutboxRepository.addMissing', signal: 'insert', why: 'DecisionCardBackfill: the one card of a LIVE decision saved before the outbox existed; ON CONFLICT DO NOTHING.' },
   // Producers: each hands its request to DecisionService and returns a receipt.
   { file: 'agent/tools/meta/ask_user_question.ts', scope: 'AskUserQuestionWorker._validatedCall', signal: 'create:requestQuestion', why: 'ask_user_question (graph, CLI, tab, hidden sub-agent, task:true).' },
   { file: 'main/MCPServerHost.ts', scope: 'MCPServerHost.buildMcpServer', signal: 'create:requestQuestion', why: 'mcp__sulla-native__ask_user_question.' },
@@ -297,6 +300,24 @@ class DecisionStore {
     recordFailedAttempt: async() => undefined,
   };
 
+  /** Mirrors the outbox repository's LIVE predicate and ON CONFLICT DO NOTHING insert. */
+  readonly backfillStore: DecisionCardBackfillStore = {
+    liveWithoutCard: async(now: number) => [...this.rows.values()].filter(row => !this.cards.has(row.id) && this.isLive(row, now)),
+    addMissing:      async(card: DecisionChatCard, now: number) => {
+      const row = this.rows.get(card.decisionId);
+      if (!row || this.cards.has(card.decisionId) || !this.isLive(row, now)) return false;
+      this.cards.set(card.decisionId, { ...structuredClone(card), delivered: false });
+      return true;
+    },
+  };
+
+  private isLive(row: DecisionRecord, now: number): boolean {
+    if (['answered', 'approved', 'denied'].includes(row.status) || ['dismissed', 'answered'].includes(row.attention ?? '')) return false;
+    return row.kind === 'question'
+      ? row.attention === 'active' || ['pending', 'deferred'].includes(row.status)
+      : ['pending', 'deferred'].includes(row.status) && row.expiresAt > now;
+  }
+
   readonly sent: { channel: string; message: any }[] = [];
   busUp = true;
   readonly writer = new DecisionChatCardWriter(this.outbox, async() => ({
@@ -313,6 +334,7 @@ class DecisionStore {
     askerWaiter:       { parkQuestionAsker: async() => false },
     routeResolver:     { resolve: async() => [] } as any,
     cardWriter:        this.writer,
+    cardBackfillStore: this.backfillStore,
   });
 
   private transition(id: string, next: DecisionRecord): boolean {
@@ -519,6 +541,43 @@ describe('decision entry-point contract — (b) one row and one card per decisio
     expect(store.sent.filter(send => send.message.data.toolQuestion?.questionId === id)).toHaveLength(1);
   });
 
+  it('gives a live decision saved before the card outbox exactly one card; settled history gets none', async() => {
+    // risk: data accuracy — on an upgraded install a live Decide row whose old card send failed must still reach chat, once.
+    const base = { channel: 'sulla-desktop', title: 'Legacy', createdAt: 1, questions: plain } as const;
+    const legacy: DecisionRecord[] = [
+      { ...base, id: 'legacy-live', kind: 'question', conversationId: 'root-chat', status: 'pending', attention: 'active', expiresAt: 2 },
+      { ...base, id: 'legacy-answered', kind: 'question', conversationId: 'root-chat', status: 'answered', attention: 'answered', expiresAt: 2 },
+      { ...base, id: 'legacy-dismissed', kind: 'question', conversationId: 'root-chat', status: 'pending', attention: 'dismissed', expiresAt: 2 },
+      { ...base, id: 'legacy-approval-expired', kind: 'approval', conversationId: 'root-chat', status: 'pending', attention: 'active', expiresAt: 2 },
+    ] as DecisionRecord[];
+    for (const record of legacy) store.rows.set(record.id, record);
+    (store.pending as any).expireOpenDecisions = vi.fn(async() => []);
+
+    await store.service.reconcileExpired();
+    await store.service.reconcileExpired();
+    await store.flush();
+
+    expect([...store.cards.keys()]).toEqual(['legacy-live']);
+    expect(store.cards.get('legacy-live')).toMatchObject({ threadId: 'root-chat', kind: 'tool_question', delivered: true });
+    expect(store.sent.filter(send => send.message.data.toolQuestion?.questionId === 'legacy-live')).toHaveLength(1);
+    expect(store.sent.filter(send => send.message.data.toolQuestion?.questionId !== 'legacy-live')).toHaveLength(0);
+  });
+
+  it('shows a reused open question that was saved without a chat card', async() => {
+    // risk: data accuracy — reusing a live question must not hand the asker a receipt for a card the human never sees.
+    const legacy = { id: 'legacy-open', kind: 'question', conversationId: 'root-chat', channel: 'sulla-desktop', title: 'Legacy', createdAt: 1, expiresAt: 2,
+      status: 'pending', attention: 'active', questions: plain } as DecisionRecord;
+    store.rows.set(legacy.id, legacy);
+    store.pending.findOpenQuestion = vi.fn(async() => legacy) as any;
+
+    const { record, reused } = await store.service.requestQuestion({ conversationId: 'root-chat', channel: 'sulla-desktop', title: 'Legacy', questions: plain });
+    await store.flush();
+
+    expect({ id: record.id, reused }).toEqual({ id: 'legacy-open', reused: true });
+    expect(store.insertCalls).toEqual([]);
+    expect(store.sent.filter(send => send.message.data.toolQuestion?.questionId === 'legacy-open')).toHaveLength(1);
+  });
+
   it('carries an open-text workflow answer back to the workflow by its decision id', async() => {
     // risk: data accuracy — the workflow resumes from its own decision's saved answer, not from unrelated chat text.
     const requester = new WorkflowHumanInputRequester();
@@ -529,6 +588,39 @@ describe('decision entry-point contract — (b) one row and one card per decisio
     await store.service.resolve({ id, conversationId: 'workflow-chat', action: 'answered', answers: [{ question: 'Which staging URL?', selected: ['https://staging.example.test'] }] }, { kind: 'human' });
 
     await expect(requester.answer(id)).resolves.toBe('https://staging.example.test');
+  });
+});
+
+describe('decision entry-point contract — (c) answering a workflow decision resumes its workflow once', () => {
+  it('resumes the paused workflow once whether the human answers in chat or on Decide', async() => {
+    // risk: data accuracy — chat and Decide settle the same record; the workflow must resume once, with no second resume on a duplicate.
+    const store = new DecisionStore();
+    live.service = store.service;
+    let waitingOn: string | undefined;
+    let resumes = 0;
+    const thread = {
+      waitsOn: (executionId: string, decisionId: string) => executionId === 'exec-1' && decisionId === waitingOn,
+      resume:  (executionId: string, decisionId: string) => { if (executionId !== 'exec-1' || decisionId !== waitingOn) return false; resumes++; waitingOn = undefined; return true },
+    };
+    const resumer = new WorkflowDecisionResumer({ find: id => id === 'workflow-chat' ? thread : undefined }, store.service);
+    const handled: Promise<boolean>[] = [];
+    store.service.subscribe(record => { if (resumer.accepts(record)) handled.push(resumer.handle(record)) });
+
+    const id = await new WorkflowHumanInputRequester().ask({
+      conversationId: 'workflow-chat', channel: 'sulla-desktop', reason: 'needs-user-input', nodeId: 'n1', nodeLabel: 'Research', prompt: 'Which region?', executionId: 'exec-1',
+    });
+    waitingOn = id;
+    const question = store.rows.get(id)!.questions![0].question;
+    const answer = { id, conversationId: 'workflow-chat', action: 'answered' as const, answers: [{ question, selected: ['EU'] }] };
+
+    const fromChat = await store.service.resolve(answer, { kind: 'human' });
+    const fromDecide = await store.service.resolve(answer, { kind: 'human' });
+    await Promise.all(handled);
+
+    expect(fromChat.settled).toBe(true);
+    expect(fromDecide.settled).toBe(false);
+    expect(resumes).toBe(1);
+    live.service = undefined;
   });
 });
 
