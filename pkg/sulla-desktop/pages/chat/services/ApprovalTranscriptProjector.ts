@@ -97,6 +97,29 @@ export class ApprovalTranscriptProjector {
       } satisfies ToolQuestionMessage];
     });
 
-    return [...messages, ...fileCards, ...descendantCards];
+    return this.inTimeline(messages, [...fileCards, ...descendantCards]);
+  }
+
+  /**
+   * Places each rebuilt card where it happened in the conversation (by createdAt)
+   * instead of appending it after the latest message. Existing messages keep
+   * their order; a card goes before the first message created after it, and
+   * cards with equal times keep their relative order.
+   */
+  private inTimeline(messages: readonly Message[], cards: readonly Message[]): Message[] {
+    if (!cards.length) return [...messages];
+    const pending = [...cards].sort((a, b) => a.createdAt - b.createdAt);
+    const timeline: Message[] = [];
+    let next = 0;
+
+    for (const message of messages) {
+      while (next < pending.length && Number.isFinite(message.createdAt) && pending[next].createdAt < message.createdAt) {
+        timeline.push(pending[next++]);
+      }
+      timeline.push(message);
+    }
+    while (next < pending.length) timeline.push(pending[next++]);
+
+    return timeline;
   }
 }
