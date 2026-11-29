@@ -31,22 +31,25 @@ function createPolicy(now: () => number = () => 1_000): {
   session: FakeSession;
   guest: FakeWebContents;
   openUrl: ReturnType<typeof vi.fn>;
+  logger: { warn: ReturnType<typeof vi.fn> };
 } {
   const app = new EventEmitter();
   const session = new FakeSession();
   const openUrl = vi.fn();
+  const logger = { warn: vi.fn() };
   const policy = new InlineHtmlPreviewSessionPolicy(
     session as never,
     app as never,
     openUrl,
     url => url.protocol === 'sulla-files-preview:' && url.hostname === 'valid-token',
     'sulla-inline-html-preview',
+    logger,
     now,
   );
   policy.install();
   const guest = new FakeWebContents(session);
   app.emit('web-contents-created', {}, guest);
-  return { app, session, guest, openUrl };
+  return { app, session, guest, openUrl, logger };
 }
 
 async function request(session: FakeSession, url: string): Promise<{ cancel: boolean }> {
@@ -234,6 +237,98 @@ describe('InlineHtmlPreviewSessionPolicy', () => {
     });
 
     expect(prevented).toHaveBeenCalledOnce();
+  });
+
+  // risk: renderer isolation — Electron 40 passes allowpopups:false even when popups are disabled; a safe preview guest must still attach.
+  it('allows Electron 40 false-like popup values with safe preferences and a preview data URL', () => {
+    for (const allowpopups of [false, undefined, 'false']) {
+      const { guest, logger } = createPolicy();
+      const prevented = vi.fn();
+      const preferences = {
+        partition: 'sulla-inline-html-preview',
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+        disableDialogs: true,
+        disablePopups: true,
+        nodeIntegrationInSubFrames: false,
+        nodeIntegrationInWorker: false,
+        allowRunningInsecureContent: false,
+        webviewTag: false,
+        devTools: false,
+        preload: '',
+      };
+      const params: Record<string, unknown> = {
+        partition: 'sulla-inline-html-preview',
+        src: 'data:text/html,<p>preview</p>',
+        allowpopups,
+        preload: '',
+      };
+
+      guest.emit('will-attach-webview', { preventDefault: prevented }, preferences, params);
+
+      expect(prevented).not.toHaveBeenCalled();
+      expect(preferences).toMatchObject({ partition: 'sulla-inline-html-preview', sandbox: true, contextIsolation: true });
+      expect(preferences.preload).toBeUndefined();
+      expect(params.allowpopups).toBeUndefined();
+      expect(params.partition).toBe('sulla-inline-html-preview');
+      expect(logger.warn).not.toHaveBeenCalled();
+    }
+  });
+
+  // risk: popup escape — a genuinely enabled allowpopups attribute is rejected even with otherwise safe preferences.
+  it('rejects allowpopups:true', () => {
+    const { guest } = createPolicy();
+    const prevented = vi.fn();
+
+    guest.emit('will-attach-webview', { preventDefault: prevented }, {
+      nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, disableDialogs: true, disablePopups: true,
+    }, {
+      partition: 'sulla-inline-html-preview',
+      src: 'data:text/html,<p>preview</p>',
+      allowpopups: true,
+    });
+
+    expect(prevented).toHaveBeenCalledOnce();
+  });
+
+  // risk: popup escape — disablePopups:false cannot create a guest whose window.open capability is enabled.
+  it('rejects preferences that explicitly leave popups enabled', () => {
+    const { guest } = createPolicy();
+    const prevented = vi.fn();
+
+    guest.emit('will-attach-webview', { preventDefault: prevented }, {
+      nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, disableDialogs: true, disablePopups: false,
+    }, {
+      partition: 'sulla-inline-html-preview',
+      src: 'data:text/html,<p>preview</p>',
+      allowpopups: false,
+    });
+
+    expect(prevented).toHaveBeenCalledOnce();
+  });
+
+  // risk: sensitive log disclosure — attachment diagnostics identify failed checks without recording source URLs or preview content.
+  it('logs one source-free line with all failed checks when rejecting a preview guest', () => {
+    const { guest, logger } = createPolicy();
+    const prevented = vi.fn();
+    const src = 'data:text/html,<p>private-preview-content</p>';
+
+    guest.emit('will-attach-webview', { preventDefault: prevented }, {
+      nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, disableDialogs: true, disablePopups: true,
+    }, {
+      partition: 'persist:default',
+      src,
+      allowpopups: true,
+    });
+
+    expect(prevented).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    const line = logger.warn.mock.calls[0][0] as string;
+    expect(line).toContain('failed checks=["partition","allowpopups"]');
+    expect(line).not.toContain(src);
+    expect(line).not.toContain('private-preview-content');
   });
 
   // risk: chat availability — even pages that call alert(), confirm(), or prompt() must never open modal dialogs over the chat.

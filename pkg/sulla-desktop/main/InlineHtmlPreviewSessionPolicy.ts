@@ -7,6 +7,10 @@ import { createHash } from 'node:crypto';
 
 import type { App, Event as ElectronEvent, Session, WebContents, WebPreferences } from 'electron';
 
+interface InlineHtmlPreviewSessionPolicyLogger {
+  warn(message: string): void;
+}
+
 const WEB_PREFERENCES = {
   nodeIntegration: false,
   contextIsolation: true,
@@ -38,6 +42,7 @@ export class InlineHtmlPreviewSessionPolicy {
     private readonly openUrlInApp: (url: string) => void,
     private readonly isAllowedCapabilityOrigin: (url: URL) => boolean,
     private readonly partition: string,
+    private readonly logger: InlineHtmlPreviewSessionPolicyLogger,
     private readonly now: () => number = () => Date.now(),
   ) {
     this.blockedNetworks.addSubnet('0.0.0.0', 8, 'ipv4');
@@ -97,23 +102,27 @@ export class InlineHtmlPreviewSessionPolicy {
     // existing policy.
     if (!isPreviewGuest) return;
 
-    const hasPopups = Object.prototype.hasOwnProperty.call(params, 'allowpopups');
-    const isUnsafe = preferences.nodeIntegration === true
-      || preferences.contextIsolation === false
-      || preferences.sandbox === false
-      || preferences.webSecurity === false
-      || preferences.disableDialogs === false
-      || preferences.nodeIntegrationInSubFrames === true
-      || preferences.nodeIntegrationInWorker === true
-      || preferences.allowRunningInsecureContent === true
-      || preferences.webviewTag === true
-      || preferences.devTools === true
-      || Boolean(preferences.preload || params.preload)
-      || hasPopups
-      || !this.isAllowedInitialSource(source);
+    const allowPopups = (params as Record<string, unknown>).allowpopups;
+    const disablePopups = (preferences as WebPreferences & { disablePopups?: boolean }).disablePopups;
+    const failedChecks: string[] = [];
+    if (requestedPartition !== this.partition) failedChecks.push('partition');
+    if (preferences.nodeIntegration === true) failedChecks.push('nodeIntegration');
+    if (preferences.contextIsolation === false) failedChecks.push('contextIsolation');
+    if (preferences.sandbox === false) failedChecks.push('sandbox');
+    if (preferences.webSecurity === false) failedChecks.push('webSecurity');
+    if (preferences.disableDialogs === false) failedChecks.push('disableDialogs');
+    if (preferences.nodeIntegrationInSubFrames === true) failedChecks.push('nodeIntegrationInSubFrames');
+    if (preferences.nodeIntegrationInWorker === true) failedChecks.push('nodeIntegrationInWorker');
+    if (preferences.allowRunningInsecureContent === true) failedChecks.push('allowRunningInsecureContent');
+    if (preferences.webviewTag === true) failedChecks.push('webviewTag');
+    if (preferences.devTools === true) failedChecks.push('devTools');
+    if (Boolean(preferences.preload || params.preload)) failedChecks.push('preload');
+    if (allowPopups === true || allowPopups === 'true' || allowPopups === '' || disablePopups === false) failedChecks.push('allowpopups');
+    if (!this.isAllowedInitialSource(source)) failedChecks.push('source');
 
-    if (requestedPartition !== this.partition || isUnsafe) {
+    if (failedChecks.length > 0) {
       event.preventDefault();
+      this.logger.warn(`[InlineHtmlPreview] rejected webview attachment; failed checks=${JSON.stringify(failedChecks)}`);
     }
 
     // Do not rely on renderer-supplied attributes even when rejecting this
