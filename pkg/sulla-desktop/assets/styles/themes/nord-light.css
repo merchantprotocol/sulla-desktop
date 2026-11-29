@@ -979,7 +979,6 @@ html.theme-nord-light.has-primary-color-override [class*="mode-toggle"] button.a
   --surface-2: var(--bg-surface-alt);
   --surface-3: var(--bg-surface-hover);
   --text: var(--text-primary);
-  --border: var(--border-default);
   --border-muted: var(--border-subtle);
   --info: var(--status-info);
   --success: var(--status-success);

@@ -394,7 +394,7 @@ const icons = {
 .document-preview{box-sizing:border-box;min-height:420px;max-height:calc(100vh - 190px);overflow:auto;background:var(--bg-surface)}
 .detail-grid.editor-details-grid{grid-template-columns:minmax(0,1fr)}
 .document-state{display:grid;min-height:420px;place-items:center;padding:24px;color:var(--text-muted);text-align:center}
-.document-state.preview-error{color:var(--status-error,var(--status-error))}
+.document-state.preview-error{color:var(--status-error)}
 .document-markdown{box-sizing:border-box;max-width:960px;margin:0 auto;padding:28px 36px;color:var(--text-primary);font:14px/1.7 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;overflow-wrap:anywhere}
 .document-markdown :deep(h1),.document-markdown :deep(h2),.document-markdown :deep(h3){font-family:var(--font-display);line-height:1.25}
 .document-markdown :deep(a){color:var(--accent-primary-hover)}

@@ -98,16 +98,16 @@
 .marquee { position:fixed; z-index:900; pointer-events:none; border:1px solid var(--accent); background:var(--accent-soft); }
 .drag-count { position:fixed; z-index:1200; display:grid; place-items:center; min-width:24px; height:24px; padding:0 7px; border-radius:999px; background:var(--accent); color:var(--text-on-accent); box-shadow:var(--shadow-sm); font-weight:700; pointer-events:none; }
 .quick-look { position:fixed; z-index:1400; inset:0; display:grid; grid-template-columns:minmax(44px,1fr) minmax(320px,900px) minmax(44px,1fr); place-items:center; padding:48px; background:var(--bg-overlay); backdrop-filter:blur(18px); font:13px var(--sans); color:var(--text-on-accent); }
-.quick-look-close { position:absolute; top:18px; right:18px; width:36px; height:36px; display:grid; place-items:center; border:1px solid var(--border-default); border-radius:999px; background:var(--bg-surface); color:var(--text-primary); }
+.quick-look-close { position:absolute; top:18px; right:18px; width:36px; height:36px; display:grid; place-items:center; border:0; border-radius:999px; background:rgba(255,255,255,.14); color:#fff; }
 .quick-look-close :deep(svg) { width:20px; height:20px; }
-.quick-look-card { grid-column:2; width:100%; max-height:calc(100vh - 96px); display:flex; flex-direction:column; overflow:hidden; border:1px solid var(--border-default); border-radius:14px; background:var(--bg-surface); color:var(--text-primary); box-shadow:var(--elev-float); }
-.quick-look-card img, .quick-look-card video, .quick-look-card iframe { width:100%; min-height:280px; max-height:calc(100vh - 180px); object-fit:contain; border:0; background:var(--bg-page); }
+.quick-look-card { grid-column:2; width:100%; max-height:calc(100vh - 96px); display:flex; flex-direction:column; overflow:hidden; border:1px solid rgba(255,255,255,.18); border-radius:14px; background:#101722; box-shadow:0 30px 100px rgba(0,0,0,.5); }
+.quick-look-card img, .quick-look-card video, .quick-look-card iframe { width:100%; min-height:280px; max-height:calc(100vh - 180px); object-fit:contain; border:0; background:#0a1018; }
 .quick-look-card audio { width:calc(100% - 48px); margin:80px 24px; }
-.quick-look-card footer { display:flex; justify-content:space-between; gap:20px; padding:13px 16px; color:var(--text-secondary); }
-.quick-look-card footer b { color:var(--text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.quick-look-fallback { min-height:340px; display:grid; place-items:center; align-content:center; gap:18px; color:var(--text-muted); }
+.quick-look-card footer { display:flex; justify-content:space-between; gap:20px; padding:13px 16px; color:var(--bg-surface); }
+.quick-look-card footer b { color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.quick-look-fallback { min-height:340px; display:grid; place-items:center; align-content:center; gap:18px; color:var(--bg-surface-alt); }
 .quick-look-fallback .fi { width:84px; height:84px; }
-.quick-look-nav { width:44px; height:64px; border:1px solid var(--border-default); border-radius:10px; background:var(--bg-surface); color:var(--text-primary); font-size:38px; }
+.quick-look-nav { width:44px; height:64px; border:0; border-radius:10px; background:rgba(255,255,255,.1); color:#fff; font-size:38px; }
 .quick-look-nav:disabled { opacity:.2; }
 .quick-look-nav.previous { grid-column:1; justify-self:end; margin-right:18px; }
 .quick-look-nav.next { grid-column:3; justify-self:start; margin-left:18px; }
@@ -172,7 +172,9 @@
 .nav .foot b { display: block; font-size: 12px; }
 .nav .foot small { display: block; color: var(--dim); font-size: 11px; }
 .avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent-primary)); color: var(--text-on-accent); font-size: 11px; font-weight: 700; display: grid; place-items: center; flex: none; object-fit: cover; }
-.avatar.m, .avatar.d, .avatar.p { background: linear-gradient(135deg, var(--accent-primary), var(--accent-primary-hover)); }
+.avatar.m { background: var(--status-warning); }
+.avatar.d { background: var(--accent-primary); }
+.avatar.p { background: var(--status-success); }
 .avatar.a { background: linear-gradient(135deg, var(--text-primary), var(--accent-primary)); }
 .avatar.sm { width: 20px; height: 20px; font-size: 9px; }
 

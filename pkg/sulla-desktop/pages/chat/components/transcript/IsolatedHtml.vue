@@ -39,10 +39,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
+import { ShortCellMarker } from './ShortCellMarker';
 
 const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
+const shortCellMarker = new ShortCellMarker();
 let shadow: ShadowRoot | null = null;
 let themeObserver: MutationObserver | null = null;
 // Last markup written to the shadow root. Rewriting innerHTML tears down
@@ -81,7 +83,13 @@ const BASE_STYLES = `
   a { color: var(--text-link); }
   pre, code { font-family: var(--font-mono); }
   img, svg, video { max-width: 100%; height: auto; }
-  table { border-collapse: collapse; }
+  ol { list-style-type: decimal; padding-inline-start: 1.5em; }
+  ul { list-style-type: disc; padding-inline-start: 1.5em; }
+  li { display: list-item; }
+  table { max-width: 100%; border-collapse: collapse; table-layout: auto; }
+  :is(th, td) { min-width: 0; vertical-align: top; word-break: normal; overflow-wrap: break-word; }
+  .short-value-cell { white-space: nowrap; }
+  :is(th[align="right"], td[align="right"]) { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
 `;
 
 // Collected once per session — adopting the main document's sheets
@@ -162,7 +170,6 @@ function render(html: string): void {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   });
-  const themeClass = activeThemeClass();
   const markup = safe;
 
   if (markup === lastMarkup) {
@@ -171,6 +178,7 @@ function render(html: string): void {
   }
   lastMarkup = markup;
   shadow.innerHTML = markup;
+  shortCellMarker.mark(shadow);
   syncTheme();
 }
 

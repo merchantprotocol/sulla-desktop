@@ -149,7 +149,7 @@ function cancelTitle(): void {
 .ch-title {
   /* Fit the title and its padding, then shrink to the available space. */
   box-sizing: border-box; flex: 0 1 auto; min-width: 0; height: auto; margin: 0; padding: 0 6px; text-align: left;
-  --chat-title-chip-bg: var(--bg-surface);
+  --chat-title-chip-bg: var(--bg-surface-alt);
   --chat-title-chip-text: var(--text-primary);
   background: var(--chat-title-chip-bg);
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;

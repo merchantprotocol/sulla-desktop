@@ -22,7 +22,7 @@
   --mk-ac: var(--accent-primary, var(--accent));
   --mk-on-ac: var(--text-on-accent);
   --mk-warn: var(--status-warning);
-  --mk-warn-f: var(--bg-warning);
+  --mk-warn-f: var(--status-warning);
   --mk-ok: var(--status-success);
   --mk-bad: var(--status-error);
   --mk-sh1: var(--elev-rest);
@@ -150,7 +150,7 @@
 .worker-chart__marker[data-state="waiting"], .worker-chart__marker[data-state="idle"] { opacity: .45; }
 .worker-chart__marker[data-state="blocked"] {
   background: var(--mk-warn-f);
-  color: var(--mk-warn);
+  color: var(--text-on-accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--mk-warn-f) 26%, transparent);
 }
 .worker-chart__marker[data-state="failed"] { background: var(--mk-bad); color: var(--mk-on-ac); box-shadow: none; }

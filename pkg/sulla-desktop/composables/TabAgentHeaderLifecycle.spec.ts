@@ -10,6 +10,7 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { WindowTabStripState, windowTabStripKey } from './WindowTabStripState';
 import { useBrowserTabs } from './useBrowserTabs';
 
+import { ThemeStore, useTheme } from '@pkg/composables/useTheme';
 import AgentHeader from '@pkg/pages/agent/AgentHeader.vue';
 import TabStripTab from '@pkg/pages/agent/TabStripTab.vue';
 
@@ -18,8 +19,15 @@ const ipc = vi.hoisted(() => ({
   invoke: vi.fn(() => Promise.resolve([])),
   events: undefined as EventEmitter | undefined,
 }));
+const themeSettings = vi.hoisted(() => ({
+  get: vi.fn(async() => null),
+  set: vi.fn(async() => undefined),
+}));
 
 vi.mock('@pkg/agent', () => ({ getExtensionService: () => ({ getHeaderMenuItems: () => [] }) }));
+vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: themeSettings }));
+vi.mock('@pkg/composables/usePrimaryColor', () => ({ setPrimaryColorMode: vi.fn(), startPrimaryColor: vi.fn() }));
+vi.mock('@pkg/composables/useTypography', () => ({ startTypography: vi.fn() }));
 vi.mock('@pkg/utils/ipcRenderer', async() => {
   const { EventEmitter } = await import('node:events');
   const events = new EventEmitter();
@@ -38,7 +46,7 @@ vi.mock('@pkg/utils/ipcRenderer', async() => {
 
 const store = useBrowserTabs();
 
-async function mountShell(count = 1, toggleTheme: () => void = () => {}) {
+async function mountShell(count = 1, toggleTheme: () => void = () => {}, bindRealTheme = false) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes:  [{ path: '/Browser/:id', component: { render: () => null } }],
@@ -53,10 +61,11 @@ async function mountShell(count = 1, toggleTheme: () => void = () => {}) {
       provide(windowTabStripKey, state);
       state.connect();
       onUnmounted(() => state.dispose());
+      const theme = bindRealTheme ? useTheme() : null;
       return () => Array.from({ length: count }, (_, header) => h(AgentHeader, {
         key:         `${ header }:${ generation.value }`,
-        isDark:      true,
-        toggleTheme,
+        isDark:      theme?.isDark.value ?? true,
+        toggleTheme: theme?.toggleTheme ?? toggleTheme,
       }));
     },
   });
@@ -131,6 +140,24 @@ describe('window tab state with real AgentHeaders', () => {
     await nextTick();
 
     expect(toggleTheme).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies a real useTheme change when the shell-header button is clicked', async() => {
+    // risk: broken app wiring — clicking the shell header must change the active root theme, not only call a prop.
+    const themeStore = ThemeStore.shared();
+    themeStore.setTheme('default-light');
+    const { root } = await mountShell(1, () => {}, true);
+    await Promise.resolve();
+    await nextTick();
+    const button = root.querySelector<HTMLButtonElement>('[aria-label="Switch to dark mode"]');
+
+    expect(themeStore.currentTheme.value).toBe('default-light');
+    button?.click();
+    await nextTick();
+
+    expect(themeStore.currentTheme.value).toBe('default-dark');
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(root.querySelector('[aria-label="Switch to light mode"]')).not.toBeNull();
   });
 
   it('does not assign a group when a tab changes page mode', async() => {
