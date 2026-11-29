@@ -10,46 +10,24 @@
   --mk-std: cubic-bezier(.22, 1, .36, 1);
   --mk-enter: cubic-bezier(.16, 1, .3, 1);
   --mk-exit: cubic-bezier(.7, 0, .84, 0);
-  --mk-bg: #fff;
-  --mk-cd: #fff;
-  --mk-soft: #f3f6f9;
-  --mk-sf: #f1f2f6;
-  --mk-line: #dfe6ee;
-  --mk-line2: #c9d4df;
-  --mk-text: #1c2630;
-  --mk-text2: #55626f;
-  --mk-text3: #8593a1;
-  --mk-ac: var(--accent-primary, var(--accent, #2b7694));
-  --mk-on-ac: #fff;
-  --mk-warn: #a8660a;
-  --mk-warn-f: #f0a020;
-  --mk-ok: #237a47;
-  --mk-bad: #c2372f;
-  --mk-sh1: 0 1px 2px rgba(20, 26, 44, .08), 0 4px 12px rgba(20, 26, 44, .06);
-  --mk-sh2: 0 1px 2px rgba(20, 26, 44, .07), 0 14px 34px rgba(20, 26, 44, .12);
-  --mk-sh3: 0 20px 48px rgba(20, 26, 44, .14), 0 3px 10px rgba(20, 26, 44, .06);
-}
-html.dark .worker-chart,
-html.dark .worker-chart__surface--overlay,
-html.dark .worker-chart__popover {
-  --mk-bg: #15181c;
-  --mk-cd: #1c1f26;
-  --mk-soft: #1d2126;
-  --mk-sf: #282c35;
-  --mk-line: #262b31;
-  --mk-line2: #363d45;
-  --mk-text: #e8ecf0;
-  --mk-text2: #a3adb8;
-  --mk-text3: #737e8a;
-  --mk-ac: color-mix(in oklab, var(--accent-primary, var(--accent, #2b7694)) 62%, #fff);
-  --mk-on-ac: #0d1114;
-  --mk-warn: #ffc566;
-  --mk-warn-f: #ffb43a;
-  --mk-ok: #5cc98a;
-  --mk-bad: #f2665c;
-  --mk-sh1: 0 1px 2px rgba(0,0,0,.5), inset 0 0 0 1px rgba(255,255,255,.06);
-  --mk-sh2: 0 14px 34px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.07);
-  --mk-sh3: 0 20px 48px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.08);
+  --mk-bg: var(--bg-page);
+  --mk-cd: var(--bg-surface);
+  --mk-soft: var(--bg-surface-alt);
+  --mk-sf: var(--bg-surface-hover);
+  --mk-line: var(--border-subtle);
+  --mk-line2: var(--border-default);
+  --mk-text: var(--text-primary);
+  --mk-text2: var(--text-secondary);
+  --mk-text3: var(--text-muted);
+  --mk-ac: var(--accent-primary, var(--accent));
+  --mk-on-ac: var(--text-on-accent);
+  --mk-warn: var(--status-warning);
+  --mk-warn-f: var(--bg-warning);
+  --mk-ok: var(--status-success);
+  --mk-bad: var(--status-error);
+  --mk-sh1: var(--elev-rest);
+  --mk-sh2: var(--elev-raised);
+  --mk-sh3: var(--elev-float);
 }
 .worker-chart {
   position: absolute;
@@ -172,10 +150,10 @@ html.dark .worker-chart__popover {
 .worker-chart__marker[data-state="waiting"], .worker-chart__marker[data-state="idle"] { opacity: .45; }
 .worker-chart__marker[data-state="blocked"] {
   background: var(--mk-warn-f);
-  color: #3a2500;
+  color: var(--mk-warn);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--mk-warn-f) 26%, transparent);
 }
-.worker-chart__marker[data-state="failed"] { background: var(--mk-bad); color: #fff; box-shadow: none; }
+.worker-chart__marker[data-state="failed"] { background: var(--mk-bad); color: var(--mk-on-ac); box-shadow: none; }
 .worker-chart__marker[data-state="done"] { background: none; box-shadow: inset 0 0 0 1px var(--mk-line2); color: var(--mk-text3); opacity: .6; }
 .worker-chart__ring {
   position: absolute;

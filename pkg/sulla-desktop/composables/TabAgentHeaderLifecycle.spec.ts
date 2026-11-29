@@ -38,7 +38,7 @@ vi.mock('@pkg/utils/ipcRenderer', async() => {
 
 const store = useBrowserTabs();
 
-async function mountShell(count = 1) {
+async function mountShell(count = 1, toggleTheme: () => void = () => {}) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes:  [{ path: '/Browser/:id', component: { render: () => null } }],
@@ -56,7 +56,7 @@ async function mountShell(count = 1) {
       return () => Array.from({ length: count }, (_, header) => h(AgentHeader, {
         key:         `${ header }:${ generation.value }`,
         isDark:      true,
-        toggleTheme: () => {},
+        toggleTheme,
       }));
     },
   });
@@ -116,6 +116,21 @@ describe('window tab state with real AgentHeaders', () => {
     ipc.events!.emit('internal-tab-view:chat-running', {}, chat.id, false);
     await nextTick();
     expect(replacement?.tab).toMatchObject({ working: false, activity: 'you' });
+  });
+
+  it('invokes the mode change from the accessible native button click', async() => {
+    // risk: accessibility — AXPress must produce the same click action as a pointer activation.
+    const toggleTheme = vi.fn();
+    const { root } = await mountShell(1, toggleTheme);
+    const button = root.querySelector<HTMLButtonElement>('[aria-label="Switch to light mode"]');
+
+    expect(button?.tagName).toBe('BUTTON');
+    expect(button?.type).toBe('button');
+    expect(button?.getAttribute('aria-pressed')).toBe('true');
+    button?.click();
+    await nextTick();
+
+    expect(toggleTheme).toHaveBeenCalledTimes(1);
   });
 
   it('does not assign a group when a tab changes page mode', async() => {

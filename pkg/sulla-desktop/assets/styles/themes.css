@@ -29,15 +29,14 @@
 @import "./themes/studio-light.css";
 @import "./focus-cue.css";
 
-/* Global accent aliases — themes can override, but these ensure --accent-dim,
-   --accent-border, and --accent-hover always resolve to something sensible. */
+/* The requested title outline is white in light themes; dark themes use their
+   active surface so the pill stays distinct without a light halo. */
 :root {
-  --accent-dim: rgba(80, 150, 179, 0.12);
-  --accent-border: rgba(80, 150, 179, 0.45);
-  --accent-hover: rgba(80, 150, 179, 0.08);
+  --chat-title-pill-border: #fff;
 }
 
-/* Dark themes use their page surface for shared content panels. */
+/* Dark themes use their active surface for the title outline and shared panels. */
 html.dark {
+  --chat-title-pill-border: var(--bg-surface);
   --bg-content: var(--bg-page);
 }

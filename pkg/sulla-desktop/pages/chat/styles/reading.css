@@ -194,7 +194,7 @@
   place-items: center;
   border-radius: 50%;
   color: var(--text-on-accent);
-  background: linear-gradient(135deg, #a8c0dc, var(--accent));
+  background: linear-gradient(135deg, var(--accent-hover), var(--accent));
   box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 35%, transparent);
   font: 700 11px var(--font-display);
   letter-spacing: 0;
@@ -475,7 +475,7 @@
   place-items: center;
   border-radius: 50%;
   color: var(--text-on-accent);
-  background: linear-gradient(135deg, #8aa6c8, var(--accent));
+  background: linear-gradient(135deg, var(--accent-hover), var(--accent));
   font: 700 11px var(--font-display);
 }
 .subagent .head::before {

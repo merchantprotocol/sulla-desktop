@@ -44,6 +44,7 @@ const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
 let shadow: ShadowRoot | null = null;
+let themeObserver: MutationObserver | null = null;
 // Last markup written to the shadow root. Rewriting innerHTML tears down
 // every node, which wipes interactive state (checked tabs, open details,
 // hover) — so skip the write when nothing visible would change.
@@ -125,6 +126,31 @@ function activeThemeClass(): string {
     .find(c => c.startsWith('theme-')) ?? '';
 }
 
+function syncTheme(): void {
+  const themeClass = activeThemeClass();
+  let wrapper = shadow?.querySelector<HTMLElement>(':scope > .isolated-theme-scope');
+
+  if (hostEl.value) hostEl.value.style.colorScheme = themeClass.includes('light') ? 'light' : 'dark';
+  if (!shadow) return;
+
+  if (themeClass && !wrapper) {
+    wrapper = document.createElement('div');
+    wrapper.classList.add('isolated-theme-scope');
+    while (shadow.firstChild) wrapper.appendChild(shadow.firstChild);
+    shadow.appendChild(wrapper);
+  } else if (!themeClass && wrapper) {
+    while (wrapper.firstChild) shadow.insertBefore(wrapper.firstChild, wrapper);
+    wrapper.remove();
+    return;
+  }
+  if (!wrapper) return;
+
+  Array.from(wrapper.classList)
+    .filter(name => name.startsWith('theme-'))
+    .forEach(name => wrapper.classList.remove(name));
+  if (themeClass) wrapper.classList.add(themeClass);
+}
+
 function render(html: string): void {
   if (!shadow) return;
   const safe = DOMPurify.sanitize(html, {
@@ -137,18 +163,15 @@ function render(html: string): void {
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   });
   const themeClass = activeThemeClass();
-  const isLight = themeClass.includes('light');
+  const markup = safe;
 
-  // Mirror color-scheme so browser built-ins (scrollbars, inputs) match the active theme.
-  if (hostEl.value) hostEl.value.style.colorScheme = isLight ? 'light' : 'dark';
-
-  const markup = themeClass
-    ? `<div class="${ themeClass }">${ safe }</div>`
-    : safe;
-
-  if (markup === lastMarkup) return;
+  if (markup === lastMarkup) {
+    syncTheme();
+    return;
+  }
   lastMarkup = markup;
   shadow.innerHTML = markup;
+  syncTheme();
 }
 
 onMounted(() => {
@@ -158,11 +181,15 @@ onMounted(() => {
   // is shared by reference, so N bubbles = 1 copy in memory.
   shadow.adoptedStyleSheets = [...collectDocumentSheets(), getBaseSheet()];
   render(props.html);
+  themeObserver = new MutationObserver(syncTheme);
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 });
 
 watch(() => props.html, (v) => render(v));
 
 onBeforeUnmount(() => {
+  themeObserver?.disconnect();
+  themeObserver = null;
   shadow = null;
 });
 </script>

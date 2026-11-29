@@ -1004,7 +1004,7 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 @container composer-wrap (max-width: 680px) {
   .composer-halo { left: -10px; right: -10px; }
 }
-.composer-halo--stalled { --glow-c: var(--status-warning, #f0a020); }
+.composer-halo--stalled { --glow-c: var(--status-warning); }
 .composer-capsule.glow-on .composer-halo--breathing {
   opacity: var(--glow-o);
   transition-duration: 1600ms;
@@ -1017,7 +1017,7 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
   opacity: 1; transform: scale(1.03, 1.2); transition-duration: 200ms; transition-timing-function: var(--glow-ease-in);
 }
 .composer-capsule.glow-stalled .composer-halo:not(.composer-halo--breathing) { opacity: 0; }
-.composer-capsule.glow-stalled .composer-halo--breathing { --glow-c: var(--status-warning, #f0a020); --glow-o: .55; }
+.composer-capsule.glow-stalled .composer-halo--breathing { --glow-c: var(--status-warning); --glow-o: .55; }
 .composer-capsule.glow-stalled .composer-halo--stalled { opacity: .55; transition-duration: 1600ms; }
 .composer-capsule.glow-settle .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) { opacity: 1; transform: scale(1.03, 1.2); transition-duration: 320ms; }
 .composer-capsule.document-hidden .composer-halo { visibility: hidden; transition: none; animation-play-state: paused; }
@@ -1028,9 +1028,9 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 .composer {
   position: relative; z-index: 1; display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0;
   min-height: 64px; height: auto; padding: 0 10px; border: 0; border-radius: 32px; background: var(--bg-surface);
-  box-shadow: 0 1px 2px rgba(20,26,44,.07), 0 14px 34px rgba(20,26,44,.12); transition: box-shadow .18s ease;
+  box-shadow: var(--elev-raised); transition: box-shadow .18s ease;
 }
-:global(.dark) .composer { box-shadow: 0 14px 34px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.07); }
+:global(.dark) .composer { box-shadow: var(--elev-raised), inset 0 0 0 1px var(--border-default); }
 .composer.recording .glyph, .glyph { display: none; }
 .composer-tools { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; width: auto; min-width: 0; min-height: 0; padding: 0; border: 0; }
 .hidden-file-input { display: none; }
