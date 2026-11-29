@@ -475,6 +475,28 @@ it('keeps long Claude Markdown text_delta segments around tool_use in Standard a
     .toEqual(['interim', 'final']);
 });
 
+// risk: data accuracy — text left open by Stop/abort must not be presented as the final answer in Brief.
+it('keeps a stopped reply segment visible in Standard and Detailed but out of Brief', async() => {
+  const fixture = new TranscriptFixture();
+  const partial = 'Half of an answer before the user pressed Stop';
+  const abort = Object.assign(new Error('Chat operation aborted'), { name: 'AbortError' });
+  await expect(fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken(partial);
+      throw abort;
+    },
+  })).rejects.toBe(abort);
+
+  fixture.expectVisibleReplies([partial]);
+  const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
+  expect(segments.every(message => (message as any)._completed)).toBe(true);
+  expect(segments.map(message => message.replyDisposition)).toEqual(['interim']);
+  const briefReplies = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla');
+  expect(briefReplies).toEqual([]);
+});
+
 // risk: data accuracy — native Claude thinking longer than the per-record bound must remain complete in Detailed.
 it('keeps the full native Claude thinking stream in Detailed when it spans multiple records', async() => {
   const fixture = new TranscriptFixture();

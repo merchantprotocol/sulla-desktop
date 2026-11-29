@@ -2021,9 +2021,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // when its last segment was already closed at a message/tool boundary.
         // MessageDispatcher applies intent only to the last same-ID bubble and
         // propagates model attribution/completion across every segment.
+        // Only a successful terminal response is the final answer; text left
+        // open by a Stop or provider failure stays visible as interim.
         if ((reply && streamingWsSent) || streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment, replyDisposition: 'final', reportedModel, agentReporting,
+            replyStreamId, replySegment, replyDisposition: reply ? 'final' : 'interim', reportedModel, agentReporting,
           });
           streamingOpen = false;
         }
