@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { randomUUID } from 'node:crypto';
-
 import { ChatPaneShowService } from '../../services/ChatPaneShowService';
 import { BaseTool, type ToolResponse } from '../base';
 
@@ -32,13 +30,14 @@ export class ShowInPaneWorker extends BaseTool {
     } else if (executionThreadId && executionThreadId !== threadId) {
       result = { status: 'rejected', reason: 'thread-mismatch', message: 'chat/show_in_pane was refused for an execution identity bound to a different thread.' };
     } else {
-      result = await this.service.show({ callerThreadId: threadId, url: input?.url, artifactId: input?.artifactId, title: input?.title, toolCallId: randomUUID() });
+      result = await this.service.show({ callerThreadId: threadId, url: input?.url, artifactId: input?.artifactId, title: input?.title, toolCallId: this.stableToolCallId() });
     }
     return { successBoolean: result.status !== 'rejected', responseString: JSON.stringify(this.summary(result)) };
   }
 
   private summary(result: ChatPaneShowResult): Record<string, unknown> {
     if (result.status === 'rejected') return { shown: false, status: 'rejected', reason: result.reason, message: result.message };
+    if (result.status === 'not_recorded') return { shown: false, status: result.status, reason: result.reason, message: result.message };
     if (result.status === 'recorded_not_visible') {
       return { shown: false, status: result.status, message: 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.' };
     }

@@ -91,6 +91,7 @@ export class ChatPaneReferenceFactory {
     if (!value || typeof value !== 'object') return null;
     const item = value as Record<string, unknown>;
     const title = this.title(item.title);
+    const urlTitle = this.urlTitle(item.title);
     if (item.kind === 'file') {
       const fileId = this.id(item.fileId);
       if (!fileId || typeof item.path !== 'string' || typeof item.name !== 'string') return null;
@@ -104,7 +105,7 @@ export class ChatPaneReferenceFactory {
     if (item.kind === 'url') {
       const url = this.url(item.url);
       if (!url) return null;
-      return { kind: 'url', url, ...(title ? { title } : {}) };
+      return { kind: 'url', url, ...(urlTitle ? { title: urlTitle } : {}) };
     }
     return null;
   }
@@ -118,9 +119,10 @@ export class ChatPaneReferenceFactory {
       return null;
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    parsed.username = '';
-    parsed.password = '';
-    return parsed.href;
+    // Chips are stored in the ordinary transcript, so they keep only origin + path:
+    // no user name, password, query string or fragment, any of which can carry a
+    // token. A chip therefore reopens the page without its query.
+    return `${ parsed.origin }${ parsed.pathname }`;
   }
 
   private label(item: ChatPaneItem): string {
@@ -134,6 +136,19 @@ export class ChatPaneReferenceFactory {
 
   private title(value: unknown): string | undefined {
     return typeof value === 'string' && value.trim() ? this.clip(value.trim()) : undefined;
+  }
+
+  /**
+   * A web page title is agent input that becomes the chip label. Anything that
+   * looks like a URL or a query (`?`, `=`, `@`, `#`) is dropped, so a token
+   * pasted as the title never reaches the transcript; the label then falls
+   * back to host + path.
+   */
+  private urlTitle(value: unknown): string | undefined {
+    const title = this.title(value);
+    if (!title) return undefined;
+    if (/[?=@#]/.test(title) || /:\/\//.test(title) || /^www\./i.test(title) || /[\w-]+\.[a-z]{2,}\//i.test(title)) return undefined;
+    return title;
   }
 
   private clip(value: string): string {

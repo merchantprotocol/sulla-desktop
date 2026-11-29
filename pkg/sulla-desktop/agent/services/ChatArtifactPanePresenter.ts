@@ -8,7 +8,8 @@ import type { ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
 
 /** Where ChatArtifactService presents an artifact it would previously focus in the sidebar. */
 export interface ChatArtifactPanePresenter {
-  present(threadId: string, artifact: ChatArtifactRecord): Promise<ChatPaneShowResult>;
+  /** `toolCallId` is the agent tool call that asked for the show, so its chip is idempotent per call. */
+  present(threadId: string, artifact: ChatArtifactRecord, toolCallId?: string): Promise<ChatPaneShowResult>;
 }
 
 /**
@@ -19,11 +20,12 @@ export interface ChatArtifactPanePresenter {
 export class ChatArtifactPaneRouterPresenter implements ChatArtifactPanePresenter {
   constructor(private readonly router: () => Promise<ChatPaneShowPort> = ChatArtifactPaneRouterPresenter.sharedRouter) {}
 
-  async present(threadId: string, artifact: ChatArtifactRecord): Promise<ChatPaneShowResult> {
+  async present(threadId: string, artifact: ChatArtifactRecord, toolCallId?: string): Promise<ChatPaneShowResult> {
     const router = await this.router();
     return router.show({
       callerThreadId: threadId,
       scope:          'own-thread',
+      ...(toolCallId ? { toolCallId } : {}),
       item:           { kind: 'artifact', artifactId: artifact.id, title: artifact.name.slice(0, 200) },
     });
   }

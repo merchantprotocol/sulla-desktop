@@ -201,13 +201,15 @@ export class FilesOpenWorker extends FilesTool {
     const result = await budget.run('showing the file in the chat pane', () => router.show({
       callerThreadId: threadId,
       scope:          'ancestry',
-      toolCallId:     randomUUID(),
+      toolCallId:     this.stableToolCallId(),
       item:           { kind: 'file', fileId, path: resolvedPath, name },
     }));
     if (result.status === 'rejected') throw new Error(result.message);
-    const reason = result.status === 'recorded_not_visible'
-      ? 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.'
-      : undefined;
+    const reason = result.status === 'not_recorded'
+      ? result.message
+      : result.status === 'recorded_not_visible'
+        ? 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.'
+        : undefined;
     return {
       successBoolean: true,
       responseString: JSON.stringify({ opened: result.status === 'shown', placement: 'pane', status: result.status, fileId, path: resolvedPath, name, ...(reason ? { reason } : {}) }),

@@ -230,7 +230,7 @@ async function resolveOrCreateHeader(db: Queryable, threadId: string, title: str
 }
 
 /** Recompute message_count / preview / last_active_at for one header. */
-async function refreshHeader(db: Queryable, headerId: string): Promise<void> {
+export async function refreshHeader(db: Queryable, headerId: string): Promise<void> {
   await db.query(`
     UPDATE conversation_history h
     SET message_count = s.n,

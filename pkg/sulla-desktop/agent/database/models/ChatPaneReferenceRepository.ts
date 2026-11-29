@@ -5,7 +5,7 @@
 
 import type { ChatPaneReferenceRecord } from '@pkg/shared/chatPaneReference';
 
-import type { Queryable } from './ConversationThreadStore';
+import { refreshHeader, type Queryable } from './ConversationThreadStore';
 
 export interface ChatPaneReferenceTransactions {
   transaction<T>(work: (db: Queryable) => Promise<T>): Promise<T>;
@@ -42,7 +42,9 @@ const APPEND_SQL = `
  * the renderer's own thread save uses (`<ui thread id>:<message id>`, the UI
  * message verbatim), so a later renderer save of the same chip updates this row
  * instead of duplicating it, and the next load hydrates it as a transcript
- * message. Writes are idempotent per (thread, tool call).
+ * message. Writes are idempotent per (thread, tool call), and the history
+ * header's message_count / last_active_at are refreshed in the same transaction
+ * with the thread store's own rules (a system chip never becomes the preview).
  */
 export class ChatPaneReferenceRepository implements ChatPaneReferenceStore {
   constructor(private readonly db: ChatPaneReferenceTransactions) {}
@@ -56,7 +58,10 @@ export class ChatPaneReferenceRepository implements ChatPaneReferenceStore {
       // Same per-thread lock as the renderer's thread save, so positions never collide.
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('conv-thread:' || $1))`, [uiThreadId]);
       const inserted = await client.query(APPEND_SQL, [`${ uiThreadId }:${ record.id }`, headerId, JSON.stringify(record), record.createdAt]);
-      return (inserted.rowCount ?? 0) > 0 ? 'appended' : 'exists';
+      if ((inserted.rowCount ?? 0) === 0) return 'exists';
+      // Keep the history header (count, last activity) in step, exactly as a renderer save would.
+      await refreshHeader(client, headerId);
+      return 'appended';
     });
   }
 }

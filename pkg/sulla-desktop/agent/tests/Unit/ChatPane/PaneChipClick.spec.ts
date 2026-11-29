@@ -18,6 +18,7 @@ import MessageRouter from '@pkg/pages/chat/components/transcript/MessageRouter.v
 import { ChatPaneController } from '@pkg/pages/chat/services/pane/ChatPaneController';
 import { CHAT_PANE_CONTROLLER_KEY, type ChatPaneHandle } from '@pkg/pages/chat/services/pane/ChatPaneInjection';
 import { ChatPaneStateStore } from '@pkg/pages/chat/services/pane/ChatPaneStateStore';
+import { ChatPaneReferenceIntake } from '@pkg/pages/chat/services/ChatPaneReferenceIntake';
 import { ChatPaneReferenceFactory } from '@pkg/shared/chatPaneReference';
 import type { ChatPaneShowEvent } from '@pkg/shared/chatPane';
 
@@ -122,5 +123,28 @@ describe('transcript routing keeps inline file cards unchanged', () => {
     expect(inline.find('.pane-ref-button').exists()).toBe(false);
     expect(pane.find('.pane-ref-button').exists()).toBe(true);
     expect(pane.find('[data-test="inline-card"]').exists()).toBe(false);
+  });
+});
+
+describe('a chip never renders a URL token', () => {
+  it('a pushed chip whose URL and title carry a token renders and saves without it (text, title, aria)', () => {
+    // risk: secrets — the chip label is on screen and in the saved transcript; a query/fragment token must not reach either.
+    const SECRET = 'SECRET-TOKEN-9184';
+    const saved: unknown[] = [];
+    const intake = new ChatPaneReferenceIntake({ backendThreadId: () => 'thread-root', has: () => false, appendAndPersist: message => { saved.push(message) } });
+    const message = intake.accept({
+      id: 'pane-ref:thread-root:call-9', kind: 'pane_reference', createdAt: 1, threadId: 'thread-root', toolCallId: 'call-9', status: 'shown',
+      label: `access_token=${ SECRET }`,
+      item: { kind: 'url', url: `https://example.com/share/doc?token=${ SECRET }#k=${ SECRET }`, title: `https://example.com/share/doc?token=${ SECRET }` },
+    });
+
+    expect(message).not.toBeNull();
+    const wrapper = mount(MessageRouter, { props: { msg: message as any } });
+    const button = wrapper.get('.pane-ref-button');
+    expect(button.text()).toContain('example.com/share/doc');
+    expect(button.attributes('title')).toBe('example.com/share/doc');
+    expect(wrapper.html()).not.toContain(SECRET);
+    expect(Object.values(button.attributes()).join(' ')).not.toContain(SECRET);
+    expect(JSON.stringify(saved)).not.toContain(SECRET);
   });
 });

@@ -8,9 +8,14 @@
 // The conversation store's own save/load statements run unchanged, so
 // "after restart" here is exactly the DB → renderer hydration path.
 import { PGlite } from '@electric-sql/pglite';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ChatPaneTestDesk } from './ChatPaneTestDesk';
 
 import { ChatPaneReferenceRepository } from '../../../database/models/ChatPaneReferenceRepository';
+import { ChatPaneReferenceRecorder, RecordingChatPaneShowPort } from '../../../services/ChatPaneReferenceRecorder';
+import { ChatPaneShowService } from '../../../services/ChatPaneShowService';
+import { ShowInPaneWorker } from '../../../tools/chat/show_in_pane';
 import { loadThreadStateWith, saveThreadStateWith, type Queryable } from '../../../database/models/ConversationThreadStore';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
 import { ChatPaneReferenceIntake } from '@pkg/pages/chat/services/ChatPaneReferenceIntake';
@@ -51,6 +56,9 @@ const transactions = {
     }
   },
 };
+
+vi.mock('electron', () => ({ webContents: { getAllWebContents: () => [] } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn(), warn: vi.fn(), error: vi.fn() } } }));
 
 const factory = new ChatPaneReferenceFactory();
 const repository = new ChatPaneReferenceRepository(transactions);
@@ -140,5 +148,46 @@ describe('pane chips persist in the root chat conversation (real SQL)', () => {
 
     const restored = await loadThreadStateWith(db, 'ui-root');
     expect(restored?.thread.messages).toEqual([user, reply, record]);
+  }, 60_000);
+
+  it('refreshes the history header (count, last activity) with the chip, keeping the preview', async() => {
+    // risk: data accuracy — history/search must not show a stale count or activity time for a hidden chat that got a chip.
+    await pg.query(`UPDATE conversation_history SET last_active_at = '2026-01-01T00:00:00Z' WHERE id = 'ui-root'`);
+    const before = (await pg.query(`SELECT message_count, last_message_preview FROM conversation_history WHERE id = 'ui-root'`)).rows[0] as any;
+    expect(before.message_count).toBe(2);
+
+    expect(await repository.appendToChat(chip('thread-root', 'call-1'))).toBe('appended');
+
+    const after = (await pg.query(`SELECT message_count, last_active_at, last_message_preview FROM conversation_history WHERE id = 'ui-root'`)).rows[0] as any;
+    expect(after.message_count).toBe(3);
+    expect(new Date(after.last_active_at).getTime()).toBe(T0 + 5);
+    expect(after.last_message_preview).toBe(before.last_message_preview);
+    const other = (await pg.query(`SELECT message_count FROM conversation_history WHERE id = 'ui-other'`)).rows[0] as any;
+    expect(other.message_count).toBe(1);
+  }, 60_000);
+
+  it('a show into a chat with no saved row tells the agent not_recorded and creates no rows', async() => {
+    // risk: data accuracy — the agent must not be told an item was recorded when no transcript row exists.
+    const desk = new ChatPaneTestDesk();
+    desk.delegate('thread-worker', 'thread-never-saved');
+    const port = new RecordingChatPaneShowPort(desk.router, new ChatPaneReferenceRecorder(repository, { notify: () => {} }, { log: () => {} }), { log: () => {} });
+    const worker = new ShowInPaneWorker(new ChatPaneShowService(async() => port, async() => ({}) as any)) as any;
+    worker.state = { metadata: { threadId: 'thread-worker' } };
+    worker.toolCallId = 'toolu_1';
+    const countRows = async() => (await pg.query(`SELECT (SELECT COUNT(*)::int FROM conversation_history) AS h, (SELECT COUNT(*)::int FROM conversation_messages) AS m`)).rows[0];
+    const rowsBefore = await countRows();
+
+    const response = await worker._validatedCall({ url: 'https://example.com/page' });
+    const body = JSON.parse(response.responseString);
+
+    expect(body).toMatchObject({ shown: false, status: 'not_recorded', reason: 'no-conversation' });
+    expect(await countRows()).toEqual(rowsBefore);
+
+    // The same tool against a saved chat records the chip and says so.
+    desk.delegate('thread-worker-2', 'thread-root');
+    worker.state = { metadata: { threadId: 'thread-worker-2' } };
+    const saved = JSON.parse((await worker._validatedCall({ url: 'https://example.com/page' })).responseString);
+    expect(saved.status).toBe('recorded_not_visible');
+    expect(await chipRows()).toHaveLength(1);
   }, 60_000);
 });
