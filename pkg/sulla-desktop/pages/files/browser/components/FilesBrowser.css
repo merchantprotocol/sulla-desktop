@@ -172,9 +172,9 @@
 .nav .foot b { display: block; font-size: 12px; }
 .nav .foot small { display: block; color: var(--dim); font-size: 11px; }
 .avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent-primary)); color: var(--text-on-accent); font-size: 11px; font-weight: 700; display: grid; place-items: center; flex: none; object-fit: cover; }
-.avatar.m { background: var(--status-warning); }
-.avatar.d { background: var(--accent-primary); }
-.avatar.p { background: var(--status-success); }
+.avatar.m { background: linear-gradient(135deg, var(--status-warning), color-mix(in srgb, var(--status-warning) 78%, var(--accent-primary-hover))); }
+.avatar.d { background: linear-gradient(135deg, var(--accent-primary), color-mix(in srgb, var(--accent-primary) 78%, var(--accent-primary-hover))); }
+.avatar.p { background: linear-gradient(135deg, var(--status-success), color-mix(in srgb, var(--status-success) 78%, var(--accent-primary-hover))); }
 .avatar.a { background: linear-gradient(135deg, var(--text-primary), var(--accent-primary)); }
 .avatar.sm { width: 20px; height: 20px; font-size: 9px; }
 

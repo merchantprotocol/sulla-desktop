@@ -404,4 +404,6 @@ const icons = {
 .document-markdown :deep(table){border-collapse:collapse;max-width:100%}
 .document-markdown :deep(th),.document-markdown :deep(td){padding:7px 9px;border:1px solid var(--border-default);text-align:left}
 .document-text{box-sizing:border-box;margin:0;padding:24px 32px;color:var(--text-primary);font:13px/1.6 var(--font-mono,ui-monospace,monospace);white-space:pre-wrap;overflow-wrap:anywhere}
+.avatar { background: linear-gradient(135deg,var(--status-warning),color-mix(in srgb,var(--status-warning) 78%,var(--accent-primary-hover))) }
+.avatar.alt { background: linear-gradient(135deg,var(--accent-primary),color-mix(in srgb,var(--accent-primary) 78%,var(--accent-primary-hover))) }
 </style>

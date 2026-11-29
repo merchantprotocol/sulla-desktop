@@ -29,12 +29,13 @@
 @import "./themes/studio-light.css";
 @import "./focus-cue.css";
 
-/* The requested title outline is white in light themes. */
+/* The requested title outline is white in light themes; dark themes use the
+   page surface so the pill stays distinct without a light halo. */
 :root {
   --chat-title-pill-border: #fff;
 }
 
-/* Dark title outline uses the page surface to avoid a white halo. */
+/* Dark themes use their page surface for the title outline and shared panels. */
 html.dark {
   --chat-title-pill-border: var(--bg-page);
   --bg-content: var(--bg-page);

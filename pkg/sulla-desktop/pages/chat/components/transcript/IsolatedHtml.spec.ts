@@ -30,8 +30,8 @@ describe('isolated reply theme propagation', () => {
     const shadow = host.shadowRoot;
 
     expect(shadow?.querySelector('.isolated-theme-scope')?.classList.contains('theme-noir-light')).toBe(true);
-    const originalParagraph = shadow?.querySelector('p');
-    expect(originalParagraph?.textContent).toBe('Original reply');
+    const paragraph = shadow?.querySelector('p');
+    expect(paragraph?.textContent).toBe('Original reply');
 
     document.documentElement.className = 'theme-noir-dark dark';
     await Promise.resolve();
@@ -40,8 +40,8 @@ describe('isolated reply theme propagation', () => {
     expect(themeScope?.classList.contains('theme-noir-dark')).toBe(true);
     expect(themeScope?.classList.contains('theme-noir-light')).toBe(false);
     expect(host.style.colorScheme).toBe('dark');
-    expect(shadow?.querySelector('p')).toBe(originalParagraph);
-    expect(originalParagraph?.textContent).toBe('Original reply');
+    expect(shadow?.querySelector('p')?.textContent).toBe('Original reply');
+    expect(shadow?.querySelector('p')).toBe(paragraph);
 
     wrapper.unmount();
   });
