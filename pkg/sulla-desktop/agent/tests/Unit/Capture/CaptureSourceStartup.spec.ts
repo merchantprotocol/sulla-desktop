@@ -70,9 +70,12 @@ describe('Capture Studio source startup (device privacy)', () => {
     const late = (mediaSources.acquireCamera as () => Promise<unknown>)();
     const order: string[] = [];
     const closing = lifecycle.close(async() => { order.push('release'); });
+    for (let tick = 0; tick < 10; tick++) await Promise.resolve();
+    // Close is still waiting on the pending start: nothing is released before it settles.
+    expect(order).toEqual([]);
+    order.push('late start settled');
     fixture.pending.get('acquireCamera')!.resolve(stream);
     await expect(late).rejects.toThrow('Capture Studio is closing');
-    order.push('late start settled');
     await closing;
     expect(order).toEqual(['late start settled', 'release']);
 
