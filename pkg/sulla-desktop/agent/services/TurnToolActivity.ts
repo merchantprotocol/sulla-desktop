@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 
 import { RunActivity } from './RunActivity';
 import { runTools, type RunToolTracker } from './RunToolTracker';
+import { StateToolsInFlight } from './StateToolsInFlight';
 
 type ActivityToucher = Pick<typeof RunActivity, 'touch'>;
 
@@ -30,6 +31,9 @@ export class TurnToolActivity {
     private readonly metadata: any,
     private readonly tools: Pick<RunToolTracker, 'started' | 'finished'> = runTools,
     private readonly activity: ActivityToucher = RunActivity,
+    /** This state's own in-flight calls, which a sub-agent watchdog reads (shared run keys cannot tell states apart). */
+    private readonly ledger: StateToolsInFlight | undefined = metadata && typeof metadata === 'object' ? StateToolsInFlight.of(metadata) : undefined,
+    private readonly clock: () => number = Date.now,
   ) {}
 
   started(callId: string | undefined, name: string | undefined): void {
@@ -37,17 +41,22 @@ export class TurnToolActivity {
     if (!callId || this.open.has(callId)) return;
     this.open.add(callId);
     this.tools.started(this.metadata, this.scoped(callId), name || 'a tool');
+    this.ledger?.started(this.scoped(callId), name || 'a tool', this.clock());
   }
 
   finished(callId: string | undefined): void {
     this.activity.touch(this.metadata);
     if (!callId || !this.open.delete(callId)) return;
     this.tools.finished(this.metadata, this.scoped(callId));
+    this.ledger?.finished(this.scoped(callId));
   }
 
   /** The turn ended: nothing it started is still running. */
   close(): void {
-    for (const callId of this.open) this.tools.finished(this.metadata, this.scoped(callId));
+    for (const callId of this.open) {
+      this.tools.finished(this.metadata, this.scoped(callId));
+      this.ledger?.finished(this.scoped(callId));
+    }
     this.open.clear();
   }
 
