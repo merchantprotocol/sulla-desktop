@@ -49,7 +49,7 @@
       </dl>
       <ActivityBars :values="activityBuckets" />
       <button class="worker-chart__open" type="button" @click.stop="$emit('open', agent.id)">
-        Open {{ agent.name }}<span v-if="agent.lane"> · {{ agent.lane }}</span>
+        {{ openLabel }}
       </button>
     </template>
   </section>
@@ -89,6 +89,12 @@ const currentNow = (): number => props.now?.() ?? Date.now();
 const elapsed = computed(() => props.elapsed ?? (props.agent ? timeFormatter.elapsed(props.agent, currentNow()) : ''));
 const lastCheckInTime = computed(() => props.lastCheckInTime ?? (props.agent ? timeFormatter.lastCheckIn(props.agent, currentNow()) : ''));
 const activityBuckets = computed(() => props.activityBuckets ?? buckets.values(props.agent?.activity, currentNow()));
+const openLabel = computed(() => {
+  const name = props.agent?.name.trim();
+  const lane = props.agent?.lane?.trim();
+  const label = name || lane || 'agent';
+  return lane && name && lane !== name ? `Open ${label} · ${lane}` : `Open ${label}`;
+});
 
 const stateLabel = computed(() => {
   const state: WorkerChartState | undefined = props.agent?.state;

@@ -127,6 +127,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   const snippetTick = ref<WorkerChartSnippetTick | null>(null);
   const runEpoch = ref(0);
   let runActive = true;
+  const chatTurnActive = ref(false);
 
   watch(() => [sources.threadId.value, sources.snapshot.value] as const, ([threadId, snapshot]) => {
     snapshotScheduler.observe(snapshot, threadId);
@@ -396,10 +397,11 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     setRunActive: (active: boolean) => {
       if (active && !runActive) runEpoch.value++;
       runActive = active;
+      chatTurnActive.value = active;
       if (!active) eventBuffer.clear();
     },
     rootFallback: computed(() => mapper.rootFallback(projection.value, sources.threadId.value, snapshotClockValue.value)),
-    chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value)),
+    chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value, chatTurnActive.value)),
     snippetTick,
     statusItemShown: (event: StatusRollupShownEvent) => {
       if (!event.agentId || event.threadId !== sources.threadId.value) return;
