@@ -42,6 +42,8 @@ const cards: Record<CardMessage['kind'], Classification> = {
   error:             { label: 'Error', level: 'fatal' },
   notice:            { label: 'Notice', level: 'info' },
   inline_file_reference: { label: 'File', level: 'info', essential: true },
+  // Part of the assistant's reply, so it carries no separate label.
+  pane_reference:        { label: 'Reply', level: 'info', essential: true },
 };
 
 const toolStatuses = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);

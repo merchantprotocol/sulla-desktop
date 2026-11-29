@@ -11,6 +11,7 @@ import type {
 } from '@pkg/main/chatPane/ChatPaneContracts';
 import { ChatPaneUrlPolicy } from '@pkg/main/chatPane/ChatPaneUrlPolicy';
 import type { ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
+import { ChatPaneChipTitlePolicy } from '@pkg/shared/chatPaneReference';
 
 export interface ChatPaneArtifactLookup {
   get(threadId: string, idOrName: string): Promise<ChatArtifactRecord>;
@@ -36,6 +37,7 @@ export class ChatPaneShowService {
     private readonly router: () => Promise<ChatPaneShowPort>,
     private readonly artifacts: () => Promise<ChatPaneArtifactLookup>,
     private readonly urls = new ChatPaneUrlPolicy(),
+    private readonly titles = new ChatPaneChipTitlePolicy(),
   ) {}
 
   async show(input: ChatPaneShowInput): Promise<ChatPaneShowResult> {
@@ -85,7 +87,10 @@ export class ChatPaneShowService {
       return this.reject('artifact-other-chat', 'That artifact belongs to a different chat. Artifacts can only be shown in the chat that owns them.');
     }
     if (artifact.isDeleted) return this.reject('artifact-not-found', 'That artifact was deleted.');
-    return { ok: true, item: { kind: 'artifact', artifactId: artifact.id, title: (title ?? artifact.name).slice(0, 200) } };
+    // The title becomes the saved chip label: a URL-like one falls back to the
+    // artifact's own name, and to the neutral "Artifact" label if that is unsafe too.
+    const safeTitle = this.titles.safe(title) ?? this.titles.safe(artifact.name);
+    return { ok: true, item: { kind: 'artifact', artifactId: artifact.id, ...(safeTitle ? { title: safeTitle } : {}) } };
   }
 
   private present(value: unknown): boolean {

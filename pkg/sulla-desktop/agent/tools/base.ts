@@ -76,6 +76,12 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
   metadata:          ToolMetadata = { category: 'general' };
   /** Verified caller identity for containerized or relayed execution. */
   executionContext?: ToolExecutionContext;
+  /**
+   * The model's id for this tool call (ToolExecutor's `toolRunId`), set before
+   * `invoke`. A retried call keeps it, so per-call records stay idempotent.
+   * Absent on paths that have no tool call id (HTTP tool calls, direct use).
+   */
+  toolCallId?: string;
 
   // ─────────────────────────────────────────────────────────────
   // Runtime validation + JSON schema generation
@@ -394,4 +400,17 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
 
   protected state: TState | null = null;
   setState(state: TState) { this.state = state }
+
+  /**
+   * The id that makes a per-call record idempotent: the executor's tool call
+   * id when there is one, otherwise a one-off id (logged, since a retry of
+   * this call then can't be recognised).
+   */
+  protected stableToolCallId(): string {
+    const id = typeof this.toolCallId === 'string' ? this.toolCallId.trim() : '';
+    if (id) return id;
+    const fallback = globalThis.crypto.randomUUID();
+    console.log(`[${ this.name || 'tool' }] no tool call id from the executor; using one-off id ${ fallback }`);
+    return fallback;
+  }
 }

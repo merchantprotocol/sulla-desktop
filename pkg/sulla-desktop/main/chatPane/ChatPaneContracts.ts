@@ -18,14 +18,21 @@ export type ChatPaneRejectReason =
 
 export interface ChatPaneRejection { status: 'rejected'; reason: ChatPaneRejectReason; message: string }
 
+/** Why a non-visible show left no "Showing in pane" chip in the saved chat. */
+export type ChatPaneNotRecordedReason = 'no-conversation' | 'persist-failed';
+
 /**
  * Outcome of one show request. `shown` means the event reached the renderer of
  * the chat that owns the pane; `recorded_not_visible` means that chat is not
- * open in any Desktop window, so nothing was opened, focused or created.
+ * open in any Desktop window, so nothing was opened, focused or created, and
+ * the item was recorded in its saved transcript. `not_recorded` is the same
+ * non-visible show when that record could not be written (no saved chat yet,
+ * or the database write failed): nothing opened and nothing was kept.
  */
 export type ChatPaneShowResult =
   | { status: 'shown'; requestId: string; threadId: string; tabIds: string[]; deduplicated: boolean }
   | { status: 'recorded_not_visible'; requestId: string; threadId: string; deduplicated: boolean }
+  | { status: 'not_recorded'; requestId: string; threadId: string; deduplicated: boolean; reason: ChatPaneNotRecordedReason; message: string }
   | ChatPaneRejection;
 
 /**

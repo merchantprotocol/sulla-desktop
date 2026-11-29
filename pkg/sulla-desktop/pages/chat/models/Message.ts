@@ -37,7 +37,8 @@ export type MessageKind =
   | 'error'         // error/recovery
   | 'notice'        // neutral informational notice
   | 'html'
-  | 'inline_file_reference';
+  | 'inline_file_reference'
+  | 'pane_reference';  // "Showing in pane" chip (an agent showed something in the chat pane)
 
 export interface MessageBase {
   readonly id:        MessageId;
@@ -345,6 +346,17 @@ export interface InlineFileReferenceMessage extends MessageBase {
   threadId: string;
 }
 
+// ─── Pane reference ("Showing in pane" chip) ──────────────────────
+/** Stored verbatim from the main-process record, so live and restored chips are identical. */
+export interface PaneReferenceMessage extends MessageBase {
+  kind:       'pane_reference';
+  threadId:   string;
+  toolCallId: string;
+  item:       import('@pkg/shared/chatPane').ChatPaneItem;
+  label:      string;
+  status:     import('@pkg/shared/chatPaneReference').ChatPaneReferenceStatus;
+}
+
 // ─── The union ────────────────────────────────────────────────────
 export type Message =
   | UserMessage
@@ -367,7 +379,8 @@ export type Message =
   | ErrorMessage
   | NoticeMessage
   | HtmlMessage
-  | InlineFileReferenceMessage;
+  | InlineFileReferenceMessage
+  | PaneReferenceMessage;
 
 export const isTransient = (m: Message): boolean =>
   m.kind === 'streaming' || m.kind === 'tts' || m.kind === 'interim';

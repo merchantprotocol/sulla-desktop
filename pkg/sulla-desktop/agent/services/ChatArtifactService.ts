@@ -33,6 +33,8 @@ export interface CreateArtifactInput {
   author?:    ChatArtifactAuthor;
   focus?:     boolean;
   expectedVersion?: number;
+  /** The agent tool call behind this write; keys its "Showing in pane" chip. */
+  toolCallId?: string;
 }
 
 export interface UpdateArtifactInput {
@@ -164,7 +166,7 @@ export class ChatArtifactService {
           path:      input.path === undefined ? current.path : input.path,
         }),
       });
-      this.publish(scopedThreadId, artifact, input.focus ?? true);
+      this.publish(scopedThreadId, artifact, input.focus ?? true, input.toolCallId);
       if (wasDeleted) this.syncBookmark('created', artifact);
       artifact = await this.syncFiles(artifact);
       return { artifact, created: false };
@@ -180,13 +182,13 @@ export class ChatArtifactService {
       path:     input.path,
       author:   input.author ?? 'agent',
     });
-    this.publish(scopedThreadId, artifact, input.focus ?? true);
+    this.publish(scopedThreadId, artifact, input.focus ?? true, input.toolCallId);
     this.syncBookmark('created', artifact);
     artifact = await this.syncFiles(artifact);
     return { artifact, created: true };
   }
 
-  async openFile(threadId: string, fileId: string, focus = true): Promise<CreateArtifactResult> {
+  async openFile(threadId: string, fileId: string, focus = true, toolCallId?: string): Promise<CreateArtifactResult> {
     const scopedThreadId = required(threadId, 'threadId');
     if (!this.filesRegistration) throw new Error('Sulla Files is unavailable.');
     const snapshot = await this.filesRegistration.load(required(fileId, 'fileId'), scopedThreadId);
@@ -202,8 +204,8 @@ export class ChatArtifactService {
       }
       const registered = await this.store.recordFilesRegistration(artifact.id, artifact.version, snapshot);
       artifact = registered ?? artifact;
-      if (!artifact.isOpen) artifact = await this.reopen(scopedThreadId, artifact.id, undefined, 'agent');
-      this.publish(scopedThreadId, artifact, focus);
+      if (!artifact.isOpen) artifact = await this.reopen(scopedThreadId, artifact.id, undefined, 'agent', toolCallId);
+      this.publish(scopedThreadId, artifact, focus, toolCallId);
       return { artifact, created: false };
     }
     const artifact = await this.store.create({
@@ -212,7 +214,7 @@ export class ChatArtifactService {
       filesFileId: snapshot.fileId, filesVersionId: snapshot.versionId,
       filesCollectionId: snapshot.collectionId, filesPath: snapshot.path,
     });
-    this.publish(scopedThreadId, artifact, focus);
+    this.publish(scopedThreadId, artifact, focus, toolCallId);
     this.syncBookmark('created', artifact);
     return { artifact, created: true };
   }
@@ -288,10 +290,10 @@ export class ChatArtifactService {
     return this.update(threadId, idOrName, { name, expectedVersion, author });
   }
 
-  async focus(threadId: string, idOrName: string): Promise<ChatArtifactRecord> {
+  async focus(threadId: string, idOrName: string, toolCallId?: string): Promise<ChatArtifactRecord> {
     const artifact = await this.get(threadId, idOrName);
     if (!artifact.isOpen) throw new Error('Artifact is closed. Reopen it before focusing it.');
-    this.publish(artifact.threadId, artifact, true);
+    this.publish(artifact.threadId, artifact, true, toolCallId);
     return artifact;
   }
 
@@ -299,8 +301,8 @@ export class ChatArtifactService {
     return this.setOpen(threadId, idOrName, false, expectedVersion, author);
   }
 
-  reopen(threadId: string, idOrName: string, expectedVersion?: number, author: ChatArtifactAuthor = 'agent'): Promise<ChatArtifactRecord> {
-    return this.setOpen(threadId, idOrName, true, expectedVersion, author);
+  reopen(threadId: string, idOrName: string, expectedVersion?: number, author: ChatArtifactAuthor = 'agent', toolCallId?: string): Promise<ChatArtifactRecord> {
+    return this.setOpen(threadId, idOrName, true, expectedVersion, author, toolCallId);
   }
 
   async delete(threadId: string, idOrName: string, expectedVersion?: number, author: ChatArtifactAuthor = 'agent'): Promise<ChatArtifactRecord> {
@@ -359,13 +361,14 @@ export class ChatArtifactService {
     isOpen: boolean,
     expectedVersion?: number,
     author: ChatArtifactAuthor = 'agent',
+    toolCallId?: string,
   ): Promise<ChatArtifactRecord> {
     const artifact = await this.mutate(threadId, idOrName, { expectedVersion, author }, () => ({ isOpen }));
-    this.publish(artifact.threadId, artifact, isOpen);
+    this.publish(artifact.threadId, artifact, isOpen, toolCallId);
     return artifact;
   }
 
-  private publish(threadId: string, artifact: ChatArtifactRecord, focus = false): void {
+  private publish(threadId: string, artifact: ChatArtifactRecord, focus = false, toolCallId?: string): void {
     const payload: ChatArtifactChangedEvent = { threadId, artifact, ...(focus ? { focus: true } : {}) };
     for (const contents of webContents.getAllWebContents()) {
       try {
@@ -374,7 +377,7 @@ export class ChatArtifactService {
     }
     // What used to focus the sidebar now shows the artifact in its chat's pane (never stealing focus).
     if (focus && artifact.isOpen && !artifact.isDeleted) {
-      this.panePresenter.present(threadId, artifact)
+      this.panePresenter.present(threadId, artifact, toolCallId)
         .catch(err => console.warn(`[ChatArtifactService] Pane show failed for ${ artifact.id }:`, err instanceof Error ? err.message : String(err)));
     }
   }
@@ -439,6 +442,9 @@ export function configureChatArtifactFilesRegistration(registration: ArtifactFil
 }
 
 export function getChatArtifactService(): ChatArtifactService {
-  instance ??= new ChatArtifactService();
+  // Artifacts shown in the pane leave a "Showing in pane" chip, like files/open and chat/show_in_pane.
+  instance ??= new ChatArtifactService(undefined, undefined, undefined, new ChatArtifactPaneRouterPresenter(
+    async() => (await import('@pkg/main/chatPaneChips/ChatPaneChipsFactory')).ChatPaneChipsFactory.sharedShowPort(),
+  ));
   return instance;
 }

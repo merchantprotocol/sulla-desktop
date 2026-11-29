@@ -31,7 +31,8 @@ type OpenCallInput = Record<string, any> & { [OPEN_CALL_SIGNAL]?:AbortSignal };
 const SULLA_FILES_ROOT = '/mnt/sulla-files/';
 const INLINE_FOLDER_ERROR = 'Inline cards are for files; that path is a folder. Open it with placement "tab" or use files/list.';
 const PANE_FOLDER_ERROR = 'The chat pane shows files; that path is a folder. Open it with placement "tab" or use files/list.';
-const loadSharedChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPane/ChatPaneRouterFactory')).ChatPaneRouterFactory.shared();
+// The shared pane router, decorated so each successful show leaves a "Showing in pane" chip.
+const loadSharedChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPaneChips/ChatPaneChipsFactory')).ChatPaneChipsFactory.sharedShowPort();
 
 class FilesOpenPathNormalizer {
   normalize(value:string):string {
@@ -200,13 +201,15 @@ export class FilesOpenWorker extends FilesTool {
     const result = await budget.run('showing the file in the chat pane', () => router.show({
       callerThreadId: threadId,
       scope:          'ancestry',
-      toolCallId:     randomUUID(),
+      toolCallId:     this.stableToolCallId(),
       item:           { kind: 'file', fileId, path: resolvedPath, name },
     }));
     if (result.status === 'rejected') throw new Error(result.message);
-    const reason = result.status === 'recorded_not_visible'
-      ? 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.'
-      : undefined;
+    const reason = result.status === 'not_recorded'
+      ? result.message
+      : result.status === 'recorded_not_visible'
+        ? 'That chat is not open in a Sulla Desktop window, so nothing was opened. Nothing was focused or switched.'
+        : undefined;
     return {
       successBoolean: true,
       responseString: JSON.stringify({ opened: result.status === 'shown', placement: 'pane', status: result.status, fileId, path: resolvedPath, name, ...(reason ? { reason } : {}) }),
