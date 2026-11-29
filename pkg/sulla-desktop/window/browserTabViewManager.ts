@@ -377,9 +377,6 @@ export class BrowserTabViewManager {
       return;
     }
 
-    // A hidden renderer can mount before it has layout. Do not create a
-    // zero-sized compositor; the first valid owner layout will replace this.
-    if (!this.hasDrawableBounds(bounds)) bounds = { x: 0, y: 0, width: 1280, height: 800 };
     const mainWindow = ownerWindow;
 
     if (!mainWindow) {
@@ -427,7 +424,10 @@ export class BrowserTabViewManager {
     this.parkedEmulation.apply(view.webContents, parked);
     this.views.set(tabId, view);
     this.owners.set(tabId, mainWindow);
-    this.latestBounds.set(tabId, bounds);
+    // A hidden renderer can mount before it has layout. Never cache a
+    // zero-sized human pane; until the owner supplies real layout, fall back
+    // to this tab's own agent viewport rather than a second default size.
+    this.latestBounds.set(tabId, this.hasDrawableBounds(bounds) ? bounds : this.agentViewports.unplacedPane(view.webContents));
     this.viewHealth.set(tabId, this.newViewHealth());
     this.lastActiveAt.set(tabId, Date.now());
     this.startHealthMonitor();

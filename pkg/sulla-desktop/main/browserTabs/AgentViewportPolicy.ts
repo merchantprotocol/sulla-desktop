@@ -28,6 +28,11 @@ export class AgentViewportPolicy {
     return { ...(this.overrides.get(contents) ?? { width: 1440, height: 900 }) };
   }
 
+  /** Human-pane stand-in for a tab whose owner has not supplied layout yet. */
+  unplacedPane(contents: WebContents): Electron.Rectangle {
+    return { ...this.resolve(contents), x: 0, y: 0 };
+  }
+
   parked(contents: WebContents, once?: AgentViewport): Electron.Rectangle {
     const size = this.resolve(contents, once);
     // Keep the entire surface outside the window, but near the tile cache.

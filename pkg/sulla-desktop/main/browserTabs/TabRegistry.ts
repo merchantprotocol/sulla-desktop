@@ -146,9 +146,10 @@ class TabRegistryImpl {
     }
 
     // Create a new WebContentsView keyed by the SAME assetId as the map.
-    // Initial human-pane fallback only. Until focused, the native view uses
-    // the independent agent viewport, including during initial navigation.
-    BrowserTabViewManager.getInstance().createView(input.assetId, input.url, { x: 0, y: 0, width: 1280, height: 800 }, input.ownerWindow, input.viewport);
+    // No human-pane layout exists yet: pass an empty rectangle and let the
+    // manager fall back to this tab's agent viewport. Until focused, the
+    // native view is parked at that viewport, including during navigation.
+    BrowserTabViewManager.getInstance().createView(input.assetId, input.url, { x: 0, y: 0, width: 0, height: 0 }, input.ownerWindow, input.viewport);
 
     const record: TabRecord = {
       assetId:        input.assetId,
