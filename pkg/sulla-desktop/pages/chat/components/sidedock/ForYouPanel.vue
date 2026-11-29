@@ -56,23 +56,25 @@ import { ChatDecisions } from '../../composables/useChatDecisions';
 import { useChatController } from '../../controller/useChatController';
 import { LineTimes } from '../../messages/lineTime';
 import type { ToolQuestionAnswerItem, ToolQuestionMessage } from '../../models/Message';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 const store = ChatDecisions.useChatDecisions();
+const actionability = new DecisionActionability({ now: () => store.now.value });
 const root = ref<HTMLElement>();
 const actions = AgentResultActions.useAgentResultActions();
 const controller = useChatController();
 const context = inject<{ backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 const owner = context.backendThreadId;
-const active = computed(() => store.decisions.value.filter(record => DecisionAttention.humanActionable(record, store.now.value)));
-const past = computed(() => store.decisions.value.filter(record => !DecisionAttention.humanActionable(record, store.now.value)));
+const active = computed(() => actionability.filterHumanActionable(store.decisions.value));
+const past = computed(() => store.decisions.value.filter(record => !actionability.isHumanActionable(record, store.now.value)));
 const pastOpen = ref(false);
 watch(owner, () => { pastOpen.value = false; });
 let focusedVersion = -1;
 watch(() => [store.openVersion.value, store.decisions.value] as const, async() => {
   const id = store.selectedId.value; if (!id || focusedVersion === store.openVersion.value) return;
   const record = store.decisions.value.find(record => record.id === id); if (!record) return;
-  if (!DecisionAttention.humanActionable(record, store.now.value)) pastOpen.value = true;
+  if (!actionability.isHumanActionable(record, store.now.value)) pastOpen.value = true;
   await nextTick();
   const card = [...(root.value?.querySelectorAll<HTMLElement>('[data-decision-id]') ?? [])].find(element => element.dataset.decisionId === id);
   if (card) { focusedVersion = store.openVersion.value; card.scrollIntoView?.({ block: 'nearest' }); card.querySelector<HTMLElement>('button,input,summary')?.focus({ preventScroll: true }); }
