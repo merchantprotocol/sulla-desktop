@@ -71,9 +71,11 @@ export class TranscriptReporting {
   }
 
   private isVisibleAtLevel(entry: TranscriptEntry, level: ReportingLevel): boolean {
-    // A live stream is mid-turn text, not a final answer. Its `essential`
-    // classification must not bypass the Brief mode filter.
-    if (level === 'fatal' && entry.kind === 'card' && entry.message.kind === 'streaming') return false;
+    // Brief excludes live and explicitly interim assistant segments; only the
+    // turn-ending segment is marked final by the stream-completion sentinel.
+    if (level === 'fatal' && entry.kind === 'card' &&
+      (entry.message.kind === 'streaming' ||
+        (entry.message.kind === 'sulla' && entry.message.replyDisposition === 'interim'))) return false;
     return !!entry.essential || rank[entry.level] <= rank[level];
   }
 
