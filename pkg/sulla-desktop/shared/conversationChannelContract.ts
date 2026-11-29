@@ -45,12 +45,13 @@ export type ConversationChannelPageCursor = {
   limit?: number;
 };
 
-/** A root and one reply page; `nextBefore` is the older-page cursor when present. */
+/** A root and one reply page; only one of the directional cursors is returned per request. */
 export type ConversationChannelThreadPage = {
   root: ConversationChannelMessage;
   replies: ConversationChannelMessage[];
   hasMore: boolean;
   nextBefore?: number | null;
+  nextAfter?: number | null;
   latestSeq: number;
 };
 
@@ -89,6 +90,7 @@ export type ConversationChannelInteractionResult<T> =
 export type ConversationChannelScope = {
   serverId: string;
   channelId: string;
+  orgId?: string;
 };
 
 export type ConversationChannelMessagePageScope = {
@@ -102,6 +104,7 @@ export type ConversationChannelMessagesPage = ConversationChannelMessagePageScop
   messages: ConversationChannelMessage[];
   hasMore: boolean;
   nextBefore?: number | null;
+  nextAfter?: number | null;
   latestSeq?: number;
 };
 

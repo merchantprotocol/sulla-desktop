@@ -2,8 +2,22 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
-import type { ConversationChannelCapabilities } from '../shared/conversationChannelContract';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import type { IpcMainInvokeEvents } from '../typings/electron-ipc';
+import type {
+  ConversationChannelCapabilities,
+  ConversationChannelInteractionResult,
+  ConversationChannelMessagesPage,
+  ConversationChannelMessagesRequest,
+  ConversationChannelPinRequest,
+  ConversationChannelPinResult,
+  ConversationChannelPostReplyResult,
+  ConversationChannelReactionRequest,
+  ConversationChannelReactionResult,
+  ConversationChannelReplyRequest,
+  ConversationChannelThreadPage,
+  ConversationChannelThreadRequest,
+} from '../shared/conversationChannelContract';
 import { ConversationChannelInteractionsCloudClient } from './ConversationChannelInteractionsCloudClient';
 
 const scope = { serverId: 'server/1', channelId: 'channel 1' };
@@ -20,6 +34,26 @@ function organizationResponse(overrides: Record<string, unknown> = {}): Response
 }
 
 describe('ConversationChannelInteractionsCloudClient', () => {
+  it('types all org-channel IPC request and result shapes from the shared contract', () => {
+    // risk: renderer invocation safety; all registered org-channel IPC names must remain typed end to end
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:capabilities']>>().toEqualTypeOf<[string]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:capabilities']>>().toEqualTypeOf<ConversationChannelCapabilities>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:messages-full']>>().toEqualTypeOf<[ConversationChannelMessagesRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:messages-full']>>().toEqualTypeOf<ConversationChannelMessagesPage>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:thread']>>().toEqualTypeOf<[ConversationChannelThreadRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:thread']>>().toEqualTypeOf<ConversationChannelInteractionResult<ConversationChannelThreadPage>>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:reply']>>().toEqualTypeOf<[ConversationChannelReplyRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:reply']>>().toEqualTypeOf<ConversationChannelInteractionResult<ConversationChannelPostReplyResult>>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:add-reaction']>>().toEqualTypeOf<[ConversationChannelReactionRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:add-reaction']>>().toEqualTypeOf<ConversationChannelInteractionResult<ConversationChannelReactionResult>>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:remove-reaction']>>().toEqualTypeOf<[ConversationChannelReactionRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:remove-reaction']>>().toEqualTypeOf<ConversationChannelInteractionResult<ConversationChannelReactionResult>>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:pin']>>().toEqualTypeOf<[ConversationChannelPinRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:pin']>>().toEqualTypeOf<ConversationChannelInteractionResult<ConversationChannelPinResult>>();
+    expectTypeOf<Parameters<IpcMainInvokeEvents['conversation-servers:unpin']>>().toEqualTypeOf<[ConversationChannelPinRequest]>();
+    expectTypeOf<ReturnType<IpcMainInvokeEvents['conversation-servers:unpin']>>().toEqualTypeOf<ConversationChannelInteractionResult<ConversationChannelPinResult>>();
+  });
+
   it('uses Cloud thread, reply, reaction, pin and full-message routes with scoped, encoded inputs', async () => {
     // risk: tenant isolation and irreversible message edits; routes and bodies must match the selected org/channel contract
     const calls: { method: string; path: string; body?: string }[] = [];
@@ -58,7 +92,7 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     expect(apiCalls[4].body).toBeUndefined();
     expect(apiCalls[5].body).toBeUndefined();
     expect(calls.filter((call) => call.path.startsWith('/conversation-servers?orgId=')).map((call) => call.path)).toEqual(['/conversation-servers?orgId=org%2F1']);
-    expect(calls.filter((call) => call.path === '/conversation-servers?scope=joined')).toHaveLength(6);
+    expect(calls.filter((call) => call.path === '/conversation-servers?scope=joined')).toHaveLength(1);
   });
 
   it('reports disabled capabilities without sending a mutation request', async () => {
@@ -106,7 +140,75 @@ describe('ConversationChannelInteractionsCloudClient', () => {
     });
 
     await expect(client.messagesFull({ ...orgScope })).rejects.toThrow('not available in the selected organization');
-    expect(calls).toEqual(['/conversation-servers?orgId=org%2F1']);
+    expect(calls).toEqual(['/conversation-servers?scope=joined']);
+  });
+
+  it('rejects null input objects with clear Errors instead of dereference TypeErrors', async () => {
+    // risk: malformed IPC input; every public object-input method must fail closed with a useful error
+    const client = new ConversationChannelInteractionsCloudClient();
+    const calls: (() => Promise<unknown>)[] = [
+      () => client.messagesFull(null as never),
+      () => client.listThread(null as never),
+      () => client.postReply(null as never),
+      () => client.addReaction(null as never),
+      () => client.removeReaction(null as never),
+      () => client.pin(null as never),
+      () => client.unpin(null as never),
+    ];
+
+    for (const call of calls) {
+      await expect(call()).rejects.toThrow('Conversation channel input must be a non-null object.');
+    }
+    await expect(client.capabilities(null as never)).rejects.toThrow('Select an organization.');
+  });
+
+  it('treats a null cursor as an empty page request and rejects fractional limits before fetching', async () => {
+    // risk: request correctness; malformed pagination must not throw a TypeError or reach Cloud
+    const calls: string[] = [];
+    const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      calls.push(path);
+      return path === '/conversation-servers?scope=joined' ? organizationResponse() : new Response('{}', { status: 200 });
+    });
+
+    await client.listThread({ ...scope, rootId: 'root-1', cursor: null as never });
+    expect(calls[calls.length - 1]).toBe('/conversation-servers/server%2F1/channels/channel%201/messages/root-1/thread?limit=100');
+    calls.splice(0);
+    await expect(client.listThread({ ...scope, rootId: 'root-1', cursor: { limit: 1.5 } })).rejects.toThrow('Invalid message limit.');
+    expect(calls).toEqual([]);
+    await client.listThread({ ...scope, rootId: 'root-1', cursor: { limit: 0 } });
+    expect(calls[calls.length - 1]).toBe('/conversation-servers/server%2F1/channels/channel%201/messages/root-1/thread?limit=1');
+  });
+
+  it('shares joined server/capability data for 60 seconds and clears failed lookups', async () => {
+    // risk: availability and latency; a burst of channel actions must not fetch the server list once per request
+    let now = 100;
+    const calls: string[] = [];
+    const client = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      calls.push(path);
+      return path === '/conversation-servers?scope=joined' ? organizationResponse() : new Response('{}', { status: 200 });
+    }, () => now);
+
+    await Promise.all([
+      client.listThread({ ...scope, rootId: 'root-1' }),
+      client.addReaction({ ...scope, messageId: 'message-1', emoji: '👍' }),
+      client.pin({ ...scope, messageId: 'message-1' }),
+    ]);
+    now += 59_999;
+    await client.unpin({ ...scope, messageId: 'message-1' });
+    expect(calls.filter((path) => path === '/conversation-servers?scope=joined')).toHaveLength(1);
+
+    now += 1;
+    await client.removeReaction({ ...scope, messageId: 'message-1', emoji: '👍' });
+    expect(calls.filter((path) => path === '/conversation-servers?scope=joined')).toHaveLength(2);
+
+    let failedLookups = 0;
+    const retryingClient = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
+      if (path === '/conversation-servers?scope=joined' && failedLookups++ === 0) return new Response('{}', { status: 503 });
+      return path === '/conversation-servers?scope=joined' ? organizationResponse() : new Response('{}', { status: 200 });
+    });
+    await expect(retryingClient.pin({ ...scope, messageId: 'message-1' })).rejects.toThrow('unavailable (503)');
+    await expect(retryingClient.pin({ ...scope, messageId: 'message-1' })).resolves.toMatchObject({ supported: true });
+    expect(failedLookups).toBe(2);
   });
 
   it('sanitizes failed Cloud responses instead of exposing response bodies', async () => {

@@ -31,6 +31,9 @@ describe('ConversationChannelMessageNormalizer', () => {
         ] }),
         rawMessage({ id: 'bad-card', seq: 11, agentCard: { agentId: 'other-agent', ownerUserId: 'owner-1', provenance: 'owner_attributed', status: 'stored' } }),
         rawMessage({ id: 'other-channel-message', channelId: 'channel-other' }),
+        rawMessage({ id: 'other-server-message', serverId: 'server-other' }),
+        rawMessage({ id: 'missing-server-message', serverId: undefined }),
+        rawMessage({ id: 'missing-channel-message', channelId: undefined }),
         { id: 'malformed', body: 9 },
       ],
       hasMore: true,
@@ -39,6 +42,7 @@ describe('ConversationChannelMessageNormalizer', () => {
 
     expect(page).toMatchObject({ orgId: scope.orgId, serverId: scope.serverId, channelId: scope.channelId, hasMore: true, nextBefore: 10, latestSeq: 20 });
     expect(page.messages).toHaveLength(2);
+    expect(page.messages.map((message) => message.id)).toEqual(['message-1', 'bad-card']);
     expect(page.messages[0]).toMatchObject({
       id: 'message-1', authorUserId: 'owner-1', authorAgentId: 'agent-1', body: 'hello',
       agentCard: { agentId: 'agent-1', ownerUserId: 'owner-1', displayName: 'Helper', risk: 'medium', provenance: 'owner_attributed', status: 'stored' },
@@ -66,6 +70,27 @@ describe('ConversationChannelMessageNormalizer', () => {
     expect(thread.replies.map((reply) => reply.id)).toEqual(['reply-1']);
     expect(() => normalizer.normalizeThreadPage({ root: rawMessage({ id: 'unexpected-root' }), replies: [] }, scope, 'root-1'))
       .toThrow('Conversation thread response was invalid');
+  });
+
+  it('returns only the forward cursor for after-pages using the last sequence', () => {
+    // risk: data accuracy; after-pagination must advance from the newest row rather than replaying the oldest row
+    const normalizer = new ConversationChannelMessageNormalizer();
+    const messagePage = normalizer.normalizeMessagesPage({
+      messages: [rawMessage({ id: 'after-11', seq: 11 }), rawMessage({ id: 'after-12', seq: 12 })],
+      hasMore: true,
+      nextBefore: 8,
+    }, scope, { after: 10, limit: 2 });
+    const threadPage = normalizer.normalizeThreadPage({
+      root: rawMessage({ id: 'root-1', authorAgentId: null, agentCard: null, threadRootId: null }),
+      replies: [rawMessage({ id: 'reply-11', seq: 11, threadRootId: 'root-1' }), rawMessage({ id: 'reply-12', seq: 12, threadRootId: 'root-1' })],
+      hasMore: true,
+      nextBefore: 8,
+    }, scope, 'root-1', { after: 10, limit: 2 });
+
+    expect(messagePage.nextAfter).toBe(12);
+    expect(messagePage).not.toHaveProperty('nextBefore');
+    expect(threadPage.nextAfter).toBe(12);
+    expect(threadPage).not.toHaveProperty('nextBefore');
   });
 
   it('defaults unsupported capability flags to false and normalizes pin clearing', () => {

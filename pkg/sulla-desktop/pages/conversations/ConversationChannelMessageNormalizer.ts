@@ -7,6 +7,7 @@ import type {
   ConversationChannelCapabilities,
   ConversationChannelMessage,
   ConversationChannelMessagePageScope,
+  ConversationChannelPageCursor,
   ConversationChannelMessagesPage,
   ConversationChannelPinResult,
   ConversationChannelReaction,
@@ -17,7 +18,11 @@ import type {
 
 /** Converts Cloud response payloads into the renderer contract while pinning the caller's org scope. */
 export class ConversationChannelMessageNormalizer {
-  normalizeMessagesPage(input: unknown, scope: ConversationChannelMessagePageScope): ConversationChannelMessagesPage {
+  normalizeMessagesPage(
+    input: unknown,
+    scope: ConversationChannelMessagePageScope,
+    cursor?: ConversationChannelPageCursor | null,
+  ): ConversationChannelMessagesPage {
     this.assertMessagePageScope(scope);
     const page = this.asObject(input);
     if (!page || !Array.isArray(page.messages)) throw new Error('Conversation message page response was invalid.');
@@ -32,12 +37,17 @@ export class ConversationChannelMessageNormalizer {
       ...scope,
       messages,
       hasMore,
-      nextBefore: explicitCursor ?? (hasMore ? messages[0]?.seq ?? null : null),
+      ...this.pageCursor(messages, hasMore, cursor, explicitCursor),
       ...(latestSeq !== undefined ? { latestSeq } : {}),
     };
   }
 
-  normalizeThreadPage(input: unknown, scope: ConversationChannelScope, expectedRootId?: string): ConversationChannelThreadPage {
+  normalizeThreadPage(
+    input: unknown,
+    scope: ConversationChannelScope,
+    expectedRootId?: string,
+    cursor?: ConversationChannelPageCursor | null,
+  ): ConversationChannelThreadPage {
     this.assertChannelScope(scope);
     const page = this.asObject(input);
     if (!page || !Array.isArray(page.replies)) throw new Error('Conversation thread response was invalid.');
@@ -57,7 +67,7 @@ export class ConversationChannelMessageNormalizer {
       root,
       replies,
       hasMore,
-      nextBefore: explicitCursor ?? (hasMore ? replies[0]?.seq ?? null : null),
+      ...this.pageCursor(replies, hasMore, cursor, explicitCursor),
       latestSeq,
     };
   }
@@ -69,8 +79,7 @@ export class ConversationChannelMessageNormalizer {
       || typeof message.body !== 'string' || !this.nonEmptyString(message.createdAt)
       || !['text', 'a2a'].includes(String(message.kind))
       || !(message.authorAgentId === null || this.nonEmptyString(message.authorAgentId))) return null;
-    if (scope && ((message.serverId !== undefined && message.serverId !== scope.serverId)
-      || (message.channelId !== undefined && message.channelId !== scope.channelId))) return null;
+    if (scope && (message.serverId !== scope.serverId || message.channelId !== scope.channelId)) return null;
 
     const normalized: ConversationChannelMessage = {
       id: message.id,
@@ -154,6 +163,18 @@ export class ConversationChannelMessageNormalizer {
 
   private optionalSequence(value: unknown): number | undefined {
     return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : undefined;
+  }
+
+  private pageCursor(
+    messages: ConversationChannelMessage[],
+    hasMore: boolean,
+    cursor?: ConversationChannelPageCursor | null,
+    explicitBefore?: number,
+  ): { nextBefore?: number | null; nextAfter?: number | null } {
+    if (cursor?.after !== undefined) {
+      return { nextAfter: hasMore ? messages[messages.length - 1]?.seq ?? null : null };
+    }
+    return { nextBefore: explicitBefore ?? (hasMore ? messages[0]?.seq ?? null : null) };
   }
 
   private assertChannelScope(scope: ConversationChannelScope): void {
