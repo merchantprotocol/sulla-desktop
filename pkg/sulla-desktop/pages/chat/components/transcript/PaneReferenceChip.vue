@@ -14,17 +14,11 @@
     <button
       type="button"
       class="pane-chip"
-      :aria-pressed="active ? 'true' : 'false'"
+      :aria-pressed="pressed ? 'true' : 'false'"
       :title="msg.label"
       @click="onClick"
     >
-      <svg
-        class="pane-chip-icon"
-        aria-hidden="true"
-        viewBox="0 0 24 24"
-      >
-        <path :d="iconPath" />
-      </svg>
+      <ChatPaneIcon :name="activation.icon(msg.item)" />
       <span class="pane-chip-text">
         <small class="pane-chip-caption">Showing in pane</small>
         <span class="pane-chip-name">{{ msg.label }}</span>
@@ -34,27 +28,29 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject } from 'vue';
+import { inject, ref, watch } from 'vue';
 
+import ChatPaneIcon from '../artifact/pane/ChatPaneIcon.vue';
 import { useChatController } from '../../controller/useChatController';
-import { CHAT_PANE_OPENER_KEY, ChatPaneChipActivation } from '../../services/ChatPaneOpener';
+import { ChatPaneChipActivation } from '../../services/ChatPaneChipActivation';
+import { CHAT_PANE_CONTROLLER_KEY } from '../../services/pane/ChatPaneInjection';
 
 import type { PaneReferenceMessage } from '../../models/Message';
 
 const props = defineProps<{ msg: PaneReferenceMessage }>();
 
 const controller = useChatController();
-const activation = new ChatPaneChipActivation(inject(CHAT_PANE_OPENER_KEY, null));
+const pane = inject(CHAT_PANE_CONTROLLER_KEY, null);
+const activation = new ChatPaneChipActivation(pane);
 
-const active = computed(() => activation.isActive(props.msg.item));
-
-// Same outlined icons as the approved mockup: document, browser window, PDF sheet.
-const iconPath = computed(() => {
-  const item = props.msg.item;
-  if (item.kind === 'url') return 'M3 4h18v16H3z M3 9h18';
-  if (item.kind === 'file' && /\.pdf$/i.test(item.name || item.path)) return 'M4 3h16v18H4z M8 8h8 M8 12h8 M8 16h5';
-  return 'M5 2h9l5 5v15H5z M14 2v6h5 M8 12h8 M8 16h6';
-});
+const pressed = ref(false);
+watch(() => pane?.controller.value ?? null, (paneController, _previous, onCleanup) => {
+  if (!paneController) {
+    pressed.value = false;
+    return;
+  }
+  onCleanup(activation.track(paneController, props.msg.item, value => { pressed.value = value }));
+}, { immediate: true });
 
 function onClick(): void {
   activation.activate({ item: props.msg.item, threadId: props.msg.threadId }, controller.thread.value.backendThreadId);
@@ -73,10 +69,6 @@ function onClick(): void {
 .pane-chip:hover { background: var(--bg-surface-hover); }
 .pane-chip:focus-visible { outline: 2px solid var(--accent-primary, var(--accent)); outline-offset: 0; }
 .pane-chip[aria-pressed='true'] { border-color: var(--text-secondary); }
-.pane-chip-icon {
-  flex: none; width: 18px; height: 18px;
-  fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
-}
 .pane-chip-text { display: block; min-width: 0; }
 .pane-chip-caption { display: block; font-size: 12px; color: var(--text-secondary); }
 .pane-chip-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

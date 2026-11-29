@@ -39,15 +39,6 @@ const MAX_ID_LENGTH = 512;
 const MAX_LABEL_LENGTH = 200;
 const MAX_URL_LENGTH = 4096;
 
-/** Stable identity of a pane item; two chips for the same item share it. */
-export class ChatPaneItemKey {
-  of(item: ChatPaneItem): string {
-    if (item.kind === 'file') return `file:${ item.fileId }`;
-    if (item.kind === 'artifact') return `artifact:${ item.artifactId }`;
-    return `url:${ item.url }`;
-  }
-}
-
 /**
  * Builds and re-validates chip records. Records are rebuilt from known fields
  * only, so nothing extra (and no URL user name or password) is ever stored.

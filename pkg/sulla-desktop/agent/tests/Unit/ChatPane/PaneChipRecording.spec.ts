@@ -37,7 +37,7 @@ class Harness {
   readonly artifacts = new ChatArtifactService(new InMemoryChatArtifactStore() as any, null, null, { present: vi.fn() as any });
   readonly port = new RecordingChatPaneShowPort(
     this.desk.router,
-    new ChatPaneReferenceRecorder(this.store, new TabHostChatPaneReferenceNotifier(this.desk.tabManager), { log: message => this.logs.push(message) }, undefined, () => this.desk.clock),
+    new ChatPaneReferenceRecorder(this.store, new TabHostChatPaneReferenceNotifier(this.desk.tabSource), { log: message => this.logs.push(message) }, undefined, () => this.desk.clock),
     { log: message => this.logs.push(message) },
   );
 
@@ -135,15 +135,13 @@ describe('"Showing in pane" chips are recorded for every successful show', () =>
     expect(h.chipsSentTo(root).map(chip => chip.item)).toEqual([{ kind: 'artifact', artifactId: plan.id, title: 'Plan' }]);
   });
 
-  it('records one chip per tool call and none for an immediate coalesced repeat', async() => {
-    // risk: idempotency — a retried show of the same item must not stack duplicate chips.
+  it('records one chip per tool call and none for a coalesced concurrent repeat', async() => {
+    // risk: idempotency — a retried show of the same item racing the first must not stack duplicate chips.
     const root = h.desk.openChat('tab-root', 'thread-root');
 
-    await h.call('thread-root', { url: 'https://example.com/a' });
-    await h.call('thread-root', { url: 'https://example.com/a' });
+    await Promise.all([h.call('thread-root', { url: 'https://example.com/a' }), h.call('thread-root', { url: 'https://example.com/a' })]);
     expect(h.chipsSentTo(root)).toHaveLength(1);
 
-    h.desk.clock += 10_000;
     await h.call('thread-root', { url: 'https://example.com/a' });
     const chips = h.chipsSentTo(root);
     expect(chips).toHaveLength(2);
