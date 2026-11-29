@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { DURABLE_FILE_ID_PATTERN } from '@pkg/shared/filesReferences';
+import { DURABLE_FILE_ID_PATTERN } from '../../../shared/filesReferences';
 import { FilesOpenDestinationRouter } from '../FilesOpenDestinationRouter';
 
 import { FilesBrowserState } from './FilesBrowserState';
