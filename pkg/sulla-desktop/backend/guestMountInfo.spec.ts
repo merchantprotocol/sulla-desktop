@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
-  anchorSharesParentPeerGroup, classifyFilesAnchor, drainFilesAdapterLayers, parseMountInfo, prepareSullaFilesGuestAnchor,
+  FilesAnchorPeerGroupNotice, anchorSharesParentPeerGroup, classifyFilesAnchor, drainFilesAdapterLayers, parseMountInfo, prepareSullaFilesGuestAnchor,
 } from './guestMountInfo';
 
 const ROOT_LINE = '1 0 0:1 / / rw - rootfs rootfs rw';
@@ -148,8 +148,10 @@ describe('Files anchor peer group (duplicate FUSE layer fix)', () => {
       '603 34 0:31 /sulla /mnt/sulla rw,nosuid,nodev,relatime shared:1 - tmpfs tmpfs rw',
     ]);
 
-    await expect(prepareSullaFilesGuestAnchor(guest.exec)).resolves.toBe('anchor');
-    await expect(prepareSullaFilesGuestAnchor(guest.exec)).resolves.toBe('anchor');
+    const notice = new FilesAnchorPeerGroupNotice();
+
+    await expect(prepareSullaFilesGuestAnchor(guest.exec, undefined, notice)).resolves.toBe('anchor');
+    await expect(prepareSullaFilesGuestAnchor(guest.exec, undefined, notice)).resolves.toBe('anchor');
     expect(mountCommands(guest.commands)).toEqual([
       ['mount', '--make-rshared', '/mnt/sulla'],
       ['mount', '--make-rshared', '/mnt/sulla'],

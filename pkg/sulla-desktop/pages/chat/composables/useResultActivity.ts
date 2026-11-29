@@ -21,27 +21,57 @@ interface LinkRead {
   users:       number;
   timer?:      ReturnType<typeof setTimeout>;
 }
-const reads = new Map<string, LinkRead>();
-function refreshLinks(owner: string, entry: LinkRead, version: number): void {
-  entry.wanted = Math.max(entry.wanted, version);
-  if (entry.pending || entry.timer || entry.loaded >= entry.wanted) return;
-  entry.timer = setTimeout(async() => {
-    entry.timer = undefined;
-    entry.pending = true;
-    entry.lastStarted = Date.now();
-    const wanted = entry.wanted;
-    try {
-      const data = await ipcRenderer.invoke('agents:result-tracking', owner);
-      if (!Array.isArray(data)) throw new Error('Result tracking is unavailable.');
-      entry.data.value = data;
-      entry.error.value = false;
-    } catch { entry.error.value = true } finally {
-      entry.loaded = wanted;
-      entry.pending = false;
-      if (entry.users && entry.wanted > wanted) refreshLinks(owner, entry, entry.wanted);
+
+type ResultTrackingReader = Pick<typeof ipcRenderer, 'invoke'>;
+
+/** Owns the per-manager result-tracking reads shared by every card in this renderer. */
+export class ResultActivityLinkReads {
+  private readonly reads = new Map<string, LinkRead>();
+
+  constructor(private readonly ipc: ResultTrackingReader, private readonly maxIdleEntries = 32) {}
+
+  /** Returns the shared read for `owner` and counts one more user of it. */
+  acquire(owner: string): LinkRead {
+    let entry = this.reads.get(owner);
+    if (!entry) {
+      entry = { data: ref([]), error: ref(false), wanted: -2, loaded: -2, pending: false, lastStarted: 0, users: 0 };
+      this.reads.set(owner, entry);
     }
-  }, Math.max(0, 2000 - (Date.now() - entry.lastStarted)));
+    entry.users++;
+    if (this.reads.size > this.maxIdleEntries) {
+      for (const [key, value] of this.reads) if (!value.users && !value.pending) { this.reads.delete(key); break }
+    }
+    return entry;
+  }
+
+  release(entry: LinkRead): void {
+    if (--entry.users === 0 && entry.timer) { clearTimeout(entry.timer); entry.timer = undefined }
+  }
+
+  refresh(owner: string, entry: LinkRead, version: number): void {
+    entry.wanted = Math.max(entry.wanted, version);
+    if (entry.pending || entry.timer || entry.loaded >= entry.wanted) return;
+    entry.timer = setTimeout(async() => {
+      entry.timer = undefined;
+      entry.pending = true;
+      entry.lastStarted = Date.now();
+      const wanted = entry.wanted;
+      try {
+        const data = await this.ipc.invoke('agents:result-tracking', owner);
+        if (!Array.isArray(data)) throw new Error('Result tracking is unavailable.');
+        entry.data.value = data;
+        entry.error.value = false;
+      } catch { entry.error.value = true } finally {
+        entry.loaded = wanted;
+        entry.pending = false;
+        if (entry.users && entry.wanted > wanted) this.refresh(owner, entry, entry.wanted);
+      }
+    }, Math.max(0, 2000 - (Date.now() - entry.lastStarted)));
+  }
 }
+
+/** The renderer's shared reads, so every card for one manager reuses one throttled request. */
+export const resultActivityLinkReads = new ResultActivityLinkReads(ipcRenderer);
 
 /** Reuses existing read-only decision and agent-state subscriptions. */
 export function useResultActivity() {
@@ -53,28 +83,18 @@ export function useResultActivity() {
   const read = shallowRef<LinkRead>();
   let owner: string | undefined;
   function release() {
-    if (!read.value) return;
-    if (--read.value.users === 0 && read.value.timer) { clearTimeout(read.value.timer); read.value.timer = undefined }
+    if (read.value) resultActivityLinkReads.release(read.value);
   }
   watch(() => [context.backendThreadId.value, client?.snapshot.value.version] as const, ([nextOwner, version]) => {
     if (owner !== nextOwner) {
       release();
       owner = nextOwner;
       read.value = undefined;
-      if (owner) {
-        let entry = reads.get(owner);
-        if (!entry) {
-          entry = { data: ref([]), error: ref(false), wanted: -2, loaded: -2, pending: false, lastStarted: 0, users: 0 };
-          reads.set(owner, entry);
-        }
-        entry.users++;
-        read.value = entry;
-        if (reads.size > 32) for (const [key, value] of reads) if (!value.users && !value.pending) { reads.delete(key); break }
-      }
+      if (owner) read.value = resultActivityLinkReads.acquire(owner);
     }
-    if (owner && read.value) refreshLinks(owner, read.value, version ?? -1);
+    if (owner && read.value) resultActivityLinkReads.refresh(owner, read.value, version ?? -1);
   }, { immediate: true });
-  const retry = () => { if (owner && read.value) refreshLinks(owner, read.value, read.value.wanted + 1); };
+  const retry = () => { if (owner && read.value) resultActivityLinkReads.refresh(owner, read.value, read.value.wanted + 1); };
   onMounted(() => { window.addEventListener('focus', retry); window.addEventListener('online', retry) });
   onBeforeUnmount(() => { release(); window.removeEventListener('focus', retry); window.removeEventListener('online', retry) });
   const records = computed(() => read.value?.data.value ?? []);

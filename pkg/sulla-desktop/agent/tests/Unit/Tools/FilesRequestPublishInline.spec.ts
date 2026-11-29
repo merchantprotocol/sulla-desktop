@@ -51,11 +51,15 @@ class DecisionServiceFixture {
       return expired;
     }),
   };
+  readonly cardWriter = { deliver: vi.fn(async(_card: any) => true), replay: vi.fn(async() => []) };
+  readonly hops = new Map<string, { visible: boolean; parentThreadId?: string; parentChannel?: string }>();
   readonly pendingRepository = {
     ancestry: vi.fn(async() => []),
+    cardHop: vi.fn(async(threadId: string) => this.hops.get(threadId) ?? null),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value && record.expiresAt > Date.now())),
   };
-  readonly service = new DecisionService(undefined, { decisions: this.repository as any, pendingDecisions: this.pendingRepository as any });
+  readonly service = new DecisionService(undefined, { decisions: this.repository as any, pendingDecisions: this.pendingRepository as any, cardWriter: this.cardWriter as any });
+  cardFor(id: string) { return this.repository.insert.mock.calls.find(call => call[0].id === id)?.[2] }
 }
 
 class PublishWorkerHarness extends FilesRequestPublishWorker {
@@ -66,9 +70,8 @@ class PublishWorkerHarness extends FilesRequestPublishWorker {
     decisions: any,
     metadata: Record<string, unknown> = { threadId: 'chat-thread', wsChannel: 'chat-channel' },
     resolver = new PublishApprovalRouter({ taskForThread: async() => null }),
-    readonly rootCards = { send: vi.fn(async(_target: { channel: string; threadId: string }, _card: Record<string, unknown>) => true) },
   ) {
-    super(coordinator, decisions, resolver, rootCards);
+    super(coordinator, decisions, resolver);
     (this as any).state = { metadata };
   }
 
@@ -84,7 +87,7 @@ class PublishWorkerHarness extends FilesRequestPublishWorker {
 }
 
 describe('Files request publish inline approval', () => {
-  it('emits a tool approval card bound to the exact DecisionService id and expiry', async() => {
+  it('saves one tool approval card bound to the exact DecisionService id and expiry, and emits none itself', async() => {
     // risk: irreversible side effects — the visible card must resolve the same durable approval that gates publication.
     const fixture = new DecisionServiceFixture();
     const coordinator = new PublishApprovalCoordinator(fixture.service, { deliver: async() => true }, wording);
@@ -99,21 +102,22 @@ describe('Files request publish inline approval', () => {
       expect(record.route).toBeUndefined();
       expect(record.expiresAt - record.createdAt).toBe(7 * 24 * 60 * 60_000);
       expect(record.approvalPresentation).toMatchObject({ reason: 'Publishing this draft will make it available to agents.', command: 'Files draft publication', origin: { kind: 'files_publish' } });
-      expect((worker as any).sentMessages).toHaveLength(1);
-      expect((worker as any).sentMessages[0]).toMatchObject({
-        content: '',
-        kind: 'tool_approval',
-        extras: { toolApproval: { approvalId: decision.decision_id, title: record.title, expiresAt: record.expiresAt, origin: { kind: 'files_publish' } } },
+      expect((worker as any).sentMessages).toHaveLength(0);
+      expect(fixture.cardFor(record.id)).toMatchObject({
+        decisionId: record.id, channel: 'chat-channel', threadId: 'chat-thread', kind: 'tool_approval',
+        card: { toolApproval: { approvalId: record.id, title: record.title, expiresAt: record.expiresAt, origin: { kind: 'files_publish' } } },
       });
+      expect(fixture.cardWriter.deliver).toHaveBeenCalledTimes(1);
       const final = await fixture.service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' });
       expect(final.settled).toBe(true);
     } finally { coordinator.dispose() }
   });
 
-  it('emits a child approval into its root chat and records who requested it', async() => {
+  it('places a hidden child approval card in its root chat and records who requested it', async() => {
     // risk: approval routing — hidden child threads have no human tab, so consent must reach the ancestry root with durable requester identity.
     const fixture = new DecisionServiceFixture();
     fixture.pendingRepository.ancestry.mockResolvedValue(['child-thread', 'root-thread']);
+    fixture.hops.set('child-thread', { visible: false, parentThreadId: 'root-thread', parentChannel: 'root-channel' });
     const job = {
       jobId: 'job-child', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'child-thread',
       parentThreadId: 'root-thread', parentChannel: 'root-channel', agentId: 'codex-luna-worker', label: 'Publish the agent',
@@ -128,7 +132,7 @@ describe('Files request publish inline approval', () => {
         conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
         requestedBy: { agentId: 'codex-luna-worker', label: 'Publish the agent', jobId: 'job-child', taskIndex: 2 },
       });
-      expect(worker.rootCards.send).toHaveBeenCalledWith({ channel: 'root-channel', threadId: 'root-thread' }, expect.objectContaining({ approvalId: record.id, origin: { kind: 'files_publish' } }));
+      expect(fixture.cardFor(record.id)).toMatchObject({ channel: 'root-channel', threadId: 'root-thread', card: { toolApproval: { approvalId: record.id, origin: { kind: 'files_publish' } } } });
       expect((worker as any).sentMessages ?? []).toHaveLength(0);
     } finally { coordinator.dispose() }
   });
@@ -153,21 +157,23 @@ describe('Files request publish inline approval', () => {
     } finally { coordinator.dispose() }
   });
 
-  it('does not report a request as delivered when the chat transport rejects the card', async() => {
-    // risk: approval routing — a publish request must not look actionable in chat when its card was dropped.
+  it('keeps the saved request and its card outbox entry when the chat transport rejects the first send', async() => {
+    // risk: approval routing — a dropped send must not lose the card or the request; the outbox replays it.
     const fixture = new DecisionServiceFixture();
+    fixture.cardWriter.deliver.mockResolvedValue(false);
     const coordinator = new PublishApprovalCoordinator(fixture.service, { deliver: async() => true }, wording);
     const worker = new PublishWorkerHarness(coordinator, fixture.service);
-    (worker as any).delivery = false;
 
     try {
-      await expect(worker.execute({ file_id: 'file-7', version_id: 'version-7' })).rejects.toThrow(/inline approval card could not be delivered/i);
+      const decision = JSON.parse((await worker.execute({ file_id: 'file-7', version_id: 'version-7' })).responseString);
+      expect(decision.status).toBe('pending');
       expect(fixture.records.size).toBe(1);
+      expect(fixture.cardFor(decision.decision_id)).toMatchObject({ decisionId: decision.decision_id, kind: 'tool_approval' });
     } finally { coordinator.dispose() }
   });
 
-  it('re-emits the same pending approval card on a retry without creating a second decision', async() => {
-    // risk: approval routing — a retried CLI call can recover a dropped card without duplicating consent records.
+  it('returns the same pending approval on a retry without creating a second decision or card', async() => {
+    // risk: approval routing — a retried CLI call must not duplicate consent records or cards.
     const record = {
       id: 'decision-10', conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'pending',
       title: 'Activate skill gate-test v2.0.0?', createdAt: Date.now(), expiresAt: Date.now() + 30 * 60_000,
@@ -182,9 +188,7 @@ describe('Files request publish inline approval', () => {
       const result = await worker.execute({ file_id: 'file-7', version_id: 'version-7' });
       expect(JSON.parse(result.responseString)).toMatchObject({ decision_id: 'decision-10', status: 'pending' });
       expect(fixture.repository.insert).not.toHaveBeenCalled();
-      expect((worker as any).sentMessages[0]).toMatchObject({
-        kind: 'tool_approval', extras: { toolApproval: { approvalId: 'decision-10', title: record.title, expiresAt: record.expiresAt } },
-      });
+      expect((worker as any).sentMessages).toHaveLength(0);
     } finally { coordinator.dispose() }
   });
 

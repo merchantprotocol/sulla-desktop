@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { adoptTransferredTab, applyTransferAdoption, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder } from './useBrowserTabs';
+import { adoptTransferredTab, applyTransferAdoption, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder } from './useBrowserTabs';
 
 // useBrowserTabs registers ipcRenderer listeners at module load. Mock the typed
 // wrapper so the spec never loads the real 'electron' package (binary path only in Node).
@@ -29,10 +29,11 @@ describe('tab-host persistence isolation', () => {
 describe('early tab transfer adoption', () => {
   it('applies an adopted tab before acknowledging transfer readiness', () => {
     // risk: dropped tab during tear-off into a newly-created window
-    const tabs: Array<{ id: string }> = [];
+    const tabs: BrowserTab[] = [];
+    const adopted: BrowserTab = { id: 'tab-new', url: 'about:blank', title: 'New Tab', favicon: '', loading: false, mode: 'browser' };
     let acknowledged = false;
-    applyTransferAdoption(tab => tabs.push(tab), { id: 'tab-new' }, () => { acknowledged = true; });
-    expect(tabs).toEqual([{ id: 'tab-new' }]);
+    applyTransferAdoption(tab => tabs.push(tab), adopted, () => { acknowledged = true; });
+    expect(tabs).toEqual([adopted]);
     expect(acknowledged).toBe(true);
   });
 });
@@ -107,7 +108,7 @@ describe('tab drop position and release ordering', () => {
     expect(shouldEnsureOneTab()).toBe(false);
     expect(shouldCloseAfterTransfer(0)).toBe(true);
     expect(shouldCloseAfterTransfer(1)).toBe(false);
-    applyTransferAdoption(() => undefined, { id: 'only' }, vi.fn());
+    applyTransferAdoption(() => undefined, { id: 'only', url: 'about:blank', title: 'Only', favicon: '', loading: false, mode: 'browser' }, vi.fn());
     expect(shouldEnsureOneTab()).toBe(true);
     expect(shouldCloseAfterTransfer(0)).toBe(false);
   });

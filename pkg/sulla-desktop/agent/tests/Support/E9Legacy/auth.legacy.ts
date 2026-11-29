@@ -11,7 +11,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { VaultConfig } from '../../../../../../services/sulla-vault/src/config';
 import type { Queryable } from '../../../../../../services/sulla-vault/src/db';
 
-export function makeLoginVerifier(loginHash: string, salt = randomBytes(16)): { salt: Buffer; verifier: Buffer } {
+export function makeLoginVerifier(loginHash: string, salt: Buffer = randomBytes(16)): { salt: Buffer; verifier: Buffer } {
   return { salt, verifier: scryptSync(loginHash, salt, 32) };
 }
 

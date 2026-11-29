@@ -11,7 +11,7 @@ vi.mock('../../../files/containerClient', () => ({ filesContainerRequest: harnes
 // process-wide composition root from starting another approval subscriber.
 vi.mock('../../../tools/toolRuntime', () => ({ toolRuntime: {
   publishApprovalCoordinator: { start: vi.fn() },
-  publishApprovalRouter: { requester: vi.fn(), cardTarget: vi.fn() },
+  publishApprovalRouter: { requester: vi.fn() },
 } }));
 vi.mock('../../../services/DecisionService', async(importOriginal) => {
   const actual = await importOriginal<typeof import('../../../services/DecisionService')>();
@@ -44,6 +44,7 @@ class InMemoryDecisionServiceFixture {
     }),
     expirePending: vi.fn(async(id: string) => this.records.get(id)),
   };
+  readonly cardWriter = { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) };
   readonly pendingRepository = {
     ancestry: vi.fn(async() => []),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value)),
@@ -52,6 +53,7 @@ class InMemoryDecisionServiceFixture {
     decisions: this.repository as any,
     pendingDecisions: this.pendingRepository as any,
     parentFyiNotifier: { notify: async() => undefined } as any,
+    cardWriter: this.cardWriter as any,
   });
 }
 
@@ -61,8 +63,7 @@ function worker() {
   const decisions = new InMemoryDecisionServiceFixture();
   const router = new PublishApprovalRouter({ taskForThread: async() => null });
   const coordinator = new PublishApprovalCoordinator(decisions.service, { deliver: async() => true }, new PublishApprovalOutcomeMessage({ name: async() => 'Jonathon' }));
-  const rootChat = { send: vi.fn(async() => true) };
-  const instance = new FilesRequestPublishWorker(coordinator, decisions.service, router, rootChat);
+  const instance = new FilesRequestPublishWorker(coordinator, decisions.service, router);
   instance.schemaDef = manifest.schemaDef;
   instance.name = manifest.name;
   instance.metadata.category = 'files';
@@ -107,7 +108,11 @@ describe('files_request_publish clear results', () => {
       '/v1/files/file-1/versions/version-1/publish-request', expect.anything(),
       expect.objectContaining({ method: 'POST', body: '{}' }),
     );
-    expect(call.instance.sendChatMessage).toHaveBeenCalledWith('', 'tool_approval', expect.objectContaining({ toolApproval: expect.objectContaining({ approvalId: payload.decision_id }) }));
+    // The one chat card is saved with the decision by DecisionService; the tool emits none of its own.
+    expect(call.decisions.repository.insert).toHaveBeenCalledWith(expect.objectContaining({ id: payload.decision_id }), expect.any(String),
+      expect.objectContaining({ decisionId: payload.decision_id, kind: 'tool_approval', threadId: 'thread-1' }));
+    expect(call.decisions.cardWriter.deliver).toHaveBeenCalledWith(expect.objectContaining({ decisionId: payload.decision_id }));
+    expect(call.instance.sendChatMessage).not.toHaveBeenCalled();
   });
 
   it('returns the same clear availability error for a Files transport timeout', async() => {
