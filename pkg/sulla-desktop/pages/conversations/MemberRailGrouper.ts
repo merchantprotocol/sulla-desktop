@@ -18,12 +18,13 @@ import type {
 
 type MemberRole = 'owner' | 'admin' | 'moderator' | 'member' | 'guest';
 type RowTag = { label: string; variant: ConversationMemberRailTagVariant };
-type GroupId = 'sulla-team' | 'owner' | 'admins' | 'moderators' | 'members' | 'guests' | 'agents' | 'online' | 'offline';
+type GroupId = 'sulla-team' | 'owner' | 'admins' | 'moderators' | 'members' | 'guests' | 'other-roles' | 'agents' | 'online' | 'offline';
 
 interface PlacedMember {
   member: ConversationMemberRailServerMember;
   person: ConversationMemberRailDirectoryPerson | undefined;
-  role: MemberRole;
+  /** Undefined when the server sent a role this build does not recognize; such members get no role tag or role group. */
+  role: MemberRole | undefined;
 }
 
 const ROLE_GROUP: Record<MemberRole, GroupId> = {
@@ -41,11 +42,11 @@ const ROLE_NAME: Record<MemberRole, string> = {
 };
 const GROUP_TITLE: Record<Exclude<GroupId, 'agents'>, string> = {
   'sulla-team': 'Sulla team', owner: 'Owner', admins: 'Admins', moderators: 'Moderators', members: 'Members',
-  guests: 'Guests', online: 'Online', offline: 'Offline',
+  guests: 'Guests', 'other-roles': 'Other roles', online: 'Online', offline: 'Offline',
 };
 /** Section order from the approved mockup's sideHtml(). */
-const ORGANIZATION_ORDER: readonly GroupId[] = ['owner', 'admins', 'moderators', 'members', 'guests', 'agents'];
-const PUBLIC_ORDER: readonly GroupId[] = ['sulla-team', 'owner', 'admins', 'agents', 'moderators', 'online', 'offline', 'members', 'guests'];
+const ORGANIZATION_ORDER: readonly GroupId[] = ['owner', 'admins', 'moderators', 'members', 'guests', 'other-roles', 'agents'];
+const PUBLIC_ORDER: readonly GroupId[] = ['sulla-team', 'owner', 'admins', 'agents', 'moderators', 'online', 'offline', 'members', 'guests', 'other-roles'];
 const AVATAR_TONES: readonly ConversationMemberRailAvatarTone[] = ['', 'm', 'd', 'p', 'r', 't'];
 const PRESENCE_LABEL: Record<Exclude<ConversationMemberRailPresence, 'offline'>, string> = {
   online: 'Online', busy: 'Busy', away: 'Away',
@@ -92,6 +93,7 @@ export class MemberRailGrouper {
     return {
       ...(input.layout === 'organization' ? { serverCard: this.serverCard(input.serverName, members.length, selfRole) } : {}),
       ...(selfRole === 'guest' && input.serverName.trim() ? { guestServerName: input.serverName.trim() } : {}),
+      ...(selfRole === 'guest' && input.guestAgentPosting === 'blocked' ? { guestAgentsBlocked: true } : {}),
       groups,
     };
   }
@@ -102,19 +104,20 @@ export class MemberRailGrouper {
     return this.toGroup('agents', title, agents.map(agent => this.agentRow(agent, currentUserId)), currentUserId);
   }
 
-  private organizationPlacement({ role }: PlacedMember): { group: GroupId; tag: RowTag } {
-    return { group: ROLE_GROUP[role], tag: ROLE_TAG[role] };
+  /** Unrecognized roles sit untagged in their own neutral group so nobody is shown with a role they don't have. */
+  private organizationPlacement({ role }: PlacedMember): { group: GroupId; tag?: RowTag } {
+    return role ? { group: ROLE_GROUP[role], tag: ROLE_TAG[role] } : { group: 'other-roles' };
   }
 
   /** Public servers: team first, then staff roles, then everyone else by presence when it is known. */
   private publicPlacement({ person, role }: PlacedMember): { group: GroupId; tag?: RowTag } {
     if (person?.isSullaTeam === true) {
-      return { group: 'sulla-team', tag: role === 'member' || role === 'guest' ? { label: 'Team', variant: 'team' } : ROLE_TAG[role] };
+      return { group: 'sulla-team', tag: role && role !== 'member' && role !== 'guest' ? ROLE_TAG[role] : { label: 'Team', variant: 'team' } };
     }
-    if (role !== 'member' && role !== 'guest') return { group: ROLE_GROUP[role], tag: ROLE_TAG[role] };
+    if (role && role !== 'member' && role !== 'guest') return { group: ROLE_GROUP[role], tag: ROLE_TAG[role] };
     if (person?.presence === 'offline') return { group: 'offline' };
     if (person?.presence) return { group: 'online' };
-    return { group: ROLE_GROUP[role], tag: ROLE_TAG[role] };
+    return role ? { group: ROLE_GROUP[role], tag: ROLE_TAG[role] } : { group: 'other-roles' };
   }
 
   private toGroup(id: GroupId, title: string, rows: ConversationMemberRailRow[], currentUserId?: string): ConversationMemberRailGroup {
@@ -197,15 +200,18 @@ export class MemberRailGrouper {
     });
   }
 
-  private normalizeRole(role: string): MemberRole {
+  /** Returns undefined for roles this build doesn't know; never coerces them into Member. */
+  private normalizeRole(role: unknown): MemberRole | undefined {
+    if (typeof role !== 'string') return undefined;
     switch (role.trim().toLowerCase()) {
     case 'owner': return 'owner';
     case 'admin':
     case 'administrator': return 'admin';
     case 'moderator':
     case 'mod': return 'moderator';
+    case 'member': return 'member';
     case 'guest': return 'guest';
-    default: return 'member';
+    default: return undefined;
     }
   }
 

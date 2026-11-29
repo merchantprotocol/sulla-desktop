@@ -35,6 +35,11 @@ export interface ConversationMemberRailInput {
   currentUserId?: string;
   /** Heading for the agents group; the A2A channel uses "Agents in this channel". */
   agentsTitle?: ConversationMemberRailAgentsTitle;
+  /**
+   * Whether the server lets a guest's agent post. No data source supplies this today; leave it unset
+   * and the rail omits the mockup's "Your agent can't post here." sentence rather than guessing.
+   */
+  guestAgentPosting?: 'allowed' | 'blocked';
 }
 
 export type ConversationMemberRailAgentsTitle = 'Agents' | 'Agents in this channel' | 'Agents posting here';
@@ -87,6 +92,8 @@ export interface ConversationMemberRailView {
   serverCard?: ConversationMemberRailServerCard;
   /** Present only when the current user's real role is guest. */
   guestServerName?: string;
+  /** True only when the current user is a guest and the caller said guest agents are blocked. */
+  guestAgentsBlocked?: boolean;
   groups: readonly ConversationMemberRailGroup[];
 }
 

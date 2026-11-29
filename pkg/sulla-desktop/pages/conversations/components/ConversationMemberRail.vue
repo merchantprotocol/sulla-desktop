@@ -19,7 +19,7 @@ defineProps<ConversationMemberRailProps>();
       </div>
     </div>
     <div v-if="view.guestServerName" class="card meta guest">
-      You're a <b>Guest</b> in {{ view.guestServerName }}.
+      You're a <b>Guest</b> in {{ view.guestServerName }}. You see only channels shared with guests.<template v-if="view.guestAgentsBlocked"> Your agent can't post here.</template>
     </div>
     <!-- Org A2A channels put "Delivery today" here, between the server card and the groups. -->
     <slot name="lead" />

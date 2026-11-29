@@ -56,12 +56,29 @@ describe('MemberRailGrouper', () => {
     }));
 
     expect(summary(view)).toEqual([
-      ['owner', 'Owner', 1], ['admins', 'Admins', 1], ['members', 'Members', 2], ['guests', 'Guests', 1], ['agents', 'Agents', 1],
+      ['owner', 'Owner', 1], ['admins', 'Admins', 1], ['members', 'Members', 1], ['guests', 'Guests', 1],
+      ['other-roles', 'Other roles', 1], ['agents', 'Agents', 1],
     ]);
     expect(view.groups.flatMap(group => group.members.map(row => [row.displayName, row.tag?.variant]))).toEqual([
-      ['You', 'owner'], ['Alex Kim', 'admin'], ['Maya Ross', 'member'], ['x', 'member'], ['g', 'guest'], ['Release Manager', 'agent'],
+      ['You', 'owner'], ['Alex Kim', 'admin'], ['Maya Ross', 'member'], ['g', 'guest'], ['x', undefined], ['Release Manager', 'agent'],
     ]);
     expect(totalRows(view)).toBe(6);
+  });
+
+  it('never claims a role for a member whose server role is unrecognized', () => {
+    // risk: permissions; an unknown role must not be shown as Member (or any role), yet the person is still counted once
+    const members = [{ userId: 'me', role: 'some-future-role' }, { userId: 'on', role: 'billing-viewer' }, { userId: 'raw', role: '' }];
+    const people = [{ userId: 'on', displayName: 'On Line', presence: 'online' as const }];
+    const org = new MemberRailGrouper().build(input({ members, people, currentUserId: 'me' }));
+
+    expect(summary(org)).toEqual([['other-roles', 'Other roles', 3]]);
+    expect(org.groups[0].members.every(row => row.tag === undefined)).toBe(true);
+    expect(org.serverCard?.summary).toBe('Organization · 3 members');
+
+    const pub = new MemberRailGrouper().build(input({ layout: 'public', members, people, currentUserId: 'me' }));
+    expect(summary(pub)).toEqual([['online', 'Online', 1], ['other-roles', 'Other roles', 2]]);
+    expect(pub.groups.flatMap(group => group.members.map(row => row.tag))).toEqual([undefined, undefined, undefined]);
+    expect(totalRows(pub)).toBe(3);
   });
 
   it('counts a user repeated by the members route only once', () => {
@@ -131,5 +148,17 @@ describe('MemberRailGrouper', () => {
     const members = [{ userId: 'me', role: 'guest' }, { userId: 'them', role: 'admin' }];
     expect(new MemberRailGrouper().build(input({ serverName: 'Northwind', members, currentUserId: 'me' })).guestServerName).toBe('Northwind');
     expect(new MemberRailGrouper().build(input({ serverName: 'Northwind', members, currentUserId: 'them' })).guestServerName).toBeUndefined();
+  });
+
+  it('says a guest\'s agent cannot post only when the caller supplies a blocking policy', () => {
+    // risk: permissions; the rail must not claim agents are blocked (or allowed) without a real policy
+    const members = [{ userId: 'me', role: 'guest' }, { userId: 'them', role: 'admin' }];
+    const build = (guestAgentPosting?: 'allowed' | 'blocked', currentUserId = 'me') =>
+      new MemberRailGrouper().build(input({ serverName: 'Northwind', members, currentUserId, guestAgentPosting }));
+
+    expect(build().guestAgentsBlocked).toBeUndefined();
+    expect(build('allowed').guestAgentsBlocked).toBeUndefined();
+    expect(build('blocked').guestAgentsBlocked).toBe(true);
+    expect(build('blocked', 'them').guestAgentsBlocked).toBeUndefined();
   });
 });

@@ -60,4 +60,31 @@ describe('OrgConversationsIpcController conversation-servers:channel-agents', ()
     await expect(result).rejects.toBeInstanceOf(A2aCloudError);
     await expect(result).rejects.toMatchObject({ code: 'session_expired' });
   });
+
+  it.each([
+    ['nothing', undefined],
+    ['null', null],
+    ['a bare string', 'server-1'],
+    ['an array', ['s', 'c']],
+    ['a missing channelId', { serverId: 's' }],
+    ['an empty serverId', { serverId: '', channelId: 'c' }],
+    ['a whitespace-only channelId', { serverId: 's', channelId: '   ' }],
+    ['padded ids', { serverId: ' s', channelId: 'c' }],
+    ['a non-string id', { serverId: 42, channelId: 'c' }],
+    ['an oversized id', { serverId: 's'.repeat(129), channelId: 'c' }],
+    ['a control character', { serverId: 's', channelId: 'c\nX-Injected: 1' }],
+  ])('rejects %s before calling Cloud', async(_label, payload) => {
+    // risk: tenant isolation; a malformed renderer payload must never become a Cloud request
+    const requests: string[] = [];
+    const ipc = register(new ConversationServersCloudClient(
+      async(_method, path) => {
+        requests.push(path);
+        return new Response(JSON.stringify({ agents: [] }), { status: 200 });
+      },
+      async() => 'desktop-test-device',
+    ));
+
+    await expect(ipc.invoke('conversation-servers:channel-agents', payload)).rejects.toBeInstanceOf(TypeError);
+    expect(requests).toEqual([]);
+  });
 });

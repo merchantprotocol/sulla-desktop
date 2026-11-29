@@ -7,6 +7,7 @@ import Logging from '@pkg/utils/logging';
 import { ConversationServersCloudClient, type CreateConversationServerInput } from './ConversationServersCloudClient';
 import { ConversationChannelInteractionsCloudClient } from './ConversationChannelInteractionsCloudClient';
 import { ConversationChannelAdminCloudClient } from './ConversationChannelAdminCloudClient';
+import { ConversationChannelRefValidator } from './ConversationChannelRefValidator';
 import type { ConversationChannelCreateInput } from '../shared/conversationChannelAdminContract';
 import type { ChannelAgent } from '../shared/conversationServerA2a';
 import type {
@@ -43,6 +44,7 @@ export class OrgConversationsIpcController implements IpcController {
       undefined,
       Logging.background,
     ),
+    private readonly channelRefs: ConversationChannelRefValidator = new ConversationChannelRefValidator(),
   ) {}
 
   /** Org roles and invitations are keyed by the org id, which the backend resolves for the requested org. */
@@ -61,7 +63,10 @@ export class OrgConversationsIpcController implements IpcController {
     this.ipc.handle('conversation-servers:create-channel', (_event, input: ConversationChannelCreateInput) => this.channelAdmin.createChannel(input));
     this.ipc.handle('conversation-servers:channels', (_event, serverId: string) => this.servers.channels(serverId));
     this.ipc.handle('conversation-servers:members', (_event, serverId: string) => this.servers.members(serverId));
-    this.ipc.handle('conversation-servers:channel-agents', (_event, input: { serverId: string; channelId: string }): Promise<ChannelAgent[]> => this.servers.listChannelAgents(input.serverId, input.channelId));
+    this.ipc.handle('conversation-servers:channel-agents', async(_event, input: unknown): Promise<ChannelAgent[]> => {
+      const { serverId, channelId } = this.channelRefs.parse(input);
+      return this.servers.listChannelAgents(serverId, channelId);
+    });
     this.ipc.handle('conversation-servers:channel-preference', (_event, input: { serverId: string; channelId: string }) => this.servers.channelPreference(input.serverId, input.channelId));
     this.ipc.handle('conversation-servers:set-default', (_event, input: { serverId: string; level: 'all' | 'mentions' | 'nothing' }) => this.servers.setServerDefault(input.serverId, input.level));
     this.ipc.handle('conversation-servers:set-channel-notification', (_event, input: { serverId: string; channelId: string; level: 'all' | 'mentions' | 'nothing' | null }) => this.servers.setChannelPreference(input.serverId, input.channelId, input.level));
