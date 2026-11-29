@@ -994,11 +994,13 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
   background: radial-gradient(closest-side, color-mix(in srgb, var(--glow-c) 76%, transparent), color-mix(in srgb, var(--glow-c) 36%, transparent) 55%, transparent);
   opacity: 0; transform: none; transition: opacity 300ms var(--glow-ease), transform 300ms var(--glow-ease); will-change: opacity, transform;
 }
-/* ChatPage clips its column; keep the halo inside the wrapper's safe x padding on narrow panes.
-   At a 760px capsule the wide halo overhangs 45px + 1.5% of 850px ≈ 58px per side, which needs a
-   wrap of at least 876px; below that the -8px halo overhangs at most ≈ 19.6px of the 20px padding. */
+/* ChatPage clips its column; keep the halo inside the wrapper's 20px side padding on narrower panes.
+   The container width is the wrap's content box. A 760px capsule centred in it gets
+   (content + 40 - 760) / 2 px per side, and the wide halo overhangs 45px + 1.5% of 850px ≈ 58px,
+   so it needs a content box of at least 836px; 880px leaves margin. Below that the halo spreads
+   exactly the 20px padding with no extra x-scale. */
 @container composer-wrap (max-width: 880px) {
-  .composer-halo { left: -8px; right: -8px; }
+  .composer-halo { left: -20px; right: -20px; --glow-scale-x: 1; }
 }
 @container composer-wrap (max-width: 680px) {
   .composer-halo { left: -10px; right: -10px; --glow-scale-x: 1; }
