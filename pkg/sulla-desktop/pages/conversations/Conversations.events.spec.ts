@@ -1,0 +1,150 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// @vitest-environment jsdom
+
+// Integration coverage for the wired page: the real Conversations.vue, ConversationsPageController,
+// controllers, gateways and DesktopConversationServersIpc, with only Electron's renderer IPC faked.
+// A broken emit/listener route anywhere between a click and the IPC call fails these specs.
+
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/pages/SecretaryMode.vue', () => ({ default: { name: 'SecretaryMode', render: () => null } }));
+
+import Conversations from './Conversations.vue';
+
+const ME = 'user-me';
+const orgServer = { id: 'org-srv', name: 'Acme HQ', visibility: 'organization', orgId: 'org-1', ownerUserId: ME, notificationDefault: 'all' };
+const publicServer = { id: 'pub-srv', name: 'Makers', visibility: 'public', ownerUserId: 'someone-else', notificationDefault: 'all' };
+const textChannel = (id: string, serverId: string) => ({ id, serverId, name: id, kind: 'text', private: false, notificationLevel: 'all' });
+
+/** A fake main process: answers every channel the page reads, records every write, and keeps server-side state. */
+class FakeConversationsMain {
+  readonly orgChannels = [textChannel('general', 'org-srv')];
+  joined = false;
+  createdCount = 0;
+
+  answer(channel: string, arg?: unknown): Promise<unknown> {
+    switch (channel) {
+    case 'org-conversations:organizations': return Promise.resolve([{ orgId: 'org-1', name: 'Acme', memberCount: 2 }]);
+    case 'org-conversations:directory': return Promise.resolve({ directory: { people: [{ id: ME, name: 'Ada Owner' }, { id: 'user-bea', name: 'Bea Member' }] } });
+    case 'org-conversations:participant': return Promise.resolve({ userId: ME });
+    case 'org-conversations:memberships': return Promise.resolve({ memberships: [{ userId: ME, role: 'owner' }, { userId: 'user-bea', role: 'member' }] });
+    case 'org-conversations:inbox': return Promise.resolve({ messages: [] });
+    case 'org-conversations:contact-requests': return Promise.resolve({ requests: [] });
+    case 'org-conversations:invitations': return Promise.resolve({ invitations: [] });
+    case 'accounts:profile': return Promise.resolve({ id: ME, displayName: 'Ada Owner' });
+    case 'sulla-cloud-connection:get-status': return Promise.resolve({ signedIn: true, channel: { state: 'connected' } });
+    case 'conversation-servers:list': return Promise.resolve(arg === 'org-1' ? [orgServer] : [publicServer]);
+    case 'conversation-servers:channels': return Promise.resolve(arg === 'org-srv' ? [...this.orgChannels] : [textChannel('lobby', 'pub-srv')]);
+    case 'conversation-servers:members': return Promise.resolve(arg === 'pub-srv' && this.joined ? [{ userId: ME, role: 'member' }] : []);
+    case 'conversation-servers:channel-agents': return Promise.resolve([]);
+    case 'conversation-servers:channel-preference': return Promise.resolve({ level: 'all', preference: null, channelOverride: null });
+    case 'conversation-servers:unread': return Promise.resolve({ channels: [] });
+    case 'conversation-servers:capabilities': return Promise.resolve({ conversationChannelThreads: false, conversationChannelReactions: false, conversationChannelPins: false });
+    case 'conversation-servers:messages-full': return Promise.resolve({ messages: [], hasMore: false, nextBefore: null, latestSeq: 0 });
+    // Cloud refuses a non-member's public channel read; the page must offer Join instead of an error.
+    case 'conversation-servers:messages': return this.joined ? Promise.resolve({ messages: [], hasMore: false }) : Promise.reject(new Error('Conversation server request failed (403)'));
+    case 'conversation-servers:join': this.joined = true; return Promise.resolve({ ok: true, serverId: arg });
+    case 'conversation-servers:create-channel': return this.createChannel(arg as { serverId: string; name: string; kind: string; private: boolean });
+    default: return Promise.resolve(undefined);
+    }
+  }
+
+  private async createChannel(input: { serverId: string; name: string; kind: string; private: boolean }): Promise<unknown> {
+    this.createdCount += 1;
+    // Held open briefly so a second click lands while the first create is still in flight.
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const created = { id: `${ input.name }-id`, serverId: input.serverId, name: input.name, kind: input.kind, private: input.private, memberUserIds: [ME] };
+    this.orgChannels.push({ ...textChannel(created.id, created.serverId), name: created.name });
+    return created;
+  }
+}
+
+function callsTo(channel: string): unknown[][] {
+  return invoke.mock.calls.filter(call => call[0] === channel);
+}
+
+async function openServer(wrapper: VueWrapper, label: string): Promise<void> {
+  await vi.waitFor(() => expect(wrapper.find(`[aria-label="${ label }"]`).exists()).toBe(true));
+  await wrapper.get(`[aria-label="${ label }"]`).trigger('click');
+  await flushPromises();
+}
+
+describe('Conversations page wiring (component events → controllers → IPC)', () => {
+  let main: FakeConversationsMain;
+  let wrapper: VueWrapper | null = null;
+
+  beforeEach(() => {
+    main = new FakeConversationsMain();
+    invoke.mockReset();
+    invoke.mockImplementation((channel: string, arg?: unknown) => main.answer(channel, arg));
+  });
+
+  afterEach(() => {
+    wrapper?.unmount();
+    wrapper = null;
+  });
+
+  it('saves a channel bell change as that channel\'s notification preference', async () => {
+    // risk: notification settings; the sidebar bell must reach set-channel-notification for the right server and channel
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await openServer(wrapper, 'Open Acme HQ · Organization');
+    await vi.waitFor(() => expect(wrapper!.find('button.bell').exists()).toBe(true));
+
+    await wrapper.get('button.bell').trigger('click');
+    const nothing = wrapper.findAll('.notify-menu button[role="menuitemradio"]').find(button => button.text().startsWith('Nothing'));
+    expect(nothing).toBeDefined();
+    await nothing!.trigger('click');
+    await flushPromises();
+
+    expect(callsTo('conversation-servers:set-channel-notification')).toEqual([
+      ['conversation-servers:set-channel-notification', { serverId: 'org-srv', channelId: 'general', level: 'nothing' }],
+    ]);
+    // The managers-only "Default for everyone" group is a different write and must not fire.
+    expect(callsTo('conversation-servers:set-channel-override')).toHaveLength(0);
+    expect(wrapper.find('.notify-menu').exists()).toBe(false);
+  });
+
+  it('creates exactly one channel from the dialog\'s Create channel button, even on a double click', async () => {
+    // risk: duplicate side effect; a double submit must not create two channels in Cloud
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await openServer(wrapper, 'Open Acme HQ · Organization');
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Create channel"]').exists()).toBe(true));
+
+    await wrapper.get('[aria-label="Create channel"]').trigger('click');
+    await wrapper.get('#create-channel-name').setValue('design-review');
+    const confirm = wrapper.get('[aria-label="Create a channel"] .mfoot .btn.pri');
+    await confirm.trigger('click');
+    await confirm.trigger('click');
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Create a channel"]').exists()).toBe(false));
+    await flushPromises();
+
+    expect(callsTo('conversation-servers:create-channel')).toEqual([
+      ['conversation-servers:create-channel', { serverId: 'org-srv', name: 'design-review', kind: 'text', private: false }],
+    ]);
+    expect(main.createdCount).toBe(1);
+    // The new channel is opened in the sidebar after the reload.
+    expect(wrapper.find('.ch.on .nm').text()).toBe('design-review');
+  });
+
+  it('joins a public server from the locked composer and unlocks posting', async () => {
+    // risk: membership; the locked composer's Join must call join for this server once, then let the member post
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await openServer(wrapper, 'Open Makers · Public');
+    await vi.waitFor(() => expect(wrapper!.find('.composer.locked').exists()).toBe(true));
+    expect(wrapper.find('.composer textarea').exists()).toBe(false);
+    const join = wrapper.findAll('.composer.locked button').find(button => button.text() === 'Join server');
+    expect(join).toBeDefined();
+
+    await join!.trigger('click');
+    await flushPromises();
+
+    expect(callsTo('conversation-servers:join')).toEqual([['conversation-servers:join', 'pub-srv']]);
+    await vi.waitFor(() => expect(wrapper!.find('.composer textarea').exists()).toBe(true));
+    expect(wrapper.find('.composer.locked').exists()).toBe(false);
+  });
+});

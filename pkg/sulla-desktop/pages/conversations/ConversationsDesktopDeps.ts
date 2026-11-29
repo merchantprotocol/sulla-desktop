@@ -1,0 +1,73 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { ConversationChannelAdminGateway } from './ConversationChannelAdminGateway';
+import { ConversationChannelInteractionsGateway } from './ConversationChannelInteractionsGateway';
+import { ConversationChannelMessageNormalizer } from './ConversationChannelMessageNormalizer';
+import { ConversationDiscoveryGateway, type ConversationDiscoveryIpcClient } from './ConversationDiscoveryGateway';
+import type { ConversationInboxIpc } from './ConversationInboxController';
+import { DesktopConversationServerChannelViewGateway, DesktopConversationServerIpcClient } from './ConversationServerChannelViewGateway';
+import { DesktopConversationServersIpc } from './ConversationServersIpc';
+import type { ConversationsPageDeps } from './ConversationsPageController';
+import type { OrgConversationsGateway } from './OrgConversationsData';
+
+type ElectronIpcRenderer = typeof import('@pkg/utils/ipcRenderer').ipcRenderer;
+
+/** Narrows Discover's renderer contract to Electron's channel-specific typed invoke calls. */
+export class DesktopConversationDiscoveryIpc implements ConversationDiscoveryIpcClient {
+  constructor(private readonly ipc: ElectronIpcRenderer) {}
+
+  invoke(channel: Parameters<ConversationDiscoveryIpcClient['invoke']>[0], ...args: unknown[]): Promise<unknown> {
+    if (channel === 'conversation-servers:discover') return this.ipc.invoke(channel);
+    const value = typeof args[0] === 'string' ? args[0] : '';
+    return channel === 'conversation-servers:join' ? this.ipc.invoke(channel, value) : this.ipc.invoke(channel, value);
+  }
+}
+
+/** Builds the Conversations page's dependencies on Electron's renderer IPC: the same channels as before. */
+export class ConversationsDesktopDeps {
+  constructor(private readonly ipc: ElectronIpcRenderer, private readonly host: Pick<Window, 'setTimeout' | 'clearTimeout'>) {}
+
+  build(): ConversationsPageDeps {
+    const ipc = this.ipc;
+    const channelIpc = new DesktopConversationServerIpcClient(ipc);
+    const normalizer = new ConversationChannelMessageNormalizer();
+    const interactions = new ConversationChannelInteractionsGateway(channelIpc, normalizer);
+    return {
+      inboxGateway: this.inboxGateway(),
+      inboxIpc: this.inboxIpc(),
+      serversIpc: new DesktopConversationServersIpc(ipc),
+      channelGateway: refreshUnread => new DesktopConversationServerChannelViewGateway(channelIpc, interactions, normalizer, refreshUnread),
+      channelCreator: new ConversationChannelAdminGateway(channelIpc),
+      discovery: new ConversationDiscoveryGateway(new DesktopConversationDiscoveryIpc(ipc)),
+      profile: async () => {
+        const profile = await ipc.invoke('accounts:profile');
+        return profile?.id && profile.displayName ? { id: profile.id, displayName: profile.displayName } : null;
+      },
+      timers: { setTimeout: (callback, delay) => this.host.setTimeout(callback, delay), clearTimeout: handle => this.host.clearTimeout(handle) },
+    };
+  }
+
+  private inboxGateway(): OrgConversationsGateway {
+    const ipc = this.ipc;
+    return {
+      directory: org => ipc.invoke('org-conversations:directory', org),
+      inbox: org => ipc.invoke('org-conversations:inbox', org),
+      participant: org => ipc.invoke('org-conversations:participant', org),
+      contactRequests: org => ipc.invoke('org-conversations:contact-requests', org),
+      memberships: org => ipc.invoke('org-conversations:memberships', org),
+      invitations: org => ipc.invoke('org-conversations:invitations', org),
+    };
+  }
+
+  private inboxIpc(): ConversationInboxIpc {
+    const ipc = this.ipc;
+    return {
+      organizations: () => ipc.invoke('org-conversations:organizations'),
+      participant: org => ipc.invoke('org-conversations:participant', org),
+      start: request => ipc.invoke('org-conversations:start', request),
+      send: input => ipc.invoke('org-conversations:send', input),
+    };
+  }
+}

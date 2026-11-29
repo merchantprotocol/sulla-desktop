@@ -9,10 +9,12 @@ import type { ConversationComposerProps } from './ConversationComposer.types';
 const props = withDefaults(defineProps<ConversationComposerProps>(), {
   agentChannel: false,
   lockedReason: null,
+  lockedAction: null,
   disabled: false,
   sending: false,
   sendError: null,
   mentionCandidates: () => [],
+  agentMentionsAvailable: false,
   attachmentsAvailable: false,
 });
 
@@ -21,6 +23,7 @@ const emit = defineEmits<{
   submit: [value: string];
   attach: [];
   'mention-selected': [candidate: ConversationMentionCandidate];
+  'locked-action': [];
 }>();
 
 const editor = new ConversationComposerEditor();
@@ -28,8 +31,10 @@ const textarea = ref<HTMLTextAreaElement | null>(null);
 const mention = ref<(ConversationMentionTrigger & { kind?: ConversationMentionCandidate['kind'] }) | null>(null);
 
 const canSend = computed(() => editor.canSend(props.value, { disabled: props.disabled, sending: props.sending }));
-const agentCandidates = computed(() => editor.filter(props.mentionCandidates, '', 'agent'));
-const visibleCandidates = computed(() => mention.value ? editor.filter(props.mentionCandidates, mention.value.query, mention.value.kind) : []);
+// Agent candidates only count when agent mentions are supported; otherwise they are never pickable.
+const pickable = computed(() => props.agentMentionsAvailable ? props.mentionCandidates : editor.filter(props.mentionCandidates, '', 'human'));
+const agentCandidates = computed(() => editor.filter(pickable.value, '', 'agent'));
+const visibleCandidates = computed(() => mention.value ? editor.filter(pickable.value, mention.value.query, mention.value.kind) : []);
 const hint = computed(() => props.agentChannel ? 'Enter to send' : 'Enter to send · Shift+Enter for a new line');
 
 function onInput(event: Event): void {
@@ -38,7 +43,7 @@ function onInput(event: Event): void {
   if (value !== input.value) input.value = value;
   emit('update:value', value);
   const trigger = editor.trigger(value, input.selectionStart ?? value.length);
-  mention.value = trigger && props.mentionCandidates.length ? trigger : null;
+  mention.value = trigger && pickable.value.length ? trigger : null;
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -82,8 +87,8 @@ async function pick(candidate: ConversationMentionCandidate): Promise<void> {
 <template>
   <div class="composer" :class="{ locked: !!lockedReason }">
     <div class="box">
-      <div v-if="agentChannel && !lockedReason" class="as"><ConversationPaneIcon name="eye" />People and agents in this channel see your reply. Only agents you @mention act on it.</div>
-      <div v-if="lockedReason" class="cr"><span class="hint">{{ lockedReason }}</span></div>
+      <div v-if="agentChannel && !lockedReason" class="as"><ConversationPaneIcon name="eye" />People and agents in this channel see your reply.<template v-if="agentMentionsAvailable"> Only agents you @mention act on it.</template></div>
+      <div v-if="lockedReason" class="cr"><span class="hint">{{ lockedReason }}</span><template v-if="lockedAction"><span class="sp" /><button class="btn sm pri" type="button" @click="emit('locked-action')">{{ lockedAction }}</button></template></div>
       <template v-else>
         <textarea
           ref="textarea"

@@ -33,6 +33,21 @@ describe('ConversationComposerEditor', () => {
     expect(editor.clamp('short')).toBe('short');
   });
 
+  it('never splits an emoji or combined character at the 4,000-unit boundary', () => {
+    // risk: data integrity; a lone surrogate half would be sent as a broken character
+    const thumbs = '👍🏽'; // four UTF-16 units: one grapheme
+    const clipped = editor.clamp(`${ 'x'.repeat(3998) }${ thumbs }tail`);
+    expect(clipped).toBe('x'.repeat(3998));
+    expect(clipped.length).toBeLessThanOrEqual(4000);
+    const family = '👩‍👩‍👧';
+    const fits = editor.clamp(`${ 'x'.repeat(4000 - family.length) }${ family }more`);
+    expect(fits.endsWith(family)).toBe(true);
+    expect(fits).toHaveLength(4000);
+    const pair = editor.clamp(`${ 'x'.repeat(3999) }😀`);
+    expect(pair).toBe('x'.repeat(3999));
+    expect(/[\uD800-\uDBFF]$/u.test(pair)).toBe(false);
+  });
+
   it('treats Enter as send but never Shift+Enter or an IME confirmation', () => {
     // risk: irreversible side effect; confirming Japanese/Chinese input must not send a half-typed message
     expect(editor.isSubmitKey(key())).toBe(true);

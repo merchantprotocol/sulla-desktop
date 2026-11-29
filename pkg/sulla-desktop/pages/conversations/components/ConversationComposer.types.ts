@@ -17,10 +17,17 @@ export interface ConversationComposerProps {
   agentChannel?: boolean;
   /** When set, the composer is the mockup's `.composer.locked` with this line instead of a textarea. */
   lockedReason?: string | null;
+  /** A real action beside the locked line (e.g. "Join server"); emitted as `locked-action`. */
+  lockedAction?: string | null;
   disabled?: boolean;
   sending?: boolean;
   sendError?: string | null;
   mentionCandidates?: readonly ConversationMentionCandidate[];
+  /**
+   * The mockup's `@ Agent` picker and "Only agents you @mention act on it" line. Cloud drops agent mention
+   * tokens from human posts today, so this stays false (no dead control) until that contract exists.
+   */
+  agentMentionsAvailable?: boolean;
   /** No upload contract exists yet, so the attach button stays hidden unless this is true. */
   attachmentsAvailable?: boolean;
 }

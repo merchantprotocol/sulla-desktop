@@ -3,263 +3,202 @@
   Copyright (c) 2025-2026 Merchant Protocol LLC.
   SPDX-License-Identifier: GPL-2.0-or-later
 -->
+<!-- The one Conversations page: the approved shell (servers-and-channels.html) for DMs, servers, Discover and create. -->
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import SecretaryMode from '@pkg/pages/SecretaryMode.vue';
-import { ConversationProjection, type ConversationMessageData, type ConversationThreadProjection } from './ConversationProjection';
-import { CONV_STORE, ConversationScreenStore, type LiveSnapshot, type MessageView, type OrgView, type PersonView, type RequestView, type ThreadView } from './ConversationScreenStore';
-import { ConversationViewBuilder } from './ConversationViewBuilder';
-import { ConversationDataState, OrgConversationsLoader, type OrgConversationsGateway } from './OrgConversationsData';
-import ConvList from './components/ConvList.vue';
-import ConvNav from './components/ConvNav.vue';
-import ConvSide from './components/ConvSide.vue';
-import ConvThread from './components/ConvThread.vue';
-import ConversationServersPanel from './components/ConversationServersPanel.vue';
-
-type Org = { orgId: string; name: string; slug?: string; memberCount: number };
-type MessageData = ConversationMessageData;
+import type { ConversationCloudStatus } from './ConversationInboxController';
+import { ConversationsDesktopDeps } from './ConversationsDesktopDeps';
+import { ConversationsPageController } from './ConversationsPageController';
+import ConversationA2aInfoPanel from './components/ConversationA2aInfoPanel.vue';
+import ConversationChannelPane from './components/ConversationChannelPane.vue';
+import ConversationChannelSidebar from './components/ConversationChannelSidebar.vue';
+import ConversationDiscoverSidebar from './components/ConversationDiscoverSidebar.vue';
+import ConversationDmSidebar from './components/ConversationDmSidebar.vue';
+import ConversationEmptyPane from './components/ConversationEmptyPane.vue';
+import ConversationMemberRail from './components/ConversationMemberRail.vue';
+import ConversationPeoplePane from './components/ConversationPeoplePane.vue';
+import ConversationServerDiscovery from './components/ConversationServerDiscovery.vue';
+import ConversationServerRail from './components/ConversationServerRail.vue';
+import ConversationShell from './components/ConversationShell.vue';
+import ConversationThreadPane from './components/ConversationThreadPane.vue';
+import CreateConversationChannelDialog from './components/CreateConversationChannelDialog.vue';
+import CreateConversationServerDialog from './components/CreateConversationServerDialog.vue';
 
 const props = defineProps<{ tabId: string }>();
-defineEmits<{ (event: 'set-mode', mode: string): void }>();
+const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
 
-// Data layer: org list, directory, inbox, participant, start and send, all through the existing IPC.
-const organizations = ref<Org[]>([]), activeOrg = ref(''), sending = ref(false), secretaryOpen = ref(false), error = ref(''), loading = ref(false);
-// Org data (people, inbox, requests, member id, sent-but-not-yet-returned messages) lives in one state object that
-// only the newest load may write. A failed read keeps the last good data for the same org.
-const dataState = new ConversationDataState();
-const data = dataState.data;
-const loader = new OrgConversationsLoader(gateway());
-const people = computed(() => data.people);
-const emptyConversations = ref<ConversationThreadProjection[]>([]);
-const projection = new ConversationProjection();
-// The nav status card: the Settings → Sulla Cloud connection status and the browser's network state.
-const cloudStatus = ref<Record<string, any> | null>(null);
-const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine);
-let mounted = false, initializing = false, retryAttempt = 0, retryTimer: number | undefined;
-const retryDelays = [2_000, 5_000, 10_000, 20_000, 30_000];
+const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
+const { store, inbox, servers, session, discovery, ui } = page;
+const { layout, rail, dmSidebar, people, dmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog } = page;
+const secretaryOpen = ref(false);
 
-const store = new ConversationScreenStore();
-provide(CONV_STORE, store);
-
-function gateway(): OrgConversationsGateway {
-  return {
-    directory: org => ipcRenderer.invoke('org-conversations:directory', org),
-    inbox: org => ipcRenderer.invoke('org-conversations:inbox', org),
-    participant: org => ipcRenderer.invoke('org-conversations:participant', org),
-    contactRequests: org => ipcRenderer.invoke('org-conversations:contact-requests', org),
-    memberships: org => ipcRenderer.invoke('org-conversations:memberships', org),
-    invitations: org => ipcRenderer.invoke('org-conversations:invitations', org),
-  };
+function openSecretary(start = false): void {
+  secretaryOpen.value = true;
+  // Opening Secretary never starts the microphone; only an explicit start begins listening.
+  if (start) void nextTick(() => window.setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:secretary-start', { detail: { tabId: props.tabId } })), 40));
 }
+store.secretaryHandler = () => openSecretary();
 
-const threads = computed<ConversationThreadProjection[]>(() => {
-  // A sent message can briefly sit in both the inbox and the local list; keep one copy per id.
-  const unique = new Map<string, MessageData>();
-  for (const message of [...data.messages, ...data.localSent]) unique.set(message.messageId, message);
-  const loaded = projection.project([...unique.values()], people.value, activeOrg.value, data.userId);
-  const ids = new Set(loaded.map(thread => thread.id));
-  return [...loaded, ...emptyConversations.value.filter(thread => !ids.has(thread.id))].sort((a, b) => (b.messages.at(-1)?.createdAt ?? '').localeCompare(a.messages.at(-1)?.createdAt ?? ''));
-});
-
-/** Maps the real inbox and directory into the view models the components render. */
-const snapshot = computed<LiveSnapshot | null>(() => {
-  if (!activeOrg.value) return null;
-  const views = new ConversationViewBuilder(people.value, data.userId);
-  const orgs: OrgView[] = organizations.value.map(org => ({ id: org.orgId, name: org.name, initials: initials(org.name), memberCount: org.memberCount, gradient: views.orgGradient(org.orgId) }));
-  const self = people.value.find(person => person.userId === data.userId);
-  const memberViews: PersonView[] = people.value.filter(person => person.userId !== data.userId).map(person => views.person(person));
-  const threadViews: ThreadView[] = threads.value.map(thread => views.thread(thread));
-  const bodies: Record<string, MessageView[]> = {};
-  for (const thread of threads.value) bodies[thread.id] = thread.messages.map(message => views.message(message));
-  const activeName = organizations.value.find(org => org.orgId === activeOrg.value)?.name ?? '';
-  return { orgId: activeOrg.value, orgName: activeName, orgs, me: self ? views.person(self) : null, people: memberViews, invited: data.invited.map(entry => views.invitation(entry)), threads: threadViews, requests, bodies, relay: views.relayState(cloudStatus.value, online.value), online: online.value };
-});
-
-function displayName(id: string): string {
-  return people.value.find(person => person.userId === id)?.displayName ?? 'Organization member';
-}
-
-/**
- * Loads the active org. Every read is independent: a failed read keeps the last good data for this org and
- * names the failure in the status line. A load that a newer org switch or refresh has overtaken writes nothing.
- */
-async function refresh(): Promise<void> {
-  const requestedOrg = activeOrg.value;
-  if (!requestedOrg) return;
-  const token = dataState.begin(requestedOrg);
-  loading.value = true;
-  const load = await loader.load(requestedOrg);
-  if (!dataState.apply(token, requestedOrg, load)) return;
-  error.value = load.problems.join(' ');
-  loading.value = false;
-}
-
-async function initialize(): Promise<void> {
-  if (!mounted || initializing) return;
-  initializing = true;
-  loading.value = true;
-  try {
-    organizations.value = [...await ipcRenderer.invoke('org-conversations:organizations')];
-    if (!organizations.value.length) {
-      // An empty success is a real answer: stop loading so ConvNav shows "No organization", and keep watching for one.
-      error.value = '';
-      loading.value = false;
-      scheduleOrganizationRetry();
-      return;
-    }
-    retryAttempt = 0;
-    clearOrganizationRetry();
-    if (!activeOrg.value) activeOrg.value = organizations.value[0].orgId;
-    loading.value = false;
-    await refresh();
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Could not load your organizations';
-    loading.value = true;
-    scheduleOrganizationRetry();
-  } finally {
-    initializing = false;
-    if (retryTimer === undefined && organizations.value.length) loading.value = false;
-  }
-}
-
-function scheduleOrganizationRetry(): void {
-  if (!mounted || retryTimer !== undefined) return;
-  const delay = retryDelays[Math.min(retryAttempt, retryDelays.length - 1)];
-  retryAttempt++;
-  retryTimer = window.setTimeout(() => {
-    retryTimer = undefined;
-    void initialize();
-  }, delay);
-}
-
-function clearOrganizationRetry(): void {
-  if (retryTimer === undefined) return;
-  window.clearTimeout(retryTimer);
-  retryTimer = undefined;
-}
-
-async function sendMessage(text: string): Promise<void> {
-  const conversationId = store.s.thread;
-  const target = threads.value.find(thread => thread.id === conversationId);
-  if (!target || !text.trim() || sending.value) return;
-  sending.value = true; error.value = '';
-  try {
-    const result = await ipcRenderer.invoke('org-conversations:send', { orgId: activeOrg.value, conversationId, toUserIds: target.participantIds, text: text.trim() });
-    dataState.addSent(result.message as MessageData);
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Message was not sent'; }
-  finally { sending.value = false; }
-}
-
-async function createGroup(personIds: string[]): Promise<void> {
-  const unique = [...new Set(personIds)];
-  if (unique.length < 2) return;
-  error.value = '';
-  try {
-    const humanId = data.userId || (await ipcRenderer.invoke('org-conversations:participant', activeOrg.value)).userId;
-    const participantIds = [humanId, ...unique];
-    const result = await ipcRenderer.invoke('org-conversations:start', { orgId: activeOrg.value, participantUserIds: participantIds, kind: 'group' });
-    const org = activeOrg.value;
-    store.setListTab('threads');
-    await refresh();
-    if (activeOrg.value !== org) return;
-    const title = unique.map(id => displayName(id)).join(', ');
-    emptyConversations.value = [...emptyConversations.value.filter(thread => thread.id !== result.conversationId), { id: result.conversationId, kind: 'group', title, participantIds, messages: [], latest: '', unread: 0 }];
-    store.openThread(result.conversationId);
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not start group conversation'; }
-}
-
-async function openDirect(personId: string): Promise<void> {
-  error.value = '';
-  try {
-    const humanId = data.userId || (await ipcRenderer.invoke('org-conversations:participant', activeOrg.value)).userId;
-    const participantIds = [humanId, personId];
-    const result = await ipcRenderer.invoke('org-conversations:start', { orgId: activeOrg.value, participantUserIds: participantIds, kind: 'direct' });
-    const org = activeOrg.value;
-    store.setListTab('threads');
-    await refresh();
-    if (activeOrg.value !== org) return;
-    emptyConversations.value = [...emptyConversations.value.filter(thread => thread.id !== result.conversationId), { id: result.conversationId, kind: 'direct', title: displayName(personId), participantIds, messages: [], latest: '', unread: 0 }];
-    store.openThread(result.conversationId);
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not start conversation'; }
-}
-
-function startSecretary(): void {
-  void nextTick(() => window.setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:secretary-start', { detail: { tabId: props.tabId } })), 40));
-}
-// Opening Secretary never starts the microphone; only an explicit start (the
-// secretary/start tool or the Start button inside SecretaryMode) begins listening.
-function openSecretaryModal(start = false): void { secretaryOpen.value = true; if (start) startSecretary(); }
-function initials(label: string): string { return label.split(/\s+/).slice(0, 2).map(part => part[0] ?? '').join('').toUpperCase() || '?'; }
-function formatTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? '' : date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-}
-function exitConversations(): void { window.dispatchEvent(new CustomEvent('sulla:conversations-exit')); }
-const openSecretary = (event: Event): void => {
+const onOpenSecretary = (event: Event): void => {
   const detail = (event as CustomEvent<{ tabId?: string; start?: boolean }>).detail;
-  if (!detail?.tabId || detail.tabId === props.tabId) openSecretaryModal(detail?.start === true);
+  if (!detail?.tabId || detail.tabId === props.tabId) openSecretary(detail?.start === true);
 };
-
-watch(snapshot, value => store.setLive(value), { immediate: true });
-
-store.sendHandler = text => void sendMessage(text);
-store.orgSwitchHandler = orgId => {
-  if (orgId === activeOrg.value) return;
-  activeOrg.value = orgId;
-  emptyConversations.value = [];
-  void refresh();
-};
-store.directHandler = personId => void openDirect(personId);
-store.groupHandler = personIds => void createGroup(personIds);
-store.secretaryHandler = () => openSecretaryModal();
-
-const onCloudStatus = (_event: unknown, status: Record<string, any>): void => {
-  cloudStatus.value = status;
-  if (status?.signedIn === true && organizations.value.length === 0) {
-    clearOrganizationRetry();
-    void initialize();
-  }
-};
-const goOnline = (): void => { online.value = true; };
-const goOffline = (): void => { online.value = false; };
+const onCloudStatus = (_event: unknown, status: ConversationCloudStatus): void => inbox.setCloudStatus(status);
+const onChannelChanged = (_event: unknown, update: { channelId?: string }): void => session.channelChanged(update?.channelId);
+const onNetwork = (): void => inbox.setOnline(navigator.onLine);
+const exit = (): void => { window.dispatchEvent(new CustomEvent('sulla:conversations-exit')); };
+const openPreferences = (): void => emit('set-mode', 'preferences');
 
 onMounted(() => {
-  mounted = true;
-  void initialize();
-  window.addEventListener('sulla:open-conversations-secretary', openSecretary);
-  window.addEventListener('online', goOnline);
-  window.addEventListener('offline', goOffline);
+  inbox.setOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
+  void page.mount();
+  window.addEventListener('sulla:open-conversations-secretary', onOpenSecretary);
+  window.addEventListener('online', onNetwork);
+  window.addEventListener('offline', onNetwork);
   ipcRenderer.on('sulla-cloud-connection:status-changed', onCloudStatus);
-  ipcRenderer.invoke('sulla-cloud-connection:get-status').then(status => { cloudStatus.value = status; }).catch(() => undefined);
+  ipcRenderer.on('conversation-servers:changed', onChannelChanged);
+  ipcRenderer.invoke('sulla-cloud-connection:get-status').then(status => inbox.setCloudStatus(status)).catch(() => undefined);
 });
 onBeforeUnmount(() => {
-  mounted = false;
-  clearOrganizationRetry();
-  window.removeEventListener('sulla:open-conversations-secretary', openSecretary);
-  window.removeEventListener('online', goOnline);
-  window.removeEventListener('offline', goOffline);
+  window.removeEventListener('sulla:open-conversations-secretary', onOpenSecretary);
+  window.removeEventListener('online', onNetwork);
+  window.removeEventListener('offline', onNetwork);
   ipcRenderer.removeListener('sulla-cloud-connection:status-changed', onCloudStatus);
-  store.dispose();
+  ipcRenderer.removeListener('conversation-servers:changed', onChannelChanged);
+  page.unmount();
 });
 </script>
 
 <template>
-  <div class="cv-root cv-fullscreen">
-    <ConversationServersPanel :org-id="activeOrg" :current-user-id="data.userId" :people="people" @exit="exitConversations" @open-secretary="openSecretaryModal()">
-      <div class="app">
-        <ConvNav :loading="loading" />
-        <ConvList />
-        <ConvThread :error="error" />
-        <ConvSide />
+  <div class="conversations-page">
+    <ConversationShell :layout="layout">
+      <template #rail>
+        <ConversationServerRail v-bind="rail" @select-home="page.showHome()" @select-server="page.openServer($event)" @discover="page.openDiscover()" @create-or-join="page.openDialog('server')" @exit="exit" />
+      </template>
+
+      <template #nav>
+        <ConversationDiscoverSidebar v-if="ui.destination === 'discover'" :footer="page.footer.value" @open-settings="openPreferences" />
+        <ConversationChannelSidebar
+          v-else-if="ui.destination === 'server' && channelSidebar"
+          v-bind="channelSidebar"
+          @select-channel="page.selectChannel($event)"
+          @create-channel="page.openDialog('channel')"
+          @toggle-server-settings="page.toggleServerSettings()"
+          @set-server-notification="page.setServerDefault($event)"
+          @toggle-channel-notifications="page.toggleNotifyMenu($event)"
+          @set-channel-notification="page.setChannelNotification($event)"
+          @set-channel-default="page.setChannelDefault($event)"
+          @open-settings="openPreferences"
+        />
+        <ConversationDmSidebar v-else v-bind="dmSidebar" @select-section="page.showSection($event)" @select-conversation="page.openConversation($event)" @new-message="page.showSection('people')" @open-settings="openPreferences" />
+      </template>
+
+      <template #main>
+        <ConversationServerDiscovery
+          v-if="ui.destination === 'discover'"
+          v-bind="discovery.props()"
+          @update:query="discovery.setQuery($event)"
+          @join="page.joinFromDiscover($event)"
+          @open="page.openServer($event)"
+          @redeem-invite="page.redeemInvite($event)"
+          @retry="discovery.load()"
+        />
+        <template v-else-if="ui.destination === 'server'">
+          <ConversationChannelPane
+            v-if="channelPane"
+            v-bind="channelPane"
+            @update:draft="session.updateDraft($event)"
+            @send="page.sendChannel($event)"
+            @load-older="session.loadOlder()"
+            @retry="session.retryHistory()"
+            @open-thread="session.openThread($event)"
+            @reaction="session.toggleReaction($event.messageId, $event.emoji, $event.add)"
+            @pin="session.togglePin($event.messageId, $event.pin)"
+            @notifications="page.openChannelNotifications()"
+            @toggle-members="page.toggleMembers()"
+            @locked-action="page.joinOpenServer()"
+          />
+          <ConversationEmptyPane
+            v-else
+            :title="servers.server?.name ?? 'Server'"
+            :text="servers.state.loading ? 'Loading channels…' : 'No channels yet.'"
+            :action-label="!servers.state.loading && page.canManage.value ? 'Create a channel' : null"
+            :notice="servers.state.notice || servers.state.error || null"
+            @action="page.openDialog('channel')"
+          />
+        </template>
+        <ConversationPeoplePane v-else-if="ui.section === 'people'" v-bind="people" @update:query="store.setQuery($event)" @message="page.messagePerson($event)" />
+        <ConversationChannelPane v-else-if="dmPane" v-bind="dmPane" @update:draft="page.updateDmDraft($event)" @send="page.sendDm($event)" />
+        <ConversationEmptyPane
+          v-else
+          title="Direct messages"
+          :text="inbox.state.loading ? 'Loading your conversations…' : inbox.state.organizations.length ? 'Open a conversation, or find someone in People to message.' : 'Join or create an organization to message people here.'"
+          :action-label="inbox.state.organizations.length ? 'Find people' : null"
+          :notice="servers.state.notice || inbox.state.error || null"
+          @action="page.showSection('people')"
+        />
+      </template>
+
+      <template #side>
+        <ConversationThreadPane
+          v-if="threadPane"
+          v-bind="threadPane"
+          @close="session.closeThread()"
+          @load-older="session.loadOlderReplies()"
+          @retry="session.retryThread()"
+          @update:draft="session.updateThreadDraft($event)"
+          @reply="page.reply($event)"
+          @reaction="session.toggleReaction($event.messageId, $event.emoji, $event.add)"
+          @pin="session.togglePin($event.messageId, $event.pin)"
+        />
+        <ConversationA2aInfoPanel v-else-if="side?.kind === 'a2a'" :view="side.view" />
+        <ConversationMemberRail v-else-if="side?.kind === 'members'" :view="side.view" />
+      </template>
+
+      <template #overlay>
+        <CreateConversationServerDialog
+          v-if="ui.dialog === 'server'"
+          :model-value="true"
+          :organizations="servers.state.organizations"
+          :can-create-channel="ui.destination === 'server' && page.canManage.value"
+          :busy="servers.state.creatingServer"
+          :error="servers.state.createServerError"
+          @update:model-value="ui.dialog = $event ? 'server' : null"
+          @create="page.createServer($event)"
+          @navigate="page.openDialog($event)"
+        />
+        <CreateConversationChannelDialog
+          v-if="ui.dialog === 'channel' && createChannelDialog"
+          :model-value="true"
+          v-bind="createChannelDialog"
+          @update:model-value="ui.dialog = $event ? 'channel' : null"
+          @create="page.createChannel($event)"
+          @navigate="page.openDialog($event)"
+        />
+      </template>
+    </ConversationShell>
+
+    <div v-show="secretaryOpen" class="conv-app secretary-scrim" @click.self="secretaryOpen = false">
+      <div class="secretary-modal" role="dialog" aria-modal="true" aria-label="Secretary Mode">
+        <div class="mh"><h2>Secretary Mode</h2><button class="btn sm ghost" type="button" aria-label="Close Secretary Mode" @click="secretaryOpen = false">×</button></div>
+        <div class="secretary-body"><SecretaryMode :tab-id="tabId" :conversation-id="store.s.thread ?? undefined" @set-mode="emit('set-mode', $event)" /></div>
       </div>
-    </ConversationServersPanel>
-    <div v-show="secretaryOpen" class="cv-modal" role="dialog" aria-modal="true" aria-label="Secretary Mode">
-      <header><b>Secretary Mode</b><button class="cv-icon-button" aria-label="Close Secretary Mode" @click="secretaryOpen = false">×</button></header>
-      <div class="cv-secretary-body"><SecretaryMode :tab-id="tabId" :conversation-id="store.s.thread ?? undefined" @set-mode="$emit('set-mode', $event)" /></div>
     </div>
-    <div v-if="loading" class="cv-load-indicator">Loading organization conversations…</div>
   </div>
 </template>
 
-<style src="./conversations.css"></style>
+<style src="./components/ConversationDesignTokens.css"></style>
+
+<style scoped>
+.conversations-page{position:relative;display:flex;width:100%;height:100%;min-height:0;overflow:auto}
+/* Secretary Mode sits over the page in the mockup's modal primitives (.scrim/.modal/.mh). */
+.secretary-scrim{position:absolute;inset:0;z-index:90;display:grid;place-items:center;padding:20px;background:rgba(26,35,50,.32);backdrop-filter:blur(2px)}
+.secretary-modal{display:flex;flex-direction:column;width:min(860px,100%);height:min(720px,100%);overflow:hidden;background:var(--card-solid);border-radius:16px;box-shadow:var(--shadow-lg);font-family:var(--sans);font-size:13px;color:var(--text)}
+.mh{display:flex;align-items:center;gap:8px;padding:14px 18px;border-bottom:1px solid var(--line)}
+.mh h2{margin:0;font-size:17px}
+.btn{margin-left:auto;display:inline-flex;align-items:center;padding:3px 8px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:16px;cursor:pointer}
+.btn:hover{background:var(--ink-05);color:var(--text)}
+.secretary-body{flex:1;min-height:0;overflow:auto}
+</style>

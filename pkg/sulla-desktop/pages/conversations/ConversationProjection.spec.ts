@@ -36,4 +36,14 @@ describe('ConversationProjection', () => {
     expect(result[0].messages.map(row => row.messageId)).toEqual(['earlier', 'later']);
     expect(result[0].latest).toBe('later');
   });
+
+  it('titles a direct thread "Member" when the directory row has no real name, never the raw id', () => {
+    // risk: data accuracy / privacy; a nameless directory row is normalised to its id and must not leak as the title
+    const uuid = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+    const result = new ConversationProjection().project([
+      message({ messageId: 'm1', conversationId: 'thread-a', orgId: 'org-a', from: { userId: 'member-a' }, to: [{ userId: uuid }] }),
+    ], [{ userId: uuid, displayName: uuid }], 'org-a', 'member-a');
+
+    expect(result[0].title).toBe('Member');
+  });
 });

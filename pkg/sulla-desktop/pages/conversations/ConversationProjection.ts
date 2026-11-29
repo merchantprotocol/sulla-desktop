@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { ConversationMemberNames } from './ConversationMemberNames';
+
 export interface ConversationMessageData {
   messageId: string;
   conversationId: string;
@@ -37,7 +39,7 @@ export class ConversationProjection {
       rows.push(message);
       grouped.set(message.conversationId, rows);
     }
-    const personNames = new Map(people.map(person => [person.userId, person.displayName]));
+    const names = new ConversationMemberNames().add(people);
     return [...grouped].map(([id, rows]) => {
       rows.sort((a, b) => (a.hostSeq ?? 0) - (b.hostSeq ?? 0) || a.createdAt.localeCompare(b.createdAt));
       const latest = rows.at(-1);
@@ -48,12 +50,19 @@ export class ConversationProjection {
       return {
         id,
         kind,
-        title: kind === 'group' ? 'Group conversation' : personNames.get(remoteId ?? '') ?? (kind === 'agent_thread' ? 'Agent conversation' : 'Organization member'),
+        title: this.title(kind, remoteId, names),
         participantIds,
         messages: rows,
         latest: latest?.body.text ?? '',
         unread: 0,
       };
     }).sort((a, b) => (b.messages.at(-1)?.createdAt ?? '').localeCompare(a.messages.at(-1)?.createdAt ?? ''));
+  }
+
+  /** A group reads as a group; a one-to-one thread takes the other member's real name, never their raw id. */
+  private title(kind: ConversationThreadProjection['kind'], remoteId: string | undefined, names: ConversationMemberNames): string {
+    if (kind === 'group') return 'Group conversation';
+    if (remoteId && names.has(remoteId)) return names.nameOf(remoteId);
+    return kind === 'agent_thread' ? 'Agent conversation' : ConversationMemberNames.FALLBACK;
   }
 }

@@ -13,6 +13,7 @@ const emit = defineEmits<{
   (event: 'select-server', serverId: string): void;
   (event: 'discover'): void;
   (event: 'create-or-join'): void;
+  (event: 'exit'): void;
 }>();
 </script>
 
@@ -64,12 +65,17 @@ const emit = defineEmits<{
       <span class="ind" />
       <svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
     </button>
+    <button v-if="showExit" class="srv ghost exit" data-tip="Leave Conversations" aria-label="Leave Conversations" @click="emit('exit')">
+      <span class="ind" />
+      <svg class="i" viewBox="0 0 24 24"><path d="M20 12H5M10 7l-5 5 5 5" /></svg>
+    </button>
   </nav>
 </template>
 
 <style scoped>
 .rail{position:relative;z-index:6;min-height:0;overflow:visible;padding:12px 0;display:flex;flex-direction:column;align-items:center;gap:8px;background:color-mix(in srgb,var(--paper-2) 85%,transparent);border-right:1px solid var(--line)}
 .rail button{font-family:inherit;color:inherit;cursor:pointer}
+.rail .srv.exit{margin-top:auto}
 .lbl{font-size:9px;font-weight:700;letter-spacing:.08em;color:var(--dim);text-transform:uppercase;margin-top:4px}
 .rsep{width:32px;height:2px;border-radius:2px;background:var(--line-2);margin:2px 0}
 .srv{position:relative;width:44px;height:44px;border-radius:14px;border:0;padding:0;display:grid;place-items:center;color:var(--muted);font:inherit;font-size:13px;font-weight:700;letter-spacing:.02em;background:var(--card-solid);box-shadow:var(--shadow-sm);transition:border-radius .15s}
