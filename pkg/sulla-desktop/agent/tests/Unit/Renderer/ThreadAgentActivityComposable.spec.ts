@@ -453,6 +453,21 @@ describe('useThreadAgentActivity', () => {
     expect(activity.checkIns.value.map(item => item.text)).toContain('Fresh from a slow clock');
   });
 
+  // risk: missing live status — a state the agent derives from silence (quiet) keeps its old lastActivityAt but is news (A2).
+  it('delivers a live quiet transition whose lastActivityAt did not move', async() => {
+    const rendererNow = Date.parse('2026-11-26T12:00:00.000Z');
+    const silentSince = iso(rendererNow - 6 * 60_000);
+    const row = { ...new RowFactory().create('worker-job:0', 'thread-a', null), lastActivityAt: silentSince };
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(rendererNow), rows: [row] });
+    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => rendererNow });
+    expect(activity.checkIns.value).toEqual([]);
+
+    snapshot.value = { version: 2, generatedAt: iso(rendererNow + 1_000), rows: [{ ...row, state: 'quiet', lastActivityAt: silentSince }] };
+    await nextTick();
+
+    expect(activity.checkIns.value.map(item => item.text)).toEqual(['Quiet']);
+  });
+
   // risk: stale status replay — a delta carrying a source time far older than the skew window stays silent (A1).
   it('does not deliver a live delta whose source time is far older than the subscription', async() => {
     const rendererNow = Date.parse('2026-11-26T12:00:00.000Z');

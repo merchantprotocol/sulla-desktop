@@ -201,16 +201,19 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       const stateChanged = !previous || previous.state !== agent.state;
       const activityAt = mapper.timestamp(row.lastActivityAt) ?? mapper.timestamp(row.endedAt);
       const toolAt = mapper.timestamp(tool?.since) ?? activityAt;
+      // A transition seen live happened by this snapshot, even when its producer derived it from
+      // silence (quiet, lost) and never moved lastActivityAt. Source time stays for first reads only.
+      const transitionAt = Math.max(activityAt ?? Number.NEGATIVE_INFINITY, snapshotAt);
 
       if (!snapshotPrimed || !previous) {
         if (activityAt !== null) append(stateEvent(agent, threadId, snapshot.version, activityAt), 'backlog');
         if (tool?.name?.trim() && toolAt !== null) append(mapper.tool(agent, threadId, tool.name.trim(), toolAt,
           `agent-tool-start:${threadId}:${row.key}:${tool.since}:${tool.name}:${snapshot.version}`, 'started', `agent:${threadId}:${row.key}:${tool.since}:${tool.name}`), 'backlog');
       } else {
-        if (stateChanged && activityAt !== null) append(stateEvent(agent, threadId, snapshot.version, activityAt));
+        if (stateChanged) append(stateEvent(agent, threadId, snapshot.version, transitionAt));
         if (toolChanged) {
-          if (previousTool?.name?.trim() && activityAt !== null) {
-            append(mapper.tool(previous, threadId, previousTool.name.trim(), activityAt,
+          if (previousTool?.name?.trim()) {
+            append(mapper.tool(previous, threadId, previousTool.name.trim(), transitionAt,
               `agent-tool-finish:${threadId}:${row.key}:${previousTool.since}:${previousTool.name}:${snapshot.version}`,
               agent.state === 'failed' ? 'failed' : 'finished', `agent:${threadId}:${row.key}:${previousTool.since}:${previousTool.name}`));
           }
