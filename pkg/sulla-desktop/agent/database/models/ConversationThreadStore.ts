@@ -17,6 +17,7 @@
 // pg client; the exported ConversationThreadStore wraps it in a transaction.
 
 import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentResults/AgentResultCard';
+import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
 import { postgresClient } from '../PostgresClient';
 
 export interface Queryable {
@@ -187,7 +188,8 @@ async function readSavedSnapshotReceipt(threadId: string, snapshot: ChatThreadSt
   // A partial view never equals the full canonical thread; it cannot prove its commit status.
   if (isPartialSnapshot(snapshot)) return null;
   return postgresClient.transaction(async(client) => {
-    const stored = await loadThreadStateWith(client, threadId);
+    // Exact stored bytes (no chip re-validation): the receipt must prove what was written.
+    const stored = await readThreadStateWith(client, threadId, null);
     if (!stored || canonicalJson(stored) !== canonicalJson(snapshot)) return null;
     return await resolveHeaderId(client, threadId);
   });
@@ -370,7 +372,17 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   return headerId;
 }
 
-export async function loadThreadStateWith(db: Queryable, idOrThreadId: string): Promise<ChatThreadState | null> {
+/** Stored "Showing in pane" chips are re-validated on every load (older builds saved full URLs). */
+export async function loadThreadStateWith(
+  db: Queryable,
+  idOrThreadId: string,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<ChatThreadState | null> {
+  return readThreadStateWith(db, idOrThreadId, chips);
+}
+
+/** `chips: null` reads the stored payloads exactly (commit receipts only; never for display). */
+async function readThreadStateWith(db: Queryable, idOrThreadId: string, chips: ChatPaneReferenceHydrator | null): Promise<ChatThreadState | null> {
   if (!idOrThreadId) return null;
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId) return null;
@@ -389,7 +401,8 @@ export async function loadThreadStateWith(db: Queryable, idOrThreadId: string): 
   `, [headerId]);
   const row = r.rows[0];
   if (!row) return null;
-  const messages: any[] = Array.isArray(row.messages) ? row.messages : [];
+  const stored: any[] = Array.isArray(row.messages) ? row.messages : [];
+  const messages: any[] = chips ? chips.messages(stored) : stored;
   const base = row.thread_state && typeof row.thread_state === 'object' ? row.thread_state : null;
   if (!base && messages.length === 0) return null;
   const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? { thread: { id: row.thread_id || row.id, title: row.title ?? '', messages: [] } };
@@ -423,14 +436,20 @@ export async function loadReportMessagesForThreadWith(db: Queryable, threadId: s
     .map(item => ({ item, messageId: row.message_id || undefined })));
 }
 
-export async function loadMessagesBeforeWith(db: Queryable, idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
+export async function loadMessagesBeforeWith(
+  db: Queryable,
+  idOrThreadId: string,
+  beforeMessageId: string,
+  limit = 50,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<any[]> {
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId || !beforeMessageId) return [];
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 50));
   const anchor = await db.query(`SELECT position FROM conversation_messages WHERE conversation_id = $1 AND id = $2 AND deleted_at IS NULL`, [headerId, `${idOrThreadId}:${beforeMessageId}`]);
   if (!anchor.rows[0]) return [];
   const result = await db.query(`SELECT payload FROM conversation_messages WHERE conversation_id = $1 AND position < $2 AND deleted_at IS NULL AND payload IS NOT NULL ORDER BY position DESC, seq DESC LIMIT $3`, [headerId, anchor.rows[0].position, safeLimit]);
-  return result.rows.reverse().map(row => row.payload);
+  return chips.messages(result.rows.reverse().map(row => row.payload));
 }
 
 export async function deleteThreadStateWith(db: Queryable, idOrThreadId: string): Promise<void> {

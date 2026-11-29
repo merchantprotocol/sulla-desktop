@@ -10,30 +10,31 @@
   The chip stays even if the item is gone; the pane shows its error state.
 -->
 <template>
-  <div class="pane-ref-row chat-fade-in">
+  <div v-if="chip" class="pane-ref-row chat-fade-in">
     <button
       type="button"
       class="pane-ref-button"
       :aria-pressed="pressed ? 'true' : 'false'"
-      :title="msg.label"
+      :title="chip.label"
       @click="onClick"
     >
-      <ChatPaneIcon :name="activation.icon(msg.item)" />
+      <ChatPaneIcon :name="activation.icon(chip.item)" />
       <span class="pane-ref-text">
         <small class="pane-ref-caption">Showing in pane</small>
-        <span class="pane-ref-name">{{ msg.label }}</span>
+        <span class="pane-ref-name">{{ chip.label }}</span>
       </span>
     </button>
   </div>
 </template>
 
 <script setup lang="ts">
-import { inject, ref, watch } from 'vue';
+import { computed, inject, ref, watch } from 'vue';
 
 import ChatPaneIcon from '../artifact/pane/ChatPaneIcon.vue';
 import { useChatController } from '../../controller/useChatController';
 import { ChatPaneChipActivation } from '../../services/ChatPaneChipActivation';
 import { CHAT_PANE_CONTROLLER_KEY } from '../../services/pane/ChatPaneInjection';
+import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
 
 import type { PaneReferenceMessage } from '../../models/Message';
 
@@ -42,18 +43,23 @@ const props = defineProps<{ msg: PaneReferenceMessage }>();
 const controller = useChatController();
 const pane = inject(CHAT_PANE_CONTROLLER_KEY, null);
 const activation = new ChatPaneChipActivation(pane);
+// Never trust the stored message: render and click only what re-validates (an unparseable chip renders nothing).
+const hydrator = new ChatPaneReferenceHydrator();
+const chip = computed(() => hydrator.chip(props.msg));
 
 const pressed = ref(false);
-watch(() => pane?.controller.value ?? null, (paneController, _previous, onCleanup) => {
-  if (!paneController) {
+watch(() => [pane?.controller.value ?? null, chip.value] as const, ([paneController, current], _previous, onCleanup) => {
+  if (!paneController || !current) {
     pressed.value = false;
     return;
   }
-  onCleanup(activation.track(paneController, props.msg.item, value => { pressed.value = value }));
+  onCleanup(activation.track(paneController, current.item, value => { pressed.value = value }));
 }, { immediate: true });
 
 function onClick(): void {
-  activation.activate({ item: props.msg.item, threadId: props.msg.threadId }, controller.thread.value.backendThreadId);
+  const current = chip.value;
+  if (!current) return;
+  activation.activate({ item: current.item, threadId: current.threadId }, controller.thread.value.backendThreadId);
 }
 </script>
 

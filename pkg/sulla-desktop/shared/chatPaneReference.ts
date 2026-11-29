@@ -38,6 +38,8 @@ export interface CreateChatPaneReference {
 const MAX_ID_LENGTH = 512;
 const MAX_LABEL_LENGTH = 200;
 const MAX_URL_LENGTH = 4096;
+/** Title shapes that can carry a link or a token: query/userinfo characters, a URI scheme, `//`, `www.`, or `host.tld/`. */
+const URL_LIKE_TITLE: readonly RegExp[] = Object.freeze([/[?=@#]/, /^[a-z][a-z0-9+.-]*:/i, /:\/\//, /^www\./i, /[\w-]+\.[a-z]{2,}\//i]);
 
 /**
  * Builds and re-validates chip records. Records are rebuilt from known fields
@@ -140,14 +142,15 @@ export class ChatPaneReferenceFactory {
 
   /**
    * A web page title is agent input that becomes the chip label. Anything that
-   * looks like a URL or a query (`?`, `=`, `@`, `#`) is dropped, so a token
-   * pasted as the title never reaches the transcript; the label then falls
-   * back to host + path.
+   * looks like a URL or a query (`?`, `=`, `@`, `#`), starts with a URI scheme
+   * (`data:`, `javascript:`, `blob:`, `file:`, `mailto:` …) or names a host is
+   * dropped, so a token pasted as the title never reaches the transcript; the
+   * label then falls back to host + path.
    */
   private urlTitle(value: unknown): string | undefined {
     const title = this.title(value);
     if (!title) return undefined;
-    if (/[?=@#]/.test(title) || /:\/\//.test(title) || /^www\./i.test(title) || /[\w-]+\.[a-z]{2,}\//i.test(title)) return undefined;
+    if (URL_LIKE_TITLE.some(pattern => pattern.test(title))) return undefined;
     return title;
   }
 
@@ -157,5 +160,46 @@ export class ChatPaneReferenceFactory {
 
   private id(value: unknown): string {
     return typeof value === 'string' && value.trim() && value.length <= MAX_ID_LENGTH ? value.trim() : '';
+  }
+}
+
+/**
+ * Re-validates chips that come back from storage (database rows, the renderer's
+ * localStorage cache, older history pages) through the same factory the live
+ * IPC intake uses. Chips saved by older builds may still hold a full URL or a
+ * URL-like title; they are rebuilt clean here, and any that no longer parse are
+ * dropped, so nothing unsanitized is ever rendered or clicked.
+ */
+export class ChatPaneReferenceHydrator {
+  constructor(private readonly references = new ChatPaneReferenceFactory()) {}
+
+  /** A clean chip for a stored `pane_reference` message, or null if it does not parse. */
+  chip(value: unknown): ChatPaneReferenceRecord | null {
+    return this.references.parse(value);
+  }
+
+  /** Every non-chip message unchanged; every chip rebuilt clean or dropped. */
+  messages<T>(messages: readonly T[]): T[] {
+    const out: T[] = [];
+    for (const message of messages) {
+      if (!this.isChip(message)) {
+        out.push(message);
+        continue;
+      }
+      const chip = this.chip(message);
+      if (chip) out.push(chip as unknown as T);
+    }
+    return out;
+  }
+
+  /** The same thread state with its transcript's chips re-validated (null/other shapes pass through). */
+  threadState<S>(state: S): S {
+    const thread = (state as { thread?: { messages?: unknown } } | null | undefined)?.thread;
+    if (!thread || !Array.isArray(thread.messages)) return state;
+    return { ...state, thread: { ...thread, messages: this.messages(thread.messages) } } as S;
+  }
+
+  private isChip(message: unknown): boolean {
+    return !!message && typeof message === 'object' && (message as { kind?: unknown }).kind === 'pane_reference';
   }
 }
