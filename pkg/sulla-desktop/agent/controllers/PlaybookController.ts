@@ -77,6 +77,7 @@ import {
   type PlaybookStepResult,
 } from '../workflow/WorkflowPlaybook';
 import { detectAgentNodeError } from '../workflow/agentNodeError';
+import { WorkflowHumanInputRequester, type WorkflowHumanInputReason } from '../workflow/WorkflowHumanInputRequester';
 import {
   inheritSubAgentToolPolicy,
   lockedCoreBlockedError,
@@ -235,8 +236,20 @@ export class PlaybookController<TState = any> {
     return active?.status === 'running' && active.executionId === executionId;
   }
 
-  constructor(graph: PlaybookGraphInterface<TState>, private readonly agentJobLivenessPolicy = new AgentJobLivenessPolicy()) {
+  constructor(graph: PlaybookGraphInterface<TState>, private readonly agentJobLivenessPolicy = new AgentJobLivenessPolicy(),
+    private readonly humanInput = new WorkflowHumanInputRequester()) {
     this.graph = graph;
+  }
+
+  /** Ask the human through the one decision funnel: a Decide row and a chat card with the same id. */
+  private askHuman(state: TState, reason: WorkflowHumanInputReason, nodeId: string, nodeLabel: string, prompt: string): Promise<string> {
+    const meta = (state as any).metadata ?? {};
+    return this.humanInput.ask({
+      conversationId: String(meta.threadId || ''),
+      channel:        String(meta.wsChannel || 'sulla-desktop'),
+      reason, nodeId, nodeLabel, prompt,
+      executionId:    meta.activeWorkflow?.executionId,
+    });
   }
 
   private async ensureWorkflowLease(state: TState, playbook: WorkflowPlaybookState): Promise<void> {
@@ -484,7 +497,11 @@ export class PlaybookController<TState = any> {
 
       let resolveContent: string | undefined;
 
-      if (pendingSubtype === 'user-input') {
+      if (pendingSubtype === 'user-input' && playbook.pendingDecision.humanDecisionId) {
+        // The node resumes only from its own decision's saved answer (chat card or Decide).
+        resolveContent = await this.humanInput.answer(playbook.pendingDecision.humanDecisionId);
+      } else if (pendingSubtype === 'user-input') {
+        // Checkpoints saved before user-input nodes asked through a decision.
         const lastUser = [...msgs].reverse().find((m: any) => m.role === 'user' && !m.content?.startsWith?.('[Workflow]'));
         resolveContent = lastUser?.content ? String(lastUser.content) : undefined;
       } else {
@@ -585,11 +602,12 @@ export class PlaybookController<TState = any> {
           }
         }
 
+        const handBackDecisionId = await this.askHuman(state, 'needs-user-input', completion.nodeId, completionLabel, handBack.summary);
         const pauseMsg = `[Workflow Paused: "${ completionLabel }" needs user input]\n` +
           `${ handBack.summary }\n\n` +
-          `The workflow is paused. Tell the user what the agent needs and wait for their response.`;
+          `The workflow is paused. The question is saved as decision ${ handBackDecisionId } in this chat and in Decide. ` +
+          `Do not repeat or re-ask it; its answer arrives in this conversation.`;
         this.injectWorkflowMessage(state, pauseMsg);
-        state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
 
         (state as any).metadata.waitingForUser = true;
         return state;
@@ -755,12 +773,13 @@ export class PlaybookController<TState = any> {
           summary:   esc.question.slice(0, 500),
         });
 
+        const blockedDecisionId = await this.askHuman(state, 'agent-blocked', esc.nodeId, esc.nodeLabel, esc.question);
         const pauseMsg = `[Workflow Paused: Sub-agent "${ esc.nodeLabel }" is blocked and needs user input]\n` +
           `${ esc.question }\n\n` +
-          `The orchestrator could not answer this question. Tell the user what the agent needs. The workflow is paused until the user responds.`;
+          `The orchestrator could not answer this question. It is saved as decision ${ blockedDecisionId } in this chat and in Decide. ` +
+          `Do not repeat or re-ask it. The workflow is paused until the user answers.`;
 
         this.injectWorkflowMessage(state, pauseMsg);
-        state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
 
         (state as any).metadata.waitingForUser = true;
         return state;
@@ -2083,9 +2102,15 @@ export class PlaybookController<TState = any> {
           this.emitPlaybookEvent(state, 'node_started', { nodeId: step.nodeId, nodeLabel: uiNodeLabel });
           this.emitPlaybookEvent(state, 'node_waiting', { nodeId: step.nodeId, nodeLabel: uiNodeLabel, output: { promptText: step.promptText } });
 
-          this.injectWorkflowMessage(state, `[Workflow: User Input Required]\nThe workflow needs input from the user before it can continue.\n\nPrompt to present: ${ step.promptText }\n\nAsk the user this question now. Do NOT answer it yourself — wait for the user to respond.`);
+          // The prompt becomes one open-text decision (Decide row + chat card); its answer resumes this node.
+          const inputDecisionId = await this.askHuman(state, 'user-input', step.nodeId, uiNodeLabel, String(step.promptText ?? ''));
+          const waitingPlaybook = meta.activeWorkflow;
+          if (waitingPlaybook?.pendingDecision?.nodeId === step.nodeId) {
+            meta.activeWorkflow = { ...waitingPlaybook, pendingDecision: { ...waitingPlaybook.pendingDecision, humanDecisionId: inputDecisionId } };
+          }
 
-          state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+          this.injectWorkflowMessage(state, `[Workflow: User Input Required]\nThe workflow needs input from the user before it can continue.\n\nPrompt: ${ step.promptText }\n\nIt is saved as decision ${ inputDecisionId } in this chat and in Decide. Do NOT repeat, re-ask or answer it yourself; the workflow resumes from that decision's answer.`);
+          (state as any).metadata.waitingForUser = true;
 
           return state;
         }

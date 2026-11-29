@@ -8,9 +8,8 @@ vi.mock('electron', () => {
   const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
   return { default: { app }, app, ipcMain: { handle: vi.fn(), on: vi.fn() }, safeStorage: {} };
 });
-const f = vi.hoisted(() => ({ requestQuestion: vi.fn(), emit: vi.fn() }));
+const f = vi.hoisted(() => ({ requestQuestion: vi.fn() }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { requestQuestion: f.requestQuestion } }));
-vi.mock('@pkg/agent/tools/meta/askUserQuestionShared', async(original) => ({ ...(await original<object>()), emitQuestionCardViaWs: f.emit }));
 
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
 function tool(metadata: Record<string, unknown> = {}, run = new AbortController()) {
@@ -21,7 +20,6 @@ const input = { questions: [{ question: 'Color?', options: [{ label: 'Blue' }] }
 beforeEach(() => {
   vi.clearAllMocks();
   f.requestQuestion.mockResolvedValue({ record: { id: 'q-1' }, reused: false });
-  f.emit.mockResolvedValue(true);
 });
 describe('persistent questions over MCP', () => {
   it('returns a receipt immediately instead of a silent thirty-minute tool wait', async() => {
@@ -33,7 +31,6 @@ describe('persistent questions over MCP', () => {
     expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'thread-1' }), expect.any(AbortSignal));
     caller.abort();
     expect(f.requestQuestion).toHaveBeenCalledOnce();
-    expect(f.emit).toHaveBeenCalledOnce();
   });
   it('keeps a delegated child session identity and allows its full-catalog exec capability', async() => {
     // risk: identity integrity — the saved question must belong to the child thread so routing selects its parent, not the root chat.
@@ -43,7 +40,6 @@ describe('persistent questions over MCP', () => {
 
     expect(reply.isError).not.toBe(true);
     expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'child-thread', channel: 'child-channel' }), expect.any(AbortSignal));
-    expect(f.emit).toHaveBeenCalledWith('child-channel', 'child-thread', 'q-1', expect.any(Array));
   });
   it('still refuses a narrow background surface without ask_user_question or exec', async() => {
     // risk: permissions — parent-first questions must not expand a deliberately narrow background agent's tool surface.
@@ -53,21 +49,17 @@ describe('persistent questions over MCP', () => {
     expect(reply.content[0].text).toContain('unavailable to this agent');
     expect(f.requestQuestion).not.toHaveBeenCalled();
   });
-  it('does not create another transcript card for a repeated request', async() => {
+  it('returns the receipt for a repeated request without creating another decision', async() => {
+    // risk: duplicate decisions — the service owns the one card; the MCP handler only relays its receipt.
     f.requestQuestion.mockResolvedValue({ record: { id: 'q-1' }, reused: true });
     const reply = await tool().handler(input, { signal: new AbortController().signal });
     expect(reply.content[0].text).toContain('q-1');
-    expect(f.emit).not.toHaveBeenCalled();
-  });
-  it('keeps the durable receipt when the transient transcript notification is unavailable', async() => {
-    f.emit.mockResolvedValue(false);
-    expect((await tool().handler(input, {})).content[0].text).toContain('For You');
+    expect(f.requestQuestion).toHaveBeenCalledOnce();
   });
   it('reports an already-saved queued answer without asking for another selection', async() => {
     f.requestQuestion.mockResolvedValue({ record: { id: 'q-1', answerDelivery: 'queued', answers: [{ question: 'Color?', selected: ['Blue'] }] }, reused: true });
     const reply = await tool().handler(input, {});
     expect(reply.content[0].text).toContain('answer is already saved and queued');
     expect(reply.content[0].text).not.toContain('User answered:');
-    expect(f.emit).not.toHaveBeenCalled();
   });
 });

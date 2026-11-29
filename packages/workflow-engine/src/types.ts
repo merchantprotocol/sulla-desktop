@@ -42,6 +42,8 @@ export interface WorkflowPlaybookState {
     nodeId:      string;
     subtype:     WorkflowNodeSubtype;
     prompt:      string;
+    /** For user-input nodes: the human decision whose answer resumes this node. */
+    humanDecisionId?: string;
     /** For routers: the available routes */
     routes?:     { label: string; description: string; handleId: string }[];
     /** For conditions: the rules being evaluated */
