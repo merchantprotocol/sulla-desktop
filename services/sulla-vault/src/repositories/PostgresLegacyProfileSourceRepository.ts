@@ -5,7 +5,6 @@ import type pg from 'pg';
 import type { Queryable } from '../db.js';
 import { PgTransactionRunner, type TransactionPool } from './PgTransactionRunner.js';
 
-const EXCLUDED = new Set(['vault_profile_catalog', 'vault_profile_active']);
 const IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 
 /** Captured state of one legacy public sequence; copied to the profile DB so later inserts keep ordering. */
@@ -13,6 +12,7 @@ export interface LegacySequenceState { readonly name: string; readonly lastValue
 
 /** Read-only legacy database adapter. Table names are discovered before interpolation. */
 export class PostgresLegacyProfileSourceRepository {
+  private static readonly EXCLUDED: ReadonlySet<string> = new Set(['vault_profile_catalog', 'vault_profile_active']);
   private transactionClient?: pg.PoolClient;
   private knownTables = new Set<string>();
   constructor(private readonly pool: Queryable & TransactionPool, private readonly transactions = new PgTransactionRunner()) {}
@@ -32,7 +32,7 @@ export class PostgresLegacyProfileSourceRepository {
     const result = await this.queryable().query<{ table_name: string }>(
       "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name",
     );
-    this.knownTables = new Set(result.rows.map(row => row.table_name).filter(name => !EXCLUDED.has(name) && IDENTIFIER.test(name)));
+    this.knownTables = new Set(result.rows.map(row => row.table_name).filter(name => !PostgresLegacyProfileSourceRepository.EXCLUDED.has(name) && IDENTIFIER.test(name)));
     return [...this.knownTables];
   }
 
@@ -68,6 +68,6 @@ export class PostgresLegacyProfileSourceRepository {
 
   private queryable(): Queryable { return this.transactionClient ?? this.pool; }
   private assertTable(table: string): void {
-    if (!IDENTIFIER.test(table) || EXCLUDED.has(table) || !this.knownTables.has(table)) throw new Error('Legacy table is not enumerated');
+    if (!IDENTIFIER.test(table) || PostgresLegacyProfileSourceRepository.EXCLUDED.has(table) || !this.knownTables.has(table)) throw new Error('Legacy table is not enumerated');
   }
 }
