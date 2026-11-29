@@ -213,7 +213,17 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
         unverified.delete(record.id);
         checking.delete(record.id);
       }
-      if (!more) firstPageLoaded.value = true;
+      if (!more) {
+        // The first page is authoritative for active decisions; the backend
+        // returns every open item but only the newest 100 settled records.
+        // Drop cached open items omitted from that successful snapshot so a
+        // stale answer cannot keep a tab marked Needs you after reload. Keep
+        // events that arrived after this read began to avoid losing a new ask.
+        const returned = new Set(records.map(record => record.id));
+        decisions.value = decisions.value.filter(record => returned.has(record.id) ||
+          !DecisionAttention.active(record, now.value) || (changedAt.get(record.id) ?? 0) > events);
+        firstPageLoaded.value = true;
+      }
       // Mirror the server's unpaginated `active` split; expiry-only liveness would move retained rows into the cursor.
       const past = records.filter(record => !DecisionAttention.retained(record, now.value)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
       hasMore.value = past.length >= 100;
@@ -262,10 +272,12 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
   }, { immediate: true });
   if (transcriptIds) watch([transcriptIds, firstPageLoaded], () => { void readTranscript(); }, { immediate: true });
   ipcRenderer.on('decisions:changed', onChanged);
+  const onHostReload = () => { void refresh() };
+  ipcRenderer.on('decisions:refresh', onHostReload);
   const clock = setInterval(() => { now.value = Date.now() }, 1000);
   const focus = () => { void refresh(); };
   onMounted(() => window.addEventListener('focus', focus));
-  onBeforeUnmount(() => { generation++; refreshRequested = false; clearTimeout(reconnectTimer); clearInterval(clock); clearTimeout(refreshTimer); ipcRenderer.removeListener('decisions:changed', onChanged); window.removeEventListener('focus', focus) });
+  onBeforeUnmount(() => { generation++; refreshRequested = false; clearTimeout(reconnectTimer); clearInterval(clock); clearTimeout(refreshTimer); ipcRenderer.removeListener('decisions:changed', onChanged); ipcRenderer.removeListener('decisions:refresh', onHostReload); window.removeEventListener('focus', focus) });
   return {
     selectedId,
     inlineRecord(id, kind) {
