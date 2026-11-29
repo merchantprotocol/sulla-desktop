@@ -83,8 +83,15 @@ export class SullaCloudDesktopRoutePolicy {
     // Conversations server discovery and per-member notification controls used by the Desktop UI.
     [/^\/conversation-servers$/, ['GET', 'POST']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}$/, ['GET']],
-    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels$/, ['GET']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels$/, ['GET', 'POST']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/members$/, ['GET']],
+    // Membership and per-message actions. Workers enforces membership, invite validity and
+    // channel permissions on each request. `invites/accept` is a literal path: no server-id
+    // rule ends in `/accept`, so it can't be reached through a broader pattern.
+    [/^\/conversation-servers\/invites\/accept$/, ['POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/join$/, ['POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/messages\/[A-Za-z0-9._~-]{1,200}\/thread$/, ['GET', 'POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/messages\/[A-Za-z0-9._~-]{1,200}\/(?:reactions|pin)$/, ['PUT', 'DELETE']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/notification-default$/, ['PATCH']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/notification-preference$/, ['GET', 'PUT']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/notification-override$/, ['PATCH']],
