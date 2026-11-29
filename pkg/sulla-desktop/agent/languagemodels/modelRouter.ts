@@ -474,9 +474,7 @@ export class ModelRouter {
       let models: RoutingModelInfo[] = [];
       const confirmedModelIds = new Set<string>();
       let discoveryReason: string | undefined;
-      // An unknown connection status is a lookup fault, not a disconnect: still read the validated
-      // catalog so the provider can enter authenticated execution (resolve() requires an advertised model).
-      if ((connected || connectionUnknown) && mps?.getModelsForProvider) {
+      if (connected && mps?.getModelsForProvider) {
         try {
           const catalog = await mps.getModelsForProvider(id);
           for (const model of catalog) {
