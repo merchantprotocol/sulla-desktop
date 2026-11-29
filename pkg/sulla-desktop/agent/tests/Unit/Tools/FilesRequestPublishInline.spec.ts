@@ -103,6 +103,25 @@ class PublishWorkerHarness extends FilesRequestPublishWorker {
 }
 
 describe('Files request publish inline approval', () => {
+  it('requires Files confirmation before mapping a resolved approval as published', () => {
+    // risk: irreversible side effects — approval alone must not claim runtime publication succeeded.
+    const resolvedApproval = {
+      id: 'decision-resolved-view', conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'resolved',
+      title: 'Publish?', createdAt: 100, expiresAt: 200, outcome: { decision: 'approve' },
+      payload: { filesPublishRequestId: 'request-resolved-view', fileId: 'file-view', versionId: 'version-view', publishApprovalStatus: 'pending' },
+    } as any;
+
+    expect(PublishApprovalViewBuilder.fromRecord(resolvedApproval).status).toBe('publishing');
+    expect(PublishApprovalViewBuilder.fromRecord({
+      ...resolvedApproval,
+      payload: { ...resolvedApproval.payload, publishApprovalStatus: 'published', publishOutcome: { state: 'failed', at: 103, error: 'Files is offline.' } },
+    }).status).toBe('failed');
+    expect(PublishApprovalViewBuilder.fromRecord({
+      ...resolvedApproval,
+      payload: { ...resolvedApproval.payload, publishApprovalStatus: 'published', publishOutcome: { state: 'published', at: 104 } },
+    }).status).toBe('published');
+  });
+
   it('maps durable apply outcomes while treating legacy approvals as publishing', () => {
     const approved = {
       id: 'decision-view', conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'approved',
