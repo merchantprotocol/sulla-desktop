@@ -79,7 +79,16 @@
   vertical-align: 1px;
   white-space: nowrap;
 }
-.chat-turn.sulla .chat-body pre code { white-space: pre; }
+.chat-turn.sulla .chat-body pre code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  vertical-align: baseline;
+  white-space: pre;
+}
 .chat-turn.sulla .chat-body h3 {
   font-family: var(--font-display);
   font-style: italic;
@@ -194,7 +203,7 @@
   place-items: center;
   border-radius: 50%;
   color: var(--text-on-accent);
-  background: linear-gradient(135deg, #a8c0dc, var(--accent));
+  background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent));
   box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 35%, transparent);
   font: 700 11px var(--font-display);
   letter-spacing: 0;
@@ -228,6 +237,12 @@
 .chat-turn.sulla .chat-body :is(ul, ol) { margin: 4px 0 8px; padding-inline-start: 20px; list-style-position: outside; }
 .chat-turn.sulla .chat-body ul { list-style-type: disc; }
 .chat-turn.sulla .chat-body ol { list-style-type: decimal; }
+.chat-turn.sulla .chat-body table { max-width: 100%; table-layout: auto; }
+.chat-turn.sulla .chat-body :is(th, td) { min-width: 0; vertical-align: top; word-break: normal; overflow-wrap: break-word; }
+.chat-turn.sulla .chat-body .short-value-cell { white-space: nowrap; }
+.chat-turn.sulla .chat-body :is(th[align="right"], td[align="right"]) {
+  white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums;
+}
 .chat-turn.sulla .chat-body pre {
   overflow-x: auto;
   margin: 10px 0;
@@ -475,11 +490,11 @@
   place-items: center;
   border-radius: 50%;
   color: var(--text-on-accent);
-  background: linear-gradient(135deg, #8aa6c8, var(--accent));
+  background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent));
   font: 700 11px var(--font-display);
 }
 .subagent .head::before {
-  background: linear-gradient(135deg, var(--accent-hover), var(--accent));
+  background: linear-gradient(135deg, var(--accent-primary-hover), var(--accent));
 }
 .subagent .head .name { color: var(--text-primary); }
 .subagent .head .desc {
@@ -671,7 +686,7 @@
 .approval .actions button:active { transform: scale(.94); }
 .approval .actions .approve {
   border: 0;
-  background: linear-gradient(180deg, var(--accent-hover), var(--accent));
+  background: linear-gradient(180deg, var(--accent-primary-hover), var(--accent));
   box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 40%, transparent);
 }
 .approval .actions .deny { color: var(--text-secondary); border-color: var(--border-default); }
