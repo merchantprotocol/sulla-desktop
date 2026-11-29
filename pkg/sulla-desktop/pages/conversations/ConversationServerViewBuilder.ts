@@ -136,7 +136,12 @@ export class ConversationServerViewBuilder {
       .sort((left, right) => left.name.localeCompare(right.name));
   }
 
-  /** Only people with a real name can be picked; "Member" would make an ambiguous mention. */
+  /**
+   * Only people with a real name can be picked; "Member" would make an ambiguous mention.
+   * Agents are deliberately not offered: a human post is `{ body, kind: 'text' }`, and Workers keeps only
+   * `<@id>` tokens whose id is a user who can see the channel (`audienceAmong`), so an agent registration
+   * id is dropped and no agent would act on it. Agents are addressed only by A2A posts (`recipientAgentId`).
+   */
   mentionCandidates(state: ConversationServersState, server: ConversationServer, channel: ConversationChannel | undefined, names: ConversationMemberNames, currentUserId: string): ConversationMentionCandidate[] {
     return this.visibleMembers(state, server, channel)
       .filter(member => member.userId !== currentUserId && names.has(member.userId))

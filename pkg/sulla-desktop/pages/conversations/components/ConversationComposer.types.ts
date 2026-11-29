@@ -23,6 +23,11 @@ export interface ConversationComposerProps {
   sending?: boolean;
   sendError?: string | null;
   mentionCandidates?: readonly ConversationMentionCandidate[];
+  /**
+   * The mockup's `@ Agent` picker and "Only agents you @mention act on it" line. Cloud drops agent mention
+   * tokens from human posts today, so this stays false (no dead control) until that contract exists.
+   */
+  agentMentionsAvailable?: boolean;
   /** No upload contract exists yet, so the attach button stays hidden unless this is true. */
   attachmentsAvailable?: boolean;
 }

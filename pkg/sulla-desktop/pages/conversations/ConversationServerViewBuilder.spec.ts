@@ -68,6 +68,15 @@ describe('ConversationServerViewBuilder', () => {
     expect(builder.mentionCandidates(current, server, current.channels[0], builder.names(current, []), 'viewer')).toEqual([{ id: 'a', name: 'Ada', kind: 'human' }]);
   });
 
+  it('does not offer the channel\'s agents as @mentions, because Cloud drops agent mention tokens', () => {
+    // risk: dead control; Workers keeps only user-id mentions, so an @agent pick would promise an action that never happens
+    const agent = { registrationId: 'reg-1', localAgentId: 'local-1', displayName: 'Research agent', ownerUserId: 'a', ownerDisplayName: 'Ada', deviceId: 'd1', deviceLabel: null, isSelfDevice: false };
+    const a2a = channel('agents', { kind: 'a2a' });
+    const current = state({ channels: [a2a], selectedChannelId: 'agents', members: [{ userId: 'a', role: 'member' }], people: [{ userId: 'a', displayName: 'Ada' }], agents: [agent] });
+    const candidates = builder.mentionCandidates(current, server, a2a, builder.names(current, []), 'viewer');
+    expect(candidates.map(candidate => candidate.kind)).toEqual(['human']);
+  });
+
   it('puts the A2A info panel beside an agent-to-agent channel', () => {
     // risk: navigation; agent channels show who posts there, not a generic member list
     const a2a = channel('agents', { kind: 'a2a' });
