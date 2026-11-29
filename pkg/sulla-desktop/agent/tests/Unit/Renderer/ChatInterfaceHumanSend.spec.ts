@@ -40,27 +40,40 @@ function createLegacyHarness() {
 }
 
 function receipt(sendId: string, status: HumanSendReceipt['status']): HumanSendReceipt {
-  return { sendId, threadId, route: 'steer', enqueuedAtMs: 100, status };
+  return { sendId, threadId, route: 'new_turn', enqueuedAtMs: 100, status };
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('legacy ChatInterface human send receipts', () => {
-  it('steers immediately and keeps the legacy queue row until backend acceptance', async() => {
-    // risk: BrowserTabChat/Secretary sends must not wait for idle or disappear before backend acceptance
+  it('queues a plain human send while the graph is running without steering it', async() => {
+    // risk: human input must not change the active turn or disappear before becoming a visible next turn
     const { chat } = createLegacyHarness();
     await chat.send();
 
-    expect(chat.injectMessage).toHaveBeenCalledTimes(1);
+    expect(chat.injectMessage).not.toHaveBeenCalled();
     expect(chat.sendMessageInternal).not.toHaveBeenCalled();
     expect(chat.messageQueue.pendingMessages.value).toHaveLength(1);
     const queued = chat.messageQueue.pendingMessages.value[0];
-    expect(queued.metadata).toMatchObject({ route: 'steer', deliveryStatus: 'delivering' });
-    expect(chat.messageQueue.visiblePendingMessages.value).toHaveLength(0);
+    expect(queued.metadata).toMatchObject({ route: 'new_turn', path: 'queued', deliveryStatus: 'pending' });
+    expect(chat.messageQueue.visiblePendingMessages.value).toHaveLength(1);
     expect(queued.metadata.sendId).toBeTruthy();
 
     chat.handleHumanSendReceipt(receipt(queued.metadata.sendId, 'accepted'));
     expect(chat.messageQueue.pendingMessages.value).toHaveLength(0);
+  });
+
+  it('does not duplicate a human row already owned by the standard chat controller', async() => {
+    // risk: a stale idle controller must retain one durable row, not create a second queue entry in the adapter
+    const { chat } = createLegacyHarness();
+    const result = await chat.send({}, undefined, {
+      sendId: 'controller-owned-send', route: 'idle', path: 'sent_fresh', enqueuedAtMs: 100,
+    });
+
+    expect(result).toBe('queued');
+    expect(chat.messageQueue.pendingMessages.value).toHaveLength(0);
+    expect(chat.injectMessage).not.toHaveBeenCalled();
+    expect(chat.sendMessageInternal).not.toHaveBeenCalled();
   });
 
   it('retains a cancelled in-flight send after Stop and requires explicit retry with a fresh id', async() => {
@@ -72,7 +85,7 @@ describe('legacy ChatInterface human send receipts', () => {
 
     chat.stop();
     await Promise.resolve();
-    expect(persona.cancelHumanSends).toHaveBeenCalledWith([initialSendId]);
+    expect(persona.cancelHumanSends).toHaveBeenCalledWith([]);
     expect(chat.messageQueue.pendingMessages.value).toMatchObject([{ metadata: { deliveryStatus: 'pending', cancelledByStop: true } }]);
     chat.handleHumanSendReceipt(receipt(initialSendId, 'cancelled'));
     expect(chat.messageQueue.pendingMessages.value).toMatchObject([{ content: 'legacy message', metadata: { deliveryStatus: 'pending', cancelledByStop: true } }]);
@@ -90,13 +103,13 @@ describe('legacy ChatInterface human send receipts', () => {
   });
 
   it('routes a legacy agent-selection send as a metadata-preserving new turn', async() => {
-    // risk: selected-agent routing must interrupt/replace the run instead of losing metadata in steer
+    // risk: the selected agent and intent must remain on the visible next-turn row
     const { chat } = createLegacyHarness();
     await chat.send({ agentId: 'analyst', useCaseIntent: { type: 'agent', slug: 'analyst' } });
 
     expect(chat.injectMessage).not.toHaveBeenCalled();
-    expect(chat.sendMessageInternal).toHaveBeenCalledTimes(1);
-    expect(chat.messageQueue.pendingMessages.value[0].metadata).toMatchObject({ agentId: 'analyst', route: 'new_turn', deliveryStatus: 'delivering' });
+    expect(chat.sendMessageInternal).not.toHaveBeenCalled();
+    expect(chat.messageQueue.visiblePendingMessages.value[0].metadata).toMatchObject({ agentId: 'analyst', route: 'new_turn', path: 'queued', deliveryStatus: 'pending' });
   });
 
   it('keeps a route-changing send visible while the legacy graph is running', async() => {
@@ -140,7 +153,7 @@ describe('legacy ChatInterface human send receipts', () => {
     ]);
   });
 
-  it('serializes rapid steering sends in order without exposing internal in-flight rows', async() => {
+  it('shows rapid sends in FIFO order without steering the active graph', async() => {
     // risk: quick consecutive sends must neither overtake nor disappear while the graph is running
     const { chat } = createLegacyHarness();
     chat.query.value = 'first';
@@ -149,9 +162,19 @@ describe('legacy ChatInterface human send receipts', () => {
     const second = chat.send();
     await Promise.all([first, second]);
 
-    expect(chat.injectMessage.mock.calls.map(([content]) => content)).toEqual(['first', 'second']);
-    expect(chat.messageQueue.visiblePendingMessages.value).toHaveLength(0);
+    expect(chat.injectMessage).not.toHaveBeenCalled();
+    expect(chat.messageQueue.visiblePendingMessages.value.map((message: any) => message.content)).toEqual(['first', 'second']);
     expect(chat.messageQueue.pendingMessages.value).toHaveLength(2);
+  });
+
+  it('keeps a double submit to one visible queue row after the first submit clears the draft', async() => {
+    // risk: a double-click must not enqueue the same draft twice
+    const { chat } = createLegacyHarness();
+    await Promise.all([chat.send(), chat.send()]);
+
+    expect(chat.messageQueue.visiblePendingMessages.value).toHaveLength(1);
+    expect(chat.messageQueue.visiblePendingMessages.value[0].content).toBe('legacy message');
+    expect(chat.injectMessage).not.toHaveBeenCalled();
   });
 
   it('coalesces queued voice fragments into one fresh turn after the active run ends', async() => {
@@ -169,8 +192,8 @@ describe('legacy ChatInterface human send receipts', () => {
     expect(chat.sendMessageInternal.mock.calls[0][3].coalescedSendIds).toEqual(['voice-two']);
   });
 
-  it('restores an unacknowledged steer and retries it against the same id after refresh', () => {
-    // risk: a renderer refresh during a long run must not strand a send whose backend receipt was lost
+  it('restores an unacknowledged row and sends it as a fresh turn only after idle', async() => {
+    // risk: a renderer refresh must preserve a queued human send without replaying it into the active turn
     const storage = new Map<string, string>();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => storage.get(key) ?? null,
@@ -180,23 +203,28 @@ describe('legacy ChatInterface human send receipts', () => {
     const first = Object.create(ChatInterface.prototype) as any;
     first.queueStorageKey = 'legacy-pending';
     first.messageQueue = createMessageQueue((messages) => first.persistQueuedMessages(messages));
-    first.messageQueue.enqueue('resume this steer', [], {
-      sendId: 'hs-persist', route: 'steer', deliveryStatus: 'delivering', enqueuedAtMs: 200,
+    first.messageQueue.enqueue('resume this send', [], {
+      sendId: 'hs-persist', route: 'steer', path: 'injected', deliveryStatus: 'delivering', enqueuedAtMs: 200,
     });
 
     const refreshed = Object.create(ChatInterface.prototype) as any;
     refreshed.queueStorageKey = 'legacy-pending';
     refreshed.messageQueue = createMessageQueue((messages) => refreshed.persistQueuedMessages(messages));
     refreshed.restoreQueuedMessages();
-    refreshed.persona = { graphRunning: ref(true) };
+    refreshed.persona = { graphRunning: ref(false) };
     refreshed.queueDrainSuspended = false;
     refreshed.injectQueuedMessage = vi.fn(async() => undefined);
-    refreshed.resumePendingSteer();
+    refreshed.sendMessageInternal = vi.fn(async() => undefined);
+    refreshed.recordSendHop = vi.fn();
 
     expect(refreshed.messageQueue.visiblePendingMessages.value).toMatchObject([
-      { content: 'resume this steer', metadata: { sendId: 'hs-persist', deliveryStatus: 'pending' } },
+      { content: 'resume this send', metadata: { sendId: 'hs-persist', deliveryStatus: 'pending' } },
     ]);
-    expect(refreshed.injectQueuedMessage).toHaveBeenCalledWith(refreshed.messageQueue.pendingMessages.value[0].id);
+    await refreshed.processNextQueuedMessage();
+    expect(refreshed.injectQueuedMessage).not.toHaveBeenCalled();
+    expect(refreshed.sendMessageInternal).toHaveBeenCalledWith('resume this send', undefined, [], expect.objectContaining({
+      sendId: 'hs-persist', route: 'idle', path: 'sent_fresh',
+    }));
   });
 
   it('includes the selected send route in SendHop telemetry', () => {

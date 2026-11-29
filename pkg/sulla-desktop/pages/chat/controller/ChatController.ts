@@ -251,12 +251,7 @@ export class ChatController {
     // Voice, queue, and other non-composer entry points must not reach the local graph.
     if (this.remoteDraftSelected || this.thread.value.remote) return;
     if (isRunning(this.runState.value)) {
-      const route: HumanSendRoute = attachments.length || opts.useCaseIntent || opts.agentId || opts.inputSource === 'voice' ? 'new_turn' : 'steer';
-      const queued = this.queueMessage(text, attachments, { ...opts, route });
-      if (queued && !attachments.length && !queued.useCaseIntent && !queued.agentId && queued.inputSource !== 'voice' && this.injectHandler) {
-        this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivering', route: 'steer' });
-        this.enqueueQueuedDispatch(queued.id);
-      }
+      this.queueMessage(text, attachments, { ...opts, route: 'new_turn' });
       return;
     }
     const trimmed = text.trim();
@@ -328,7 +323,7 @@ export class ChatController {
       id:          newQueuedId(),
       sendId:      opts.sendId ?? newHumanSendId(),
       ...(opts.coalescedSendIds?.length ? { coalescedSendIds: [...opts.coalescedSendIds] } : {}),
-      route:       opts.route ?? (opts.useCaseIntent || opts.agentId || opts.inputSource === 'voice' ? 'new_turn' : 'steer'),
+      route:       opts.route ?? 'new_turn',
       deliveryStatus: 'pending',
       enqueuedAtMs: opts.enqueuedAtMs ?? queuedAt,
       text:        trimmed,

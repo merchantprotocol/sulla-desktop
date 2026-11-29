@@ -9,7 +9,7 @@ import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { newMessageId } from '@pkg/pages/chat/types/chat';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 
-describe('ChatController use-case queue routing', () => {
+describe('ChatController human queue routing', () => {
   it('restores a live run into renderer state when a chat tab is adopted', () => {
     // risk: an adopted live chat must stay marked running so the user cannot accidentally submit a duplicate turn
     const controller = new ChatController();
@@ -27,7 +27,7 @@ describe('ChatController use-case queue routing', () => {
     controller.setInjectHandler(inject);
     controller.transitionRun({ type: 'send', messageId: newMessageId() });
     const intent: UseCaseIntentMetadata = { type: 'agent', slug: 'analyst', title: 'Analyst' };
-    controller.queueMessage('Ask the analyst', [], { useCaseIntent: intent, agentId: 'analyst' });
+    controller.send('Ask the analyst', [], { useCaseIntent: intent, agentId: 'analyst' });
 
     controller.injectQueuedMessage(controller.queue.value[0].id);
     expect(inject).not.toHaveBeenCalled();
@@ -51,28 +51,22 @@ describe('ChatController use-case queue routing', () => {
     controller.dispose();
   });
 
-  it('injects plain text during a run and hides the transient queue row until backend acceptance', async() => {
-    // risk: a running human-started turn must see the message at the next model boundary, not after idle
+  it('queues plain text visibly during a run without invoking the human steer handler', () => {
+    // risk: human input must not alter the active turn or disappear from the visible next-turn queue
     const controller = new ChatController();
-    const inject = vi.fn(async() => undefined);
+    const send = vi.fn();
+    const inject = vi.fn();
+    controller.setSendHandler(send);
     controller.setInjectHandler(inject);
     controller.transitionRun({ type: 'send', messageId: newMessageId() });
 
     controller.send('steer this run');
-    for (let step = 0; step < 4; step++) await Promise.resolve();
 
-    expect(inject).toHaveBeenCalledTimes(1);
-    expect(inject.mock.calls[0][0]).toBe('steer this run');
-    expect(inject.mock.calls[0][2]).toMatchObject({ route: 'steer', path: 'injected' });
-    expect(controller.visibleQueue.value).toHaveLength(0);
-    const queued = controller.queue.value[0];
-    expect(queued.deliveryStatus).toBe('delivering');
-
-    controller.acknowledgeHumanSend({
-      sendId: queued.sendId, threadId: controller.thread.value.id,
-      route: 'steer', path: 'injected', enqueuedAtMs: queued.enqueuedAtMs, status: 'accepted',
-    });
-    expect(controller.queue.value).toHaveLength(0);
+    expect(inject).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(controller.visibleQueue.value).toMatchObject([
+      { text: 'steer this run', route: 'new_turn', deliveryStatus: 'pending' },
+    ]);
     controller.dispose();
   });
 
@@ -106,24 +100,91 @@ describe('ChatController use-case queue routing', () => {
     controller.dispose();
   });
 
-  it('delivers five rapid sends in order and only removes them after receipts', async() => {
-    // risk: concurrent keystrokes must neither overtake nor vanish before acceptance
+  it('keeps five rapid sends visible in FIFO order without steering the active graph', () => {
+    // risk: concurrent human sends must remain visible and ordered until a later turn accepts them
     const controller = new ChatController();
-    const received: string[] = [];
-    controller.setInjectHandler(vi.fn(async(text: string) => { received.push(text); }));
+    const inject = vi.fn();
+    controller.setInjectHandler(inject);
     controller.transitionRun({ type: 'send', messageId: newMessageId() });
 
     for (let index = 1; index <= 5; index++) controller.send(`typed ${ index }`);
-    for (let step = 0; step < 12; step++) await Promise.resolve();
 
-    expect(received).toEqual(['typed 1', 'typed 2', 'typed 3', 'typed 4', 'typed 5']);
-    expect(controller.queue.value).toHaveLength(5);
-    expect(controller.visibleQueue.value).toHaveLength(0);
-    for (const queued of [...controller.queue.value]) controller.acknowledgeHumanSend({
-      sendId: queued.sendId, threadId: controller.thread.value.id,
-      route: 'steer', path: 'injected', enqueuedAtMs: queued.enqueuedAtMs, status: 'accepted',
+    expect(inject).not.toHaveBeenCalled();
+    expect(controller.visibleQueue.value.map(message => message.text)).toEqual(['typed 1', 'typed 2', 'typed 3', 'typed 4', 'typed 5']);
+    controller.dispose();
+  });
+
+  it('drains one row per turn in FIFO order and never sends a row removed before drain', async() => {
+    // risk: queued turns must not be reordered, duplicated, or resurrected after removal
+    const controller = new ChatController();
+    const received: string[] = [];
+    controller.setSendHandler((text, _attachments, options) => {
+      received.push(text);
+      controller.acknowledgeHumanSend({
+        sendId: options!.sendId!, threadId: controller.thread.value.id,
+        route: 'idle', path: 'sent_fresh', enqueuedAtMs: options!.enqueuedAtMs!, status: 'accepted',
+      });
+      controller.transitionRun({ type: 'send', messageId: newMessageId() });
     });
+    controller.transitionRun({ type: 'send', messageId: newMessageId() });
+    controller.send('first');
+    controller.send('remove me');
+    controller.send('third');
+    controller.removeQueuedMessage(controller.queue.value[1].id);
+
+    controller.transitionRun({ type: 'idle' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(received).toEqual(['first']);
+    expect(controller.visibleQueue.value.map(message => message.text)).toEqual(['third']);
+
+    controller.transitionRun({ type: 'idle' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(received).toEqual(['first', 'third']);
     expect(controller.queue.value).toHaveLength(0);
+    controller.dispose();
+  });
+
+  it('keeps rows paused after Stop and only sends one after an explicit retry', async() => {
+    // risk: Stop must not turn a visible waiting send into an automatic new turn
+    const controller = new ChatController();
+    const send = vi.fn((text: string, _attachments: any[], options: any) => {
+      controller.acknowledgeHumanSend({
+        sendId: options.sendId, threadId: controller.thread.value.id,
+        route: 'idle', path: 'sent_fresh', enqueuedAtMs: options.enqueuedAtMs, status: 'accepted',
+      });
+    });
+    controller.setSendHandler(send);
+    controller.transitionRun({ type: 'send', messageId: newMessageId() });
+    controller.send('keep until I retry');
+    const queued = controller.queue.value[0];
+
+    controller.stop();
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+    expect(controller.visibleQueue.value).toMatchObject([
+      { id: queued.id, text: 'keep until I retry', cancelledByStop: true, deliveryStatus: 'pending' },
+    ]);
+
+    controller.injectQueuedMessage(queued.id);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(controller.queue.value).toHaveLength(0);
+    controller.dispose();
+  });
+
+  it('does not add a second row when the composer submits its now-cleared draft twice', () => {
+    // risk: double-clicking Send must not enqueue the same draft twice
+    const controller = new ChatController();
+    controller.transitionRun({ type: 'send', messageId: newMessageId() });
+
+    controller.send('one row');
+    controller.send(''); // Composer clears draft synchronously after the first submission.
+
+    expect(controller.visibleQueue.value).toMatchObject([{ text: 'one row', route: 'new_turn' }]);
+    expect(controller.queue.value).toHaveLength(1);
     controller.dispose();
   });
 
@@ -148,8 +209,8 @@ describe('ChatController use-case queue routing', () => {
     controller.dispose();
   });
 
-  it('restores an unacknowledged in-flight send as a visible retry with the same id', () => {
-    // risk: refresh/close during delivery must not strand a hidden, undelivered user message
+  it('restores an unacknowledged send and drains it as a fresh turn after reload', () => {
+    // risk: refresh/close during delivery must not strand or steer a human send from the restored queue
     const controller = new ChatController();
     controller.queueMessage('resume after refresh');
     const sendId = controller.queue.value[0].sendId;
@@ -159,6 +220,12 @@ describe('ChatController use-case queue routing', () => {
     const restored = new ChatController({ hydrateFrom: snapshot });
     expect(restored.queue.value[0]).toMatchObject({ sendId, deliveryStatus: 'pending', text: 'resume after refresh' });
     expect(restored.visibleQueue.value).toHaveLength(1);
+    const send = vi.fn();
+    restored.setSendHandler(send);
+    restored.drainQueueIfIdle();
+    expect(send).toHaveBeenCalledWith('resume after refresh', [], expect.objectContaining({
+      sendId, route: 'idle', path: 'sent_fresh',
+    }));
     controller.dispose();
     restored.dispose();
   });
