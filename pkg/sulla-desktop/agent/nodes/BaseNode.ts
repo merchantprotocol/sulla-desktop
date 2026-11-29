@@ -2044,8 +2044,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         const agentReporting = reply ? this.replyReporting(reply.content) : undefined;
         // Main's call-scoped id deliberately covers every numbered segment:
         // the dispatcher applies final reporting/model metadata to all of them.
-        // Only a returned reply is an answer. A stopped, aborted or failed call
-        // completes its open bubble as interim, so Brief never shows partial text.
+        // Only a successful terminal response is the final answer (#3102): text
+        // left open by a Stop, abort or provider failure completes as interim,
+        // so Brief never shows partial text.
         if (reply && (streamingWsSent || streamingOpen)) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
             replyStreamId, replySegment: segments.finalSegmentIndex, replyDisposition: 'final', reportedModel, agentReporting,
