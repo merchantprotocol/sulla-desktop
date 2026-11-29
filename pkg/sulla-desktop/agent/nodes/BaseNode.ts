@@ -33,7 +33,7 @@ import { agentExecutionReadiness } from '../services/AgentExecutionReadiness';
 import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
-import { TurnToolActivity } from '../services/TurnToolActivity';
+import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
 import { ProviderToolTranscript, ProviderToolTranscriptSink } from './ProviderToolTranscript';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { workerModelRouting } from '../services/WorkerModelRouting';
@@ -1923,10 +1923,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       console.log(`[${ this.name }] ${ event.provider } compacted its CLI-managed context (${ event.source })`);
     };
 
-    // Provider-run tool calls (Codex items, Claude Code tool_use) are agent
-    // activity for the job: a start, a result and a call still running all
-    // keep the dead-run reaper and No-progress alerts from calling it silent.
-    const toolActivity = new TurnToolActivity(state.metadata);
+    // Provider-run tool starts are discrete actions as well as liveness. This
+    // recorder deduplicates provider ids before the transcript bridge emits them.
+    const providerToolActionRecorder = new ProviderToolActionRecorder(state.metadata, RunActivity);
+    const toolActivity = new TurnToolActivity(state.metadata, providerToolActionRecorder);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
     const onLiveness = (event?: { type?: string; spanId?: string }): void => {
       if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);

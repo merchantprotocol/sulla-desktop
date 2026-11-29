@@ -9,6 +9,28 @@ import { RunActivity } from './RunActivity';
 import { runTools, type RunToolTracker } from './RunToolTracker';
 
 type ActivityToucher = Pick<typeof RunActivity, 'touch'>;
+type ProviderToolActionSink = Pick<typeof RunActivity, 'recordActionForMetadata'>;
+
+/** Records provider tool starts once per id in this stream; RunActivity also deduplicates across the task run. */
+export class ProviderToolActionRecorder {
+  private readonly recordedIds = new Set<string>();
+
+  constructor(
+    private readonly metadata: any,
+    private readonly activity: ProviderToolActionSink = RunActivity,
+  ) {}
+
+  started(providerToolUseId: string | undefined, safeToolName: string | undefined): void {
+    if (!providerToolUseId || this.recordedIds.has(providerToolUseId)) return;
+    this.recordedIds.add(providerToolUseId);
+    this.activity.recordActionForMetadata(this.metadata, 'tool_start', safeToolName, providerToolUseId);
+  }
+
+  finished(providerToolUseId: string | undefined): void {
+    if (!providerToolUseId || !this.recordedIds.has(providerToolUseId)) return;
+    this.activity.recordActionForMetadata(this.metadata, 'tool_end', 'tool', providerToolUseId);
+  }
+}
 
 /**
  * Feeds one turn's tool calls into the job-level liveness clock. A tool call
@@ -28,6 +50,7 @@ export class TurnToolActivity {
 
   constructor(
     private readonly metadata: any,
+    private readonly actionRecorder?: ProviderToolActionRecorder,
     private readonly tools: Pick<RunToolTracker, 'started' | 'finished'> = runTools,
     private readonly activity: ActivityToucher = RunActivity,
   ) {}
@@ -36,18 +59,23 @@ export class TurnToolActivity {
     this.activity.touch(this.metadata);
     if (!callId || this.open.has(callId)) return;
     this.open.add(callId);
+    this.actionRecorder?.started(callId, name);
     this.tools.started(this.metadata, this.scoped(callId), name || 'a tool');
   }
 
   finished(callId: string | undefined): void {
     this.activity.touch(this.metadata);
     if (!callId || !this.open.delete(callId)) return;
+    this.actionRecorder?.finished(callId);
     this.tools.finished(this.metadata, this.scoped(callId));
   }
 
   /** The turn ended: nothing it started is still running. */
   close(): void {
-    for (const callId of this.open) this.tools.finished(this.metadata, this.scoped(callId));
+    for (const callId of this.open) {
+      this.actionRecorder?.finished(callId);
+      this.tools.finished(this.metadata, this.scoped(callId));
+    }
     this.open.clear();
   }
 

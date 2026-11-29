@@ -583,7 +583,11 @@ export class ToolExecutor {
       const started = recorder.startToolStep({ toolRunId, toolName, args, source });
       if (!started) return recorder.hasOpenToolStep(toolRunId) || recorder.hasCompletedToolStep(toolRunId);
     }
-    RunActivity.recordActionForMetadata(state.metadata, 'tool_start', toolName, toolRunId);
+    // Provider CLI tool starts are counted at BaseNode's onToolStarted
+    // boundary with their provider-owned id. The transcript bridge passes
+    // `provider` here only to publish the call; counting this scoped transcript
+    // id too would double-count the same provider action.
+    if (kind !== 'provider') RunActivity.recordActionForMetadata(state.metadata, 'tool_start', toolName, toolRunId);
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;
     const sent = await this.dispatchToWebSocket(connectionId, {
       type: 'progress',
