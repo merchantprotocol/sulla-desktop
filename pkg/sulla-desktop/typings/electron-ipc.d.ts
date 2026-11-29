@@ -1419,7 +1419,7 @@ export interface IpcRendererEvents {
   'conversation-servers:changed': (event: { channelId: string }) => void;
   'tabs:release': (transferId: string, tabId: string) => void;
   'tabs:release-finalize': (transferId: string, tabId: string) => void;
-  'tabs:adopt': (transferId: string, descriptor: Record<string, unknown>, transient?: Record<string, unknown>, screenX?: number, screenY?: number) => void;
+  'tabs:adopt': (transferId: string, descriptor: import('@pkg/composables/useBrowserTabs').BrowserTab, transient?: Record<string, unknown>, screenX?: number, screenY?: number) => void;
   'tabs:activate': (transferId: string, tabId: string) => void;
   'threat-proxy:status-changed': (status: import('@pkg/main/threat-proxy').ThreatProxyStatus) => void;
 
