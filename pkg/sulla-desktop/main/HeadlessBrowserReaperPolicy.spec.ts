@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -8,7 +9,7 @@ import {
   isProtectedProcess,
   isSullaOwnedHostBrowser,
   parseProcessCpuTime,
-} from './HeadlessBrowserReaperPolicy.ts';
+} from './HeadlessBrowserReaperPolicy';
 
 function decision(command: string, args: string, idleForMs: number, ppid = 42) {
   return decideHeadlessProcessReap({

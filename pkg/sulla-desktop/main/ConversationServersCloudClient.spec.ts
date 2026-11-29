@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { ConversationServersCloudClient } from './ConversationServersCloudClient';
+import { VaultBrokerError } from '../vault-broker/VaultBrokerError';
 
 const deviceId = async() => 'device-test-1';
 const noDelay = async() => undefined;
@@ -73,6 +74,19 @@ describe('ConversationServersCloudClient', () => {
     // risk: sign-in and delivery; missing Cloud authentication must request sign-in rather than an unreachable retry
     const client = new ConversationServersCloudClient(async() => { throw new Error('Not signed in to Sulla Cloud'); }, deviceId, noDelay);
     await expect(client.list()).rejects.toMatchObject({ name: 'A2aCloudError', code: 'session_expired' });
+  });
+
+  it('keeps cloud_unreachable while retaining safe cause metadata for a local broker policy denial', async() => {
+    // risk: registrations; a vault allowlist denial must be diagnosable without logging a Cloud HTTP status or payload
+    const brokerFailure = new VaultBrokerError('policy_denied', 'Sulla Cloud request path or method is not allowlisted', 403);
+    const client = new ConversationServersCloudClient(async() => { throw brokerFailure; }, deviceId, noDelay, { warn: () => undefined });
+
+    await expect(client.registerAgent('org-legacy-32hex', 'agent-1', 'Agent One')).rejects.toMatchObject({
+      name: 'A2aCloudError',
+      code: 'cloud_unreachable',
+      httpStatus: undefined,
+      diagnosticCause: { name: 'VaultBrokerError', message: 'Sulla Cloud request path or method is not allowlisted' },
+    });
   });
 
   it('uses the channel message, cursor and unread contracts without accepting invalid sends or cursors', async() => {

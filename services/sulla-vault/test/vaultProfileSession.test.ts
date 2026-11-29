@@ -49,7 +49,7 @@ describe('vault profile session query fence', () => {
     expect(() => { returned = session.database.query('SELECT key', (error: unknown) => { callbackError = error; }); }).not.toThrow();
     expect(callbackError).toBeUndefined();
     expect(returned).toBeUndefined();
-    await new Promise(resolve => queueMicrotask(resolve));
+    await new Promise<void>(resolve => queueMicrotask(resolve));
     expect(callbackError).toBeInstanceOf(Error);
     expect(query).not.toHaveBeenCalled();
   });

@@ -349,7 +349,7 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
     this.loadingMore=true;
     this.loadingMorePromise=(async()=>{ try {
       const cursor=this.filesCursor;
-      const page=await this.ipc.invoke('sulla-files:list-page',{collectionId:this.collectionId,path,children:true,cursor}) as {files:FilesApiFile[];nextCursor:string|null;hasMore:boolean};
+      const page=await this.ipc.invoke('sulla-files:list-page',{collectionId:this.collectionId,path,children:true,cursor:cursor ?? undefined}) as {files:FilesApiFile[];nextCursor:string|null;hasMore:boolean};
       if(generation!==this.listingGeneration || path!==this.listingPath) return this.files;
       this.files.push(...page.files.map(file=>filesItem(file)));
       this.filesCursor=page.nextCursor; this.filesHasMore=page.hasMore;
@@ -378,7 +378,7 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
     return { files: details.filter((file):file is FilesItem=>Boolean(file&&!file.deletedAt)), coverage: normalizeFilesIndexCoverage(response.coverage) };
   }
 
-  reindex(fileId:string):Promise<void> { return this.ipc.invoke('sulla-files:reindex', { fileId }) }
+  async reindex(fileId:string):Promise<void> { await this.ipc.invoke('sulla-files:reindex', { fileId }) }
 
   async setPaused(paused:boolean):Promise<FilesSnapshot['status']> {
     if (!this.rootId) throw new Error('This Files collection is not backed by a tracked folder.');
@@ -411,6 +411,6 @@ export class DesktopFilesDataSource extends DesktopFilesIpcCommands implements F
     };
   }
 
-  openFolder():Promise<void> { return this.ipc.invoke('files-ui:open-folder', this.collectionId) }
-  restoreVersion(fileId:string, versionId:string):Promise<void> { return this.ipc.invoke('sulla-files:restore-version', { fileId, versionId }) }
+  openFolder():Promise<void> { return this.ipc.invoke('files-ui:open-folder') }
+  async restoreVersion(fileId:string, versionId:string):Promise<void> { await this.ipc.invoke('sulla-files:restore-version', { fileId, versionId }) }
 }

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { MessageId } from '@pkg/pages/chat/types/chat';
+import type { Message, SullaMessage, UserMessage } from '@pkg/pages/chat/models/Message';
+import type { RunState } from '@pkg/pages/chat/models/RunState';
+import { waitingOn } from '@pkg/pages/chat/messages/waitingStatus';
+import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from '@pkg/pages/chat/components/transcript/TypingIndicatorState';
+
+const messageId = 'message-1' as MessageId;
+const workingAgent = (key: string, state: TypingIndicatorAgent['state'] = 'working'): TypingIndicatorAgent => ({
+  key, initials: key.slice(0, 2).toUpperCase(), name: `Agent ${key}`, state, activityKey: `${key}:${state}`,
+});
+
+function input(runState: RunState, overrides: Partial<TypingIndicatorInput> = {}): TypingIndicatorInput {
+  const activityAt = Date.now();
+  return {
+    runState,
+    agents: [],
+    waiting: false,
+    assistantStreaming: false,
+    streamingTextVisible: true,
+    finalReply: false,
+    retryAvailable: false,
+    activityAt,
+    activityKey: `${runState.phase}:${'startedAt' in runState ? runState.startedAt : 'at' in runState ? runState.at : 'idle'}`,
+    ...overrides,
+  };
+}
+
+describe('TypingIndicatorState', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('maps live controller phases to running, streaming, and named tool states', () => {
+    const state = new TypingIndicatorState();
+
+    state.update(input({ phase: 'thinking', startedAt: Date.now(), messageId }));
+    expect(state.state.kind).toBe('running');
+    expect(state.state.bubbleVisible).toBe(true);
+
+    state.update(input({ phase: 'streaming', startedAt: Date.now(), messageId }));
+    expect(state.state.kind).toBe('streaming');
+    expect(state.state.shouldRender).toBe(false);
+    expect(state.state.bubbleVisible).toBe(false);
+
+    state.update(input({ phase: 'thinking', startedAt: Date.now(), messageId }, { assistantStreaming: true }));
+    expect(state.state.kind).toBe('streaming');
+
+    state.update(input({ phase: 'tool', startedAt: Date.now(), messageId, tool: 'read_file' }));
+    expect(state.state.kind).toBe('tool');
+    expect(state.state.toolName).toBe('read_file');
+    expect(state.state.bubbleVisible).toBe(true);
+    state.dispose();
+  });
+
+  // risk: blank tail (T1) — when streaming text is hidden (Brief) the running bubble must stay.
+  it('keeps the running bubble when streaming text is not visible', () => {
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'streaming', startedAt: Date.now(), messageId }, { streamingTextVisible: false }));
+    expect(state.state.kind).toBe('running');
+    expect(state.state.bubbleVisible).toBe(true);
+
+    state.update(input({ phase: 'thinking', startedAt: Date.now(), messageId }, { assistantStreaming: true, streamingTextVisible: false }));
+    expect(state.state.kind).toBe('running');
+
+    state.update(input({ phase: 'idle' }, { streamingTextVisible: false, finalReply: true }));
+    expect(state.state.kind).toBe('hidden');
+    state.dispose();
+  });
+
+  it('parks the root only while scoped working agents remain and exposes their avatars', () => {
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'idle' }, {
+      agents: [workingAgent('cm'), workingAgent('lx'), workingAgent('wait', 'parked')],
+    }));
+
+    expect(state.state.kind).toBe('parked');
+    expect(state.state.shouldRender).toBe(true);
+    expect(state.state.bubbleVisible).toBe(false);
+    expect(state.state.agents.map(agent => agent.key)).toEqual(['cm', 'lx']);
+
+    state.update(input({ phase: 'idle' }, { agents: [workingAgent('wait', 'parked')] }));
+    expect(state.state.kind).toBe('hidden');
+    state.dispose();
+  });
+
+  it('keeps the bubble for a Sulla message until the current run is terminal', () => {
+    const reply: SullaMessage = {
+      id: messageId, kind: 'sulla', createdAt: Date.now(), text: 'Launching workers…', model: 'fixture',
+    };
+    const currentTurn = [reply];
+    const runStates: RunState[] = [
+      { phase: 'thinking', startedAt: Date.now(), messageId },
+      { phase: 'tool', startedAt: Date.now(), messageId, tool: 'read_file' },
+    ];
+    const state = new TypingIndicatorState();
+
+    for (const runState of runStates) {
+      const finalReply = TypingIndicatorState.hasTerminalReply(currentTurn, runState);
+      expect(finalReply).toBe(false);
+      state.update(input(runState, { finalReply }));
+      expect(state.state.shouldRender).toBe(true);
+      expect(state.state.bubbleVisible).toBe(true);
+      expect(state.state.kind).toBe(runState.phase === 'tool' ? 'tool' : 'running');
+    }
+
+    state.dispose();
+  });
+
+  it('hides a final reply with idle or error in the same update', () => {
+    const state = new TypingIndicatorState();
+    const reply: SullaMessage = {
+      id: messageId, kind: 'sulla', createdAt: Date.now(), text: 'Done.', model: 'fixture',
+    };
+    const currentTurn = [reply];
+
+    const idle = { phase: 'idle' } as const;
+    const idleFinalReply = TypingIndicatorState.hasTerminalReply(currentTurn, idle);
+    expect(idleFinalReply).toBe(true);
+    state.update(input(idle, { finalReply: idleFinalReply }));
+    expect(state.state.kind).toBe('hidden');
+    expect(state.state.bubbleVisible).toBe(false);
+
+    const error = { phase: 'error', message: 'late terminal event', at: Date.now() } as const;
+    const errorFinalReply = TypingIndicatorState.hasTerminalReply(currentTurn, error);
+    expect(errorFinalReply).toBe(true);
+    state.update(input(error, { finalReply: errorFinalReply }));
+    expect(state.state.kind).toBe('hidden');
+    expect(state.state.shouldRender).toBe(false);
+
+    state.update(input({ phase: 'paused', reason: 'user', at: Date.now() }));
+    expect(state.state.kind).toBe('stopped');
+    expect(state.state.shouldRender).toBe(true);
+    expect(state.state.bubbleVisible).toBe(false);
+    state.dispose();
+  });
+
+  it('keeps scoped working agents parked after the root reply', () => {
+    const reply: SullaMessage = {
+      id: messageId, kind: 'sulla', createdAt: Date.now(), text: 'The root reply is ready.', model: 'fixture',
+    };
+    const runState = { phase: 'idle' } as const;
+    const finalReply = TypingIndicatorState.hasTerminalReply([reply], runState);
+    const state = new TypingIndicatorState();
+
+    expect(finalReply).toBe(true);
+    state.update(input(runState, { finalReply, agents: [workingAgent('worker-1')] }));
+
+    expect(state.state.kind).toBe('parked');
+    expect(state.state.shouldRender).toBe(true);
+    expect(state.state.bubbleVisible).toBe(false);
+    expect(state.state.agents.map(agent => agent.key)).toEqual(['worker-1']);
+    state.dispose();
+  });
+
+  it('requires the Sulla reply to be the last message in the current turn', () => {
+    const reply: SullaMessage = {
+      id: messageId, kind: 'sulla', createdAt: Date.now(), text: 'Launching workers…', model: 'fixture',
+    };
+    const tool = { id: 'tool-message' as MessageId, kind: 'tool', createdAt: Date.now(), tool: 'read_file', desc: '', status: 'ok' } as const;
+
+    expect(TypingIndicatorState.hasTerminalReply([reply, tool as Message], { phase: 'idle' })).toBe(false);
+  });
+
+  it('does not render the legacy waiting row beside the bubble for a running user turn', () => {
+    const userMessage: UserMessage = {
+      id: messageId,
+      kind: 'user',
+      createdAt: Date.now(),
+      text: 'Hello',
+    };
+    const waiting = waitingOn([userMessage], true);
+    expect(waiting).not.toBeNull();
+
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'thinking', startedAt: Date.now(), messageId }, { waiting: Boolean(waiting) }));
+
+    expect(state.state.kind).toBe('running');
+    expect(state.state.shouldRender).toBe(true);
+    expect(state.state.waitingFallbackVisible).toBe(false);
+
+    state.update(input({ phase: 'awaiting_approval', startedAt: Date.now(), messageId }, { waiting: Boolean(waiting) }));
+    expect(state.state.kind).toBe('hidden');
+    expect(state.state.waitingFallbackVisible).toBe(true);
+    state.dispose();
+  });
+
+  it('shows retry on errors and keeps the error row separate from the typing bubble', () => {
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'error', message: 'Connection lost', at: Date.now() }, { retryAvailable: true }));
+
+    expect(state.state.kind).toBe('error');
+    expect(state.state.errorMessage).toBe('Connection lost');
+    expect(state.state.retryAvailable).toBe(true);
+    expect(state.state.bubbleVisible).toBe(false);
+    state.dispose();
+  });
+
+  it('stalls at the approved 60-second threshold and resets on a new run event', () => {
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'thinking', startedAt: start, messageId }, { activityAt: start, activityKey: 'think:start' }));
+
+    vi.advanceTimersByTime(59_999);
+    expect(state.state.kind).toBe('running');
+    vi.advanceTimersByTime(1);
+    expect(state.state.kind).toBe('stalled');
+    expect(state.state.bubbleVisible).toBe(true);
+
+    const nextAt = Date.now();
+    state.update(input({ phase: 'tool', startedAt: nextAt, messageId, tool: 'shell' }, { activityAt: nextAt, activityKey: 'tool:shell' }));
+    expect(state.state.kind).toBe('tool');
+    vi.advanceTimersByTime(59_999);
+    expect(state.state.kind).toBe('tool');
+    vi.advanceTimersByTime(1);
+    expect(state.state.kind).toBe('stalled');
+    expect(state.state.toolName).toBe('shell');
+    state.dispose();
+  });
+
+  // risk: missing live feedback — a remote/mobile-driven run shows the bubble although the local runState is idle (T1).
+  it('shows the running bubble for a remote run and hides it as soon as the remote run ends', () => {
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, activityKey: 'remote:on' }));
+    expect(state.state.kind).toBe('running');
+    expect(state.state.bubbleVisible).toBe(true);
+
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, assistantStreaming: true, activityKey: 'remote:stream' }));
+    expect(state.state.kind).toBe('streaming');
+
+    state.update(input({ phase: 'idle' }, { remoteRunning: false, finalReply: true, activityKey: 'remote:off' }));
+    expect(state.state.kind).toBe('hidden');
+    expect(state.state.shouldRender).toBe(false);
+    state.dispose();
+  });
+
+  // risk: false alarm or silent stall — a quiet remote run stalls on the same 60-second rule as a local run.
+  it('stalls a quiet remote run at the approved threshold', () => {
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, activityAt: start, activityKey: 'remote:on' }));
+
+    vi.advanceTimersByTime(59_999);
+    expect(state.state.kind).toBe('running');
+    vi.advanceTimersByTime(1);
+    expect(state.state.kind).toBe('stalled');
+    state.dispose();
+  });
+});

@@ -16,6 +16,8 @@ import { LocalVaultAuthority, LocalVaultError } from '../../../../../../services
 import { UPSTREAM_RETRY_AFTER_SECONDS, describeUpstreamError, isUpstreamNetworkError, upstreamFailurePhase, upstreamFailureReason } from '../../../../../../services/sulla-vault/src/upstreamEgress';
 import { FilesAuditEmitter } from '../../../../../../services/sulla-vault/src/filesAudit';
 import { VaultFilesKeyBundleAuthority } from '../../../../../../services/sulla-vault/src/filesKeyBundleAuthority';
+import { PostgresFilesCloudEscrowRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresFilesCloudEscrowRepository';
+import { PostgresFilesKeyBundleRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresFilesKeyBundleRepository';
 import { createFilesKeyBundleRouter } from '../../../../../../services/sulla-vault/src/filesKeyBundleRoutes';
 import { registerCloudSyncRoutes } from '../../../../../../services/sulla-vault/src/browserEnvelope/routes';
 import { CloudVaultSyncRunner } from '../../../../../../services/sulla-vault/src/browserEnvelope/syncRunner';
@@ -85,7 +87,7 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
   const app = express();
   const domainSyncCodec = new DomainVaultSyncCodecProvider();
   const localAuthority = options.localAuthority ?? new LocalVaultAuthority(db, config);
-  const filesKeyBundleAuthority = new VaultFilesKeyBundleAuthority(db, localAuthority);
+  const filesKeyBundleAuthority = new VaultFilesKeyBundleAuthority(localAuthority, new PostgresFilesKeyBundleRepository(db));
   const filesAudit = new FilesAuditEmitter(config);
   app.disable('x-powered-by');
   app.use((request, response, next) => {
@@ -424,12 +426,12 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
       identity.serviceId, identity.token, requiredString(request.params.integrationId, 'integrationId'), request.body,
     ));
   });
-  const filesCloudEscrow = new FilesCloudEscrowService(db, {
+  const filesCloudEscrow = new FilesCloudEscrowService({
     withUnlockedUserKey: operation => localAuthority.withUnlockedUserKey(operation),
     sullaCloudRequest: input => localAuthority.executeDesktopSullaCloudRequest(
       config.approvalServiceId ?? '', config.approvalServiceToken, input,
     ),
-  }, filesAudit, domainSyncCodec);
+  }, new PostgresFilesCloudEscrowRepository(db), filesAudit, domainSyncCodec);
   app.put('/v1/broker/sulla-cloud/session', async(request, response) => {
     const identity = serviceIdentity(request);
     response.json(await localAuthority.adoptSullaCloudSession(identity.serviceId, identity.token, request.body));

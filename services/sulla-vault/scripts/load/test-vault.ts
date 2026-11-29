@@ -88,7 +88,7 @@ class TestVaultProcess {
       heapSizeLimitBytes: v8.getHeapStatistics().heap_size_limit,
       nodeOptions: process.env.NODE_OPTIONS ?? '',
       outboundAgentMaxSockets: String(https.globalAgent.maxSockets),
-      outboundAgentKeepAlive: https.globalAgent.keepAlive,
+      outboundAgentKeepAlive: https.globalAgent.options.keepAlive || false,
       uvThreadpoolSize: Number(process.env.UV_THREADPOOL_SIZE ?? 4),
       httpsServerMaxConnections: serverMaxConnections,
     }));

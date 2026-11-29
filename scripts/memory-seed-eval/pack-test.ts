@@ -51,7 +51,7 @@ async function main(): Promise<void> {
     const score = async (tag:string) => {
       await mem.warmV7SubjectMemory(); const L = await labels(); let hits = 0;
       for (const c of cues) {
-        const r = await mem.recallV7SubjectMemory([c.cue], `pack-${ process.pid }-${ run++ }`, true) || '';
+        const r = (await mem.recallV7SubjectMemory([c.cue], `pack-${ process.pid }-${ run++ }`, true))?.text ?? '';
         if (c.skills.some(s => L.has(s) && r.includes(`### ${ L.get(s) }\n_Trigger:`))) hits++;
       }
       console.log(`      ${ tag }: pack cues answered by a pack skill ${ hits }/${ cues.length }`); return hits;

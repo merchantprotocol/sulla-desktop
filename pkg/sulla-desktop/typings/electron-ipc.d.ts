@@ -79,6 +79,7 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
+  'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:descriptor': (tabId: string) => void;
@@ -278,6 +279,12 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  // chat-heartbeat:* handlers live in main/chatHeartbeatIpc.ts (ChatHeartbeatIpcController.register).
+  'chat-heartbeat:register': (input: { threadId: string; channel?: string; config?: Partial<import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig>; busy?: boolean }) =>
+    { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
+  'chat-heartbeat:set': (input: { threadId: string; config: import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig }) =>
+    { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
+  'chat-heartbeat:unregister': (threadId: string) => { success: true };
   'chat-workflow:get': (threadId: string, includePreviews?: boolean, picker?: import('@pkg/shared/productOwnerWorkflow').ChatModelPickerSelection) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:save': (input: import('@pkg/shared/productOwnerWorkflow').WorkflowSaveInput) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:outcomes': (threadId: string, conversationId: string) => import('@pkg/shared/productOwnerWorkflow').ChatOutcomeArchive;
@@ -454,6 +461,7 @@ export interface IpcMainInvokeEvents {
   'browser-tab-view:focus':         (tabId: string | null, clearOnlyIfFocusedTabId?: string, sentAt?: number) => void;
   'browser-tab-view:exec-js':       (tabId: string, code: string) => unknown;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
+  'internal-tab-view:open-owner-chat': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationInput) => import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationResult;
   'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => void;
   'internal-tab-view:chrome-ready': () => void;
   'internal-tab-view:bounds': (tabId: string, bounds: Electron.Rectangle) => void;
@@ -680,11 +688,11 @@ export interface IpcMainInvokeEvents {
   'files-ui:media-url':     (input: { fileId: string; versionId?: string }) => string;
   'files:preview:open': (input:{collectionId:string;fileId?:string;path?:string}) => {token:string;url:string};
   'files:preview:revoke': (input:{token:string}) => void;
-  'files-ui:pick-upload':   (destination?: string) => number;
+  'files-ui:pick-upload':   (input?: string | { collectionId?: string; destination?: string }) => number;
   'files-ui:pick-upload-references': () => import('@pkg/main/sullaFilesChatImport').ChatFilesReference[] | import('@pkg/main/sullaFilesChatImport').PartialChatFilesImport;
   'files-ui:upload-paths': (input: { paths: string[]; destination?: string; collectionId?: string }) => number;
   'files-ui:import-path-references': (input: { paths: string[] }) => import('@pkg/main/sullaFilesChatImport').ChatFilesReference[] | import('@pkg/main/sullaFilesChatImport').PartialChatFilesImport;
-  'files-ui:create-folder': (relativePath: string) => void;
+  'files-ui:create-folder': (input: string | { collectionId?: string; path: string }) => void;
   'files-ui:update-folder-description': (input:{folderId:string;description:string;namingHint?:string}) => void;
   'files-ui:set-collection-cloud-sync': (input:{collectionId:string;enabled:boolean}) => void;
   'files-ui:cloud-backup-status': () => import('@pkg/main/cloud/filesSyncV1/containerClient').FilesSyncStatus;
@@ -1413,13 +1421,14 @@ export interface IpcRendererEvents {
   'app:shutting-down': () => void;
   'internal-tab-view:crashed': (tabId: string) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
+  'internal-tab-view:owner-chat-request': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationRequest) => void;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
   'tabs:release': (transferId: string, tabId: string) => void;
   'tabs:release-finalize': (transferId: string, tabId: string) => void;
-  'tabs:adopt': (transferId: string, descriptor: Record<string, unknown>, transient?: Record<string, unknown>, screenX?: number, screenY?: number) => void;
+  'tabs:adopt': (transferId: string, descriptor: import('@pkg/composables/useBrowserTabs').BrowserTab, transient?: Record<string, unknown>, screenX?: number, screenY?: number) => void;
   'tabs:activate': (transferId: string, tabId: string) => void;
   'threat-proxy:status-changed': (status: import('@pkg/main/threat-proxy').ThreatProxyStatus) => void;
 

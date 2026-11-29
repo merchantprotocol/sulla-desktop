@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { CloudOrgMessagingTransport, type OrgCloudSession } from '../../../services/CloudOrgMessagingTransport';
 import { SullaCloudHttpClient } from '@pkg/main/cloud/account/SullaCloudHttpClient';
 
+type Fetch = typeof globalThis.fetch;
+
 class TestSession implements OrgCloudSession {
   async accessToken() { return 'test-token'; }
   async orgId() { return 'active-org'; }
@@ -19,7 +21,7 @@ const cloudRequester = (fetch: typeof globalThis.fetch) => (method: string, path
 describe('CloudOrgMessagingTransport', () => {
   it('starts a conversation through the active organization and returns its canonical pair id', async () => {
     // risk: cross-tenant or orphaned first-contact conversation
-    const fetch = vi.fn(async () => new Response(JSON.stringify({ conversationId: 'canonical-pair-id' }), { status: 200 }));
+    const fetch = vi.fn<Fetch>(async () => new Response(JSON.stringify({ conversationId: 'canonical-pair-id' }), { status: 200 }));
     const transport = new CloudOrgMessagingTransport(new SullaCloudHttpClient(fetch, 'https://cloud.test', 1000, 0), new TestSession(), undefined, 'cloud', cloudRequester(fetch));
     await expect(transport.startConversation({
       conversationId: 'client-generated-id', kind: 'agent_thread', participantUserIds: ['local-user', 'recipient'],
@@ -45,8 +47,8 @@ describe('CloudOrgMessagingTransport', () => {
   it('retries a network-failed post with the same message id and active org', async () => {
     // risk: duplicate side effect
     const hostMessageIds = new Set<string>();
-    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
-      const encoded = (JSON.parse(String(init.body)) as { envelope: string }).envelope;
+    const fetch = vi.fn<Fetch>(async (_url: string | URL | Request, init?: RequestInit) => {
+      const encoded = (JSON.parse(String(init?.body)) as { envelope: string }).envelope;
       const messageId = new EnvelopeCodec().decode(encoded).data.messageId;
       const duplicate = hostMessageIds.has(messageId);
       hostMessageIds.add(messageId);
@@ -112,7 +114,7 @@ describe('CloudOrgMessagingTransport', () => {
 
   it('keeps the Server-hosted path on its Server bearer', async () => {
     // risk: tenant authorization — Server-hosted org requests require the joined Server credential
-    const fetch = vi.fn(async () => new Response(JSON.stringify({ requests: [] }), { status: 200 }));
+    const fetch = vi.fn<Fetch>(async () => new Response(JSON.stringify({ requests: [] }), { status: 200 }));
     const transport = new CloudOrgMessagingTransport(new SullaCloudHttpClient(fetch, 'https://server.test', 1000, 0), new TestSession(), undefined, 'server');
     await transport.contactRequests('active-org', 'local-user');
     expect(fetch).toHaveBeenCalledTimes(1);

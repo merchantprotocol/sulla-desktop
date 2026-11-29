@@ -16,7 +16,9 @@ export interface HumanSendDispatch {
   path?: HumanSendPath;
 }
 
+/** Backend → renderer outcome for one send; the backend always names the thread that owns it. */
 export interface HumanSendReceipt extends HumanSendDispatch {
+  threadId: string;
   status: 'accepted' | 'cancelled' | 'rejected';
 }
 
