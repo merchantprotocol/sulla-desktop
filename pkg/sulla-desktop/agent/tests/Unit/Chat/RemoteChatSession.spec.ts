@@ -33,7 +33,7 @@ describe('Remote Desktop chat', () => {
     const transport = new FixtureTransport();
     const local: string[] = [];
     const cleared: string[] = [];
-    const chat = new ChatController({ sendHandler: text => local.push(text) });
+    const chat = new ChatController({ sendHandler: text => { local.push(text); } });
     const viewer = new RemoteChatSession(chat, transport, text => cleared.push(text), () => true);
     viewer.mount();
     try {
@@ -112,7 +112,7 @@ describe('Remote Desktop chat', () => {
   // risk: local chat availability; Cloud is not a dependency when using This device.
   it('preserves the original local send path without an enrolled remote viewer', () => {
     const local: string[] = [];
-    const chat = new ChatController({ sendHandler: text => local.push(text) });
+    const chat = new ChatController({ sendHandler: text => { local.push(text); } });
     const viewer = new RemoteChatSession(chat, new FixtureTransport(), () => {}, () => true);
     viewer.mount();
     try {

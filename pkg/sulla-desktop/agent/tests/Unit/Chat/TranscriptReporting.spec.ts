@@ -17,7 +17,7 @@ import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolG
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
-import type { Message } from '@pkg/pages/chat/models/Message';
+import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
@@ -509,7 +509,7 @@ it('keeps producer-classified narration and deliverables apart across streaming 
   } });
   expect(reopened.chat.messages.value.filter(message =>
     (message.kind === 'sulla' || message.kind === 'streaming') && message.replyStreamId === 'producer-turn',
-  ).map(message => message.replyAttribution?.model)).toEqual(['actual-model', 'actual-model']);
+  ).map(message => (message as Pick<SullaMessage, 'replyAttribution'>).replyAttribution?.model)).toEqual(['actual-model', 'actual-model']);
 });
 
 // risk: data accuracy — a user/approval/question boundary must split one provider call into bubbles
@@ -548,7 +548,7 @@ it.each(['user', 'tool_approval', 'tool_question'] as const)('keeps same-ID segm
   expect(segments.every(message => (message as any)._completed)).toBe(true);
   expect(segments.map(message => message.replyAttribution?.model)).toEqual(['selected-fixture-model', 'selected-fixture-model']);
   expect(live.entries('fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
-    .map(entry => entry.message.text)).toEqual([first, last]);
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual([first, last]);
 });
 
 // risk: a hidden operation leaks across threads or exposes private arguments/results;
@@ -790,7 +790,7 @@ it('ticks only a mounted working sub-agent and stops ticking when it settles', a
 // risk: jump-to cannot reach Detailed-only thought, running-tool, or sub-agent events.
 it('jumps to detailed trace rows by their source message ids', async() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const fixture = new ReportingFixture();
   fixture.chat.appendMessage({ id: asMessageId('jump-user'), kind: 'user', createdAt: 10, text: 'inspect' });
   fixture.chat.appendMessage({ id: asMessageId('jump-thought'), kind: 'thinking', createdAt: 20, startedAt: 20,
@@ -823,7 +823,7 @@ it('jumps to detailed trace rows by their source message ids', async() => {
 // risk: a trace row's source alias steals the reply card's jump target or deletes it when unmounted.
 it('keeps the reply card as the jump target when its trace row shares the source message', async() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const fixture = new ReportingFixture();
   const replyId = asMessageId('reply-with-trace');
   const marker = `⟦SULLA_A2A:${ Buffer.from(JSON.stringify({

@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import { ref } from 'vue';
 
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
-import { BaseLanguageModel, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
+import { BaseLanguageModel, type ChatMessage as ProviderChatMessage, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '@pkg/agent/languagemodels/ClaudeCodeService';
 import { ChannelTagExtractor } from '@pkg/agent/controllers/ChannelTagExtractor';
 import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingStream';
@@ -69,7 +69,7 @@ class ScriptedProvider {
 
   getModel(): string { return 'fixture-model'; }
 
-  async chatStream(_messages: ChatMessage[], callbacks: any): Promise<any> {
+  async chatStream(_messages: ProviderChatMessage[], callbacks: any): Promise<any> {
     const assistantMessages = new ClaudeAssistantMessageStream(callbacks);
     for (const event of this.events) {
       if (event.type === 'token') {
@@ -89,6 +89,11 @@ class DefaultApiStreamingProvider extends BaseLanguageModel {
   }
 
   protected async healthCheck(): Promise<boolean> { return true; }
+
+  // Abstract on BaseLanguageModel; this fixture only exercises the streaming path.
+  protected async sendRawRequest(): Promise<never> {
+    throw new Error('DefaultApiStreamingProvider only streams.');
+  }
 
   // No integration account: the fixture never reaches the vault-backed IntegrationService.
   async getAccountId(): Promise<string | undefined> { return undefined; }
@@ -163,7 +168,7 @@ class TranscriptFixture {
     await this.replayProvider(new ScriptedProvider(events, responseText));
   }
 
-  async replayProvider(provider: { getModel(): string; chatStream(messages: ChatMessage[], callbacks: any): Promise<any> }, mode: 'text' | 'voice' = 'text'): Promise<any> {
+  async replayProvider(provider: { getModel(): string; chatStream(messages: ProviderChatMessage[], callbacks: any): Promise<any> }, mode: 'text' | 'voice' = 'text'): Promise<any> {
     const node = this.createNode(BaseNode.prototype, mode);
     const state = { metadata: { threadId: 'fixture-thread', wsChannel: 'fixture-agent' }, messages: [] } as any;
     const reply = await node.callLLMStreaming(state, [], {}, {}, provider);
@@ -172,7 +177,7 @@ class TranscriptFixture {
   }
 
   async replayAgentProvider(
-    provider: { getModel(): string; chatStream(messages: ChatMessage[], callbacks: any): Promise<any> },
+    provider: { getModel(): string; chatStream(messages: ProviderChatMessage[], callbacks: any): Promise<any> },
     outcome: 'done' | 'continue' = 'continue',
   ): Promise<any> {
     const node = this.createNode(AgentNode.prototype, 'text');
@@ -232,8 +237,8 @@ class TranscriptFixture {
   expectVisibleReplies(expected: string[]): void {
     const info = this.reporting.entries(this.chat.messages.value, 'info');
     const debug = this.reporting.entries(this.chat.messages.value, 'debug');
-    const infoReplies = info.filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
-    const detailedReplies = debug.filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    const infoReplies = info.filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+    const detailedReplies = debug.filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
     expect(this.replyTexts()).toEqual(expected);
     expect(infoReplies).toEqual(expected);
     expect(detailedReplies).toEqual(expected);
@@ -546,11 +551,11 @@ it('classifies only the last DONE segment while keeping every reply visible in a
   expect(reportedClosures.map(message => message.replyStreamId)).toEqual([segments[1].replyStreamId]);
   expect(fixture.replyTexts()).toEqual([first, last]);
   const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
-    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   const standard = fixture.reporting.entries(fixture.chat.messages.value, 'info')
-    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   const detailed = fixture.reporting.entries(fixture.chat.messages.value, 'debug')
-    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   expect(brief).toEqual([first, last]);
   expect(standard).toEqual([first, last]);
   expect(detailed).toEqual([first, last]);
@@ -579,11 +584,11 @@ it('classifies only the last CONTINUE segment as Standard', async() => {
   expect(reportedClosures.map(message => message.replyStreamId)).toEqual([segments[1].replyStreamId]);
   expect(fixture.replyTexts()).toEqual([first, last]);
   const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
-    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   const standard = fixture.reporting.entries(fixture.chat.messages.value, 'info')
-    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   const detailed = fixture.reporting.entries(fixture.chat.messages.value, 'debug')
-    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   expect(brief).toEqual([first]);
   expect(standard).toEqual([first, last]);
   expect(detailed).toEqual([first, last]);
@@ -610,7 +615,7 @@ it('keeps pre-tool CONTINUE narration in Brief and hides only the last segment',
   expect(segments.map(message => message.replySegment)).toEqual([0, 1]);
   const repliesAt = (level: 'fatal' | 'info' | 'debug') => fixture.reporting.entries(fixture.chat.messages.value, level)
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
-    .map(entry => entry.message.text);
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   expect(repliesAt('fatal')).toEqual([narration]);
   expect(repliesAt('info')).toEqual([narration, finalSegment]);
   expect(repliesAt('debug')).toEqual([narration, finalSegment]);

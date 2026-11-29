@@ -71,7 +71,7 @@ describe('TypingIndicatorState', () => {
   it('parks the root only while scoped working agents remain and exposes their avatars', () => {
     const state = new TypingIndicatorState();
     state.update(input({ phase: 'idle' }, {
-      agents: [workingAgent('cm'), workingAgent('lx'), workingAgent('wait', 'waiting')],
+      agents: [workingAgent('cm'), workingAgent('lx'), workingAgent('wait', 'parked')],
     }));
 
     expect(state.state.kind).toBe('parked');
@@ -79,7 +79,7 @@ describe('TypingIndicatorState', () => {
     expect(state.state.bubbleVisible).toBe(false);
     expect(state.state.agents.map(agent => agent.key)).toEqual(['cm', 'lx']);
 
-    state.update(input({ phase: 'idle' }, { agents: [workingAgent('wait', 'waiting')] }));
+    state.update(input({ phase: 'idle' }, { agents: [workingAgent('wait', 'parked')] }));
     expect(state.state.kind).toBe('hidden');
     state.dispose();
   });

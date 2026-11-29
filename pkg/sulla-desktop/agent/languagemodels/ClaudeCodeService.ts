@@ -958,7 +958,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const heldNotices = this.bgDelivery.takePending(convId);
     const bgPreamble = heldNotices.length ? formatBackgroundNotices(heldNotices) : '';
     const prompt = [contextPrefix, bgPreamble, basePrompt].filter(Boolean).join('\n\n');
-    const task = options.state?.metadata?.modelDecisionTask as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const taskMetadata = options.state?.metadata;
+    const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
     const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
       provider: 'claude-code', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
     });
