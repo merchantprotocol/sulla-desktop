@@ -32,7 +32,8 @@ export interface ChatDecisionStore {
   loadMore(): Promise<void>;
   show(id?: string): void;
   draft(record: DraftSource): DecisionDraft;
-  resolve(record: DecisionRecord, action: DecisionResponse['action'], answers?: DecisionResponse['answers']): Promise<void>;
+  /** `note` is the human's optional reason (e.g. a publish decline), passed to DecisionService unchanged. */
+  resolve(record: DecisionRecord, action: DecisionResponse['action'], answers?: DecisionResponse['answers'], note?: string): Promise<void>;
   dismiss(record: DecisionRecord): Promise<void>;
 }
 const KEY: InjectionKey<ChatDecisionStore> = Symbol('ChatDecisionStore');
@@ -298,10 +299,10 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       if (!drafts.has(record.id)) drafts.set(record.id, makeDraft(record));
       return drafts.get(record.id)!;
     },
-    resolve(record, action, answers) {
+    resolve(record, action, answers, note) {
       return run(record, async() => {
         const owner = threadId.value; const version = generation; const started = eventVersion;
-        const result = await ipcRenderer.invoke('decisions:resolve', { id: record.id, conversationId: record.conversationId, action, ...(answers ? { answers } : {}) });
+        const result = await ipcRenderer.invoke('decisions:resolve', { id: record.id, conversationId: record.conversationId, action, ...(answers ? { answers } : {}), ...(note ? { note } : {}) });
         if (!result?.settled || result.closed) throw new Error(result?.reason || 'Your answer was not recorded. Please retry.');
         if (owner !== threadId.value || version !== generation) return;
         // A delivery/settlement event can beat the response; don't overwrite newer durable state.

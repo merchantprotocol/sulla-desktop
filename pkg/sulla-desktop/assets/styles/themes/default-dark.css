@@ -64,6 +64,15 @@
   --status-warning: #fbbf24;
   --status-error: #f87171;
 
+  /* Human approval cards (publish approval): the approved chat steel, plus amber/green inks derived from status tokens */
+  --approval-primary: #5096b3;
+  --approval-primary-hover: #7cb4cc;
+  --approval-on-primary: #ffffff;
+  --approval-on-primary-hover: #0f172a;
+  --approval-warn-ink: var(--text-warning);
+  --approval-ok-ink: var(--text-success);
+  --approval-warn-wash: color-mix(in oklab, var(--status-warning) 9%, var(--bg-page));
+
   /* Shadows */
   --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.3);
   --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4), 0 2px 4px -2px rgba(0, 0, 0, 0.3);

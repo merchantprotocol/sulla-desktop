@@ -9,7 +9,8 @@
   disappear and a status tag appears.
 -->
 <template>
-  <div :class="['approval', decisionClass, { 'route-card': routePresentation }]">
+  <ChatPublishApprovalCard v-if="publishRecord" :record="publishRecord" :now="props.now" />
+  <div v-else :class="['approval', decisionClass, { 'route-card': routePresentation }]">
     <template v-if="routePresentation">
       <DecisionHolderLine :presentation="routePresentation" />
       <p class="route-requester"><DecisionActorMarker :role="routePresentation.requesterRole" :initials="routePresentation.requesterInitial" /><span>Approval request from <code>{{ routePresentation.requesterLabel }}</code></span></p>
@@ -46,7 +47,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { ToolApprovalMessage } from '../../models/Message';
 import { useChatController } from '../../controller/useChatController';
@@ -55,11 +56,19 @@ import { useDecisionRoutePresenter } from '../../decisions/useDecisionRoutePrese
 import DecisionHolderLine from './DecisionHolderLine.vue';
 import DecisionTrail from './DecisionTrail.vue';
 import DecisionActorMarker from '../../decisions/DecisionActorMarker.vue';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 
+// Loaded only when a publish approval renders, so ordinary approval cards keep their import graph.
+const ChatPublishApprovalCard = defineAsyncComponent(() => import('../publishApproval/ChatPublishApprovalCard.vue'));
 const props = defineProps<{ msg: ToolApprovalMessage; decision?: DecisionRecord; now?: number; blocked?: boolean; stateLabel?: string; decide?: (action: 'approved' | 'denied') => Promise<void>; showDecideLink?: boolean }>();
 const controller = useChatController();
 const decisionStore = ChatDecisions.useChatDecisions();
 const routePresenter = useDecisionRoutePresenter({ now: () => decisionStore.now.value });
+// Files publish approvals get their own card: the exact draft inline, then the ask. No "Open in Decide".
+const publishRecord = computed(() => {
+  const record = props.decision ?? (props.msg.approvalId ? decisionStore.inlineRecord(props.msg.approvalId, 'approval') : undefined);
+  return record && PublishApprovalViewBuilder.isPublishApproval(record) ? record : undefined;
+});
 const routePresentation = computed(() => {
   const record = props.decision ?? (props.msg.approvalId ? decisionStore.inlineRecord(props.msg.approvalId, 'approval') : undefined);
   return record?.route ? routePresenter.present(record) : undefined;
