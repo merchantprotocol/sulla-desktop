@@ -25,6 +25,7 @@ type ChannelMessageMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 export class ConversationChannelInteractionsCloudClient {
   private readonly capabilityCacheTtlMs = 60_000;
   private joinedServerListCache?: { promise: Promise<CloudObject>; expiresAt: number };
+  private readonly organizationServerListCache = new Map<string, { promise: Promise<CloudObject>; expiresAt: number }>();
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
@@ -120,7 +121,7 @@ export class ConversationChannelInteractionsCloudClient {
     if (![input.orgId, input.serverId, input.channelId].every((value) => typeof value === 'string' && value.trim())) {
       throw new Error('Organization, server, and channel are required.');
     }
-    const servers = await this.joinedServerList();
+    const servers = await this.organizationServers(input.orgId);
     const rows = Array.isArray(servers.servers) ? servers.servers : [];
     const belongsToOrg = rows.some((candidate) => {
       const server = this.asObject(candidate);
@@ -132,7 +133,24 @@ export class ConversationChannelInteractionsCloudClient {
 
   private async organizationServers(orgId: string): Promise<CloudObject> {
     if (typeof orgId !== 'string' || !orgId.trim()) throw new Error('Select an organization.');
-    return this.request('GET', `/conversation-servers?orgId=${encodeURIComponent(orgId)}`);
+    const cached = this.organizationServerListCache.get(orgId);
+    if (cached && cached.expiresAt > this.now()) return cached.promise;
+
+    const entry: { promise: Promise<CloudObject>; expiresAt: number } = {
+      promise: Promise.resolve({}),
+      expiresAt: Number.POSITIVE_INFINITY,
+    };
+    entry.promise = this.request('GET', `/conversation-servers?orgId=${encodeURIComponent(orgId)}`)
+      .then((servers) => {
+        entry.expiresAt = this.now() + this.capabilityCacheTtlMs;
+        return servers;
+      })
+      .catch((error: unknown) => {
+        if (this.organizationServerListCache.get(orgId) === entry) this.organizationServerListCache.delete(orgId);
+        throw error;
+      });
+    this.organizationServerListCache.set(orgId, entry);
+    return entry.promise;
   }
 
   private async joinedServerList(): Promise<CloudObject> {

@@ -32,9 +32,24 @@ describe('ConversationChannelInteractionsGateway', () => {
     const requests: { method: string; path: string; body?: string }[] = [];
     const cloud = new ConversationChannelInteractionsCloudClient(async (method, path, init) => {
       requests.push({ method, path, body: init?.body as string | undefined });
-      if (path === '/conversation-servers?scope=joined' || path === '/conversation-servers?orgId=org-1') {
+      if (path === '/conversation-servers?scope=joined') {
         return new Response(JSON.stringify({
-          servers: [{ id: scope.serverId, orgId: messageScope.orgId, visibility: 'organization' }],
+          servers: [{
+            id: 'public-server', name: 'Public server', visibility: 'public', ownerUserId: 'owner-1',
+            notificationDefault: 'all', discovery: 'unlisted', createdAt: '2026-11-28T15:00:00Z', joined: true,
+          }],
+          conversationServerPolicies: true,
+          conversationChannelThreads: true,
+          conversationChannelReactions: true,
+          conversationChannelPins: true,
+        }), { status: 200 });
+      }
+      if (path === '/conversation-servers?orgId=org-1') {
+        return new Response(JSON.stringify({
+          servers: [{
+            id: scope.serverId, name: 'Organization server', orgId: messageScope.orgId, visibility: 'organization',
+            ownerUserId: 'owner-1', notificationDefault: 'all', createdAt: '2026-11-28T15:00:00Z',
+          }],
           conversationChannelThreads: true,
           conversationChannelReactions: true,
           conversationChannelPins: true,
@@ -81,8 +96,14 @@ describe('ConversationChannelInteractionsGateway', () => {
     const requests: string[] = [];
     const cloud = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
       requests.push(path);
+      if (path === '/conversation-servers?orgId=org-1') return new Response(JSON.stringify({
+        servers: [{ id: 'server-1', orgId: 'org-1', visibility: 'organization' }],
+        conversationChannelThreads: true,
+        conversationChannelReactions: true,
+        conversationChannelPins: true,
+      }), { status: 200 });
       return new Response(JSON.stringify({
-        servers: [{ id: 'server-other', orgId: 'org-other', visibility: 'organization' }],
+        servers: [{ id: 'public-server', visibility: 'public' }],
         conversationChannelThreads: true,
         conversationChannelReactions: true,
         conversationChannelPins: true,
@@ -92,17 +113,24 @@ describe('ConversationChannelInteractionsGateway', () => {
     new OrgConversationsIpcController(ipc, () => ({} as OrgConversationsBackend), undefined, undefined, undefined, cloud).register();
     const gateway = new ConversationChannelInteractionsGateway(ipc as ConversationChannelIpcClient, new ConversationChannelMessageNormalizer());
 
-    await expect(gateway.pin({ ...messageScope, messageId: 'message-1' })).rejects.toThrow(
+    await expect(gateway.pin({ ...messageScope, serverId: 'server-other', messageId: 'message-1' })).rejects.toThrow(
       'Conversation server is not available in the selected organization.',
     );
-    expect(requests).toEqual(['/conversation-servers?scope=joined']);
+    expect(requests).toEqual(['/conversation-servers?orgId=org-1']);
   });
 
   it('exposes messages-full through IPC with all Cloud message fields for S4 normalization', async () => {
     // risk: data accuracy; S4 must receive the fields needed for agent cards, threads, reactions and pins
     const fullMessage = { ...reply, authorAgentId: 'agent-1', agentCard: { agentId: 'agent-1', ownerUserId: 'user-1', provenance: 'owner_attributed', status: 'stored' }, replyCount: 4, pinnedAt: '2026-11-28T15:00:00Z' };
     const cloud = new ConversationChannelInteractionsCloudClient(async (_method, path) => {
-      if (path === '/conversation-servers?orgId=org-1' || path === '/conversation-servers?scope=joined') return new Response(JSON.stringify({ servers: [{ id: scope.serverId, orgId: messageScope.orgId, visibility: 'organization' }], conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true }), { status: 200 });
+      if (path === '/conversation-servers?scope=joined') return new Response(JSON.stringify({
+        servers: [{ id: 'public-server', visibility: 'public' }],
+        conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true,
+      }), { status: 200 });
+      if (path === '/conversation-servers?orgId=org-1') return new Response(JSON.stringify({
+        servers: [{ id: scope.serverId, orgId: messageScope.orgId, visibility: 'organization' }],
+        conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true,
+      }), { status: 200 });
       return new Response(JSON.stringify({ messages: [fullMessage], hasMore: false, latestSeq: 2 }), { status: 200 });
     });
     const ipc = new InMemoryIpc();
