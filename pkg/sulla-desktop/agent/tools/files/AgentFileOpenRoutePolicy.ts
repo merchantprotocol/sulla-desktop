@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-export type FileOpenPlacement = 'inline' | 'tab';
+export type FileOpenPlacement = 'inline' | 'tab' | 'pane';
 
 /**
  * Invocation data derived from BaseTool state and its trusted chat reporter.
@@ -36,6 +36,7 @@ export type FileOpenIneligibleReason =
 
 export type FileOpenRouteDecision =
   | { kind: 'inline'; threadId: string; onFailure: 'propagate' }
+  | { kind: 'pane'; threadId: string }
   | { kind: 'legacy-tab'; reason: FileOpenIneligibleReason | 'requested-tab' }
   | { kind: 'reject'; reason: 'invalid-placement' | FileOpenIneligibleReason; message: string };
 
@@ -56,6 +57,7 @@ const REASON_TEXT: Record<FileOpenIneligibleReason, string> = {
 export class AgentFileOpenRoutePolicy {
   route(placement: unknown, context: TrustedFileOpenContext): FileOpenRouteDecision {
     if (placement === 'tab') return { kind: 'legacy-tab', reason: 'requested-tab' };
+    if (placement === 'pane') return this.routePane(context);
     if (placement !== undefined && placement !== 'inline') {
       return { kind: 'reject', reason: 'invalid-placement', message: 'Invalid file open placement' };
     }
@@ -67,6 +69,20 @@ export class AgentFileOpenRoutePolicy {
       return { kind: 'reject', reason, message: `Inline file cards need a visible Desktop chat; this call came from ${ REASON_TEXT[reason] }. Use placement:"tab" to open the Files tab.` };
     }
     return { kind: 'legacy-tab', reason };
+  }
+
+  /**
+   * The pane is owned by a chat, not by this turn's transport: a hidden or
+   * relayed caller still targets its trusted thread, and main decides which
+   * open chat (if any) receives it. Only the trusted identity is checked here.
+   */
+  private routePane(context: TrustedFileOpenContext): FileOpenRouteDecision {
+    const threadId = typeof context.threadId === 'string' ? context.threadId.trim() : '';
+    if (!threadId) return { kind: 'reject', reason: 'no-thread', message: `Pane placement needs a chat thread; this call came from ${ REASON_TEXT['no-thread'] }. Use placement:"tab" to open the Files tab.` };
+    if (context.executionThreadId && context.executionThreadId !== threadId) {
+      return { kind: 'reject', reason: 'thread-mismatch', message: `Pane placement was refused for ${ REASON_TEXT['thread-mismatch'] }.` };
+    }
+    return { kind: 'pane', threadId };
   }
 
   private ineligibleReason(threadId: string, context: TrustedFileOpenContext): FileOpenIneligibleReason | null {
