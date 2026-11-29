@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { computed, reactive, ref, type ComputedRef } from 'vue';
+import { ConversationMemberNames } from './ConversationMemberNames';
 import { ConversationProjection, type ConversationMessageData, type ConversationThreadProjection } from './ConversationProjection';
 import { ConversationScreenStore, type LiveSnapshot, type OrgView, type PersonView } from './ConversationScreenStore';
 import { ConversationViewBuilder } from './ConversationViewBuilder';
@@ -162,7 +163,7 @@ export class ConversationInboxController {
   }
 
   displayName(id: string): string {
-    return this.data.people.find(person => person.userId === id)?.displayName ?? 'Organization member';
+    return new ConversationMemberNames().add(this.data.people).nameOf(id);
   }
 
   private async start(personIds: string[], kind: 'direct' | 'group', title: () => string, failure: string): Promise<void> {
