@@ -32,6 +32,7 @@ const f = vi.hoisted(() => ({
   createHumanSession: null as any,
   createRenderer:     null as any,
   info:               vi.fn(),
+  warn:               vi.fn(),
 }));
 
 vi.mock('electron', () => {
@@ -40,7 +41,7 @@ vi.mock('electron', () => {
   return { default: { app, session: {} }, app, WebContentsView: class {} };
 });
 vi.mock('@pkg/utils/logging', () => {
-  const log = { log() {}, debug() {}, info: (...args: unknown[]) => f.info(...args), warn() {}, error() {}, sync() {} };
+  const log = { log() {}, debug() {}, info: (...args: unknown[]) => f.info(...args), warn: (...args: unknown[]) => f.warn(...args), error() {}, sync() {} };
 
   return { default: new Proxy({}, { get: () => log }) };
 });
@@ -105,6 +106,7 @@ function logs(): string {
 beforeEach(async() => {
   vi.useFakeTimers();
   f.info.mockReset();
+  f.warn.mockReset();
   renderers = [];
   f.lifecycle = new ServiceLifecycleManager();
   f.lifecycle.register('vault', [], () => Promise.resolve(), () => Promise.resolve(), { retry: false });
@@ -161,6 +163,41 @@ describe('aborting a vault open while its view is still loading', () => {
     expect(views.hasOwnerView(vaultWindow, 'vault-tab')).toBe(false);
     expect(logs()).not.toContain('https://');
     expect(logs()).not.toContain('synthetic-grant');
+  });
+
+  it('contains a rejected storage wipe of the abandoned view: no unhandled rejection, one allowlisted log line', async() => {
+    // risk: an Electron clearStorageData rejection during abort cleanup surfaced as an unhandled rejection in main
+    rendererLoads(true);
+    const stalled = open('vault-tab');
+    await vi.waitFor(() => expect(renderers[0]?.loads).toHaveLength(1));
+    // A plain function, not vi.fn: a spy observes returned promises and would itself handle the rejection.
+    let wipes = 0;
+    (renderers[0].session as { clearStorageData: () => Promise<void> }).clearStorageData = () => {
+      wipes += 1;
+
+      return Promise.reject(new Error('synthetic-native-failure persist:vault-partition'));
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason) };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await hide('vault-tab');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stalled.outcome).toEqual({ settled: true, value: { state: 'cancelled' } });
+      expect(wipes).toBe(1);
+      // Node reports unhandled rejections on a later real turn of the event loop.
+      vi.useRealTimers();
+      await new Promise(resolve => setTimeout(resolve, 20));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    expect(unhandled).toEqual([]);
+    const warnings = f.warn.mock.calls.map(([line]) => String(line));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/^\[VaultView\] abandoned view storage cleanup failed elapsedMs=\d+$/);
+    expect(warnings[0]).not.toContain('synthetic-native-failure');
+    expect(warnings[0]).not.toContain('partition');
   });
 
   it('cancels a stalled open at once on Retry, and only the retry attaches its view', async() => {

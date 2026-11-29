@@ -71,6 +71,9 @@ type VaultViewExitReason =
   | 'open aborted during view creation'
   | 'open aborted while loading vault UI';
 
+/** Which cleanup wiped an isolated session; the only detail its failure log may carry. */
+type VaultStorageCleanup = 'abandoned view' | 'released view' | 'discarded view';
+
 /** Dedicated human-only vault view. It is never registered as a browser tab. */
 export class VaultViewManager {
   private readonly windows = new Map<number, VaultWindowState>();
@@ -267,7 +270,7 @@ export class VaultViewManager {
     state.themeKey = null;
     state.loadGeneration = null;
     if (!view.webContents.isDestroyed()) view.webContents.close();
-    void state.isolatedSession?.clearStorageData();
+    this.clearSessionStorage(state.isolatedSession, 'abandoned view');
     state.isolatedSession = null;
   }
 
@@ -441,7 +444,7 @@ export class VaultViewManager {
     state.view = null;
     state.themeKey = null;
     state.themeCss = '';
-    void state.isolatedSession?.clearStorageData();
+    this.clearSessionStorage(state.isolatedSession, 'released view');
     state.isolatedSession = null;
     state.targetUrl = null;
     state.sessionExpiresAt = null;
@@ -483,7 +486,22 @@ export class VaultViewManager {
 
   private discardCreatedView(created: CreatedVaultView): void {
     if (!created.view.webContents.isDestroyed()) created.view.webContents.close();
-    void created.session.clearStorageData();
+    this.clearSessionStorage(created.session, 'discarded view');
+  }
+
+  /**
+   * Wipes a closed view's isolated session in the background. A native rejection must not
+   * become an unhandled rejection in main; it logs an allowlisted label and elapsed time only.
+   */
+  private clearSessionStorage(session: Electron.Session | null, cleanup: VaultStorageCleanup): void {
+    if (!session) return;
+    const startedAt = performance.now();
+    const logFailure = () => console.warn(`[VaultView] ${ cleanup } storage cleanup failed elapsedMs=${ Math.max(0, Math.round(performance.now() - startedAt)) }`);
+    try {
+      session.clearStorageData().catch(logFailure);
+    } catch {
+      logFailure();
+    }
   }
 
   /** Logs an allowlisted reason and elapsed time only: no view, window or owner ids, URLs or error text. */
