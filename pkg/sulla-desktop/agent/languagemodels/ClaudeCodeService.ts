@@ -56,7 +56,12 @@ import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
 import Logging from '@pkg/utils/logging';
 import { TurnHopTiming } from '../utils/turnHopTiming';
-import { LONG_TOOL_CEILING_MS, RunLivenessClock, describeHungTool, type RunToolInFlight } from '../services/RunLivenessClock';
+import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
+import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
+import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
+import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
+import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
+import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
 import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
@@ -500,7 +505,12 @@ export class ClaudeCodeService extends BaseLanguageModel {
     return Promise.resolve(true);
   }
 
-  constructor(toolPolicy = new ClaudeToolPolicy(), agentAwarenessPolicy = new AgentAwarenessPolicy()) {
+  constructor(
+    toolPolicy = new ClaudeToolPolicy(),
+    agentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
+    private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
+  ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
     this.agentAwarenessPolicy = agentAwarenessPolicy;
@@ -940,6 +950,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const heldNotices = this.bgDelivery.takePending(convId);
     const bgPreamble = heldNotices.length ? formatBackgroundNotices(heldNotices) : '';
     const prompt = [contextPrefix, bgPreamble, basePrompt].filter(Boolean).join('\n\n');
+    const task = options.state?.metadata?.modelDecisionTask as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
+      provider: 'claude-code', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
+    });
     markPhase('prompt');
 
     // The Sulla runtime only exists on macOS; container transports do not depend on it.
@@ -1129,6 +1143,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }, 3000);
 
           liveness.start();
+          stallEvidence.event('spawn');
           stallTimer = setInterval(() => {
             const verdict = liveness.verdict();
             if (verdict.kind === 'alive') return;
@@ -1139,18 +1154,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             }
             stalled = true;
             stopStallWatchdog();
-            cleanupMcp();
-            log.warn(`[ClaudeCodeService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing claude (convId=${ convId })`);
-            killSpawn();
-            scheduleForcedSettlement(() => new CliFaultError(
-              'stall',
-              unresolvedTool
-                ? hungToolMessage()
-                : `Claude Code stalled — no stream activity for ${ Math.round(STALL_TIMEOUT_MS / 60_000) } minutes, so the run was terminated.`,
-              undefined,
-              !unresolvedTool,
-              unresolvedTool,
-            ));
+            // Evidence is captured before the kill, but the write is bounded: teardown always runs.
+            void stallEvidence.recordRunStallWithin({ child: proc, stderr: stderrBuffer, promptLength: prompt.length, liveness, messages })
+              .then(status => {
+                if (status === 'failed' || status === 'timed_out') log.warn(`[ClaudeCodeService] CLI stall evidence was not persisted before teardown (${ status })`);
+              })
+              .finally(() => {
+                cleanupMcp();
+                log.warn(`[ClaudeCodeService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing claude (convId=${ convId })`);
+                killSpawn();
+                scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallMessage(), liveness.toolsInFlight, unresolvedTool));
+              })
+              .catch(error => log.error('[ClaudeCodeService] Stall teardown failed:', error));
           }, STALL_CHECK_MS);
         };
 
@@ -1295,18 +1310,24 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // LONG_TOOL_CEILING_MS; past that it is reported as a hung tool.
         const STALL_TIMEOUT_MS = 15 * 60 * 1_000;
         const STALL_CHECK_MS = 30 * 1_000;
-        const liveness = new RunLivenessClock(STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS);
+        const liveness = new RunLivenessClock(STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, undefined, undefined, this.livenessClocks.create());
+        const stallRecoveryPolicy = new CliStallRecoveryPolicy();
+        const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? authLease?.podId;
+        const unsubscribeProviderRetry = providerBridgeActivity.subscribeRetryStatus(
+          providerBridgePodId,
+          event => stallEvidence.providerRetry(event.status),
+        );
         let hungTool: RunToolInFlight | undefined;
         const hungToolMessage = () => hungTool
-          ? `Claude Code ${ describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
+          ? `Claude Code ${ liveness.describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
           : 'Claude Code stopped reporting activity while a tool was unresolved. Recovery was not attempted because replay could duplicate side effects.';
+        const stallMessage = () => stallEvidence.withEvidencePointer(unresolvedTool
+          ? hungToolMessage()
+          : `Claude Code stalled — no stream activity for ${ Math.round(STALL_TIMEOUT_MS / 60_000) } minutes, so the run was terminated.`);
         let stalled = false;
         let stallTimer: NodeJS.Timeout | null = null;
         const stopStallWatchdog = () => {
-          if (stallTimer) {
-            clearInterval(stallTimer);
-            stallTimer = null;
-          }
+          if (stallTimer) { clearInterval(stallTimer); stallTimer = null; } unsubscribeProviderRetry();
         };
 
         const onAbort = () => {
@@ -1496,7 +1517,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           } catch {
             return;
           }
-
+          stallEvidence.event(typeof parsed.event?.type === 'string' ? parsed.event.type : typeof parsed.type === 'string' ? parsed.type : 'json_event');
           const limitSnapshot = normalizeClaudeLimitSnapshot(parsed);
           if (limitSnapshot) recordCliLimitSnapshot('claude-code', limitSnapshot).catch(() => {});
 
@@ -1781,7 +1802,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onStdoutData = (chunk: Buffer) => {
           if (settled && !holding) return;
-          liveness.touch();
+          stallEvidence.event('stdout_chunk'); liveness.touch();
           try { callbacks.onLiveness?.() } catch { /* liveness reporting is best-effort */ }
           stdoutBuffer += chunk.toString('utf-8');
           const lines = stdoutBuffer.split('\n');
@@ -1792,7 +1813,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onStderrData = (chunk: Buffer) => {
           if (settled) return;
-          liveness.touch();
+          stallEvidence.event('stderr_chunk'); liveness.touch();
           const text = chunk.toString('utf-8');
           stderrBuffer += text;
           const trimmed = text.trim();
@@ -1935,7 +1956,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
-          options.signal?.removeEventListener('abort', onAbort);
+          options.signal?.removeEventListener('abort', onAbort); if (stalled && !terminationPromise) return;
           if (awaitingForcedSettlement && !settled) return;
           const persistenceError = await persistSession();
           if (persistenceError && !settled) {
@@ -1971,16 +1992,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Stall-watchdog kill — surface a clear, retryable error instead of
           // falling through to the generic no-output message.
           if (stalled) {
-            const silentMin = Math.round(STALL_TIMEOUT_MS / 60_000);
-            reject(new CliFaultError(
-              'stall',
-              unresolvedTool
-                ? hungToolMessage()
-                : `Claude Code stalled — no stream activity for ${ silentMin } minutes, so the run was terminated.`,
-              undefined,
-              !unresolvedTool,
-              unresolvedTool,
-            ));
+            reject(stallRecoveryPolicy.createFault(stallMessage(), liveness.toolsInFlight, unresolvedTool));
             return;
           }
 
@@ -2134,8 +2146,9 @@ export function getClaudeCodeService(): ClaudeCodeService {
 }
 
 /** Create a fresh (non-singleton) ClaudeCodeService with a specific model override. */
-export function createClaudeCodeService(model: string, effort?: string): ClaudeCodeService {
-  const svc = new ClaudeCodeService();
+export function createClaudeCodeService(model: string, effort?: string, stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
+  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory()): ClaudeCodeService {
+  const svc = new ClaudeCodeService(undefined, undefined, stallEvidenceWriter, livenessClocks);
   svc.setModel(model);
   svc.setEffort(effort);
   return svc;
