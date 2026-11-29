@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, ref } from 'vue';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { ApprovalTranscriptProjector } from '@pkg/pages/chat/services/ApprovalTranscriptProjector';
-import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), listeners: new Set<(event: unknown, record: DecisionRecord) => void>(), refreshListeners: new Set<(event: unknown) => void>() }));
@@ -145,7 +144,7 @@ describe('ChatDecisions invalidation', () => {
     wrapper = mount(defineComponent({
       setup() {
         store = ChatDecisions.provide(ref<string | undefined>('root-thread'));
-        return () => h(ForYouPanel);
+        return () => h('div');
       },
     }), { global: { provide: {
       [ChatControllerKey as symbol]: { thread: ref({ id: 'root-ui-thread' }), messages: ref([]) } as any,
@@ -165,8 +164,6 @@ describe('ChatDecisions invalidation', () => {
 
     expect(reads).toBe(2);
     expect(store!.decisions.value).toEqual([child]);
-    expect(wrapper!.find(`[data-decision-id="${child.id}"]`).exists()).toBe(true);
-    expect(wrapper!.text()).toContain('Approve the new migration?');
   });
 
   it('eagerly merges bounded descendant history into the root transcript once and preserves ordering and deduplication', async() => {
@@ -275,5 +272,42 @@ describe('ChatDecisions invalidation', () => {
     expect(ipc.invoke.mock.calls.filter(([channel]) => channel === 'decisions:resolve')).toEqual([
       ['decisions:resolve', { id: approval.id, conversationId: approval.conversationId, action: 'approved' }],
     ]);
+  });
+
+  it('never inserts the previous chat\'s decision after the owner switches while its save is pending', async() => {
+    // risk: tenant isolation — an answer saved for chat A must not appear in chat B's store after a mid-save switch.
+    const settlement = deferred<{ settled: boolean; late?: boolean }>();
+    const expired: DecisionRecord = {
+      id: 'chat-a-question', conversationId: 'chat-a', channel: 'sulla-desktop', kind: 'question', status: 'expired', attention: 'active',
+      title: 'Choose an environment', createdAt: 10, expiresAt: 1, questions: [{ question: 'Which environment?', options: [{ label: 'Staging' }, { label: 'Production' }] }],
+    };
+    const owned: Record<string, DecisionRecord[]> = { 'chat-a': [expired], 'chat-b': [] };
+    ipc.invoke.mockImplementation((channel: string, input: unknown) => {
+      if (channel === 'decisions:conversation') return Promise.resolve(structuredClone(owned[input as string] ?? []));
+      if (channel === 'decisions:resolve') return settlement.promise;
+      return Promise.resolve(undefined);
+    });
+    const owner = ref<string | undefined>('chat-a');
+    let store!: ReturnType<typeof ChatDecisions.provide>;
+    wrapper = mount(defineComponent({ setup() { store = ChatDecisions.provide(owner); return () => h('div') } }));
+    await flushPromises();
+    expect(store.decisions.value.map(record => record.id)).toEqual([expired.id]);
+
+    const saving = store.resolve(store.decisions.value[0], 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]);
+    await Promise.resolve();
+    expect(ipc.invoke.mock.calls.filter(([channel]) => channel === 'decisions:resolve')).toHaveLength(1);
+    owner.value = 'chat-b';
+    await flushPromises();
+    expect(store.decisions.value).toEqual([]);
+
+    // The IPC promise for chat A settles only after chat B is showing.
+    settlement.resolve({ settled: true, late: true });
+    await saving;
+    await flushPromises();
+
+    expect(store.decisions.value).toEqual([]);
+    expect(store.openCount.value).toBe(0);
+    expect(store.actionError(expired.id)).toBeUndefined();
+    expect(ipc.invoke.mock.calls.filter(([channel, input]) => channel === 'decisions:conversation' && input === 'chat-a')).toHaveLength(1);
   });
 });

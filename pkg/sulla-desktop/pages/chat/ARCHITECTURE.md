@@ -143,7 +143,7 @@ Codified as a pure function `nextRunState(current, event) → next` in `runState
 
 | Pattern | Where | Why |
 |---|---|---|
-| **Container / presentational** | `ChatPage`, `Transcript`, `Composer`, `ArtifactSidebar` are containers; everything else is presentational | Presentational components are reusable, testable, and trivially swappable. |
+| **Container / presentational** | `ChatPage`, `Transcript`, `Composer`, `ChatArtifactPane` are containers; everything else is presentational | Presentational components are reusable, testable, and trivially swappable. |
 | **Discriminated unions** | `Message.kind`, `RunState.phase`, `Artifact.kind` | Exhaustiveness at compile time. Adding a kind forces handling everywhere. |
 | **State machine for runs** | `runStateMachine.ts` | Makes invalid transitions unrepresentable. No `graphRunning` lies. |
 | **Command–Query separation** | Controller methods are either commands (void) or queries (read-only refs) | A method never both returns data and mutates state. |

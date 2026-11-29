@@ -19,7 +19,6 @@
         :active="activeTabMode"
         :active-sub-tab="activeSubTab"
         :bookmarks-open="bookmarksOpen"
-        :chat-files-open="chatFilesOpen"
         :rail-apps="railApps"
         :extensions="railExtensions"
         @set-mode="onModeRailSelect"
@@ -453,7 +452,6 @@ watch(shellOverlayVisible, (visible) => {
 }, { immediate: true });
 
 const bookmarkRevealId = ref<string | null>(null);
-const chatFilesOpen = ref(false);
 
 watch(bookmarksOpen, (open) => {
   try {
@@ -474,11 +472,6 @@ function toggleBookmarks(open = !bookmarksOpen.value) {
 
 function toggleChatFiles():void {
   window.dispatchEvent(new CustomEvent('sulla:toggle-chat-files'));
-}
-
-function onChatFilesStateChanged(event:Event):void {
-  const open = (event as CustomEvent<{ open?:boolean }>).detail?.open;
-  if (typeof open === 'boolean') chatFilesOpen.value = open;
 }
 
 // The browser toolbar star opens the pane on the bookmark it just saved.
@@ -817,7 +810,6 @@ onMounted(async() => {
   window.addEventListener('sulla:conversations-exit', onConversationsExit);
   window.addEventListener('sulla:navigate-agent-parent', onNavigateAgentParent as EventListener);
   window.addEventListener('sulla:bookmarks-reveal', onRevealBookmark as EventListener);
-  window.addEventListener('sulla:chat-files-state-changed', onChatFilesStateChanged as EventListener);
   window.addEventListener('keydown', onBookmarksShortcut);
 
   // Ensure at least one tab exists, then navigate to the last-active tab from
@@ -862,7 +854,6 @@ onUnmounted(() => {
   window.removeEventListener('sulla:conversations-exit', onConversationsExit);
   window.removeEventListener('sulla:navigate-agent-parent', onNavigateAgentParent as EventListener);
   window.removeEventListener('sulla:bookmarks-reveal', onRevealBookmark as EventListener);
-  window.removeEventListener('sulla:chat-files-state-changed', onChatFilesStateChanged as EventListener);
   window.removeEventListener('keydown', onBookmarksShortcut);
   ipcRenderer.removeListener('route' as any, onRoute);
   ipcRenderer.removeListener('agent-command' as any, onAgentCommand);
