@@ -5,8 +5,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent, h } from 'vue';
+import { defineComponent, h, provide, ref } from 'vue';
 import { mount } from '@vue/test-utils';
+import { ApprovalTranscriptProjector } from '../../../../pages/chat/services/ApprovalTranscriptProjector';
 
 const harness = vi.hoisted(() => ({
   store: {
@@ -19,8 +20,9 @@ const harness = vi.hoisted(() => ({
     actionError: vi.fn(),
     busy: vi.fn(() => false),
     draft: vi.fn(() => ({ picks: [], other: [], customSelected: [] })),
+    resolve: vi.fn(async() => undefined),
   },
-  controller: { approveTool: vi.fn(), denyTool: vi.fn() },
+  controller: { approveTool: vi.fn(), denyTool: vi.fn(), thread: { value: { id: 'root-thread', backendThreadId: 'root-thread' } } },
 }));
 
 vi.mock('../../../../pages/chat/composables/useChatDecisions', () => ({ ChatDecisions: { useChatDecisions: () => harness.store } }));
@@ -139,6 +141,142 @@ describe('MessageRouter Files approval trust', () => {
 
     await wrapper.find('button.approve').trigger('click');
     expect(harness.controller.approveTool).toHaveBeenCalledWith('legacy-message');
+    wrapper.unmount();
+  });
+
+  it('renders a root-projected task as escaped, actionable text with its asker and deadline', async() => {
+    // risk: consent integrity — the root card must use its canonical durable decision and render long/unicode request text without HTML interpretation.
+    const questionText = `Please verify 🧪 Café 雪 ${'x'.repeat(2_000)} <img src=x onerror=alert(1)>`;
+    const command = `open --profile '東京' ${'--safe '.repeat(400)}<script>alert(1)</script>`;
+    const record = {
+      id: 'child-task-🌱', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-sol-worker', kind: 'question', status: 'pending', title: 'Review the device', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      requestedBy: { agentId: 'codex-sol-worker', label: 'Device helper 🌿' },
+      questions: [{ question: questionText, header: 'Device verification', task: true, command, options: [{ label: 'Done' }] }],
+    } as any;
+    const message = new ApprovalTranscriptProjector().project([], [record], 'root-thread', true)[0];
+    harness.store.decisions.value = [record];
+    harness.store.inlineRecord.mockImplementation((id: string) => id === record.id ? record : undefined);
+    harness.store.resolve.mockClear();
+    const root = defineComponent({
+      setup() {
+        provide('chat:main-decision-transcript', ref(true));
+        return () => h(MessageRouter, { msg: message as any });
+      },
+    });
+    const wrapper = mount(root);
+
+    expect(message).toMatchObject({ kind: 'tool_question', questionId: record.id, id: `decision-question-${record.id}` });
+    expect(wrapper.text()).toContain('Question from Device helper 🌿');
+    expect(wrapper.text()).toContain('Your turn: waiting for your answer');
+    expect(wrapper.text()).toContain('Expires');
+    expect(wrapper.text()).toContain(questionText);
+    expect(wrapper.text()).toContain(command);
+    expect(wrapper.find('img').exists()).toBe(false);
+    expect(wrapper.find('script').exists()).toBe(false);
+
+    await wrapper.find('button.tk-pri').trigger('click');
+    expect(harness.store.resolve).toHaveBeenCalledWith(record, 'answered', [{ question: questionText, selected: ['Done'] }]);
+    wrapper.unmount();
+  });
+
+  it('renders a descendant approval with the current agent holder and dispatches the canonical approval action', async() => {
+    // risk: consent integrity — the root must see the trusted current holder and settle only the exact durable approval record.
+    const deadline = Date.now() + 60_000;
+    const record = {
+      id: 'descendant-approval', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-sol-worker', kind: 'approval', status: 'pending', title: 'Run the migration?', createdAt: Date.now(), expiresAt: deadline,
+      approvalPresentation: { reason: 'Apply the reviewed change.', command: 'db migrate --safe', origin: { kind: 'tool' } },
+      requestedBy: { agentId: 'codex-sol-worker', label: 'Migration worker' },
+      route: { authority: 'human', chain: [
+        { threadId: 'child-thread', channel: 'codex-sol-worker', agentId: 'codex-sol-worker', label: 'Migration worker', kind: 'agent' },
+        { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'sulla-desktop', label: 'You', kind: 'human' },
+      ], holderIndex: 0, holderSince: Date.now(), holderDeadline: deadline, history: [] },
+    } as any;
+    const message = new ApprovalTranscriptProjector().project([], [record], 'root-thread', true)[0];
+    harness.store.decisions.value = [record];
+    harness.store.inlineRecord.mockImplementation((id: string) => id === record.id ? record : undefined);
+    harness.store.resolve.mockClear();
+    const root = defineComponent({
+      setup() {
+        provide('chat:main-decision-transcript', ref(true));
+        return () => h(MessageRouter, { msg: message as any });
+      },
+    });
+    const wrapper = mount(root);
+
+    expect(message).toMatchObject({ kind: 'tool_approval', approvalId: record.id, id: `decision-approval-${record.id}` });
+    expect(wrapper.text()).toContain('Approval request from Migration worker');
+    expect(wrapper.text()).toContain('With Migration worker until');
+    expect(wrapper.text()).toContain('Apply the reviewed change.');
+    expect(wrapper.text()).toContain('db migrate --safe');
+    expect(wrapper.find('button.approve').attributes('disabled')).toBeUndefined();
+
+    await wrapper.find('button.approve').trigger('click');
+    expect(harness.store.resolve).toHaveBeenCalledWith(record, 'approved');
+    wrapper.unmount();
+  });
+
+  it('does not render Done or Reply actions for a task currently held by an agent', () => {
+    // risk: permissions — a task:true ask cannot be completed by the human while any-authority routing is at an agent holder.
+    const record = {
+      id: 'agent-held-task', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-sol-worker', kind: 'question', status: 'pending', attention: 'active', title: 'Finish setup',
+      createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Finish setup', task: true, command: 'setup --continue', options: [{ label: 'Done' }] }],
+      route: { authority: 'any', holderIndex: 0, chain: [
+        { threadId: 'child-thread', channel: 'codex-sol-worker', agentId: 'codex-sol-worker', label: 'Worker', kind: 'agent' },
+        { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+      ], history: [] },
+    } as any;
+    const message = new ApprovalTranscriptProjector().project([], [record], 'root-thread', true)[0];
+    harness.store.decisions.value = [record];
+    harness.store.inlineRecord.mockImplementation((id: string) => id === record.id ? record : undefined);
+    harness.store.resolve.mockClear();
+    const root = defineComponent({
+      setup() {
+        provide('chat:main-decision-transcript', ref(true));
+        return () => h(MessageRouter, { msg: message as any });
+      },
+    });
+    const wrapper = mount(root);
+
+    expect(message).toMatchObject({ kind: 'tool_question', status: 'timed_out', questionId: record.id });
+    expect(wrapper.text()).toContain('Waiting on agent');
+    expect(wrapper.find('.tk-f').exists()).toBe(false);
+    expect(wrapper.find('.tk-pri').exists()).toBe(false);
+    expect(harness.store.resolve).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('does not render approval actions while an any-authority approval is held by an agent', () => {
+    // risk: permissions — an approval in agent custody must not acquire human Approve or Deny controls from root projection.
+    const record = {
+      id: 'agent-held-approval', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
+      channel: 'codex-sol-worker', kind: 'approval', status: 'pending', title: 'Approve the tool?', toolName: 'write',
+      createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      route: { authority: 'any', holderIndex: 0, chain: [
+        { threadId: 'child-thread', channel: 'codex-sol-worker', agentId: 'codex-sol-worker', label: 'Worker', kind: 'agent' },
+        { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+      ], history: [] },
+    } as any;
+    const message = new ApprovalTranscriptProjector().project([], [record], 'root-thread', true)[0];
+    harness.store.decisions.value = [record];
+    harness.store.inlineRecord.mockImplementation((id: string) => id === record.id ? record : undefined);
+    harness.store.resolve.mockClear();
+    const root = defineComponent({
+      setup() {
+        provide('chat:main-decision-transcript', ref(true));
+        return () => h(MessageRouter, { msg: message as any });
+      },
+    });
+    const wrapper = mount(root);
+
+    expect(message).toMatchObject({ kind: 'tool_approval', decision: 'timed_out', approvalId: record.id });
+    expect(wrapper.text()).toContain('Waiting on agent');
+    expect(wrapper.find('button.approve').exists()).toBe(false);
+    expect(wrapper.find('button.deny').exists()).toBe(false);
+    expect(harness.store.resolve).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 });

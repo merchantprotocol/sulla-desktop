@@ -53,6 +53,133 @@ export interface InlineFileActionReference {
 
 export const MAX_INLINE_HTML_SOURCE_CHARACTERS = 256 * 1024;
 
+export const INLINE_HTML_PREVIEW_READINESS_TIMEOUT_MS = 8_000;
+
+export interface InlineHtmlPreviewReadinessTimer {
+  now(): number;
+  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void;
+}
+
+class InlineHtmlPreviewSystemTimer implements InlineHtmlPreviewReadinessTimer {
+  now(): number {
+    return Date.now();
+  }
+
+  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout> {
+    return globalThis.setTimeout(callback, delayMs);
+  }
+
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void {
+    globalThis.clearTimeout(handle);
+  }
+}
+
+interface InlineHtmlPreviewGuestReadiness {
+  generation: number;
+  deadline: number;
+  ready: boolean;
+}
+
+/** Owns one readiness watchdog shared by every mounted guest in a preview. */
+export class InlineHtmlPreviewReadiness {
+  private readonly guests = new Map<string, InlineHtmlPreviewGuestReadiness>();
+  private currentGeneration = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerDeadline: number | undefined;
+
+  constructor(
+    private readonly onTimeout: () => void,
+    private readonly timeoutMs = INLINE_HTML_PREVIEW_READINESS_TIMEOUT_MS,
+    private readonly timers: InlineHtmlPreviewReadinessTimer = new InlineHtmlPreviewSystemTimer(),
+  ) {}
+
+  reset(generation: number): void {
+    this.stop();
+    this.currentGeneration = generation;
+  }
+
+  mountGuest(guestId: string, generation: number): void {
+    if (generation !== this.currentGeneration || this.guests.has(guestId)) return;
+
+    this.guests.set(guestId, {
+      generation,
+      deadline: this.timers.now() + Math.max(0, this.timeoutMs),
+      ready: false,
+    });
+    this.scheduleNextDeadline();
+  }
+
+  unmountGuest(guestId: string, generation: number): void {
+    const guest = this.guests.get(guestId);
+    if (!guest || guest.generation !== generation) return;
+
+    this.guests.delete(guestId);
+    this.scheduleNextDeadline();
+  }
+
+  markReady(guestId: string, generation: number): void {
+    if (generation !== this.currentGeneration) return;
+    if (!this.guests.has(guestId)) this.mountGuest(guestId, generation);
+
+    const guest = this.guests.get(guestId);
+    if (!guest || guest.ready) return;
+
+    guest.ready = true;
+    this.scheduleNextDeadline();
+  }
+
+  stop(): void {
+    this.clearTimer();
+    this.guests.clear();
+  }
+
+  dispose(): void {
+    this.stop();
+  }
+
+  private scheduleNextDeadline(): void {
+    const deadline = [...this.guests.values()]
+      .filter(guest => guest.generation === this.currentGeneration && !guest.ready)
+      .reduce<number | undefined>((earliest, guest) => earliest === undefined
+        ? guest.deadline
+        : Math.min(earliest, guest.deadline), undefined);
+
+    if (deadline === undefined) {
+      this.clearTimer();
+      return;
+    }
+    if (this.timer !== undefined && this.timerDeadline !== undefined && this.timerDeadline <= deadline) return;
+
+    this.clearTimer();
+    this.timerDeadline = deadline;
+    this.timer = this.timers.setTimeout(() => this.handleTimeout(), Math.max(0, deadline - this.timers.now()));
+  }
+
+  private handleTimeout(): void {
+    this.timer = undefined;
+    this.timerDeadline = undefined;
+    const now = this.timers.now();
+    const expired = [...this.guests.values()].some(guest => guest.generation === this.currentGeneration
+      && !guest.ready
+      && guest.deadline <= now);
+    if (!expired) {
+      this.scheduleNextDeadline();
+      return;
+    }
+
+    this.stop();
+    this.onTimeout();
+  }
+
+  private clearTimer(): void {
+    if (this.timer === undefined) return;
+    this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerDeadline = undefined;
+  }
+}
+
 /** Keeps an HTML page intact for an isolated Electron guest and gives relative
  * resources the same Files preview URL base as the HTML editor. */
 export class InlineHtmlPreviewDocument {

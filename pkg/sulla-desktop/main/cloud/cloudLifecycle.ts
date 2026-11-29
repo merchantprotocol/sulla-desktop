@@ -17,7 +17,7 @@
  * Signed out ⇒ everything stops.
  */
 
-import { BrowserWindow, dialog, net, powerMonitor } from 'electron';
+import { app, BrowserWindow, dialog, net, powerMonitor } from 'electron';
 
 import { getDesktopRelayClient } from '../desktopRelay';
 import { DevicesCloudApi } from '../devicesCloudApi';
@@ -29,7 +29,7 @@ import { ByoUsageSync } from './byoUsageSync';
 import { VaultSyncV3 } from './vaultSyncV3';
 import { VaultDeviceApproval } from './vaultDeviceApproval';
 import { FilesSyncV1 } from './filesSyncV1';
-import { CloudLiveEvents } from './liveEventsClient';
+import { CloudLiveEvents, conversationServersLiveEventBridge } from './liveEventsClient';
 import { MemorySyncV1 } from './memorySyncV1';
 import { SyncDriverSupervisor } from './syncDriverSupervisor';
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from './networkResumeMonitor';
@@ -43,6 +43,13 @@ import { SlackCloudClient } from './slack/SlackCloudClient';
 import { SlackInboundRuntime } from './slack/SlackInboundRuntime';
 import { CloudRuntimeProjectionSync, syncRuntimeProjections } from './runtimeProjection/sync';
 import { dispatchCloudAgentCommand } from '@pkg/agent/tools/agents/cloudProjection';
+import { ConversationServersCloudClient } from '../ConversationServersCloudClient';
+import { conversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
+import { conversationServerA2aThreadLedgerProvider } from './ConversationServerA2aThreadLedgerProvider';
+import { ConversationServersA2aRuntime } from './ConversationServersA2aRuntime';
+import { ConversationServersA2aAgentChangeSource, ConversationServersA2aListenerFactory, ConversationServersA2aRegistrarFactory } from './ConversationServersA2aRuntimeFactories';
+import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
+import { getDesktopDeviceId } from '../deviceIdentity';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { openUrlInApp } from '@pkg/window';
@@ -54,6 +61,47 @@ let channel: SecureDesktopChannel | null = null;
 let signedIn = false;
 let prefsListenerInstalled = false;
 const syncDriverSupervisor=new SyncDriverSupervisor();
+
+const conversationServersA2aCloudClient = new ConversationServersCloudClient();
+const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
+  registrarFactory: new ConversationServersA2aRegistrarFactory({
+    cloud: conversationServersA2aCloudClient,
+    ensurePostgres: async() => {
+      const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
+      await postgresClient.query('SELECT 1');
+    },
+    loadAgentDefinitions: async() => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService,
+    logger: console,
+  }),
+  listenerFactory: new ConversationServersA2aListenerFactory({
+    cloud: conversationServersA2aCloudClient,
+    deviceId: getDesktopDeviceId,
+    createThreadLedger: () => new ConversationServerA2aThreadLedgerRepository(),
+    threadLedgerProvider: conversationServerA2aThreadLedgerProvider,
+    loadBackend: async() => {
+      const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
+      return getBackendGraphWebSocketService();
+    },
+  }),
+  registrarProvider: conversationAgentRegistrarProvider,
+  bridge: conversationServersLiveEventBridge,
+  connected: CloudLiveEvents,
+  agentChanges: new ConversationServersA2aAgentChangeSource(
+    async() => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService,
+    console,
+  ),
+  isSignedIn: () => signedIn,
+  logger: console,
+  beforeQuit: { onBeforeQuit: listener => app.on('before-quit', listener) },
+});
+
+function startConversationServersA2a(): Promise<void> {
+  return conversationServersA2aRuntime.start();
+}
+
+function stopConversationServersA2a(): Promise<void> {
+  return conversationServersA2aRuntime.stop();
+}
 
 function reconcileSyncDrivers():void {
   if(!signedIn)return;
@@ -268,10 +316,12 @@ export async function startCloudServices(): Promise<void> {
   if (deviceId && syncGate.allowsSync(DevicesCloudApi.getState())) getChannel().start();
   await applySyncPreferences(prefs).catch(err => console.warn('[CloudLifecycle] sync services start failed:', err));
   broadcast();
+  void startConversationServersA2a().catch(err => console.warn('[CloudLifecycle] Cross-Desktop A2A startup failed:', err instanceof Error ? err.message : 'unknown error'));
 }
 
 export async function stopCloudServices(): Promise<void> {
   signedIn = false;
+  await stopConversationServersA2a();
   CloudLiveEvents.stop();
   stopSyncDriverSupervisor();
   networkResume.stop();

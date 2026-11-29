@@ -12,6 +12,7 @@ export interface LiveProviderState {
   accessMethod?: ProviderAccessMethod;
   accessLabel?: string;
   models: RoutingModelInfo[];
+  confirmedModelIds: ReadonlySet<string>;
   discoveryReason?: string;
 }
 

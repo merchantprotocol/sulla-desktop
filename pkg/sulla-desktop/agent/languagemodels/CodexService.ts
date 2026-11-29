@@ -1210,6 +1210,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const kind = item.item_type ?? item.type;
             const itemId = typeof item.id === 'string' ? item.id : typeof item.call_id === 'string' ? item.call_id : '';
             const isTool = ['command_execution', 'mcp_tool_call', 'web_search', 'file_change'].includes(kind);
+            if (kind === 'reasoning' && itemId) {
+              const reportReasoning = callbacks.onLiveness as (event?: { type: string; spanId: string }) => void;
+              try {
+                if (parsed.type === 'item.started') reportReasoning?.({ type: 'reasoning_start', spanId: itemId });
+                else reportReasoning?.({ type: 'reasoning_end', spanId: itemId });
+              } catch { /* timing observer */ }
+            }
             if (isTool && itemId) {
               if (parsed.type === 'item.started') {
                 const call = this.toolEventEmitter.started(item);

@@ -1,0 +1,260 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it, vi } from 'vitest';
+import { A2aCloudError } from '../../ConversationServersCloudClient';
+import type { AgentRegistration } from '../../../shared/conversationServerA2a';
+import { ConversationAgentRegistrar } from '../ConversationAgentRegistrar';
+import { ConversationAgentRegistrarProvider } from '../ConversationAgentRegistrarProvider';
+import {
+  ConversationServersA2aRuntime,
+  type ConversationServersA2aAgentChangeSource,
+  type ConversationServersA2aBridgeSource,
+  type ConversationServersA2aConnectedSource,
+  type ConversationServersA2aRetryScheduler,
+  type ConversationServersA2aRuntimeListener,
+} from '../ConversationServersA2aRuntime';
+
+class RuntimeEventSources implements ConversationServersA2aBridgeSource, ConversationServersA2aConnectedSource, ConversationServersA2aAgentChangeSource {
+  private readonly channelListeners = new Set<(channelId: string) => void | Promise<void>>();
+  private readonly serversListeners = new Set<() => void | Promise<void>>();
+  private readonly connectedListeners = new Set<() => void | Promise<void>>();
+  private readonly agentListeners = new Set<() => void>();
+
+  constructor(private readonly connectedBeforeSubscription = false) {}
+
+  onChannelChanged(listener: (channelId: string) => void | Promise<void>): () => void {
+    this.channelListeners.add(listener);
+    return () => this.channelListeners.delete(listener);
+  }
+  onServersChanged(listener: () => void | Promise<void>): () => void {
+    this.serversListeners.add(listener);
+    return () => this.serversListeners.delete(listener);
+  }
+  onConnected(listener: () => void | Promise<void>): () => void {
+    this.connectedListeners.add(listener);
+    if (this.connectedBeforeSubscription) void listener();
+    return () => this.connectedListeners.delete(listener);
+  }
+  onRoutableAgentsChanged(listener: () => void): () => void {
+    this.agentListeners.add(listener);
+    return () => this.agentListeners.delete(listener);
+  }
+  notifyServersChanged(): void { for (const listener of this.serversListeners) void listener() }
+  async reconnect(): Promise<void> { for (const listener of this.connectedListeners) await listener() }
+}
+
+class ManualRetryScheduler implements ConversationServersA2aRetryScheduler {
+  readonly delays: number[] = [];
+  private readonly callbacks: Array<{ callback: () => void | Promise<void>; cancelled: boolean }> = [];
+
+  schedule(callback: () => void | Promise<void>, delayMs: number): { cancel(): void } {
+    this.delays.push(delayMs);
+    const entry = { callback, cancelled: false };
+    this.callbacks.push(entry);
+    return { cancel: () => { entry.cancelled = true } };
+  }
+
+  async runNext(): Promise<void> {
+    const entry = this.callbacks.find(candidate => !candidate.cancelled);
+    if (!entry) throw new Error('No active retry is scheduled');
+    entry.cancelled = true;
+    await entry.callback();
+  }
+}
+
+function createRegistrar(registerAgent: (orgId: string, localAgentId: string, displayName: string) => Promise<AgentRegistration>) {
+  return new ConversationAgentRegistrar({
+    registerAgent,
+    archiveAgent: async() => undefined,
+  }, {
+    listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }],
+  }, { listOrgIds: async() => ['org-disabled', 'org-enabled'] });
+}
+
+function createRuntime(input: {
+  registrarFactory: { create(): Promise<ConversationAgentRegistrar> };
+  listener: ConversationServersA2aRuntimeListener;
+  events: RuntimeEventSources;
+  signedIn: () => boolean;
+  providerSet?: (registrar: ConversationAgentRegistrar) => void;
+  listenerBuild?: () => void;
+  retryScheduler?: ConversationServersA2aRetryScheduler;
+}) {
+  const provider = new ConversationAgentRegistrarProvider();
+  return new ConversationServersA2aRuntime({
+    registrarFactory: input.registrarFactory,
+    listenerFactory: {
+      create: async registrar => {
+        input.listenerBuild?.();
+        expect(registrar).toBeInstanceOf(ConversationAgentRegistrar);
+        return input.listener;
+      },
+    },
+    registrarProvider: { set: registrar => { input.providerSet?.(registrar); provider.set(registrar) } },
+    bridge: input.events,
+    connected: input.events,
+    agentChanges: input.events,
+    isSignedIn: input.signedIn,
+    logger: { warn: vi.fn(), log: vi.fn() },
+    retryScheduler: input.retryScheduler,
+  });
+}
+
+function fakeListener() {
+  return {
+    start: vi.fn(), stop: vi.fn(), onConnected: vi.fn(async() => undefined),
+    onServersChanged: vi.fn(async() => undefined), onChannelChanged: vi.fn(async() => undefined),
+  };
+}
+
+describe('ConversationServersA2aRuntime', () => {
+  it('starts receiving when a disabled org returns 404, and reuses one provider/listener across sign-ins and reconnects', async() => { // risk: org isolation and delivery; one disabled org must not disable catch-up for a registered org
+    let signedIn = true;
+    const registrar = createRegistrar(async(orgId, localAgentId, displayName) => {
+      if (orgId === 'org-disabled') throw new A2aCloudError('not_found', 404);
+      return { registrationId: 'enabled-registration', orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
+    });
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const providerSet = vi.fn();
+    const listenerBuild = vi.fn();
+    const registrarBuild = vi.fn(async() => registrar);
+    const runtime = createRuntime({ registrarFactory: { create: registrarBuild }, listener, events, signedIn: () => signedIn, providerSet, listenerBuild });
+
+    await runtime.start();
+    expect(registrar.isReady()).toBe(true);
+    expect(await registrar.lookup('enabled-registration')).toEqual({ status: 'mine', localAgentId: 'agent' });
+    expect(listener.start).toHaveBeenCalledTimes(1);
+
+    await events.reconnect();
+    expect(listener.start).toHaveBeenCalledTimes(1);
+    expect(listener.onConnected).toHaveBeenCalledTimes(1);
+
+    signedIn = false;
+    await runtime.stop();
+    expect(listener.stop).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(registrar.isReady()).toBe(false));
+    expect(await registrar.lookup('enabled-registration')).toEqual({ status: 'not_ready' });
+
+    signedIn = true;
+    await runtime.start();
+    expect(registrarBuild).toHaveBeenCalledTimes(1);
+    expect(listenerBuild).toHaveBeenCalledTimes(1);
+    expect(providerSet).toHaveBeenCalledTimes(1);
+    expect(listener.start).toHaveBeenCalledTimes(2);
+    signedIn = false;
+    await runtime.stop();
+  });
+
+  it('does not build while signed out and retries Postgres then Cloud failures without rejecting sign-in', async() => { // risk: sign-in availability and delivery; offline dependencies must not block sign-in or strand the listener
+    let signedIn = false;
+    let postgresReady = false;
+    let cloudReachable = false;
+    const registrar = createRegistrar(async(orgId, localAgentId, displayName) => {
+      if (!cloudReachable) throw new Error('Cloud unavailable');
+      return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
+    });
+    const registrarBuild = vi.fn(async() => {
+      if (!postgresReady) throw new Error('Postgres unavailable');
+      return registrar;
+    });
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const retries = new ManualRetryScheduler();
+    const runtime = createRuntime({ registrarFactory: { create: registrarBuild }, listener, events, signedIn: () => signedIn, retryScheduler: retries });
+
+    await runtime.start();
+    expect(registrarBuild).not.toHaveBeenCalled();
+    expect(listener.start).not.toHaveBeenCalled();
+
+    signedIn = true;
+    await expect(runtime.start()).resolves.toBeUndefined();
+    expect(retries.delays).toEqual([1_000]);
+    postgresReady = true;
+    await retries.runNext();
+    expect(registrar.isReady()).toBe(false);
+    expect(listener.start).not.toHaveBeenCalled();
+    expect(retries.delays).toEqual([1_000, 2_000]);
+
+    cloudReachable = true;
+    await retries.runNext();
+    expect(listener.start).toHaveBeenCalledTimes(1);
+    expect(registrar.isReady()).toBe(true);
+  });
+
+  it('catches up when the websocket connected before lifecycle hooks were installed', async() => { // risk: delivery; an already-open Cloud socket must not strand A2A until another reconnect
+    let signedIn = true;
+    const registrar = createRegistrar(async(orgId, localAgentId, displayName) => ({
+      registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active',
+    }));
+    const events = new RuntimeEventSources(true);
+    const listener = fakeListener();
+    const runtime = createRuntime({ registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => signedIn });
+
+    await runtime.start();
+
+    expect(listener.start).toHaveBeenCalledTimes(1);
+    expect(listener.onConnected).toHaveBeenCalledTimes(1);
+    signedIn = false;
+    await runtime.stop();
+  });
+
+  it('caps repeated build retries while signed in', async() => { // risk: reliability; a long outage must not create unbounded retry delay or reject lifecycle callers
+    let signedIn = true;
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const retries = new ManualRetryScheduler();
+    const runtime = createRuntime({
+      registrarFactory: { create: async() => { throw new Error('Postgres unavailable') } },
+      listener, events, signedIn: () => signedIn, retryScheduler: retries,
+    });
+
+    await expect(runtime.start()).resolves.toBeUndefined();
+    for (let index = 0; index < 8; index++) await retries.runNext();
+    expect(retries.delays).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]);
+
+    signedIn = false;
+    await runtime.stop();
+    expect(listener.start).not.toHaveBeenCalled();
+  });
+
+  it('returns from sign-out while registration refresh is in flight, then clears the registrar', async() => { // risk: sign-out availability and identity; a slow sync must not hold sign-out open or retain registrations afterward
+    let signedIn = true;
+    let failRefresh = false;
+    let displayName = 'Agent';
+    let refreshStarted!: () => void;
+    let releaseRefresh!: () => void;
+    const started = new Promise<void>(resolve => { refreshStarted = resolve });
+    const gate = new Promise<void>(resolve => { releaseRefresh = resolve });
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, name) => {
+        if (failRefresh) { refreshStarted(); await gate; throw new Error('temporary Cloud failure') }
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName: name, status: 'active' };
+      },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName }],
+    }, { listOrgIds: async() => ['org'] });
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const runtime = createRuntime({ registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => signedIn });
+
+    await runtime.start();
+    failRefresh = true;
+    displayName = 'Renamed Agent';
+    const refreshing = runtime.sync('servers');
+    await started;
+
+    signedIn = false;
+    await expect(runtime.stop()).resolves.toBeUndefined();
+    expect(listener.stop).toHaveBeenCalledTimes(1);
+    expect(registrar.isReady()).toBe(true);
+
+    releaseRefresh();
+    await refreshing;
+    await vi.waitFor(() => expect(registrar.isReady()).toBe(false));
+    expect(await registrar.lookup('org::agent')).toEqual({ status: 'not_ready' });
+  });
+});
