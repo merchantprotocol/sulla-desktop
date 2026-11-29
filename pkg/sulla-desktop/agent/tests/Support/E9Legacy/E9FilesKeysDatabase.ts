@@ -24,10 +24,13 @@ class E9EmbeddedClient {
    * PGlite query() always prepares, so those calls go through exec() and return the
    * last statement's result, like pg does for a single-result call.
    */
-  async query<T>(sql: string, values?: unknown[]): Promise<{ rows: T[]; rowCount: number }> {
+  async query<T extends Record<string, unknown>>(sql: string, values?: unknown[]): Promise<{ rows: T[]; rowCount: number }> {
     if (values === undefined || values.length === 0) {
-      const results = await this.pglite.exec(sql) as { rows: T[]; affectedRows?: number }[];
-      return E9EmbeddedClient.shape(results[results.length - 1] ?? { rows: [] });
+      const results = await this.pglite.exec(sql);
+      const last = results[results.length - 1];
+
+      // Like pg's query<R extends QueryResultRow>, T names the caller's row shape; exec() rows are untyped records.
+      return E9EmbeddedClient.shape({ rows: (last?.rows ?? []) as T[], affectedRows: last?.affectedRows });
     }
     return E9EmbeddedClient.shape(await this.pglite.query<T>(sql, values) as { rows: T[]; affectedRows?: number });
   }

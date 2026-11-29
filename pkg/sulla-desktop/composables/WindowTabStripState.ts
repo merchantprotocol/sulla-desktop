@@ -5,7 +5,7 @@
 import { reactive, type InjectionKey } from 'vue';
 
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
-import type { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import type { IpcRendererSubscriber } from '@pkg/utils/ipcRenderer';
 interface Request {
   id:       string;
   select:   (action: string) => void;
@@ -21,7 +21,7 @@ export class WindowTabStripState {
 
   constructor(
     private readonly events: EventTarget,
-    private readonly ipc: Pick<typeof ipcRenderer, 'on' | 'removeListener'>,
+    private readonly ipc: IpcRendererSubscriber,
   ) {}
 
   connect(): void {
