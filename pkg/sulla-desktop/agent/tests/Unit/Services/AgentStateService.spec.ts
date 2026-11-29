@@ -347,7 +347,7 @@ describe('authoritative live agent state', () => {
     expect(snapshot.rows[0]).toMatchObject({ state: 'quiet', canMessage: true, canStop: true, runtimeAlive: null });
   });
 
-  // risk: right after a restart every running agent read "silent · it may have stopped" because in-memory activity was empty
+  // risk: model accuracy — requested defaults must not hide the model the provider reports it ran
   it('shows requested effort until the selected runtime service reports its setting', async() => {
     const { AgentModelStatusRegistry } = await import('../../../services/AgentModelStatusRegistry');
     const { states } = harness([job('effort-display', [task({ threadId: 'effort-display-thread', taskId: 'explicit-project-task', model: 'gpt-6-luna', provider: 'codex', effort: 'max' })])]);
@@ -356,6 +356,12 @@ describe('authoritative live agent state', () => {
     expect((await projector.snapshot()).rows[0].modelStatus).toMatchObject({ model: 'gpt-6-luna', effort: 'max', source: 'requested' });
     AgentModelStatusRegistry.record('effort-display-thread', { model: 'gpt-6-luna', provider: 'codex', effort: 'max', source: 'resolved' });
     expect((await projector.snapshot()).rows[0].modelStatus).toMatchObject({ model: 'gpt-6-luna', effort: 'max', source: 'resolved' });
+    AgentModelStatusRegistry.recordResponse('effort-display-thread', [{
+      model: 'gpt-6.2-sol', provider: 'codex', effort: 'high', source: 'resolved', modelEvidence: 'provider',
+    }]);
+    expect((await projector.snapshot()).rows[0].modelStatus).toMatchObject({
+      model: 'gpt-6.2-sol', effort: 'high', source: 'resolved', modelEvidence: 'provider',
+    });
   });
 
   it('does not count the time before a restart as silence', async() => {

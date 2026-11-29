@@ -23,6 +23,8 @@ import {
   wakeTargetFromState,
 } from './claudeBackgroundTasks';
 import { buildClaudeLaunchCommand, newRemotePidFile } from './claudeLaunchCommand';
+import { ClaudeAssistantMessageStream } from './ClaudeAssistantMessageStream';
+import { ClaudeThinkingStream } from './ClaudeThinkingStream';
 import { ClaudeToolPolicy } from './claudeToolPolicy';
 import { ClaudeToolEventTracker } from './claudeToolEvents';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
@@ -64,24 +66,9 @@ import paths from '@pkg/utils/paths';
 
 const log = Logging.background;
 
-/** Turns Claude stream-json message stops into assistant segment boundaries. */
-export class ClaudeAssistantMessageStream {
-  private hasText = false;
-
-  constructor(private readonly callbacks: Partial<StreamCallbacks>) {}
-
-  noteText(): void { this.hasText = true; }
-
-  onStreamEvent(type: string): void {
-    if (type === 'message_start' || type === 'message_stop') this.finish();
-  }
-
-  finish(): void {
-    if (!this.hasText) return;
-    this.hasText = false;
-    try { this.callbacks.onMessageBoundary?.() } catch { /* observer callback */ }
-  }
-}
+// Preserve the established test/import surface while the stream helper lives
+// in its own small class.
+export { ClaudeAssistantMessageStream };
 
 function redactClaudeDiagnostic(value: unknown, messages: ChatMessage[]): string {
   const raw = value instanceof Error ? value.message : String(value ?? '');
@@ -1420,34 +1407,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           emitActivity(activityForToolUse(name, input), 'tool');
         };
 
-        // Extended-thinking passthrough. thinking_delta events used to be
-        // silently dropped, so the longest "nothing is happening" stretches of
-        // a turn (pure reasoning, no tools) showed zero signal in the thinking
-        // bubble or on the mobile relay. Accumulate deltas and emit throttled
-        // 💭 snippets at sentence/newline boundaries — at most one per
-        // THINKING_EMIT_MS, each capped so the phone's one-line status stays
-        // readable.
-        const THINKING_EMIT_MS = 1200;
-        const THINKING_MAX_SNIPPET = 220;
-        let thinkingBuf = '';
-        let lastThinkingEmitAt = 0;
-        const flushThinking = (force = false) => {
-          const nowMs = Date.now();
-          if (!force && nowMs - lastThinkingEmitAt < THINKING_EMIT_MS) return;
-          let cut = thinkingBuf.length;
-          if (!force) {
-          // Emit up to the last sentence/newline boundary; hold the tail for
-          // the next tick so snippets read as complete thoughts.
-            const boundary = thinkingBuf.search(/[.!?\n][^.!?\n]*$/);
-            if (boundary < 0) return;
-            cut = boundary + 1;
-          }
-          const snippet = thinkingBuf.slice(0, cut).replace(/\s+/g, ' ').trim();
-          thinkingBuf = thinkingBuf.slice(cut);
-          if (!snippet) return;
-          lastThinkingEmitAt = nowMs;
-          emitActivity(`💭 ${ snippet.length > THINKING_MAX_SNIPPET ? `${ snippet.slice(0, THINKING_MAX_SNIPPET - 1) }…` : snippet }`);
-        };
+        // Preserve Claude's native thinking text verbatim. Throttle ordinary
+        // updates, but chunk at boundaries instead of paraphrasing or clipping
+        // long thoughts; block/message stops always flush the complete tail.
+        const thinkingStream = new ClaudeThinkingStream(text => emitActivity(`💭 ${ text }`));
 
         // File patches we've already surfaced this turn. Keyed by
         // `${name}:${file_path}:${hash}` so the same edit fired via both
@@ -1615,10 +1578,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (ev) {
             if (ev.type === 'message_start') {
               callbacks.onModelRequestStart?.();
+              thinkingStream.finishBlock();
               assistantMessages.onStreamEvent(ev.type);
               if (!firstStreamAt) firstStreamAt = Date.now();
             }
             if (ev.type === 'message_stop') {
+              thinkingStream.finishBlock();
               assistantMessages.onStreamEvent(ev.type);
               return;
             }
@@ -1631,17 +1596,16 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               textDeltaCount++;
               if (!firstTextDeltaAt) firstTextDeltaAt = Date.now();
               textCollected += ev.delta.text;
-              assistantMessages.noteText();
+              assistantMessages.noteText(ev.index, ev.delta.text);
               try { callbacks.onToken?.(ev.delta.text) } catch { /* ignore */ }
               return;
             }
 
-            // Thinking deltas → live reasoning trace (throttled, see flushThinking)
+            // Thinking deltas → live reasoning trace (lossless chunked stream).
             if (ev.type === 'content_block_delta' && ev.delta?.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
               stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
-              thinkingBuf += ev.delta.thinking;
-              flushThinking();
+              thinkingStream.append(ev.delta.thinking);
               return;
             }
 
@@ -1696,23 +1660,32 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // Thinking block finished → flush whatever reasoning remains so the
             // last thought isn't stranded below the boundary/throttle gates.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'thinking') {
-              flushThinking(true);
+              thinkingStream.finishBlock();
               const spanId = String(ev.index ?? 'claude-thinking');
               try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_end', spanId }) } catch { /* timing observer */ }
               return;
             }
           }
 
-          // Whole-message events (type='assistant') — pick up tool_use blocks
-          // in case the streaming path didn't emit them (some CLI versions
-          // batch the assistant message at content_block_stop time).
+          // Whole-message events (type='assistant') — preserve text blocks as
+          // well as tool_use blocks when a CLI version batches assistant data
+          // without text deltas. Streamed text is reconciled block-by-block.
           if (parsed.type === 'assistant' && parsed.message?.content) {
             if (promptConsumed && !parsed.parent_tool_use_id && typeof parsed.message.model === 'string' && !parsed.message.model.startsWith('<')) {
               reportedModel = parsed.message.model;
             }
-            const blocks: any[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
-            for (const b of blocks) {
-              if (b?.type === 'tool_use' && b.name) {
+            const blocks: unknown[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
+            for (const b of assistantMessages.projectAssistantBlocks(blocks)) {
+              if (b.type === 'text') {
+                if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) {
+                  textCollected += '\n\n';
+                  try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
+                }
+                toolSinceText = false;
+                if (!promptConsumed) continue;
+                textCollected += b.text;
+                try { callbacks.onToken?.(b.text) } catch { /* ignore */ }
+              } else if (b.name) {
                 noteIfNativeAsk(b.name);
                 // Fallback start for CLI versions that batch the whole assistant
                 // message instead of emitting streamed content_block_stop events.
@@ -1747,6 +1720,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
           if (parsed.type === 'result') {
             if (options.signal?.aborted) return;
+            thinkingStream.finishBlock();
             const resultFallback = !parsed.is_error && typeof parsed.result === 'string' && !textCollected;
             perf.log(`[StreamHop:Claude] convId=${ convId } promptConsumed=${ promptConsumed } textDeltaCount=${ textDeltaCount } firstTextDeltaMs=${ firstTextDeltaAt ? firstTextDeltaAt - runStartedAt : -1 } resultFallback=${ resultFallback } ignoredPrePromptResult=false`);
             sawTerminalResult = true;

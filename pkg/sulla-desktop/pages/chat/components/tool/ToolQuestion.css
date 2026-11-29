@@ -62,7 +62,7 @@
 .qc-option.multi .qc-mark { border-radius: 5px; }
 .qc-option.picked .qc-mark { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px var(--bg-surface); }
 .qc-option.multi.picked .qc-mark { box-shadow: none; }
-.qc-mark svg { width: 12px; height: 12px; fill: none; stroke: var(--text-on-accent, #fff); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
+.qc-mark svg { width: 12px; height: 12px; fill: none; stroke: var(--text-on-accent); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
 .qc-option.multi.picked .qc-mark svg { opacity: 1; }
 .qc-option-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .qc-label { font-size: 14px; font-weight: 600; line-height: 1.4; }
@@ -88,7 +88,7 @@
 .qc-block.qc-open { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .qc-submit {
   height: 36px; padding: 0 16px; border: 0; border-radius: 8px; cursor: pointer;
-  background: var(--accent); color: var(--text-on-accent, #fff);
+  background: var(--accent); color: var(--text-on-accent);
   font: 600 13.5px var(--font-body);
 }
 .qc-submit:hover { filter: brightness(1.08); }
