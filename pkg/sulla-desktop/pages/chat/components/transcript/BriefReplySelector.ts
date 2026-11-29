@@ -8,49 +8,68 @@ import type { Message } from '../../models/Message';
 type AssistantReply = Extract<Message, { kind: 'sulla' | 'streaming' | 'html' }>;
 
 interface LegacyTurnReplies {
-  hasReportingMetadata: boolean;
-  lastUntaggedReplyId?: string;
+  replies: AssistantReply[];
+  closedByBoundary: boolean;
+  hasLiveReply: boolean;
 }
 
 /** Select settled assistant replies for the concise Brief transcript. */
 export class BriefReplySelector {
-  /** Old transcripts have no reporting tags, so retain one last reply per user turn. */
-  legacyFinalReplyIds(messages: readonly Message[]): ReadonlySet<string> {
-    const turns = new Map<number, LegacyTurnReplies>();
-    let turnIndex = 0;
+  /** Preserve one last settled reply for every closed legacy run with no selected outcome. */
+  legacyFinalReplyIds(messages: readonly Message[], runIsLive = false): ReadonlySet<string> {
+    const turns: LegacyTurnReplies[] = [];
+    let turn: LegacyTurnReplies = { replies: [], closedByBoundary: false, hasLiveReply: false };
+    const closeTurn = (): void => {
+      turn.closedByBoundary = true;
+      turns.push(turn);
+      turn = { replies: [], closedByBoundary: false, hasLiveReply: false };
+    };
 
     for (const message of messages) {
-      if (message.kind === 'user') {
-        turnIndex++;
+      if (this.isLegacyTurnBoundary(message)) {
+        closeTurn();
         continue;
       }
       if (!this.isAssistantReply(message)) continue;
 
-      const turn = turns.get(turnIndex) ?? { hasReportingMetadata: false };
-      const disposition = this.replyDisposition(message);
-      if (message.agentReporting !== undefined || disposition !== undefined) {
-        turn.hasReportingMetadata = true;
-      } else {
-        turn.lastUntaggedReplyId = message.id;
-      }
-      turns.set(turnIndex, turn);
+      turn.replies.push(message);
+      if (message.kind === 'streaming') turn.hasLiveReply = true;
     }
 
-    return new Set([...turns.values()]
-      .filter(turn => !turn.hasReportingMetadata && turn.lastUntaggedReplyId !== undefined)
-      .map(turn => turn.lastUntaggedReplyId!));
+    if (turn.replies.length) turns.push(turn);
+    const fallbackIds: string[] = [];
+    for (const candidate of turns) {
+      // A replyStreamId identifies one provider stream/segment, not a whole
+      // agent run: native tool loops and container boundaries rotate it. The
+      // persisted user/decision/wake cards are the reliable legacy boundaries.
+      if (!candidate.closedByBoundary && (runIsLive || candidate.hasLiveReply)) continue;
+      if (candidate.replies.some(reply => this.isQualifyingReply(reply))) continue;
+
+      const settled = candidate.replies.filter(reply => reply.kind !== 'streaming' && this.isNormalReply(reply));
+      const preferred = settled.filter(reply => reply.agentReporting !== 'standard').at(-1);
+      const fallback = preferred ?? settled.at(-1);
+      if (fallback) fallbackIds.push(fallback.id);
+    }
+
+    return new Set(fallbackIds);
   }
 
   /** Whether a reply bubble belongs in Brief; other cards are filtered elsewhere. */
   isVisible(message: AssistantReply, legacyFinalReplyIds: ReadonlySet<string>): boolean {
     if (this.isError(message) || this.hasRecordedFiles(message)) return true;
-    if (message.kind === 'streaming' || this.replyDisposition(message) === 'interim') return false;
-    return message.agentReporting === 'brief' || this.replyDisposition(message) === 'final' ||
-      legacyFinalReplyIds.has(message.id);
+    if (message.kind === 'streaming') return false;
+    if (legacyFinalReplyIds.has(message.id)) return true;
+    if (this.replyDisposition(message) === 'interim' || message.agentReporting === 'standard') return false;
+    return message.agentReporting === 'brief' || this.replyDisposition(message) === 'final';
   }
 
   isAssistantReply(message: Message): message is AssistantReply {
     return message.kind === 'sulla' || message.kind === 'streaming' || message.kind === 'html';
+  }
+
+  /** True only for assistant bubbles projected as ordinary replies, not decision follow-up cards. */
+  isNormalReply(message: Message): message is AssistantReply {
+    return this.isAssistantReply(message) && !this.isDecisionFollowUp(message);
   }
 
   private replyDisposition(message: AssistantReply): 'interim' | 'final' | undefined {
@@ -64,5 +83,26 @@ export class BriefReplySelector {
 
   private hasRecordedFiles(message: AssistantReply): boolean {
     return message.kind === 'sulla' && !message.fileReferencesInferred && !!message.fileReferences?.length;
+  }
+
+  private isDecisionFollowUp(message: AssistantReply): boolean {
+    return (message.kind === 'sulla' || message.kind === 'streaming') && !!message.decisionFollowUpId &&
+      message.agentReporting !== 'brief' && !this.hasRecordedFiles(message);
+  }
+
+  private isQualifyingReply(message: AssistantReply): boolean {
+    if (this.isError(message) || this.hasRecordedFiles(message)) return true;
+    if (!this.isNormalReply(message)) return false;
+    if (message.kind === 'streaming' || this.replyDisposition(message) === 'interim' || message.agentReporting === 'standard') {
+      return false;
+    }
+    return message.agentReporting === 'brief' || this.replyDisposition(message) === 'final';
+  }
+
+  private isLegacyTurnBoundary(message: Message): boolean {
+    if (message.kind === 'user' || message.kind === 'heartbeat' || message.kind === 'proactive') return true;
+    if (message.kind === 'tool_question') return message.status !== 'pending';
+    if (message.kind === 'tool_approval') return message.decision !== 'pending';
+    return false;
   }
 }

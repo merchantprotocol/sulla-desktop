@@ -11,6 +11,7 @@ import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
+import { AgentContainerReplyDisposition } from './AgentContainerReplyDisposition';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
@@ -2024,6 +2025,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           return;
         }
         closeStreamingSegment();
+        replyDisposition.finish(!error);
         emitProvider('', 'thinking_complete').catch(() => {});
         if (error) {
           if (cleanupReceipt.recoveryWorkspacePath) {
@@ -2038,7 +2040,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           recoveryWorkspacePath: cleanupReceipt.recoveryWorkspacePath,
         });
       };
-      const emitProvider = async(content: string, kind: string) => {
+      const emitProvider = async(content: string, kind: string, streamId = replyStreamId,
+        disposition?: 'interim' | 'final') => {
         const metadata = run.state.metadata as any;
         const channel = metadata.parentWsChannel || metadata.wsChannel;
         const threadId = metadata.parentConversationId || metadata.threadId;
@@ -2047,7 +2050,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           type: 'assistant_message',
           data: {
             content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now(),
-            ...(kind === 'streaming' || kind === 'streaming_complete' ? { replyStreamId } : {}),
+            ...(kind === 'streaming' || kind === 'streaming_complete' ? { replyStreamId: streamId } : {}),
+            ...(kind === 'streaming_complete' && disposition ? { replyDisposition: disposition } : {}),
           },
         }).catch(() => {});
       };
@@ -2063,6 +2067,9 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       const activeStepRecorder = new ToolStepRecorder({
         runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing, signal: run.signal,
       });
+      const replyDisposition = new AgentContainerReplyDisposition((streamId, disposition) => {
+        emitProvider('', 'streaming_complete', streamId, disposition).catch(() => {});
+      });
       const startedClaudeToolIds = new Set<string>();
       proc.once('close', () => { void activeStepRecorder.closeOpenSteps() });
       const flushStream = (force = false) => {
@@ -2074,7 +2081,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       };
       const closeStreamingSegment = () => {
         flushStream(true);
-        if (streamText.trim()) emitProvider('', 'streaming_complete').catch(() => {});
+        if (streamText.trim()) replyDisposition.closeStreamingSegment(replyStreamId);
         streamText = '';
         replyStreamId = crypto.randomUUID();
       };

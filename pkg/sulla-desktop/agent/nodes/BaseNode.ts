@@ -2025,7 +2025,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // open by a Stop or provider failure stays visible as interim.
         if ((reply && streamingWsSent) || streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment, replyDisposition: reply ? 'final' : 'interim', reportedModel, agentReporting,
+            replyStreamId, replySegment,
+            replyDisposition: reply && !reply.metadata.tool_calls?.length ? 'final' : 'interim', reportedModel, agentReporting,
           });
           streamingOpen = false;
         }

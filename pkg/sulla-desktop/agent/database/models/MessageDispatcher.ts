@@ -409,7 +409,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       const targetSegment = Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
       const closing = (agentReporting || replyDisposition) ? (targetSegment === undefined
         ? replyMessages.at(-1)
-        : replyMessages.findLast(message => message.replySegment === targetSegment) ?? replyMessages.at(-1)) : undefined;
+        : replyMessages.findLast(message => message.replySegment === targetSegment) ??
+          (replyDisposition === 'final' ? undefined : replyMessages.at(-1))) : undefined;
       if (closing && agentReporting) closing.agentReporting = agentReporting;
       if (closing && replyDisposition) closing.replyDisposition = replyDisposition;
       for (const message of ctx.messages) {

@@ -69,11 +69,12 @@ export class TranscriptReporting {
     needsHumanDecision?: (item: AgentResultItem) => boolean,
     decisionRecords: readonly DecisionRecord[] = [],
     viewLevel: ReportingLevel = level,
+    runIsLive = false,
   ): TranscriptEntry[] {
     const entries: TranscriptEntry[] = [];
     const seen = new Set<string>();
     const decisionsById = new Map(decisionRecords.map(record => [record.id, record]));
-    const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages) : undefined;
+    const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages, runIsLive) : undefined;
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
@@ -94,8 +95,8 @@ export class TranscriptReporting {
     if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
     // Brief delegates only assistant reply bubbles to the selector; other
     // actionable cards keep their existing level/essential rules.
-    if (level === 'fatal' && entry.kind === 'card' && entry.label === 'Reply' && legacyFinalReplyIds &&
-      this.briefReplySelector.isAssistantReply(entry.message)) {
+    if (level === 'fatal' && entry.kind === 'card' && legacyFinalReplyIds &&
+      this.briefReplySelector.isNormalReply(entry.message)) {
       if (!this.briefReplySelector.isVisible(entry.message, legacyFinalReplyIds)) return false;
     }
     return !!entry.essential || rank[entry.level] <= rank[level];
@@ -116,8 +117,9 @@ export class TranscriptReporting {
     level: ReportingLevel,
     needsHumanDecision?: (item: AgentResultItem) => boolean,
     decisionRecords: readonly DecisionRecord[] = [],
+    runIsLive = false,
   ): TranscriptEntry[] {
-    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision, decisionRecords, level);
+    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision, decisionRecords, level, runIsLive);
   }
 
   /** Insert a paragraph gap before streamed text only when its nearest text

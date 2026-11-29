@@ -7,8 +7,8 @@ import { TranscriptReporting } from './toolGroups';
 
 const reporting = new TranscriptReporting();
 
-function projectedIds(messages: readonly Message[], level: 'fatal' | 'info'): string[] {
-  return reporting.standardEntries(messages, level, () => true).map(entry => entry.sourceId);
+function projectedIds(messages: readonly Message[], level: 'fatal' | 'info', runIsLive = false): string[] {
+  return reporting.standardEntries(messages, level, () => true, [], runIsLive).map(entry => entry.sourceId);
 }
 
 describe('Brief reply selection', () => {
@@ -40,6 +40,53 @@ describe('Brief reply selection', () => {
     expect(projectedIds(messages, 'info')).toEqual(messages.map(message => message.id));
   });
 
+  it('falls back per turn when a tagged CONTINUE reply precedes an untagged final answer', () => {
+    // risk: an earlier reporting tag must not suppress a later non-streamed final reply.
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Please continue.' },
+      { id: asMessageId('continue'), kind: 'sulla', createdAt: 200, text: 'I will keep working.', agentReporting: 'standard' },
+      { id: asMessageId('plain-final'), kind: 'sulla', createdAt: 300, text: 'The work is complete.' },
+    ] satisfies Message[];
+
+    expect(projectedIds(messages, 'fatal')).toEqual(['user', 'plain-final']);
+  });
+
+  it('does not let a hidden decision follow-up replace the last normal legacy reply', () => {
+    // risk: a follow-up card projected at info level must not leave an old Brief turn without its answer.
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Review this.' },
+      { id: asMessageId('plan'), kind: 'sulla', createdAt: 200, text: 'Here is the plan.' },
+      { id: asMessageId('question'), kind: 'tool_question', createdAt: 300, questionId: 'question-1',
+        questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }, { label: 'No' }] }], status: 'answered' },
+      { id: asMessageId('follow-up'), kind: 'sulla', createdAt: 400, text: 'I recorded your choice.', decisionFollowUpId: 'question-1' },
+    ] satisfies Message[];
+
+    expect(projectedIds(messages, 'fatal')).toEqual(['user', 'plan', 'question']);
+  });
+
+  it('splits legacy replies at persisted heartbeat wake markers', () => {
+    // risk: heartbeat-driven answers in old chats disappear when no user message starts the run.
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Start watching.' },
+      { id: asMessageId('before-wake'), kind: 'sulla', createdAt: 200, text: 'I started watching.' },
+      { id: asMessageId('heartbeat'), kind: 'heartbeat', createdAt: 300, text: 'Wake' } as unknown as Message,
+      { id: asMessageId('after-wake'), kind: 'sulla', createdAt: 400, text: 'The scheduled check is complete.' },
+    ] satisfies Message[];
+
+    expect(projectedIds(messages, 'fatal')).toEqual(['user', 'before-wake', 'after-wake']);
+  });
+
+  it('does not mistake distinct provider stream ids for separate legacy runs', () => {
+    // risk: each tool-loop provider call has its own stream id, so splitting on it leaks narration.
+    const messages = [
+      { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Check this.' },
+      { id: asMessageId('tool-call-narration'), kind: 'sulla', createdAt: 200, text: 'I am checking the first file.', replyStreamId: 'provider-call-1' },
+      { id: asMessageId('final'), kind: 'sulla', createdAt: 300, text: 'The check is complete.', replyStreamId: 'provider-call-2' },
+    ] satisfies Message[];
+
+    expect(projectedIds(messages, 'fatal')).toEqual(['user', 'final']);
+  });
+
   it('keeps blocked outcomes, pending decisions, delivered files, and errors visible in Brief', () => {
     // risk: hiding a reply must not hide a blocker or an action the human needs to take.
     const messages = [
@@ -61,7 +108,7 @@ describe('Brief reply selection', () => {
     ]);
   });
 
-  it('hides live streams and stopped interim text until an error or terminal result arrives', () => {
+  it('hides live streams and interim text while another stream is active, but keeps errors visible', () => {
     // risk: partial or failed output flashes as if it were the final answer in Brief.
     const messages = [
       { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Run this.' },
@@ -75,7 +122,19 @@ describe('Brief reply selection', () => {
     expect(projectedIds(messages, 'info')).toEqual(messages.map(message => message.id));
   });
 
-  it('uses the last untagged reply in each legacy turn without blanking old chats', () => {
+  it('keeps narration hidden while live, then shows a stopped interim reply once its turn closes', () => {
+    // risk: a Stop without an error card must not leave Brief blank after the stream has ended.
+    const user = { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Run this.' } as const;
+    const stopped = { id: asMessageId('stopped'), kind: 'sulla', createdAt: 200,
+      text: 'Partial output before Stop.', replyDisposition: 'interim' } as const;
+    const live = { id: asMessageId('live'), kind: 'streaming', createdAt: 300, startedAt: 300, text: 'Still running…' } as const;
+
+    expect(projectedIds([user, stopped, live], 'fatal')).toEqual(['user']);
+    expect(projectedIds([user, stopped], 'fatal', true)).toEqual(['user']);
+    expect(projectedIds([user, stopped], 'fatal')).toEqual(['user', 'stopped']);
+  });
+
+  it('uses the last normal reply in each legacy turn without blanking old chats', () => {
     // risk: a new Brief filter makes historical conversations appear empty.
     const messages = [
       { id: asMessageId('user-one'), kind: 'user', createdAt: 100, text: 'First request.' },

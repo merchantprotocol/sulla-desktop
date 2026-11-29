@@ -10,6 +10,7 @@ import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingSt
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
 import { AgentNode } from '@pkg/agent/nodes/AgentNode';
 import { BaseNode } from '@pkg/agent/nodes/BaseNode';
+import { AgentContainerReplyDisposition } from '@pkg/agent/services/AgentContainerReplyDisposition';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
@@ -94,6 +95,19 @@ class TranscriptFixture {
     const reply = await node.callLLMStreaming(state, [], {}, {}, provider);
     this.lastStateMessages = state.messages;
     return { reply, state, node };
+  }
+
+  async replayProviderCalls(providers: readonly { getModel(): string; chatStream(messages: ChatMessage[], callbacks: any): Promise<any> }[]): Promise<any[]> {
+    const node = this.createNode(BaseNode.prototype, 'text');
+    const state = { metadata: { threadId: 'fixture-thread', wsChannel: 'fixture-agent' }, messages: [] } as any;
+    const replies: any[] = [];
+    for (const provider of providers) {
+      const reply = await node.callLLMStreaming(state, state.messages, {}, {}, provider);
+      if (reply) node.appendResponse(state, reply.content, reply.metadata.rawProviderContent);
+      replies.push(reply);
+    }
+    this.lastStateMessages = state.messages;
+    return replies;
   }
 
   async replayAgentProvider(
@@ -433,6 +447,97 @@ it('does not repeat Claude text when a stream resumes after tool activity and re
     .toEqual([claudeSegments[claudeSegments.length - 1].replyStreamId]);
 });
 
+// risk: data accuracy — native API tool loops must not label a tool-call narration segment as final.
+it('keeps native tool-call narration interim until a later provider call ends the turn', async() => {
+  const fixture = new TranscriptFixture();
+  const narration = 'I am inspecting the code before the tool call.';
+  const summary = 'The check is complete.';
+  const calls = await fixture.replayProviderCalls([{
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken(narration);
+      return { content: narration, metadata: { model: 'fixture-model', tool_calls: [{ id: 'read-1', name: 'Read', args: { path: 'fixture.ts' } }] } };
+    },
+  }, {
+    getModel: () => 'fixture-model',
+    async chatStream(messages, callbacks) {
+      expect(messages.some(message => message.role === 'assistant')).toBe(true);
+      callbacks.onToken(summary);
+      return { content: summary, metadata: { model: 'fixture-model' } };
+    },
+  }]);
+
+  const replies = fixture.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
+  expect(calls[0].metadata.tool_calls).toHaveLength(1);
+  expect(replies.map(message => [message.text, message.replyDisposition])).toEqual([
+    [narration, 'interim'], [summary, 'final'],
+  ]);
+  const standard = fixture.reporting.entries(fixture.chat.messages.value, 'info')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(standard).toEqual([narration, summary]);
+  expect(brief).toEqual([summary]);
+});
+
+// risk: a stale final sentinel must not turn a different narration segment into the turn-ending answer.
+it('does not promote another interim segment when a closure names a missing segment', () => {
+  const fixture = new TranscriptFixture();
+  fixture.emit({ content: 'Check this.', role: 'user', kind: 'user' });
+  fixture.emit({ content: 'First interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'same-stream', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 0, replyDisposition: 'interim' });
+  fixture.emit({ content: 'Second interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'same-stream', replySegment: 1 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 1, replyDisposition: 'interim' });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 9, replyDisposition: 'final' });
+  fixture.emit({ content: 'Still working.', role: 'assistant', kind: 'streaming', replyStreamId: 'current-stream' });
+
+  const replies = fixture.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
+  expect(replies.map(message => message.replyDisposition)).toEqual(['interim', 'interim']);
+  const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(brief).toEqual(['Check this.']);
+});
+
+// risk: container sub-agent tabs need the same final-only Brief result and stopped-output recovery as CLI agents.
+it('marks container closures interim and promotes only the last stream after successful exit', () => {
+  const success = new TranscriptFixture();
+  success.emit({ content: 'Delegated task.', role: 'user', kind: 'user' });
+  const successDisposition = new AgentContainerReplyDisposition((replyStreamId, replyDisposition) => {
+    success.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replyDisposition });
+  });
+  success.emit({ content: 'Container narration.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-1' });
+  successDisposition.closeStreamingSegment('container-1');
+  success.emit({ content: 'Container final answer.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-2' });
+  successDisposition.closeStreamingSegment('container-2');
+  successDisposition.finish(true);
+
+  const completed = success.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
+  expect(completed.map(message => message.replyDisposition)).toEqual(['interim', 'final']);
+  const successfulBrief = success.reporting.entries(success.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(successfulBrief).toEqual(['Delegated task.', 'Container final answer.']);
+
+  const stopped = new TranscriptFixture();
+  stopped.emit({ content: 'Delegated task.', role: 'user', kind: 'user' });
+  const stoppedDisposition = new AgentContainerReplyDisposition((replyStreamId, replyDisposition) => {
+    stopped.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replyDisposition });
+  });
+  stopped.emit({ content: 'Stopped container output.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-stopped' });
+  stoppedDisposition.closeStreamingSegment('container-stopped');
+  stoppedDisposition.finish(false);
+  const stoppedReply = stopped.chat.messages.value.find((message): message is Extract<Message, { kind: 'sulla' }> =>
+    message.kind === 'sulla' && message.text === 'Stopped container output.');
+  expect(stoppedReply?.replyDisposition).toBe('interim');
+  const stoppedBrief = stopped.reporting.entries(stopped.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(stoppedBrief).toEqual(['Delegated task.', 'Stopped container output.']);
+});
+
 // risk: data accuracy — long Claude text_delta Markdown before/after tool_use must survive the real stream dispatcher and remain complete in Standard/Detailed.
 it('keeps long Claude Markdown text_delta segments around tool_use in Standard and Detailed, with only the final segment in Brief', async() => {
   const fixture = new TranscriptFixture();
@@ -475,8 +580,8 @@ it('keeps long Claude Markdown text_delta segments around tool_use in Standard a
     .toEqual(['interim', 'final']);
 });
 
-// risk: data accuracy — text left open by Stop/abort must not be presented as the final answer in Brief.
-it('keeps a stopped reply segment visible in Standard and Detailed but out of Brief', async() => {
+// risk: data accuracy — a stopped graph must not leave Brief blank; interim output is fallback only after closure.
+it('shows a stopped interim reply in Brief only after the graph closes', async() => {
   const fixture = new TranscriptFixture();
   const partial = 'Half of an answer before the user pressed Stop';
   const abort = Object.assign(new Error('Chat operation aborted'), { name: 'AbortError' });
@@ -488,13 +593,14 @@ it('keeps a stopped reply segment visible in Standard and Detailed but out of Br
     },
   })).rejects.toBe(abort);
 
+  fixture.context.graphRunning.value = false;
   fixture.expectVisibleReplies([partial]);
   const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
   expect(segments.every(message => (message as any)._completed)).toBe(true);
   expect(segments.map(message => message.replyDisposition)).toEqual(['interim']);
   const briefReplies = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla');
-  expect(briefReplies).toEqual([]);
+  expect(briefReplies.map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual([partial]);
 });
 
 // risk: data accuracy — native Claude thinking longer than the per-record bound must remain complete in Detailed.

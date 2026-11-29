@@ -54,7 +54,7 @@ class ReportingFixture {
   }
 
   entries(level: ReportingLevel) {
-    return this.reporting.entries(this.chat.messages.value, level);
+    return this.reporting.entries(this.chat.messages.value, level, undefined, [], level, this.ctx.graphRunning.value);
   }
 
   mount(level: ReportingLevel) {
@@ -246,8 +246,8 @@ it('ignores an old page if the active thread changes while loading', async() => 
 });
 
 
-// risk: adjacent but unrelated replies can disappear if attribution relies
-// on message proximity alone, or the first follow-up can duplicate on replay.
+// risk: decision-driven legacy runs have no intervening user message; preserve the last normal
+// reply on both sides of the persisted decision trigger without duplicating the follow-up on reload.
 it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and after a dated reload', (answer) => {
   const clock = vi.spyOn(Date, 'now');
   onTestFinished(() => clock.mockRestore());
@@ -273,7 +273,7 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
 
   const texts = (fx: ReportingFixture, level: ReportingLevel) => fx.entries(level).flatMap(row =>
     row.kind === 'card' && (row.message.kind === 'sulla' || row.message.kind === 'streaming') ? [row.message.text] : []);
-  const brief = ['Later ordinary reply'];
+  const brief = ['Earlier unrelated reply, updated', 'Later ordinary reply'];
   expect(texts(live, 'fatal')).toEqual(brief);
   expect(texts(live, 'info')).toEqual(['Earlier unrelated reply, updated', 'Decision follow-up', 'Separate neighboring reply', 'Later ordinary reply']);
   expect(live.entries('fatal').find(row => row.id === question.id)).toMatchObject({
