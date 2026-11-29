@@ -25,6 +25,7 @@ import type {
   UserQuestionOption,
   UserQuestionResolution,
 } from '@pkg/agent/services/ApprovalService';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 import { getWebSocketClientService } from '@pkg/agent/services/WebSocketClientService';
 
 export const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -155,7 +156,7 @@ export function formatQuestionResolution(
   timeoutMs:  number,
 ): string {
   if (resolution.status === 'timed_out') {
-    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. No selection was made — proceed with your best judgment or ask again.`;
+    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains in For You. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
   }
 
   if (!resolution.answers.length) {
@@ -169,4 +170,25 @@ export function formatQuestionResolution(
   });
 
   return ['User answered:', ...lines].join('\n');
+}
+
+/** A question receipt contains no inferred choice and never asks the model to keep a tool connection open. */
+export function formatQuestionReceipt(id: string, answerSaved = false, parked = false, parentMayAnswer = false): string {
+  const state = answerSaved
+    ? `The answer is already saved and queued (request ${ id }).`
+    : `The question is saved in For You (request ${ id }); it remains open until answered or dismissed.`;
+  const answerer = answerSaved
+    ? 'The answer identifies who answered.'
+    : parentMayAnswer
+      ? 'The agent that launched you may answer or pass plain questions; the human can answer anytime. Replies identify who answered.'
+      : 'Only the human may answer; the reply identifies who answered.';
+  const destination = parked ? 'It arrives in the job mailbox.' : 'It arrives in this conversation.';
+  return `${ state } ${ answerer } ${ destination } End this turn and wait; don’t re-ask, infer consent, or do dependent work.`;
+}
+
+/** Prevents receipts from implying a launch parent exists for top-level agents. */
+export class QuestionReceiptPolicy {
+  parentMayAnswer(record: Pick<DecisionRecord, 'route'>): boolean {
+    return record.route?.chain.some(entry => entry.kind === 'agent') ?? false;
+  }
 }

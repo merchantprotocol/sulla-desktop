@@ -3,18 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { randomUUID } from 'node:crypto';
 import path from 'node:path'; // used by enrichPrompt for active_projects_file
+import { performance } from 'node:perf_hooks';
 
 import { prepareProviderMessages } from './contextBudget';
 import { ChatController, type ChatMode } from '../controllers/ChatController';
 import { ToolExecutor } from '../controllers/ToolExecutor';
-import { extensionHooks } from '../extensions/HookRegistry';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { SystemPromptSectionModel } from '../database/models/SystemPromptSectionModel';
 import { getServiceByProvider } from '../languagemodels';
+import { ReplyStreamThrottle } from './ReplyStreamThrottle';
 import { BaseLanguageModel, ChatMessage, NormalizedResponse, FinishReason, isCliManagedLoop, type StreamCallbacks } from '../languagemodels/BaseLanguageModel';
-import { issueProviderExecutionContext } from '../languagemodels/providerBroker';
+import { extensionHooks } from '../extensions/HookRegistry';
 import { ModelRecoveryPolicy } from '../languagemodels/ModelRecoveryPolicy';
+import { issueProviderExecutionContext } from '../languagemodels/providerBroker';
 import { classifyLLMFailure, redactLLMFailureMessage } from '../languagemodels/providerRecovery';
 import { modelRouter, type ModelCandidate } from '../languagemodels/modelRouter';
 import { findVaultFailure, ProviderFailure, VaultUnreachable } from '../languagemodels/failures';
@@ -23,29 +26,43 @@ import { VaultUnreachableRecovery } from '../languagemodels/vaultGate';
 import { SystemPromptBuilder, type PromptBuildContext, type DbPromptSection, type AgentConfig, type AnthropicSystemBlock } from '../prompts/SystemPromptBuilder';
 import { INTEGRATIONS_INSTRUCTIONS_BLOCK } from '../prompts/environment';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
-import { throwIfAborted } from '../services/AbortService';
+import { isAbortSignal, throwIfAborted } from '../services/AbortService';
 import { agentDefinitionService } from '../services/AgentDefinitionService';
+import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
+import { agentExecutionReadiness } from '../services/AgentExecutionReadiness';
+import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
+import { TurnToolActivity } from '../services/TurnToolActivity';
+import { ProviderToolTranscript, ProviderToolTranscriptSink } from './ProviderToolTranscript';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
+import { workerModelRouting } from '../services/WorkerModelRouting';
 import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
+import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
-import { isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
+import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 
+import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+
 import type { BaseThreadState, NodeResult } from './Graph';
+import type { ModelDecision } from '../languagemodels/modelPrecedence';
+import { SafeToolLabel, type TurnTiming } from '../services/TurnTiming';
 import type { StreamContext } from '../controllers/Extractor';
 import { turnAgentDefinitionMemo } from './turnAgentDefinitionMemo';
 import { turnProviderResolver } from './TurnProviderResolver';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { turnProviderMemo } from './turnProviderMemo';
 import { templateSnapshotCache } from './TemplateSnapshotCache';
+import { LoopProviderResolution } from './LoopProviderResolution';
 import type { WebSocketMessageHandler } from '../services/WebSocketClientService';
 import type { ToolResult, ThreadState } from '../types';
 import '../prompts/sections/index'; // Register all sections on import
 import Logging from '@pkg/utils/logging';
+import { TurnHopTiming } from '../utils/turnHopTiming';
+import { MEMORY_CHAR_BUDGET, MemoryBudgetLog, measureInjectedMemoryBlocks } from '../memory/MemoryBudget';
 
 // ============================================================================
 // DEFAULT SETTINGS
@@ -92,6 +109,8 @@ export interface NodeRunContext {
   hadToolCalls:    boolean;
   hadUserMessages: boolean;
   policy:          Required<NodeRunPolicy>;
+  /** Per-turn runtime sink; never serialized with graph state. */
+  turnTiming?:     TurnTiming;
 }
 
 export interface LLMResponse {
@@ -284,21 +303,6 @@ export async function getTemplateVariables(threadId = 'unknown'): Promise<Record
     }
   } catch { /* registry not available */ }
 
-  // Compact, DB-backed Files placement guide. Failure is non-fatal while Files is locked.
-  let folderMap = '';
-  const folderMapStarted = Date.now();
-  try {
-    folderMap = await templateSnapshotCache.get('filesFolderMap', async () => {
-    const { filesContainerJson } = await import('../files/containerClient');
-    const folders=await filesContainerJson<Array<{collectionName:string;path:string;description:string;namingHint?:string;needsDescription?:boolean}>>('/v1/folders/map?limit=38',{});
-    if (folders.length) return `## Folder map
-Check \`files_where\` before saving. Prefer described folders; if none fits, create a sensible folder with a description.
-${folders.map(folder=>`- ${folder.collectionName}${folder.path?`/${folder.path}`:''}: ${folder.description}${folder.namingHint?` (names: ${folder.namingHint})`:''}${folder.needsDescription?' [needs description]':''}`).join('\n')}`;
-    return '';
-    });
-    timing.filesFolderMap = Date.now() - folderMapStarted;
-  } catch { /* Files may be locked during bootstrap */ }
-
   // Installed extensions
   let installedExtensions = '';
   const extensionsStarted = Date.now();
@@ -322,7 +326,7 @@ ${folders.map(folder=>`- ${folder.collectionName}${folder.path?`/${folder.path}`
   } catch { /* extension service not available */ }
   timing.extensions = Date.now() - extensionsStarted;
 
-  perf.log(`[PreModelSubTiming] threadId=${ threadId } getTemplateVariables settings=${ timing.settings || 0 }ms skills=${ timing.skills || 0 }ms filesFolderMap=${ timing.filesFolderMap || 0 }ms extensions=${ timing.extensions || 0 }ms extensionsInitialize=${ timing.extensionsInitialize || 0 }ms total=${ Date.now() - startedAt }ms`);
+  perf.log(`[PreModelSubTiming] threadId=${ threadId } getTemplateVariables settings=${ timing.settings || 0 }ms skills=${ timing.skills || 0 }ms extensions=${ timing.extensions || 0 }ms extensionsInitialize=${ timing.extensionsInitialize || 0 }ms total=${ Date.now() - startedAt }ms`);
 
   return {
     '{{formattedTime}}':        formattedTime,
@@ -341,7 +345,6 @@ ${folders.map(folder=>`- ${folder.collectionName}${folder.path?`/${folder.path}`
     '{{skills_index}}':         skillsIndex,
     '{{tool_categories}}':      categoriesText,
     '{{installed_extensions}}':  installedExtensions,
-    '{{folder_map}}':             folderMap,
   };
   } catch (err) {
     perf.log(`[PreModelSubTiming] threadId=${ threadId } getTemplateVariables total=${ Date.now() - startedAt }ms failed=true`);
@@ -356,23 +359,6 @@ function applyTemplateVars(text: string, vars: Record<string, string>): string {
     result = result.replaceAll(key, value);
   }
   return result;
-}
-
-/** Maximum chars per bootstrap/agent .md file before truncation */
-const BOOTSTRAP_MAX_CHARS_PER_FILE = 20_000;
-/** Maximum total chars for all bootstrap/agent .md files combined */
-const BOOTSTRAP_TOTAL_MAX_CHARS = 150_000;
-
-/**
- * Truncate a file's content if it exceeds the per-file limit.
- * Keeps first 40% and last 40% with a truncation marker.
- */
-function truncateBootstrapContent(content: string, maxChars: number = BOOTSTRAP_MAX_CHARS_PER_FILE): string {
-  if (content.length <= maxChars) return content;
-  const headSize = Math.floor(maxChars * 0.4);
-  const tailSize = Math.floor(maxChars * 0.4);
-  const truncated = content.length - headSize - tailSize;
-  return `${ content.slice(0, headSize) }\n\n[... ${ truncated } chars truncated ...]\n\n${ content.slice(-tailSize) }`;
 }
 
 /**
@@ -450,21 +436,16 @@ export async function loadAgentPromptData(agentId: string, templateVarsPromise?:
 
     const sectionOverrides = new Map<string, string>();
     const genericSections: string[] = [];
-    let totalChars = 0;
+
+    // Same rule as GraphRegistry.loadAgentConfig: with no usable .md prompt file, the definition's
+    // own prompt_content is the agent prompt (processed like a prompt file below).
+    if (!mdFiles.some(([, content]) => String(content).trim()) && definition.prompt_content) {
+      mdFiles.push(['prompt_content', definition.prompt_content]);
+    }
 
     for (const [fileName, rawContent] of mdFiles) {
-      let content = String(rawContent).trim();
+      const content = String(rawContent).trim();
       if (!content) continue;
-
-      // Truncate if exceeds per-file limit
-      content = truncateBootstrapContent(content);
-
-      // Check total budget
-      if (totalChars + content.length > BOOTSTRAP_TOTAL_MAX_CHARS) {
-        console.warn(`[BaseNode] Bootstrap total budget exceeded for ${ agentId }, skipping ${ fileName }`);
-        break;
-      }
-      totalChars += content.length;
 
       // Check if this file name matches a registered section ID
       const sectionId = fileName.replace(/\.md$/, '');
@@ -536,16 +517,110 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   protected parallelToolCalls = false;
   private routingCandidates: ModelCandidate[] = [];
 
-  constructor(id: string, name: string) {
+  constructor(
+    id: string,
+    name: string,
+    private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
+  ) {
     this.id = id;
     this.name = name;
   }
 
   /** Resolve the provider that owns this graph turn. */
   protected async resolveLoopProvider(state: BaseThreadState): Promise<BaseLanguageModel> {
-    const resolved = await turnProviderResolver.resolve(state);
-    this.routingCandidates = resolved.candidates;
-    return resolved.provider;
+    const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
+    const runAbort = state.metadata?.options?.abort as any;
+    const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
+    return this.loopProviderResolution.run(async({ stage, signal }) => {
+      if (workerRoute) {
+        this.routingCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
+        const selected = this.routingCandidates[0];
+        await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
+        const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
+        await stage('modelDecision.persist', () => this.persistModelDecision(state, service));
+        return service;
+      }
+      const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state));
+      this.routingCandidates = resolved.candidates;
+      await stage('modelDecision.persist', () => this.persistModelDecision(state, resolved.provider));
+      if ((state.metadata as any).delegatedJobId) {
+        const service = resolved.provider;
+        const provider = service.getProviderId?.();
+        const model = service.getModel();
+        const effort = service.getEffort?.();
+        const selected = resolved.candidates[0] ?? (provider && model ? { provider, model, ...(effort ? { effort } : {}) } : undefined);
+        if (selected) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, selected));
+      }
+      return resolved.provider;
+    }, runSignal);
+  }
+
+  private recordModelStatus(state: BaseThreadState, service: BaseLanguageModel): void {
+    const meta = state.metadata as any;
+    const mapping = meta.modelDecision?.step === 'override' ? 'Override' : (meta.workerModelRoute && !meta.workerModelChatOverride ? 'Worker mapping' : undefined);
+    const modelStatus = { ...(mapping ? { mapping } : {}), model: service.getModel(), provider: service.getProviderName(), effort: service.getEffort?.() ?? null, source: 'resolved' as const };
+    (state.metadata as any).resolvedModel = modelStatus.model;
+    (state.metadata as any).resolvedProvider = modelStatus.provider;
+    (state.metadata as any).resolvedModelStatus = modelStatus;
+    AgentModelStatusRegistry.record(state.metadata.threadId, modelStatus);
+  }
+
+  private async persistModelDecision(state: BaseThreadState, service: BaseLanguageModel, reason?: string): Promise<void> {
+    try {
+      const meta = state.metadata as any;
+      const reference = meta.modelDecisionTask;
+      if (!reference?.jobId || !Number.isInteger(reference.taskIndex)) return;
+      const current: ModelDecision = meta.modelDecision ?? { requested: null, ran: null, step: 'category' };
+      const ran = { provider: service.getProviderName(), model: service.getModel() };
+      const sameRan = current.ran?.provider === ran.provider && current.ran?.model === ran.model;
+      const reasons = current.reason ? current.reason.split('; ') : [];
+      if (reason && !reasons.includes(reason)) reasons.push(reason);
+      const nextReason = reasons.join('; ');
+      if (sameRan && nextReason === (current.reason ?? '')) return;
+      const decision: ModelDecision = {
+        ...current,
+        ran,
+        ...(nextReason ? { reason: nextReason } : {}),
+      };
+      // Keep the live thread truthful even when durable bookkeeping is unavailable.
+      meta.modelDecision = decision;
+      try {
+        // Lazy: a top-level import creates a BaseNode <-> AgentJobServiceProvider cycle.
+        const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
+        const persisted = await agentJobProvider.states.mutateJob(reference.jobId, job => {
+          const task = job.tasks[reference.taskIndex];
+          if (!['running', 'parked'].includes(job.status) || !task || !['queued', 'running', 'parked'].includes(task.status) ||
+              (reference.threadId && task.threadId !== reference.threadId) || (task.generation ?? 1) !== (reference.generation ?? 1)) {
+            throw new Error('Worker execution ownership changed; refusing to record a stale model decision.');
+          }
+          return { ...job, tasks: job.tasks.map((item, index) => index === reference.taskIndex ? { ...item, modelDecision: decision } : item) };
+        }, undefined, false);
+        if (!persisted) throw new Error('Agent job is unavailable; model-decision bookkeeping was skipped.');
+      } catch (error) {
+        console.warn(`[ModelPrecedence] Could not persist model decision for job=${ reference.jobId }; continuing model execution.`, error);
+      }
+      const requested = decision.requested ? `${ decision.requested.provider }/${ decision.requested.model }` : 'none';
+      console.info(`[ModelPrecedence] job=${ reference.jobId } requested=${ requested } ran=${ ran.provider }/${ ran.model } step=${ decision.step}`);
+    } catch (error) {
+      console.warn('[ModelPrecedence] Failed to record the resolved model; continuing model execution.', error);
+    }
+  }
+
+  protected recordedReplyAttribution(state: BaseThreadState, model?: string): { agent?: string; model?: string } {
+    const { metadata } = state;
+    const agentId = metadata.agentId;
+    const agent = 'agent' in metadata ? metadata.agent : undefined;
+    const name = agent && typeof agent === 'object' && 'name' in agent && typeof agent.name === 'string'
+      ? agent.name.trim()
+      : undefined;
+    const concrete = model?.trim();
+    return {
+      agent: agentId ? name || agentId : undefined,
+      // Transport names, route tiers and CLI aliases do not identify a concrete model.
+      model: concrete && !/^(auto|default|codex|claude-code|fast|balanced|powerful|opus|sonnet|haiku)$/i.test(concrete)
+        ? concrete : undefined,
+    };
   }
 
   /** Lazy-init ToolExecutor. Passes a context that bridges back to this node. */
@@ -558,7 +633,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         get currentNodeRunContext() { return null }, // overridden below
         wsChatMessage:         (state, content, role, kind) => this.wsChatMessage(state, content, role, kind),
         bumpStateVersion:      (state) => this.bumpStateVersion(state),
-      });
+      }, this.agentAwarenessPolicy);
       // Wire live currentNodeRunContext via property descriptor
       Object.defineProperty(this._toolExecutor['ctx'], 'currentNodeRunContext', {
         get:          () => this.currentNodeRunContext,
@@ -610,12 +685,17 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const agentId = resolveAgentIdentity(state.metadata);
     const agentMeta = (state.metadata as any).agent as AgentConfig | undefined;
     const timing: Record<string, number> = {};
+    const wallTiming: Record<string, number> = {};
     const measured = async <T>(key: string, work: Promise<T>): Promise<T> => {
-      const started = Date.now();
-      try { return await work; } finally { timing[key] = Date.now() - started; }
+      const monotonicStarted = performance.now();
+      const wallStarted = Date.now();
+      try { return await work; } finally {
+        timing[key] = performance.now() - monotonicStarted;
+        wallTiming[key] = Date.now() - wallStarted;
+      }
     };
     const templateVarsPromise = measured('templateVars', getTemplateVariables(String(state.metadata.threadId || 'unknown')));
-    const definitionPromise = agentId ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId)) : undefined;
+    const definitionPromise = agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId)) : undefined;
 
     // These independent reads dominate prompt setup on cold turns. Start them
     // together; their results are still applied in the original order below.
@@ -631,6 +711,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return [];
       })),
     ]);
+    (state.metadata as any).agentAwareness = this.agentAwarenessPolicy.canSeeOtherAgents(await definitionPromise);
     templateVars['{{agent_name}}'] = agentMeta?.name || agentId || templateVars['{{botName}}'];
     templateVars['{{agent_id}}'] = agentId;
     templateVars['{{agent_dir}}'] = '';
@@ -649,6 +730,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         if (agentData.genericPrompt) {
           agentConfig = { ...agentConfig, prompt: agentData.genericPrompt };
         }
+    }
+
+    // This labels existing handoffs. The agent keeps its own prompt, tools, and decisions.
+    const workflowGuidance = agentId === 'account-manager' && !state.metadata.isSubAgent
+      ? 'For feature handoffs, set workflowStep on agents/spawn_agent: mockup for UI design, build for the coding lead, and acceptance for UI acceptance. Omit it for other assignments.'
+      : state.metadata.productOwnerWorkflowStep === 'build'
+        ? 'For this build, set workflowStep to implementation on coding handoffs and review on independent code review. For review, pass the exact implementation result as followUpOf. Omit the field for other assignments.'
+        : '';
+    if (workflowGuidance) {
+      agentConfig = { ...agentConfig, prompt: [agentConfig?.prompt, workflowGuidance].filter(Boolean).join('\n\n') };
     }
 
     // Refresh template variables from the effective loaded config. The graph
@@ -735,7 +826,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       trustLevel,
       isSubAgent:           !!(state.metadata as any).isSubAgent,
       isHeartbeat:          options.isHeartbeat || false,
-      wsChannel:            String(state.metadata.wsChannel || 'sulla-desktop'),
+      wsChannel:            String(state.metadata.wsChannel || 'sulla-desktop'), agentAwareness: (state.metadata as any).agentAwareness,
       toolMode,
       templateVars,
       agentSectionOverrides,
@@ -746,17 +837,18 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     // Build the prompt using the section-based builder
     const built = await measured('SystemPromptBuilder.build', SystemPromptBuilder.build(buildCtx));
-    perf.log(`[PreModelSubTiming] threadId=${ String(state.metadata.threadId || 'unknown') } enrichPrompt ${ Object.entries(timing).map(([key, ms]) => `${ key }=${ ms }ms`).join(' ') }`);
+    perf.log(`[PreModelSubTiming] threadId=${ String(state.metadata.threadId || 'unknown') } enrichPrompt ${ Object.entries(timing).flatMap(([key, ms]) => [
+      `${ key }=${ Math.round(ms) }ms`,
+      `${ key }Wall=${ Math.round(wallTiming[key] ?? ms) }ms`,
+    ]).join(' ') }`);
     (state.metadata as any).__promptSectionTimings = built.sectionTimings || [];
 
-    // Subconscious/dream-consolidated identity is context, not policy. Keep it
-    // out of the system prompt and hand it to the shared assistant-message
-    // injector used by both AgentNode and HeartbeatNode.
+    // The human's Personality notes are contextual, not system instructions.
+    // Keep the historical assistant-role wrapper while observational memory is removed.
     const routedAssistantSections = new Map(
       built.assistantContextSections.map(section => [section.id, section.content.trim()]),
     );
     (state.metadata as any).humanIdentityContext = routedAssistantSections.get('user') || '';
-    (state.metadata as any).observationalMemoryContext = routedAssistantSections.get('observational_memory') || '';
 
     // Store Anthropic cache blocks on state metadata for AnthropicService pickup
     if (built.anthropicSystem) {
@@ -789,7 +881,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   ): Promise<void> {
     try {
       const { buildTurnContext, stripTurnContext, hasTurnContext } = await import('../prompts/turnContext');
-
+      state.messages = this.agentAwarenessPolicy.filterHistoricalMessages(state.messages, { agent_awareness: (state.metadata as any).agentAwareness });
       // Find the latest user message
       let userIdx = -1;
       for (let i = state.messages.length - 1; i >= 0; i--) {
@@ -799,7 +891,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
       }
       if (userIdx === -1) return;
-
       const msg = state.messages[userIdx];
       const isFinalMessage = userIdx === state.messages.length - 1;
 
@@ -814,13 +905,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (existingBlock && !isFinalMessage) return;
 
       const block = await buildTurnContext({
-        agentId:     String(state.metadata.wsChannel || 'sulla-desktop'),
-        wsChannel:   String(state.metadata.wsChannel || 'sulla-desktop'),
         chatMode:    options.chatMode || 'text',
-        isHeartbeat: options.isHeartbeat || false,
+        isHeartbeat: options.isHeartbeat || false, agentAwareness: { agent_awareness: (state.metadata as any).agentAwareness },
       });
       if (!block) return;
-
       if (typeof msg.content === 'string') {
         const base = stripTurnContext(msg.content);
         msg.content = base ? `${ base }\n\n${ block }` : block;
@@ -844,8 +932,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
   /**
    * Remove previously injected subconscious context blocks
-   * (<human_identity_context>, <observational_memory>, <observation_context>, <user_observations>,
-   * <subagent_directory>, <routine_digest>, <lane_health>) from all
+   * (<subagent_directory>, <routine_digest>, <lane_health>) from all
    * assistant messages, so the per-turn merge below replaces rather than
    * accumulates. Two accumulation paths existed without this:
    * - the merge runs on every graph iteration of a tool-call loop, re-
@@ -855,8 +942,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * Also drops first-turn synthetic carrier messages once emptied.
    */
   protected stripInjectedContextBlocks(state: BaseThreadState): void {
-    const BLOCK_RE = /\n*<(human_identity_context|observational_memory|observation_context|user_observations|self_observations|business_observations|world_observations|environment_observations|projects_observations|skills_observations|installed_skills|support_context|team_directory|subagent_directory|routine_digest|lane_health)>[\s\S]*?<\/\1>/g;
-    const MARKER_RE = /<(?:human_identity_context|observational_memory|observation_context|user_observations|self_observations|business_observations|world_observations|environment_observations|projects_observations|skills_observations|installed_skills|support_context|team_directory|subagent_directory|routine_digest|lane_health)>/;
+    const BLOCK_RE = /\n*<(installed_skills|support_context|team_directory|subagent_directory|routine_digest|lane_health)>[\s\S]*?<\/\1>/g;
+    const MARKER_RE = /<(?:installed_skills|support_context|team_directory|subagent_directory|routine_digest|lane_health)>/;
 
     for (const msg of state.messages) {
       if (msg.role !== 'assistant') continue;
@@ -893,17 +980,43 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     this.stripInjectedContextBlocks(state);
 
     const metadata = state.metadata as any;
+    let brain = typeof metadata.brainMemoryContext === 'string' ? metadata.brainMemoryContext : '';
+    let latestUserIndex = -1;
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      if (state.messages[i]?.role === 'user') { latestUserIndex = i; break; }
+    }
+    const turnMarker = String(metadata.turnId || metadata.requestId || `${ latestUserIndex }:${ state.messages.length }`);
+    const measured = measureInjectedMemoryBlocks(brain);
+    if (measured > MEMORY_CHAR_BUDGET) {
+      if (metadata.memoryBudgetGuardTurnMarker !== turnMarker) {
+        console.warn(`[MemoryBudgetGuard] thread=${ metadata.threadId || 'unknown' } brain=${ brain.trim().length } total=${ measured } cap=${ MEMORY_CHAR_BUDGET }; dropping whole brain block`);
+        metadata.memoryBudgetGuardTurnMarker = turnMarker;
+      }
+      brain = '';
+      metadata.brainMemoryContext = '';
+      const priorStats = metadata.brainMemoryStats || {};
+      metadata.brainMemoryStats = {
+        ...priorStats,
+        sections: Object.fromEntries(Object.keys(priorStats.sections || {}).map((section) => [section, 0])),
+        brainCharacters: 0,
+        measuredCharacters: measureInjectedMemoryBlocks(''),
+      };
+    }
+
+    if (metadata.memoryBudgetLogTurnMarker !== turnMarker) {
+      new MemoryBudgetLog((line) => console.log(line)).write({
+        threadId: String(metadata.threadId || 'unknown'),
+        brain,
+        stats: metadata.brainMemoryStats,
+        teamDirectory: String(metadata.teamDirectoryContext || ''),
+        installedSkills: String(metadata.skillRecallContext || ''),
+        subagentDirectory: String(metadata.subagentDirectoryContext || ''),
+      });
+      metadata.memoryBudgetLogTurnMarker = turnMarker;
+    }
+
     const fields: [string, string][] = [
       ['human_identity_context', 'humanIdentityContext'],
-      ['observational_memory', 'observationalMemoryContext'],
-      ['observation_context', 'observationContext'],
-      ['user_observations', 'userObservationContext'],
-      ['self_observations', 'selfObservationContext'],
-      ['business_observations', 'businessObservationContext'],
-      ['world_observations', 'worldObservationContext'],
-      ['environment_observations', 'environmentObservationContext'],
-      ['projects_observations', 'projectsObservationContext'],
-      ['skills_observations', 'skillsObservationContext'],
       ['installed_skills', 'skillRecallContext'],
       // Remote support restrictions are control context, not historical recall.
       ['support_context', 'supportContext'],
@@ -911,7 +1024,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       ['subagent_directory', 'subagentDirectoryContext'],
       ['brain_memory', 'brainMemoryContext'],
     ];
-    const blocks = fields.flatMap(([tag, key]) => {
+    const blocks = this.agentAwarenessPolicy.filterContextFields(fields, { agent_awareness: metadata.agentAwareness }, metadata.supportSessionId).flatMap(([tag, key]) => {
       const value = metadata[key];
       return typeof value === 'string' && value.trim()
         ? [`<${ tag }>\n${ value.trim() }\n</${ tag }>`]
@@ -961,10 +1074,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     return reply.content;
   }
 
-  /**
-   * Check if the current agent opts into observation injection.
-   * Planning pipeline agents (observer, thinker, etc.) opt out via config.yaml.
-   */
+  /** Check whether the current agent uses subconscious memory and recall. */
   protected async shouldInjectObservationsForAgent(state: BaseThreadState): Promise<boolean> {
     const started = Date.now();
     const agentId = resolveAgentIdentity(state.metadata);
@@ -982,6 +1092,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     return true;
   }
 
+  private staleStallReply(state: BaseThreadState): NormalizedResponse {
+    state.metadata.cycleComplete = true;
+
+    return { content: '', metadata: { tokens_used: 0, time_spent: 0, finish_reason: FinishReason.Stop, reusedAssistantMessage: true } };
+  }
+
   /**
      * Unified chat: takes state + new system prompt + user message.
      * - Replaces last system prompt (or appends new one)
@@ -997,27 +1113,40 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     systemPrompt: string,
     options: LLMCallOptions = {},
   ): Promise<NormalizedResponse | null> {
+    TurnHopTiming.mark(state, 'BaseNode.normalizedChat.start');
+    if (DeferredStallInput.isStaleOnly(state)
+      && !state.messages.some(message => DeferredStallInput.read(message))
+      && !DeferredStallInput.actionableMessages(state).length) return this.staleStallReply(state);
+    if (agentExecutionReadiness.active) {
+      await AgentReadinessStatus.wait(agentExecutionReadiness.wait.bind(agentExecutionReadiness), state.metadata?.options?.abort?.signal,
+        (content, status) => this.wsChatMessage(state, content, 'assistant', 'progress', { ...status }));
+    }
     // Agent-definition override first: an agent whose config.yaml declares
     // model/provider gets its own service instance regardless of role slot.
     // Otherwise route by graph-stamped model slot: work-executing sub-agents
     // (workflow nodes, spawned workers) stamp
     // modelSlot='primary' so autonomous work runs on the primary chain on
-    // every install; only subconscious observers (observation writer/recall,
-    // summarizer) keep the fast subconscious chat peer.
+    // every install; only subconscious memory recall and summarization keep
+    // the fast subconscious chat peer.
+    TurnHopTiming.mark(state, 'resolveLoopProvider.start');
     this.llm = await this.resolveLoopProvider(state);
-    (state.metadata as any).resolvedModel = this.llm.getModel();
-    (state.metadata as any).resolvedProvider = this.llm.getProviderName();
+    TurnHopTiming.mark(state, 'resolveLoopProvider.end');
+    this.recordModelStatus(state, this.llm);
 
+    TurnHopTiming.mark(state, 'createNodeRunContext.start');
     const nodeRunContext = this.createNodeRunContext(state, {
       systemPrompt,
       policy: options.nodeRunPolicy,
     });
+    TurnHopTiming.mark(state, 'createNodeRunContext.end');
 
     const callToolAccessPolicy = this.buildToolAccessPolicyForCall(options);
     let messages = [...nodeRunContext.messages];
     const lastUserMessage = [...messages].reverse().find(message => message.role === 'user');
-    if (lastUserMessage) await extensionHooks.runAction('on_user_message', { message: lastUserMessage, threadId: state.metadata.threadId });
+    if (lastUserMessage) { TurnHopTiming.mark(state, 'on_user_message.start'); await extensionHooks.runAction('on_user_message', { message: lastUserMessage, threadId: state.metadata.threadId }); TurnHopTiming.mark(state, 'on_user_message.end'); }
+    TurnHopTiming.mark(state, 'before_model_call.start');
     const beforeModel = await extensionHooks.runFilter('before_model_call', { messages, systemPrompt, model: this.llm.getModel() });
+    TurnHopTiming.mark(state, 'before_model_call.end');
     if (beforeModel.denied) {
       const content = `I couldn't send this request to the model because an installed extension blocked it: ${ beforeModel.reason || 'no reason was provided' }`;
       return { content, metadata: { tokens_used: 0, time_spent: 0, finish_reason: FinishReason.Stop, rawProviderContent: content } };
@@ -1055,20 +1184,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       };
     }
 
-    // Steers already in this prompt snapshot are delivered by this call. Any
-    // that arrive after it stay pending for the live CLI turn or the next
-    // iteration (see utils/steerChannel).
-    const promptMeta = new Set(messages.map(m => (m as any).metadata).filter(Boolean));
-    for (const steer of pendingSteers(state)) {
-      if (promptMeta.has((steer as any).metadata)) markSteerDelivered(steer);
-    }
-
     // Curate the exact provider input after the system prompt/context is in
     // place. This compacts stale tool payloads before pair-safe eviction.
     if (isCliManagedLoop(this.llm)) {
       (state.metadata as any).contextBudget = { skipped: true, reason: 'cli-managed-loop' };
     } else {
-      const budget = prepareProviderMessages(messages, this.llm.getContextWindow());
+      const hasDeferredStall = messages.some(message => DeferredStallInput.read(message));
+      const current = new Set(DeferredStallInput.actionableMessages(state, messages).map(message => message.metadata));
+      const budget = prepareProviderMessages(messages, this.llm.getContextWindow(), hasDeferredStall
+        ? message => !!DeferredStallInput.read(message) || current.has(message.metadata)
+        : undefined);
       messages.splice(0, messages.length, ...budget.messages);
       (state.metadata as any).contextBudget = {
         inputBudgetTokens: budget.inputBudgetTokens,
@@ -1103,7 +1228,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // opts back into full schema resolution (explicit config > default).
         const agentToolAllowlist = (state.metadata as any).agent?.tools;
         const hasAgentToolAllowlist = Array.isArray(agentToolAllowlist) && agentToolAllowlist.length > 0;
+        TurnHopTiming.mark(state, 'SullaSettingsModel.toolMode.start');
         const toolMode = await SullaSettingsModel.get('toolMode', 'slim');
+        TurnHopTiming.mark(state, 'SullaSettingsModel.toolMode.end');
 
         llmTools = (state as any).llmTools;
         if (!llmTools && hasAgentToolAllowlist) {
@@ -1132,7 +1259,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           llmTools = await toolRegistry.getLLMToolsFor(await toolRegistry.getToolsByCategory('meta'));
         }
 
+        TurnHopTiming.mark(state, 'filterLLMToolsByAccessPolicy.start');
         const filtered = await this.filterLLMToolsByAccessPolicy(llmTools, options);
+        TurnHopTiming.mark(state, 'filterLLMToolsByAccessPolicy.end');
         llmTools = filtered.tools;
 
         // Apply agent tool allowlist from agent config
@@ -1179,13 +1308,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // to ask the user a structured question. Deduped against whatever's
         // already present (e.g. when an allowlist already includes it).
         if (!llmTools.some((t: any) => t?.function?.name === 'ask_user_question')) {
+          TurnHopTiming.mark(state, 'toolRegistry.ask_user_question.start');
           const askDef = await toolRegistry.convertToolToLLM('ask_user_question');
+          TurnHopTiming.mark(state, 'toolRegistry.ask_user_question.end');
           if (askDef) llmTools.push(askDef);
         }
       }
     }
 
-    const previousToolAccessPolicy = (state.metadata as any).__toolAccessPolicy;
+    llmTools = this.agentAwarenessPolicy.filterTools(llmTools, { agent_awareness: (state.metadata as any).agentAwareness }); const previousToolAccessPolicy = (state.metadata as any).__toolAccessPolicy;
     (state.metadata as any).__toolAccessPolicy = callToolAccessPolicy;
 
     const conversationId = typeof state.metadata.threadId === 'string' ? state.metadata.threadId : undefined;
@@ -1193,6 +1324,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const previousRunContext = this.currentNodeRunContext;
     this.currentNodeRunContext = nodeRunContext;
     const primaryAttemptEpoch = modelRouter.attemptToken?.(this.routingCandidates[0]?.provider || this.llm.getProviderName());
+    // Hoisted so the VaultUnreachable replay in the catch can use the same controller and mode.
+    const controller = this.getChatController();
+    let chatMode: ChatMode = 'text';
     try {
       // Primary attempt
       state.metadata.hadToolCalls = false;
@@ -1202,8 +1336,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // The controller's extractors will handle prompt enrichment and response parsing.
       const inputSource = (state.metadata as any).inputSource ?? '';
       const voiceMode = (state.metadata as any).voiceMode ?? '';
-      const controller = this.getChatController();
-      let chatMode: ChatMode = 'text';
       // 'voice' is what the chat surfaces send for spoken turns; 'microphone' is the
       // sensory/relay spelling. Both mean the user is talking — answer in voice mode.
       if (inputSource === 'microphone' || inputSource === 'voice') {
@@ -1217,6 +1349,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       controller.setMode(chatMode);
 
       // Always use streaming when available — voice mode adds progressive TTS dispatch
+      TurnHopTiming.mark(state, 'callLLMStreaming.start', messages.length);
       let reply: NormalizedResponse | null = await this.callLLMStreaming(state, messages, {
         maxTokens:   options.maxTokens,
         format:      options.format,
@@ -1228,8 +1361,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         profileId:   (state.metadata as any).profileId,
         routingOwnedRetry: true,
       }, nodeRunContext);
+      TurnHopTiming.mark(state, 'callLLMStreaming.end');
 
 
+      if (reply?.metadata.reusedAssistantMessage) return reply;
       if (!reply || (!reply.content?.trim() && !reply.metadata.tool_calls?.length)) {
         throw new Error(`LLM returned empty response (model=${ this.llm.getModel() }, provider=${ this.llm.getProviderName() })`);
       }
@@ -1266,11 +1401,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
             maxTokens: options.maxTokens, format: options.format, temperature: options.temperature,
             signal: abortSignal, tools: llmTools, conversationId, nodeName, routingOwnedRetry: true,
             profileId: (state.metadata as any).profileId,
-          }, nodeRunContext, this.llm), abortSignal);
+          }, nodeRunContext, this.llm ?? undefined), abortSignal);
         } catch (replayError) {
           throwIfAborted(abortSignal);
           throw replayError;
         }
+        if (replay?.metadata.reusedAssistantMessage) return replay;
         if (!replay || (!replay.content?.trim() && !replay.metadata.tool_calls?.length)) {
           throw new Error(`LLM returned empty response (provider=${ this.llm.getProviderName() }, model=${ this.llm.getModel() })`);
         }
@@ -1292,6 +1428,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       let lastRecovery = classifyLLMFailure(err);
       const recoveryPolicy = new ModelRecoveryPolicy();
       const failedFirst = candidates[0];
+      const firstFailureKind = lastRecovery.kind;
       firstRunTrace('chat', 'provider call failed', { provider: failedFirst.provider, model: failedFirst.model, recoveryKind: lastRecovery.kind, error: redactLLMFailureMessage(err) });
       if (!recoveryPolicy.canAdvance(lastRecovery) && !lastRecovery.retryPrimary) throw err;
 
@@ -1325,14 +1462,27 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
               });
             }
             firstRunTrace('chat', attempt === 0 && index > 0 ? 'fallback route started' : 'provider retry started', { provider: candidate.provider, model: candidate.model, attempt: attempt + 1 });
-            const retryMessages = attempt > 0 || index === 0
-              ? this.buildReducedRetryMessages(messages)
-              : messages.filter(message => ['system', 'user', 'assistant'].includes(message.role));
+            // Keep the mixed wake intact until its advisories are revalidated
+            // at the provider boundary on every attempt.
+            const retryMessages = messages.some(message => DeferredStallInput.read(message))
+              ? messages
+              : attempt > 0 || index === 0
+                ? this.buildReducedRetryMessages(messages)
+                : messages.filter(message => ['system', 'user', 'assistant'].includes(message.role));
+            await workerModelRouting.persistSelection(state, candidate);
+            if (index > 0) await this.persistModelDecision(
+              state,
+              service,
+              `Fallback after ${ failedFirst.provider }/${ failedFirst.model } failed: ${ redactLLMFailureMessage(lastErr) }`,
+            );
+            if ((state.metadata as any).delegatedJobId && !(state.metadata as any).workerModelRoute) await workerModelRouting.recordInheritedSelection(state, candidate);
+            this.recordModelStatus(state, service);
             const reply = await this.callLLMStreaming(state, retryMessages, {
               maxTokens: options.maxTokens, format: options.format, temperature: options.temperature,
               signal: abortSignal, tools: llmTools, conversationId, nodeName, routingOwnedRetry: true,
               profileId: (state.metadata as any).profileId,
-            }, nodeRunContext, service);
+            }, nodeRunContext, service, index > 0 ? { provider: failedFirst.provider, model: failedFirst.model, reason: firstFailureKind } : undefined);
+            if (reply?.metadata.reusedAssistantMessage) return reply;
             if (!reply || (!reply.content?.trim() && !reply.metadata.tool_calls?.length)) throw new Error(`LLM returned empty response (provider=${ candidate.provider }, model=${ candidate.model })`);
             if (index > 0) {
               (reply.metadata as any).fallback_used = true;
@@ -1427,7 +1577,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     const mergedMessages: ChatMessage[] = [
-      ...(state.messages || []).filter(msg => msg.role !== 'system').map(msg => ({ ...msg })),
+      ...(state.messages || []).filter(msg => msg.role !== 'system').map(msg => ({
+        ...msg,
+        content: typeof msg.content === 'string'
+          ? a2aMarkersToText(msg.content)
+          : Array.isArray(msg.content)
+            ? msg.content.map((block: any) => block?.type === 'text' && typeof block.text === 'string' ? { ...block, text: a2aMarkersToText(block.text) } : block)
+            : msg.content,
+      })),
       systemMessage,
     ];
 
@@ -1440,6 +1597,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       hadToolCalls:    false,
       hadUserMessages: false,
       policy,
+      turnTiming:      (state as any).__turnTiming,
     };
   }
 
@@ -1476,7 +1634,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
      */
   protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any): void {
     const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
-    const normalizedContent = stripProtocolTags(contentStr);
+    const normalizedContent = stripProtocolTagsForUi(contentStr);
     const keepPrivateOverheardContext = isOverheardProtocolTurn(contentStr);
 
     // Determine if the raw provider content has tool_use blocks
@@ -1499,12 +1657,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (hasToolUseBlocks) {
       messageContent = rawProviderContent.map((block: any) => {
         if (block?.type === 'text' && typeof block.text === 'string') {
-          return { ...block, text: isOverheardProtocolTurn(block.text) ? block.text.trim() : stripProtocolTags(block.text) };
+          return { ...block, text: isOverheardProtocolTurn(block.text) ? block.text.trim() : stripProtocolTagsForUi(block.text) };
         }
         return block;
       });
     } else {
-      messageContent = keepPrivateOverheardContext ? contentStr.trim() : normalizedContent;
+      messageContent = keepPrivateOverheardContext ? contentStr.trim() : stripProtocolTagsForUi(contentStr);
     }
 
     const messageMeta: Record<string, any> = {
@@ -1558,7 +1716,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     options: any,
     nodeRunContext: any,
     provider: BaseLanguageModel = this.llm!,
+    fallbackFrom?: NonNullable<import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue['fallbackFrom']>,
   ): Promise<NormalizedResponse | null> {
+    const actionable = DeferredStallInput.actionableMessages(state, messages);
     const controller = this.getChatController();
     const ctx = controller.buildContext(state);
     const voiceTurnId = String((state.metadata as any).voiceTurnId || '');
@@ -1573,18 +1733,87 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     // Text streaming state — throttle at ~50ms to avoid flooding the WebSocket
     let contentBuffer = '';
-    let lastStreamFlush = 0;
+    let displayBuffer = '';
     let streamingWsSent = false;
+    let streamingOpen = false;
+    let thinkingOpen = false;
     const STREAM_THROTTLE_MS = 50;
     const isVoiceMode = controller.getMode() === 'voice';
     let firstTokenSeen = false;
+    let firstTextSeen = false;
+    let firstActivitySeen = false;
     let providerToolStarted = false;
+    const streamStartedAt = Date.now();
+    let firstDeltaAt = 0;
+    let lastDeltaAt = 0;
+    let providerDeltaCount = 0;
+    let suppressedDeltaCount = 0;
+    let wsStreamingSendCount = 0;
+    let lastWsStreamingSendAt = 0;
+    const replyStreamId = randomUUID();
+    const replyAttribution = this.recordedReplyAttribution(state, provider.getModel());
+    // Distinguish open segments of this reply even if a close event was missed.
+    let replySegment = 0;
+    const sendStreamingUpdate = (content: string): void => {
+      nodeRunContext?.turnTiming?.markFirstVisibleText();
+      wsStreamingSendCount++;
+      lastWsStreamingSendAt = Date.now();
+      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment, replyAttribution })
+        .catch(error => console.warn(`[${ this.name }] live reply send failed:`, error));
+      streamingOpen = true;
+    };
+    // Leading update at once, then at most one per window. The held tail of a
+    // burst is published when the window ends instead of waiting for the next
+    // token, which during a long tool run could be minutes away.
+    // Runs from a timer for the held tail, outside the provider's onToken
+    // try/catch, so it must not throw.
+    const streamThrottle = new ReplyStreamThrottle(() => {
+      try {
+        const stripped = stripProtocolTagsStreaming(displayBuffer);
+        if (!stripped.trim()) return false;
+        sendStreamingUpdate(stripped);
+        streamingWsSent = true;
+
+        return true;
+      } catch (error) {
+        console.warn(`[${ this.name }] live reply update failed:`, error);
+
+        return false;
+      }
+    }, STREAM_THROTTLE_MS);
+    const flushStreamingSegment = (): boolean => {
+      streamThrottle.reset();
+      if (isVoiceMode) return false;
+      const hadText = contentBuffer.trim().length > 0;
+      if (hadText) {
+        const stripped = stripProtocolTagsStreaming(displayBuffer);
+        if (stripped.trim()) {
+          sendStreamingUpdate(stripped);
+          streamingWsSent = true;
+        }
+      }
+      if (streamingOpen) {
+        this.wsChatMessage(state, '', 'assistant', 'streaming_complete', { replyStreamId });
+      }
+      streamingOpen = false;
+      contentBuffer = '';
+      displayBuffer = '';
+      if (hadText) replySegment++;
+
+      return hadText;
+    };
 
     const onToken = (token: string): void => {
+      if (token && !firstActivitySeen) { firstActivitySeen = true; TurnHopTiming.firstEvent(state, 'first.stream'); }
+      if (token && !firstTextSeen) { firstTextSeen = true; TurnHopTiming.firstEvent(state, 'first.text'); }
       if (voiceTurnId && !firstTokenSeen) {
         firstTokenSeen = true;
         console.log(`[VoiceTrace] ${ JSON.stringify({ turnId: voiceTurnId, stage: 'first_token', ts: new Date().toISOString(), durationMs: Date.now() - voiceStartedAt, size: token.length }) }`);
       }
+      const tokenAt = Date.now();
+      if (!firstDeltaAt) firstDeltaAt = tokenAt;
+      lastDeltaAt = tokenAt;
+      providerDeltaCount++;
       contentBuffer += token;
       new TurnOutputCounter(state.metadata as any).recordToken(token);
 
@@ -1595,22 +1824,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       // Run token through all active extractors (speak extraction, etc.)
       const cleaned = controller.processChunk(token, ctx);
+      displayBuffer += cleaned;
 
       // Non-voice mode: stream accumulated text to the UI progressively.
       // Use the streaming-aware strip so a half-streamed opening wrapper
       // like `<AGENT_DONE` (closing tag hasn't arrived yet) is truncated
       // immediately instead of leaking into the bubble.
-      if (!isVoiceMode && cleaned) {
-        const now = Date.now();
-        if (now - lastStreamFlush >= STREAM_THROTTLE_MS) {
-          lastStreamFlush = now;
-          const stripped = stripProtocolTagsStreaming(contentBuffer);
-          if (stripped.trim()) {
-            this.wsChatMessage(state, stripped, 'assistant', 'streaming');
-            streamingWsSent = true;
-          }
-        }
-      }
+      if (!cleaned) suppressedDeltaCount++;
+      if (!isVoiceMode && cleaned) streamThrottle.changed();
     };
 
     // Activity channel for providers that emit rich events (e.g. Claude Code
@@ -1624,8 +1845,17 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // will then start a fresh streaming bubble — so the UI shows
     // think → message → think → message instead of merging everything.
     let lastActivity = '';
-    const onActivity = (message: string): void => {
-      if (!message || message === lastActivity) return;
+    const onActivity = (message: string, reportingActivity?: 'status' | 'tool'): void => {
+      if (!message) return;
+      // Back-to-back tools of one kind report the same line ("Running a shell
+      // command"). When narration ran between them, that is still a boundary:
+      // skipping it left the bubble on its first update and glued the next
+      // paragraph onto it. Other repeated lines (status heartbeats) stay
+      // suppressed and don't split the reply.
+      const hasText = !isVoiceMode && stripProtocolTagsStreaming(displayBuffer).trim().length > 0;
+      if (message === lastActivity && !(reportingActivity === 'tool' && hasText)) return;
+      const flushedStreaming = flushStreamingSegment();
+      if (!firstActivitySeen) { firstActivitySeen = true; TurnHopTiming.firstEvent(state, 'first.stream'); }
       lastActivity = message;
 
       // Provider is emitting thinking/tool_use blocks — clear proof work
@@ -1633,22 +1863,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       state.metadata.lastActivityMs = Date.now();
       RunActivity.touch(state.metadata);
 
-      const flushedStreaming = !isVoiceMode && contentBuffer.trim().length > 0;
-      if (!isVoiceMode && contentBuffer.trim()) {
-        const stripped = stripProtocolTagsStreaming(contentBuffer);
-        if (stripped.trim()) {
-          this.wsChatMessage(state, stripped, 'assistant', 'streaming');
-          streamingWsSent = true;
-        }
-        this.wsChatMessage(state, '', 'assistant', 'streaming_complete');
-        contentBuffer = '';
-      }
-
       const parentWsCh = (state.metadata as any).parentWsChannel;
       const willForward = !!(parentWsCh && (state.metadata as any).isSubAgent);
       console.log(`[ThinkingTrace] onActivity emit "${ message.slice(0, 80) }" (threadId=${ state.metadata.threadId }, wsChannel=${ state.metadata.wsChannel }, isSubAgent=${ (state.metadata as any).isSubAgent }, willForwardToParent=${ willForward }, flushedStreamingFirst=${ flushedStreaming })`);
 
-      this.wsChatMessage(state, message, 'assistant', 'thinking');
+      this.wsChatMessage(state, message, 'assistant', 'thinking', { reportingActivity });
+      thinkingOpen = true;
 
       // When a sub-agent (e.g. memory-recall running Claude Code) has a parent
       // channel, forward activity there too so the user sees the heartbeat
@@ -1658,7 +1878,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         const parentTid = (state.metadata as any).parentConversationId || state.metadata.threadId;
         const parentProxy = { ...state, metadata: { ...state.metadata, wsChannel: parentWsCh, threadId: parentTid } };
         console.log(`[ThinkingTrace] onActivity FORWARDING to parent (parentChannel=${ parentWsCh }, parentTid=${ parentTid })`);
-        this.wsChatMessage(parentProxy as BaseThreadState, message, 'assistant', 'thinking');
+        this.wsChatMessage(parentProxy as BaseThreadState, message, 'assistant', 'thinking', { reportingActivity });
       }
     };
 
@@ -1671,21 +1891,29 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       new TurnOutputCounter(state.metadata as any).record();
       state.metadata.lastActivityMs = Date.now();
       RunActivity.touch(state.metadata);
-      if (!isVoiceMode && contentBuffer.trim()) {
-        const stripped = stripProtocolTagsStreaming(contentBuffer);
-        if (stripped.trim()) {
-          this.wsChatMessage(state, stripped, 'assistant', 'streaming');
-          streamingWsSent = true;
-        }
-        this.wsChatMessage(state, '', 'assistant', 'streaming_complete');
-        contentBuffer = '';
-      }
+      flushStreamingSegment();
       this.wsChatMessage(state, '', 'assistant', 'file_patch', { filePatch: info });
     };
 
-    // Tool_use/tool_result pairs run inside the provider's own CLI (Claude
-    // Code, Codex) and never touch Sulla's ToolExecutor — this is the only
-    // place that sees them, so log each one directly once its result lands.
+    // One recorder owns safe IDs, labels and timestamps for provider and native tools in this run.
+    const { ToolStepRecorder } = require('../services/ToolStepRecorder') as typeof import('../services/ToolStepRecorder');
+    const metadata = state.metadata as any;
+    const turnTiming = (state as any).__turnTiming ?? metadata.turnTiming;
+    const providerId = String(provider.getProviderId?.() ?? '').toLowerCase();
+    const stepProvider = providerId.includes('codex') ? 'codex' : providerId.includes('claude') ? 'claude' : 'api';
+    metadata.toolStepProvider = stepProvider;
+    const stepRunId = typeof turnTiming?.runId === 'string' ? turnTiming.runId
+      : typeof metadata.runId === 'string' ? metadata.runId : require('node:crypto').randomUUID();
+    const toolStepRecorder = ToolStepRecorder.attachedTo(metadata, stepRunId, stepProvider) ?? new ToolStepRecorder({
+      runId: stepRunId, provider: stepProvider, clock: { now: () => Date.now() }, timing: turnTiming,
+      signal: metadata.options?.abort?.signal,
+    }).attachTo(metadata);
+
+    // Provider-CLI tool calls (Claude Code, Codex) use the same run recorder as native tools.
+    const providerTools = new ProviderToolTranscript(new ProviderToolTranscriptSink(String(stepRunId),
+      (toolRunId, toolName, input, kind) => this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, input, kind),
+      (toolRunId, success, error, result) => this.toolExecutor.emitToolResultEvent(state, toolRunId, success, error, result),
+      (name, input, result, toolCallId) => this.logConversationToolCall(state, name, input, result, toolCallId), (message, error) => console.warn(`[${ this.name }] ${ message }`, error)));
     const onContextCompaction = (event: { provider: string; at: number; source: string }): void => {
       const meta = state.metadata as any;
       meta.cliCompactedAt = event.at;
@@ -1693,35 +1921,77 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       console.log(`[${ this.name }] ${ event.provider } compacted its CLI-managed context (${ event.source })`);
     };
 
-    const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; resultChars: number; isError?: boolean }): void => {
-      providerToolStarted = true;
-      new TurnOutputCounter(state.metadata as any).record();
-      this.logConversationToolCall(state, event.toolName, event.input, {
-        chars: event.resultChars,
-        error: event.isError || undefined,
-      });
+    // Provider-run tool calls (Codex items, Claude Code tool_use) are agent
+    // activity for the job: a start, a result and a call still running all
+    // keep the dead-run reaper and No-progress alerts from calling it silent.
+    const toolActivity = new TurnToolActivity(state.metadata);
+    // Any stream event (reasoning, turn events, relayed model output) is activity too.
+    const onLiveness = (event?: { type?: string; spanId?: string }): void => {
+      if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);
+      else if (event?.spanId && event.type === 'reasoning_end') toolStepRecorder.finishReasoningSpan(event.spanId);
+      state.metadata.lastActivityMs = Date.now();
+      RunActivity.touch(state.metadata);
     };
-    const onToolStarted = (): void => {
+    const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; result?: unknown; error?: string; resultChars: number; isError?: boolean }): void => {
       providerToolStarted = true;
+      toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
+      providerTools.finished({ ...event, toolName: SafeToolLabel.forNamedTool(event.toolName) });
+    };
+    const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
+      providerToolStarted = true;
+      const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
+      toolActivity.started(event?.toolUseId, safeToolName);
+      new TurnOutputCounter(state.metadata as any).record();
+      if (event?.toolUseId) providerTools.started({ ...event, toolName: safeToolName });
     };
 
-    let reply: NormalizedResponse | null;
+    let reply: NormalizedResponse | null = null;
     try {
       const providerId = provider.getProviderId?.();
+      TurnHopTiming.mark(state, 'provider.getAccountId.start');
       const accountId = await provider.getAccountId?.();
+      TurnHopTiming.mark(state, 'provider.getAccountId.end');
+      TurnHopTiming.mark(state, 'issueProviderExecutionContext.start');
       const executionContext = providerId && accountId
         ? await issueProviderExecutionContext(state, providerId, accountId)
         : undefined;
+      TurnHopTiming.mark(state, 'issueProviderExecutionContext.end');
+      if (messages.some(message => DeferredStallInput.read(message))) {
+        const { completionInboxStore, formatCompletionBatch } = await import('../services/AgentCompletionInbox');
+        const input = new DeferredStallInput({ currentEntries: completionInboxStore.currentEntries, format: formatCompletionBatch });
+        const { prompt, consumed, hasCurrentStall } = await input.prepare(state.metadata.threadId, messages);
+        throwIfAborted(state, 'Chat operation aborted');
+        DeferredStallInput.consume(state, consumed);
+        if (!hasCurrentStall && !actionable.length) return this.staleStallReply(state);
+        messages = prompt;
+      }
+      DeferredStallInput.setStaleOnly(state, false);
+      // Only confirm steers in the actual provider snapshot. Anything queued
+      // during provider setup/validation remains pending in the live state.
+      const promptMeta = new Set(messages.map(message => message.metadata));
+      TurnHopTiming.mark(state, 'steerHandling.start');
+      for (const steer of pendingSteers(state)) {
+        if (!DeferredStallInput.read(steer) && promptMeta.has(steer.metadata)) markSteerDelivered(steer);
+      }
+      TurnHopTiming.mark(state, 'steerHandling.end');
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.
-      reply = await provider.chatStream(messages, { onToken, onActivity, onFilePatch, onContextCompaction, onToolEvent, onToolStarted }, { ...options, state, executionContext });
+      TurnHopTiming.mark(state, 'provider.chatStream.start');
+      nodeRunContext?.turnTiming?.markPreModelEnd();
+      reply = await provider.chatStream(messages, {
+        onToken, onActivity, onMessageBoundary: () => flushStreamingSegment(),
+        onModelRequestStart: () => RunActivity.recordActionForMetadata(state.metadata, 'request_start'),
+        onFilePatch, onContextCompaction, onToolEvent, onToolStarted, onLiveness,
+      }, { ...options, state, executionContext });
+      TurnHopTiming.mark(state, 'provider.chatStream.end');
     } catch (error) {
       // Once a provider-owned tool began, replaying this call could repeat a side effect,
       // even when the provider later reported a result for that tool.
       if (providerToolStarted && error && typeof error === 'object') (error as any).unsafeToFallback = true;
       throw error;
     } finally {
+      await providerTools.interrupted(); toolActivity.close();
       // Close partial output on failure too, before recovery starts another stream.
       // End-of-turn flush. `onActivity` only fires segment boundaries while
       // the model is still producing activity; a stream that ends naturally
@@ -1730,30 +2000,56 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // bubble stays stuck in "live" mode forever — blinking cursor, timer
       // running, even though the graph has moved on or terminated.
       //
-      // Emit both closing sentinels unconditionally here. The dispatcher
-      // only closes the MOST RECENT uncompleted bubble for each kind, so
-      // this is a no-op when nothing is open.
+      // Close only bubbles opened by this attempt; a suppressed stale wake
+      // must not emit a completion sentinel into someone else's stream.
+      streamThrottle.stop();
       if (!isVoiceMode) {
         if (contentBuffer.trim()) {
-          const stripped = stripProtocolTagsStreaming(contentBuffer);
+          const stripped = stripProtocolTagsStreaming(displayBuffer);
           if (stripped.trim()) {
-            this.wsChatMessage(state, stripped, 'assistant', 'streaming');
+            sendStreamingUpdate(stripped);
             streamingWsSent = true;
           }
           contentBuffer = '';
+          displayBuffer = '';
         }
-        this.wsChatMessage(state, '', 'assistant', 'streaming_complete');
-        this.wsChatMessage(state, '', 'assistant', 'thinking_complete');
+        const reportedModel = this.recordedReplyAttribution(state, reply?.metadata.model).model;
+        const agentReporting = reply ? this.replyReporting(reply.content) : undefined;
+        // Always send the final metadata for a streamed provider call, even
+        // when its last segment was already closed at a message/tool boundary.
+        // MessageDispatcher applies intent only to the last same-ID bubble and
+        // propagates model attribution/completion across every segment.
+        if ((reply && streamingWsSent) || streamingOpen) {
+          this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
+            replyStreamId, reportedModel, agentReporting,
+          });
+          streamingOpen = false;
+        }
+        if (thinkingOpen) this.wsChatMessage(state, '', 'assistant', 'thinking_complete');
       }
+      const endedAt = Date.now();
+      console.log(`[StreamHop] threadId=${ state.metadata.threadId } provider=${ provider.getProviderId?.() ?? 'unknown' } voice=${ isVoiceMode } firstDeltaMs=${ firstDeltaAt ? firstDeltaAt - streamStartedAt : -1 } deltaCount=${ providerDeltaCount } suppressedDeltaCount=${ suppressedDeltaCount } wsStreamingSendCount=${ wsStreamingSendCount } lastWsSendMs=${ lastWsStreamingSendAt ? lastWsStreamingSendAt - streamStartedAt : -1 } lastDeltaMs=${ lastDeltaAt ? lastDeltaAt - streamStartedAt : -1 } totalMs=${ endedAt - streamStartedAt }`);
     }
 
     if (!reply) {
       return null;
     }
 
+    if (reply.content?.trim() || reply.metadata.tool_calls?.length) {
+      const used = { model: reply.metadata.reportedModel || provider.getModel(), modelEvidence: reply.metadata.reportedModel ? 'provider' as const : 'unconfirmed' as const, provider: provider.getProviderId?.() || provider.getProviderName?.() || 'unknown', effort: provider.getEffort?.() ?? null, source: 'resolved' as const };
+      const prior = state.metadata.workflowResponseModels ?? [];
+      const sameModel = (model: import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue) => model.provider === used.provider && model.model === used.model && model.effort === used.effort && model.modelEvidence === used.modelEvidence;
+      const fallback = fallbackFrom ?? prior.find(sameModel)?.fallbackFrom;
+      const models = [...prior.filter(model => !sameModel(model)), { ...used, ...(fallback ? { fallbackFrom: fallback } : {}) }];
+      state.metadata.workflowResponseModels = models;
+      AgentModelStatusRegistry.recordResponse(state.metadata.threadId, models);
+    }
+
     if (streamingWsSent) {
       reply.metadata.streamingEmitted = true;
     }
+
+    if (reply.content?.trim() || reply.metadata.tool_calls?.length) DeferredStallInput.settledInputs(state, actionable);
 
     // Run post-completion processing through all active extractors
     // (thinking extraction, speak tag cleanup, secretary analysis, etc.)
@@ -1852,6 +2148,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     }
   }
 
+  protected replyReporting(_content: string): 'brief' | 'standard' | undefined { return undefined }
+
   /**
      * Sends a chat message to the frontend via WebSocket as an
      * 'assistant_message' event. Used for progress updates, streaming tokens,
@@ -1878,7 +2176,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     extras?: Record<string, unknown>,
     // Wire type. Defaults to 'assistant_message' (the primary orchestration
     // path — flips graphRunning on the frontend). Subconscious agents
-    // (memory-recall, observation, etc.) pass 'subconscious_message' so
+    // (memory-recall, V7 memory, etc.) pass 'subconscious_message' so
     // their emissions render in the chat bubble but don't affect run-state.
     messageType: 'assistant_message' | 'subconscious_message' = 'assistant_message',
   ): Promise<boolean> {
@@ -1894,13 +2192,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     }
 
     // Defence-in-depth: strip agent protocol XML before any user-visible output
-    content = stripProtocolTags(content);
+    content = role === 'assistant' && (kind === 'text' || !kind) ? stripProtocolTagsForUi(content) : stripProtocolTags(content);
     // Segment-boundary sentinels (streaming_complete, thinking_complete)
     // and structured-payload kinds (citation) carry meaning in `kind`/
     // `extras` with intentionally empty content. Don't drop them here —
     // the renderer needs them to close bubbles or render cards.
     const isSentinelKind = kind === 'streaming_complete' || kind === 'thinking_complete';
-    const isStructuredKind = kind === 'citation' || kind === 'workflow_document' || kind === 'tool_approval' || kind === 'tool_question' || kind === 'file_patch';
+    const isStructuredKind = extras?.readinessWaitId !== undefined || kind === 'citation' || kind === 'chat_tool_activity' || kind === 'workflow_document' || kind === 'tool_approval' || kind === 'tool_question' || kind === 'file_patch' || kind === 'inline_file_reference';
     if (!content && !isSentinelKind && !isStructuredKind) {
       return false;
     }
@@ -1950,38 +2248,44 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     // Send via WebSocket. `extras` (e.g. `citations`) is merged into data
     // so structured fields ride alongside the usual content/role/kind.
+    const followUp = state.metadata.reportingDecisionFollowUp;
     const sent = await this.dispatchToWebSocket(connectionId, {
       type: messageType,
       data: {
         content,
         role,
         kind,
-        thread_id: threadId,
-        timestamp: Date.now(),
+        thread_id:   threadId,
+        timestamp:   Date.now(),
+        modelStatus: (state.metadata as any).resolvedModelStatus,
         ...(extras ?? {}),
+        ...(messageType === 'assistant_message' && role === 'assistant' && followUp?.threadId === threadId &&
+          (kind === 'streaming' || kind === 'streaming_complete' || kind === 'text' || !kind)
+          ? { decisionFollowUpId: followUp.id } : {}),
       },
     });
 
     if (!sent) {
       console.warn(`[Agent:${ this.name }] Failed to send chat message via WebSocket (kind=${ kind })`);
-    } else {
+    } else if (!extras?.readinessWaitId) {
       state.metadata.hadUserMessages = true;
     }
     // If this agent is running inside a workflow, also emit a node_thinking
     // event so the workflow canvas can display the conversation in a bubble.
     // Subconscious subagents set `workflowThinkingLabel` so the frontend
-    // can show e.g. "memory-recall" / "observation" as the badge instead
+    // can show e.g. "memory-recall" / "v7-memory" as the badge instead
     // of attributing silently to the orchestrator node.
     const workflowNodeId = (state.metadata as any).workflowNodeId;
     const workflowParentChannel = (state.metadata as any).workflowParentChannel;
     const workflowThinkingLabel = (state.metadata as any).workflowThinkingLabel;
-    if (workflowNodeId && workflowParentChannel) {
+    if (workflowNodeId && workflowParentChannel && !extras?.readinessWaitId) {
       console.log(`[BaseNode:wsChatMessage] Emitting node_thinking → channel="${ workflowParentChannel }", nodeId="${ workflowNodeId }", content="${ content.trim().slice(0, 80) }"`);
       try {
         const ws = getWebSocketClientService();
         ws.send(workflowParentChannel, {
           type: 'workflow_execution_event',
           data: {
+            modelStatus:   (state.metadata as any).resolvedModelStatus,
             type:          'node_thinking',
             nodeId:        workflowNodeId,
             content:       content.trim(),
@@ -2036,12 +2340,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * tool execution happens inside their own subprocess and never touches
    * Sulla's ToolExecutor — see StreamCallbacks.onToolEvent.
    */
-  protected logConversationToolCall(state: BaseThreadState, toolName: string, args: unknown, result?: unknown): void {
+  protected logConversationToolCall(state: BaseThreadState, toolName: string, args: unknown, result?: unknown, toolCallId?: string): void {
     const convId = (state.metadata as any).conversationId;
     if (!convId) return;
     try {
       const { getConversationLogger } = require('../services/ConversationLogger');
-      getConversationLogger().logToolCall(convId, toolName, args, result);
+      getConversationLogger().logToolCall(convId, toolName, args, result, toolCallId);
     } catch { /* best-effort */ }
   }
 
@@ -2104,7 +2408,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     state: BaseThreadState,
     toolRunId: string,
     toolName: string,
-    args: Record<string, any>,
+    args: unknown,
     kind?: string,
   ): Promise<boolean> {
     return this.toolExecutor.emitToolCallEvent(state, toolRunId, toolName, args, kind);

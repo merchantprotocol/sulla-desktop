@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { readAgentPackage } from './agentPackageManifest';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,6 +23,8 @@ import { IntegrationPackageLoader, integrationGrantStore, resolveTrustedPublishe
 import type { IntegrationPackage, IntegrationSignatureVerifier } from '@pkg/agent/integrations/packageLoader';
 
 export type InstallableKind = 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe';
+
+const retiredCodingManagerSlugs = new Set(['coding-manager-sol', 'coding-manager-grok', 'coding-manager-gpt']);
 
 /**
  * Post-commit hints to the suggestion index. The publisher is injected (tests
@@ -211,9 +214,8 @@ export function bundleToArtifact(kind: InstallableKind, files: Record<string, St
   }
   case 'recipe': return { manifest: parseYamlFile(files, ['installation.yaml', 'manifest.yaml'], slug), files };
   case 'agent': {
-    const raw = textFile(files, 'agent.json');
-    if (!raw) throw new Error(`${ slug } is missing agent.json`);
-    return { manifest: JSON.parse(raw), files };
+    const source = Object.fromEntries(Object.entries(files).map(([name]) => [name, textFile(files, name) ?? '']));
+    return { manifest: readAgentPackage(source, slug).manifest, files };
   }
   }
 }
@@ -295,6 +297,11 @@ async function installArtifact(
   overwrite: boolean,
 ): Promise<{ installed: boolean; reason?: string }> {
   const slug = safeSlug(input.slug);
+  if (input.kind === 'agent' && retiredCodingManagerSlugs.has(slug)) {
+    const reason = 'retired Coding Manager agents are not installable';
+    console.info(`Skipping marketplace agent "${ slug }": ${ reason }.`);
+    return { installed: false, reason };
+  }
   const current = await artifactExists(client, input.kind, slug);
   if (current.exists && (!overwrite || current.userEdited)) {
     return { installed: false, reason: current.userEdited ? 'existing item was created or edited by the user' : 'already installed' };
@@ -371,10 +378,10 @@ async function installArtifact(
     if (String(metadata.slug) !== slug) throw new Error(`agent manifest slug "${ metadata.slug }" does not match "${ slug }"`);
     const directory = jsonObject(spec.directory);
     await client.query(`INSERT INTO agent_definitions
-      (id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,marketplace_template_id,marketplace_slug,marketplace_version,marketplace_author,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,user_edited)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]'::jsonb,$10,'production',true,$11::jsonb,$5,$12,$13::jsonb,$14,NULL,$15,'marketplace',$16,$2,$10,$17,$18,$19,$20,$21,$22,$23,$24,false)
-      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,version=EXCLUDED.version,status='production',enabled=true,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind='marketplace',marketplace_template_id=EXCLUDED.marketplace_template_id,marketplace_slug=EXCLUDED.marketplace_slug,marketplace_version=EXCLUDED.marketplace_version,marketplace_author=EXCLUDED.marketplace_author,when_to_call=EXCLUDED.when_to_call,when_not_to_call=EXCLUDED.when_not_to_call,send=EXCLUDED.send,returns=EXCLUDED.returns,cost_tier=EXCLUDED.cost_tier,can_call=EXCLUDED.can_call,front_door=EXCLUDED.front_door,user_edited=false,updated_at=now()`,
-    [`agent-${ randomUUID() }`, slug, metadata.title, metadata.description ?? '', spec.prompt, spec.soul ?? '', stringArray(spec.tools), stringArray(spec.skills), stringArray(spec.routines), input.version, JSON.stringify(spec.config ?? {}), spec.goals ?? '', JSON.stringify(spec.promptFiles ?? {}), spec.provider ?? null, agentModelSlot(spec.modelSlot, spec.model), input.templateId, author, directory.whenToCall ?? '', directory.whenNotToCall ?? '', directory.send ?? '', directory.returns ?? '', directory.costTier ?? null, stringArray(directory.canCall), typeof directory.frontDoor === 'boolean' ? directory.frontDoor : null]);
+      (id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,marketplace_template_id,marketplace_slug,marketplace_version,marketplace_author,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,agent_awareness,user_edited)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]'::jsonb,$10,'production',true,$11::jsonb,$5,$12,$13::jsonb,$14,NULL,$15,'marketplace',$16,$2,$10,$17,$18,$19,$20,$21,$22,$23,$24,$25,false)
+      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,version=EXCLUDED.version,status='production',enabled=true,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind='marketplace',marketplace_template_id=EXCLUDED.marketplace_template_id,marketplace_slug=EXCLUDED.marketplace_slug,marketplace_version=EXCLUDED.marketplace_version,marketplace_author=EXCLUDED.marketplace_author,when_to_call=EXCLUDED.when_to_call,when_not_to_call=EXCLUDED.when_not_to_call,send=EXCLUDED.send,returns=EXCLUDED.returns,cost_tier=EXCLUDED.cost_tier,can_call=EXCLUDED.can_call,front_door=EXCLUDED.front_door,agent_awareness=EXCLUDED.agent_awareness,user_edited=false,updated_at=now()`,
+    [`agent-${ randomUUID() }`, slug, metadata.title, metadata.description ?? '', spec.prompt, spec.soul ?? '', stringArray(spec.tools), stringArray(spec.skills), stringArray(spec.routines), input.version, JSON.stringify(spec.config ?? {}), spec.goals ?? '', JSON.stringify(spec.promptFiles ?? {}), spec.provider ?? null, agentModelSlot(spec.modelSlot, spec.model), input.templateId, author, directory.whenToCall ?? '', directory.whenNotToCall ?? '', directory.send ?? '', directory.returns ?? '', directory.costTier ?? null, stringArray(directory.canCall), typeof directory.frontDoor === 'boolean' ? directory.frontDoor : null, typeof spec.agentAwareness === 'boolean' ? spec.agentAwareness : true]);
     break;
   }
   }

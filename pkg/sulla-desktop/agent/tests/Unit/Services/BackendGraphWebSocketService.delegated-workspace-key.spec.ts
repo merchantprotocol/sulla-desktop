@@ -7,10 +7,37 @@ import crypto from 'node:crypto';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { resolveLaunchModelPrecedence } from '../../../languagemodels/modelPrecedence';
+
 const { createAgentContainerLifecycle } = vi.hoisted(() => ({
   createAgentContainerLifecycle: vi.fn((_run: any) => Promise.resolve({ closed: false, close: vi.fn(() => Promise.resolve()) })),
 }));
+const { getJob, SAVED_CLI, savedJob } = vi.hoisted(() => {
+  const saved = { 'claude-code': { mode: 'versioned', version: '2.1.0' }, codex: { mode: 'image-default' }, opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' } };
+  const job = {
+    jobId: 'job-1',
+    tasks: Array.from({ length: 4 }, (_, index) => ({
+      threadId:            index === 0 ? 'spawn-agent-merge-train-11-perf-audit-prs-staging-1794711421361-0' : `other-thread-${ index }`,
+      providerCliSnapshot: saved,
+      workspacePath:       index === 3 ? '/mnt/worktrees/saved' : undefined,
+    })),
+  };
+  // The durable job row is the only source of a delegated task's creation-time CLI selection.
+  return {
+    SAVED_CLI: saved,
+    savedJob:  job,
+    getJob:    vi.fn((jobId: string) => Promise.resolve(jobId === 'job-1' ? job : null)),
+  };
+});
+const { captureProviderCliSnapshot, CURRENT_CLI } = vi.hoisted(() => ({
+  CURRENT_CLI: { 'claude-code': { mode: 'versioned', version: '2.2.0' }, codex: { mode: 'versioned', version: '0.170.0' }, opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' } },
+  captureProviderCliSnapshot: vi.fn(() => Promise.resolve({
+    'claude-code': { mode: 'versioned', version: '2.2.0' }, codex: { mode: 'versioned', version: '0.170.0' }, opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' },
+  })),
+}));
 vi.mock('../../../services/AgentContainerLauncher', () => ({ createAgentContainerLifecycle }));
+vi.mock('../../../tools/agents/jobRegistry', async() => ({ ...await vi.importActual<object>('../../../tools/agents/jobRegistry'), getJob }));
+vi.mock('@pkg/backend/providerCliUpdates', () => ({ captureProviderCliSnapshot }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 // Thread from the 2026-11-14 incident: before the restart its spawn_agent run
@@ -19,10 +46,11 @@ const THREAD_ID = 'spawn-agent-merge-train-11-perf-audit-prs-staging-17947114213
 const ORIGINAL_FOLDER = '3f18ac0d000fd6df9f3f27daf8dfb18d';
 const folderOf = (key: string) => crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
 
-const parkedIdentity = (visibility: 'hidden' | 'tab' | undefined, threadId = THREAD_ID) => ({
+const parkedIdentity = (visibility: 'hidden' | 'tab' | undefined, threadId = THREAD_ID, taskIndex = 0) => ({
   job:       { jobId: 'job-1', status: 'running', parentChannel: 'sulla-desktop', visibility, tasks: [] },
   task:      { agentId: 'codex-sol-worker', threadId, status: 'parked', depth: 1, visibility },
-  taskIndex: 0,
+  taskIndex,
+  modelPrecedence: resolveLaunchModelPrecedence({}),
   agentId:   'codex-sol-worker',
 }) as any;
 
@@ -40,7 +68,13 @@ async function containerKeyFor(channelId: string, threadId: string, state: any):
 }
 
 describe('conversation container persistence key after a parked delegated wake', () => {
-  beforeEach(() => createAgentContainerLifecycle.mockClear());
+  beforeEach(() => {
+    savedJob.tasks[0].threadId = THREAD_ID;
+    savedJob.tasks[3].threadId = 'other-thread-3';
+    createAgentContainerLifecycle.mockClear();
+    getJob.mockClear();
+    captureProviderCliSnapshot.mockReset().mockImplementation(() => Promise.resolve(CURRENT_CLI));
+  });
 
   it('reuses the spawn_agent workspace folder when a hidden delegated thread is woken after a restart', async() => {
     // risk: a woken worker gets a brand-new empty workspace and loses its clone and CLI session state
@@ -53,6 +87,14 @@ describe('conversation container persistence key after a parked delegated wake',
 
     expect(key).toBe(delegatedThreadPersistenceKey(THREAD_ID));
     expect(folderOf(key)).toBe(ORIGINAL_FOLDER);
+    // A woken worker keeps the CLI versions saved when its job was created.
+    expect(getJob).toHaveBeenCalledWith('job-1');
+    expect(captureProviderCliSnapshot).not.toHaveBeenCalled();
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0]).toMatchObject({
+      jobId:               'job-1',
+      taskIndex:           0,
+      providerCliSnapshot: SAVED_CLI,
+    });
   });
 
   it('treats a legacy job without a visibility field as hidden (spawn_agent default)', async() => {
@@ -64,18 +106,141 @@ describe('conversation container persistence key after a parked delegated wake',
     expect(folderOf(await containerKeyFor('sulla-desktop', THREAD_ID, state))).toBe(ORIGINAL_FOLDER);
   });
 
+  it('keeps a delegated task index above zero when rebuilding its runtime authority', async() => {
+    const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
+    const state = chatState(THREAD_ID);
+    savedJob.tasks[3].threadId = THREAD_ID;
+    parkedAgentRehydrator.apply(state, parkedIdentity('hidden', THREAD_ID, 3));
+
+    await containerKeyFor('sulla-desktop', THREAD_ID, state);
+
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0]).toMatchObject({
+      jobId:                    'job-1',
+      kind:                     'delegated',
+      taskIndex:                3,
+      workspacePath:            '/mnt/worktrees/saved',
+      recoverExistingWorkspace: true,
+      legacyConversationJobId:  `chat-${ THREAD_ID }`,
+    });
+  });
+
   it('keeps the chat key for a visible tab job, which always ran as a chat', async() => {
     // risk: switching tab jobs to the bare thread key would orphan their existing chat workspaces
     const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     const state = chatState('tab-thread');
+    savedJob.tasks[0].threadId = 'tab-thread';
     parkedAgentRehydrator.apply(state, parkedIdentity('tab', 'tab-thread'));
 
     expect(await containerKeyFor('sulla-desktop', 'tab-thread', state)).toBe('conversation:sulla-desktop:tab-thread');
   });
 
+  it('recovers the exact saved task by thread when legacy metadata omitted its task index', async() => {
+    const state = chatState(THREAD_ID);
+    savedJob.tasks[0].threadId = 'other-thread-0';
+    savedJob.tasks[3].threadId = THREAD_ID;
+    state.metadata.delegatedJobId = 'job-1';
+    state.metadata.containerPersistenceKey = 'delegated-thread:test';
+
+    await containerKeyFor('sulla-desktop', THREAD_ID, state);
+
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0]).toMatchObject({
+      jobId:                    'job-1',
+      kind:                     'delegated',
+      taskIndex:                3,
+      workspacePath:            '/mnt/worktrees/saved',
+      recoverExistingWorkspace: true,
+    });
+  });
+
+  it('refuses to reopen task zero when its saved thread does not own this delegated thread', async() => {
+    const state = chatState(THREAD_ID);
+    state.metadata.delegatedJobId = 'job-1';
+    state.metadata.delegatedTaskIndex = 3;
+
+    await expect(containerKeyFor('sulla-desktop', THREAD_ID, state)).rejects.toThrow(/does not match a saved task/);
+    expect(createAgentContainerLifecycle).not.toHaveBeenCalled();
+  });
+
+  it('refuses an ambiguous legacy recovery when more than one saved task owns the thread', async() => {
+    const state = chatState(THREAD_ID);
+    savedJob.tasks[0].threadId = THREAD_ID;
+    savedJob.tasks[3].threadId = THREAD_ID;
+    state.metadata.delegatedJobId = 'job-1';
+
+    await expect(containerKeyFor('sulla-desktop', THREAD_ID, state)).rejects.toThrow(/does not match a saved task/);
+    expect(createAgentContainerLifecycle).not.toHaveBeenCalled();
+  });
+
   it('keeps the channel-scoped key for an ordinary chat thread', async() => {
     // risk: existing chat workspaces move to a new folder and appear empty
     expect(await containerKeyFor('sulla-desktop', 'chat-thread', chatState('chat-thread'))).toBe('conversation:sulla-desktop:chat-thread');
+    // A new ordinary root captures the approved worker selection.
+    expect(getJob).not.toHaveBeenCalled();
+    expect(captureProviderCliSnapshot).toHaveBeenCalledTimes(1);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].providerCliSnapshot).toEqual(CURRENT_CLI);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0]).toMatchObject({ kind: 'chat', jobId: 'chat-chat-thread', taskIndex: 0 });
+  });
+
+  it('reuses an ordinary active container and its CLI snapshot after selection changes', async() => {
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    service.conversationContainers = new Map();
+    service.activeAborts = new Map();
+    service.conversationContainerStarts = new Map();
+    const state = chatState('same-chat');
+
+    const first = await service.conversationContainer('sulla-desktop', 'same-chat', 'codex', state);
+    // A settings/model change during an active turn must not replace the
+    // container or its creation-time CLI snapshot underneath that turn.
+    service.activeAborts.set('sulla-desktop|same-chat', {});
+    captureProviderCliSnapshot.mockResolvedValueOnce({ ...CURRENT_CLI, codex: { mode: 'versioned', version: '0.171.0' } });
+    const second = await service.conversationContainer('sulla-desktop', 'same-chat', 'codex', {
+      ...state, metadata: { ...state.metadata, agent: { model: 'gpt-6.2-sol' } },
+    });
+
+    expect(second).toBe(first);
+    expect(createAgentContainerLifecycle).toHaveBeenCalledTimes(1);
+    expect(captureProviderCliSnapshot).toHaveBeenCalledTimes(1);
+    expect(createAgentContainerLifecycle.mock.calls[0][0].providerCliSnapshot).toEqual(CURRENT_CLI);
+    for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
+  });
+
+  it('passes the captured ordinary snapshot through vanished-container recovery', async() => {
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    service.conversationContainers = new Map();
+    service.activeAborts = new Map();
+    service.conversationContainerStarts = new Map();
+    const state = chatState('recover-chat');
+    const first = await service.conversationContainer('sulla-desktop', 'recover-chat', 'codex', state);
+    const recovery = await service.recoverConversationContainer('sulla-desktop', 'recover-chat', 'codex', state, first);
+
+    expect(recovery).not.toBe(first);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].providerCliSnapshot).toEqual(CURRENT_CLI);
+    expect(captureProviderCliSnapshot).toHaveBeenCalledTimes(1);
+    for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
+  });
+
+  it('captures a newly approved snapshot when an idle root launches a replacement container', async() => {
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    service.conversationContainers = new Map();
+    service.activeAborts = new Map();
+    service.conversationContainerStarts = new Map();
+    const state = chatState('replacement-chat');
+    const first = await service.conversationContainer('sulla-desktop', 'replacement-chat', 'codex', state);
+    const next = { ...CURRENT_CLI, codex: { mode: 'versioned', version: '0.171.0' } };
+    captureProviderCliSnapshot.mockResolvedValueOnce(next);
+
+    const replacement = await service.conversationContainer('sulla-desktop', 'replacement-chat', 'codex', {
+      ...state, metadata: { ...state.metadata, agent: { model: 'gpt-6.2-sol' } },
+    });
+
+    expect(replacement).not.toBe(first);
+    expect(createAgentContainerLifecycle).toHaveBeenCalledTimes(2);
+    expect(captureProviderCliSnapshot).toHaveBeenCalledTimes(2);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].providerCliSnapshot).toEqual(next);
+    for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
   });
 
   it('shares one lifecycle for a thread dispatched on multiple channels', async() => {
@@ -85,7 +250,6 @@ describe('conversation container persistence key after a parked delegated wake',
     service.conversationContainers = new Map();
     service.conversationContainerStarts = new Map();
     service.activeAborts = new Map();
-  service.conversationContainerStarts = new Map();
     const state = chatState('shared-thread');
     const [first, second] = await Promise.all([
       service.conversationContainer('desktop', 'shared-thread', 'codex', state),

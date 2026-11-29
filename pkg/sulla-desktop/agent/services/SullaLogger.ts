@@ -32,8 +32,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import util from 'node:util';
 
-import { autoTitleAfterMessages, type TitleMessage } from './ConversationTitleService';
-import { ConversationHistoryModel } from '../database/models/ConversationHistoryModel';
+import { autoTitleAfterMessages } from './ConversationTitleService';
+import { TitleMessageBuffer } from './TitleMessageBuffer';
+import { FileConversationEventAppender, type ConversationEventAppender } from './ConversationEventAppender';
+import { ToolCallLogWriter } from './ToolCallLogWriter';
+import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 
 // ── Types ──
@@ -380,25 +383,27 @@ export class TopicLog {
 // ══════════════════════════════════════════════════════════════════════════════
 
 class SullaLogger extends EventEmitter {
+  private readonly toolCallLogWriter = new ToolCallLogWriter(
+    (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
+    id => ConversationHistoryModel.getFileAssociations(id),
+    (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args));
   private readonly dir:            string;
   private readonly indexPath:      string;
   private readonly indexJsonlPath: string;
-  /** Maps conversationId → resolved log file path (set on start). */
-  private filePaths = new Map<string, string>();
-  /** Maps conversationId → resolved JSONL file path (set on start). */
-  private jsonlPaths = new Map<string, string>();
-
+  /** Maps conversationId to the channel-qualified path until that conversation ends. */
+  private readonly filePaths = new Map<string, string>();
+  private readonly jsonlPaths = new Map<string, string>();
   // ── Activity throttle: track last DB update per conversationId ──
   private lastActivityUpdate = new Map<string, number>();
   private static readonly ACTIVITY_THROTTLE_MS = 30_000; // 30 seconds
 
   // ── Message accumulator for auto-title generation ──
-  private messageBuffer = new Map<string, TitleMessage[]>();
+  private readonly messageBuffer = new TitleMessageBuffer();
 
   // ── Topic log cache (static, shared across all callers) ──
   private static topics = new Map<string, TopicLog>();
 
-  constructor() {
+  constructor(private readonly eventAppender: ConversationEventAppender = new FileConversationEventAppender()) {
     super();
     this.setMaxListeners(20);
     this.dir = resolveSullaLogsDir();
@@ -433,7 +438,6 @@ class SullaLogger extends EventEmitter {
   private resolveFilePath(conversationId: string, channel?: string): string {
     const cached = this.filePaths.get(conversationId);
     if (cached) return cached;
-
     const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
     let filename: string;
     if (channel) {
@@ -450,7 +454,6 @@ class SullaLogger extends EventEmitter {
   private resolveJsonlPath(conversationId: string): string {
     const cached = this.jsonlPaths.get(conversationId);
     if (cached) return cached;
-
     const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
     const filePath = path.join(this.dir, `conv_${ safeId }.jsonl`);
     this.jsonlPaths.set(conversationId, filePath);
@@ -458,8 +461,8 @@ class SullaLogger extends EventEmitter {
   }
 
   /** Start a new conversation — writes an entry to the index. */
-  start(meta: ConversationMeta): void {
-    // Subconscious agents (memory-recall, observation writer/recall, summarizer,
+  start(meta: ConversationMeta, graphOrigin?: GraphHistoryOrigin): void {
+    // Subconscious agents (memory-recall, V7 memory writer, summarizer,
     // tool-result digester) run as ephemeral `subconscious_*` conversations.
     // They are internal machinery, never user-facing history — never record
     // them to the conversation_history DB or the on-disk index/JSONL logs.
@@ -474,6 +477,7 @@ class SullaLogger extends EventEmitter {
       // Record to conversation history DB (fire-and-forget)
       const logFile = this.resolveJsonlPath(meta.id);
       ConversationHistoryModel.recordConversation({
+        graphOrigin,
         id:         meta.id,
         type:       meta.type,
         title:      meta.name,
@@ -508,15 +512,15 @@ class SullaLogger extends EventEmitter {
   }
 
   /** Append an event to a conversation's event log. */
-  log(conversationId: string, event: ConversationEvent): void {
+  log(conversationId: string, event: ConversationEvent): boolean {
     // Never persist subconscious machinery to history/logs (see start()).
-    if (isSubconsciousConversationId(conversationId)) return;
+    if (isSubconsciousConversationId(conversationId)) return false;
     try {
       this.ensureDir();
       const filePath = this.resolveFilePath(conversationId);
-      fs.appendFileSync(filePath, formatEvent(event), 'utf-8');
+      this.eventAppender.append(filePath, formatEvent(event));
       const jsonlPath = this.resolveJsonlPath(conversationId);
-      fs.appendFileSync(jsonlPath, JSON.stringify(event) + '\n', 'utf-8');
+      this.eventAppender.append(jsonlPath, JSON.stringify(event) + '\n');
       this.emit('event', { conversationId, event });
 
       // Throttled activity update to history DB (max once per 30s per conversation)
@@ -527,8 +531,10 @@ class SullaLogger extends EventEmitter {
         ConversationHistoryModel.updateActivity(conversationId)
           .catch(err => globalThis.console.error('[SullaLogger] Failed to update activity in history:', err));
       }
+      return true;
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to write event:', err);
+      return false;
     }
   }
 
@@ -562,6 +568,9 @@ class SullaLogger extends EventEmitter {
       status,
       ...(error ? { error } : {}),
     });
+    this.lastActivityUpdate.delete(conversationId);
+    this.filePaths.delete(conversationId);
+    this.jsonlPaths.delete(conversationId);
   }
 
   logNodeEvent(conversationId: string, type: string, nodeId: string, nodeLabel: string, data?: Record<string, unknown>): void {
@@ -574,7 +583,7 @@ class SullaLogger extends EventEmitter {
     });
   }
 
-  logGraphStarted(conversationId: string, agentName: string, opts?: { agentId?: string; channel?: string; parentId?: string }): void {
+  logGraphStarted(conversationId: string, agentName: string, opts?: { agentId?: string; channel?: string; parentId?: string; graphOrigin?: GraphHistoryOrigin }): void {
     this.start({
       id:        conversationId,
       type:      'graph',
@@ -584,7 +593,7 @@ class SullaLogger extends EventEmitter {
       parentId:  opts?.parentId,
       startedAt: new Date().toISOString(),
       status:    'running',
-    });
+    }, opts?.graphOrigin);
     this.log(conversationId, {
       ts:      new Date().toISOString(),
       type:    'graph_started',
@@ -602,6 +611,9 @@ class SullaLogger extends EventEmitter {
       status,
       ...data,
     });
+    this.lastActivityUpdate.delete(conversationId);
+    this.filePaths.delete(conversationId);
+    this.jsonlPaths.delete(conversationId);
   }
 
   logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string): void {
@@ -614,29 +626,16 @@ class SullaLogger extends EventEmitter {
 
     // Accumulate messages for auto-title generation
     if (role === 'user' || role === 'assistant') {
-      let buffer = this.messageBuffer.get(conversationId);
-
-      if (!buffer) {
-        buffer = [];
-        this.messageBuffer.set(conversationId, buffer);
-      }
-      buffer.push({ role, content });
+      const buffer = this.messageBuffer.append(conversationId, { role, content });
 
       // Trigger auto-title after threshold (fire-and-forget)
       autoTitleAfterMessages(conversationId, buffer)
+        .then(done => { if (done) this.messageBuffer.delete(conversationId); })
         .catch(err => globalThis.console.error('[SullaLogger] Auto-title failed:', err));
     }
   }
 
-  logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown): void {
-    this.log(conversationId, {
-      ts:       new Date().toISOString(),
-      type:     'tool_call',
-      toolName,
-      args: redactToolArgs(toolName, args),
-      ...(result !== undefined ? { result } : {}),
-    });
-  }
+  logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> { return this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId) }
 
   logLLMCall(conversationId: string, direction: 'request' | 'response', data: Record<string, unknown>): void {
     this.log(conversationId, {

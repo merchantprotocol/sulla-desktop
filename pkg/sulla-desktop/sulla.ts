@@ -48,6 +48,11 @@ export function initiateWindowContext(): Promise<void> {
   return sullaStartup.windowContext.initialize();
 }
 
+/** Hydrate renderer-only state in the background so the agent shell can paint. */
+export function startWindowContextHydration(): void {
+  sullaStartup.windowContext.startForFirstPaint();
+}
+
 export function expectVaultContainer(): void {
   sullaStartup.vaultState.expectContainer();
 }
@@ -68,7 +73,9 @@ export function onVaultUnlocked(): Promise<void> {
  *
  * @see sulla-desktop/background.ts
  */
-export function instantiateSullaStart(assertCurrent?: () => void): Promise<void> {
+export async function instantiateSullaStart(assertCurrent?: () => void): Promise<void> {
+  const { agentExecutionReadiness } = await import('@pkg/agent/services/AgentExecutionReadiness');
+  agentExecutionReadiness.activate();
   return sullaStartup.services.start(assertCurrent);
 }
 

@@ -28,6 +28,7 @@ import { popoverClosed, defaultSlashCommands } from '../models/Command';
 import { idle as runIdle, isRunning } from '../models/RunState';
 import { emptyTokenUsage } from '../models/Thread';
 import { voiceIdle } from '../models/VoiceState';
+import { MessageWindow } from '../messages/MessageWindow';
 import {
   type MessageId, type ArtifactId, type AttachmentId, type QueuedId, type ThreadId,
   newMessageId, newArtifactId, newThreadId, newQueuedId, newTurnId,
@@ -38,7 +39,7 @@ import type {
   Attachment,
   Message, UserMessage, SullaMessage, StreamingMessage, ThinkingMessage, ToolMessage,
   ToolApprovalMessage, ToolQuestionMessage, ToolQuestionAnswerItem, PatchMessage, PatchRevertMeta, ChannelMessage, SubAgentMessage,
-  CitationMessage, MemoryMessage, ProactiveMessage, HtmlMessage, ErrorMessage,
+  CitationMessage, MemoryMessage, ProactiveMessage, ErrorMessage,
   ModalState, ModelDescriptor, SidebarState, ConnectionState,
   PopoverState, SlashCommand, MentionTarget,
   QueuedMessage,
@@ -47,7 +48,8 @@ import type {
   VoiceState,
 } from '../models';
 
-import { defaultChatHeartbeatConfig, type ChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import { defaultChatHeartbeatConfig, normalizeChatHeartbeatConfig, type ChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import { newHumanSendId, type HumanSendPath, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
 
 // ─── Defaults ─────────────────────────────────────────────────────
 const DEFAULT_MODEL: ModelDescriptor = {
@@ -84,6 +86,13 @@ export interface SendOptions {
   useCaseIntent?: UseCaseIntentMetadata;
   /** Route this one message to an agent (an "Ask <agent>" chip). */
   agentId?: string;
+  /** Correlation fields for a message being handed to the backend. */
+  sendId?: string;
+  coalescedSendIds?: string[];
+  route?: HumanSendRoute;
+  path?: HumanSendPath;
+  enqueuedAtMs?: number;
+  queueId?: string;
 }
 
 export type SendHandler = (
@@ -102,6 +111,7 @@ export type SendHandler = (
 export type InjectHandler = (
   text: string,
   attachments: Attachment[],
+  opts?: SendOptions,
 ) => void | Promise<void>;
 
 export interface ThreadPersister {
@@ -120,6 +130,7 @@ export class ChatController {
   readonly thread:     Ref<Thread>;
   readonly runState:   Ref<RunState>;
   readonly queue:      Ref<QueuedMessage[]>;
+  readonly visibleQueue: ComputedRef<QueuedMessage[]>;
   readonly staged:     Ref<Attachment[]>;
   readonly voice:      Ref<VoiceState>;
   readonly artifacts:  Ref<{ list: Artifact[]; activeId: ArtifactId | null }>;
@@ -143,12 +154,17 @@ export class ChatController {
   on = this.bus.on.bind(this.bus);
 
   private readonly persister?: ThreadPersister;
+  /** Set while this chat holds only a tail-only browser-cache view of a longer DB thread. */
+  private partialHistory = false;
   private readonly channelId:  string;
   private readonly tabId?:     string;
   private sendHandler?:        SendHandler;
   private injectHandler?:      InjectHandler;
-  private stopHandler?:        () => void;
+  private stopHandler?:        (sendIds: string[]) => void;
+  private cancelSendHandler?:  (sendIds: string[]) => void;
   private continueHandler?:    () => void;
+  private queuedSendDispatch: Promise<void> = Promise.resolve();
+  private readonly dispatchingQueuedIds = new Set<string>();
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
@@ -162,26 +178,31 @@ export class ChatController {
 
     const initial: ThreadState = opts.hydrateFrom ?? this.fresh();
 
-    this.thread = ref(initial.thread);
+    const initialMessages = initial.partialHistory ? initial.thread.messages : new MessageWindow().trim(initial.thread.messages);
+    this.thread = ref(initialMessages.length === initial.thread.messages.length
+      ? initial.thread
+      : { ...initial.thread, messages: initialMessages });
     // Never resurrect a non-idle runState from a persisted snapshot (process
     // restart left it stuck on 'thinking' etc.). The backend drives
     // runState live; an idle start is always correct.
     this.runState = ref(runIdle());
-    this.queue = ref([...initial.queue]);
+    this.queue = ref(this.restoreQueuedMessages(initial.queue));
     this.staged = ref([...initial.staged]);
     this.voice = ref(initial.voice);
-    this.artifacts = ref({ list: [...initial.artifacts], activeId: initial.activeArtifactId });
+    this.artifacts = ref(this.restoreArtifacts(initial));
     this.popover = ref(initial.popover);
     this.modals = ref(initial.modals);
     this.sidebar = ref(initial.sidebar);
     this.connection = ref(initial.connection);
     this.model = ref(initial.model);
+    this.partialHistory = initial.partialHistory === true;
     this.usage = ref(emptyTokenUsage());
-    this.heartbeat = ref(initial.heartbeat ?? defaultChatHeartbeatConfig());
+    this.heartbeat = ref(normalizeChatHeartbeatConfig(initial.heartbeat ?? defaultChatHeartbeatConfig()));
 
     this.messages = computed(() => this.thread.value.messages);
     this.isRunning = computed(() => isRunning(this.runState.value));
     this.hasQueue = computed(() => this.queue.value.length > 0);
+    this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'));
     this.activeArtifact = computed(() => {
       const id = this.artifacts.value.activeId;
       return id ? (this.artifacts.value.list.find(a => a.id === id) ?? null) : null;
@@ -199,6 +220,8 @@ export class ChatController {
    */
   newChat(): void {
     const blank = this.fresh();
+    this.olderPagesLoaded = 0;
+    this.partialHistory = false;
     this.thread.value = blank.thread;
     this.runState.value = blank.runState;
     this.queue.value = [];
@@ -219,8 +242,23 @@ export class ChatController {
   }
 
   // ─── Send / queue ────────────────────────────────────────────────
+  readonly remoteDiscoveries = ref<import('../models/Thread').RemoteDiscoveredThread[]>([]);
+  openRemoteDiscovery?: (threadId: string) => void;
+  remoteDraftSelected = false;
+  remoteStop?: () => void;
+
   send(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
-    if (isRunning(this.runState.value)) { this.queueMessage(text, attachments, opts); return }
+    // Voice, queue, and other non-composer entry points must not reach the local graph.
+    if (this.remoteDraftSelected || this.thread.value.remote) return;
+    if (isRunning(this.runState.value)) {
+      const route: HumanSendRoute = attachments.length || opts.useCaseIntent || opts.agentId || opts.inputSource === 'voice' ? 'new_turn' : 'steer';
+      const queued = this.queueMessage(text, attachments, { ...opts, route });
+      if (queued && !attachments.length && !queued.useCaseIntent && !queued.agentId && queued.inputSource !== 'voice' && this.injectHandler) {
+        this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivering', route: 'steer' });
+        this.enqueueQueuedDispatch(queued.id);
+      }
+      return;
+    }
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
 
@@ -230,7 +268,24 @@ export class ChatController {
     if (this.sendHandler) {
       this.staged.value = [];
       this.autoTitleFromFirstUserMessage(trimmed);
-      this.sendHandler(trimmed || '(attached)', attachments, opts);
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('sulla:send-hop-controller', { detail: performance.now() }));
+      // Save the accepted title and cleared staging; otherwise a cached "New chat" wins at restart.
+      this.persist();
+      const sendOptions: SendOptions = {
+        ...opts,
+        sendId: opts.sendId ?? newHumanSendId(),
+        route: 'idle',
+        path: 'sent_fresh',
+        enqueuedAtMs: opts.enqueuedAtMs ?? Date.now(),
+      };
+      const queued = this.queueMessage(trimmed || '(attached)', attachments, sendOptions);
+      if (queued) this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivering' });
+      void Promise.resolve(this.sendHandler(trimmed || '(attached)', attachments, {
+        ...sendOptions,
+        ...(queued ? { queueId: String(queued.id) } : {}),
+      })).catch(() => {
+        if (queued) this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending' });
+      });
       return;
     }
 
@@ -265,33 +320,46 @@ export class ChatController {
     this.injectHandler = h;
   }
 
-  queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
+  queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): QueuedMessage | undefined {
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    if (!trimmed && attachments.length === 0) return undefined;
+    const queuedAt = Date.now();
     const q: QueuedMessage = {
       id:          newQueuedId(),
+      sendId:      opts.sendId ?? newHumanSendId(),
+      ...(opts.coalescedSendIds?.length ? { coalescedSendIds: [...opts.coalescedSendIds] } : {}),
+      route:       opts.route ?? (opts.useCaseIntent || opts.agentId || opts.inputSource === 'voice' ? 'new_turn' : 'steer'),
+      deliveryStatus: 'pending',
+      enqueuedAtMs: opts.enqueuedAtMs ?? queuedAt,
       text:        trimmed,
       attachments: [...attachments],
-      queuedAt:    Date.now(),
+      queuedAt,
       ...(opts.inputSource ? { inputSource: opts.inputSource } : {}),
+      ...(opts.voiceTurnId ? { voiceTurnId: opts.voiceTurnId } : {}),
+      ...(opts.voiceIdentity ? { voiceIdentity: opts.voiceIdentity } : {}),
       ...(opts.useCaseIntent ? { useCaseIntent: opts.useCaseIntent } : {}),
       ...(opts.agentId ? { agentId: opts.agentId } : {}),
     };
     this.queue.value = [...this.queue.value, q];
+    const submitted = new Set(attachments.map(attachment => attachment.id));
+    this.staged.value = this.staged.value.filter(attachment => !submitted.has(attachment.id));
     this.persist();
+    return q;
   }
 
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
     if (!q) return;
 
-    // The in-flight injection channel carries only text and attachments. A
-    // structured use-case intent or agent route must wait for a fresh send,
-    // otherwise those options are silently lost by injectHandler.
-    if (isRunning(this.runState.value) && (q.useCaseIntent || q.agentId)) return;
-
-    this.queue.value = this.queue.value.filter(m => m.id !== id);
-    this.persist();
+    if (q.deliveryStatus === 'delivering') return;
+    if (isRunning(this.runState.value) && (q.attachments.length || q.useCaseIntent || q.agentId || q.inputSource === 'voice')) return;
+    if (q.cancelledByStop) {
+      this.updateQueuedMessage(id, {
+        sendId: newHumanSendId(),
+        ...(q.coalescedSendIds?.length ? { coalescedSendIds: q.coalescedSendIds.map(() => newHumanSendId()) } : {}),
+        enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false,
+      });
+    }
 
     // If the graph is running AND an adapter has registered an inject
     // handler, route through it — the message is appended to the agent's
@@ -300,15 +368,18 @@ export class ChatController {
     // send (which starts a fresh run if the graph is idle, or — if
     // something raced into running between the click and here — the
     // send path will just re-queue it cleanly).
-    if (this.injectHandler && isRunning(this.runState.value)) {
+    if (!this.remoteDraftSelected && !this.thread.value.remote && this.injectHandler && isRunning(this.runState.value)) {
       this.autoTitleFromFirstUserMessage(q.text);
-      this.injectHandler(q.text, [...q.attachments]);
+      this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route: 'steer' });
+      this.enqueueQueuedDispatch(id);
       return;
     }
-    this.send(q.text, [...q.attachments], { inputSource: q.inputSource, useCaseIntent: q.useCaseIntent, agentId: q.agentId });
+    this.dispatchQueuedMessage(id);
   }
 
   removeQueuedMessage(id: QueuedId): void {
+    const removed = this.queue.value.find(message => message.id === id);
+    if (removed?.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
     this.queue.value = this.queue.value.filter(m => m.id !== id);
     this.persist();
   }
@@ -325,6 +396,9 @@ export class ChatController {
   }
 
   clearQueue(): void {
+    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering')
+      .flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]);
+    if (inFlight.length) this.cancelSendHandler?.(inFlight);
     this.queue.value = [];
     this.persist();
   }
@@ -344,39 +418,164 @@ export class ChatController {
       return false;
     });
     if (hasPendingGate) return;
-    const [first, ...rest] = this.queue.value;
+    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop);
+    const first = firstIndex >= 0 ? this.queue.value[firstIndex] : undefined;
     if (!first) return;
-    this.queue.value = rest;
-    this.send(first.text, [...first.attachments], {
-      inputSource: first.inputSource,
-      ...(first.useCaseIntent ? { useCaseIntent: first.useCaseIntent } : {}),
-      ...(first.agentId ? { agentId: first.agentId } : {}),
-    });
+    if (first.inputSource === 'voice' && first.attachments.length === 0) {
+      const combined: string[] = [first.text];
+      const coalescedSendIds = [...(first.coalescedSendIds ?? [])];
+      const queue = [...this.queue.value];
+      let index = firstIndex + 1;
+      while (index < queue.length) {
+        const next = queue[index];
+        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.inputSource !== 'voice' || next.attachments.length > 0) break;
+        combined.push(next.text);
+        coalescedSendIds.push(next.sendId, ...(next.coalescedSendIds ?? []));
+        queue.splice(index, 1);
+      }
+      if (combined.length > 1) {
+        queue[firstIndex] = { ...first, text: combined.join(' '), coalescedSendIds: [...new Set(coalescedSendIds.filter(sendId => sendId !== first.sendId))] };
+        this.queue.value = queue;
+        this.persist();
+      }
+    }
+    this.dispatchQueuedMessage(first.id);
   }
 
   // ─── Run control ────────────────────────────────────────────────
   stop(): void {
-    this.stopHandler?.();
+    if (this.thread.value.remote) { this.remoteStop?.(); return }
+    if (this.remoteDraftSelected) return;
+    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering');
+    this.queue.value = this.queue.value.map(message => ({
+      ...message,
+      ...(message.deliveryStatus === 'delivering' ? { deliveryStatus: 'pending' as const } : {}),
+      cancelledByStop: true,
+    }));
+    this.persist();
+    this.stopHandler?.(inFlight.flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]));
     this.transitionRun({ type: 'stop' });
   }
 
   continueRun(): void {
+    if (this.remoteDraftSelected || this.thread.value.remote) return;
     this.continueHandler?.();
     this.transitionRun({ type: 'continue' });
   }
 
   /** Adapter hook — set after construction so backend stop/continue flow through. */
-  setRunHandlers(handlers: { onStop?: () => void; onContinue?: () => void }): void {
+  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void }): void {
     this.stopHandler = handlers.onStop;
     this.continueHandler = handlers.onContinue;
+    this.cancelSendHandler = handlers.onCancelSends;
+  }
+
+  acknowledgeHumanSend(receipt: HumanSendReceipt): void {
+    const queued = this.queue.value.find(message => message.sendId === receipt.sendId);
+    if (!queued) return;
+    if (receipt.status === 'accepted') {
+      this.queue.value = this.queue.value.filter(message => message.sendId !== receipt.sendId);
+    } else if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
+    } else {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true });
+    }
+    this.persist();
+  }
+
+  /** A renderer-level route check may discover a live run after this controller reported idle. */
+  markHumanSendQueued(sendId: string): void {
+    const queued = this.queue.value.find(message => message.sendId === sendId);
+    if (!queued) return;
+    this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
+  }
+
+  private updateQueuedMessage(id: QueuedId, patch: Partial<QueuedMessage>): void {
+    this.queue.value = this.queue.value.map(message => message.id === id ? { ...message, ...patch } : message);
+    this.persist();
+  }
+
+  private enqueueQueuedDispatch(id: QueuedId): void {
+    const key = String(id);
+    if (this.dispatchingQueuedIds.has(key)) return;
+    this.dispatchingQueuedIds.add(key);
+    this.queuedSendDispatch = this.queuedSendDispatch.catch(() => undefined).then(() => this.dispatchQueuedMessage(id));
+    void this.queuedSendDispatch.then(
+      () => this.dispatchingQueuedIds.delete(key),
+      () => this.dispatchingQueuedIds.delete(key),
+    );
+  }
+
+  private async dispatchQueuedMessage(id: QueuedId): Promise<void> {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued || queued.cancelledByStop) return;
+    const running = isRunning(this.runState.value);
+    const route: HumanSendRoute = running ? 'steer' : 'idle';
+    const options: SendOptions = {
+      sendId: queued.sendId,
+      ...(queued.coalescedSendIds?.length ? { coalescedSendIds: [...queued.coalescedSendIds] } : {}),
+      route,
+      path: route === 'steer' ? 'injected' : 'sent_fresh',
+      enqueuedAtMs: queued.enqueuedAtMs,
+      queueId: String(queued.id),
+      ...(queued.inputSource ? { inputSource: queued.inputSource } : {}),
+      ...(queued.voiceTurnId ? { voiceTurnId: queued.voiceTurnId } : {}),
+      ...(queued.voiceIdentity ? { voiceIdentity: queued.voiceIdentity } : {}),
+      ...(queued.useCaseIntent ? { useCaseIntent: queued.useCaseIntent } : {}),
+      ...(queued.agentId ? { agentId: queued.agentId } : {}),
+    };
+    if (running && (queued.attachments.length || queued.useCaseIntent || queued.agentId || queued.inputSource === 'voice')) return;
+    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route });
+    try {
+      if (running && this.injectHandler && !queued.useCaseIntent && !queued.agentId) {
+        this.autoTitleFromFirstUserMessage(queued.text);
+        await this.injectHandler(queued.text, [...queued.attachments], options);
+      } else if (this.sendHandler) {
+        this.autoTitleFromFirstUserMessage(queued.text);
+        await this.sendHandler(queued.text || '(attached)', [...queued.attachments], options);
+      } else {
+        this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+      }
+    } catch {
+      const latest = this.queue.value.find(message => message.id === id);
+      if (latest && !latest.cancelledByStop) this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+    }
+  }
+
+  private async deleteMessagesDurably(messageIds: MessageId[]): Promise<void> {
+    const threadId = this.thread.value.id;
+    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+    await ipcRenderer.invoke('chat-messages:delete-messages', { threadId, messageIds: messageIds.map(String) });
   }
 
   // ─── Message CRUD ───────────────────────────────────────────────
+  private olderPagesLoaded = 0;
+
+  prependOlder(messages: Message[]): void {
+    const ids = new Set(this.thread.value.messages.map(message => message.id));
+    const older = messages.filter(message => {
+      if (ids.has(message.id)) return false;
+      ids.add(message.id);
+      return true;
+    });
+    if (!older.length) return;
+    this.olderPagesLoaded++;
+    this.thread.value = { ...this.thread.value, messages: [...older, ...this.thread.value.messages], updatedAt: Date.now() };
+  }
+
+  releaseOlderPages(): void {
+    if (!this.olderPagesLoaded) return;
+    this.olderPagesLoaded = 0;
+    const messages = new MessageWindow().trim(this.thread.value.messages);
+    this.thread.value = { ...this.thread.value, messages };
+  }
+
   appendMessage(m: Message): void {
     m = this.stampAuthor(m);
+    const messages = this.olderPagesLoaded ? [...this.thread.value.messages, m] : new MessageWindow().trim([...this.thread.value.messages, m]);
     this.thread.value = {
       ...this.thread.value,
-      messages:  [...this.thread.value.messages, m],
+      messages,
       updatedAt: Date.now(),
     };
     this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: m });
@@ -410,8 +609,20 @@ export class ChatController {
   }
 
   setHeartbeat(config: ChatHeartbeatConfig): void {
-    this.heartbeat.value = { ...config };
+    this.heartbeat.value = normalizeChatHeartbeatConfig(config);
     this.persist();
+  }
+
+  /**
+   * Saves a heartbeat exactly as the backend scheduler confirmed it, including the real start
+   * and six-hour deadline. Tab state must never hold an enabled heartbeat without its deadline:
+   * re-registering one after a crash would open a fresh six-hour window.
+   */
+  confirmHeartbeat(status: ChatHeartbeatConfig): void {
+    this.setHeartbeat({
+      intervalMinutes: status.intervalMinutes, message: status.message,
+      startedAt: status.startedAt ?? null, expiresAt: status.expiresAt ?? null, setBy: status.setBy,
+    });
   }
 
   setBackendThreadId(threadId: string): void {
@@ -420,8 +631,11 @@ export class ChatController {
     this.persist();
   }
 
-  updateMessage<T extends Message>(id: MessageId, patch: Partial<T>): void {
-    const idx = this.thread.value.messages.findIndex(m => m.id === id);
+  updateMessage<T extends Message>(id: MessageId, patch: Partial<T>, knownIndex?: number): void {
+    const messages = this.thread.value.messages;
+    const idx = knownIndex !== undefined && messages[knownIndex]?.id === id
+      ? knownIndex
+      : knownIndex === undefined ? messages.findIndex(m => m.id === id) : -1;
     if (idx < 0) return;
     const next = [...this.thread.value.messages];
     next[idx] = { ...next[idx], ...patch } as Message;
@@ -443,6 +657,8 @@ export class ChatController {
   }
 
   removeMessage(id: MessageId): void {
+    if (this.thread.value.remote) return;
+    void this.deleteMessagesDurably([id]);
     this.thread.value = {
       ...this.thread.value,
       messages:  this.thread.value.messages.filter(m => m.id !== id),
@@ -452,6 +668,7 @@ export class ChatController {
   }
 
   editMessage(id: MessageId, text: string): void {
+    if (this.thread.value.remote) return;
     const msg = this.thread.value.messages.find(m => m.id === id);
     if (msg?.kind !== 'user') return;
     this.updateMessage<UserMessage>(id, { text });
@@ -459,6 +676,7 @@ export class ChatController {
   }
 
   regenerate(fromId: MessageId): void {
+    if (this.remoteDraftSelected || this.thread.value.remote) return;
     // Find the last user message at-or-before fromId and re-send from there.
     const msgs = this.thread.value.messages;
     const idx = msgs.findIndex(m => m.id === fromId);
@@ -467,6 +685,8 @@ export class ChatController {
     while (userIdx >= 0 && msgs[userIdx].kind !== 'user') userIdx--;
     if (userIdx < 0) return;
     const user = msgs[userIdx] as UserMessage;
+    const removedIds = msgs.slice(userIdx + 1).map(message => message.id);
+    if (removedIds.length) void this.deleteMessagesDurably(removedIds);
     this.thread.value = {
       ...this.thread.value,
       messages:  msgs.slice(0, userIdx + 1),
@@ -733,7 +953,7 @@ export class ChatController {
     };
   }
 
-  /** Replace only DB-backed tabs; transient HTML/workflow reply tabs are untouched. */
+  /** Replace only DB-backed tabs; transient workflow/patch tabs are untouched. */
   syncPersistentArtifacts(artifacts: Artifact[]): void {
     const transient = this.artifacts.value.list.filter(item => !item.persistent);
     const list = [...transient, ...artifacts];
@@ -834,8 +1054,9 @@ export class ChatController {
 
   // ─── Serialization / hydration ──────────────────────────────────
   serialize(): ThreadState {
+    const thread = this.thread.value;
     const state: ThreadState = {
-      thread:           this.thread.value,
+      thread:           thread.remote ? { ...thread, messages: thread.messages.filter(message => message.kind !== 'streaming') } : thread,
       runState:         this.runState.value,
       queue:            [...this.queue.value],
       staged:           [...this.staged.value],
@@ -848,9 +1069,70 @@ export class ChatController {
       connection:       this.connection.value,
       model:            this.model.value,
       heartbeat:        this.heartbeat.value,
+      ...(this.partialHistory ? { partialHistory: true } : {}),
     };
     this.bus.emit({ kind: 'threadSerialized', threadId: this.thread.value.id });
     return state;
+  }
+
+  /**
+   * Fill in canonical history (e.g. the full DB thread) behind a tail-only cached copy.
+   * Messages already here win, since they may be newer or edited; messages the canonical
+   * list does not have yet stay after it. Nothing else in the chat changes.
+   */
+  mergeCanonicalHistory(canonical: readonly Message[]): void {
+    const current = this.thread.value.messages;
+    const byId = new Map(current.map(message => [message.id, message]));
+    const canonicalIds = new Set(canonical.map(message => message.id));
+    const merged = [...canonical.map(message => byId.get(message.id) ?? message), ...current.filter(message => !canonicalIds.has(message.id))];
+    // The full history is now known, so later saves are complete snapshots again.
+    this.partialHistory = false;
+    if (merged.length === current.length) return;
+    this.thread.value = { ...this.thread.value, messages: merged };
+  }
+
+  /**
+   * Settle tool cards only after the backend confirms this thread is idle.
+   * Hydration is deliberately non-authoritative: another renderer can mount
+   * while the backend graph and its tool call are still live.
+   */
+  settleInterruptedToolSteps(cutoff = Date.now()): void {
+    if (this.isRunning.value) return;
+
+    const now = Date.now();
+    let changed = false;
+    for (const [index, message] of this.thread.value.messages.entries()) {
+      if (message.kind !== 'tool' || message.status !== 'running') continue;
+      const metadata = typeof message.meta === 'object' && message.meta !== null ? message.meta : undefined;
+      const step = metadata?.step;
+      const startedAt = typeof step?.startedAt === 'number' && Number.isFinite(step.startedAt) ? step.startedAt : message.createdAt;
+      if (startedAt > cutoff) continue;
+      const endedAt = typeof step?.endedAt === 'number' && Number.isFinite(step.endedAt) ? step.endedAt : undefined;
+      if (endedAt !== undefined && typeof step?.ok === 'boolean') {
+        this.updateMessage<ToolMessage>(message.id, {
+          status: step.ok ? 'ok' : 'error',
+          error: step.ok ? undefined : message.error ?? 'Tool step failed.',
+        }, index);
+        changed = true;
+        continue;
+      }
+
+      const settledAt = endedAt ?? now;
+      this.updateMessage<ToolMessage>(message.id, {
+        status: 'error',
+        error: message.error ?? 'Interrupted after app restart.',
+        ...(step ? { meta: { ...metadata, step: {
+          ...step,
+          endedAt: settledAt,
+          durationMs: typeof step.durationMs === 'number' && Number.isFinite(step.durationMs)
+            ? step.durationMs
+            : Number.isFinite(step.startedAt) ? Math.max(0, settledAt - step.startedAt) : 0,
+          ok: false,
+        } } } : {}),
+      }, index);
+      changed = true;
+    }
+    if (changed) this.persist();
   }
 
   hydrate(state: ThreadState): void {
@@ -858,24 +1140,55 @@ export class ChatController {
     // DB-restored blobs often lack it; dropping it left per-chat features
     // (heartbeat, sub-agent cards) unable to find their backend thread.
     const backendThreadId = this.thread.value.backendThreadId ?? state.thread.backendThreadId;
-    this.thread.value = backendThreadId ? { ...state.thread, backendThreadId } : state.thread;
+    const bounded = new MessageWindow().trim(state.thread.messages);
+    const messagesChanged = bounded.length !== state.thread.messages.length ||
+      bounded.some((message, index) => message !== state.thread.messages[index]);
+    const restored = messagesChanged ? { ...state.thread, messages: bounded } : state.thread;
+    this.thread.value = backendThreadId ? { ...restored, backendThreadId } : restored;
     // Never rehydrate a non-idle runState across a process restart.
     // The backend (ci.graphRunning via PersonaAdapter.syncRunState) is the
     // authoritative source for whether work is in flight; if we restored
     // `thinking`/`streaming`/`tool` from localStorage the composer would
     // show a stop button forever when the backend isn't actually running.
     this.runState.value = runIdle();
-    this.queue.value = [...state.queue];
+    this.queue.value = this.restoreQueuedMessages(state.queue);
     this.staged.value = [...state.staged];
     this.voice.value = state.voice;
-    this.artifacts.value = { list: [...state.artifacts], activeId: state.activeArtifactId };
+    this.artifacts.value = this.restoreArtifacts(state);
     this.popover.value = popoverClosed();
     this.modals.value = { which: null };
     this.sidebar.value = state.sidebar;
     this.connection.value = state.connection;
     this.model.value = state.model;
-    this.heartbeat.value = state.heartbeat ?? defaultChatHeartbeatConfig();
+    this.partialHistory = state.partialHistory === true;
+    this.heartbeat.value = normalizeChatHeartbeatConfig(state.heartbeat ?? defaultChatHeartbeatConfig());
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
+  }
+
+  private restoreArtifacts(state: ThreadState): { list: Artifact[]; activeId: ArtifactId | null } {
+    // Older builds persisted the promoted copy alongside the transcript message.
+    const promotedIds = new Set(state.thread.messages.flatMap(message =>
+      message.kind === 'html' && message.artifactId ? [message.artifactId] : [],
+    ));
+    const list = state.artifacts.filter(artifact =>
+      artifact.persistent || artifact.kind !== 'html' || !promotedIds.has(artifact.id),
+    );
+    const removedActive = state.activeArtifactId && promotedIds.has(state.activeArtifactId)
+      && !list.some(artifact => artifact.id === state.activeArtifactId);
+    return { list, activeId: removedActive ? null : state.activeArtifactId };
+  }
+
+  private restoreQueuedMessages(queue: QueuedMessage[]): QueuedMessage[] {
+    return queue.map(message => ({
+      ...message,
+      sendId: message.sendId ?? newHumanSendId(),
+      route: message.route ?? (message.useCaseIntent || message.agentId || message.inputSource === 'voice' ? 'new_turn' : 'steer'),
+      // A renderer restart cannot still be awaiting the old IPC receipt.
+      // Re-dispatch with the stable sendId; the backend receipt ledger makes
+      // that retry idempotent if the original delivery was already accepted.
+      deliveryStatus: 'pending',
+      enqueuedAtMs: message.enqueuedAtMs ?? message.queuedAt,
+    }));
   }
 
   // ─── Helpers ────────────────────────────────────────────────────

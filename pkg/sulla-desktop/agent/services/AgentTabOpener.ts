@@ -15,12 +15,18 @@
  */
 
 import { applyThreadAgentRoute, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
+import { AgentOrchestratorMessageFormatter } from './AgentOrchestratorMessageFormatter';
 import { GraphRegistry } from './GraphRegistry';
 import { getWebSocketClientService } from './WebSocketClientService';
+import { installWorkerRoute } from './WorkerModelRouting';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
 import { getJob, type AgentJob } from '../tools/agents/jobRegistry';
+import { resolveLaunchModelPrecedence, type ModelDecision } from '../languagemodels/modelPrecedence';
+import { modelRouter } from '../languagemodels/modelRouter';
 
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
+
+import type { WorkerModelRoute } from '../languagemodels/workerModelBindings';
 
 const READINESS_TIMEOUT_MS = 10_000;
 const readinessWaiters = new Map<string, { threadId: string; finish: (ready: boolean) => void }>();
@@ -74,12 +80,13 @@ function sendAgentCommand(payload: Record<string, unknown>): boolean {
   return true;
 }
 
-function emitProactive(channel: string, threadId: string, headline: string, body: string): void {
+function emitProactive(channel: string, threadId: string, headline: string, body: string, agentReporting: 'brief' | 'standard'): void {
   getWebSocketClientService().send(channel, {
     type: 'chat_message',
     data: {
       threadId,
       kind: 'proactive',
+      agentReporting,
       role: 'assistant',
       headline,
       body,
@@ -89,20 +96,25 @@ function emitProactive(channel: string, threadId: string, headline: string, body
 }
 
 export interface OpenAgentTabInput {
-  jobId:            string;
-  childThreadId:    string;
-  childAgent:       RoutableAgent;
-  title:            string;
-  parentThreadId:   string;
-  parentAgentId:    string;
-  parentAgentName:  string;
-  depth:            number;
-  focus:            boolean;
+  jobId:             string;
+  childThreadId:     string;
+  childAgent:        RoutableAgent;
+  title:             string;
+  parentThreadId:    string;
+  parentAgentId:     string;
+  parentAgentName:   string;
+  depth:             number;
+  focus:             boolean;
   /** Full first-turn message: brief plus contract footer. */
-  prompt:           string;
+  prompt:            string;
   /** Dead-run keys the child's activity must touch. */
-  activityKeys:     string[];
-  runOverrides?: { model?: string; provider?: string; runLocation?: 'vm' | 'container' };
+  activityKeys:      string[];
+  workerModelRoute?: WorkerModelRoute;
+  modelDecision?: ModelDecision;
+  modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
+  workflowStep?: import('../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
+  providerCliSnapshot?: import('../../shared/providerCliSelection').ProviderCliSnapshot;
+  runOverrides?: { model?: string; provider?: string; effort?: string; runLocation?: 'vm' | 'container' };
 }
 
 /** Prime the child thread, open its tab and dispatch the brief. Throws on failure. */
@@ -110,13 +122,22 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
   const { state } = await GraphRegistry.getOrCreateAgentGraph(input.childAgent.graphAgentId, input.childThreadId);
   applyThreadAgentRoute(state, input.childAgent);
   const meta = state.metadata as any;
+  const precedence = resolveLaunchModelPrecedence({ override: input.runOverrides, workerModelRoute: input.workerModelRoute });
+  installWorkerRoute(state, precedence.workerModelRoute, { jobId: input.jobId, taskIndex: 0 });
   meta.agent = { ...(meta.agent ?? {}), ...Object.fromEntries(Object.entries(input.runOverrides ?? {}).filter(([, value]) => value !== undefined)) };
-  if (input.runOverrides?.model || input.runOverrides?.provider) {
-    const { getAgentOverrideService } = await import('../languagemodels');
-    if (!await getAgentOverrideService(meta.agent)) throw new Error('Requested provider/model could not be resolved; refusing fallback');
-  }
+  if (precedence.step === 'override') await modelRouter.resolve('agents', precedence.choice).catch(() => {
+    const requested = precedence.requested!;
+    throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+  });
+  meta.modelDecision = input.modelDecision ?? { requested: precedence.requested, ran: null, step: precedence.step, ...(precedence.reason ? { reason: precedence.reason } : {}) };
+  if (input.modelOverride) meta.modelOverride = input.modelOverride;
+  else delete meta.modelOverride;
+  meta.modelDecisionTask = { jobId: input.jobId, taskIndex: 0, generation: 1, threadId: input.childThreadId };
   meta.activityKeys = input.activityKeys;
   meta.delegatedJobId = input.jobId;
+  meta.delegatedTaskIndex = 0;
+  meta.productOwnerWorkflowStep = input.workflowStep;
+  if (input.providerCliSnapshot) meta.providerCliSnapshot = input.providerCliSnapshot;
   await saveThreadState(state);
 
   const rendererReady = waitForRenderer(input.jobId, input.childThreadId);
@@ -142,7 +163,7 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
   // desktop-channel adapter subscribes. If the renderer is slow, dispatch
   // after the timeout; the tab hydrates from the saved thread when it mounts.
   await rendererReady;
-  emitProactive(SULLA_DESKTOP_CHANNEL_ID, input.childThreadId, `Launched by ${ input.parentAgentName }`, input.prompt);
+  emitProactive(SULLA_DESKTOP_CHANNEL_ID, input.childThreadId, `Launched by ${ input.parentAgentName }`, input.prompt, 'standard');
   await getWebSocketClientService().send(SULLA_DESKTOP_CHANNEL_ID, {
     type: 'user_message',
     data: {
@@ -204,7 +225,7 @@ export async function messageAgentTab(threadId: string, agentId: string, message
     type: 'inject_message',
     data: {
       threadId,
-      content:  `[Message from orchestrator]\n${ message }`,
+      content:  new AgentOrchestratorMessageFormatter().format(message, String(meta.jobMessageKind ?? '')),
       metadata: {
         agentId,
         source:      'orchestrator_job_message',
@@ -219,10 +240,10 @@ export async function messageAgentTab(threadId: string, agentId: string, message
 export async function stopAgentTab(threadId: string, reason: string): Promise<void> {
   const ws = getWebSocketClientService();
   await ws.send(SULLA_DESKTOP_CHANNEL_ID, { type: 'stop_run', data: { threadId } });
-  emitProactive(SULLA_DESKTOP_CHANNEL_ID, threadId, 'Stopped by the parent agent', reason);
+  emitProactive(SULLA_DESKTOP_CHANNEL_ID, threadId, 'Stopped by the parent agent', reason, 'brief');
 }
 
 /** Tell a tab child its return landed. */
 export function confirmAgentTabReturn(threadId: string, contractName: string): void {
-  emitProactive(SULLA_DESKTOP_CHANNEL_ID, threadId, 'Contract returned', `Returned ${ contractName } to the parent chat.`);
+  emitProactive(SULLA_DESKTOP_CHANNEL_ID, threadId, 'Contract returned', `Returned ${ contractName } to the parent chat.`, 'brief');
 }

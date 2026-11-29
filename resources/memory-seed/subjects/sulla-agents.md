@@ -24,7 +24,7 @@ Sulla launches bounded agent jobs with `meta/spawn_agent`. The live directory de
 - Monitor: use delivered progress check-ins and completion wake-ups rather than busy-polling; report meaningful progress to the human, and recover or finish work yourself if a job dies or stops early.
 - Review: inspect the worker's diff and evidence yourself, then run the required tests and build at the integration stage; the parent remains accountable for what ships.
 - Clean up: after confirming the pushed remote head equals the local head, remove the worktree, prune it, delete the local branch, and remove scratch, briefs, logs, and build artifacts; recreate from the remote branch if later changes are needed.
-- Worker selection follows the task: use `codex-sol-worker` or `codex-luna-worker` for code, `opus-worker` for video, creative, and visual work, and `haiku-worker` for light mechanical work. Confirm the live directory before launch because available definitions can change.
+- Worker selection follows the task: use `builder` or `quick-fixer` for code, `advisor` for video, creative, and visual work, and `lookup` for light mechanical work. Confirm the live directory before launch because available definitions can change.
 - Container jobs use isolated guest workspaces. Cleanup removes safe workspaces and reports a recovery path when a workspace must be retained.
 - Completed jobs are kept for a limited history period; `check_agent_jobs` reports when a requested job has expired.
 
@@ -37,6 +37,7 @@ Sulla launches bounded agent jobs with `meta/spawn_agent`. The live directory de
 - DO: Treat about 15 minutes without a useful check-in, or an ended task without a result, as a recovery signal. Why: dead work should not strand the goal.
 - DO: Resume from the pushed branch or retained workspace and re-brief the exact gap. Why: recovery should preserve completed work.
 - DO: Review the diff and acceptance evidence before integrating. Why: a worker's summary and a valid contract are not proof.
+- DO: For code review, prefer a capable reviewer from a different model company than the model(s) that wrote the code when available. Check the actual model company, not the agent name, and ask for review without edits. If unavailable or unverified, keep the existing review path and state the limitation.
 - DO: Use a different agent to review high-stakes work. Why: independent review catches correlated mistakes.
 - DON'T: Poll running jobs. Why: completion wakes the parent and needless polling wastes time.
 - DON'T: Hand ownership of the goal to a worker. Why: the launching agent remains accountable for integration, verification, and cleanup.

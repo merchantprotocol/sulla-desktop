@@ -8,6 +8,13 @@ import { computed, reactive } from 'vue';
 
 import type { PersonaEmotion, PersonaStatus, PersonaTemplateId } from '@pkg/agent';
 import { AgentPersonaService } from '@pkg/agent';
+import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+
+/** The only remote A2A metadata the chat transcript is allowed to consume. */
+export interface RemoteA2aMessageMetadata {
+  remoteA2a?: A2aInboundEnvelope;
+  remoteA2aStop?: RemoteA2aStopMetadata;
+}
 
 export interface ChatMessage {
   id:        string;
@@ -15,9 +22,23 @@ export interface ChatMessage {
   threadId?: string;
   role:      'user' | 'assistant' | 'error' | 'system';
   content:   string;
+  metadata?: RemoteA2aMessageMetadata;
+  readinessCleared?: boolean;
+  terminalRunError?: boolean;
+  decisionFollowUpId?: string;
+  chatToolActivity?: import('../../tools/ChatToolReporting').ChatToolActivity;
+  agentReporting?: 'brief' | 'standard';
+  reportingActivity?: 'status' | 'tool';
+  replyStreamId?: string;
+  /** Text segment of the reply stream; a closed bubble reopens only for its own segment. */
+  replySegment?: number;
+  replyAttribution?: { agent?: string; model?: string };
+  modelStatus?:      import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue;
   voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number };
   fileReferences?: Array<Record<string, unknown>>;
-  kind?:     'text' | 'tool' | 'tool_approval' | 'tool_question' | 'planner' | 'critic' | 'progress' | 'error' | 'thinking' | 'channel_message' | 'workflow_node' | 'workflow_document' | 'html' | 'sub_agent_activity' | 'sub_agent_exchange' | 'voice_interim' | 'streaming' | 'speak' | 'citation' | 'file_patch' | 'proactive' | 'notice';
+  inlineFileReference?: { file_id: string; collection_id: string; tool_call_id: string; thread_id: string; };
+  kind?:     'text' | 'tool' | 'tool_approval' | 'tool_question' | 'planner' | 'critic' | 'progress' | 'error' | 'thinking' | 'channel_message' | 'a2a_delivery_status' | 'workflow_node' | 'workflow_document' | 'html' | 'sub_agent_activity' | 'sub_agent_exchange' | 'voice_interim' | 'streaming' | 'speak' | 'citation' | 'file_patch' | 'proactive' | 'notice' | 'inline_file_reference';
+  a2aDeliveryStatus?: { messageId: string; status: 'sent' | 'delivered' | 'failed'; reason?: string };
   image?: {
     dataUrl:      string;
     alt?:         string;
@@ -26,16 +47,16 @@ export interface ChatMessage {
   };
   toolCard?: {
     toolRunId:     string;
-    toolName:      string;
+    toolName:      string; providerTool?: boolean; toolPayloadRef?: { threadId: string; toolRunId: string };
     description?:  string;
     status:        'running' | 'success' | 'failed';
     args?:         Record<string, unknown>;
     result?:       unknown;
     error?:        string | null;
-    /** Human-friendly display fields populated by toolCardFormatters */
-    label?:        string;
+    label?:        string; // label/summary: display fields from toolCardFormatters
     summary?:      string;
     input?:        string;
+    inputIsFull?:  boolean; // input is the complete serialized args, not a formatter summary
     output?:       string;
     outputFormat?: 'text' | 'code' | 'url' | 'json';
   };
@@ -44,6 +65,8 @@ export interface ChatMessage {
     senderChannel: string;
     fromThreadId?: string;
     toThreadId?:   string;
+    senderLabel?:  string;
+    senderJobId?:  string;
   };
   workflowNode?: {
     workflowRunId: string;
@@ -109,7 +132,7 @@ export interface ChatMessage {
   toolApproval?: {
     approvalId: string;
     reason:     string;
-    command:    string;
+    command:    string; title?: string; expiresAt?: number;
     origin?:    { kind: string; [field: string]: unknown };
   };
   /** Multiple-choice question surfaced as an interactive ToolQuestion card.
@@ -255,6 +278,16 @@ export class AgentPersonaRegistry {
       this.personaServices.set(key, service);
     }
     return this.personaServices.get(key)!;
+  }
+
+  /** Release renderer-owned state for a genuinely closed tab. */
+  release(agentId: string, tabId: string): boolean {
+    const key = `${ agentId }_${ tabId }`;
+    const service = this.personaServices.get(key);
+    if (!service) return false;
+    service.stopListening();
+    this.personaServices.delete(key);
+    return true;
   }
 
   getPersonaService(agentId: string): AgentPersonaService | undefined {

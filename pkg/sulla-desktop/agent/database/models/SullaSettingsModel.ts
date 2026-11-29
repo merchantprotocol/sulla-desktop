@@ -9,8 +9,15 @@ import crypto from 'crypto';
 import * as fs from 'fs/promises';
 
 import { ServiceSecretGenerator } from '../../app/Services/ServiceSecret/ServiceSecretGenerator';
+import { assertWorkflowWrite } from '../../services/WorkflowWriteAuthority';
+import { assertWorkerBindingsUnchanged } from '../../languagemodels/workerBindingAuthority';
+import { assertConfirmedCliUpdate } from '../../../shared/providerCliUpdateAuthority';
 import { BaseModel } from '../BaseModel';
 import { redisClient } from '../RedisClient';
+import { PRIMARY_COLOR_SETTING_KEY, sanitizePrimaryColor } from '@pkg/config/primaryColor';
+import { postgresClient } from '../PostgresClient';
+
+import type { PoolClient } from 'pg';
 
 import { SettingsBootstrapFile } from './SettingsBootstrapFile';
 
@@ -148,6 +155,9 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   // ──────────────────────────────────────────────
 
   private static isReady = false;
+  // Writes made while the renderer is using its file snapshot must win over
+  // the older snapshot when the database becomes available.
+  private static readonly pendingBootstrapWrites = new Map<string, unknown>();
 
   // Redis is the shared cache, but every read still used to query PostgreSQL
   // for cast metadata. Keep a short local cache to avoid per-second hot loops
@@ -157,6 +167,13 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
   private static invalidateLocal(property: string): void {
     this.localCache.delete(property);
+  }
+
+  /** Primary color is renderer-controlled CSS input and is normalized at every model boundary. */
+  private static sanitizeSettingValue(property: string, value: unknown, fallback: unknown): unknown {
+    if (property !== PRIMARY_COLOR_SETTING_KEY) return value;
+
+    return sanitizePrimaryColor(value) ?? sanitizePrimaryColor(fallback);
   }
 
   // Redis is only a cache in front of PostgreSQL. When it's restarting or in its
@@ -256,6 +273,15 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
           console.log('SullaSettingsModel: full bootstrap complete');
         }
 
+        // A setting can be changed before the DB gate opens even on an
+        // already-installed profile. Reconcile just those user writes (not
+        // the whole fallback snapshot) exactly once into the authoritative DB.
+        const pendingWrites = [...this.pendingBootstrapWrites.entries()];
+        for (const [property, value] of pendingWrites) {
+          await this.setSetting(property, value);
+          if (this.pendingBootstrapWrites.get(property) === value) this.pendingBootstrapWrites.delete(property);
+        }
+
         return; // success
       } catch (err) {
         lastErr = err;
@@ -324,7 +350,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   public static async getSetting(property: string, _default: any = null): Promise<any> {
     if (this.isReady) {
       const local = this.localCache.get(property);
-      if (local && local.expiresAt > Date.now()) return local.value;
+      if (local && local.expiresAt > Date.now()) return this.sanitizeSettingValue(property, local.value, _default);
       this.localCache.delete(property);
 
       // Redis → PG path (values are strings)
@@ -334,11 +360,11 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
         const setting = await this.find(property);
         if (setting) {
           const cast = setting.attributes.cast;
-          const value = this.castValue(cached, cast);
+          const value = this.sanitizeSettingValue(property, this.castValue(cached, cast), _default);
           this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
           return value;
         }
-        const value = this.castValue(cached); // fallback without cast
+        const value = this.sanitizeSettingValue(property, this.castValue(cached), _default); // fallback without cast
         this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
         return value;
       }
@@ -347,12 +373,13 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
         const value = setting.attributes.value;
         const cast = setting.attributes.cast;
         await this.cachePut(property, value);
-        const castValue = this.castValue(value, cast);
+        const castValue = this.sanitizeSettingValue(property, this.castValue(value, cast), _default);
         this.localCache.set(property, { value: castValue, expiresAt: Date.now() + this.localCacheTtlMs });
         return castValue;
       }
-      this.localCache.set(property, { value: _default, expiresAt: Date.now() + this.localCacheTtlMs });
-      return _default;
+      const fallback = this.sanitizeSettingValue(property, _default, _default);
+      this.localCache.set(property, { value: fallback, expiresAt: Date.now() + this.localCacheTtlMs });
+      return fallback;
     }
 
     // Fallback: always read fresh from disk
@@ -360,10 +387,10 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     try {
       const content = await fs.readFile(filePath, 'utf8');
       const data = JSON.parse(content) as Record<string, any>;
-      return property in data ? data[property] : _default;
+      return this.sanitizeSettingValue(property, property in data ? data[property] : _default, _default);
     } catch (err) {
       // File missing or invalid — return default silently
-      return _default;
+      return this.sanitizeSettingValue(property, _default, _default);
     }
   }
 
@@ -374,6 +401,19 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    * @returns
    */
   public static async setSetting(property: string, value: any, cast?: string): Promise<void> {
+    if (property === PRIMARY_COLOR_SETTING_KEY) {
+      const sanitized = sanitizePrimaryColor(value);
+      if (!sanitized) return;
+      value = sanitized;
+      cast = 'string';
+    }
+    assertWorkflowWrite(property);
+    if (property === 'approvedProviderCliVersions') assertConfirmedCliUpdate();
+    if (property === 'modelRouting') {
+      const previous = await this.get(property, null);
+      assertWorkerBindingsUnchanged(previous?.workerBindings, value?.workerBindings);
+      assertWorkerBindingsUnchanged(previous?.workerInheritance, value?.workerInheritance);
+    }
     const valueCast = cast || typeof value;
     const stringValue = this.toStringValue(value, valueCast);
 
@@ -394,7 +434,31 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       return;
     }
 
+    this.pendingBootstrapWrites.set(property, value);
     await this.writeBootstrapSetting(property, value);
+  }
+
+  /** Commit a routing change and its published definition together, using the primary settings row. */
+  public static async projectModelRouting(
+    project: (client: PoolClient, current: any) => Promise<unknown>,
+  ): Promise<void> {
+    const property = 'modelRouting';
+    if (!this.isReady) throw new Error('Routing settings are still loading. The file publication will be retried.');
+    const value = await postgresClient.transaction(async client => {
+      const row = (await client.query<{ value: string }>('SELECT value FROM sulla_settings WHERE property=$1 FOR UPDATE', [property])).rows[0];
+      if (!row) throw new Error('Routing settings are not initialized. The file publication will be retried.');
+      const current = JSON.parse(row.value);
+      const next = await project(client, current);
+      const routing = next as { workerBindings?: unknown; workerInheritance?: unknown };
+      assertWorkerBindingsUnchanged(current?.workerBindings, routing.workerBindings);
+      assertWorkerBindingsUnchanged(current?.workerInheritance, routing.workerInheritance);
+      const serialized = JSON.stringify(next);
+      await client.query('UPDATE sulla_settings SET value=$2,"cast"=$3 WHERE property=$1', [property, serialized, 'json']);
+      return serialized;
+    });
+    this.invalidateLocal(property);
+    await this.cachePut(property, value);
+    this.invalidateLocal(property);
   }
 
   // The pre-database settings file: atomic, serialised, corruption-safe I/O.
@@ -412,6 +476,12 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
   /** Write one property to the bootstrap file, whether or not the database is ready. */
   public static writeBootstrapSetting(property: string, value: unknown): Promise<void> {
+    if (property === PRIMARY_COLOR_SETTING_KEY) {
+      const sanitized = sanitizePrimaryColor(value);
+      if (!sanitized) return Promise.resolve();
+      value = sanitized;
+    }
+
     return this.bootstrapFile.write(property, value);
   }
 
@@ -440,6 +510,13 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   // ──────────────────────────────────────────────
 
   public static async delete(property: string): Promise<void> {
+    assertWorkflowWrite(property);
+    if (property === 'approvedProviderCliVersions') assertConfirmedCliUpdate();
+    if (property === 'modelRouting') {
+      const previous = await this.get(property, null);
+      assertWorkerBindingsUnchanged(previous?.workerBindings, undefined);
+      assertWorkerBindingsUnchanged(previous?.workerInheritance, undefined);
+    }
     if (isRendererProcess()) {
       return getIpcRenderer().invoke('sulla-settings-delete', property);
     }
@@ -509,7 +586,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
             // Get cast info from database
             const setting = await this.find(key);
             const cast = setting?.attributes.cast;
-            result[key] = this.castValue(value, cast);
+            const clean = this.sanitizeSettingValue(key, this.castValue(value, cast), null);
+            if (key !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[key] = clean;
           }
         }
         return result;
@@ -525,7 +603,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
         const result: Record<string, any> = {};
         for (const setting of settings) {
-          result[setting.property] = this.castValue(setting.value, setting.cast);
+          const clean = this.sanitizeSettingValue(setting.property, this.castValue(setting.value, setting.cast), null);
+          if (setting.property !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[setting.property] = clean;
         }
         return result;
       } catch (error) {
@@ -545,7 +624,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
       for (const [key, value] of Object.entries(data)) {
         if (regex.test(key)) {
-          result[key] = value;
+          const clean = this.sanitizeSettingValue(key, value, null);
+          if (key !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[key] = clean;
         }
       }
 

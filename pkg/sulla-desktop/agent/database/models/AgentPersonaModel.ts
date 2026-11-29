@@ -6,13 +6,15 @@
 // AgentPersonaService.ts
 import { computed, reactive, ref } from 'vue';
 
-import { createMessageDispatcher, type DispatchContext } from './MessageDispatcher';
+import { createMessageDispatcher, type DispatchContext, type SpeakListener } from './MessageDispatcher';
 import { AgentPersonaRegistry } from '../registry/AgentPersonaRegistry';
 
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
 import { personaLogger as console } from '@pkg/agent/utils/agentLogger';
 
 import type { ChatMessage, AgentRegistryEntry } from '../registry/AgentPersonaRegistry';
+import { MessageWindow } from '@pkg/pages/chat/messages/MessageWindow';
+import type { HumanSendDispatch, HumanSendReceipt } from '@pkg/shared/HumanSend';
 
 export type PersonaTemplateId =
   | 'terminal'
@@ -83,6 +85,7 @@ export class AgentPersonaService {
   private wsService = getWebSocketClientService();
   private readonly wsUnsub = new Map<string, () => void>();
   private readonly dispatcher = createMessageDispatcher();
+  private readonly sendRetryDelays = [250, 750, 1500];
 
   readonly messages:     ChatMessage[] = reactive([]);
   /**
@@ -96,7 +99,9 @@ export class AgentPersonaService {
    * Direct speak event listeners — allows VoicePipeline to receive speak events
    * without watching the messages array (lower latency, no deep watcher overhead).
    */
-  private readonly speakListeners: ((text: string, threadId: string, pipelineSequence: number | null) => void)[] = [];
+  private readonly speakListeners: SpeakListener[] = [];
+  private readonly humanSendReceiptListeners = new Set<(receipt: HumanSendReceipt) => void>();
+  private readonly optimisticHumanSendIds = new Set<string>();
 
   graphRunning = ref(false);
   waitingForUser = ref(false);
@@ -191,17 +196,18 @@ export class AgentPersonaService {
   }
 
   // Kept old signature for compatibility, but agentId is now ignored (service owns its channel)
-  async addUserMessage(_agentId: string, content: string, metadata?: Record<string, unknown>): Promise<boolean> {
-    return this._addUserMessage(content, metadata);
+  async addUserMessage(_agentId: string, content: string, metadata?: Record<string, unknown>, humanSend?: HumanSendDispatch): Promise<boolean> {
+    return this._addUserMessage(content, metadata, humanSend);
   }
 
   // Internal clean version
-  private async _addUserMessage(content: string, extraMetadata?: Record<string, unknown>): Promise<boolean> {
-    const hasAttachments = Array.isArray(extraMetadata?.attachments) && (extraMetadata.attachments).length > 0;
+  private async _addUserMessage(content: string, extraMetadata?: Record<string, unknown>, humanSend?: HumanSendDispatch): Promise<boolean> {
+    const hasAttachments = (Array.isArray(extraMetadata?.attachments) && (extraMetadata.attachments).length > 0)
+      || (Array.isArray(extraMetadata?.fileReferences) && (extraMetadata.fileReferences).length > 0);
     if (!content.trim() && !hasAttachments) return false;
 
     const id = this.state.agentId;
-    console.log(`[AgentPersonaService] _addUserMessage() — channel="${ id }", threadId="${ this.state.threadId || '(none)' }", content="${ content.slice(0, 80) }"`);
+    console.log(`[AgentPersonaService] _addUserMessage() — channel="${ id }", threadId="${ this.state.threadId || '(none)' }"`);
     this.stopReason.value = null;
     this.waitingForUser.value = false;
     this.currentActivity.value = 'Thinking';
@@ -210,11 +216,11 @@ export class AgentPersonaService {
     const attachments = extraMetadata?.attachments as any[] | undefined;
     const firstImage = attachments?.find((a: any) => a?.type === 'image' && a?.source?.data);
     const localMessage: any = {
-      id:        `user_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`,
+      id:        humanSend ? `user_${ humanSend.sendId }` : `user_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`,
       channelId: id,
       threadId:  this.state.threadId,
       role:      'user',
-      content:   content || (firstImage ? '(image attached)' : ''),
+      content:   content || (firstImage ? '(image attached)' : '(attached)'),
       ...(extraMetadata?.voiceIdentity ? { voiceIdentity: extraMetadata.voiceIdentity } : {}),
     };
     if (Array.isArray(extraMetadata?.fileReferences)) localMessage.fileReferences = extraMetadata.fileReferences;
@@ -224,27 +230,21 @@ export class AgentPersonaService {
         contentType: firstImage.source.media_type,
       };
     }
-    this.messages.push(localMessage);
-    this.markMessagesChanged();
+    this.appendOptimisticHumanMessage(localMessage, humanSend);
 
     this.registry.setLoading(id, true);
 
-    let delivered: boolean;
-    try {
-      console.log(`[AgentPersonaService] _addUserMessage() — sending via WebSocket to channel="${ id }"...`);
-      delivered = await this.wsService.send(id, {
+    console.log(`[AgentPersonaService] _addUserMessage() — sending via WebSocket to channel="${ id }"...`);
+    const result = await this.sendWithRetry(id, {
         type:      'user_message',
-        data:      { role: 'user', content, threadId: this.state.threadId, metadata: extraMetadata },
+        data:      { role: 'user', content, threadId: this.state.threadId, metadata: extraMetadata, ...(humanSend ? { humanSend } : {}) },
         timestamp: Date.now(),
       });
-      console.log(`[AgentPersonaService] _addUserMessage() — WebSocket send result: delivered=${ delivered }`);
-    } catch (err) {
-      console.error(`[AgentPersonaService] _addUserMessage() — WebSocket send THREW:`, err);
-      delivered = false;
-    }
+    const delivered = result.delivered;
+    console.log(`[AgentPersonaService] _addUserMessage() — WebSocket send result: delivered=${ delivered }`);
 
     if (!delivered) {
-      console.warn(`[AgentPersonaService] Message delivery FAILED for channel="${ id }" — connection may be down`);
+      console.warn(`[AgentPersonaService] Message delivery FAILED for channel="${ id }": ${ result.error }`);
       this.registry.setLoading(id, false);
       this.graphRunning.value = false;
       this.messages.push({
@@ -252,7 +252,7 @@ export class AgentPersonaService {
         channelId: id,
         threadId:  this.state.threadId,
         role:      'system',
-        content:   'Message could not be delivered — the connection to the agent appears to be down. Please try again.',
+        content:   `Sulla couldn't send that message (${ result.error }). Please send it again.`,
       });
       this.markMessagesChanged();
     }
@@ -268,21 +268,23 @@ export class AgentPersonaService {
    * If the backend cannot find a running state (race — graph already finished),
    * it falls back to a full dispatch which starts a new execution cycle.
    */
-  async injectMessage(content: string, extraMetadata?: Record<string, unknown>): Promise<boolean> {
-    if (!content.trim()) return false;
+  async injectMessage(content: string, extraMetadata?: Record<string, unknown>, humanSend?: HumanSendDispatch): Promise<boolean> {
+    const hasAttachments = (Array.isArray(extraMetadata?.attachments) && (extraMetadata.attachments).length > 0)
+      || (Array.isArray(extraMetadata?.fileReferences) && (extraMetadata.fileReferences).length > 0);
+    if (!content.trim() && !hasAttachments) return false;
 
     const id = this.state.agentId;
-    console.log(`[AgentPersonaService] injectMessage() — channel="${ id }", threadId="${ this.state.threadId || '(none)' }", content="${ content.slice(0, 80) }"`);
+    console.log(`[AgentPersonaService] injectMessage() — channel="${ id }", threadId="${ this.state.threadId || '(none)' }"`);
 
     // Optimistic UI — push the user message locally so it appears in chat immediately
     const attachments = extraMetadata?.attachments as any[] | undefined;
     const firstImage = attachments?.find((a: any) => a?.type === 'image' && a?.source?.data);
     const localMessage: any = {
-      id:        `user_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`,
+      id:        humanSend ? `user_${ humanSend.sendId }` : `user_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`,
       channelId: id,
       threadId:  this.state.threadId,
       role:      'user',
-      content:   content || (firstImage ? '(image attached)' : ''),
+      content:   content || (firstImage ? '(image attached)' : '(attached)'),
     };
     if (firstImage) {
       localMessage.image = {
@@ -291,28 +293,84 @@ export class AgentPersonaService {
       };
     }
     if (Array.isArray(extraMetadata?.fileReferences)) localMessage.fileReferences = extraMetadata.fileReferences;
-    this.messages.push(localMessage);
-    this.markMessagesChanged();
+    this.appendOptimisticHumanMessage(localMessage, humanSend);
 
     // Send inject_message — backend will push to state.messages without calling graph.execute()
-    let delivered: boolean;
-    try {
-      delivered = await this.wsService.send(id, {
+    const result = await this.sendWithRetry(id, {
         type:      'inject_message',
-        data:      { role: 'user', content, threadId: this.state.threadId, metadata: extraMetadata },
+        data:      { role: 'user', content, threadId: this.state.threadId, metadata: extraMetadata, ...(humanSend ? { humanSend } : {}) },
         timestamp: Date.now(),
       });
-      console.log(`[AgentPersonaService] injectMessage() — WebSocket send result: delivered=${ delivered }`);
-    } catch (err) {
-      console.error(`[AgentPersonaService] injectMessage() — WebSocket send THREW:`, err);
-      delivered = false;
-    }
+    const delivered = result.delivered;
+    console.log(`[AgentPersonaService] injectMessage() — WebSocket send result: delivered=${ delivered }`);
 
     if (!delivered) {
-      console.warn(`[AgentPersonaService] Inject delivery FAILED for channel="${ id }"`);
+      console.warn(`[AgentPersonaService] Inject delivery FAILED for channel="${ id }": ${ result.error }`);
+      this.messages.push({
+        id: `sys_${ Date.now() }_delivery_fail`, channelId: id, threadId: this.state.threadId,
+        role: 'system', content: `Sulla couldn't send that message (${ result.error }). Please send it again.`,
+      });
+      this.markMessagesChanged();
     }
 
     return delivered;
+  }
+
+  private appendOptimisticHumanMessage(message: ChatMessage, humanSend?: HumanSendDispatch): void {
+    if (humanSend && this.optimisticHumanSendIds.has(humanSend.sendId)) return;
+    this.messages.push(message);
+    if (humanSend) {
+      this.optimisticHumanSendIds.add(humanSend.sendId);
+      if (this.optimisticHumanSendIds.size > 2048) {
+        const oldest = this.optimisticHumanSendIds.values().next().value as string | undefined;
+        if (oldest) this.optimisticHumanSendIds.delete(oldest);
+      }
+    }
+    // The reactive array updates the UI immediately. Do not bump the broad
+    // transcript revision here: the adapter would rescan every history row
+    // for this one append. The owning ChatInterface schedules persistence.
+  }
+
+  removeOptimisticHumanMessage(sendId: string): void {
+    const messageId = `user_${ sendId }`;
+    const index = this.messages.findIndex(message => message.id === messageId);
+    this.optimisticHumanSendIds.delete(sendId);
+    if (index < 0) return;
+    this.messages.splice(index, 1);
+    this.markMessagesChanged();
+  }
+
+  onHumanSendReceipt(listener: (receipt: HumanSendReceipt) => void): () => void {
+    this.humanSendReceiptListeners.add(listener);
+    return () => this.humanSendReceiptListeners.delete(listener);
+  }
+
+  async cancelHumanSends(sendIds: string[]): Promise<boolean> {
+    const bounded = [...new Set(sendIds)].filter(id => /^[A-Za-z0-9_.:-]{1,128}$/.test(id)).slice(0, 100);
+    if (!bounded.length) return true;
+    try {
+      return await this.wsService.send(this.state.agentId, {
+        type: 'cancel_human_send',
+        data: { threadId: this.state.threadId, sendIds: bounded },
+        timestamp: Date.now(),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private async sendWithRetry(channelId: string, message: WebSocketMessage): Promise<{ delivered: boolean; error: string }> {
+    let lastError = 'send was not accepted';
+    for (let attempt = 0; attempt <= this.sendRetryDelays.length; attempt++) {
+      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, this.sendRetryDelays[attempt - 1]));
+      try {
+        if (await this.wsService.send(channelId, message)) return { delivered: true, error: '' };
+        lastError = 'send was not accepted';
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    return { delivered: false, error: lastError.slice(0, 160) };
   }
 
   private threadStorageKey(): string {
@@ -354,7 +412,7 @@ export class AgentPersonaService {
    * Register a listener for direct speak event delivery.
    * Returns an unsubscribe function.
    */
-  addSpeakListener(cb: (text: string, threadId: string, pipelineSequence: number | null) => void): () => void {
+  addSpeakListener(cb: SpeakListener): () => void {
     this.speakListeners.push(cb);
 
     return () => {
@@ -522,11 +580,32 @@ export class AgentPersonaService {
       return; // belongs to a different chat tab — ignore
     }
 
+    if (msg.type === 'human_send_receipt') {
+      const data = msg.data as Partial<HumanSendReceipt> | undefined;
+      if (typeof data?.sendId === 'string' && typeof data.threadId === 'string'
+          && (data.status === 'accepted' || data.status === 'cancelled' || data.status === 'rejected')
+          && (data.route === 'steer' || data.route === 'new_turn' || data.route === 'idle')
+          && typeof data.enqueuedAtMs === 'number') {
+        const receipt: HumanSendReceipt = {
+          sendId: data.sendId,
+          threadId: data.threadId,
+          route: data.route,
+          enqueuedAtMs: data.enqueuedAtMs,
+          status: data.status,
+          ...(data.path === 'injected' || data.path === 'queued' || data.path === 'sent_fresh' ? { path: data.path } : {}),
+        };
+        for (const listener of this.humanSendReceiptListeners) listener(receipt);
+      }
+      return;
+    }
+
     this.dispatcher.dispatch(this.getDispatchContext(), agentId, msgThreadId ?? '', msg);
     this.markMessagesChanged();
   }
 
   private markMessagesChanged(): void {
+    const bounded = new MessageWindow().trim(this.messages);
+    if (bounded.length !== this.messages.length) this.messages.splice(0, this.messages.length, ...bounded);
     this.messagesRevision.value++;
   }
 

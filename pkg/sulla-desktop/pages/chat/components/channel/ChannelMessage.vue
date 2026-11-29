@@ -10,6 +10,7 @@
     <div class="chead">
       <span class="agent">{{ msg.agent }}</span>
       <span class="ch">#{{ msg.channel }}</span>
+      <span v-if="msg.senderThreadId || msg.senderJobId" class="provenance">{{ msg.senderLabel || msg.agent }} · {{ msg.channel }}<template v-if="msg.senderThreadId"> · {{ msg.senderThreadId }}</template><template v-if="msg.senderJobId"> · {{ msg.senderJobId }}</template></span>
       <span class="ts">{{ timeLabel }}</span>
     </div>
     <div class="body" v-html="msg.text" />
@@ -42,14 +43,15 @@ const timeLabel = computed(() => {
   margin-bottom: 6px;
   display: flex; align-items: center; gap: 10px;
 }
-.chead .agent { color: var(--accent-hover); font-weight: 700; }
+.chead .agent { color: var(--primary-color-text-override, var(--accent-hover)); font-weight: 700; }
 .chead .ch {
   padding: 1px 7px; border-radius: 3px;
   background: var(--accent-dim);
   border: 1px solid var(--accent-dim);
-  color: var(--accent-hover); font-size: 9px;
+  color: var(--primary-color-text-override, var(--accent-hover)); font-size: 9px;
 }
 .chead .ts { margin-left: auto; color: var(--text-dim); font-size: 9.5px; }
+.chead .provenance { font-size: 9px; letter-spacing: 0; text-transform: none; color: var(--text-dim); }
 .body {
   font-family: var(--font-display); font-size: 15.5px; line-height: 1.6;
   color: var(--text-primary);

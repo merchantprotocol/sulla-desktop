@@ -2,14 +2,19 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { AgentTaskActivityProjector } from './AgentTaskActivityProjector';
+import { resultTracking } from '../../../shared/agentResults/AgentResultCard';
+import { savedWorkerModelStatus } from '../../languagemodels/workerModelBindings';
+import { AgentModelStatusRegistry } from '../../services/AgentModelStatusRegistry';
+import { describeHungTool } from '../../services/RunLivenessClock';
+
 import type { AgentRuntimeLiveness } from './AgentRuntimeLiveness';
-import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
+import type { AgentStateService } from './AgentStateService';
 import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '../../../shared/agentState/AgentStateSnapshot';
+import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 
 /** Derived presentation state. Durable task status remains the lifecycle contract. */
 export type AgentViewStatus = AgentRowState;
-import type { AgentStateService } from './AgentStateService';
-import { AgentTaskActivityProjector } from './AgentTaskActivityProjector';
 
 export interface AgentTaskCheckin { createdAt: number; summary: string; blockers: string[]; }
 export interface AgentStateTelemetry {
@@ -17,6 +22,9 @@ export interface AgentStateTelemetry {
   latestForJobs?(jobIds: string[]): Promise<Record<string, Record<number, AgentTaskCheckin | null>>>;
   /** Latest time Sulla's message (its answer) was delivered to each task; a later answer clears a blocker. */
   answeredForJobs?(jobIds: string[]): Promise<Record<string, Record<number, number | null>>>;
+}
+export interface AgentLaunchCapabilityReader {
+  launchableAgentIds(agentIds: readonly string[]): Promise<ReadonlySet<string>>;
 }
 export interface AgentProjectionConfig { quietAfterMs: number; terminalTtlMs: number; }
 const DEFAULT_CONFIG: AgentProjectionConfig = { quietAfterMs: 5 * 60_000, terminalTtlMs: 2 * 60_000 };
@@ -30,7 +38,8 @@ export class AgentStateProjector {
     private readonly activity = new AgentTaskActivityProjector({ lastActivityAt: () => undefined }, clock, config.quietAfterMs ?? DEFAULT_CONFIG.quietAfterMs),
     private readonly runtime?: Pick<AgentRuntimeLiveness, 'alive'>,
     /** When this process started watching: activity before it (a restart) is unknown, not silence. */
-    private readonly observedSince: number = clock()) { this.config = { ...DEFAULT_CONFIG, ...config }; }
+    private readonly observedSince: number = clock(),
+    private readonly launchCapabilities?: AgentLaunchCapabilityReader) { this.config = { ...DEFAULT_CONFIG, ...config }; }
 
   snapshot(): Promise<AgentStateSnapshot> {
     if (this.inFlight) return this.inFlight;
@@ -49,10 +58,14 @@ export class AgentStateProjector {
     const version = this.states.version;
     const now = this.clock();
     const jobIds = [...new Set(jobs.map(job => job.jobId))];
+    const agentIds = [...new Set(jobs.flatMap(job => job.tasks.map(task => task.agentId).filter(Boolean)))];
     const [latestByJob, answeredByJob] = await Promise.all([
       this.telemetry.latestForJobs ? this.telemetry.latestForJobs(jobIds) : undefined,
       this.telemetry.answeredForJobs ? this.telemetry.answeredForJobs(jobIds).catch(() => undefined) : undefined,
     ]);
+    const launchableAgentIds = this.launchCapabilities
+      ? await this.launchCapabilities.launchableAgentIds(agentIds).catch(() => new Set<string>())
+      : new Set<string>();
     const jobById = new Map(jobs.map(job => [job.jobId, job]));
     const taskByKey = new Map(jobs.flatMap(job => job.tasks.map((task, taskIndex) => [`${ job.jobId }:${ taskIndex }`, task] as const)));
     const waitingByThread = new Map<string, number>();
@@ -71,36 +84,50 @@ export class AgentStateProjector {
         ? latestByJob[job.jobId]?.[taskIndex] ?? null
         : await this.telemetry.latest(job.jobId, taskIndex);
       const live = this.states.isLive(job, task);
-      const activity = this.activity.project(job, task, taskIndex, checkin, answeredByJob?.[job.jobId]?.[taskIndex] ?? null);
-      // Just after a restart the in-memory activity is empty; count silence from when this process began watching.
-      let state = activity.state as AgentViewStatus;
-      if (state === 'quiet' && now - Math.max(activity.lastActivityAt, this.observedSince) < this.config.quietAfterMs) state = 'working';
+      const { lastActivityAt, actionCount, state, runtimeAlive, lastAction } = this.taskActivity(job, task, taskIndex, checkin, answeredByJob?.[job.jobId]?.[taskIndex] ?? null, now);
       const stoppedBy = task.stoppedBy ?? job.stoppedBy;
       const stopReason = task.stopReason ?? job.stopReason;
       const waitingOnChildren = task.threadId ? waitingByThread.get(task.threadId) ?? 0 : 0;
       rows.push({ key: `${ job.jobId }:${ taskIndex }`, jobId: job.jobId, taskIndex,
         parentJobId: job.parentJobId ?? null, parentTaskIndex: job.parentTaskIndex ?? null,
         rootThreadId: lineage.rootThreadId, threadId: task.threadId ?? null,
-        depth: lineage.depth, agentId: task.agentId || null, label: task.label || task.agentId,
+        depth: lineage.depth, agentId: task.agentId || null,
+        canLaunchAgents: launchableAgentIds.has(task.agentId), label: task.label || task.agentId,
+        taskId:             task.taskId,
+        modelStatus:        AgentModelStatusRegistry.get(task.threadId) ?? savedWorkerModelStatus(task.workerModelRoute) ?? (task.model ? { model: task.model, provider: task.provider, effort: task.effort ?? null, source: 'requested' } : undefined),
         visibility: task.visibility === 'tab' || job.visibility === 'tab' ? 'tab' : 'hidden', state,
         stateReason: this.reason(state, job, task, checkin),
+        ...resultTracking(task),
         // Why a parked task is waiting and when it checks again, so the window can say "waiting on GitHub checks · 12:12".
         waitReason: state === 'parked' ? task.waitReason ?? null : null,
         wakeAt: state === 'parked' && task.wakeAt !== undefined && task.wakeAt > now ? this.iso(task.wakeAt) : null,
         stoppedBy, stopReason, killedByHuman: stoppedBy === 'human', waitingOnChildren,
         startedAt: this.iso(task.startedAt ?? job.createdAt), endedAt: this.iso(endedAt),
-        lastActivityAt: new Date(activity.lastActivityAt).toISOString(),
+        lastActivityAt: new Date(lastActivityAt).toISOString(),
+        actionCount,
+        ...(lastAction !== undefined ? { lastAction } : {}),
         lastCheckinAt: this.iso(checkin?.createdAt), lastCheckinSummary: checkin?.summary ?? null,
         toolInFlight: this.toolView(state, this.activity.toolInFlight(job.jobId, taskIndex)),
-        runtimeAlive: state === 'quiet' ? this.runtime?.alive(task.threadId) ?? null : null,
+        runtimeAlive,
         canMessage: live, canStop: live, canOpen: Boolean(task.threadId) });
     }
     return { version, generatedAt: new Date(now).toISOString(), rows };
   }
 
+  taskActivity(job: AgentJob, task: AgentJobTask, taskIndex: number, checkin: AgentTaskCheckin | null, answeredAt: number | null, now = this.clock()) {
+    const { state: projected, lastActivityAt, actionCount, lastAction } = this.activity.projectWithActions(job, task, taskIndex, checkin, answeredAt);
+    // The same boot grace and probe freshness apply to the UI and parent notices.
+    const state = (projected === 'quiet' && now - Math.max(lastActivityAt, this.observedSince) < this.config.quietAfterMs
+      ? 'working' : projected) as AgentViewStatus;
+    const tool = this.activity.toolInFlight(job.jobId, taskIndex);
+    return { state, lastActivityAt, actionCount, lastAction, runtimeAlive: state === 'quiet' ? this.runtime?.alive(task.threadId) ?? null : null,
+      // Only a tool past the ceiling can sit under a quiet task: name it so alerts say "tool still running", not "dead".
+      hungTool: state === 'quiet' && tool ? describeHungTool(tool, now) : null };
+  }
+
   private reason(state: AgentViewStatus, job: AgentJob, task: AgentJobTask, checkin: AgentTaskCheckin | null): string | null {
     if (state === 'blocked') return checkin?.blockers.join('; ') || task.summary || 'Blocked';
-    if (state === 'quiet') return 'No recent check-in';
+    if (state === 'quiet') return 'No recent activity (no output, tool calls or check-ins)';
     if (state === 'parked' && task.wakeAt !== undefined && task.wakeAt > this.clock()) return 'scheduled wake-up';
     if (['failed', 'lost', 'stopped'].includes(state)) return job.error || task.summary || state;
     return null;

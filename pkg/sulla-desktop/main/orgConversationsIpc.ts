@@ -3,7 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { MessageEnvelope, ParticipantAddress } from '@sulla/domain';
+import Logging from '@pkg/utils/logging';
+import { ConversationServersCloudClient, type CreateConversationServerInput } from './ConversationServersCloudClient';
+import { ConversationChannelInteractionsCloudClient } from './ConversationChannelInteractionsCloudClient';
+import { ConversationChannelAdminCloudClient } from './ConversationChannelAdminCloudClient';
+import type { ConversationChannelCreateInput } from '../shared/conversationChannelAdminContract';
+import type {
+  ConversationChannelMessagesRequest,
+  ConversationChannelPinRequest,
+  ConversationChannelReactionRequest,
+  ConversationChannelReplyRequest,
+  ConversationChannelThreadRequest,
+} from '../shared/conversationChannelContract';
+import { OrgMembershipsCloudClient } from './OrgMembershipsCloudClient';
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
+import { TeamInvitationsCloudClient } from './TeamInvitationsCloudClient';
 
 export interface OrgConversationsBackend {
   memberOrganizations(): Promise<readonly { orgId: string; name: string; slug?: string; memberCount: number }[]>;
@@ -17,15 +31,59 @@ export interface OrgConversationsBackend {
 
 /** Renderer bridge to the authenticated, org-pinned messaging fleet. */
 export class OrgConversationsIpcController implements IpcController {
-  constructor(private readonly ipc: IpcRegistrar, private readonly backend: () => OrgConversationsBackend) {}
+  constructor(
+    private readonly ipc: IpcRegistrar,
+    private readonly backend: () => OrgConversationsBackend,
+    private readonly memberships: Pick<OrgMembershipsCloudClient, 'list'> = new OrgMembershipsCloudClient(),
+    private readonly invitations: Pick<TeamInvitationsCloudClient, 'listPending'> = new TeamInvitationsCloudClient(),
+    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread'> = new ConversationServersCloudClient(),
+    private readonly interactions: Pick<ConversationChannelInteractionsCloudClient, 'capabilities' | 'messagesFull' | 'listThread' | 'postReply' | 'addReaction' | 'removeReaction' | 'pin' | 'unpin'> = new ConversationChannelInteractionsCloudClient(),
+    private readonly channelAdmin: Pick<ConversationChannelAdminCloudClient, 'createChannel'> = new ConversationChannelAdminCloudClient(
+      undefined,
+      Logging.background,
+    ),
+  ) {}
+
+  /** Org roles and invitations are keyed by the org id, which the backend resolves for the requested org. */
+  private async orgIdOf(org?: string): Promise<string> {
+    const { membership } = await this.backend().orgMessagingParticipant(org);
+    return membership.orgId;
+  }
 
   register(): void {
+    this.ipc.handle('conversation-servers:list', (_event, orgId?: string) => this.servers.list(orgId));
+    this.ipc.handle('conversation-servers:create', async(_event, input: CreateConversationServerInput) => {
+      const created = await this.servers.create(input);
+      void import('./cloud/liveEventsClient').then(({ conversationServersLiveEventBridge }) => conversationServersLiveEventBridge.notifyServersChanged()).catch(() => undefined);
+      return created;
+    });
+    this.ipc.handle('conversation-servers:create-channel', (_event, input: ConversationChannelCreateInput) => this.channelAdmin.createChannel(input));
+    this.ipc.handle('conversation-servers:channels', (_event, serverId: string) => this.servers.channels(serverId));
+    this.ipc.handle('conversation-servers:members', (_event, serverId: string) => this.servers.members(serverId));
+    this.ipc.handle('conversation-servers:channel-preference', (_event, input: { serverId: string; channelId: string }) => this.servers.channelPreference(input.serverId, input.channelId));
+    this.ipc.handle('conversation-servers:set-default', (_event, input: { serverId: string; level: 'all' | 'mentions' | 'nothing' }) => this.servers.setServerDefault(input.serverId, input.level));
+    this.ipc.handle('conversation-servers:set-channel-notification', (_event, input: { serverId: string; channelId: string; level: 'all' | 'mentions' | 'nothing' | null }) => this.servers.setChannelPreference(input.serverId, input.channelId, input.level));
+    this.ipc.handle('conversation-servers:set-channel-override', (_event, input: { serverId: string; channelId: string; level: 'all' | 'mentions' | 'nothing' | null }) => this.servers.setChannelOverride(input.serverId, input.channelId, input.level));
+    this.ipc.handle('conversation-servers:messages', (_event, input: { serverId: string; channelId: string; before?: number }) => this.servers.messages(input.serverId, input.channelId, input.before));
+    this.ipc.handle('conversation-servers:send-message', (_event, input: { serverId: string; channelId: string; body: string }) => this.servers.sendMessage(input.serverId, input.channelId, input.body));
+    this.ipc.handle('conversation-servers:read', (_event, input: { serverId: string; channelId: string; seq: number }) => this.servers.markRead(input.serverId, input.channelId, input.seq));
+    this.ipc.handle('conversation-servers:unread', (_event, serverId: string) => this.servers.unread(serverId));
+    this.ipc.handle('conversation-servers:capabilities', (_event, orgId: string) => this.interactions.capabilities(orgId));
+    this.ipc.handle('conversation-servers:messages-full', (_event, input: ConversationChannelMessagesRequest) => this.interactions.messagesFull(input));
+    this.ipc.handle('conversation-servers:thread', (_event, input: ConversationChannelThreadRequest) => this.interactions.listThread(input));
+    this.ipc.handle('conversation-servers:reply', (_event, input: ConversationChannelReplyRequest) => this.interactions.postReply(input));
+    this.ipc.handle('conversation-servers:add-reaction', (_event, input: ConversationChannelReactionRequest) => this.interactions.addReaction(input));
+    this.ipc.handle('conversation-servers:remove-reaction', (_event, input: ConversationChannelReactionRequest) => this.interactions.removeReaction(input));
+    this.ipc.handle('conversation-servers:pin', (_event, input: ConversationChannelPinRequest) => this.interactions.pin(input));
+    this.ipc.handle('conversation-servers:unpin', (_event, input: ConversationChannelPinRequest) => this.interactions.unpin(input));
     this.ipc.handle('org-conversations:organizations', () => this.backend().memberOrganizations());
     this.ipc.handle('org-conversations:directory', (_event, org?: string) => this.backend().loadOrgDirectory(org));
     this.ipc.handle('org-conversations:inbox', async(_event, org?: string) => {
       const result = await this.backend().loadOrgInboxMessages(org);
       return { membership: result.membership, messages: result.messages.map(message => message.data) };
     });
+    this.ipc.handle('org-conversations:memberships', async (_event, org?: string) => ({ memberships: await this.memberships.list(await this.orgIdOf(org)) }));
+    this.ipc.handle('org-conversations:invitations', async (_event, org?: string) => ({ invitations: await this.invitations.listPending(await this.orgIdOf(org)) }));
     this.ipc.handle('org-conversations:participant', (_event, org?: string) => this.backend().orgMessagingParticipant(org));
     this.ipc.handle('org-conversations:contact-requests', async (_event, org?: string) => ({ requests: await this.backend().contactRequests(org) }));
     this.ipc.handle('org-conversations:start', (_event, request: { orgId: string; participantUserIds: string[]; kind?: 'direct' | 'group' | 'agent_thread' }) => {

@@ -9,6 +9,8 @@ import { CompletionIdleDispatcher, type CompletionDispatch } from './CompletionI
 import { CompletionKey } from './CompletionKey';
 import { CompletionRequeueBackoff } from './CompletionRequeueBackoff';
 
+
+
 export interface AgentTerminalNotice {
   status: 'stopped' | 'failed';
   reason: string;
@@ -22,7 +24,10 @@ export interface PendingCompletion {
   failureReason?: string;
   terminal?: AgentTerminalNotice;
   notice?: string;
+  noticeKind?: 'stall' | 'decision' | 'decision-fyi';
+  stall?: { childThread: string; baseline: string; label?: string; hungTool?: string };
   dedupeKey?: string;
+  queuedAtMs?: number;
 }
 
 interface CompletionInbox {
@@ -33,6 +38,7 @@ interface CompletionInbox {
 /** Owns the per-thread, per-task completion queue with no fixed delivery delay. */
 export class AgentCompletionInboxService extends Service {
   private static readonly ACKNOWLEDGED_KEY_LIMIT = 2048;
+  private validateStall?: (channel: string, threadId: string, entry: PendingCompletion) => Promise<boolean>;
   private readonly inboxes = new Map<string, CompletionInbox>();
   private readonly claimedKeys = new Set<string>();
   private readonly acknowledgedKeys = new Set<string>();
@@ -41,6 +47,7 @@ export class AgentCompletionInboxService extends Service {
     private readonly idleDispatcher: CompletionIdleDispatcher,
     private readonly formatter: CompletionFormatter,
     private readonly backoff: CompletionRequeueBackoff = new CompletionRequeueBackoff(),
+    private readonly clock: () => number = Date.now,
   ) {
     super();
   }
@@ -49,15 +56,39 @@ export class AgentCompletionInboxService extends Service {
     this.idleDispatcher.register(dispatcher);
   }
 
+  registerStallValidator(validate: NonNullable<AgentCompletionInboxService['validateStall']>): void {
+    this.validateStall = validate;
+  }
+
+  async currentEntries(channel: string, threadId: string, entries: PendingCompletion[]): Promise<PendingCompletion[]> {
+    const keep = await Promise.all(entries.map(async entry => {
+      if (entry.noticeKind !== 'stall') return true;
+      if (await this.validateStall?.(channel, threadId, entry)) return true;
+      this.releaseClaim(entry);
+      return false;
+    }));
+    return entries.filter((_entry, index) => keep[index]);
+  }
+
   enqueue(channel: string, threadId: string, completion: PendingCompletion): boolean {
+    return this.enqueueInternal(channel, threadId, completion, true);
+  }
+
+  /** Queue an informational entry for the next real turn without dispatching or waking it. */
+  enqueueQuietly(channel: string, threadId: string, completion: PendingCompletion): boolean {
+    return this.enqueueInternal(channel, threadId, completion, false);
+  }
+
+  private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
+    const queuedCompletion = completion.queuedAtMs === undefined ? { ...completion, queuedAtMs: this.clock() } : completion;
     const entryKey = this.entryKey(completion);
     const duplicate = this.claimedKeys.has(entryKey) || this.acknowledgedKeys.has(entryKey) || this.backoff.isWaiting(entryKey) ||
       inbox.entries.some(entry => this.entryKey(entry) === entryKey);
-    if (!duplicate) inbox.entries.push(completion);
+    if (!duplicate) inbox.entries.push(queuedCompletion);
     this.inboxes.set(key, inbox);
-    if (!inbox.stopped && !duplicate) this.idleDispatcher.dispatch(channel, threadId);
+    if (dispatch && !inbox.stopped && !duplicate) this.idleDispatcher.dispatch(channel, threadId);
     return !duplicate;
   }
 

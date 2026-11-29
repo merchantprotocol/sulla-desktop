@@ -57,6 +57,8 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     const instance = Object.create(BackendGraphWebSocketService.prototype);
     (instance as any).activeAborts = new Map();
     (instance as any).resumeContexts = new Map();
+    (instance as any).readinessWaits = new Map();
+    (instance as any).dispatchedRuns = new Set();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
@@ -73,7 +75,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
 
   function fakeGraph(threadId: string, execute: (state: any) => Promise<void>) {
     vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) =>
-      (slug === 'coding-manager-sol' ? { slug, run_location: 'vm' } as any : null));
+      (slug === 'coding-manager' ? { slug, enabled: true, status: 'production', run_location: 'vm' } as any : null));
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => {
       const state = { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] as any[] };
       return { graph: { execute: vi.fn(async() => execute(state)) }, state } as any;
@@ -92,7 +94,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
 
     const instance = bareInstance();
     const dispatchSpy = vi.spyOn(instance as any, 'dispatchToAgent');
-    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager-sol', 'system', {
+    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager', 'system', {
       source: 'sub_agent_completion', completionEntries: [entry],
     });
 
@@ -117,11 +119,11 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     // Stand-in for handleCompletionWake: the backed-off retry re-enters through the idle dispatcher.
     inbox.registerCompletionIdleDispatcher((channel, thread) => {
       const entries = inbox.takeAgentCompletions(channel, thread);
-      if (entries.length) void (instance as any).dispatchToAgent(channel, 'sulla-desktop', inbox.formatCompletionBatch(entries), thread, undefined, 'coding-manager-sol', 'system', {
+      if (entries.length) void (instance as any).dispatchToAgent(channel, 'sulla-desktop', inbox.formatCompletionBatch(entries), thread, undefined, 'coding-manager', 'system', {
         source: 'sub_agent_completion', completionEntries: entries,
       });
     });
-    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager-sol', 'system', {
+    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager', 'system', {
       source: 'sub_agent_completion', completionEntries: [entry],
     });
     expect(calls).toBe(1); // no immediate re-run of the failing turn
@@ -146,7 +148,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     const instance = bareInstance();
     const liveAbort = new AbortService();
     (instance as any).activeAborts.set(`${ channelId }|${ threadId }`, liveAbort);
-    const receipt = await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch(claimed), threadId, undefined, 'coding-manager-sol', 'system', {
+    const receipt = await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch(claimed), threadId, undefined, 'coding-manager', 'system', {
       source: 'sub_agent_completion', completionEntries: claimed,
     });
 
@@ -154,4 +156,33 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     expect(liveAbort.aborted).toBe(false);
     expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([expect.objectContaining({ jobId: entry.jobId, taskIndex: 0 })]);
   });
+  it('d) the busy drain drops a stale stall but preserves a same-task return', async() => {
+    // risk: job/task-only dedupe can discard a terminal return in favor of its obsolete advisory.
+    const threadId = 'deliver-once-stall-and-return';
+    const { jobId, entry } = await finishedChild(threadId, 'real child return');
+    const instance = bareInstance();
+    const batches: { text: string; entries: unknown[] }[] = [];
+    fakeGraph(threadId, async(state) => {
+      const message = state.messages.at(-1);
+      if (!batches.length) {
+        batches.push({ text: message.content, entries: [] });
+        inbox.enqueueAgentCompletion(channelId, threadId, {
+          jobId, taskIndex: 0, results: [], notice: 'obsolete-stall', noticeKind: 'stall',
+          stall: { childThread: 'settled-child', baseline: 'old' }, dedupeKey: `stall-test:${ jobId }`,
+        });
+        inbox.enqueueAgentCompletion(channelId, threadId, entry);
+        return;
+      }
+      batches.push({ text: message.content, entries: message.metadata.completionEntries });
+    });
+    inbox.completionInboxStore.registerStallValidator(async() => false);
+    await (instance as any).executeReadyTurn(channelId, 'sulla-desktop', 'current parent turn', threadId,
+      undefined, 'coding-manager', 'system');
+    await vi.waitFor(() => expect(batches).toHaveLength(2));
+    expect(batches[1].text).toContain('real child return');
+    expect(batches[1].text).not.toContain('obsolete-stall');
+    expect(batches[1].entries).toEqual([entry]);
+    expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy();
+  });
+
 });

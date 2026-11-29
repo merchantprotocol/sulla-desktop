@@ -10,6 +10,7 @@
     v-if="msg.result"
     :data="msg.result"
     :message-id="msg.id"
+    standard
   />
   <!-- An old text notice about finished agents: one compact line, hidden once a result card covers its job. -->
   <div
@@ -85,12 +86,12 @@ function openLegacy(): void {
 }
 .head {
   font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.28em;
-  text-transform: uppercase; color: var(--accent-hover);
+  text-transform: uppercase; color: var(--primary-color-text-override, var(--accent-hover));
   margin-bottom: 8px;
   display: flex; align-items: center; gap: 10px;
 }
 .head::before {
-  content: "◇"; color: var(--accent-hover); font-size: 14px;
+  content: "◇"; color: var(--primary-color-text-override, var(--accent-hover)); font-size: 14px;
   filter: drop-shadow(0 0 6px var(--accent-hover));
 }
 .body {

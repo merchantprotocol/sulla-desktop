@@ -4,34 +4,28 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * ask_user_question — pause the agent and ask the user one or more
- * multiple-choice questions. The chat transcript renders an interactive
- * card (ToolQuestion.vue); the tool BLOCKS on a Promise parked in
- * ApprovalService until the user picks options (or types a free-form
- * answer) — or the timeout fires.
+ * ask_user_question — save one or more persistent decision questions. The
+ * chat transcript renders an interactive card in For You. Plain questions
+ * from delegated agents route to their parent first; the tool returns a
+ * receipt immediately and the answer arrives later through the durable inbox.
  *
- * This is the single "pause and ask the human" tool. Use it when you need
- * the user to *choose* between concrete options, supply a small piece of
- * information, or give a yes/no go-ahead (offer Approve / Deny options)
- * before you can proceed. It is sent to EVERY model — not the Sulla CLI
- * catalog — so any provider can call it, and claude-code reciprocates its
- * own native AskUserQuestion through the matching MCP tool.
+ * This is the single logical question tool exposed both as an in-process
+ * graph tool and through the Sulla CLI catalog. Its caller identity is the
+ * current graph/session, so a delegated child never asks as its root chat.
  */
 
 import { BaseTool, type InputSchemaDef, type ToolResponse } from '../base';
 
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import {
-  clampTimeout,
-  formatQuestionResolution,
-  MAX_TIMEOUT_MS,
-  MIN_TIMEOUT_MS,
+  formatQuestionReceipt,
   normalizeQuestions,
+  QuestionReceiptPolicy,
 } from './askUserQuestionShared';
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Pause and ask the user one or more multiple-choice questions, then BLOCK until they answer in the chat (or the timeout elapses — default 5 min). Renders an interactive card with selectable options; the user may also type a free-form answer. Returns the selected option(s) per question. Use this whenever the next step depends on a decision only the user can make — picking between approaches, confirming an assumption, supplying a missing detail, or getting a yes/no go-ahead (offer Approve / Deny options).';
+  description = 'Save persistent questions in For You and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -62,7 +56,7 @@ export class AskUserQuestionWorker extends BaseTool {
     timeoutMs: {
       type:        'number',
       optional:    true,
-      description: `Timeout in milliseconds. Min ${ MIN_TIMEOUT_MS }, max ${ MAX_TIMEOUT_MS }, default 5 min. On timeout the tool resolves with no selection.`,
+      description: 'Legacy compatibility field. Questions no longer expire while waiting for the user.',
     },
   };
 
@@ -72,37 +66,12 @@ export class AskUserQuestionWorker extends BaseTool {
       return { successBoolean: false, responseString: error };
     }
 
-    // A task (run a command, set a secret) takes longer than a pick: wait the longest unless told otherwise.
-    const timeoutMs = clampTimeout(input?.timeoutMs ?? (questions.some(q => q.task) ? MAX_TIMEOUT_MS : undefined));
-    const { record, result } = await decisionService.request({
-      kind: 'question', title: questions[0].question, questions,
+    const { record, reused, parked } = await decisionService.requestQuestion({
+      title: questions[0].question, questions,
       conversationId: this.state?.metadata?.threadId || '',
       channel: this.state?.metadata?.wsChannel || '',
-    }, timeoutMs, this.state?.metadata?.options?.abort?.signal);
-    const questionId = record.id;
-
-    // Emit the question card over the same WS pipeline chat messages use.
-    // Content is intentionally empty — the structured payload rides on
-    // `toolQuestion`. MessageDispatcher + PersonaAdapter turn this into a
-    // ToolQuestionMessage in the transcript.
-    const emitted = await this.emitMessage('', 'tool_question', {
-      toolQuestion: { questionId, questions },
-    });
-
-    if (!emitted) {
-      await decisionService.expire(questionId);
-      return {
-        successBoolean: false,
-        responseString: 'Failed to emit question card — WebSocket channel not ready. Make sure the tool is invoked inside an active chat turn.',
-      };
-    }
-
-    const outcome = await result;
-    const resolution = { status: outcome.status === 'answered' ? 'answered' as const : 'timed_out' as const, answers: outcome.answers };
-
-    return {
-      successBoolean: true,
-      responseString: formatQuestionResolution(questions, resolution, timeoutMs),
-    };
+    }, this.state?.metadata?.options?.abort?.signal);
+    if (!reused) await this.emitMessage('', 'tool_question', { toolQuestion: { questionId: record.id, questions } });
+    return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), parked, new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }
 }

@@ -8,6 +8,7 @@ import path from 'path';
 
 import yaml from 'yaml';
 
+import { isRetiredCodingManagerSlug } from '../builtinAgents';
 import {
   AgentDefinitionModel,
   type AgentCostTier,
@@ -19,6 +20,8 @@ import {
 } from '../database/models/AgentDefinitionModel';
 import { resolveAllAgentsDirs } from '../utils/sullaPaths';
 
+import type { PoolClient } from 'pg';
+
 export const AGENT_MANIFEST_API_VERSION = 'sulla/v3';
 
 export interface AgentMarketplaceManifest {
@@ -27,16 +30,19 @@ export interface AgentMarketplaceManifest {
   manifestVersion: 1;
   metadata:        { slug: string; title: string; description: string; version: string; author?: string; marketplaceTemplateId?: string };
   spec: {
+    agentAwareness?: boolean;
     provider?:   string;
     /** @deprecated Read for compatibility only; new manifests write modelSlot. */
     model?:      string;
     modelSlot?:  AgentModelSlot;
     modelChoice?: import('../languagemodels/modelRoutingTypes').AgentModelChoice;
+    models?: Omit<import('../languagemodels/agentModelTiers').AgentModelTiers, 'version'> & { version?: 1 };
     prompt:      string;
     soul?:       string;
     goals?:      string;
     tools:       string[];
     skills:      string[];
+    routines?:    string[];
     config:      Record<string, unknown>;
     promptFiles: Record<string, string>;
     /** Agent-directory card (optional; older manifests omit it). */
@@ -71,21 +77,63 @@ function legacyModelSlot(value: unknown): AgentModelSlot | null {
 
 /** Runtime-facing facade for database-backed agent definitions. */
 export class AgentDefinitionService {
+  private readonly routableAgentListeners = new Set<() => void>();
+
   get(id: string): Promise<AgentDefinition | null> { return AgentDefinitionModel.get(id) }
   findBySlug(slug: string): Promise<AgentDefinition | null> { return AgentDefinitionModel.findBySlug(slug) }
   list(status?: AgentDefinitionStatus): Promise<AgentDefinition[]> { return AgentDefinitionModel.list(status) }
-  create(input: AgentDefinitionInput): Promise<AgentDefinition> { return AgentDefinitionModel.create(input) }
-  async update(id: string, patch: AgentDefinitionPatch): Promise<AgentDefinition | null> {
+  async create(input: AgentDefinitionInput): Promise<AgentDefinition> {
+    if (isRetiredCodingManagerSlug(input.slug)) throw new Error(`Agent ${ input.slug } is retired and cannot be created.`);
+    const created = await AgentDefinitionModel.create(input);
+    this.notifyRoutableAgentsChanged();
+    return created;
+  }
+  async update(id: string, patch: AgentDefinitionPatch, expectedUpdatedAt?: string): Promise<AgentDefinition | null> {
     const current = await this.get(id);
     if (!current) return null;
+    if (isRetiredCodingManagerSlug(current.slug) && (patch.enabled === true || (patch.status !== undefined && patch.status !== 'archive'))) {
+      throw new Error(`Agent ${ current.slug } is retired and cannot be enabled or unarchived.`);
+    }
     const promptFiles = patch.promptContent !== undefined && patch.promptFiles === undefined
       ? { ...current.prompt_files, 'prompt.md': patch.promptContent }
       : patch.promptFiles;
-    return AgentDefinitionModel.update(id, { ...patch, ...(promptFiles ? { promptFiles } : {}) });
+    const updated = await AgentDefinitionModel.update(id, { ...patch, ...(promptFiles ? { promptFiles } : {}) }, expectedUpdatedAt);
+    if (updated && this.affectsRoutableAgents(patch)) this.notifyRoutableAgentsChanged();
+    return updated;
   }
 
-  setStatus(id: string, status: AgentDefinitionStatus): Promise<AgentDefinition | null> { return AgentDefinitionModel.setStatus(id, status) }
-  delete(id: string): Promise<boolean> { return AgentDefinitionModel.delete(id) }
+  async setStatus(id: string, status: AgentDefinitionStatus): Promise<AgentDefinition | null> {
+    const current = await this.get(id);
+    if (!current) return null;
+    if (isRetiredCodingManagerSlug(current.slug) && status !== 'archive') {
+      throw new Error(`Agent ${ current.slug } is retired and cannot be unarchived.`);
+    }
+    const updated = await AgentDefinitionModel.setStatus(id, status);
+    if (updated) this.notifyRoutableAgentsChanged();
+    return updated;
+  }
+  async delete(id: string): Promise<boolean> {
+    const deleted = await AgentDefinitionModel.delete(id);
+    if (deleted) this.notifyRoutableAgentsChanged();
+    return deleted;
+  }
+
+  onRoutableAgentsChanged(listener: () => void): () => void {
+    this.routableAgentListeners.add(listener);
+    return () => this.routableAgentListeners.delete(listener);
+  }
+
+  private affectsRoutableAgents(patch: AgentDefinitionPatch): boolean {
+    return patch.enabled !== undefined || patch.status !== undefined || patch.name !== undefined;
+  }
+
+  private notifyRoutableAgentsChanged(): void {
+    for (const listener of this.routableAgentListeners) {
+      try { listener() } catch { /* a lifecycle observer cannot block the definition save */ }
+    }
+  }
+
+  removeFromEditor(id: string) { return AgentDefinitionModel.removeFromEditor(id) }
 
   /** Import legacy directories once. Existing DB slugs always win. */
   async importLegacyDirectories(roots = resolveAllAgentsDirs()): Promise<{ imported: number; skipped: number; errors: string[] }> {
@@ -98,6 +146,10 @@ export class AgentDefinitionService {
       for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory() || seen.has(entry.name)) continue;
         seen.add(entry.name);
+        if (isRetiredCodingManagerSlug(entry.name)) {
+          skipped++;
+          continue;
+        }
         const dir = path.join(root, entry.name);
         const configPath = path.join(dir, 'config.yaml');
         if (!fs.existsSync(configPath)) continue;
@@ -110,6 +162,7 @@ export class AgentDefinitionService {
             }
           }
           const existed = await this.findBySlug(entry.name);
+          if (existed) { skipped++; continue; }
           await AgentDefinitionModel.importIfMissing({
             slug:          entry.name,
             name:          String(config.name || entry.name),
@@ -129,7 +182,7 @@ export class AgentDefinitionService {
             status:        'production',
             sourceKind:    'filesystem-import',
           });
-          existed ? skipped++ : imported++;
+          imported++;
         } catch (error) {
           errors.push(`${ entry.name }: ${ error instanceof Error ? error.message : String(error) }`);
         }
@@ -152,6 +205,7 @@ export class AgentDefinitionService {
         ...(agent.marketplace_template_id ? { marketplaceTemplateId: agent.marketplace_template_id } : {}),
       },
       spec: {
+        agentAwareness: agent.agent_awareness,
         ...(agent.provider ? { provider: agent.provider } : {}),
         ...(agent.model ? { model: agent.model } : {}),
         ...(agent.model_choice ? { modelChoice: agent.model_choice } : {}),
@@ -160,6 +214,7 @@ export class AgentDefinitionService {
         goals:       agent.goals_content,
         tools:       agent.allowed_tools,
         skills:      agent.skill_refs,
+        routines:    agent.routine_refs,
         config:      agent.config,
         promptFiles: agent.prompt_files,
         directory:   {
@@ -181,7 +236,7 @@ export class AgentDefinitionService {
     return this.toManifest(agent);
   }
 
-  async importManifest(manifest: AgentMarketplaceManifest): Promise<AgentDefinition> {
+  async importManifest(manifest: AgentMarketplaceManifest, local?: { existing: AgentDefinition | null; transaction?: { client: PoolClient; id: string } }): Promise<AgentDefinition> {
     if (manifest.apiVersion !== AGENT_MANIFEST_API_VERSION || manifest.kind !== 'Agent' || manifest.manifestVersion !== 1) {
       throw new Error('Unsupported agent manifest. Expected sulla/v3 Agent manifestVersion 1.');
     }
@@ -189,10 +244,11 @@ export class AgentDefinitionService {
     if (!metadata?.slug || !metadata?.title || !spec || typeof spec.prompt !== 'string') {
       throw new Error('Invalid agent manifest: metadata.slug, metadata.title, and spec.prompt are required.');
     }
-    const existing = await this.findBySlug(metadata.slug);
+    const existing = local ? local.existing : await AgentDefinitionModel.findExactBySlug(metadata.slug);
     const input: AgentDefinitionInput = {
       slug:                  metadata.slug,
       name:                  metadata.title,
+      agentAwareness:        typeof spec.agentAwareness === 'boolean' ? spec.agentAwareness : true,
       description:           metadata.description ?? '',
       systemPrompt:          spec.prompt,
       promptContent:         spec.prompt,
@@ -201,6 +257,7 @@ export class AgentDefinitionService {
       promptFiles:           spec.promptFiles ?? {},
       allowedTools:          spec.tools ?? [],
       skillRefs:             spec.skills ?? [],
+      ...(spec.routines === undefined ? {} : { routineRefs: stringArray(spec.routines) }),
       provider:              spec.provider ?? null,
       modelChoice:           spec.modelChoice,
       model:                 spec.model ?? null,
@@ -208,7 +265,7 @@ export class AgentDefinitionService {
       config:                spec.config ?? {},
       version:               metadata.version,
       status:                'production',
-      sourceKind:            'marketplace',
+      sourceKind:            local ? existing?.source_kind ?? 'local' : 'marketplace',
       marketplaceTemplateId: metadata.marketplaceTemplateId ?? null,
       marketplaceSlug:       metadata.slug,
       marketplaceVersion:    metadata.version,
@@ -225,8 +282,10 @@ export class AgentDefinitionService {
         }
         : {}),
     };
-    if (!existing) return this.create(input);
-    return (await this.update(existing.id, input))!;
+    if (!existing) return local?.transaction ? AgentDefinitionModel.create(input, undefined, local.transaction) : this.create(input);
+    const updated = await this.update(existing.id, input, local ? existing.updated_at : undefined);
+    if (!updated) throw new Error('This agent changed while it was being imported. Reload its profile and try again.');
+    return updated;
   }
 }
 

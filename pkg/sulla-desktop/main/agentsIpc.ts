@@ -17,8 +17,15 @@
 
 import { app, ipcMain } from 'electron';
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
+import { AgentTraceHistory } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { AgentRuntimeLiveness } from '@pkg/agent/app/Services/AgentRuntimeLiveness';
 import { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
+import { AgentLaunchCapabilityLookup } from '@pkg/agent/services/AgentLaunchCapabilityLookup';
+import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
+import { ParentStallNoticeService } from '@pkg/agent/app/Services/ParentStallNoticeService';
+import { completionInboxStore } from '@pkg/agent/services/AgentCompletionInbox';
+import { PendingDecisionRepository } from '@pkg/agent/repositories/PendingDecisionRepository';
+import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { AgentLivenessReconciler } from '@pkg/agent/app/Services/AgentLivenessReconciler';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 import { configureAgentContainerRuntimeSupervisor, probeAgentContainerRuntime, rehydrateAgentContainerRuntimes } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
@@ -30,10 +37,17 @@ import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManage
 
 import { readConversationLog, readConversationPreview, type AgentConversationEntry, type AgentConversationLogIdentity } from './agentConversationLog';
 
+import { tierEntries } from '@pkg/agent/languagemodels/agentModelTiers';
 import { DEFAULT_AGENT_RUN_LOCATION } from '@pkg/agent/database/models/AgentDefinitionModel';
 import type { ActiveAgent } from '@pkg/agent/services/ActiveAgentsRegistry';
 import { getDatabaseReadGuard } from './DatabaseReadGuard';
 import { debugErrorService } from './DebugErrorService';
+import {
+  validateAgentDefinitionId,
+  validateAgentEditorCreateInput,
+  validateAgentEditorPatch,
+} from './agentEditorContract';
+import type { AgentDefinitionPatch } from '@pkg/agent/database/models/AgentDefinitionModel';
 
 // ── Response shape ───────────────────────────────────────────────────────────
 
@@ -133,6 +147,10 @@ export interface AgentDefinitionResponse {
   canCall:            string[];
   isBuiltin:          boolean;
   frontDoor:          boolean | null;
+  agentAwareness:     boolean;
+  allowedTools:       string[];
+  skillRefs:          string[];
+  routineRefs:        string[];
   updatedAt:          string;
   /** config.type ('lead' | 'planner' | 'worker' | 'designer' | ...): the other half of the Manager/Worker split, alongside canCall. */
   type:               string | null;
@@ -211,6 +229,7 @@ async function previewFor(id: string, logFile: string | undefined, logsDir: stri
 
 // The reconciler's container probes, kept so a quiet agent can read "still running" or "stopped responding".
 const agentRuntimeLiveness = new AgentRuntimeLiveness();
+const agentLaunchCapabilities = new AgentLaunchCapabilityLookup(agentDefinitionService);
 const agentStateProjector = new AgentStateProjector(agentJobProvider.states, {
   latest: async(jobId, taskIndex) => (await agentJobProvider.messaging.latestTelemetryForJobs([jobId]))[jobId]?.[taskIndex]?.latestCheckin ?? null,
   // One batched read per snapshot instead of one telemetry query pair per task.
@@ -224,7 +243,15 @@ const agentStateProjector = new AgentStateProjector(agentJobProvider.states, {
     return Object.fromEntries(Object.entries(telemetry).map(([jobId, tasks]) =>
       [jobId, Object.fromEntries(Object.entries(tasks).map(([index, item]) => [index, item.lastMessageDeliveredAt ?? null]))]));
   },
-}, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness);
+}, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness, Date.now(), agentLaunchCapabilities);
+const stallDecisions = new PendingDecisionRepository(postgresClient);
+const parentStallNotices = new ParentStallNoticeService({
+  jobs: () => agentJobProvider.jobs.liveJobs(),
+  job: jobId => agentJobProvider.jobs.job(jobId),
+  telemetry: jobIds => agentJobProvider.messaging.latestTelemetryForJobs(jobIds),
+  waitingForDecision: async threadId => await stallDecisions.hasPendingForConversation(threadId)
+    || GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true,
+}, agentStateProjector, completionInboxStore);
 const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.states, {
   graph: task => Boolean(task.threadId && GraphRegistry.get(task.threadId)),
   container: (task) => {
@@ -238,6 +265,49 @@ const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.sta
 const agentStatePublisher = new AgentStatePublisher(agentJobProvider.states, agentStateProjector);
 const strandedManagerLifecycle = new StrandedManagerLifecycle(agentJobProvider.stranded, app);
 
+/** `strict` callers are told when the database is unreachable instead of receiving an empty list. */
+export interface AgentDefinitionsListOptions { strict?: boolean }
+export const AGENT_DEFINITIONS_UNAVAILABLE = 'Agent definitions are temporarily unavailable while the database reconnects.';
+
+export async function listAgentDefinitions(options: AgentDefinitionsListOptions = {}): Promise<AgentDefinitionResponse[]> {
+  const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
+  // [] while the database is still starting; Studio Agents reloads on `database:available`.
+  // A strict caller keeping a loaded catalog gets an error instead, never a false empty list.
+  const strict = options?.strict === true;
+  const definitions = await getDatabaseReadGuard().run<Awaited<ReturnType<typeof agentDefinitionService.list>> | null>('agent-definitions:list', () => agentDefinitionService.list(), strict ? null : []);
+  if (definitions === null) throw new Error(AGENT_DEFINITIONS_UNAVAILABLE);
+  return definitions.filter(a => a.status !== 'archive').map(a => ({
+    id:                 a.id,
+    slug:               a.slug,
+    name:               a.name,
+    description:        a.description,
+    provider:           a.provider,
+    model:              a.model,
+    modelSlot:          a.model_slot,
+    modelChoice:        a.model_choice ?? (a.provider && a.model ? { mode: 'pin', provider: a.provider, model: a.model } : { mode: 'list' }),
+    prompt:             a.prompt_content,
+    sourceKind:         a.source_kind,
+    marketplaceVersion: a.marketplace_version,
+    status:             a.status,
+    enabled:            a.enabled,
+    runLocation:        a.run_location,
+    whenToCall:         a.when_to_call,
+    whenNotToCall:      a.when_not_to_call,
+    send:               a.send,
+    returns:            a.returns,
+    costTier:           a.cost_tier,
+    canCall:            a.can_call,
+    isBuiltin:          a.is_builtin,
+    frontDoor:          a.front_door,
+    agentAwareness:     a.agent_awareness,
+    allowedTools:       [...(a.allowed_tools ?? [])],
+    skillRefs:          [...(a.skill_refs ?? [])],
+    routineRefs:        [...(a.routine_refs ?? [])],
+    updatedAt:          toIso(a.updated_at),
+    type:               typeof a.config?.type === 'string' ? a.config.type : null,
+  }));
+}
+
 export function initAgentsIpc(): void {
   // Do not decide a container is gone until fail-closed inventory completes. Every state read awaits this same readiness promise.
   configureAgentContainerRuntimeSupervisor(new GuestAgentContainerRuntimeSupervisor(undefined, { resolve: async(jobId, taskIndex) => {
@@ -250,78 +320,124 @@ export function initAgentsIpc(): void {
   runtimeRehydration.start();
   agentLivenessReconciler.start();
   strandedManagerLifecycle.start();
+  completionInboxStore.registerStallValidator((channel, threadId, entry) => parentStallNotices.canDeliver(channel, threadId, entry));
+  parentStallNotices.start();
+  app.once('before-quit', () => parentStallNotices.stop());
   new AgentShutdownController(runtimeRehydration, agentLivenessReconciler).register(app);
   agentStatePublisher.register();
-  ipcMain.handle('agent-definitions:list', async(): Promise<AgentDefinitionResponse[]> => {
-    const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-    // [] while the database is still starting; Studio Agents reloads on `database:available`.
-    const definitions = await getDatabaseReadGuard().run('agent-definitions:list', () => agentDefinitionService.list(), []);
-    return definitions.filter(a => a.status !== 'archive').map(a => ({
-      id:                 a.id,
-      slug:               a.slug,
-      name:               a.name,
-      description:        a.description,
-      provider:           a.provider,
-      model:              a.model,
-      modelSlot:          a.model_slot,
-      modelChoice:        a.model_choice ?? (a.provider && a.model ? { mode: 'pin', provider: a.provider, model: a.model } : { mode: 'list' }),
-      prompt:             a.prompt_content,
-      sourceKind:         a.source_kind,
-      marketplaceVersion: a.marketplace_version,
-      status:             a.status,
-      enabled:            a.enabled,
-      runLocation:        a.run_location,
-      whenToCall:         a.when_to_call,
-      whenNotToCall:      a.when_not_to_call,
-      send:               a.send,
-      returns:            a.returns,
-      costTier:           a.cost_tier,
-      canCall:            a.can_call,
-      isBuiltin:          a.is_builtin,
-      frontDoor:          a.front_door,
-      updatedAt:          toIso(a.updated_at),
-      type:               typeof a.config?.type === 'string' ? a.config.type : null,
-    }));
-  });
+  ipcMain.handle('agent-definitions:list', (_event, options?: AgentDefinitionsListOptions) => listAgentDefinitions(options));
 
-  ipcMain.handle('agent-definitions:create', async(_event, input: { slug: string; name: string; description?: string; provider?: string; modelSlot?: import('@pkg/agent/database/models/AgentDefinitionModel').AgentModelSlot; prompt: string; runLocation?: 'vm' | 'container' }) => {
+  ipcMain.handle('agent-definitions:create', async(_event, rawInput: unknown) => {
     const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-    return agentDefinitionService.create({
+    const input = validateAgentEditorCreateInput(rawInput);
+    if (await agentDefinitionService.findBySlug(input.slug)) {
+      throw new Error(`An agent with slug "${ input.slug }" already exists.`);
+    }
+    const candidates = input.modelTiers ? tierEntries(input.modelTiers).map(row => row.candidate) : input.modelChoice?.mode === 'pin'
+      ? [
+        {
+          provider: input.modelChoice.provider,
+          model:    input.modelChoice.model,
+          ...(input.modelChoice.effort ? { effort: input.modelChoice.effort } : {}),
+        },
+        ...input.modelFallbacks,
+      ]
+      : [];
+    const profile = {
       slug:          input.slug,
       name:          input.name,
-      description:   input.description ?? '',
+      description:   input.description,
       provider:      input.provider ?? null,
-      modelSlot:     input.modelSlot ?? 'secondary',
+      modelSlot:     input.modelSlot,
+      modelChoice:   input.modelChoice,
       systemPrompt:  input.prompt,
       promptContent: input.prompt,
       promptFiles:   { 'prompt.md': input.prompt },
-      status:        'production',
-      sourceKind:    'local',
+      allowedTools:  input.allowedTools,
+      skillRefs:     input.skillRefs,
+      routineRefs:   input.routineRefs,
+      whenToCall:    input.whenToCall,
+      whenNotToCall: input.whenNotToCall,
+      send:          input.send,
+      returns:       input.returns,
+      costTier:      input.costTier,
+      canCall:       input.canCall,
+      frontDoor:     input.frontDoor,
+      agentAwareness: input.agentAwareness,
+      status:        'production' as const,
+      sourceKind:    'local' as const,
       runLocation:   input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
+    };
+    if (candidates.length) {
+      const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
+      // Reject unrepresentable or unavailable pins before either the profile or owner mapping is written.
+      await workerModelRouting.validateSubscriptionCandidates(candidates, input.modelTiers ? 100 : 10);
+      const created = await agentDefinitionService.create({
+        ...profile,
+        enabled:       false,
+      });
+      let binding: { editToken: string; revision: number } | undefined;
+      try {
+        binding = await workerModelRouting.initializeNewBindingForDefinition(input.slug, created.id, candidates, input.modelTiers);
+        const enabled = await agentDefinitionService.update(created.id, { enabled: input.enabled }, created.updated_at);
+        if (!enabled) throw new Error('The saved agent disappeared before activation.');
+        return { ...enabled, modelBindingReceipt: binding };
+      } catch (error) {
+        const unchangedProfile = await agentDefinitionService.get(created.id).then(current => current?.updated_at === created.updated_at, () => false);
+        const mappingRemoved = unchangedProfile && (binding
+          ? await workerModelRouting.removeBindingForDefinition(input.slug, created.id, binding).catch(() => false)
+          : await import('@pkg/agent/languagemodels/modelRouter').then(async({ modelRouter }) => {
+            const existing = (await modelRouter.getEditableState()).workerBindings?.[input.slug];
+
+            return existing?.agentId !== created.id;
+          }).catch(() => false));
+        const profileRemoved = mappingRemoved && await agentDefinitionService.delete(created.id).catch(() => false);
+        if (!mappingRemoved || !profileRemoved) {
+          throw new Error(`The agent was not activated. Its exact profile remains disabled for recovery (${ created.id }); the requested model route could not be saved safely.`);
+        }
+        throw new Error(`The agent was not created because its requested model could not be activated safely: ${ error instanceof Error ? error.message : String(error) }`);
+      }
+    }
+    return agentDefinitionService.create({
+      ...profile,
+      enabled:       input.enabled,
     });
   });
 
-  ipcMain.handle('agent-definitions:update', async(_event, id: string, patch: { name?: string; description?: string; provider?: string; modelSlot?: import('@pkg/agent/database/models/AgentDefinitionModel').AgentModelSlot; modelChoice?: import('@pkg/agent/languagemodels/modelRoutingTypes').AgentModelChoice; prompt?: string; runLocation?: 'vm' | 'container' }) => {
+  ipcMain.handle('agent-definitions:update', async(_event, rawId: string, rawPatch: unknown) => {
     const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-    return agentDefinitionService.update(id, {
+    const id = validateAgentDefinitionId(rawId);
+    const { patch, expectedUpdatedAt } = validateAgentEditorPatch(rawPatch);
+    const definitionPatch: AgentDefinitionPatch = {
       ...patch,
       ...(patch.prompt !== undefined ? { systemPrompt: patch.prompt, promptContent: patch.prompt } : {}),
-    });
+    };
+    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt);
   });
 
-  ipcMain.handle('agent-definitions:delete', async(_event, id: string) => {
+  ipcMain.handle('agent-definitions:delete', async(_event, rawId: string) => {
+    const id = validateAgentDefinitionId(rawId);
     const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-    return agentDefinitionService.delete(id);
+    const removed = await agentDefinitionService.removeFromEditor(id);
+    if (!removed) return false;
+    if (!removed.archived) {
+      const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
+      await workerModelRouting.removeBindingForDefinition(removed.slug, id).catch(error => {
+        console.warn('[AgentsIPC] Could not clean up removed agent model settings:', error);
+      });
+    }
+    return true;
   });
 
-  ipcMain.handle('agent-definitions:export', async(_event, slug: string) => {
-    const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-    return agentDefinitionService.exportManifest(slug);
+  ipcMain.handle('agent-definitions:export', async(_event, slug: string, options?: import('./marketplace/localAgentPackages').LocalAgentPackageOptions) => {
+    const { exportLocalAgentPackage } = await import('./marketplace/localAgentPackages');
+    return exportLocalAgentPackage(slug, options);
   });
 
-  ipcMain.handle('agent-definitions:import', async(_event, manifest: import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest) => {
-    const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
-    return agentDefinitionService.importManifest(manifest);
+  ipcMain.handle('agent-definitions:import', async(_event, manifest: import('@pkg/agent/services/AgentDefinitionService').AgentMarketplaceManifest,
+    options?: import('./marketplace/localAgentPackages').LocalAgentPackageOptions) => {
+    const { importLocalAgentPackage } = await import('./marketplace/localAgentPackages');
+    return importLocalAgentPackage(manifest, options);
   });
 
   ipcMain.handle('agent-definitions:publish-check', async(_event, slug: string) => {
@@ -448,6 +564,10 @@ export function initAgentsIpc(): void {
       ...log,
     };
   });
+
+  const traceHistory = new AgentTraceHistory(agentJobProvider.states, agentJobProvider.messaging);
+  ipcMain.handle('agents:trace-history', (_event, parentThreadId: string, jobId: string, taskIndex: number) =>
+    traceHistory.get(parentThreadId, jobId, taskIndex));
 
   ipcMain.handle('agents:thread-jobs', async(_event, parentThreadId: string): Promise<ThreadAgentCard[]> => {
     if (!parentThreadId || typeof parentThreadId !== 'string') return [];

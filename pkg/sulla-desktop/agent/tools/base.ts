@@ -8,7 +8,9 @@ import { ToolResult } from '../types';
 import { toolRequiresHostAccess } from './util/hostAccessPolicy';
 import { requiresApproval as requiresToolApproval, type ToolSideEffect } from './toolPlacement';
 import { toolDecisionPort } from './toolDecisionPort';
+import { DecisionAnswererLabel } from '../services/DecisionAnswererLabel';
 
+import type { ChatToolActivity } from './ChatToolReporting';
 import type { ToolExecutionContext } from './executionContext';
 
 export type ToolOperation = 'read' | 'create' | 'update' | 'delete' | 'execute';
@@ -37,9 +39,12 @@ export type InputSchemaDef = Record<string, FieldSchema>;
 
 type ParsedInput = Record<string, unknown>;
 
+export class ToolInputValidationError extends Error {}
+
 export interface ToolResponse {
   successBoolean: boolean;
   responseString: string;
+  errorCode?:     ToolResult['errorCode'];
   /** Optional structured payload; BaseTool exposes it without double encoding. */
   result?: unknown;
 }
@@ -53,7 +58,17 @@ export interface ToolRegistration {
   operationTypes?: ToolOperation[];
 }
 
-export abstract class BaseTool<TState = any> {
+interface ChatToolReportingState {
+  metadata?: {
+    threadId?:           string;
+    wsChannel?:           string;
+    _muteWsChat?:          boolean;
+    subconsciousSilent?:  boolean;
+  };
+}
+
+export abstract class BaseTool<TState extends ChatToolReportingState = any> {
+  private readonly answererLabels = new DecisionAnswererLabel();
   abstract name: string;
   abstract description: string;
   schemaDef: InputSchemaDef = {};
@@ -168,7 +183,7 @@ export abstract class BaseTool<TState = any> {
       }
     }
 
-    if (errors.length) throw new Error(`Input validation failed:\n${ errors.join('\n') }`);
+    if (errors.length) throw new ToolInputValidationError(`Input validation failed:\n${ errors.join('\n') }`);
 
     return result;
   }
@@ -257,6 +272,7 @@ export abstract class BaseTool<TState = any> {
     const validated = clone(parsed);
     const metadata = (this.state as any)?.metadata;
     const emit = this.sendChatMessage;
+    let decisionAttribution: string | undefined;
     const signals = [this.approvalSignal, metadata?.options?.abort?.signal].filter(Boolean) as AbortSignal[];
     const signal = signals.length ? AbortSignal.any(signals) : undefined;
     try {
@@ -272,6 +288,7 @@ export abstract class BaseTool<TState = any> {
       const sideEffect = (metadata?.sideEffect as ToolSideEffect | undefined) ?? (operations.length && operations.every(operation => operation === 'read') ? 'read' : undefined);
       const relayedWrite = metadata?.relayed === true && requiresToolApproval(sideEffect, { relayed: true });
       if (this.name !== 'ask_user_question' && (relayedWrite || await decisions.requiresApproval(this.name))) {
+        const initialSteerRevision = metadata?.reportingSteerRevision;
         const { record, result } = await decisions.request({
           kind:           'approval',
           title:          `Allow ${ this.metadata.category } / ${ this.name }?`,
@@ -286,7 +303,15 @@ export abstract class BaseTool<TState = any> {
           });
         } catch { /* The durable Decide inbox remains available. */ }
         const answer = await result;
-        if (answer.status !== 'approved') return { toolName: this.name, success: false, error: `Action ${ answer.status }; nothing was executed.` };
+        // The result belongs to this invocation's live graph, not to the
+        // next text that happened to arrive after a card changed state.
+        if (metadata?.threadId && !signal?.aborted && metadata.reportingSteerRevision === initialSteerRevision &&
+          (answer.status === 'approved' || answer.status === 'denied')) {
+          metadata.reportingDecisionFollowUp = { id: record.id, threadId: metadata.threadId };
+        }
+        const answerer = this.answererLabels.label(answer.answeredBy);
+        if (answer.status !== 'approved') return { toolName: this.name, success: false, error: `Action ${ answer.status }${ answerer ? ` by ${ answerer }` : '' }; nothing was executed.` };
+        if (answerer) decisionAttribution = `Approved by ${ answerer }.`;
       }
       if (signal?.aborted) throw new Error('Action cancelled; nothing was executed.');
       const response = await this._validatedCall(validated);
@@ -294,7 +319,7 @@ export abstract class BaseTool<TState = any> {
       return {
         toolName: this.name,
         success:  successBoolean,
-        result:   responseString,
+        result:   decisionAttribution ? `${ responseString }\n${ decisionAttribution }` : responseString,
         ...extra,
       };
     } catch (error) {
@@ -318,6 +343,43 @@ export abstract class BaseTool<TState = any> {
   // ─────────────────────────────────────────────────────────────
   // Existing helpers
   // ─────────────────────────────────────────────────────────────
+
+  /** Emit a file reference to the originating visible chat, preserving delivery failures. */
+  protected async emitInlineFileReference(record: unknown): Promise<void> {
+    const metadata = this.state?.metadata;
+    const threadId = metadata?.threadId;
+    const send = this.sendChatMessage;
+    const authorized = !!threadId && (!this.executionContext?.thread_id || this.executionContext.thread_id === threadId)
+      && !metadata?._muteWsChat && !metadata?.subconsciousSilent;
+    if (!authorized) throw new Error('Inline file references require an authorized chat thread');
+    if (!send) throw new Error('Inline file reference chat transport is unavailable');
+    const sent = await send('', 'inline_file_reference', { inlineFileReference: record });
+    if (sent !== true) throw new Error('Inline file reference was not delivered');
+  }
+
+  /** Bind activity to the invocation's trusted originating thread, never a selected chat or tool argument. */
+  protected bindChatToolActivity(): (activity: ChatToolActivity) => Promise<void> {
+    const metadata = this.state?.metadata;
+    const threadId = metadata?.threadId;
+    const channel = metadata?.wsChannel;
+    const send = this.sendChatMessage;
+    const authorized = threadId && (!this.executionContext?.thread_id || this.executionContext.thread_id === threadId)
+      && !metadata?._muteWsChat && !metadata?.subconsciousSilent;
+    return async(activity) => {
+      if (!authorized) return;
+      try {
+        if (send) {
+          await send('', 'chat_tool_activity', { chatToolActivity: activity });
+        } else if (channel) {
+          const { getWebSocketClientService } = await import('../services/WebSocketClientService');
+          await getWebSocketClientService().send(channel, {
+            type: 'assistant_message',
+            data: { role: 'assistant', kind: 'chat_tool_activity', thread_id: threadId, chatToolActivity: activity },
+          });
+        }
+      } catch { /* Reporting must not change the actual tool result. */ }
+    };
+  }
 
   public sendChatMessage?: (content: string, kind?: string, extras?: Record<string, unknown>) => Promise<boolean>;
   public emitProgress?:    (data: any) => Promise<void>;

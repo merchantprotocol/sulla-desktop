@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BrowserWindow, ipcMain, webContents } from 'electron';
+import { BrowserWindow, dialog, ipcMain, webContents } from 'electron';
 import * as fs from 'fs/promises';
 
 import { AgentTabContractIpcController } from '../agentTabContractIpc';
@@ -12,12 +12,15 @@ import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
+import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
 import { cloudRequest } from '../cloud/cloudFetch';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
 import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../integrationGrantIpc';
 import { getIpcMainProxy } from '../ipcMain';
 import { MessageBusIpcController } from '../messageBusIpc';
+import { awaitDatabaseReady } from '../dbBootGate';
+import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { ModelDefaultsIpcController } from '../modelDefaultsIpc';
 import { ModelRoutingIpcController } from '../modelRoutingIpc';
 import { OrgConversationsIpcController } from '../orgConversationsIpc';
@@ -33,10 +36,11 @@ import { ConversationHistoryModel } from '@pkg/agent/database/models/Conversatio
 import { ConversationMessagesModel } from '@pkg/agent/database/models/ConversationMessagesModel';
 import { ConversationThreadStore } from '@pkg/agent/database/models/ConversationThreadStore';
 import { modelDefaultsState, resetModelDefaults, setModelDefaults } from '@pkg/agent/languagemodels/modelDefaults';
+import { initializeMainClaudeModelCatalogBoundary } from '@pkg/agent/languagemodels/claudeModelCatalog';
 import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRouter';
 import { acknowledgeAgentTabReady, getAgentTabThreadSnapshot } from '@pkg/agent/services/AgentTabOpener';
 import { configureChatArtifactBookmarkSync, configureChatArtifactFilesRegistration, getChatArtifactService } from '@pkg/agent/services/ChatArtifactService';
-import { getChatHeartbeatService } from '@pkg/agent/services/ChatHeartbeatService';
+import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatServiceProvider';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
 import { getUsageSummary } from '@pkg/agent/usage/providerUsage';
@@ -47,6 +51,7 @@ import { getDatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 import { listDockerLinks } from '@pkg/main/dockerLinks';
 import Logging from '@pkg/utils/logging';
 import { safeSend } from '@pkg/utils/safeSend';
+import { resolveSullaLogsDir } from '@pkg/agent/utils/sullaPaths';
 
 import type { IpcMainRegistrar, IpcRegistrar } from './IpcController';
 
@@ -76,6 +81,13 @@ export class MainIpcControllersProvider {
   readonly sullaPatch:           SullaPatchIpcController;
 
   constructor(raw: IpcMainRegistrar = ipcMain as unknown as IpcMainRegistrar, proxy: IpcRegistrar = getIpcMainProxy(Logging.background) as unknown as IpcRegistrar) {
+    initializeMainClaudeModelCatalogBoundary();
+    // Warm the shared public metadata cache after settings are ready. This
+    // request is anonymous and independent of provider credentials/access.
+    void awaitDatabaseReady().then(async() => {
+      const { sharedModelCatalog } = await import('@pkg/agent/languagemodels/sharedModelCatalog');
+      await sharedModelCatalog.listProviders();
+    }).catch(error => Logging.background.warn('[modelCatalog] Shared catalog warm-up failed', error));
     const log = Logging.background;
     const broadcastToWindows = (channel: string, payload: unknown) => {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send(channel, payload);
@@ -93,7 +105,7 @@ export class MainIpcControllersProvider {
       broadcast:   broadcastToWindows,
     });
     this.integrationGrant = new IntegrationGrantIpcController(raw, new IntegrationGrantPackageStore());
-    this.supportSession = new SupportSessionIpcController(proxy, new SupportSessionCloudClient((method, path, init) => cloudRequest(method, path, init)));
+    this.supportSession = new SupportSessionIpcController(proxy, new SupportSessionCloudClient((method, path, init) => cloudRequest(method, path, init)), (message, details) => log.error(message, details));
     this.agentTabContract = new AgentTabContractIpcController(raw, { acknowledgeReady: acknowledgeAgentTabReady, snapshot: getAgentTabThreadSnapshot });
     this.tabs = new TabsIpcController(raw, tabRegistry as any, {
       allWebContents: () => webContents.getAllWebContents(),
@@ -102,12 +114,27 @@ export class MainIpcControllersProvider {
     });
     this.modelRouting = new ModelRoutingIpcController(raw, {
       router:                   modelRouter as any,
+      whenReady:                awaitDatabaseReady,
       recommendedState,
       listAgents:               async() => (await import('@pkg/agent/database/models/AgentDefinitionModel')).AgentDefinitionModel.list() as any,
       onIntegrationValueChange: listener => getIntegrationService().onValueChange(listener as any),
       broadcast:                broadcastToWindows,
+      confirmCliUpdate:         async(provider, version) => {
+        const options = {
+          type: 'question' as const,
+          buttons: ['Update', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          title: 'Confirm provider CLI update',
+          message: `Update ${ provider } for new workers to version ${ version }?`,
+          detail: 'The release will be installed into a versioned read-only worker path. Existing running and parked jobs keep the CLI selection saved when they were created.',
+        };
+        const focused = BrowserWindow.getFocusedWindow();
+        const result = focused ? await dialog.showMessageBox(focused, options) : await dialog.showMessageBox(options);
+        return result.response === 0;
+      },
     });
-    this.modelDefaults = new ModelDefaultsIpcController(raw, { state: modelDefaultsState, set: setModelDefaults as any, reset: resetModelDefaults });
+    this.modelDefaults = new ModelDefaultsIpcController(raw, { state: modelDefaultsState, set: setModelDefaults as any, reset: resetModelDefaults, broadcast: broadcastToWindows, whenReady: awaitDatabaseReady });
     this.orgConversations = new OrgConversationsIpcController(raw, () => {
       const { getBackendGraphWebSocketService } = require('@pkg/agent/services/BackendGraphWebSocketService');
       return getBackendGraphWebSocketService();
@@ -116,9 +143,9 @@ export class MainIpcControllersProvider {
       bookmarks:             bookmarkService as any,
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),
       listDockerLinks,
-      isAppWindow:           sender => !!BrowserWindow.fromWebContents(sender),
+      isAppWindow:           sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
     });
-    this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log);
+    this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(ConversationHistoryModel, resolveSullaLogsDir));
     this.conversationMessages = new ConversationMessagesIpcController(raw, ConversationMessagesModel, log);
     this.chatArtifacts = new ChatArtifactsIpcController(raw, {
       service: () => {
@@ -130,7 +157,7 @@ export class MainIpcControllersProvider {
       getArtifactById:    id => ChatArtifactModel.getById(id) as any,
       getHistoryByThread: threadId => ConversationHistoryModel.getByThread(threadId) as any,
     });
-    this.chatHeartbeat = new ChatHeartbeatIpcController(raw, getChatHeartbeatService);
+    this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.registrations());
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
       activeContractorId: async() => (await import('../sullaCloudAuth')).getActiveContractorId(),

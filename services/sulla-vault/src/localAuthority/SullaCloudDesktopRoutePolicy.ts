@@ -12,6 +12,8 @@ export class SullaCloudDesktopRoutePolicy {
   static readonly RULES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
     [/^\/devices\/(?:register|heartbeat)$/, ['POST']],
     [/^\/devices$/, ['GET']],
+    [/^\/cloud-dashboard\/v1\/organizations\/[A-Za-z0-9._~-]{1,200}\/memberships$/, ['GET']],
+    [/^\/teams\/[A-Za-z0-9._~-]{1,200}\/invitations$/, ['GET']],
     [/^\/devices\/[A-Za-z0-9._~-]{1,200}$/, ['GET', 'PATCH', 'DELETE']],
     [/^\/memory-sync\/v1\/key-slot$/, ['GET', 'PUT']],
     [/^\/memory-sync\/v1\/changes$/, ['GET']],
@@ -72,6 +74,23 @@ export class SullaCloudDesktopRoutePolicy {
     [/^\/marketplace\/submit-manifest$/, ['POST']],
     [/^\/marketplace\/templates\/[A-Za-z0-9._~-]{1,200}$/, ['GET', 'DELETE']],
     [/^\/marketplace\/templates\/[A-Za-z0-9._~-]{1,200}\/bundle$/, ['PUT']],
+    [/^\/cloud-dashboard\/v1\/organizations$/, ['GET']],
+    [/^\/orgs\/[A-Za-z0-9._~-]{1,200}\/(?:inbox|directory|contact-requests)$/, ['GET']],
+    [/^\/orgs\/[A-Za-z0-9._~-]{1,200}\/conversations$/, ['POST']],
+    [/^\/orgs\/[A-Za-z0-9._~-]{1,200}\/conversations\/[A-Za-z0-9._~-]{1,200}\/(?:messages|control|agent-messages)$/, ['POST']],
+    [/^\/orgs\/[A-Za-z0-9._~-]{1,200}\/contact-requests\/[A-Za-z0-9._~-]{1,200}\/resolve$/, ['POST']],
+    [/^\/orgs\/[A-Za-z0-9._~-]{1,200}\/agent-host-lease$/, ['POST']],
+    // Conversations server discovery and per-member notification controls used by the Desktop UI.
+    [/^\/conversation-servers$/, ['GET', 'POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}$/, ['GET']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels$/, ['GET']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/members$/, ['GET']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/notification-default$/, ['PATCH']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/notification-preference$/, ['GET', 'PUT']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/notification-override$/, ['PATCH']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/messages$/, ['GET', 'POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/read$/, ['POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/unread$/, ['GET']],
   ];
 
   static allowsByoUsageCloudRequest(method: string, path: string): boolean {

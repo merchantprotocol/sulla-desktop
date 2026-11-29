@@ -9,6 +9,7 @@ import { ensureCodexAuthFile, extractChatgptAccountId } from '../util/codexAuthF
 import { createGuestCodexBrokerLease } from './codexGuestBrokerLease';
 import { createCodexPendingMemoryBridge } from './codexPendingMemoryBridge';
 import { AuthExpired, ProviderFailure, RoutingUnavailable, legacyProviderFailure } from './failures';
+import Logging from '@pkg/utils/logging';
 
 import type { BaseThreadState } from '../nodes/Graph';
 
@@ -27,6 +28,12 @@ export interface CodexExecutionAuth {
   readonly environment: Readonly<Record<string, string>>;
   /** Appended as `-c <override>` codex CLI args. Empty for guest-auth-file. */
   readonly codexConfigOverrides: readonly string[];
+  /**
+   * Pod id the provider bridge records model output and retry status under.
+   * VM runs have no container runtime, so this is how their stall clock sees
+   * relayed reasoning. Undefined for guest-auth-file (no bridge).
+   */
+  readonly podId?: string;
   /** Releases the bridge lease, if any. Safe to call more than once. */
   dispose(): void;
 }
@@ -44,6 +51,7 @@ function fromLease(kind: 'container-broker-lease' | 'pending-memory-bridge', lea
     kind,
     environment:          lease.config.environment,
     codexConfigOverrides: lease.config.codexConfigOverrides ?? [],
+    podId:                lease.podId,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -64,15 +72,31 @@ export async function resolveCodexExecutionAuth(input: {
   conversationId: string;
   state?:         BaseThreadState;
 }): Promise<CodexExecutionAuth> {
+  const mapped = (input.state?.metadata as any)?.workerModelRoute && !(input.state?.metadata as any)?.workerModelChatOverride;
+  const turnTiming = (input.state as any)?.__turnTiming;
+  const runId = typeof turnTiming?.runId === 'string' ? turnTiming.runId : String((input.state?.metadata as any)?.runId || '') || undefined;
+  const bridgeTiming = {
+    runId,
+    turnTiming,
+    getTimingContext: () => {
+      const current = (input.state as any)?.__turnTiming;
+      const currentRunId = String(current?.runId || (input.state?.metadata as any)?.runId || runId || '');
+      return {
+        runId: currentRunId,
+        turnTiming: current ?? (currentRunId === runId ? turnTiming : undefined),
+      };
+    },
+    logTiming: (message: string) => Logging.perf.log(message),
+  };
   const pending = getPendingCredential('codex');
-  if (pending?.values.access_token) {
+  if (pending?.values.access_token && !mapped) {
     const idToken = typeof pending.values.id_token === 'string' ? pending.values.id_token : undefined;
     const chatgptAccountId = extractChatgptAccountId(idToken);
     if (!chatgptAccountId) {
       throw new RoutingUnavailable('codex', { cause: new Error('First-run Codex sign-in has no ChatGPT account routing claim') });
     }
     try {
-      const lease = await createCodexPendingMemoryBridge({ accessToken: pending.values.access_token, chatgptAccountId }, input);
+      const lease = await createCodexPendingMemoryBridge({ accessToken: pending.values.access_token, chatgptAccountId }, { ...input, ...bridgeTiming });
       return fromLease('pending-memory-bridge', lease);
     } catch (err) {
       if (err instanceof ProviderFailure) throw err;
@@ -82,7 +106,7 @@ export async function resolveCodexExecutionAuth(input: {
 
   if (usesContainerVaultAuthority()) {
     try {
-      const lease = await createGuestCodexBrokerLease(input);
+      const lease = await createGuestCodexBrokerLease({ ...input, ...bridgeTiming });
       return fromLease('container-broker-lease', lease);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -92,6 +116,7 @@ export async function resolveCodexExecutionAuth(input: {
     }
   }
 
+  if (mapped) throw new RoutingUnavailable('codex', { cause: new Error('Mapped workers require the subscription vault connection.') });
   const ok = await ensureCodexAuthFile();
   if (!ok) {
     throw new AuthExpired('codex', { cause: new Error('No Codex credentials configured. Sign in with ChatGPT via Integrations → OpenAI Codex.') });

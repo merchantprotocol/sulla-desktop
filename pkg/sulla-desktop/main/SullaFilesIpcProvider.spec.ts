@@ -7,14 +7,30 @@ import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('electron', () => ({}));
+const electronMocks = vi.hoisted(() => {
+  const previewSession = {
+    protocol: { isProtocolHandled: vi.fn(() => false), handle: vi.fn() },
+    webRequest: { onBeforeRequest: vi.fn() },
+    on: vi.fn(),
+    setPermissionRequestHandler: vi.fn(),
+    setPermissionCheckHandler: vi.fn(),
+    resolveHost: vi.fn(async() => ({ endpoints: [] })),
+  };
+  return {
+    app: { on: vi.fn() },
+    previewSession,
+    fromPartition: vi.fn(() => previewSession),
+  };
+});
+vi.mock('electron', () => ({ default: { app: electronMocks.app, session: { fromPartition: electronMocks.fromPartition } } }));
+vi.mock('@pkg/window', () => ({ openUrlInApp: vi.fn() }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), error: vi.fn(), log: vi.fn() } } }));
 vi.mock('./sullaFilesWatcher', () => ({ getSullaFilesWatcher: vi.fn() }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 
 import { SullaFilesIpcProvider, type SullaFilesIpcProviderDependencies } from './SullaFilesIpcProvider';
 
-// The proxied channels the procedural initSullaFilesIpc registered before the split.
+// The proxied channels registered by the current Files IPC provider.
 const PROXIED_CHANNELS = [
   'files-ui:watch',
   'sulla-files:folders',
@@ -41,6 +57,8 @@ const PROXIED_CHANNELS = [
   'sulla-files:metadata',
   'sulla-files:history',
   'sulla-files:preview',
+  'sulla-files:preview-read',
+  'sulla-files:preview-read-cancel',
   'sulla-files:save-content',
   'sulla-files:upload',
   'sulla-files:trash',
@@ -97,6 +115,10 @@ const PROXIED_CHANNELS = [
   'files-backups:add',
   'files-backups:remove',
   'files-backups:run',
+  'files-storage-cleanup:inventory',
+  'files-storage-cleanup:prepared-plan',
+  'files-storage-cleanup:plan',
+  'files-storage-cleanup:confirm',
   'files-ui:set-paused',
   'files-ui:open-folder',
   'files-ui:create-folder',
@@ -126,6 +148,8 @@ const PROXIED_CHANNELS = [
   'files-experiment:publish-native-source',
   'files-ui:upload-paths',
   'files-ui:import-path-references',
+  'files:preview:open',
+  'files:preview:revoke',
 ];
 const LIVE_CHANNELS = ['sulla-files:live-join', 'sulla-files:live-start', 'sulla-files:live-sync', 'sulla-files:live-leave'];
 
@@ -145,6 +169,7 @@ function harness() {
   const desktop = {
     ownerWindow: vi.fn(), showOpenDialog: vi.fn(), showSaveDialog: vi.fn(), openPath: vi.fn(), showItemInFolder: vi.fn(),
     startAccessingSecurityScopedResource: vi.fn(), userDataPath: vi.fn(() => '/tmp'), broadcast: vi.fn(), onceWillQuit: vi.fn(),
+    showMessageBox: vi.fn(),
   };
   const protocol = { isProtocolHandled: vi.fn(() => false), handle: vi.fn() };
   const registerUseCaseSuggestions = vi.fn();
@@ -155,6 +180,7 @@ function harness() {
     services: {
       watcher: vi.fn(() => ({ id: 'watcher' })), rootRegistry: vi.fn(), isProtectedTrackedPath: vi.fn(), linkService: vi.fn(), capture: vi.fn(),
       sourceGateway: vi.fn(), fileProvider: () => fileProvider, mountManager: () => mountManager, backups: vi.fn(), cloudSync: vi.fn(),
+      storageCleanup: vi.fn(),
     },
     chatImport: { importChatFiles: vi.fn(), pickAndImportChatFiles: vi.fn() },
     cachePath:  () => '/tmp',
@@ -170,6 +196,18 @@ describe('SullaFilesIpcProvider', () => {
     new SullaFilesIpcProvider(deps).register();
     expect([...ipc.handlers.keys()].sort()).toEqual([...PROXIED_CHANNELS].sort());
     expect([...rawIpc.handlers.keys()].sort()).toEqual([...LIVE_CHANNELS].sort());
+  });
+
+  it('registers the Files capability protocol and policy in the isolated HTML preview session', () => {
+    // risk: relative asset isolation — the dedicated guest session must serve only the same scoped Files capability URLs.
+    const { deps, protocol } = harness();
+    new SullaFilesIpcProvider(deps).register();
+
+    expect(electronMocks.fromPartition).toHaveBeenCalledWith('sulla-inline-html-preview', { cache: false });
+    expect(electronMocks.previewSession.protocol.handle).toHaveBeenCalledWith('sulla-files-preview', expect.any(Function));
+    expect(electronMocks.previewSession.webRequest.onBeforeRequest).toHaveBeenCalledWith({ urls: ['<all_urls>'] }, expect.any(Function));
+    expect(electronMocks.previewSession.setPermissionRequestHandler).toHaveBeenCalledWith(expect.any(Function));
+    expect(protocol.handle).toHaveBeenCalledWith('sulla-files-preview', expect.any(Function));
   });
 
   it('starts the File Provider, stops it on quit, and wires use-case suggestions to the watcher', () => {

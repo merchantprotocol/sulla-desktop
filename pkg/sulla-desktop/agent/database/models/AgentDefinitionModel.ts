@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { newerBuiltinAgentSlug } from '../../../shared/agentJobNames';
+
 import { randomUUID } from 'node:crypto';
 
 import { AgentModelCategoryPolicy } from '../../languagemodels/AgentModelCategoryPolicy';
 import { postgresClient } from '../PostgresClient';
 import { JsonObjectParser } from './JsonObjectParser';
 import { RedisUseCaseChangePublisherFactory } from '../../useCases/RedisUseCaseChangePublisherFactory';
+import type { PoolClient } from 'pg';
+
 import type { UseCaseChangePublisher } from '../../useCases/UseCaseChangeBus';
 
 export type AgentDefinitionStatus = 'draft' | 'production' | 'archive';
@@ -68,7 +72,7 @@ export interface AgentDefinition {
   /** Agent slugs this agent may call. Empty means it calls no one. */
   can_call:                string[];
   /** This agent may be selected for a new chat. NULL = not set. */
-  front_door:              boolean | null;
+  front_door:              boolean | null; agent_awareness: boolean;
   /** Seeded from the bundled built-in catalog (agent/builtinAgents). */
   is_builtin:              boolean;
   /** Hash of the managed content the built-in seeder last wrote. */
@@ -115,7 +119,7 @@ export interface AgentDefinitionInput {
   returns?:               string;
   costTier?:              AgentCostTier | null;
   canCall?:               string[];
-  frontDoor?:             boolean | null;
+  frontDoor?:             boolean | null; agentAwareness?: boolean;
   isBuiltin?:             boolean;
   builtinHash?:           string | null;
   runLocation?:           AgentRunLocation;
@@ -154,7 +158,7 @@ export interface AgentDefinitionPatch {
   returns?:               string;
   costTier?:              AgentCostTier | null;
   canCall?:               string[];
-  frontDoor?:             boolean | null;
+  frontDoor?:             boolean | null; agentAwareness?: boolean;
   isBuiltin?:             boolean;
   builtinHash?:           string | null;
   runLocation?:           AgentRunLocation;
@@ -174,7 +178,7 @@ function toAgentModelSlot(value: unknown): AgentModelSlot | null {
 function toIso(value: unknown): string {
   return value instanceof Date ? value.toISOString() : String(value ?? '');
 }
-function rowToDefinition(row: any): AgentDefinition {
+export function rowToDefinition(row: any): AgentDefinition {
   const policy = new AgentModelCategoryPolicy();
   const category = policy.resolve({ choice: row.model_choice, model: row.model, slot: row.model_slot, slug: row.slug });
   return {
@@ -212,7 +216,7 @@ function rowToDefinition(row: any): AgentDefinition {
     returns:                 String(row.returns ?? ''),
     cost_tier:               toCostTier(row.cost_tier),
     can_call:                toStringArray(row.can_call),
-    front_door:              typeof row.front_door === 'boolean' ? row.front_door : null,
+    front_door:              typeof row.front_door === 'boolean' ? row.front_door : null, agent_awareness: row.agent_awareness !== false,
     is_builtin:              row.is_builtin === true,
     builtin_hash:            row.builtin_hash == null ? null : String(row.builtin_hash),
     run_location:            row.run_location === 'vm' ? 'vm' : DEFAULT_AGENT_RUN_LOCATION,
@@ -229,6 +233,26 @@ function required(value: string, field: string): string {
   return normalized;
 }
 
+/**
+ * Same string as builtinAgents FRONT_DOOR_CHOSEN_KEY. Inlined so this model
+ * does not load the built-in catalog. Tests lock the two spellings together.
+ * Presence with value null means the editor saved front door "not set".
+ */
+const FRONT_DOOR_CHOSEN = 'frontDoorChosen';
+
+function configForFrontDoorChoice(config: Record<string, unknown> | undefined, frontDoor: boolean | null): Record<string, unknown> | undefined {
+  const base = config ?? {};
+  const chosen = Object.prototype.hasOwnProperty.call(base, FRONT_DOOR_CHOSEN);
+  if (frontDoor === null) {
+    if (chosen && base[FRONT_DOOR_CHOSEN] === null) return undefined;
+    return { ...base, [FRONT_DOOR_CHOSEN]: null };
+  }
+  if (!chosen) return undefined;
+  const rest = { ...base };
+  delete rest[FRONT_DOOR_CHOSEN];
+  return rest;
+}
+
 function validateModelPriority(entries: ModelPriorityEntry[] = []): ModelPriorityEntry[] {
   return entries.map(entry => ({
     provider: required(entry.provider, 'model_priority.provider'),
@@ -242,9 +266,17 @@ export class AgentDefinitionModel {
     return row ? rowToDefinition(row) : null;
   }
 
-  static async findBySlug(slug: string): Promise<AgentDefinition | null> {
+  static async findExactBySlug(slug: string): Promise<AgentDefinition | null> {
     const row = await postgresClient.queryOne('SELECT * FROM agent_definitions WHERE slug = $1 LIMIT 1', [slug]);
     return row ? rowToDefinition(row) : null;
+  }
+
+  static async findBySlug(slug: string): Promise<AgentDefinition | null> {
+    const exact = await this.findExactBySlug(slug);
+    if (exact) return exact;
+    const alias = newerBuiltinAgentSlug(slug);
+    const replacement = alias ? await this.findExactBySlug(alias) : null;
+    return replacement?.is_builtin ? replacement : null;
   }
 
   static async list(status?: AgentDefinitionStatus): Promise<AgentDefinition[]> {
@@ -255,26 +287,36 @@ export class AgentDefinitionModel {
   }
 
   /** `useCaseChanges` hears the committed row (post-commit, never throws). */
-  static async create(input: AgentDefinitionInput, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<AgentDefinition> {
+  static async create(input: AgentDefinitionInput, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(), transaction?: { client: PoolClient; id: string }): Promise<AgentDefinition> {
     const categoryPolicy = new AgentModelCategoryPolicy();
     const category = categoryPolicy.resolve({ choice: input.modelChoice, model: input.model, slot: input.modelSlot, slug: input.slug });
     input = { ...input, modelChoice: category, provider: null, model: null, modelSlot: null, modelPriority: [], config: categoryPolicy.config(input.config ?? {}, category) };
+    // Stamp after the policy rewrite so an explicit null is not dropped. Undefined stays fillable.
+    if (input.frontDoor === null) {
+      const marked = configForFrontDoorChoice(input.config, null);
+      if (marked) input = { ...input, config: marked };
+    }
     const slug = required(input.slug, 'slug');
+    const replacement = newerBuiltinAgentSlug(slug);
+    if (replacement && !input.isBuiltin && (await this.findExactBySlug(replacement))?.is_builtin) {
+      throw new Error(`Choose another slug. "${ slug }" is a compatibility alias for "${ replacement }".`);
+    }
     const name = required(input.name, 'name');
-    const row = await postgresClient.queryOne(`
+    const sql = `
       INSERT INTO agent_definitions (
         id, slug, name, description, system_prompt, soul_content,
         allowed_tools, skill_refs, routine_refs, model_priority,
         version, status, enabled, source_template_slug, content_hash,
         config, prompt_content, goals_content, prompt_files, provider, model, model_slot, model_choice,
         source_kind, marketplace_template_id, marketplace_slug, marketplace_version, marketplace_author,
-        when_to_call, when_not_to_call, send, returns, cost_tier, can_call, is_builtin, builtin_hash, front_door, run_location
+        when_to_call, when_not_to_call, send, returns, cost_tier, can_call, is_builtin, builtin_hash, front_door, agent_awareness, run_location
       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,
         $16::jsonb,$17,$18,$19::jsonb,$20,$21,$22,$23::jsonb,$24,$25,$26,$27,$28,
-        $29,$30,$31,$32,$33,$34,$35,$36,$37,$38)
+        $29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
       RETURNING *
-    `, [
-      `agent-${ randomUUID() }`, slug, name, input.description ?? '', input.systemPrompt ?? '', input.soulContent ?? '',
+    `;
+    const params = [
+      transaction?.id ?? `agent-${ randomUUID() }`, slug, name, input.description ?? '', input.systemPrompt ?? '', input.soulContent ?? '',
       toStringArray(input.allowedTools), toStringArray(input.skillRefs), toStringArray(input.routineRefs),
       JSON.stringify(validateModelPriority(input.modelPriority)), input.version ?? null,
       input.status ?? 'draft', input.enabled !== false, input.sourceTemplateSlug ?? null, input.contentHash ?? null,
@@ -284,11 +326,12 @@ export class AgentDefinitionModel {
       input.marketplaceVersion ?? null, input.marketplaceAuthor ?? null,
       input.whenToCall ?? '', input.whenNotToCall ?? '', input.send ?? '', input.returns ?? '',
       toCostTier(input.costTier), toStringArray(input.canCall), input.isBuiltin === true, input.builtinHash ?? null,
-      typeof input.frontDoor === 'boolean' ? input.frontDoor : null,
+      typeof input.frontDoor === 'boolean' ? input.frontDoor : null, input.agentAwareness !== false,
       input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
-    ]);
+    ];
+    const row = transaction ? (await transaction.client.query(sql, params)).rows[0] : await postgresClient.queryOne(sql, params);
     if (!row) throw new Error(`Failed to create agent definition ${ slug }.`);
-    useCaseChanges.announce({ type: 'agent', slug: String(row.slug), change: 'updated' });
+    if (!transaction) useCaseChanges.announce({ type: 'agent', slug: String(row.slug), change: 'updated' });
     return rowToDefinition(row);
   }
 
@@ -304,6 +347,16 @@ export class AgentDefinitionModel {
       const policy = new AgentModelCategoryPolicy();
       const choice = policy.resolve({ choice: patch.modelChoice ?? current.model_choice, model: patch.model, slot: patch.modelSlot, slug: current.slug });
       patch = { ...patch, modelChoice: choice, provider: null, model: null, modelSlot: null, modelPriority: [], config: policy.config(patch.config ?? current.config, choice) };
+    }
+    if (patch.frontDoor !== undefined) {
+      let base = patch.config;
+      if (!base) {
+        const current = await this.get(id);
+        if (!current) return null;
+        base = current.config;
+      }
+      const marked = configForFrontDoorChoice(base, patch.frontDoor);
+      if (marked) patch = { ...patch, config: marked };
     }
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -343,7 +396,7 @@ export class AgentDefinitionModel {
     if (patch.returns !== undefined) add('returns', patch.returns);
     if (patch.costTier !== undefined) add('cost_tier', toCostTier(patch.costTier));
     if (patch.canCall !== undefined) add('can_call', toStringArray(patch.canCall));
-    if (patch.frontDoor !== undefined) add('front_door', typeof patch.frontDoor === 'boolean' ? patch.frontDoor : null);
+    if (patch.frontDoor !== undefined) add('front_door', typeof patch.frontDoor === 'boolean' ? patch.frontDoor : null); if (patch.agentAwareness !== undefined) add('agent_awareness', patch.agentAwareness);
     if (patch.isBuiltin !== undefined) add('is_builtin', patch.isBuiltin);
     if (patch.builtinHash !== undefined) add('builtin_hash', patch.builtinHash);
     if (patch.runLocation !== undefined) add('run_location', patch.runLocation === 'container' ? 'container' : 'vm');
@@ -364,13 +417,14 @@ export class AgentDefinitionModel {
   }
 
   /**
-   * Set front_door only while it is still unset (NULL), so a human's choice
-   * always wins. Returns true when the row was filled.
+   * Set front_door only while it is still unset. The explicit-null marker is
+   * checked in this UPDATE, so a save that lands after the seed read still wins.
+   * Returns true when the row was filled.
    */
   static async fillFrontDoor(slug: string, frontDoor: boolean): Promise<boolean> {
     const row = await postgresClient.queryOne(
-      'UPDATE agent_definitions SET front_door = $2 WHERE slug = $1 AND front_door IS NULL RETURNING id',
-      [slug, frontDoor],
+      'UPDATE agent_definitions SET front_door = $2 WHERE slug = $1 AND front_door IS NULL AND NOT jsonb_exists(config, $3) RETURNING id',
+      [slug, frontDoor, FRONT_DOOR_CHOSEN],
     );
     return !!row;
   }
@@ -383,6 +437,19 @@ export class AgentDefinitionModel {
     const row = await postgresClient.queryOne('DELETE FROM agent_definitions WHERE id = $1 RETURNING id, slug', [id]);
     if (row) useCaseChanges.announce({ type: 'agent', slug: String(row.slug), change: 'deleted' });
     return !!row;
+  }
+
+  /** Keep an explicit removal for Files-backed definitions so scans cannot reinstall them. */
+  static async removeFromEditor(id: string, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<{ slug: string; archived: boolean } | null> {
+    const row = await postgresClient.queryOne<{ slug: string; archived: boolean }>(`WITH archived AS (
+      UPDATE agent_definitions SET status = 'archive', enabled = FALSE, updated_at = NOW(),
+        config = COALESCE(config, '{}'::jsonb) || '{"removedFromEditor":true}'::jsonb
+      WHERE id = $1 AND use_case_file_id IS NOT NULL RETURNING slug, TRUE AS archived
+    ), removed AS (
+      DELETE FROM agent_definitions WHERE id = $1 AND use_case_file_id IS NULL RETURNING slug, FALSE AS archived
+    ) SELECT slug, archived FROM archived UNION ALL SELECT slug, archived FROM removed`, [id]);
+    if (row) useCaseChanges.announce({ type: 'agent', slug: row.slug, change: 'deleted' });
+    return row ?? null;
   }
 
   /** Import-once semantics: an existing DB row always wins over legacy files. */

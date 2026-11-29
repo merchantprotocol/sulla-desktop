@@ -19,16 +19,15 @@
  */
 
 import type { ChatMode } from '../controllers/ChatController';
+import { AgentAwarenessPolicy, type AgentAwarenessSetting } from '../services/AgentAwarenessPolicy';
 
 export interface TurnContextOptions {
-  /** Agent identifier (e.g. 'sulla-desktop', 'dreaming-protocol') */
-  agentId:     string;
-  /** WebSocket channel the agent runs on */
-  wsChannel:   string;
   /** Current chat mode — non-text modes add a condensed voice directive */
   chatMode:    ChatMode;
   /** Whether this is the heartbeat (autonomous) agent */
   isHeartbeat: boolean;
+  /** Missing means legacy/default-visible; false keeps presence but hides the roster. */
+  agentAwareness?: AgentAwarenessSetting | null;
 }
 
 /** Matches a previously injected <turn_context> block (for idempotent replace). */
@@ -90,6 +89,7 @@ function voiceDirectiveFor(chatMode: ChatMode): string | null {
  */
 export async function buildTurnContext(opts: TurnContextOptions): Promise<string> {
   const lines: string[] = [];
+  const includeAgentRoster = new AgentAwarenessPolicy().canSeeOtherAgents(opts.agentAwareness);
 
   // Runtime line — replaces the former 'runtime' prompt section.
   const now = new Date();
@@ -107,8 +107,6 @@ export async function buildTurnContext(opts: TurnContextOptions): Promise<string
   const runtimeParts = [
     `now="${ formattedTime }"`,
     `tz=${ timeZone }`,
-    `agent=${ opts.agentId || 'sulla-desktop' }`,
-    `channel=${ opts.wsChannel || 'sulla-desktop' }`,
   ];
   if (opts.isHeartbeat) runtimeParts.push('heartbeat=autonomous-cycle');
   lines.push(runtimeParts.join(' '));
@@ -117,7 +115,8 @@ export async function buildTurnContext(opts: TurnContextOptions): Promise<string
   // section. The static messaging instructions stay in the stable prompt.
   try {
     const { getActiveAgentsRegistry } = await import('../services/ActiveAgentsRegistry');
-    const roster = await getActiveAgentsRegistry().buildCompactRoster();
+    const registry = getActiveAgentsRegistry();
+    const roster = includeAgentRoster ? await registry.buildCompactRoster() : await registry.buildHumanPresence();
     if (roster) lines.push(roster);
   } catch { /* registry unavailable — runtime line still goes out */ }
 

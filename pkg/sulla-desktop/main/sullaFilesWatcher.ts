@@ -55,7 +55,7 @@ export class SullaFilesWatcher {
   private readonly suggestionRoot = new UseCaseSuggestionCompositionRoot(postgresClient, getBuiltinSkillSpecs().map(skill => skill.slug), new RedisUseCaseChangeTransport(redisClient));
   private readonly useCaseFilesRequest = new SullaUseCaseFilesRequest(
     (endpoint, init = {}) => this.requestFiles(endpoint, init),
-    (endpoint, init = {}) => this.requestNativeFiles(endpoint, init),
+    (endpoint, init = {}) => this.filesRequests.localRequest(endpoint, init),
   );
   private readonly useCases = new SullaUseCaseFiles((endpoint, init = {}) => this.useCaseFilesRequest.send(endpoint, init), this.suggestionRoot.notifier);
   private nativeEnabled = false;
@@ -67,7 +67,7 @@ export class SullaFilesWatcher {
   private lockPromise?: Promise<void>;
   private readonly bootstrap = new SullaFilesBootstrapFacade();
   private filesRecoveryRun?:Promise<void>;
-  private ensureUnlockedRun?:Promise<void>;
+  private ensureUnlockedRun?:{ generation:number; promise:Promise<void> };
   private readonly startup:VaultFilesStartup;
   private readonly nativeSourceRevalidator:NativeSourceRevalidator;
   private readonly nativeBroker = new SullaFilesNativeBroker({
@@ -170,6 +170,11 @@ export class SullaFilesWatcher {
       } catch (error) {
         if (epoch !== this.unlockRetryEpoch || this.stopped || !await this.appUnlocked()) throw error;
         const reason = error instanceof Error ? error.message : String(error);
+        if (reason === 'Files unlock was superseded') {
+          lastReason = reason;
+          failures--;
+          continue;
+        }
         const delay = UNLOCK_RETRY_DELAYS_MS[Math.min(failures, UNLOCK_RETRY_DELAYS_MS.length - 1)];
 
         if (reason !== lastReason || (failures + 1) % 5 === 0) {
@@ -195,23 +200,29 @@ export class SullaFilesWatcher {
   }
 
   private ensureUnlocked():Promise<void> {
-    if (this.ensureUnlockedRun) return this.ensureUnlockedRun;
-    const run = this.performEnsureUnlocked().finally(() => { if (this.ensureUnlockedRun === run) this.ensureUnlockedRun = undefined });
-    this.ensureUnlockedRun = run;
-    return run;
+    const generation = this.lockGeneration;
+    const current = this.ensureUnlockedRun;
+
+    if (current) {
+      if (current.generation === generation) return current.promise;
+      return current.promise.catch(() => undefined).then(() => this.ensureUnlocked());
+    }
+    const promise = this.performEnsureUnlocked(generation).finally(() => {
+      if (this.ensureUnlockedRun?.promise === promise) this.ensureUnlockedRun = undefined;
+    });
+    this.ensureUnlockedRun = { generation, promise };
+    return promise;
   }
 
-  private async performEnsureUnlocked(): Promise<void> {
-    const generation = this.lockGeneration;
-
+  private async performEnsureUnlocked(generation:number): Promise<void> {
     this.assertUnlockGeneration(generation);
     await this.requireAppUnlocked();
     this.startup.filesUnlocking();
     this.assertUnlockGeneration(generation);
-    const response = await traceAsync('files /healthz', () => this.filesRequests.rawLocalRequest('/healthz'));
+    const response = await traceAsync('files /healthz', () => this.filesRequests.rawLocalRequest('/healthz', {}, 120_000));
 
     this.assertUnlockGeneration(generation);
-    if (!response.ok) throw new Error('Files service is unavailable');
+    if (!response.ok) throw new Error(`Files service is unavailable at /healthz (${ response.status })`);
     const health = await response.json();
 
     this.assertUnlockGeneration(generation);
@@ -287,7 +298,8 @@ export class SullaFilesWatcher {
   }
 
   private assertUnlockGeneration(generation:number):void {
-    if (!this.unlockPermitted || generation !== this.lockGeneration || this.stopped) throw new Error('Files is shutting down');
+    if (this.stopped) throw new Error('Files is shutting down');
+    if (!this.unlockPermitted || generation !== this.lockGeneration) throw new Error('Files unlock was superseded');
   }
 
   async initialize():Promise<void> {
@@ -352,6 +364,19 @@ export class SullaFilesWatcher {
   async requestFiles(endpoint:string, init:RequestInit = {}, server = false, capability:SullaFilesCapabilityContext = {}):Promise<Response> { return this.filesRequests.requestFiles(endpoint, init, server, capability) }
   async requestNativeFiles(endpoint:string, init:RequestInit = {}):Promise<Response> { return this.filesRequests.requestNativeFiles(endpoint, init) }
   async requestFilesStream(endpoint:string, init:RequestInit = {}, signal?:AbortSignal):Promise<Response> { return this.filesRequests.requestFilesStream(endpoint, init, signal) }
+  /** Trusted identity used to bind a main-process preview read across metadata and content requests. */
+  async currentPrincipalId():Promise<string> { await this.ensureUnlocked(); return this.filesRequests.localPrincipalId() }
+
+  /** Composite authority for preview reads: local Files principal plus signed-in Cloud account and org. */
+  async currentAuthorityId():Promise<string> {
+    await this.ensureUnlocked();
+    const [localPrincipal, cloudAuth] = await Promise.all([
+      this.filesRequests.localPrincipalId(),
+      import('./sullaCloudAuth'),
+    ]);
+    const [accountId, orgId] = await Promise.all([cloudAuth.getCurrentUserId(), cloudAuth.getActiveContractorId()]);
+    return JSON.stringify({ localPrincipal, accountId:accountId || '', orgId:orgId || '' });
+  }
 
   async notifyRescan():Promise<void> {
     return this.notifyRescanNow();

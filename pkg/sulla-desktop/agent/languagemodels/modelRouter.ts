@@ -3,15 +3,31 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
-import { MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
+import { ModelCompatibilityService, ProviderClientStatus } from './ModelCompatibilityService';
+import { getCliStatus } from '../tools/models/shared';
 import { PROVIDER_FACTORIES } from './index';
+import { candidateKey, cleanAgentModelTiers, tierEntries, type AgentModelTiers } from './agentModelTiers';
 import { applyRules, compareCatalogs, effectiveEffort, isPairBlocked } from './modelCatalogRules';
 import { LiveProviderSnapshot, type LiveProviderMap } from './LiveProviderSnapshot';
+import { MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
+import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
+import { copyWorkerBindings, fileOwnedBinding } from './workerModelBindings';
+import type { WorkerInheritanceChoices, WorkerModelBinding } from './workerModelBindings';
+import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { isSubscriptionAccess, type ProviderAccessMethod } from '@pkg/shared/providerAccess';
+
+import type { PoolClient } from 'pg';
 
 export interface ModelCandidate { provider: string; model: string; effort?: string }
 export type EditableState = EditableRoutingState;
+
+export class InheritedModelUnavailableError extends Error {
+  constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked' | 'model-unavailable' | 'effort-unavailable') {
+    super(`The parked worker’s inherited model is ${ reason }: ${ candidate.provider }/${ candidate.model }.`);
+    this.name = 'InheritedModelUnavailableError';
+  }
+}
+
 /**
  * Soft provider health. A provider is never removed from routing: failures only push it towards the back of
  * the line for a while. `failures` counts consecutive failed turns and resets on the first success.
@@ -42,20 +58,9 @@ const providerOrder = Object.keys(PROVIDER_FACTORIES);
 /** True for a provider id in the AI Infrastructure catalog (connected or not). */
 export function isKnownProvider(id: string): boolean { return providerOrder.includes(id) }
 
-// Deliberately static: defaults must not change underneath an installation when a
-// provider changes its discovery endpoint. Unknown providers/models remain editable.
-export const DEFAULT_MODELS: Partial<Record<string, Partial<Record<ModelClass, string[]>>>> = {
-  'claude-code': { frontier: ['claude-opus-5-5'], standard: ['claude-sonnet-5-5'], fast: ['claude-haiku-5-5'], coding: ['claude-sonnet-5-5'] },
-  codex: { frontier: ['gpt-5.5'], standard: ['gpt-5.6-terra'], fast: ['gpt-5.6-luna'], coding: ['gpt-5.6-sol'] },
-  anthropic: { frontier: ['claude-opus-5-5'], standard: ['claude-sonnet-5-5'], fast: ['claude-haiku-5-5'], coding: ['claude-sonnet-5-5'] },
-  openai: { frontier: ['gpt-5.5'], standard: ['gpt-5.3'], fast: ['gpt-5-mini'], coding: ['gpt-5.3-codex'] },
-  grok: { frontier: ['grok-4.6'], standard: ['grok-4.1-fast'], fast: ['grok-4.1-fast'], coding: ['grok-code-fast-1'] },
-  deepseek: { frontier: ['deepseek-v4-pro'], standard: ['deepseek-chat'], fast: ['deepseek-chat'], coding: ['deepseek-coder'] },
-  google: { frontier: ['gemini-3-pro'], standard: ['gemini-3-flash'], fast: ['gemini-3-flash'], coding: ['gemini-3-pro'] },
-  kimi: { frontier: ['kimi-k2.5'], standard: ['kimi-k2.5'], fast: ['kimi-k2.5'], coding: ['kimi-k2.5'] },
-  alibaba: { frontier: ['qwen3-max'], standard: ['qwen3-plus'], fast: ['qwen3-turbo'], coding: ['qwen3-coder-plus'] },
-  ollama: { local: ['llama3.1:8b'], fast: ['llama3.1:8b'], standard: ['llama3.1:8b'], coding: ['qwen2.5-coder:7b'] },
-};
+// No client-maintained model defaults. Saved class assignments remain explicit;
+// a first-start installation must choose from validated Cloud metadata.
+export const DEFAULT_MODELS: Partial<Record<string, Partial<Record<ModelClass, string[]>>>> = {};
 
 function strongest(provider: string): ModelClass {
   const table = DEFAULT_MODELS[provider] || {};
@@ -94,9 +99,21 @@ export function recommendedState(connected = providerOrder): EditableState {
   };
 }
 
+/**
+ * Whether an existing same-agent mapping may be reused for a requested registration. An unmarked
+ * (owner-saved or settled) mapping is authoritative; a marked one belongs to exactly one pending
+ * publication and is never adopted for another, so a stale package pin cannot become owner settings.
+ */
+export function reusableForPublication(existing: WorkerModelBinding, requested?: { fileId: string; versionId: string }): boolean {
+  const marker = existing.pendingPublication;
+  return !marker || (!!requested && marker.fileId === requested.fileId && marker.versionId === requested.versionId);
+}
+export const STALE_PUBLICATION_MAPPING = 'An unsettled package model mapping from another publication exists; it was preserved for the owner to resolve in AI Models.';
+export const STALE_FILE_PUBLICATION = 'This agent\'s model mapping changed while its file publication was applied; the newer mapping was preserved and the publication will be checked again.';
+
 export function canonicalProviderId(provider: string): string {
   const normalized = String(provider || '').trim().toLowerCase();
-  const aliases: Record<string, string> = { 'claude code': 'claude-code', 'open ai': 'openai' };
+  const aliases: Record<string, string> = { 'claude code': 'claude-code', 'open ai': 'openai', xai: 'grok', moonshot: 'kimi' };
   return aliases[normalized] || normalized.replace(/_/g, '-');
 }
 
@@ -113,11 +130,13 @@ function normalize(saved: Partial<EditableState>, defaults: EditableState): Edit
     subconsciousList: Array.isArray(saved.subconsciousList) ? saved.subconsciousList : defaults.subconsciousList,
     classes,
     followProviderOrder: { ...defaults.followProviderOrder, ...(saved.followProviderOrder || {}) },
+    workerBindings:      copyWorkerBindings(saved.workerBindings),
+    ...(saved.workerInheritance && Object.keys(saved.workerInheritance).length ? { workerInheritance: structuredClone(saved.workerInheritance) } : {}),
     neverUse: Array.isArray(saved.neverUse) ? saved.neverUse : legacyNeverUse(saved),
   };
 }
 
-async function migrateLegacy(): Promise<EditableState> {
+async function migrateLegacy(persist: boolean): Promise<EditableState> {
   const state = recommendedState();
   const primary = await SullaSettingsModel.get('primaryProvider', '');
   const primaryModel = await SullaSettingsModel.get('activeModelId', '');
@@ -138,7 +157,7 @@ async function migrateLegacy(): Promise<EditableState> {
   seed(subconscious || primary, subconsciousModel, state.subconsciousList);
   if (!state.agentsList.length) state.agentsList = recommendedState().agentsList;
   if (!state.subconsciousList.length) state.subconsciousList = recommendedState().subconsciousList;
-  await SullaSettingsModel.set(SETTING, state, 'json');
+  if (persist) await SullaSettingsModel.set(SETTING, state, 'json');
   return state;
 }
 
@@ -157,9 +176,11 @@ export class ModelRouter {
 
   onStatusChange(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
   private emit(): void { for (const listener of this.listeners) listener() }
-  async getEditableState(): Promise<EditableState> {
+  async getEditableState(readOnly = false): Promise<EditableState> {
+    // A missing key in the bootstrap file says nothing about the database.
+    const canMigrate = !readOnly && SullaSettingsModel.ready;
     const saved = await SullaSettingsModel.get(SETTING, null);
-    return saved && typeof saved === 'object' ? normalize(saved, recommendedState()) : migrateLegacy();
+    return saved && typeof saved === 'object' ? normalize(saved, recommendedState()) : migrateLegacy(canMigrate);
   }
 
   validatePatch(patch: Partial<EditableState>): void {
@@ -181,6 +202,16 @@ export class ModelRouter {
         if (item.effort !== undefined && !/^[a-z]{2,10}$/.test(item.effort)) throw new Error(`Invalid effort for ${ item.provider }`);
       }
     }
+    for (const [slug, binding] of Object.entries(patch.workerBindings ?? {})) {
+      if (!slug || !binding.agentId || !Number.isInteger(binding.revision) || binding.revision < 1 || !Array.isArray(binding.candidates) || !binding.candidates.length || binding.candidates.length > (binding.modelTiers ? 100 : 10)) throw new Error('Invalid worker model mapping');
+      if (binding.modelTiers) {
+        const rows = tierEntries(cleanAgentModelTiers(binding.modelTiers)).map(entry => entry.candidate);
+        if (rows.length !== binding.candidates.length || rows.some((row, index) => candidateKey(row) !== candidateKey(binding.candidates[index]))) throw new Error('Worker tier order and fallback list disagree.');
+      }
+      for (const candidate of binding.candidates) {
+        if (!providers.has(candidate.provider) || !candidate.model?.trim() || (candidate.effort !== undefined && !/^[a-z]{2,10}$/.test(candidate.effort))) throw new Error('Invalid worker model candidate');
+      }
+    }
     for (const item of patch.neverUse || []) {
       if (!providers.has(item.provider) || !item.model || !(item.effort === 'any' || /^[a-z]{2,10}$/.test(item.effort || ''))) {
         throw new Error(`Invalid never-use pair: ${ item.provider }/${ item.model } at ${ item.effort }`);
@@ -188,12 +219,159 @@ export class ModelRouter {
     }
   }
 
+  private writes: Promise<unknown> = Promise.resolve();
+  private serializeWrite<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.writes.then(operation);
+    this.writes = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   async set(patch: Partial<EditableState>): Promise<EditableState> {
     this.validatePatch(patch);
-    const next = normalize({ ...(await this.getEditableState()), ...patch }, recommendedState());
-    await SullaSettingsModel.set(SETTING, next, 'json');
-    this.invalidateLiveProviders();
-    return next;
+    return this.serializeWrite(async() => {
+      const next = normalize({ ...(await this.getEditableState()), ...patch }, recommendedState());
+      await SullaSettingsModel.set(SETTING, next, 'json');
+      this.invalidateLiveProviders();
+      return next;
+    });
+  }
+
+  /** Atomically add an owner binding without replacing another mapping or a concurrent edit. */
+  async addWorkerBindingIfAbsent(slug: string, binding: WorkerModelBinding): Promise<boolean> {
+    this.validatePatch({ workerBindings: { [slug]: binding } });
+    return this.serializeWrite(async() => {
+      const current = await this.getEditableState();
+      const existing = current.workerBindings?.[slug];
+      if (existing) {
+        if (existing.agentId !== binding.agentId) throw new Error('A different agent already owns this worker mapping; it was preserved.');
+        // Enforced here too, inside the serialized write, for a marked mapping that raced the caller's pre-check.
+        if (!reusableForPublication(existing, binding.pendingPublication)) throw new Error(STALE_PUBLICATION_MAPPING);
+        return false;
+      }
+      const workerBindings = { ...(current.workerBindings ?? {}), [slug]: binding };
+      const next = normalize({ ...current, workerBindings }, recommendedState());
+      await SullaSettingsModel.set(SETTING, next, 'json');
+      return true;
+    });
+  }
+
+  /**
+   * Owner edit of one worker mapping: compare-and-set against the opened token/revision inside the
+   * write serializer, touching only this slug so concurrent registrations and rollbacks survive.
+   */
+  async replaceWorkerBinding(
+    slug: string,
+    agentId: string,
+    /**
+     * `entry` is the stored same-slug mapping (any agent) observed before the caller's async checks;
+     * null when there was none. The write applies only if that exact entry is still stored.
+     */
+    expected: { token: string; revision: number; entry?: { agentId: string; editToken?: string; revision: number } | null },
+    next: { editToken: string; connections: Record<string, string>; candidates: ModelCandidate[]; modelTiers?: AgentModelTiers } | null,
+    removeEditToken?: string,
+  ): Promise<EditableState> {
+    if (next) this.validatePatch({ workerBindings: { [slug]: { agentId, revision: 1, candidates: next.candidates, modelTiers: next.modelTiers } } });
+    return this.serializeWrite(async() => {
+      const current = await this.getEditableState();
+      const previous = current.workerBindings?.[slug];
+      const own = previous?.agentId === agentId ? previous : undefined;
+      const inherited = current.workerInheritance?.[slug];
+      const identity = own ?? (inherited?.agentId === agentId ? inherited : undefined);
+      const sameEntry = expected.entry === undefined || (expected.entry === null
+        ? !previous
+        : !!previous && previous.agentId === expected.entry.agentId && (previous.editToken ?? '') === (expected.entry.editToken ?? '') && previous.revision === expected.entry.revision);
+      if (!sameEntry || (identity?.editToken ?? '') !== expected.token || (identity?.revision ?? 0) !== expected.revision) throw new Error('These model settings changed elsewhere. Reload the agent page before saving.');
+      const workerBindings = { ...(current.workerBindings ?? {}) };
+      const workerInheritance: WorkerInheritanceChoices = { ...(current.workerInheritance ?? {}) };
+      // A carried file provenance keeps its old revision, so the edited mapping is no longer file-owned.
+      if (next) workerBindings[slug] = { editToken: next.editToken, agentId, revision: (identity?.revision ?? 0) + 1, connections: { ...next.connections }, ...(next.modelTiers ? { modelTiers: structuredClone(next.modelTiers) } : {}), candidates: next.candidates.map(row => ({ ...row })), ...(own?.filePublication ? { filePublication: { ...own.filePublication } } : {}) };
+      else delete workerBindings[slug];
+      // An explicit return to shared routing is an owner decision a later file publication must not undo.
+      // Removing a still-unsettled registration's mapping only resolves that stale registration.
+      if (next) delete workerInheritance[slug];
+      else if (own && !own.pendingPublication) workerInheritance[slug] = { agentId, revision: own.revision + 1, ...(removeEditToken ? { editToken: removeEditToken } : {}) };
+      const state = normalize({ ...current, workerBindings, workerInheritance }, recommendedState());
+      await SullaSettingsModel.set(SETTING, state, 'json');
+      return state;
+    });
+  }
+
+  /**
+   * Remove only a binding still owned by the exact definition that created it. With `created`,
+   * remove only that exact entry: a later owner edit (new token/revision) is preserved.
+   */
+  async removeWorkerBindingIfOwned(slug: string, agentId: string, created?: { editToken: string; revision: number }): Promise<boolean> {
+    return this.serializeWrite(async() => {
+      const current = await this.getEditableState();
+      const existing = current.workerBindings?.[slug];
+      if (existing?.agentId !== agentId) return false;
+      if (created && ((existing.editToken ?? '') !== created.editToken || existing.revision !== created.revision)) return false;
+      const workerBindings = { ...current.workerBindings };
+      delete workerBindings[slug];
+      const next = normalize({ ...current, workerBindings }, recommendedState());
+      await SullaSettingsModel.set(SETTING, next, 'json');
+      return true;
+    });
+  }
+
+  /** Drop the pending-publication marker from the exact entry it was written with; anything else is left alone. */
+  async clearPendingPublication(slug: string, agentId: string, created: { editToken: string; revision: number }): Promise<boolean> {
+    return this.serializeWrite(async() => {
+      const current = await this.getEditableState();
+      const existing = current.workerBindings?.[slug];
+      if (!existing?.pendingPublication || existing.agentId !== agentId || (existing.editToken ?? '') !== created.editToken || existing.revision !== created.revision) return false;
+      const { pendingPublication: _settled, ...settled } = existing;
+      const next = normalize({ ...current, workerBindings: { ...current.workerBindings, [slug]: settled } }, recommendedState());
+      await SullaSettingsModel.set(SETTING, next, 'json');
+      return true;
+    });
+  }
+
+  /**
+   * An approved publication or local import's mapping write, compare-and-set against the exact entry the caller
+   * observed (null: none). It never writes over an owner's explicit return to shared routing. `next`
+   * null removes the observed file-owned entry. Returns the written entry's identity.
+   */
+  async writeFilePublishedBinding(
+    slug: string,
+    agentId: string,
+    expected: { editToken?: string; revision: number } | null,
+    next: { editToken: string; connections: Record<string, string>; candidates: ModelCandidate[]; modelTiers?: AgentModelTiers; filePublication?: { fileId: string; versionId: string }; pendingPublication?: { fileId: string; versionId: string } } | null,
+    options: { recheck?: () => Promise<void>; project?: (client: PoolClient) => Promise<void> } = {},
+  ): Promise<{ editToken: string; revision: number } | null> {
+    const revisionAfter = (expected?.revision ?? 0) + 1;
+    const binding: WorkerModelBinding | undefined = next ? {
+      editToken: next.editToken, agentId, revision: revisionAfter, connections: { ...next.connections },
+      ...(next.modelTiers ? { modelTiers: structuredClone(next.modelTiers) } : {}), candidates: next.candidates.map(row => ({ ...row })),
+      ...(next.pendingPublication ? { pendingPublication: { ...next.pendingPublication } } : {}),
+      ...(next.filePublication ? { filePublication: { ...next.filePublication, revision: revisionAfter } } : {}),
+    } : undefined;
+    if (binding) this.validatePatch({ workerBindings: { [slug]: binding } });
+    const update = (current: EditableState) => {
+      const existing = current.workerBindings?.[slug];
+      const same = expected === null ? !existing : !!existing && existing.agentId === agentId && (existing.editToken ?? '') === (expected.editToken ?? '') && existing.revision === expected.revision;
+      if (!same) throw new Error(existing?.agentId === agentId && !reusableForPublication(existing, next?.pendingPublication) ? STALE_PUBLICATION_MAPPING : STALE_FILE_PUBLICATION);
+      if (existing && (!fileOwnedBinding(existing, agentId) || !reusableForPublication(existing, next?.pendingPublication))) throw new Error(STALE_FILE_PUBLICATION);
+      if (binding && current.workerInheritance?.[slug]?.agentId === agentId) throw new Error(STALE_FILE_PUBLICATION);
+      const workerBindings = { ...(current.workerBindings ?? {}) };
+      if (binding) workerBindings[slug] = binding;
+      else delete workerBindings[slug];
+      return normalize({ ...current, workerBindings }, recommendedState());
+    };
+    return this.serializeWrite(async() => {
+      await options.recheck?.();
+      const current = await this.getEditableState();
+      if (options.project) {
+        await SullaSettingsModel.projectModelRouting(async(client, saved) => {
+          const state = update(normalize(saved, recommendedState()));
+          await options.project!(client);
+          return state;
+        });
+      } else {
+        await SullaSettingsModel.set(SETTING, update(current), 'json');
+      }
+      return binding ? { editToken: binding.editToken!, revision: binding.revision } : null;
+    });
   }
 
   async reset(target: { section: 'agents'|'subconscious'|'classes'; class?: ModelClass }): Promise<EditableState> {
@@ -209,7 +387,11 @@ export class ModelRouter {
       current.classes = defaults.classes;
       current.followProviderOrder = defaults.followProviderOrder;
     }
-    return this.set(current);
+    return this.set(target.section === 'agents'
+      ? { agentsList: current.agentsList }
+      : target.section === 'subconscious'
+        ? { subconsciousList: current.subconsciousList }
+        : { classes: current.classes, followProviderOrder: current.followProviderOrder });
   }
 
   // Health is in memory only. It is a routing hint, never a stored verdict: a restart starts every provider
@@ -274,55 +456,120 @@ export class ModelRouter {
       this.providerListenerAttached = true;
       mps.onChange(() => this.invalidateLiveProviders());
     }
-    let available = new Map<string, { connected: boolean; connectionUnknown: boolean }>();
-    try { available = new Map((await mps?.getAvailableProviders?.() || []).map((provider: any) => [String(provider.id), { connected: provider.connected === true, connectionUnknown: provider.connectionStatus === 'unknown' }])) } catch { /* fail closed */ }
+    let available = new Map<string, { connected: boolean; connectionUnknown: boolean; accessMethod?: ProviderAccessMethod; accessLabel?: string }>();
+    try {
+      available = new Map((await mps?.getAvailableProviders?.() || []).map((provider: any) => [String(provider.id), {
+        connected: provider.connected === true && provider.selectable !== false && provider.accessMethod !== 'unknown',
+        // Only a real lookup fault is "unknown" (still tried with authenticated
+        // execution). An unconfigured or disconnected selected account also
+        // reports accessMethod 'unknown' but is known unrunnable.
+        connectionUnknown: provider.connectionStatus === 'unknown',
+        accessMethod: provider.accessMethod as ProviderAccessMethod | undefined,
+        accessLabel: typeof provider.accessLabel === 'string' ? provider.accessLabel : undefined,
+      }]))
+    } catch { /* fail closed */ }
     const entries = await Promise.all(providerOrder.map(async id => {
       const connected = available.get(id)?.connected === true;
       const connectionUnknown = available.get(id)?.connectionUnknown === true;
       let models: RoutingModelInfo[] = [];
+      const confirmedModelIds = new Set<string>();
+      let discoveryReason: string | undefined;
       if (connected && mps?.getModelsForProvider) {
         try {
-          models = (await mps.getModelsForProvider(id)).map((model: any) => ({
+          const catalog = await mps.getModelsForProvider(id);
+          for (const model of catalog) {
+            if (!model.unverified && (model.catalog ? model.catalog.state === 'fresh' : model.source !== 'shared-model-catalog')) {
+              confirmedModelIds.add(String(model.id));
+            }
+          }
+          models = catalog.map((model: any) => ({
             id:    String(model.id),
             label: String(model.name || model.label || model.id),
-            ...(Array.isArray(model.efforts) && model.efforts.length ? { efforts: model.efforts } : {}),
+            ...(Array.isArray(model.efforts) ? { efforts: model.efforts } : {}),
             ...(model.defaultEffort ? { defaultEffort: String(model.defaultEffort) } : {}),
             ...(model.upgrade ? { upgrade: String(model.upgrade) } : {}),
             ...(model.unverified ? { unverified: true } : {}),
+            ...(model.minimumClientVersion ? { minimumClientVersion: model.minimumClientVersion } : {}),
+            ...(model.capabilities ? { capabilities: model.capabilities } : {}),
+            ...(model.selectionMode ? { selectionMode: model.selectionMode } : {}),
           }));
-        } catch { /* discovery is best effort */ }
+          if (!models.length) discoveryReason = 'No validated Cloud catalog models available (or private endpoint unavailable)';
+        } catch { discoveryReason = 'model discovery failed'; }
       }
-      return [id, { connected, connectionUnknown, models }] as const;
+      return [id, { connected, connectionUnknown, accessMethod: available.get(id)?.accessMethod, accessLabel: available.get(id)?.accessLabel, models, confirmedModelIds, discoveryReason }] as const;
     }));
     return new Map(entries);
   }
 
-  async resolve(target: 'agents'|'subconscious', choice: AgentModelChoice = { mode: 'list' }): Promise<ModelCandidate[]> {
-    const state = await this.getEditableState();
+  /** Reopen the inherited worker on its last selection using its original authentication path. */
+  async checkInheritedResume(candidate: ModelCandidate): Promise<ModelCandidate> {
+    const [settings, live] = await Promise.all([this.getEditableState(), this.liveProviders()]);
+    const provider = live.get(candidate.provider);
+    if (!provider?.connected && !provider?.connectionUnknown) throw new InheritedModelUnavailableError(candidate, 'disconnected');
+    if (isPairBlocked(settings.neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, provider?.models ?? []))) throw new InheritedModelUnavailableError(candidate, 'blocked');
+    // Empty and unverified lists are not evidence that an inherited selection was
+    // removed: they can mean discovery is temporarily unavailable. Only a
+    // connected provider with validated catalog entries can disprove the old route.
+    const catalogConfirmed = provider?.connected === true && provider.confirmedModelIds.size > 0;
+    if (catalogConfirmed) {
+      const advertised = provider.models.find(model => model.id === candidate.model);
+      if (!advertised) throw new InheritedModelUnavailableError(candidate, 'model-unavailable');
+      if (provider.confirmedModelIds.has(advertised.id) && candidate.effort && advertised.efforts && !advertised.efforts.some(effort => effort.id === candidate.effort)) {
+        throw new InheritedModelUnavailableError(candidate, 'effort-unavailable');
+      }
+    }
+    return candidate;
+  }
+
+
+  /** Snapshot soft health once at launch; a resumed selection never jumps backwards. */
+  async workerLaunchCandidates(candidates: ModelCandidate[], readOnly = false): Promise<ModelCandidate[]> {
+    if (!readOnly) await this.loadHealth();
+    return [...candidates.filter(row => !this.backedOff(row.provider)), ...candidates.filter(row => this.backedOff(row.provider))];
+  }
+
+  async resolve(target: 'agents'|'subconscious', choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
+    const state = previewState ?? await this.getEditableState();
     const live = await this.liveProviders();
     const pinned = choice.mode === 'pin'
-      ? { provider: canonicalProviderId(choice.provider), model: choice.model }
+      ? { provider: canonicalProviderId(choice.provider), model: choice.model, ...(choice.effort !== undefined ? { effort: choice.effort } : {}) }
       : null;
     // A human's explicit selector choice is a hard route boundary. Recovery may retry this
     // exact route, but it must never substitute a configured alternate provider or model.
-    if (pinned) return [pinned];
+    if (pinned) {
+      const provider = live.get(pinned.provider);
+      if (!provider?.connected && !provider?.connectionUnknown) throw new Error(`Provider ${ pinned.provider } is not connected for the selected account`);
+      const advertised = provider?.models.find(model => model.id === pinned.model);
+      if (!advertised) throw new Error(`Model ${ pinned.provider }/${ pinned.model } is unavailable in the validated catalog; saved pin retained`);
+      await new ModelCompatibilityService(provider => new ProviderClientStatus(() => SullaSettingsModel.get('approvedProviderCliVersions', {}), async provider => (await import('@pkg/backend/providerCliUpdates')).getWorkerImageCliVersion(provider), getCliStatus).get(provider)).assertClient(pinned.provider, advertised);
+      if (pinned.effort !== undefined) {
+        const levels = live.get(pinned.provider)?.models.find(model => model.id === pinned.model)?.efforts;
+        if (!levels?.some(level => level.id === pinned.effort)) {
+          throw new Error(`Requested effort "${ pinned.effort }" is not advertised for ${ pinned.provider }/${ pinned.model }. Choose an advertised effort, or omit effort for the default.`);
+        }
+      }
+      return [pinned];
+    }
     // Rules pick from the live lists; never-use models are skipped everywhere except an explicit pin above.
     const liveModels = new Map([...live].map(([id, p]) => [id, p.models] as const));
-    state.classes = applyRules(state.classes, liveModels, state.neverUse).classes;
+    const classes = applyRules(state.classes, liveModels, state.neverUse).classes;
     // A list row uses its provider's first model in the row's own class. If that class has no model for the
     // provider the row is skipped: it never silently changes class. Only an agent that asks for a class
     // directly walks the class fallback chain (approved mockup, Projects/sulla-desktop/mockups/model-routing).
     const source = choice.mode === 'class'
-      ? classWithFallback(state.classes, choice.class)
-      : (target === 'subconscious' ? state.subconsciousList : state.agentsList).filter(row => row.enabled).flatMap(row => state.classes[row.class].filter(item => item.provider === row.provider).slice(0, 1));
+      ? classWithFallback(classes, choice.class)
+      : (target === 'subconscious' ? state.subconsciousList : state.agentsList).filter(row => row.enabled).flatMap(row => classes[row.class].filter(item => item.provider === row.provider).slice(0, 1));
     // Every connected provider stays in the result. Backed-off providers keep their relative order but move
     // behind the healthy ones, so they are still tried as a last resort instead of producing "no provider".
-    await this.loadHealth();
+    if (!previewState) await this.loadHealth();
     const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = [];
     for (let item of source) {
       const provider = live.get(item.provider);
       // Discovery is advisory; unknown status still enters authenticated execution.
       if (!provider?.connected && !provider?.connectionUnknown) continue;
+      const advertised = provider?.models.find(model => model.id === item.model);
+      if (!advertised) continue;
+      await new ModelCompatibilityService(provider => new ProviderClientStatus(() => SullaSettingsModel.get('approvedProviderCliVersions', {}), async provider => (await import('@pkg/backend/providerCliUpdates')).getWorkerImageCliVersion(provider), getCliStatus).get(provider)).assertClient(item.provider, advertised);
       // A never-use pair is skipped whole: that model is never run at that effort.
       if (isPairBlocked(state.neverUse, item.provider, item.model, effectiveEffort(item, provider?.models ?? []))) continue;
       item = { provider: item.provider, model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
@@ -331,7 +578,7 @@ export class ModelRouter {
     }
     // If every connected candidate is backed off, health has stopped being useful. Reset it so the next
     // message starts from the configured top rather than preserving a de-facto lockout.
-    if (!healthy.length && backedOff.length) {
+    if (!previewState && !healthy.length && backedOff.length) {
       this.health.clear();
       this.expire();
       this.emit();
@@ -346,24 +593,29 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
+    const { sharedModelCatalog } = await import('./sharedModelCatalog');
+    await sharedModelCatalog.refreshNow();
     this.invalidateLiveProviders();
-    await Promise.allSettled([
-      import('./claudeModelCatalog').then(m => m.clearClaudeModelCatalogCache()),
-      import('./codexModelCatalog').then(m => m.clearCodexModelCatalogCache()),
-      import('./cursorModelCatalog').then(m => m.listCursorModels({ force: true })),
-      import('./openCodeModelCatalog').then(m => m.listOpenCodeModels({ force: true })),
-    ]);
     const live = await this.liveProviders();
     const lists: Record<string, string[]> = {};
+    const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
-      if (p.connected && p.models.length) lists[id] = p.models.map(m => m.id);
+      if (!p.connected) continue;
+      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode'].includes(model.id));
+      // Codex's Auto sentinel is a valid selectable CLI route; it is intentionally
+      // excluded from concrete catalog diffs, but must not turn a successful refresh
+      // into an unavailable-provider error. Auto-only after a failed live lookup is still a failure.
+      const autoAvailable = id === 'codex' && !p.discoveryReason && p.models.some(model => model.id === 'codex');
+      const reason = p.discoveryReason || (reported.length || autoAvailable ? undefined : 'provider returned no selectable models');
+      checks.push({ provider: id, status: reported.length || autoAvailable ? 'refreshed' : 'unavailable', ...(reason ? { reason } : {}) });
+      if (reported.length) lists[id] = p.models.map(m => m.id);
     }
     const saved = await SullaSettingsModel.get(CATALOG_SETTING, null) as { lists?: Record<string, string[]> } | null;
     const { added, removed } = compareCatalogs(saved?.lists || {}, lists);
     const state = await this.getEditableState();
-    const { classes, moved } = applyRules(state.classes, new Map([...live].map(([id, p]) => [id, p.models] as const)), state.neverUse);
-    if (moved.length) { await SullaSettingsModel.set(SETTING, { ...state, classes }, 'json'); this.invalidateLiveProviders(); }
-    const report: ModelCatalogReport = { checkedAt: new Date().toISOString(), added, removed, moved };
+    const { classes, moved } = applyRules(state.classes, new Map([...live].filter(([id]) => !!lists[id]).map(([id, p]) => [id, p.models] as const)), state.neverUse);
+    if (moved.length) await this.set({ classes });
+    const report: ModelCatalogReport = { checkedAt: new Date().toISOString(), added, removed, moved, checks };
     await SullaSettingsModel.set(CATALOG_SETTING, { lists: { ...(saved?.lists || {}), ...lists }, report }, 'json');
     return report;
   }
@@ -373,10 +625,28 @@ export class ModelRouter {
     return saved?.report || { checkedAt: null, added: [], removed: [], moved: [] };
   }
 
-  async providerInfo(): Promise<RoutingProviderInfo[]> {
-    await this.loadHealth();
+  async providerInfo(readOnly = false): Promise<RoutingProviderInfo[]> {
+    if (!readOnly) await this.loadHealth();
     const live = await this.liveProviders(); const now = Date.now();
-    return providerOrder.map(id => { const h = this.backedOff(id, now) ? this.health.get(id) : undefined; const current = live.get(id); const connected = current?.connected === true; return { id, name: id, connected, local: localProviders.has(id), subscription: subscriptionProviders.has(id), status: current?.connectionUnknown ? 'error' : !connected ? 'disconnected' : h?.status || 'ready', coolingUntil: h?.status === 'cooling' ? new Date(h.until).toISOString() : null, lastError: current?.connectionUnknown ? 'Connection status is temporarily unavailable; authentication is checked when starting a model.' : h?.lastError || null, models: current?.models.length ? current.models : [] } });
+    return providerOrder.map(id => {
+      const h = this.backedOff(id, now) ? this.health.get(id) : undefined;
+      const current = live.get(id);
+      const connected = current?.connected === true;
+      const accessMethod = current?.accessMethod;
+      return {
+        id,
+        name: id,
+        connected,
+        ...(accessMethod ? { accessMethod } : {}),
+        ...(current?.accessLabel ? { accessLabel: current.accessLabel } : {}),
+        local: localProviders.has(id),
+        subscription: accessMethod ? isSubscriptionAccess(accessMethod) : subscriptionProviders.has(id),
+        status: current?.connectionUnknown ? 'error' : !connected ? 'disconnected' : h?.status || 'ready',
+        coolingUntil: h?.status === 'cooling' ? new Date(h.until).toISOString() : null,
+        lastError: current?.connectionUnknown ? 'Connection status is temporarily unavailable; authentication is checked when starting a model.' : h?.lastError || null,
+        models: current?.models.length ? current.models : [],
+      };
+    });
   }
 }
 

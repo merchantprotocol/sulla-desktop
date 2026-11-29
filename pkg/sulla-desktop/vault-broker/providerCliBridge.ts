@@ -7,9 +7,9 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 
 import { ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
-import { ProviderModelPin } from './ProviderModelPin';
 import type { BrokerInjection, ToolExecutionContext } from './index';
 import type { LocalVaultBrokerClient } from './index';
+import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming';
 
 // This module is also loaded by the minimal sulla-tools image, which deliberately
 // does not ship Desktop's Electron-backed logging stack. Keep bridge diagnostics on
@@ -107,11 +107,15 @@ export interface ProviderCliBridgeIdentity {
   accountId: string;
   /** Required for Claude Code because API-key and subscription OAuth accounts share one integration. */
   authMode?: ProviderCliAuthMode;
-  /** Optional exact model allowlist supplied by the lifecycle capability. */
-  models?:   readonly string[];
 }
 
 export interface ProviderCliBridgeOptions extends ProviderCliBridgeIdentity {
+  /** Opaque correlation id for the accepted agent turn that owns this lease. */
+  runId?: string;
+  /** Runtime-only per-turn sink; never serialized into CLI configuration or graph state. */
+  turnTiming?: TurnTimingProviderRequestSink;
+  /** Refresh correlation for leases that outlive one turn in a reusable container. */
+  getTimingContext?: () => { runId: string; turnTiming?: TurnTimingProviderRequestSink } | undefined;
   /** Non-secret Anthropic account metadata, used only for API-key requests. */
   workspaceId?: string;
   /**
@@ -148,6 +152,9 @@ export interface ProviderCliOpaqueConfig {
 export interface ProviderCliBridgeLease {
   readonly config: ProviderCliOpaqueConfig;
   readonly signal: AbortSignal;
+  readonly runId?: string;
+  /** Pod id the bridge records provider activity under (liveness, retry status). */
+  readonly podId?: string;
   revoke(): void;
   close(): Promise<void>;
 }
@@ -174,10 +181,6 @@ static sameIdentity(left: ToolExecutionContext, right: ToolExecutionContext): bo
   return left.sub === right.sub && left.agent_id === right.agent_id && left.pod_id === right.pod_id &&
     left.device_id === right.device_id && left.org_id === right.org_id && left.thread_id === right.thread_id &&
     left.job_id === right.job_id;
-}
-
-static modelAllowed(body: unknown, models: readonly string[] | undefined): boolean {
-  return ProviderModelPin.allows(ProviderModelPin.requested(body), models);
 }
 
 static async liveContext(

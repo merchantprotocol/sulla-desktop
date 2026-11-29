@@ -30,6 +30,7 @@
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 
 import type { AgentContractSpec } from './contract';
+import type { ResultTracking } from '../../../shared/agentResults/AgentResultCard';
 
 export type AgentJobVisibility = 'hidden' | 'tab';
 
@@ -53,13 +54,28 @@ export interface AgentJobResult {
   };
 }
 
-export interface AgentJobTask {
+export interface AgentJobTask extends ResultTracking {
+  /** Fingerprint of source supplied by Sulla for an independent inline review. */
+  inlineReviewDigest?: string;
+  /** Original implementation and byte fingerprint supplied to an acceptance worker. */
+  inlineAcceptanceSource?: import('../../../shared/agentResults/AgentResultCard').ResultReference & { digest: string };
+  workflowStep?: import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
+  responseModels?: import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue[];
   agentId:    string;
   label:      string;
   prompt:     string;
   /** Per-run routing overrides required to rehydrate this exact agent. */
+  workerModelRoute?:      import('../../languagemodels/workerModelBindings').WorkerModelRoute;
+  /** Selection on the original, inherited execution path, preserved for a parked wake. */
+  inheritedModel?: import('../../languagemodels/modelRouter').ModelCandidate;
+  /** Exact worker CLI selection captured when this task was created; absent on legacy tasks. */
+  providerCliSnapshot?:   import('../../../shared/providerCliSelection').ProviderCliSnapshot;
   provider?: string;
   model?: string;
+  effort?:                string;
+  modelDecision?: import('../../languagemodels/modelPrecedence').ModelDecision;
+  /** Route-independent exact override marker, including Grok's approved subscription identity. */
+  modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
   runLocation?: 'vm' | 'container';
   workspacePath?: string;
   /** Restart recovery attempts already consumed. */
@@ -67,6 +83,8 @@ export interface AgentJobTask {
   /** Projects task this child was launched to work, when explicitly supplied. */
   taskId?:    string;
   status:     AgentJobTaskStatus;
+  /** How its parent launched this task; sync children leave that parent blocked until settlement. */
+  spawnMode?: 'sync' | 'async';
   threadId?:  string;
   startedAt?: number;
   finishedAt?: number;

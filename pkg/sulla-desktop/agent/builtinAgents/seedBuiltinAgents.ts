@@ -14,12 +14,28 @@
  *   - pre-existing non-built-in row identical to the bundle → adopt as built-in
  *   - any other existing row                      → keep its content
  * The only write to an edited or non-built-in row is filling directory-card
- * fields that are still empty; that adds a card without overwriting anything.
- * The front-door flag works the same way: it is filled only while unset.
+ * fields that are still empty. can_call [] is the default unrestricted team,
+ * not a missing card, so it is never filled. A hashed built-in whose managed
+ * content no longer matches builtin_hash is left alone, including cleared
+ * routing strings. A row with no hash yet, and a non-built-in row, can still
+ * receive blank string cards.
+ * The front-door flag is filled only while unset. An explicit null is stored
+ * outside the hash as config.frontDoorChosen, so a null-only edit survives
+ * even when the managed hash still matches and prompt upgrades still run.
+ * Refresh copies that marker onto the new bundle config. A customized hashed
+ * built-in is not filled either. A non-built-in row is filled only when it
+ * has no marker.
  *
  * "Untouched" means the row's live managed content still hashes to the
  * builtin_hash the seeder last wrote, so edits from any path (UI, SQL, tools)
- * are detected without hooks. Status and enabled always stay the human's.
+ * are detected without hooks. Both sides hash only what AgentDefinitionModel
+ * stores: the model category policy rewrites provider/model/model_slot/
+ * model_priority and config.modelChoice, so those are left out and the agent's
+ * model choice survives a refresh. Rows that still carry an older 'sha256:'
+ * hash of the raw bundle are refreshed only for exact, known shipped predecessors and are never front-door filled: one that
+ * already equals the current bundle only has its hash re-stamped, and any other
+ * stays exactly as it is, so existing instructions are not upgraded behind the
+ * user's back. Status and enabled always stay the human's.
  *
  * Agents the bundle stops shipping are listed in its "retired" array;
  * retireBuiltinAgents switches off its own untouched copy once, never deletes.
@@ -27,25 +43,35 @@
  * Non-fatal by contract: callers wrap it; a failure re-seeds next boot.
  */
 
+import { BUILTIN_AGENT_RENAMES } from '../../shared/agentJobNames';
 import os from 'node:os';
 
 import {
   BUILTIN_CARD_FIELDS,
+  FRONT_DOOR_CHOSEN_KEY,
   getBuiltinAgentSpecs,
   getRetiredBuiltinSlugs,
-  hashManagedContent,
+  BuiltinAgentHasher,
+  matchesKnownLegacyRoutingPrompt,
   readGitIdentity,
+  RETIRED_CODING_MANAGER_SLUGS,
+  RETIRED_OBSERVATION_AGENT_SLUGS,
   renderBuiltinAgent,
+  isRetiredCodingManagerSlug,
   type BuiltinAgentSpec,
   type BuiltinManagedContent,
 } from './index';
 import { postgresClient } from '../database/PostgresClient';
+import { retireLongTailCodingManagers } from './RetiredCodingManagerService';
 import {
   AgentDefinitionModel,
   DEFAULT_AGENT_RUN_LOCATION,
   type AgentDefinition,
   type AgentDefinitionPatch,
 } from '../database/models/AgentDefinitionModel';
+
+export { retireLongTailCodingManagers } from './RetiredCodingManagerService';
+export type { RetiredCodingManagerSummary } from './RetiredCodingManagerService';
 
 export type BuiltinSeedAction =
   | { kind: 'insert' }
@@ -56,15 +82,35 @@ export type BuiltinSeedAction =
   | { kind: 'fill-cards'; patch: AgentDefinitionPatch }
   | { kind: 'kept' };
 
-function isEmptyCardValue(value: unknown): boolean {
+function isEmptyCardValue(field: typeof BUILTIN_CARD_FIELDS[number], value: unknown): boolean {
+  // [] is a saved default team. Only a missing (non-array) can_call is unfilled.
+  if (field === 'can_call') return !Array.isArray(value);
   if (Array.isArray(value)) return value.length === 0;
   return value == null || String(value).trim() === '';
+}
+
+/** True when an editor save explicitly chose front door "not set". */
+export function hasExplicitFrontDoorChoice(config: unknown): boolean {
+  return !!config && typeof config === 'object' && Object.prototype.hasOwnProperty.call(config, FRONT_DOOR_CHOSEN_KEY);
+}
+
+/**
+ * Fill the bundle front door only while the column is unset, the bundle names
+ * a boolean, and nobody has saved an explicit null or customized this built-in.
+ * A matching managed hash is not enough: front door is outside that hash.
+ */
+export function shouldFillBuiltinFrontDoor(row: AgentDefinition | null, bundleFrontDoor: unknown): boolean {
+  if (!row || row.front_door !== null || typeof bundleFrontDoor !== 'boolean') return false;
+  if (hasExplicitFrontDoorChoice(row.config)) return false;
+  // Only a row still matching its own hash; an older 'sha256:' row never does, so it is left alone.
+  if (row.is_builtin && row.builtin_hash && BuiltinAgentHasher.hashManagedContent(row) !== row.builtin_hash) return false;
+  return true;
 }
 
 /** Card fields that are empty on the row but present in the bundle. */
 export function cardFillPatch(row: AgentDefinition, content: BuiltinManagedContent): AgentDefinitionPatch {
   const patch: AgentDefinitionPatch = {};
-  const fill = (field: typeof BUILTIN_CARD_FIELDS[number]) => isEmptyCardValue(row[field]) && !isEmptyCardValue(content[field]);
+  const fill = (field: typeof BUILTIN_CARD_FIELDS[number]) => isEmptyCardValue(field, row[field]) && !isEmptyCardValue(field, content[field]);
   if (fill('when_to_call')) patch.whenToCall = content.when_to_call;
   if (fill('when_not_to_call')) patch.whenNotToCall = content.when_not_to_call;
   if (fill('send')) patch.send = content.send;
@@ -83,6 +129,7 @@ function applyCardPatch(row: AgentDefinition, patch: AgentDefinitionPatch): Agen
     ...(patch.returns !== undefined ? { returns: patch.returns } : {}),
     ...(patch.costTier !== undefined ? { cost_tier: patch.costTier } : {}),
     ...(patch.canCall !== undefined ? { can_call: patch.canCall } : {}),
+    ...(patch.agentAwareness !== undefined ? { agent_awareness: patch.agentAwareness } : {}),
   };
 }
 
@@ -93,9 +140,13 @@ export function decideBuiltinSeedAction(
   seenBefore: boolean,
 ): BuiltinSeedAction {
   if (!row) return seenBefore ? { kind: 'deleted-by-human' } : { kind: 'insert' };
+  // Files is authoritative once a version has been published; the boot fallback must not overwrite it.
+  if (row.use_case_file_id && row.use_case_version_id) return { kind: 'kept' };
 
-  const bundleHash = hashManagedContent(content);
-  const liveHash = hashManagedContent(row);
+  const bundleHash = BuiltinAgentHasher.hashManagedContent(content);
+  const liveHash = BuiltinAgentHasher.hashManagedContent(row);
+  const legacyBundleHash = BuiltinAgentHasher.hashManagedContentBeforeAgentAwareness(content);
+  const legacyLiveHash = BuiltinAgentHasher.hashManagedContentBeforeAgentAwareness(row);
   const fill = cardFillPatch(row, content);
   const hasFill = Object.keys(fill).length > 0;
 
@@ -103,17 +154,44 @@ export function decideBuiltinSeedAction(
     if (liveHash === bundleHash) {
       return row.builtin_hash === bundleHash ? { kind: 'unchanged' } : { kind: 'adopt', patch: { builtinHash: bundleHash } };
     }
-    if (row.builtin_hash && liveHash === row.builtin_hash) return { kind: 'refresh' };
+    if (row.builtin_hash && (liveHash === row.builtin_hash || legacyLiveHash === row.builtin_hash)) return { kind: 'refresh' };
+    // Hash no longer matches a seeded built-in: the person saved it, or it carries
+    // an older 'sha256:' hash and differs from the bundle. Leave it wholly as is;
+    // do not put bundle card text back over a cleared field. Not-yet-hashed rows still fill.
+    if (row.builtin_hash) return { kind: 'kept' };
     return hasFill ? { kind: 'fill-cards', patch: fill } : { kind: 'kept' };
   }
 
   // A row this install already had (legacy import, hand-made, older build).
   // Adopt it only when it is exactly the bundled content apart from the card
   // fields that did not exist before; anything else is someone's version.
-  if (hashManagedContent(applyCardPatch(row, fill)) === bundleHash) {
+  if (BuiltinAgentHasher.hashManagedContent(applyCardPatch(row, fill)) === bundleHash || BuiltinAgentHasher.hashManagedContentBeforeAgentAwareness(applyCardPatch(row, fill)) === legacyBundleHash) {
     return { kind: 'adopt', patch: { ...fill, isBuiltin: true, builtinHash: bundleHash } };
   }
   return hasFill ? { kind: 'fill-cards', patch: fill } : { kind: 'kept' };
+}
+
+/** Update only the old shipped identity phrases, keeping the user's adjoining prose. */
+function legacyAdvisorIdentityPatch(row: AgentDefinition): AgentDefinitionPatch | undefined {
+  if (!row.is_builtin || (row.slug !== 'advisor' && row.slug !== 'opus-worker')) return undefined;
+  const prompt = (text: string) => text
+    .replace('You are the **Opus Worker** — a high-capability Claude agent running in your Preferences model slot spawned by the primary Sulla agent.',
+      'You are **Advisor**, a specialist in deep analysis, architecture, and hard debugging. Use the model routing configured for this handoff.')
+    .replace('you are Opus. Use the depth.', 'give hard problems the time and evidence they need.');
+  const goals = (text: string) => text.replace('# Opus Worker — Goals', '# Advisor — Goals').replace('benefits from Opus depth', 'benefits from deeper analysis');
+  const patch: AgentDefinitionPatch = {};
+  const description = row.description.replace(
+    'High-capability Claude worker for complex reasoning, deep analysis, multi-step research, architecture, and hard debugging. Routes through claude-code with its Preferences model slot',
+    'Advisor for complex reasoning, deep analysis, multi-step research, architecture, and hard debugging');
+  if (description !== row.description) patch.description = description;
+  if (prompt(row.prompt_content) !== row.prompt_content) patch.promptContent = prompt(row.prompt_content);
+  if (prompt(row.system_prompt) !== row.system_prompt) patch.systemPrompt = prompt(row.system_prompt);
+  if (goals(row.goals_content) !== row.goals_content) patch.goalsContent = goals(row.goals_content);
+  const promptFiles = { ...row.prompt_files };
+  if (typeof promptFiles['prompt.md'] === 'string') promptFiles['prompt.md'] = prompt(promptFiles['prompt.md']);
+  if (typeof promptFiles['goals.md'] === 'string') promptFiles['goals.md'] = goals(promptFiles['goals.md']);
+  if (promptFiles['prompt.md'] !== row.prompt_files['prompt.md'] || promptFiles['goals.md'] !== row.prompt_files['goals.md']) patch.promptFiles = promptFiles;
+  return Object.keys(patch).length ? patch : undefined;
 }
 
 function contentPatch(content: BuiltinManagedContent, bundleHash: string): AgentDefinitionPatch {
@@ -139,6 +217,7 @@ function contentPatch(content: BuiltinManagedContent, bundleHash: string): Agent
     returns:       content.returns,
     costTier:      content.cost_tier,
     canCall:       content.can_call,
+    agentAwareness: content.agent_awareness,
     isBuiltin:     true,
     builtinHash:   bundleHash,
   };
@@ -166,16 +245,36 @@ export interface BuiltinSeedSummary {
 
 export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAgentSpecs()): Promise<BuiltinSeedSummary> {
   const summary: BuiltinSeedSummary = { inserted: 0, refreshed: 0, adopted: 0, filled: 0, kept: 0, unchanged: 0, skipped: 0, errors: [] };
+  // Retire these before the rest of the seed work so a transient builtin-ledger error cannot
+  // prevent long-tail rows from being switched off at startup.
+  const retiredManagers = await retireLongTailCodingManagers([...RETIRED_CODING_MANAGER_SLUGS, ...RETIRED_OBSERVATION_AGENT_SLUGS]);
+  summary.errors.push(...retiredManagers.errors);
   const seen = await seenSlugs();
   const home = os.homedir();
   const git = readGitIdentity(home);
 
-  for (const spec of specs) {
+  const collisions = new Map<string, string>();
+  for (const [previous, slug] of BUILTIN_AGENT_RENAMES) {
+    if (!specs.some(spec => spec.slug === slug)) continue;
+    const existing = await AgentDefinitionModel.findBySlug(slug);
+    if (existing && !existing.is_builtin) collisions.set(slug, previous);
+    if (!existing && (await AgentDefinitionModel.findExactBySlug(previous))?.is_builtin) collisions.set(slug, previous);
+  }
+
+  for (const bundled of specs) {
+    const slug = collisions.get(bundled.slug) ?? bundled.slug;
+    const spec = { ...bundled, slug,
+      ...(bundled.card ? { card: { ...bundled.card, canCall: bundled.card.canCall?.map(callee => collisions.get(callee) ?? callee) } } : {}),
+    };
     try {
+      if (isRetiredCodingManagerSlug(spec.slug)) continue;
       const content = renderBuiltinAgent(spec, home, git);
-      const bundleHash = hashManagedContent(content);
+      const bundleHash = BuiltinAgentHasher.hashManagedContent(content);
       const row = await AgentDefinitionModel.findBySlug(spec.slug);
-      const action = decideBuiltinSeedAction(content, row, seen.has(spec.slug));
+      const decision = decideBuiltinSeedAction(content, row, seen.has(spec.slug));
+      const action: BuiltinSeedAction = decision.kind === 'kept' && row && !(row.use_case_file_id && row.use_case_version_id) && row.agent_awareness === content.agent_awareness && matchesKnownLegacyRoutingPrompt(row, home, git)
+        ? { kind: 'refresh' }
+        : decision;
 
       switch (action.kind) {
       case 'insert':
@@ -193,11 +292,15 @@ export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAg
         });
         summary.inserted++;
         break;
-      case 'refresh':
+      case 'refresh': {
         // Compare-and-set: a human edit that lands mid-boot wins.
-        if (await AgentDefinitionModel.update(row!.id, contentPatch(content, bundleHash), row!.updated_at)) summary.refreshed++;
+        // contentPatch replaces config, so an explicit null front door has to be copied back.
+        const patch = contentPatch(content, bundleHash);
+        if (hasExplicitFrontDoorChoice(row?.config)) patch.config = { ...(patch.config ?? {}), [FRONT_DOOR_CHOSEN_KEY]: null };
+        if (await AgentDefinitionModel.update(row!.id, patch, row!.updated_at)) summary.refreshed++;
         else summary.kept++;
         break;
+      }
       case 'adopt':
         if (await AgentDefinitionModel.update(row!.id, action.patch, row!.updated_at)) summary.adopted++;
         else summary.kept++;
@@ -206,14 +309,20 @@ export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAg
         if (await AgentDefinitionModel.update(row!.id, action.patch, row!.updated_at)) summary.filled++;
         else summary.kept++;
         break;
-      case 'kept': summary.kept++; break;
+      case 'kept': {
+        const identity = row && !(row.use_case_file_id && row.use_case_version_id) && legacyAdvisorIdentityPatch(row);
+        if (identity) await AgentDefinitionModel.update(row!.id, identity, row!.updated_at);
+        summary.kept++;
+        break;
+      }
       case 'unchanged': summary.unchanged++; break;
       case 'deleted-by-human': summary.skipped++; break;
       }
 
       if (action.kind !== 'deleted-by-human') {
-        if (row?.front_door === null && typeof spec.card?.frontDoor === 'boolean') {
-          await AgentDefinitionModel.fillFrontDoor(spec.slug, spec.card.frontDoor);
+        const bundleFrontDoor = spec.card?.frontDoor;
+        if (typeof bundleFrontDoor === 'boolean' && shouldFillBuiltinFrontDoor(row, bundleFrontDoor)) {
+          await AgentDefinitionModel.fillFrontDoor(spec.slug, bundleFrontDoor);
         }
         await markSeen(spec.slug);
       }
@@ -238,7 +347,7 @@ export function retiredLedgerKey(slug: string): string {
  */
 export function shouldRetireBuiltin(row: AgentDefinition | null, handledBefore: boolean): boolean {
   if (!row || handledBefore || !row.is_builtin || !row.enabled || !row.builtin_hash) return false;
-  return hashManagedContent(row) === row.builtin_hash;
+  return BuiltinAgentHasher.hashManagedContent(row) === row.builtin_hash;
 }
 
 export interface BuiltinRetireSummary {

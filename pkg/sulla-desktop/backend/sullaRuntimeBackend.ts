@@ -11,6 +11,7 @@ import events from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { performance } from 'node:perf_hooks';
 
 import Electron, { ipcMain } from 'electron';
 import merge from 'lodash/merge';
@@ -48,8 +49,10 @@ import { NamedVolumeMigrator, type NamedVolumeSpec } from './sullaVolumeMigratio
 import { ensureAgentNetworkCommand, provisionStateCommand, threatProxyComposeService } from './threatProxyEgress';
 import { findSullaRuntimeArtifacts, sullaRuntimeSockets } from './sullaRuntime/artifacts';
 import { ensureSullaRuntimeDataDisk } from './sullaRuntime/dataDisk';
+import { GuestClockSyncCoordinator, RuntimeCommandGuestClockPort } from './sullaRuntime/GuestClockSyncCoordinator';
 import { guestUserFor, NativeRuntime, SullaRuntimeShare, SullaRuntimeStartError } from './sullaRuntime/NativeRuntime';
 import { SullaRuntimePortForwarder } from './sullaRuntime/portForwarder';
+import { FilesCloudIdentityProjection } from './sullaRuntime/FilesCloudIdentityProjection';
 import { GuestTlsIdentityProvisioner } from './sullaRuntime/GuestTlsIdentityProvisioner';
 import { HostServiceIdentityStore } from './sullaRuntime/HostServiceIdentityStore';
 import { ManagedContainerHealthWatcher } from './sullaRuntime/ManagedContainerHealthWatcher';
@@ -172,6 +175,9 @@ function bootFailure(error: unknown): SullaRuntimeBootError {
  * `sulla-runtime` host binary. Guest commands run through
  * `sulla-runtime exec`.
  */
+/** Bundled image names (packaging/bundled-images.yaml) that Postgres and Redis run from; loaded and started first. */
+const DATABASE_IMAGE_NAMES = new Set(['sulla-postgres', 'redis']);
+
 export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor {
   constructor(arch: Architecture) {
     super();
@@ -217,6 +223,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   #hostPreparationDeferred = false;
   #backendStartSettled?: Promise<void>;
   #managedServicesGeneration = 0;
+  /** One opportunistic cache/image trim per successful managed-services start. */
+  #startupBuildCacheGcGeneration?: number;
   /** FUSE adapter services whose dead mount was drained; restart the process in-place. */
   #staleFilesAdapters = new Set<string>();
   #lastFilesFuseRestartMs?: number;
@@ -237,6 +245,9 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   readonly #volumeMigrator = new NamedVolumeMigrator(this.#guestDocker, this.#composeContainers, 'sulla', console);
   /** Sulla containers the person stopped from the Docker tab; supervision leaves them stopped. */
   readonly #userStopped = new UserStoppedContainers();
+  readonly #filesCloudIdentity = new FilesCloudIdentityProjection(
+    readExistingDesktopDeviceId, contents => this.writeFile(FilesCloudIdentityProjection.GUEST_ENV_FILE, contents, 0o600),
+  );
   readonly #healthWatcher = new ManagedContainerHealthWatcher(
     this, this.#userStopped,
     async() => (await import('@pkg/agent/services/AgentContainerLauncher')).repairHostRelay(),
@@ -246,6 +257,15 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       const { getSullaFilesWatcher } = await import('@pkg/main/sullaFilesWatcher');
       void getSullaFilesWatcher().recoverAfterContainerRestart().catch(error => console.warn('[SullaFiles] restart recovery failed:', error));
     },
+    (target, heal, checkpoint) => this.#composeRegeneration.serialize(async() => {
+      checkpoint();
+      if (this.#userStopped.has(target.container)) return;
+      const changed = await this.#filesCloudIdentity.refresh();
+      const drifted = changed || await this.#composeDrift.hasDrifted(target);
+
+      checkpoint();
+      if (!this.#userStopped.has(target.container)) await heal(drifted);
+    }),
   );
   readonly #identityStore = new HostServiceIdentityStore(() => Electron.safeStorage, () => paths.appHome);
   readonly #tlsIdentities = new GuestTlsIdentityProvisioner(
@@ -279,6 +299,11 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   /** The native Sulla runtime VM. */
   #sullaRuntime?: NativeRuntime;
   #sullaRuntimeForwarder?: SullaRuntimePortForwarder;
+  #guestClockSyncCoordinator?: GuestClockSyncCoordinator;
+  private readonly handleHostResume = () => {
+    if (!this.#sullaRuntime) return;
+    void this.#guestClockSyncCoordinator?.syncNow('host-resume').catch(() => undefined);
+  };
 
   private beginManagedServicesGeneration(): number {
     this.#managedServicesGeneration += 1;
@@ -450,6 +475,55 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
   }
 
+  private async synchronizeGuestClockFromHost(): Promise<void> {
+    if (!this.#sullaRuntime) throw new Error('Sulla runtime is not running');
+    const coordinator = this.#guestClockSyncCoordinator;
+
+    if (!coordinator) throw new Error('Sulla runtime guest clock sync is not ready');
+
+    await coordinator.syncNow('on-demand');
+  }
+
+  /** Start the time loop as soon as the guest runtime is ready; never gate services for more than 10 seconds. */
+  private async startGuestClockSyncCoordinator(): Promise<void> {
+    const coordinator = new GuestClockSyncCoordinator({
+      hostClock: {
+        wallTimeMs:      () => Date.now(),
+        monotonicTimeMs: () => performance.now(),
+      },
+      guestClock: new RuntimeCommandGuestClockPort(args => this.runtimeCommand(args)),
+      scheduler: {
+        setTimeout:  (callback, delayMs) => setTimeout(callback, delayMs),
+        clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout),
+      },
+      logger: {
+        info:  line => console.log(line),
+        error: line => console.warn(line),
+      },
+    });
+
+    this.#guestClockSyncCoordinator?.stop();
+    this.#guestClockSyncCoordinator = coordinator;
+    let timeout: NodeJS.Timeout | undefined;
+
+    try {
+      const outcome = await Promise.race([
+        coordinator.start().then(() => 'complete' as const),
+        new Promise<'timeout'>(resolve => {
+          timeout = setTimeout(() => resolve('timeout'), 10_000);
+        }),
+      ]);
+
+      if (outcome === 'timeout') {
+        console.warn('[sulla-runtime] runtime-ready guest clock sync exceeded 10s; continuing startup while bounded retries continue');
+      }
+    } catch {
+      // The coordinator logs the exhausted attempt with its underlying error; startup remains available.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   spawn(...command: string[]): childProcess.ChildProcess;
   spawn(options: execOptions, ...command: string[]): childProcess.ChildProcess;
   spawn(optionsOrCommand: string | execOptions, ...command: string[]): ChildProcess {
@@ -540,7 +614,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       console.log('[sulla-runtime] Generated new API token during CLI install');
     }
     // Usually 3000; another app on the Mac may hold it (chatCompletionsPort).
-    const { chatCompletionsPort } = await import('@pkg/main/chatCompletionsServer');
+    const { chatCompletionsPort, getChatCompletionsServer } = await import('@pkg/main/chatCompletionsServer');
+    getChatCompletionsServer().setGuestClockSyncHandler(() => this.synchronizeGuestClockFromHost());
     const port = await chatCompletionsPort();
 
     await fs.promises.mkdir(paths.appHome, { recursive: true });
@@ -557,6 +632,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
 
   async start(config_: BackendSettings): Promise<void> {
+    Electron.powerMonitor.removeListener('resume', this.handleHostResume);
+    Electron.powerMonitor.on('resume', this.handleHostResume);
     const config = this.cfg = clone(config_);
     const managedServicesGeneration = this.beginManagedServicesGeneration();
 
@@ -735,6 +812,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
     console.log(`[startup-perf] sulla-runtime spawn -> docker-ready (cold boot or restore): ${ Date.now() - spawnedAt }ms`);
 
+    await this.startGuestClockSyncCoordinator();
+
     // Guest commands go through `paths.sullaRuntime`, which already points at the host binary.
     setSullaRuntimeActive(true, guestUser);
   }
@@ -756,7 +835,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     this.#containerEngineClient = new MobyClient(this, `unix://${ dockerSocket }`);
     await this.progressTracker.action('Setting docker context', 50,
       dockerDirManager.ensureDockerContextConfigured(false, dockerSocket));
-    this.#sullaRuntimeForwarder = new SullaRuntimePortForwarder(dockerSocket, sullaRuntimeSockets.guest);
+    this.#sullaRuntimeForwarder = new SullaRuntimePortForwarder(dockerSocket, sullaRuntimeSockets.guest, { filesPort: hostPort(30124) });
     this.#sullaRuntimeForwarder.start();
 
     await this.progressTracker.action('Writing sulla environment', 50, this.writeGuestSullaEnv());
@@ -780,6 +859,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       await this.reconcileManagedServicesWithRetries(generation, config);
       console.log(`[startup-perf] sulla-runtime managed services ready: ${ Date.now() - t }ms`);
       logStartupPhase('sulla-services', t, 'status=ready runtime=sulla');
+      this.runStartupBuildCacheGc(generation);
       await SullaSettingsModel.set('firstKubernetesIsInstalled', true, 'boolean');
     })().catch((error) => {
       if (!(error instanceof ManagedServicesReconciliationCancelled)) {
@@ -787,6 +867,41 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       }
     });
     logStartupPhase('backend-ready', backendStartTotal, 'scope=docker-api services=streaming runtime=sulla');
+  }
+
+  /** Run low-priority, best-effort Docker cleanup after readiness; never gates startup. */
+  private runStartupBuildCacheGc(generation: number): void {
+    if (this.#startupBuildCacheGcGeneration === generation) return;
+    this.#startupBuildCacheGcGeneration = generation;
+    void (async() => {
+      const startedAt = Date.now();
+      try {
+        // Agent builds use the guest Docker CLI. Avoid pruning while one is active.
+        const building = await this.execCommand({ capture: true, root: true }, 'sh', '-c',
+          'needle="docker"" build"; for p in /proc/[0-9]*/cmdline; do cmd=$(tr "\\000" " " < "$p" 2>/dev/null) || continue; case "$cmd" in *"$needle"*) echo active; exit 0;; esac; done; exit 0');
+        if (building.trim()) {
+          console.log('[startup-perf] build-cache-gc skipped: agent container build active');
+          return;
+        }
+        let reclaimedBytes = 0;
+        for (const args of [
+          // buildx 0.30 (Docker 29 guest) takes --reserved-space; --keep-storage is gone.
+          ['builder', 'prune', '-f', '--reserved-space', '1GB', '--filter', 'until=168h'],
+          ['image', 'prune', '-f'],
+        ]) {
+          const output = await this.execCommand({ capture: true, root: true }, 'sh', '-c',
+            'if command -v ionice >/dev/null 2>&1; then nice -n 19 ionice -c3 docker \"$@\"; else nice -n 19 docker \"$@\"; fi', 'sh', ...args);
+          const matches = [...output.matchAll(/Total(?: reclaimed space)?:\s*([0-9.]+)\s*(B|kB|KB|MB|GB)/gi)];
+          for (const [, amount, unit] of matches) {
+            const factor = ({ B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 } as Record<string, number>)[unit.toUpperCase()];
+            reclaimedBytes += Math.round(Number(amount) * factor);
+          }
+        }
+        console.log(`[startup-perf] build-cache-gc elapsed=${ Date.now() - startedAt }ms bytes-reclaimed=${ reclaimedBytes }`);
+      } catch (error) {
+        console.warn(`[startup-perf] build-cache-gc failed non-fatally after ${ Date.now() - startedAt }ms`, error);
+      }
+    })();
   }
 
   /**
@@ -824,6 +939,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     const runtime = this.#sullaRuntime;
     const wasActive = isSullaRuntimeActive();
 
+    this.#guestClockSyncCoordinator?.stop();
+    this.#guestClockSyncCoordinator = undefined;
     this.#sullaRuntimeForwarder?.stop();
     this.#sullaRuntimeForwarder = undefined;
     this.#sullaRuntime = undefined;
@@ -953,17 +1070,33 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     await this.progressTracker.action('Preparing Sulla Docker Compose file', 30, async() => {
       this.progressTracker.numeric('Preparing Sulla Docker Compose file', 5, 100);
       t = Date.now();
-      await this.prepareSullaComposeFile();
+      await this.#composeRegeneration.serialize(async() => {
+        this.assertManagedServicesGeneration(generation);
+        await this.#filesCloudIdentity.refresh(true);
+        this.assertManagedServicesGeneration(generation);
+        await this.prepareSullaComposeFile();
+      });
       this.assertManagedServicesGeneration(generation);
       console.log(`[startup-perf] prepareSullaComposeFile: ${ Date.now() - t }ms`);
       this.progressTracker.numeric('Docker Compose file prepared', 15, 100);
     });
 
+    // The DB images must exist in the guest before Compose is allowed to start
+    // these services; otherwise a fresh install can trigger a network pull.
+    await this.loadBundledImages(image => DATABASE_IMAGE_NAMES.has(image.name));
+    this.assertManagedServicesGeneration(generation);
+
+    // Start readiness gates early, alongside non-DB image import and proxy
+    // preparation. Keep the promise observed so a failed early start cannot
+    // become an unhandled rejection while those operations are in flight.
+    const databaseStart = this.startDatabaseServices(generation);
+    void databaseStart.catch(() => undefined);
+
     // Every service image (threat proxy included) must be in the guest before
     // the agent network/egress setup and compose; agents depend on the proxy.
     await this.progressTracker.action('Loading bundled container images', 40, async() => {
       t = Date.now();
-      await this.loadBundledImages(image => !image.onDemand);
+      await this.loadBundledImages(image => !image.onDemand && !DATABASE_IMAGE_NAMES.has(image.name));
       this.assertManagedServicesGeneration(generation);
       console.log(`[startup-perf] loadBundledImages: ${ Date.now() - t }ms`);
     });
@@ -978,6 +1111,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     await this.progressTracker.action('Deploying Sulla services with Docker Compose', 50, async() => {
       this.progressTracker.numeric('Deploying Sulla services with Docker Compose', 20, 100);
       t = Date.now();
+      await databaseStart;
       await this.applySullaCompose(generation);
       console.log(`[startup-perf] applySullaCompose: ${ Date.now() - t }ms`);
       this.progressTracker.numeric('Sulla services deployed', 35, 100);
@@ -994,13 +1128,19 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     console.log(`[startup-perf] sullaStepDockerEnvironment total: ${ Date.now() - dockerEnvTotal }ms`);
   }
 
+  private async startDatabaseServices(generation: number): Promise<void> {
+    this.assertManagedServicesGeneration(generation);
+    await this.execCommand({ root: true }, 'docker', 'compose', '-f', '/tmp/sulla-docker-compose.yml', '-p', 'sulla', 'up', '-d', 'postgres', 'redis');
+    this.assertManagedServicesGeneration(generation);
+  }
+
 
   /**
    * Load the app's bundled images the guest does not have yet (first boot, or
    * after an app update shipped new ones). Without a bundle (development) this
    * does nothing and compose pulls as before.
    */
-  private async loadBundledImages(filter: (image: { onDemand?: boolean }) => boolean, reportProgress = true): Promise<void> {
+  private async loadBundledImages(filter: (image: { name: string; onDemand?: boolean }) => boolean, reportProgress = true): Promise<void> {
     const lock = currentBundledImageLock();
     const imagesDir = bundledImagesDir();
 
@@ -1442,6 +1582,9 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       ...composeImageFields(filesImage),
       image: resolvedFilesImage,
       container_name: 'sulla_files',
+      // Only managed Files lifecycle actions refresh this file. Unrelated
+      // secret/mount regeneration cannot turn a late ID into a surprise outage.
+      env_file: [FilesCloudIdentityProjection.GUEST_ENV_FILE],
       labels: {
         'sulla.files-tls-fingerprint': filesTlsFingerprint,
         ...(vaultTlsFingerprint ? { 'sulla.vault-tls-fingerprint': vaultTlsFingerprint } : {}),
@@ -1461,8 +1604,6 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
         SULLA_FILES_STORED_ONLY:           '1',
         SULLA_FILES_MODE:                  'desktop',
         SULLA_FILES_DEVICE_ID:             os.hostname(),
-        // Cloud device id (not the hostname) so the Files catalog push targets this device's Cloud row.
-        ...((cloudDeviceId: string | null) => (cloudDeviceId ? { SULLA_FILES_CLOUD_DEVICE_ID: cloudDeviceId } : {}))(readExistingDesktopDeviceId()),
         SULLA_FILES_UID:                   String(os.userInfo().uid),
         SULLA_FILES_GID:                   String(os.userInfo().gid),
         SULLA_FILES_BOOTSTRAP_SERVICE_ID:  'sulla-desktop-files-bootstrap',
@@ -2028,13 +2169,20 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
               // Any other service still in its start period is left to finish
               // too: compose's fallback would recreate it mid-migration.
               if (service === 'sulla_files') {
-                if (!state.startsWith('running')) {
-                  await startOptionalService(service);
-                } else if (await this.#imageFreshness.isStale(container, service, generation)) {
-                  await startOptionalService(service);
-                } else {
-                  await configDrift.reconcile(entry);
-                }
+                // The image check lets a starter reach healthy and can take
+                // minutes. Do not hold the Compose writer queue during that wait.
+                const needsStart = !state.startsWith('running') || await this.#imageFreshness.isStale(container, service, generation);
+
+                await this.#composeRegeneration.serialize(async() => {
+                  this.assertManagedServicesGeneration(generation);
+                  await this.#filesCloudIdentity.refresh();
+                  this.assertManagedServicesGeneration(generation);
+                  if (needsStart) {
+                    await startOptionalService(service);
+                  } else {
+                    await configDrift.reconcile(entry);
+                  }
+                });
               } else if (service === 'sulla_files_fuse') {
                 if (this.#staleFilesAdapters.has(service) || !state.startsWith('running')) {
                   await startOptionalService(service);
@@ -2166,6 +2314,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   }
 
   async stop(): Promise<void> {
+    Electron.powerMonitor.removeListener('resume', this.handleHostResume);
     // When we manually call stop, the subprocess will terminate, which will
     // cause stop to get called again.  Prevent the reentrancy.
     // If we're in the middle of starting, also ignore the call to stop (from

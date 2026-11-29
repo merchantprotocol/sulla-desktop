@@ -10,24 +10,15 @@
 -->
 <template>
   <div class="chat-turn sulla chat-fade-in">
-    <span class="chat-role"><span
-      class="noir-avatar"
-      aria-hidden="true"
-    >S</span>Sulla · {{ timeLabel }} · responding</span>
     <div class="chat-body">
-      <IsolatedHtml
-        v-if="isHtmlDocument"
-        :html="htmlDocument"
-      />
-      <span
-        v-else
-        v-html="rendered"
-      />
+      <div v-if="paragraphBreak" class="streaming-paragraph-break" aria-hidden="true" />
+      <InlineReplyBody :text="msg.text" agent-messages-as-trace />
       <span
         class="chat-cursor"
         aria-hidden="true"
       />
     </div>
+    <slot name="sources" />
     <div class="writing-status">
       <span aria-hidden="true" />Writing…
     </div>
@@ -37,34 +28,16 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 
-import IsolatedHtml from './IsolatedHtml.vue';
-import { renderMarkdown } from '../../messages/markdown';
-
+import InlineReplyBody from './InlineReplyBody.vue';
 import type { StreamingMessage } from '../../models/Message';
 
-const props = defineProps<{ msg: StreamingMessage }>();
+const props = defineProps<{ msg: StreamingMessage; paragraphBreak?: boolean }>();
 
 const timeLabel = computed(() => {
   const d = new Date(props.msg.createdAt);
   return `${ d.getHours() % 12 || 12 }:${ String(d.getMinutes()).padStart(2, '0') }`;
 });
 
-// Same detection as TurnSulla — bare <style>/<html>/<body> etc. routes
-// through Shadow DOM so mid-stream CSS can't leak into the host app.
-const HTML_DOC_RE = /<style\b|<script\b|<!doctype|<html\b|<body\b|<head\b/i;
-const isHtmlDocument = computed(() => HTML_DOC_RE.test(props.msg.text || ''));
-
-// Once the <html>…</html> block is closed, freeze on it. Tokens streamed
-// after it (wrapper, citations) would otherwise repaint the whole shadow
-// tree on every token and reset any interactive widget the user touches.
-const COMPLETE_HTML_RE = /<html\b[^>]*>[\s\S]*?<\/html>/i;
-const htmlDocument = computed(() => {
-  const text = props.msg.text || '';
-
-  return COMPLETE_HTML_RE.exec(text)?.[0] ?? text;
-});
-
-const rendered = computed(() => renderMarkdown(props.msg.text));
 </script>
 
 <style scoped>
@@ -72,4 +45,5 @@ const rendered = computed(() => renderMarkdown(props.msg.text));
 .noir-avatar {
   display: none;
 }
+.streaming-paragraph-break { height: 1em; }
 </style>

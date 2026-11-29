@@ -60,13 +60,13 @@ describe('IpcController channel registration', () => {
     ['integration grants', ipc => new IntegrationGrantIpcController(ipc, { setGrant: vi.fn(), refreshCatalog: vi.fn() }), ['integration-grants:grant', 'integration-grants:revoke']],
     ['agent tab contract', ipc => new AgentTabContractIpcController(ipc, { acknowledgeReady: vi.fn(), snapshot: vi.fn() }), ['agent-tab:ready']],
     ['model defaults', ipc => new ModelDefaultsIpcController(ipc, { state: vi.fn(), set: vi.fn(), reset: vi.fn() }), ['model-defaults:get', 'model-defaults:set', 'model-defaults:reset']],
-    ['support sessions', ipc => new SupportSessionIpcController(ipc, new SupportSessionCloudClient(vi.fn())), ['support-session:get', 'support-session:events', 'support-session:end', 'support-session:extend', 'support-session:presence']],
+    ['support sessions', ipc => new SupportSessionIpcController(ipc, new SupportSessionCloudClient(vi.fn())), ['support-session:get', 'support-session:events', 'support-session:end', 'support-session:extend', 'support-session:verify-rpc', 'support-session:presence']],
     ['conversation messages', ipc => new ConversationMessagesIpcController(ipc, { appendMany: vi.fn(), list: vi.fn(), count: vi.fn() }, log), ['conversation-messages:append', 'conversation-messages:list', 'conversation-messages:count']],
     ['tabs', ipc => new TabsIpcController(ipc, { list: vi.fn(), getActiveAssetId: vi.fn(), open: vi.fn(), close: vi.fn(), setActive: vi.fn(), onChange: vi.fn() }, { allWebContents: () => [], browserSession: () => null, send: vi.fn() }), ['tabs:list', 'tabs:active', 'tabs:open', 'tabs:close', 'tabs:setActive']],
-    ['model routing', ipc => new ModelRoutingIpcController(ipc, { router: { onStatusChange: vi.fn() } as any, recommendedState: vi.fn(), listAgents: vi.fn(), onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }), ['model-routing:get', 'model-routing:set', 'model-routing:reset', 'model-routing:refresh']],
+    ['model routing', ipc => new ModelRoutingIpcController(ipc, { router: { onStatusChange: vi.fn() } as any, recommendedState: vi.fn(), listAgents: vi.fn(), onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }), ['model-routing:preview', 'chat-workflow:outcomes', 'chat-workflow:history', 'chat-workflow:get', 'chat-workflow:save', 'chat-workflow:execution', 'model-routing:get', 'model-routing:set', 'model-routing:reset', 'model-routing:worker-set', 'model-routing:refresh', 'model-routing:cli-check', 'model-routing:cli-update']],
     ['chat heartbeat', ipc => new ChatHeartbeatIpcController(ipc, () => ({}) as any), ['chat-heartbeat:register', 'chat-heartbeat:set', 'chat-heartbeat:busy', 'chat-heartbeat:unregister']],
-    ['extension ui', ipc => new ExtensionUiIpcController(ipc, { readGuard: guard as any, onHookAudit: vi.fn(async() => undefined), broadcast: vi.fn() }), ['extensions-ui:list', 'extension-permissions:list', 'extension-permissions:audit', 'extension-permissions:set-hook', 'extension-permissions:revoke-all', 'extension-permissions:set-rail-hidden']],
-    ['chat messages', ipc => new ChatMessagesIpcController(ipc, { saveThreadState: vi.fn(), loadThreadState: vi.fn(), deleteThreadState: vi.fn(), getMessageCount: vi.fn() }, log), ['chat-messages:save', 'chat-messages:load', 'chat-messages:delete', 'chat-messages:message-count']],
+    ['extension ui', ipc => new ExtensionUiIpcController(ipc, { readGuard: guard as any, onHookAudit: vi.fn(async() => undefined), broadcast: vi.fn() }), ['extensions-ui:list', 'extension-permissions:local', 'extension-permissions:list', 'extension-permissions:audit', 'extension-permissions:set-hook', 'extension-permissions:revoke-all', 'extension-permissions:set-rail-hidden']],
+    ['chat messages', ipc => new ChatMessagesIpcController(ipc, { saveThreadState: vi.fn(), loadThreadState: vi.fn(), loadMessagesBefore: vi.fn(), deleteThreadState: vi.fn(), deleteMessages: vi.fn(), getMessageCount: vi.fn() }, log), ['chat-messages:save', 'chat-messages:load', 'chat-messages:tool-payload', 'chat-messages:load-before', 'chat-messages:delete', 'chat-messages:delete-messages', 'chat-messages:message-count']],
     ['chat artifacts', ipc => new ChatArtifactsIpcController(ipc, { service: () => ({}) as any, readGuard: guard as any, getArtifactById: vi.fn(), getHistoryByThread: vi.fn() }), ['chat-artifacts:list', 'chat-artifacts:get', 'chat-artifacts:open-file', 'chat-artifacts:get-by-id', 'chat-artifacts:save', 'chat-artifacts:close', 'chat-artifacts:focus', 'chat-artifacts:reopen', 'chat-artifacts:retry-files-registration']],
     ['bookmarks', ipc => new BookmarksIpcController(ipc, { bookmarks: {} as any, configureArtifactSync: vi.fn(), listDockerLinks: vi.fn(), isAppWindow: () => true }), ['bookmarks:list', 'bookmarks:create', 'bookmarks:update', 'bookmarks:delete', 'bookmarks:move', 'bookmarks:docker-links']],
     ['message bus', ipc => new MessageBusIpcController(ipc, { bus: () => ({ dispatch: vi.fn(), send: vi.fn() }), allWebContents: () => [], send: vi.fn(), log: vi.fn() }), ['message-bus:connect']],
@@ -83,6 +83,15 @@ describe('IpcController channel registration', () => {
 });
 
 describe('IpcController delegation', () => {
+  it('chat messages: loads full tool payloads from the injected durable-log reader', async() => {
+    const ipc = new FakeIpc();
+    const payload = { toolCallId: 'run-1', result: 'FULL_RESULT' };
+    const reader = { load: vi.fn(async() => payload) };
+    new ChatMessagesIpcController(ipc, {} as any, log, reader).register();
+    expect(await ipc.invoke('chat-messages:tool-payload', {}, { threadId: 'thread-1', toolRunId: 'run-1' })).toEqual({ success: true, data: payload });
+    expect(reader.load).toHaveBeenCalledWith('thread-1', 'run-1');
+  });
+
   it('integration grant: grant stores granted permissions then refreshes the catalog; revoke clears them', async() => {
     const ipc = new FakeIpc();
     const store = { setGrant: vi.fn(async() => undefined), refreshCatalog: vi.fn(async() => undefined) };
@@ -105,11 +114,30 @@ describe('IpcController delegation', () => {
 
   it('model defaults: removes stale handlers first and returns fresh state after set', async() => {
     const ipc = new FakeIpc();
-    const defaults = { state: vi.fn(() => 'state'), set: vi.fn(async() => undefined), reset: vi.fn(async() => undefined) };
+    const defaults = { state: vi.fn(() => 'state'), set: vi.fn(async() => undefined), reset: vi.fn(async() => undefined), broadcast: vi.fn() };
     new ModelDefaultsIpcController(ipc, defaults).register();
     expect(ipc.removed).toEqual(['model-defaults:get', 'model-defaults:set', 'model-defaults:reset']);
     expect(await ipc.invoke('model-defaults:set', {}, null)).toBe('state');
     expect(defaults.set).toHaveBeenCalledWith({});
+    expect(defaults.broadcast).toHaveBeenCalledWith('model-defaults:changed', 'state');
+    expect(await ipc.invoke('model-defaults:reset', {})).toBe('state');
+    expect(defaults.broadcast).toHaveBeenCalledTimes(2);
+  });
+
+  it('model defaults: reads persisted settings only after the database starts', async() => {
+    const ipc = new FakeIpc();
+    let ready!: () => void;
+    const startup = new Promise<void>(resolve => { ready = resolve; });
+    const state = vi.fn(() => ({ defaults: { chat: { kind: 'agent', agentId: 'account-manager' } } }));
+    new ModelDefaultsIpcController(ipc, {
+      state, set: vi.fn(), reset: vi.fn(), whenReady: () => startup,
+    }).register();
+
+    const pending = ipc.invoke('model-defaults:get', {});
+    await Promise.resolve();
+    expect(state).not.toHaveBeenCalled();
+    ready();
+    expect(await pending).toEqual({ defaults: { chat: { kind: 'agent', agentId: 'account-manager' } } });
   });
 
   it('support session: missing session throws session_not_found (404)', async() => {
@@ -123,9 +151,11 @@ describe('IpcController delegation', () => {
   it('support session: cloud errors carry code and status; end posts the reason', async() => {
     const ipc = new FakeIpc();
     const cloudRequest = vi.fn(async() => ({ ok: false, status: 403, json: async() => ({ error: 'forbidden' }) }) as any);
-    new SupportSessionIpcController(ipc, new SupportSessionCloudClient(cloudRequest)).register();
+    const supportLog = vi.fn();
+    new SupportSessionIpcController(ipc, new SupportSessionCloudClient(cloudRequest), supportLog).register();
     await expect(ipc.invoke('support-session:end', {}, 'a b')).rejects.toMatchObject({ code: 'forbidden', status: 403 });
     expect(cloudRequest).toHaveBeenCalledWith('POST', '/super-admin/support/sessions/a%20b/end', expect.objectContaining({ body: JSON.stringify({ reason: 'resolved' }) }));
+    expect(supportLog).toHaveBeenCalledWith('[support-session] request failed', { channel: 'support-session:end', code: 'forbidden', status: 403 });
   });
 
   it('conversation messages: store failures return success:false with safe defaults', async() => {
@@ -154,22 +184,70 @@ describe('IpcController delegation', () => {
     expect(registry.open).toHaveBeenCalledWith({ assetId: 'a', url: 'https://x', title: 'X', origin: 'user' });
   });
 
+  it('rejects Workflow edits from a subframe before reaching settings or routing', async() => {
+    const ipc = new FakeIpc();
+    const router = { onStatusChange: vi.fn(), getEditableState: vi.fn() } as any;
+    new ModelRoutingIpcController(ipc, { router, recommendedState: vi.fn(), listAgents: vi.fn(), onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }).register();
+    const mainFrame = {};
+    await expect(ipc.invoke('chat-workflow:save', { sender: { mainFrame }, senderFrame: {} }, { threadId: 'chat-one' })).rejects.toThrow('Untrusted Workflow caller');
+    expect(router.getEditableState).not.toHaveBeenCalled();
+  });
+
   it('model routing: invalid reset target is refused before touching the router', async() => {
     const ipc = new FakeIpc();
-    const router = { getEditableState: vi.fn(async() => ({})), providerInfo: vi.fn(async() => []), catalogReport: vi.fn(async() => ({})), set: vi.fn(), reset: vi.fn(), refreshCatalog: vi.fn(), onStatusChange: vi.fn() };
+    const router = { getEditableState: vi.fn(async() => ({})), providerInfo: vi.fn(async() => []), catalogReport: vi.fn(async() => ({})), set: vi.fn(), replaceWorkerBinding: vi.fn(), reset: vi.fn(), refreshCatalog: vi.fn(), onStatusChange: vi.fn() };
     new ModelRoutingIpcController(ipc, { router, recommendedState: () => ({}), listAgents: async() => [{ name: 'A', enabled: true, model_choice: { mode: 'class', class: 'Fast' } }], onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }).register();
     await expect(ipc.invoke('model-routing:reset', {}, { section: 'bogus' })).rejects.toThrow('Invalid model routing reset target');
     expect(router.reset).not.toHaveBeenCalled();
   });
 
-  it('chat heartbeat: register requires a thread id; set reports unregistered threads', () => {
+  it('model routing: a cold settings page waits for saved choices and its catalog', async() => {
     const ipc = new FakeIpc();
-    const service = { register: vi.fn(() => 'on'), configure: vi.fn(() => null), updateBusy: vi.fn(), unregister: vi.fn() };
+    let markReady!: () => void;
+    const startup = new Promise<void>(resolve => { markReady = resolve; });
+    const saved = { classes: { coding: [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }] } };
+    const router = { getEditableState: vi.fn(async() => saved), providerInfo: vi.fn(async() => []), catalogReport: vi.fn(async() => ({})), set: vi.fn(), replaceWorkerBinding: vi.fn(), reset: vi.fn(), refreshCatalog: vi.fn(), onStatusChange: vi.fn() };
+    new ModelRoutingIpcController(ipc, { router, whenReady: () => startup, recommendedState: vi.fn(), listAgents: async() => [], onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }).register();
+
+    const firstPaint = ipc.invoke('model-routing:get', {});
+    await Promise.resolve();
+    expect(router.getEditableState).not.toHaveBeenCalled();
+    expect(router.providerInfo).not.toHaveBeenCalled();
+    markReady();
+    await expect(firstPaint).resolves.toMatchObject(saved);
+  });
+
+  it('model routing: edits and refreshes during startup wait for saved settings', async() => {
+    const ipc = new FakeIpc();
+    let markReady!: () => void;
+    const startup = new Promise<void>(resolve => { markReady = resolve; });
+    const router = { getEditableState: vi.fn(async() => ({})), providerInfo: vi.fn(async() => []), catalogReport: vi.fn(async() => ({})), set: vi.fn(), replaceWorkerBinding: vi.fn(), reset: vi.fn(), refreshCatalog: vi.fn(), onStatusChange: vi.fn() };
+    new ModelRoutingIpcController(ipc, { router, whenReady: () => startup, recommendedState: vi.fn(), listAgents: async() => [], onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }).register();
+
+    const patch = { neverUse: [] };
+    const edit = ipc.invoke('model-routing:set', {}, patch);
+    const refresh = ipc.invoke('model-routing:refresh', {});
+    const reset = ipc.invoke('model-routing:reset', {}, { section: 'classes', class: 'coding' });
+    await Promise.resolve();
+    expect(router.set).not.toHaveBeenCalled();
+    expect(router.refreshCatalog).not.toHaveBeenCalled();
+    expect(router.reset).not.toHaveBeenCalled();
+    markReady();
+    await Promise.all([edit, refresh, reset]);
+    expect(router.set).toHaveBeenCalledWith(patch);
+    expect(router.refreshCatalog).toHaveBeenCalledOnce();
+    expect(router.reset).toHaveBeenCalledWith({ section: 'classes', class: 'coding' });
+  });
+
+  it('chat heartbeat: register requires a thread id; set reports unregistered threads', async() => {
+    const ipc = new FakeIpc();
+    const service = { register: vi.fn(async() => 'on'), configure: vi.fn(async() => null), updateBusy: vi.fn(), unregisterFromUi: vi.fn() };
     new ChatHeartbeatIpcController(ipc, () => service as any).register();
-    expect(ipc.invoke('chat-heartbeat:register', {}, { threadId: '  ' })).toEqual({ success: false, error: 'threadId is required' });
-    expect(ipc.invoke('chat-heartbeat:set', {}, { threadId: 't', config: {} })).toEqual({ success: false, error: 'chat heartbeat is not registered' });
+    expect(await ipc.invoke('chat-heartbeat:register', {}, { threadId: '  ' })).toEqual({ success: false, error: 'threadId is required' });
+    expect(await ipc.invoke('chat-heartbeat:set', {}, { threadId: 't', config: {} })).toEqual({ success: false, error: 'chat heartbeat is not registered' });
     expect(ipc.invoke('chat-heartbeat:unregister', {}, ' t ')).toEqual({ success: true });
-    expect(service.unregister).toHaveBeenCalledWith('t');
+    // A closing tab goes through unregisterFromUi, which keeps a delegated job's own heartbeat alive.
+    expect(service.unregisterFromUi).toHaveBeenCalledWith('t');
   });
 
   it('chat artifacts: get-by-id hides deleted histories', async() => {
@@ -191,7 +269,7 @@ describe('IpcController delegation', () => {
 
   it('message bus: subscriptions are per controller and sends are not echoed to the sender', async() => {
     const ipc = new FakeIpc();
-    const bus = { dispatch: vi.fn(), send: vi.fn(async() => true) };
+    const bus = { dispatch: vi.fn(), send: vi.fn(async(_channel: string, _content: string) => true) };
     const send = vi.fn();
     const wcs = [{ id: 1 }, { id: 2 }];
     new MessageBusIpcController(ipc, { bus: () => bus, allWebContents: () => wcs, send, log: vi.fn() }).register();

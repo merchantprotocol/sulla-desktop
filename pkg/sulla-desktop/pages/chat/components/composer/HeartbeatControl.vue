@@ -99,13 +99,12 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { useChatController } from '../../controller/useChatController';
 import { newMessageId } from '../../types/chat';
+import { HeartbeatControlState } from './useHeartbeatControl';
 
 import {
   DEFAULT_CHAT_HEARTBEAT_MESSAGE,
   defaultChatHeartbeatConfig,
-  normalizeChatHeartbeatConfig,
   type ChatHeartbeatBeat,
-  type ChatHeartbeatConfig,
   type ChatHeartbeatStatus,
 } from '@pkg/shared/chatHeartbeat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -129,9 +128,10 @@ const status = ref<ChatHeartbeatStatus>({
   enabled:  false,
   nextAt:   null,
   pending:  false,
+  startedAt: null,
+  expiresAt: null,
   ...defaultChatHeartbeatConfig(),
 });
-let registeredThreadId = '';
 let clock: ReturnType<typeof setInterval> | null = null;
 
 const backendThreadId = computed(() => controller.thread.value.backendThreadId ?? '');
@@ -152,67 +152,14 @@ const countdown = computed(() => {
   return `next in ${ Math.floor(seconds / 60) }:${ String(seconds % 60).padStart(2, '0') }`;
 });
 
-function syncForm(config: ChatHeartbeatConfig): void {
-  const minutes = config.intervalMinutes ?? lastMinutes.value;
-  if (config.intervalMinutes !== null) lastMinutes.value = config.intervalMinutes;
-  choice.value = presets.includes(minutes) ? String(minutes) : 'custom';
-  if (!presets.includes(minutes)) customMinutes.value = minutes;
-  draftMessage.value = config.message;
-}
-
-function errorText(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err ?? '');
-  // A main process started before this feature existed has no handler.
-  if (/no handler registered/i.test(text)) return 'Heartbeat service isn\'t loaded — restart Sulla Desktop.';
-  return text || 'Heartbeat service did not respond.';
-}
-
-async function register(threadId: string): Promise<boolean> {
-  if (!threadId) return false;
-  if (registeredThreadId && registeredThreadId !== threadId) {
-    await ipcRenderer.invoke('chat-heartbeat:unregister', registeredThreadId).catch(() => undefined);
-    registeredThreadId = '';
-  }
-  try {
-    const result = await ipcRenderer.invoke('chat-heartbeat:register', {
-      threadId,
-      channel: 'sulla-desktop',
-      // Plain copy — IPC can't structured-clone Vue's reactive proxy.
-      config:  normalizeChatHeartbeatConfig(controller.heartbeat.value),
-      busy:    controller.isRunning.value,
-    });
-    if (!result?.success) throw new Error(result?.error || 'register failed');
-    registeredThreadId = threadId;
-    status.value = result.status;
-    error.value = '';
-    return true;
-  } catch (err) {
-    error.value = errorText(err);
-    return false;
-  } finally {
-    syncForm(controller.heartbeat.value);
-  }
-}
-
-async function apply(config: ChatHeartbeatConfig): Promise<void> {
-  const normalized = normalizeChatHeartbeatConfig(config);
-  controller.setHeartbeat(normalized);
-  syncForm(normalized);
-  // Register on demand — the chat may not have been registered yet (thread
-  // id arrived late, or the first attempt failed).
-  if (!registeredThreadId && !await register(backendThreadId.value)) {
-    if (!backendThreadId.value) error.value = 'This chat has no backend thread yet — send a message first.';
-    return;
-  }
-  try {
-    const result = await ipcRenderer.invoke('chat-heartbeat:set', { threadId: registeredThreadId, config: normalized });
-    if (!result?.success) throw new Error(result?.error || 'update failed');
-    status.value = result.status;
-    error.value = '';
-  } catch (err) {
-    error.value = errorText(err);
-  }
-}
+const heartbeatControl = new HeartbeatControlState(
+  controller, () => backendThreadId.value, ipcRenderer,
+  { presets, choice, customMinutes, draftMessage, lastMinutes, status, error },
+);
+const registeredThreadId = heartbeatControl.registeredThreadId;
+const register = heartbeatControl.register.bind(heartbeatControl);
+const apply = heartbeatControl.apply.bind(heartbeatControl);
+const { onStatus, onConfig } = heartbeatControl;
 
 function draftMinutes(): number {
   return choice.value === 'custom' ? Number(customMinutes.value) : Number(choice.value);
@@ -240,19 +187,8 @@ function onPointerDown(event: PointerEvent): void {
   if (open.value && root.value && !root.value.contains(event.target as Node)) open.value = false;
 }
 
-function onStatus(_event: unknown, value: ChatHeartbeatStatus): void {
-  if (value?.threadId === registeredThreadId) status.value = value;
-}
-
-function onConfig(_event: unknown, value: { threadId: string; config: ChatHeartbeatConfig }): void {
-  if (value?.threadId !== registeredThreadId) return;
-  const config = normalizeChatHeartbeatConfig(value.config);
-  controller.setHeartbeat(config);
-  syncForm(config);
-}
-
 function onBeat(_event: unknown, beat: ChatHeartbeatBeat): void {
-  if (beat?.threadId !== registeredThreadId) return;
+  if (beat?.threadId !== registeredThreadId.value) return;
   controller.appendHeartbeat({
     id:              newMessageId(),
     kind:            'heartbeat',
@@ -264,7 +200,7 @@ function onBeat(_event: unknown, beat: ChatHeartbeatBeat): void {
 
 watch(backendThreadId, threadId => { register(threadId).catch(() => undefined) }, { immediate: true });
 watch(() => controller.isRunning.value, busy => {
-  if (registeredThreadId) ipcRenderer.invoke('chat-heartbeat:busy', { threadId: registeredThreadId, busy }).catch(() => undefined);
+  if (registeredThreadId.value) ipcRenderer.invoke('chat-heartbeat:busy', { threadId: registeredThreadId.value, busy }).catch(() => undefined);
 });
 
 onMounted(() => {
@@ -281,7 +217,7 @@ onBeforeUnmount(() => {
   ipcRenderer.removeListener('chat-heartbeat:beat', onBeat);
   document.removeEventListener('pointerdown', onPointerDown);
   if (clock) clearInterval(clock);
-  if (registeredThreadId) ipcRenderer.invoke('chat-heartbeat:unregister', registeredThreadId).catch(() => undefined);
+  if (registeredThreadId.value) ipcRenderer.invoke('chat-heartbeat:unregister', registeredThreadId.value).catch(() => undefined);
 });
 </script>
 
@@ -302,10 +238,13 @@ onBeforeUnmount(() => {
   .heartbeat-heart.enabled { animation: none; }
 }
 .heartbeat-heart {
-  display: grid; place-items: center; width: 34px; height: 34px; padding: 0;
+  display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
   border-radius: 50%; color: var(--text-dim); opacity: 1; font-size: 15px;
 }
 .heartbeat-heart:hover { color: var(--text-primary); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+@media (max-width: 540px) {
+  .heartbeat-heart { width: 38px; height: 38px; }
+}
 /* Hover label: what the heart is and its current state (off, next wake-up, paused). */
 .heartbeat-heart { position: relative; }
 .heartbeat-heart[data-tip]::after {
@@ -320,7 +259,7 @@ onBeforeUnmount(() => {
 .heartbeat-heart[data-tip]:is(:hover, :focus-visible)::after { opacity: 1; transform: translate(-50%, 0); transition-delay: .25s; }
 /* --accent-hover is a faint hover tint in some themes; the on state needs a solid colour. */
 .heartbeat-heart.enabled {
-  color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--primary-color-text-override, var(--accent)); background: color-mix(in srgb, var(--accent) 16%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
   text-shadow: 0 0 10px color-mix(in srgb, var(--accent) 60%, transparent);
   animation: noir-heartbeat 1.4s cubic-bezier(.22, 1, .36, 1) infinite;
@@ -345,7 +284,7 @@ onBeforeUnmount(() => {
   display: inline-flex; align-items: center; gap: 8px; padding: 2px 0;
   border: 0; background: transparent; color: var(--text-muted); font: inherit; cursor: pointer;
 }
-.heartbeat-switch.enabled { color: var(--accent); }
+.heartbeat-switch.enabled { color: var(--primary-color-text-override, var(--accent)); }
 /* Off must read as a switch too: visible track edge and a light thumb, not surface-on-surface. */
 .track {
   position: relative; width: 34px; height: 20px; border-radius: 999px; box-sizing: border-box;

@@ -12,23 +12,26 @@ import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { getCurrentModel } from '../languagemodels';
 import { Graph, createHeartbeatGraph, createAgentGraph, createSubconsciousGraph, BaseThreadState, AgentGraphState, GeneralGraphState } from '../nodes/Graph';
 import { saveThreadState, loadThreadState } from '../nodes/ThreadStateStore';
+import { ApprovalService } from './ApprovalService';
+import { ThreadGraphCache } from './ThreadGraphCache';
 // Side-effect: ensure tool manifests are registered before any graph runs
 import '../tools/manifests';
 import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 import { toolRegistry } from '../tools/registry';
-import { buildObserverTranscriptMessage } from '../utils/observerTranscript';
+import { buildV7MemoryTranscriptMessage } from '../utils/v7MemoryTranscript';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { buildV7ElephantContext } from '../memory/V7SubjectMemoryWriter';
 
-export { buildObserverTranscriptMessage } from '../utils/observerTranscript';
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
 
-const registry = new Map<string, {
-  graph: Graph<any>;
-  state: BaseThreadState;
-}>();
+const approvalService = ApprovalService.getInstance();
+const registry = new ThreadGraphCache(
+  saveThreadState,
+  state => approvalService.pendingCount() > 0 || approvalService.pendingQuestionCount() > 0
+    || Boolean((state.metadata as any)?.waitingForUser),
+);
 
 // ============================================================================
 // SUBCONSCIOUS MIDDLEWARE — TOOL ASSIGNMENTS
@@ -246,7 +249,7 @@ async function buildV7MemoryGraph(parentState: BaseThreadState, options: V7Memor
   const graph = createSubconsciousGraph();
   const state = await buildSubconsciousState({
     systemPrompt, tools: [], userMessage,
-    messages: [...parentState.messages], contextWindow: options.contextWindow, observeAsTranscript: true,
+    messages: [...parentState.messages], contextWindow: options.contextWindow, asV7MemoryTranscript: true,
     parentAbortSignal: options.abort,
     agentLabel, silent: true,
     parentWsChannel: String(parentState.metadata.wsChannel || ''),
@@ -335,6 +338,7 @@ export const GraphRegistry = {
       const graph = createAgentGraph();
       const state = await buildAgentState(wsChannel, threadId, options);
       state.messages = [...cached.state.messages] as any;
+      state.metadata.supportSessionId = cached.state.metadata.supportSessionId;
       registry.set(threadId, { graph, state });
       return { graph, state };
     }
@@ -347,6 +351,7 @@ export const GraphRegistry = {
         const graph = createAgentGraph();
         const state = await buildAgentState(wsChannel, threadId, options);
         state.messages = [...saved.messages] as any;
+        state.metadata.supportSessionId = saved.metadata.supportSessionId;
         registry.set(threadId, { graph, state });
         return { graph, state };
       }
@@ -629,6 +634,17 @@ ${ feedbackJson }`);
     registry.delete(threadId);
   },
 
+  /** Interrupt live runners before their dependencies are stopped. */
+  abortRuntimeRuns(): void {
+    for (const [, { state }] of registry.entries()) {
+      const metadata = state.metadata as any;
+      if (metadata?.runtimeRunnerActive || metadata?.delegatedRunActive || !metadata?.cycleComplete) {
+        metadata.runtimeInterrupted = true;
+        metadata.options?.abort?.abort();
+      }
+    }
+  },
+
   clearAll(): void {
     registry.clear();
   },
@@ -642,6 +658,20 @@ ${ feedbackJson }`);
     });
     const latest = matches.at(-1);
     return latest ? String((latest[1].state.metadata as any)?.threadId || latest[0]).trim() : undefined;
+  },
+
+  findThreadsByChannel(channel: string): Array<{ channel: string; threadId: string; label: string; jobId?: string }> {
+    return [...registry.entries()].flatMap(([key, record]) => {
+      const metadata = record.state?.metadata as any;
+      if (String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
+      const threadId = String(metadata?.threadId || key || '').trim();
+      if (!threadId) return [];
+      // Only the task identity stamped on this exact thread can label it with a job.
+      // delegatedJobId/jobId alone can be stale or describe a child launched by a parent.
+      const ownTask = metadata?.modelDecisionTask;
+      const jobId = String(ownTask?.threadId === threadId ? ownTask?.jobId || '' : '').trim() || undefined;
+      return [{ channel, threadId, label: String(metadata?.delegatedTaskLabel || metadata?.agentLabel || metadata?.agent?.name || metadata?.agentId || channel), jobId }];
+    });
   },
 
   /**
@@ -940,6 +970,7 @@ async function loadAgentConfig(agentId: string): Promise<AgentGraphState['metada
 
     return {
       ...parsed,
+      definitionBuiltin: definition.is_builtin,
       name:         definition.name || agentId,
       description:  definition.description || '',
       type:         (parsed.type as string) || 'worker',
@@ -1025,7 +1056,7 @@ async function buildSubconsciousState(opts: {
    * tool_use/tool_result scaffolding removes that structural cue. Pair with the
    * subconscious native-tool lockdown in ClaudeCodeService for defense in depth.
    */
-  observeAsTranscript?:  boolean;
+  asV7MemoryTranscript?: boolean;
   maxIterations?:        number;
   temperature?:          number;
   format?:               'json';
@@ -1036,11 +1067,11 @@ async function buildSubconsciousState(opts: {
   agentLabel?:           string;
   /**
    * Fully silent sub-agent: suppress ALL parent-channel thinking emissions.
-   * Post-turn observation WRITERS run fire-and-forget AFTER the primary loop
+   * Post-turn V7 memory writers run fire-and-forget AFTER the primary loop
    * has already emitted graph_execution_complete — any thinking bubble they
    * push then arrives on a closed run and spins forever (the user has to hit
    * Stop to clear it). Silent writers narrate nothing to the UI; they just
-   * run and write to the DB. Recall agents (which run BEFORE the reply and
+   * run and write V7 memory. Recall agents (which run BEFORE the reply and
    * inform it) stay non-silent so their progress is still visible.
    */
   silent?:               boolean;
@@ -1074,15 +1105,12 @@ async function buildSubconsciousState(opts: {
     ? (opts.contextWindow ? windowedContext(opts.messages, opts.contextWindow, opts.maxContextBlockChars ?? 4_000) : [...opts.messages])
     : [];
 
-  // OBSERVER FRAMING (observeAsTranscript): collapse the inherited conversation
-  // into ONE user message containing a flat transcript + an observe-don't-act
-  // instruction, so the model treats it as material to analyze, not a live
-  // session to continue. Otherwise keep the legacy behavior: replay the raw
-  // message array and append the instruction as the last user turn.
-  const messages: any[] = opts.observeAsTranscript
+  // V7 memory framing collapses the inherited conversation into one user
+  // message so the memory pass sees source material rather than a live session.
+  const messages: any[] = opts.asV7MemoryTranscript
     ? [{
       role:     'user',
-      content:  buildObserverTranscriptMessage(context, opts.userMessage),
+      content:  buildV7MemoryTranscriptMessage(context, opts.userMessage),
       metadata: { source: 'subconscious' },
     }]
     : [...context, { role: 'user', content: opts.userMessage, metadata: { source: 'subconscious' } }];

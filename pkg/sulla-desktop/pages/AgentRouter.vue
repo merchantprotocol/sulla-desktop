@@ -6,7 +6,7 @@
 -->
 <template>
   <div class="agent-router-root">
-    <div class="agent-router-body" :class="{ 'has-titlebar': hasTitlebar }">
+    <div class="agent-router-body" :class="{ 'has-titlebar': hasTitlebar, 'conversations-fullscreen': activeTabMode === 'conversations' }">
       <!--
         Global ModeRail — lives at the window level so it stays visible
         across every tab and every mode (chat, browser, secretary,
@@ -14,6 +14,7 @@
         that the active BrowserTab listens for.
       -->
       <ModeRail
+        v-if="conversationShellPolicy.showsDesktopRail(activeTabMode)"
         class="agent-router-rail"
         :active="activeTabMode"
         :active-sub-tab="activeSubTab"
@@ -26,6 +27,7 @@
         @open-extension="openExtension"
         @extension-permissions="openExtensionPermissions"
         @remove-extension="removeExtensionFromRail"
+        @overlay-change="modeRailOverlayOpen = $event"
         @toggle-bookmarks="toggleBookmarks()"
         @toggle-chat-files="toggleChatFiles()"
       />
@@ -42,6 +44,7 @@
       />
 
       <div class="agent-router-content flex flex-col">
+        <AgentHeader v-if="processPerTab && activeTabMode !== 'browser'" class="internal-shell-header" />
         <NoAiConnectedBanner />
         <!--
           Non-browser routes use keep-alive normally.
@@ -67,14 +70,25 @@
           visibility:hidden + pointer-events:none so the iframe stays
           fully rendered and composited in the background.
         -->
-        <BrowserTab
-          v-for="tab in browserTabs"
-          :key="tab.id"
-          class="browser-tab-layer"
-          :class="{ 'browser-tab-hidden': route.path !== `/Browser/${tab.id}` }"
-          :tab-id="tab.id"
-          :is-visible="route.path === `/Browser/${tab.id}`"
-        />
+        <template v-for="tab in browserTabs" :key="tab.id">
+          <div
+            v-if="openedTabIds.has(tab.id) && processPerTab && tab.mode !== 'browser'"
+            :ref="(element) => setInternalTabElement(tab.id, element)"
+            class="browser-tab-layer internal-browser-tab-layer"
+          >
+            <div v-if="crashedInternalTabIds.has(tab.id)" class="internal-tab-reload" role="alert">
+              <span>This tab stopped unexpectedly.</span>
+              <button type="button" @click="reloadInternalTab(tab.id)">Reload tab</button>
+            </div>
+          </div>
+          <BrowserTab
+            v-else-if="openedTabIds.has(tab.id)"
+            class="browser-tab-layer"
+            :class="{ 'browser-tab-hidden': route.path !== `/Browser/${tab.id}` }"
+            :tab-id="tab.id"
+            :is-visible="route.path === `/Browser/${tab.id}`"
+          />
+        </template>
       </div>
     </div>
 
@@ -87,97 +101,85 @@
     </aside>
 
     <!-- Startup progress overlay -->
-    <StartupOverlay />
+    <StartupOverlay :mode="shutdownMode ? 'shutdown' : 'startup'" />
 
-    <!-- Status Bar Footer -->
-    <footer class="agent-footer">
-      <div class="agent-footer-left">
-        <span
-          v-if="appVersion"
-          class="footer-item footer-version"
-          :title="`Sulla Desktop v${appVersion}`"
-        >
-          v{{ appVersion }}
-        </span>
-        <span
-          class="footer-item"
-          :title="`${formatBytes(footerStats.availableBytes)} free on disk`"
-        >
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          ><rect
-            x="2"
-            y="2"
-            width="20"
-            height="20"
-            rx="2"
-          /><path d="M16 2v20" /><path d="M2 12h14" /></svg>
-          {{ formatBytes(footerStats.availableBytes) }} free
-        </span>
-      </div>
-      <div class="agent-footer-right">
-        <span
-          v-if="backendProgressDesc"
-          class="footer-item footer-progress-text"
-        >
-          {{ backendProgressDesc }}
-        </span>
-        <span
-          v-if="backendProgressActive"
-          class="footer-progress-bar-wrapper"
-        >
-          <span
-            class="footer-progress-bar-fill"
-            :class="{ indeterminate: backendProgressPct < 0 }"
-            :style="backendProgressPct >= 0 ? { width: backendProgressPct + '%' } : {}"
-          />
-        </span>
-        <span
-          class="footer-item footer-state"
-          :class="backendStateClass"
-        >{{ backendStateLabel }}</span>
-      </div>
-    </footer>
+    <!-- A locked or not-yet-configured vault blocks every tab and route. -->
+    <VaultUnlockScreen v-if="vaultUnlockVisible" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch, onMounted, onUnmounted } from 'vue';
+import { computed, nextTick, reactive, ref, watch, onMounted, onUnmounted, provide } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import BrowserTab from './BrowserTab.vue';
-import ModeRail from './chat/components/chrome/ModeRail.vue';
+import AgentHeader from './agent/AgentHeader.vue';
 import StartupOverlay from './agent/StartupOverlay.vue';
+import VaultUnlockScreen from './agent/VaultUnlockScreen.vue';
+import { lazyScreen } from './agent/lazyScreen';
 import { useStartupProgress } from './agent/useStartupProgress';
 import BookmarksPane from './bookmarks/BookmarksPane.vue';
-import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
+import ModeRail from './chat/components/chrome/ModeRail.vue';
+import { ConversationShellPolicy } from './conversations/ConversationShellPolicy';
 
 import { getHumanPresenceTracker } from '@pkg/agent/services/HumanPresenceTracker';
+import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
 import { isStudioSection, railSubTabFor } from '@pkg/components/routines/studioSections';
-import { openDocumentTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
+import { TabGroupReveal } from '@pkg/composables/TabGroupReveal';
+import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
+import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
+import { openDocumentTab, openWorkspaceTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
+import type { BrowserTab as BrowserTabDescriptor } from '@pkg/composables/useBrowserTabs';
 import { selectTabAfterRemoval } from '@pkg/composables/tabSelection';
 import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
-import { useVaultUnlock } from '@pkg/composables/useVaultUnlock';
+import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
+import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
+import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
+const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
+
 const hookPromptLabels:Record<string,string>={on_user_message:'Read your messages',after_model_response:'Read Sulla’s replies',after_tool_call:'See tool results',on_memory_write:'See what Sulla saves to memory',on_workflow_node_start:'See workflow steps start',on_workflow_node_finish:'See workflow steps finish',on_agent_job_start:'See agents start',on_agent_job_finish:'See agents finish',before_tool_call:'Check tool calls before they run',before_model_call:'Check what Sulla sends to the AI model'};
 const permissionPrompt=ref<{event:{extensionId:string;hook:any};name:string;label:string}>();
+const modeRailOverlayOpen = ref(false);
+const noAiBannerVisible = ref(false);
+function onNoAiBannerChange(event: Event) { noAiBannerVisible.value = !!(event as CustomEvent<boolean>).detail; }
+window.addEventListener('sulla:no-ai-banner', onNoAiBannerChange);
 async function onPermissionNeeded(_event:unknown,event:{extensionId:string;hook:any}){if(permissionPrompt.value)return;const extensions=await ipcRenderer.invoke('extension-permissions:list').catch((err:unknown)=>{console.warn('[AgentRouter] extension permissions load failed:',err);return null});if(!extensions)return;const ext=extensions.find(item=>item.extensionId===event.extensionId);if(ext&&typeof ext.grants?.[event.hook]==='boolean')return;// already decided: never re-ask
   permissionPrompt.value={event,name:ext?.name||event.extensionId,label:hookPromptLabels[event.hook]||event.hook}}
 async function answerPermission(granted:boolean){const prompt=permissionPrompt.value;if(!prompt)return;await ipcRenderer.invoke('extension-permissions:set-hook',{extensionId:prompt.event.extensionId,hook:prompt.event.hook,granted});permissionPrompt.value=undefined}
 
 const route = useRoute();
 const router = useRouter();
+const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
 const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
-const { tryAutoLogin, invalidateStatus } = useVaultUnlock();
+const filesOpenCommandHandler = new FilesOpenCommandHandler({
+  hasWindow: () => typeof window !== 'undefined',
+  openDocumentTab,
+  findFilesTab: () => browserTabs.find(tab => tab.mode === 'files'),
+  createFilesTab: navigation => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation }),
+  updateFilesTab: (tabId, navigation) => updateTab(tabId, { filesNavigation: navigation }),
+  ensureTabMounted: tabId => { openedTabIds.add(tabId); },
+  focusFilesTab: tabId => {
+    void router.push(`/Browser/${ tabId }`).catch(error => console.warn('[AgentRouter] Could not navigate to the Files tab:', error));
+  },
+  reply: (requestId, result) => ipcRenderer.send(`agent-command-result:${ requestId }` as any, result),
+}, filesOpenDestinationRouter);
+const { tryAutoLogin, invalidateStatus, statusResolved: vaultStatusResolved, loggedIn: vaultLoggedIn, waitingOnUnlock } = useVaultUnlock();
+const { tabGroupModel, isTabPinned } = useBrowserTabs();
+const windowTabStrip = new WindowTabStripState(window, ipcRenderer);
+
+provide(windowTabStripKey, windowTabStrip);
+windowTabStrip.connect();
+onUnmounted(() => windowTabStrip.dispose());
+const vaultUnlockVisible = computed(() => shouldShowVaultUnlockOverlay({
+  statusResolved: vaultStatusResolved.value,
+  loggedIn: vaultLoggedIn.value,
+  waitingOnUnlock: waitingOnUnlock.value,
+}));
+watch(vaultUnlockVisible, (visible) => {
+  if (visible) void ipcRenderer.invoke('vault:unlock-required' as any).catch(() => undefined);
+}, { immediate: true });
 const { systemReady, showOverlay: startupOverlayVisible } = useStartupProgress();
 
 watch(systemReady, (ready) => {
@@ -198,6 +200,100 @@ watch(sidePanelBlocked, (blocked) => {
 });
 
 const isBrowserRoute = computed(() => route.path.startsWith('/Browser/'));
+const shutdownMode = ref(false);
+const onAppShuttingDown = () => { shutdownMode.value = true; };
+const chromePainted = ref(false);
+let tabViewsRevealed = false;
+const onChromeReady = () => { chromePainted.value = true; };
+watch([chromePainted, systemReady, startupOverlayVisible, vaultUnlockVisible, shutdownMode], ([painted, ready, startupVisible, vaultVisible, shuttingDown]) => {
+  if (!painted || !ready || startupVisible || vaultVisible || shuttingDown || tabViewsRevealed) return;
+  tabViewsRevealed = true;
+  void ipcRenderer.invoke('internal-tab-view:chrome-ready' as any).catch(error => {
+    console.warn('[AgentRouter] unable to signal tab view readiness', error);
+  });
+}, { immediate: true });
+// Keep a tab's page tree unmounted until the user first opens it. Once opened,
+// retain its existing renderer-local state while switching between tabs.
+const openedTabIds = reactive(new Set<string>());
+// The process isolation kill switch can be flipped in localStorage without a
+// rebuild: localStorage.setItem('tabs.processPerTab', 'false'). Defaults on.
+const processPerTab = localStorage.getItem('tabs.processPerTab') !== 'false';
+const internalTabElements = new Map<string, HTMLElement>();
+const internalTabObservers = new Map<string, ResizeObserver>();
+const crashedInternalTabIds = reactive(new Set<string>());
+function onInternalTabCrashed(_event: unknown, tabId: string) { crashedInternalTabIds.add(tabId); }
+function onInternalTabUpdated(_event: unknown, tabId: string, descriptor: BrowserTabDescriptor) {
+  if (descriptor?.id === tabId) updateTab(tabId, descriptor);
+}
+function onWorkspaceTabRequested(_event: unknown, request: WorkspaceTabRequest) {
+  void openWorkspaceTab(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));
+}
+function refreshInternalTabBounds(tabId: string): void {
+  const element = internalTabElements.get(tabId);
+  if (!element || !internalTabRoute(tabId)) return;
+  requestAnimationFrame(() => {
+    if (internalTabElements.get(tabId) !== element || !internalTabRoute(tabId)) return;
+    void ipcRenderer.invoke('internal-tab-view:bounds' as any, tabId, internalTabBounds(element)).catch(() => undefined);
+  });
+}
+function onInternalTabLoaded(_event: unknown, tabId: string) { refreshInternalTabBounds(tabId); }
+function onInternalTabsWindowResize() {
+  for (const tabId of internalTabElements.keys()) refreshInternalTabBounds(tabId);
+}
+function reloadInternalTab(tabId: string) {
+  crashedInternalTabIds.delete(tabId);
+  void ipcRenderer.invoke('internal-tab-view:reload' as any, tabId).catch(() => undefined);
+}
+const internalTabRoute = (id: string) => route.path === `/Browser/${ id }` && browserTabs.some(tab => tab.id === id && tab.mode !== 'browser');
+// Sent with activation so a new tab's renderer knows its tab before the tab list is saved.
+function internalTabDescriptor(id: string): unknown {
+  const tab = browserTabs.find(candidate => candidate.id === id);
+  try { return tab ? JSON.parse(JSON.stringify(tab)) : null } catch { return null }
+}
+function internalTabBounds(element: HTMLElement) {
+  const rect = element.getBoundingClientRect();
+  return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
+}
+function setInternalTabElement(id: string, value: Element | null): void {
+  internalTabObservers.get(id)?.disconnect();
+  internalTabObservers.delete(id);
+  if (!(value instanceof HTMLElement)) { internalTabElements.delete(id); return; }
+  internalTabElements.set(id, value);
+  const update = () => {
+    if (internalTabRoute(id)) void ipcRenderer.invoke('internal-tab-view:bounds' as any, id, internalTabBounds(value)).catch(() => undefined);
+  };
+  const observer = new ResizeObserver(update);
+  observer.observe(value);
+  internalTabObservers.set(id, observer);
+  // The ref callback can run before shell layout settles; ResizeObserver only
+  // notices size changes, so also remeasure after the initial layout frame.
+  requestAnimationFrame(update);
+}
+watch(() => route.path, async(path, previous) => {
+  if (!processPerTab) return;
+  const previousId = /^\/Browser\/(.+)$/.exec(previous || '')?.[1];
+  if (previousId) void ipcRenderer.invoke('internal-tab-view:visible' as any, previousId, false).catch(() => undefined);
+  const id = /^\/Browser\/(.+)$/.exec(path)?.[1];
+  if (!id) return;
+  openedTabIds.add(id);
+  await nextTick();
+  const element = internalTabElements.get(id);
+  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
+}, { immediate: true });
+watch(() => browserTabs.map(tab => tab.id).join(','), (joined, old) => {
+  if (!processPerTab) return;
+  const active = new Set(joined ? joined.split(',') : []);
+  for (const id of old ? old.split(',') : []) if (!active.has(id)) {
+    internalTabObservers.get(id)?.disconnect();
+    internalTabObservers.delete(id);
+    internalTabElements.delete(id);
+    void ipcRenderer.invoke('internal-tab-view:close' as any, id).catch(() => undefined);
+  }
+});
+watch(() => route.path, (path) => {
+  const match = /^\/Browser\/(.+)$/.exec(path);
+  if (match) openedTabIds.add(match[1]);
+}, { immediate: true });
 // Only the browser tab and these named pages render AgentHeader. Defaulting
 // unknown/full-screen routes to false avoids relying on kept-alive DOM nodes.
 const hasTitlebar = computed(() => isBrowserRoute.value || [
@@ -206,6 +302,27 @@ const hasTitlebar = computed(() => isBrowserRoute.value || [
   'AgentIntegrationDetail',
   'ExtensionView',
 ].includes(String(route.name)));
+
+// This shell outlives both the hosted and native-browser headers. Remember
+// the restored selection so reopening the window preserves a manual fold.
+const restoredTabId = getPersistedActiveTabId();
+const restoredTab = browserTabs.find(tab => tab.id === restoredTabId);
+const tabGroupReveal = new TabGroupReveal(
+  tabGroupModel,
+  restoredTab && { id: `browser-${ restoredTab.id }`, pinned: isTabPinned(`browser-${ restoredTab.id }`) },
+);
+watch(() => {
+  const id = /^\/Browser\/(.+)$/.exec(route.path)?.[1];
+  if (id) {
+    const tab = browserTabs.find(candidate => candidate.id === id);
+
+    return tab && { id: `browser-${ id }`, pinned: isTabPinned(`browser-${ id }`) };
+  }
+
+  return route.path.startsWith('/Extension/') ? { id: `ext-${ route.path }`, pinned: isTabPinned(`ext-${ route.path }`) } : null;
+}, active => {
+  if (active !== undefined) tabGroupReveal.select(active);
+}, { immediate: route.path !== '/' && route.path !== '' });
 
 // Persist active tab ID whenever the route changes so restarts can resume it
 watch(() => route.path, (path) => {
@@ -265,6 +382,7 @@ const activeTabMode = computed(() => {
 
   return active?.mode === 'secretary' ? 'conversations' : active?.mode;
 });
+const conversationShellPolicy = new ConversationShellPolicy();
 
 // Which ModeRail icon a Workflows / Use Cases tab lights up, from the
 // Studio sidebar page it is showing.
@@ -284,8 +402,9 @@ interface ExtensionRailItem { extensionId:string; id:string; label:string; icon?
 const railExtensions = ref<ExtensionRailItem[]>([]);
 async function refreshRailExtensions(){
   const [items, permissions] = await Promise.all([ipcRenderer.invoke('extensions-ui:list','sidebar_entry'), ipcRenderer.invoke('extension-permissions:list')]);
-  const hidden = new Set(permissions.filter(item=>item.hiddenFromRail).map(item=>item.extensionId));
-  const extensionNames = Object.fromEntries(permissions.map(item=>[item.extensionId,item.name]));
+  const rows = permissions ?? []; // null while the database is starting; reloads on database:available
+  const hidden = new Set(rows.filter(item=>item.hiddenFromRail).map(item=>item.extensionId));
+  const extensionNames = Object.fromEntries(rows.map(item=>[item.extensionId,item.name]));
   railExtensions.value = items.filter(item=>!hidden.has(item.extensionId)).map(item=>({...item,tooltip:`${item.label} · ${extensionNames[item.extensionId]||item.extensionId}`}));
 }
 // Permissions come back empty while the database is starting; reload when it is up.
@@ -319,6 +438,13 @@ function openRailApp(slug: string) {
 // ── Bookmarks pane ──
 const BOOKMARKS_OPEN_KEY = 'sulla:bookmarks-pane-open';
 const bookmarksOpen = ref(localStorage.getItem(BOOKMARKS_OPEN_KEY) === '1');
+const shellOverlayVisible = computed(() => vaultUnlockVisible.value || startupOverlayVisible.value || bookmarksOpen.value || !!permissionPrompt.value || modeRailOverlayOpen.value || noAiBannerVisible.value);
+watch(shellOverlayVisible, (visible) => {
+  const id = /^\/Browser\/(.+)$/.exec(route.path)?.[1];
+  if (!id || !internalTabRoute(id)) return;
+  void ipcRenderer.invoke('internal-tab-view:visible' as any, id, !visible).catch(() => undefined);
+}, { immediate: true });
+
 const bookmarkRevealId = ref<string | null>(null);
 const chatFilesOpen = ref(false);
 
@@ -371,6 +497,11 @@ function onOpenMode(event: CustomEvent<{ mode?: string }>) {
   if (event.detail?.mode === 'vault') onModeRailSelect('vault');
 }
 
+function onConversationsExit(): void {
+  const back = (router.options.history.state as { back?: string | null }).back;
+  conversationShellPolicy.exit(typeof back === 'string' && !!back, () => router.back(), () => onModeRailSelect('chat'));
+}
+
 function onModeRailSelect(mode: string, subTab?: string) {
   // Always spawn a new tab for the clicked mode instead of mutating the
   // active one — rail clicks should behave like "open a new <mode> tab".
@@ -379,90 +510,6 @@ function onModeRailSelect(mode: string, subTab?: string) {
   const tab = createTab(url, { mode: (mode === 'secretary' ? 'conversations' : mode) as any, studioSection });
 
   router.push(`/Browser/${ tab.id }`);
-}
-
-// ── App version ──
-const appVersion = ref('');
-
-// ── Footer state ──
-const footerStats = reactive({ availableBytes: 0 });
-let footerStatsTimer: ReturnType<typeof setInterval> | undefined;
-
-const backendState = ref('STOPPED');
-const backendProgressDesc = ref('');
-const backendProgressCurrent = ref(0);
-const backendProgressMax = ref(0);
-
-const STATE_LABELS: Record<string, string> = {
-  STOPPED:  'Stopped',
-  STARTING: 'Starting…',
-  STARTED:  'Running',
-  STOPPING: 'Shutting down…',
-  ERROR:    'Error',
-  DISABLED: 'Connected',
-};
-
-const backendStateLabel = computed(() => STATE_LABELS[backendState.value] || backendState.value);
-const backendStateClass = computed(() => {
-  const s = backendState.value;
-
-  if (s === 'STARTED' || s === 'DISABLED') return 'state-ok';
-  if (s === 'ERROR') return 'state-error';
-  if (s === 'STARTING' || s === 'STOPPING') return 'state-busy';
-
-  return 'state-stopped';
-});
-
-const backendProgressActive = computed(() => {
-  if (backendProgressMax.value <= 0) {
-    return !!backendProgressDesc.value;
-  }
-
-  return backendProgressCurrent.value < backendProgressMax.value;
-});
-
-const backendProgressPct = computed(() => {
-  if (backendProgressMax.value <= 0) return -1;
-
-  return Math.round((backendProgressCurrent.value / backendProgressMax.value) * 100);
-});
-
-function onK8sCheckState(_event: any, state: any) {
-  backendState.value = String(state);
-}
-
-function onK8sProgress(_event: any, progress: any) {
-  if (progress?.description) {
-    backendProgressDesc.value = progress.description;
-  }
-  if (typeof progress?.current === 'number') {
-    backendProgressCurrent.value = progress.current;
-  }
-  if (typeof progress?.max === 'number') {
-    backendProgressMax.value = progress.max;
-  }
-  if (progress?.current >= progress?.max && progress?.max > 0) {
-    backendProgressDesc.value = '';
-    backendProgressCurrent.value = 0;
-    backendProgressMax.value = 0;
-  }
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  const val = bytes / (1024 ** i);
-
-  return `${ val < 10 ? val.toFixed(1) : Math.round(val) } ${ units[i] }`;
-}
-
-async function refreshFooterStats() {
-  try {
-    const stats = await ipcRenderer.invoke('editor-footer-stats');
-
-    footerStats.availableBytes = stats.availableBytes;
-  } catch { /* ignore */ }
 }
 
 function onRoute(_event: any, args: any) {
@@ -576,6 +623,12 @@ function onAgentCommand(_event: any, args: any) {
       openSingleTab('preferences', 'account');
       break;
     }
+    if (mode === 'capture-studio') {
+      const existing = browserTabs.find(tab => tab.mode === 'capture-studio');
+      const target = existing ?? createTab('about:blank', { mode: 'capture-studio' });
+      router.push(`/Browser/${ target.id }`);
+      break;
+    }
     if (mode === 'preferences' || mode === 'docker') {
       openSingleTab(mode, args.section);
       break;
@@ -595,27 +648,7 @@ function onAgentCommand(_event: any, args: any) {
     break;
   }
   case 'open-files-item': {
-    const reply = (value:Record<string, unknown>) => ipcRenderer.send(`agent-command-result:${ args.requestId }` as any, value);
-    if (!args.requestId || !args.path || (args.kind !== 'folder' && !args.fileId)) {
-      reply({ error: 'The resolved Files item is incomplete.' });
-      break;
-    }
-    if (args.kind === 'file' && args.mode !== 'view' && supportsDocumentEditor(args.path)) {
-      const tab = openDocumentTab({ fileId: args.fileId, path: args.path, collectionId: args.collectionId }, args.focus !== false);
-      reply({ opened: true, tabId: tab.id, path: args.path, how: 'document-editor' });
-      break;
-    }
-    // File Manager owns viewer selection for every other type. Feeding its
-    // normal navigation input reaches the same navigateTo -> selectEntry/openPath
-    // path used by a click and keeps viewer behavior in one place.
-    const filesNavigation = args.kind === 'folder'
-      ? { path: args.path, collectionId: args.collectionId }
-      : { fileId: args.fileId, path: args.path, collectionId: args.collectionId };
-    const existing = browserTabs.find(tab => tab.mode === 'files');
-    const tab = existing ?? createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation });
-    if (existing) updateTab(existing.id, { filesNavigation });
-    if (args.focus !== false) router.push(`/Browser/${ tab.id }`);
-    reply({ opened: true, tabId: tab.id, path: args.path, how: args.kind === 'folder' ? 'file-manager-folder' : 'file-manager-viewer' });
+    filesOpenCommandHandler.handle(args);
     break;
   }
   case 'open-url': {
@@ -759,6 +792,12 @@ const presenceTracker = getHumanPresenceTracker();
 
 
 onMounted(async() => {
+  window.addEventListener('sulla:chrome-ready', onChromeReady, { once: true });
+  ipcRenderer.on('app:shutting-down' as any, onAppShuttingDown as any);
+  ipcRenderer.on('internal-tab-view:crashed' as any, onInternalTabCrashed as any);
+  ipcRenderer.on('internal-tab-view:updated' as any, onInternalTabUpdated as any);
+  ipcRenderer.on('internal-tab-view:loaded' as any, onInternalTabLoaded as any);
+  window.addEventListener('resize', onInternalTabsWindowResize);
   ipcRenderer.on('extension-permission-needed', onPermissionNeeded);
   ipcRenderer.on('database:available', onDatabaseAvailable);
   void refreshRailExtensions().catch(err => console.warn('[AgentRouter] extension rail load failed:', err));
@@ -768,6 +807,7 @@ onMounted(async() => {
   // Register sub-tab change listener
   window.addEventListener('sulla:navigate-tab', onNavigateTab as EventListener);
   window.addEventListener('sulla:open-mode', onOpenMode as EventListener);
+  window.addEventListener('sulla:conversations-exit', onConversationsExit);
   window.addEventListener('sulla:navigate-agent-parent', onNavigateAgentParent as EventListener);
   window.addEventListener('sulla:bookmarks-reveal', onRevealBookmark as EventListener);
   window.addEventListener('sulla:chat-files-state-changed', onChatFilesStateChanged as EventListener);
@@ -789,50 +829,37 @@ onMounted(async() => {
   presenceTracker.setActiveChannel('sulla-desktop');
   presenceTracker.start();
 
-  ipcRenderer.on('get-app-version', (_event: any, version: string) => {
-    appVersion.value = version;
-  });
-  ipcRenderer.send('get-app-version');
-
-  refreshFooterStats();
-  footerStatsTimer = setInterval(refreshFooterStats, 30_000);
-
   ipcRenderer.on('route' as any, onRoute);
   ipcRenderer.on('agent-command' as any, onAgentCommand);
-  ipcRenderer.on('k8s-check-state' as any, onK8sCheckState);
-  ipcRenderer.on('k8s-progress' as any, onK8sProgress);
+  ipcRenderer.on('internal-tab-view:open-workspace-tab', onWorkspaceTabRequested);
   ipcRenderer.on('conversation-history:show-all' as any, onHistoryShowAll);
   ipcRenderer.on('conversation-history:restore-last-closed' as any, onHistoryRestoreLastClosed);
   ipcRenderer.on('conversation-history:navigate' as any, onHistoryNavigate);
   // vault:logged-in / vault:logged-out are handled globally in useVaultUnlock composable
-  // Fetch initial state and progress
-  try {
-    const initialState = ipcRenderer.sendSync('k8s-state' as any) as string | undefined;
-    if (initialState) backendState.value = initialState;
-  } catch { /* ignore */ }
-  ipcRenderer.invoke('k8s-progress').then((p: any) => {
-    if (p?.description) backendProgressDesc.value = p.description;
-  }).catch(() => {});
 });
 
 onUnmounted(() => {
+  window.removeEventListener('sulla:chrome-ready', onChromeReady);
+  ipcRenderer.removeListener('app:shutting-down' as any, onAppShuttingDown as any);
+  window.removeEventListener('sulla:no-ai-banner', onNoAiBannerChange);
+  ipcRenderer.removeListener('internal-tab-view:crashed' as any, onInternalTabCrashed as any);
+  ipcRenderer.removeListener('internal-tab-view:updated' as any, onInternalTabUpdated as any);
+  ipcRenderer.removeListener('internal-tab-view:loaded' as any, onInternalTabLoaded as any);
+  window.removeEventListener('resize', onInternalTabsWindowResize);
   ipcRenderer.removeListener('extension-permission-needed', onPermissionNeeded);
   ipcRenderer.removeListener('database:available', onDatabaseAvailable);
   ipcRenderer.removeListener('recipe-rail-apps-changed' as any, setRailApps);
   presenceTracker.stop();
-  if (footerStatsTimer) {
-    clearInterval(footerStatsTimer);
-  }
   window.removeEventListener('sulla:navigate-tab', onNavigateTab as EventListener);
   window.removeEventListener('sulla:open-mode', onOpenMode as EventListener);
+  window.removeEventListener('sulla:conversations-exit', onConversationsExit);
   window.removeEventListener('sulla:navigate-agent-parent', onNavigateAgentParent as EventListener);
   window.removeEventListener('sulla:bookmarks-reveal', onRevealBookmark as EventListener);
   window.removeEventListener('sulla:chat-files-state-changed', onChatFilesStateChanged as EventListener);
   window.removeEventListener('keydown', onBookmarksShortcut);
   ipcRenderer.removeListener('route' as any, onRoute);
   ipcRenderer.removeListener('agent-command' as any, onAgentCommand);
-  ipcRenderer.removeListener('k8s-check-state' as any, onK8sCheckState);
-  ipcRenderer.removeListener('k8s-progress' as any, onK8sProgress);
+  ipcRenderer.removeListener('internal-tab-view:open-workspace-tab', onWorkspaceTabRequested);
   ipcRenderer.removeListener('conversation-history:show-all' as any, onHistoryShowAll);
   ipcRenderer.removeListener('conversation-history:restore-last-closed' as any, onHistoryRestoreLastClosed);
   ipcRenderer.removeListener('conversation-history:navigate' as any, onHistoryNavigate);
@@ -852,8 +879,8 @@ onUnmounted(() => {
 
 /*
  * Body = horizontal row: global rail on the left, content area on the
- * right. The rail spans from just below the vault/startup overlays down
- * to the footer, beside the tab strip (VS Code activity-bar style).
+ * right. The body fills the window height, with the rail starting below
+ * the native titlebar when present.
  */
 .agent-router-body {
   --rail-width: 64px;
@@ -863,6 +890,9 @@ onUnmounted(() => {
   min-height: 0;
   overflow: hidden;
 }
+
+.agent-router-body.conversations-fullscreen { --rail-width: 0px; }
+.agent-router-body.conversations-fullscreen.has-titlebar::before { display: none; }
 
 .agent-router-body:has(.agent-router-rail.expanded) {
   --rail-width: 212px;
@@ -915,6 +945,26 @@ onUnmounted(() => {
   z-index: 1;
 }
 
+.internal-shell-header {
+  position: relative;
+  z-index: 3;
+}
+/* Match the 44px AgentHeader titlebar; 56px left a visible 12px strip. */
+.internal-browser-tab-layer {
+  top: 44px;
+}
+
+.internal-tab-reload {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: var(--bg-surface);
+}
+
 .browser-tab-hidden {
   visibility: hidden;
   pointer-events: none;
@@ -933,103 +983,6 @@ onUnmounted(() => {
 .browser-tab-hidden :deep(*::before),
 .browser-tab-hidden :deep(*::after) {
   animation-play-state: paused !important;
-}
-
-/* Status Bar Footer */
-.agent-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 22px;
-  min-height: 22px;
-  max-height: 22px;
-  padding: 0 10px;
-  font-size: var(--fs-body-sm);
-  background: var(--bg-surface-alt);
-  border-top: 1px solid var(--border-default);
-  color: var(--text-secondary);
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.agent-footer-left,
-.agent-footer-right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.footer-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.footer-version {
-  font-weight: var(--weight-semibold);
-  opacity: 0.7;
-}
-
-.footer-item svg {
-  opacity: 0.6;
-  flex-shrink: 0;
-}
-
-.footer-progress-text {
-  font-size: var(--fs-caption);
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-muted);
-}
-
-.footer-state {
-  padding: 0 6px;
-  border-radius: 3px;
-  font-weight: var(--weight-semibold);
-  font-size: var(--fs-caption);
-}
-.footer-state.state-ok {
-  color: var(--status-success);
-}
-.footer-state.state-error {
-  color: var(--status-error);
-}
-.footer-state.state-busy {
-  color: var(--status-warning);
-}
-.footer-state.state-stopped {
-  color: var(--text-muted);
-}
-
-.footer-progress-bar-wrapper {
-  display: inline-flex;
-  align-items: center;
-  width: 80px;
-  height: 6px;
-  background: var(--bg-hover);
-  border-radius: 3px;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-.footer-progress-bar-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: 3px;
-  transition: width 0.3s ease;
-}
-.footer-progress-bar-fill.indeterminate {
-  width: 40% !important;
-  animation: footer-progress-slide 1.2s ease-in-out infinite;
-}
-@keyframes footer-progress-slide {
-  0%   { margin-left: 0; }
-  50%  { margin-left: 60%; }
-  100% { margin-left: 0; }
 }
 </style>
 

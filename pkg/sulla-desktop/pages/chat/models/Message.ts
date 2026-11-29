@@ -12,6 +12,7 @@
 //   3. Done. TypeScript will force you to handle it everywhere that matters.
 
 import type { AgentResultCardData } from '@pkg/shared/agentResults/AgentResultCard';
+import type { RemoteA2aMessageMetadata } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 
 import type { ArtifactId, AttachmentId, MessageId } from '../types/chat';
 
@@ -35,7 +36,8 @@ export type MessageKind =
   | 'interim'       // user voice transcript being drafted (transient)
   | 'error'         // error/recovery
   | 'notice'        // neutral informational notice
-  | 'html';         // rich HTML reply
+  | 'html'
+  | 'inline_file_reference';
 
 export interface MessageBase {
   readonly id:        MessageId;
@@ -43,9 +45,12 @@ export interface MessageBase {
   readonly createdAt: number;
   readonly turnId?:   string;  // groups messages that belong to one logical turn
   /** For pinning/bookmarking */
+  agentReporting?: 'brief' | 'standard';
   pinned?:            boolean;
+  /** Backend provenance for inbound remote A2A cards; remote text stays in metadata. */
+  metadata?:          RemoteA2aMessageMetadata;
   /** The agent and model that were running when this block arrived (work blocks only). */
-  by?:                { agent?: string; model?: string };
+  by?:                { agent?: string; model?: string; modelStatus?: import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue };
 }
 
 // ─── User ─────────────────────────────────────────────────────────
@@ -80,14 +85,27 @@ export interface AttachedFile {
 
 // ─── Sulla (complete) + Streaming (in-flight) ────────────────────
 export interface SullaMessage extends MessageBase {
+  decisionFollowUpId?: string;
+  /** Stable identifier shared by completed text segments from one assistant turn. */
+  replyStreamId?: string;
   kind:            'sulla';
   text:            string;        // markdown-ish; rendered by prose component
-  model:           string;        // e.g. "opus-4.7"
+  /** Legacy snapshots may contain a selector value, not the model that ran. */
+  model?:          string;
+  /** Recorded on this reply's backend event, never inferred from the thread picker. */
+  replyAttribution?: { agent?: string; model?: string };
   tokens?:         number;
+  /** Keep the existing reply renderer for run-ending assistant posts. */
+  terminalRunError?: boolean;
   fileReferences?: readonly AttachedFile[];
+  /** Only inline links were found; no structured attachments were recorded. */
+  fileReferencesInferred?: true;
 }
 
 export interface StreamingMessage extends MessageBase {
+  decisionFollowUpId?: string;
+  /** Stable identifier shared by streamed text segments from one assistant turn. */
+  replyStreamId?: string;
   kind:      'streaming';
   text:      string;        // grows over time
   startedAt: number;
@@ -96,6 +114,8 @@ export interface StreamingMessage extends MessageBase {
 // ─── Thinking (live / settled / expanded rendered by Thinking.vue) ─
 export interface ThinkingMessage extends MessageBase {
   kind:         'thinking';
+  chatToolActivity?: import('../../../agent/tools/ChatToolReporting').ChatToolActivity;
+  reportingActivity?: 'status' | 'tool';
   thoughts:     readonly string[];  // appended to while live
   startedAt:    number;
   completed:    boolean;            // false = live streaming
@@ -106,14 +126,30 @@ export interface ThinkingMessage extends MessageBase {
 // ─── Tool call ────────────────────────────────────────────────────
 export interface ToolMessage extends MessageBase {
   kind:          'tool';
-  tool:          string;        // "Grep" | "Read" | "Bash" | …
-  desc:          string;        // short human description
+  providerTool?: boolean;
+  toolPayloadRef?: { threadId: string; toolRunId: string };
+  recordedToolName?: string;
+  tool:          string;        // Standard-view label; Detailed uses recordedToolName
+  desc:          string;        // formatter description when available
   status:        'running' | 'ok' | 'error';
-  meta?:         string;        // "8 hits · 120ms" | "exit 0 · 94ms" | …
-  input?:        string;        // formatted invocation details
-  output?:       string;        // captured output (may be truncated)
+  meta?:         string | { step?: ToolStepMetadata; [key: string]: unknown };
+  input?:        string;        // full serialized arguments
+  output?:       string;        // full captured result
   error?:        string;        // failure detail
   outputFormat?: 'text' | 'code' | 'url' | 'json';
+}
+
+/** Safe, durable timing fields attached to a tool card by the backend event contract. */
+export interface ToolStepMetadata {
+  stepId: string;
+  runId: string;
+  provider: 'codex' | 'claude' | 'api' | 'native';
+  source: 'native' | 'codex_cli' | 'claude_cli' | 'mcp';
+  safeLabel: string;
+  startedAt: number;
+  endedAt?: number;
+  durationMs?: number;
+  ok?: boolean;
 }
 
 // ─── Tool approval ────────────────────────────────────────────────
@@ -122,12 +158,15 @@ export interface ToolApprovalMessage extends MessageBase {
   kind:             'tool_approval';
   reason:           string;         // what Sulla wants to do & why
   command:          string;         // the exact command/action
+  title?:           string;         // durable approval title from DecisionService
+  expiresAt?:       number;         // DecisionService deadline, retained with the transcript
   decision:         'pending' | 'approved' | 'denied' | 'timed_out';
   /** Round-trip id that the renderer sends back on approve/deny so the
    *  backend's pending promise (parked in ApprovalService) can settle. */
   approvalId?:      string;
   /** Optional origin tag — tool / workflow / vault / function / etc. */
   origin?:          { kind: string; [field: string]: unknown };
+  requestedBy?:     { agentId?: string; label?: string };
 }
 
 // ─── Tool question (multiple choice) ──────────────────────────────
@@ -195,6 +234,9 @@ export interface ChannelMessage extends MessageBase {
   agent:   string;          // e.g. "Heartbeat" | "Mobile"
   channel: string;          // e.g. "heartbeat"
   text:    string;          // HTML/markdown-ish
+  senderLabel?: string;
+  senderThreadId?: string;
+  senderJobId?: string;
 }
 
 // ─── Sub-agent activity ───────────────────────────────────────────
@@ -288,8 +330,17 @@ export interface NoticeMessage extends MessageBase {
 // ─── HTML reply ───────────────────────────────────────────────────
 export interface HtmlMessage extends MessageBase {
   kind:        'html';
-  html:        string;         // sanitized
-  artifactId?: ArtifactId;  // if rendered as a separate artifact
+  html:        string;      // sanitized by the inline renderer
+  artifactId?: ArtifactId;  // legacy snapshot link, never assigned to new replies
+}
+
+
+export interface InlineFileReferenceMessage extends MessageBase {
+  kind: 'inline_file_reference';
+  fileId: string;
+  collectionId: string;
+  toolCallId: string;
+  threadId: string;
 }
 
 // ─── The union ────────────────────────────────────────────────────
@@ -313,7 +364,8 @@ export type Message =
   | InterimMessage
   | ErrorMessage
   | NoticeMessage
-  | HtmlMessage;
+  | HtmlMessage
+  | InlineFileReferenceMessage;
 
 export const isTransient = (m: Message): boolean =>
   m.kind === 'streaming' || m.kind === 'tts' || m.kind === 'interim';

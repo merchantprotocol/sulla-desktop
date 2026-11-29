@@ -15,12 +15,12 @@
     <!-- The line, then any trailing controls the host adds (the dock's move button), in one row. -->
     <div
       class="ta-row"
-      :class="`ta-row-${activity.state}`"
+      :class="`ta-row-${statusLineActivity.state}`"
     >
       <button
         type="button"
         class="ta-line"
-        :class="`ta-${activity.state}`"
+        :class="`ta-${statusLineActivity.state}`"
         :aria-expanded="open"
         aria-controls="ta-tray"
         :disabled="!hasItems"
@@ -28,11 +28,11 @@
       >
         <span
           class="ta-dot"
-          :class="`ta-dot-${activity.state}`"
+          :class="`ta-dot-${statusLineActivity.state}`"
         />
-        <span class="ta-lead">{{ activity.lead }}</span>
+        <span class="ta-lead">{{ statusLineActivity.lead }}</span>
         <template
-          v-for="part in activity.parts"
+          v-for="part in statusLineActivity.parts"
           :key="part"
         >
           <span class="ta-sep">·</span><span class="ta-part">{{ part }}</span>
@@ -76,17 +76,6 @@
         <span>State</span><span>Item</span><span>Latest</span><span class="ta-r">Age</span><span />
       </div>
 
-      <!-- Questions and approvals: answer them right here. -->
-      <ThreadQuestionItem
-        v-for="msg in humanMessages"
-        :key="msg.id"
-        :msg="msg"
-        :open="expanded.has(msg.id)"
-        :when="age(msg.createdAt)"
-        @toggle="toggle(msg.id)"
-        @jump="jumpTo(msg.id)"
-      />
-
       <!-- Agents launched from this thread. -->
       <div
         v-for="node in agentNodes"
@@ -110,7 +99,7 @@
             class="ta-dot"
             :class="`ta-dot-${rowState(node.row)}`"
           />{{ rowChip(node.row) }}</span>
-          <span class="ta-name">{{ node.row.label }}<small v-if="node.row.agentId">{{ node.row.agentId }}</small></span>
+          <span class="ta-name" :style="{ paddingLeft: `${ Math.min(node.depth, 3) * 12 }px` }">{{ node.row.label }}<small v-if="node.row.agentId">{{ node.row.agentId }}</small></span>
           <span
             class="ta-last"
             :title="rowDetail(node.row)"
@@ -140,26 +129,6 @@
             </template>
             <dt>Started</dt><dd>{{ node.row.startedAt ? clock(node.row.startedAt) : 'not yet' }}</dd>
           </dl>
-          <div
-            v-if="node.children.length"
-            class="ta-kids"
-          >
-            <div
-              v-for="kid in node.children"
-              :key="kid.row.key"
-              class="ta-kid"
-            >
-              <span
-                class="ta-chip"
-                :class="`ta-chip-${rowState(kid.row)}`"
-              ><span
-                class="ta-dot"
-                :class="`ta-dot-${rowState(kid.row)}`"
-              />{{ rowChip(kid.row) }}</span>
-              <span class="ta-last"><b>{{ kid.row.label }}</b> · {{ shortShas(rowDetail(kid.row)) }}</span>
-              <span class="ta-when">{{ age(Date.parse(kid.row.lastActivityAt)) }}</span>
-            </div>
-          </div>
           <form
             v-if="node.row.canMessage"
             class="ta-msg"
@@ -207,15 +176,17 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue';
 
 import ThreadAgentActions from './ThreadAgentActions.vue';
-import ThreadQuestionItem from './ThreadQuestionItem.vue';
+import { ChatDecisions } from '../../composables/useChatDecisions';
 import { useChatController } from '../../controller/useChatController';
-import { chatActivityByTab } from '../../messages/chatActivityStore';
 import { activityAge, blockedDetail, deriveThreadActivity, parkedActivity, quietDetail, runningDetail, waitTarget, type ThreadActivityState } from '../../messages/threadActivity';
 
+import { windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import { AgentActionController } from '@pkg/services/agentState/AgentActionController';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
-import { AgentTreeBuilder, type AgentTreeNode } from '@pkg/services/agentState/AgentTreeBuilder';
+import { AgentTreeBuilder } from '@pkg/services/agentState/AgentTreeBuilder';
+import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import type { ToolApprovalMessage, ToolQuestionMessage } from '../../models/Message';
@@ -224,12 +195,15 @@ const NUDGE = 'Status check from the user: report your progress, or what is bloc
 const LIVE = new Set<AgentStateRow['state']>(['queued', 'working', 'parked', 'quiet', 'blocked']);
 
 const controller = useChatController();
+const { openCount } = ChatDecisions.useChatDecisions();
+const windowTabStrip = inject(windowTabStripKey, null);
 const client = inject(AGENT_STATE_CLIENT_KEY);
 if (!client) throw new Error('AgentStateClient is not provided');
 const actions = new AgentActionController(ipcRenderer as any, client);
+const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 const context = inject<{ tabId?: string; backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 
-const now = ref(Date.now());
+const now = threadActivity?.snapshotClock ?? ref(Date.now());
 const open = ref(false);
 const expanded = reactive(new Set<string>());
 const busy = reactive(new Set<string>());
@@ -238,32 +212,39 @@ const notice = reactive<Record<string, string>>({});
 const inputs: Record<string, HTMLInputElement> = {};
 const confirmStop = ref('');
 
+const activityRows = computed(() => threadActivity?.projection.value.agents.map(agent => agent.row) ?? client.snapshot.value.rows);
 const tree = computed(() => context.backendThreadId.value
-  ? new AgentTreeBuilder(client.snapshot.value.rows).forThread(context.backendThreadId.value)
+  ? new AgentTreeBuilder(activityRows.value).forThread(context.backendThreadId.value)
   : []);
-// A live agent is listed with its live descendants nested under it. One whose
-// parent has already finished is lifted to the top level, so a sub-agent still
-// working under a done manager is not hidden (the Sub-agents panel lists it).
-function liveTops(nodes: readonly AgentTreeNode[]): AgentTreeNode[] {
-  return nodes.flatMap(node => (LIVE.has(node.row.state) ? [node] : liveTops(node.children)));
-}
-const agentNodes = computed(() => liveTops(tree.value));
-const liveRows = computed(() => new AgentTreeBuilder([]).flatten(agentNodes.value).map(node => node.row).filter(row => LIVE.has(row.state)));
+// Show every live descendant as a row without requiring its parent to expand.
+const agentNodes = computed(() => new AgentTreeBuilder([]).flatten(tree.value).filter(node => LIVE.has(node.row.state)));
+const liveRows = computed(() => agentNodes.value.map(node => node.row));
 const heartbeatMinutes = computed(() => controller.heartbeat.value.intervalMinutes ?? null);
 const humanMessages = computed(() => controller.messages.value.filter((msg): msg is ToolQuestionMessage | ToolApprovalMessage =>
   (msg.kind === 'tool_question' && msg.status === 'pending') || (msg.kind === 'tool_approval' && msg.decision === 'pending')));
 
+// For You requests live in the side dock's For You tab, not on this line (Jonathon, 2026-11-19).
 const activity = computed(() => deriveThreadActivity({
   running:          controller.isRunning.value,
-  messages:         controller.messages.value,
+  messages:         controller.messages.value.filter(message => !['tool_question', 'tool_approval'].includes(message.kind)),
   agents:           liveRows.value,
   heartbeatMinutes: heartbeatMinutes.value,
 }));
-const hasItems = computed(() => humanMessages.value.length + agentNodes.value.length > 0 || !!heartbeatMinutes.value);
+const actionStatus = computed(() => threadActivity?.actionStatus.value ?? null);
+const statusLineActivity = computed(() => {
+  const summary = activity.value;
+  const actions = actionStatus.value;
+  if (!actions?.running) return summary;
+  return {
+    ...summary,
+    parts: [...summary.parts, ...(actions.label ? [actions.label] : []), `${actions.count} actions`],
+  };
+});
+const hasItems = computed(() => agentNodes.value.length > 0 || !!heartbeatMinutes.value);
 const stalledRows = computed(() => liveRows.value.filter(row => row.state === 'quiet' && row.canMessage));
 const ageText = computed(() => {
   if (activity.value.state === 'idle') return '';
-  const items = humanMessages.value.length + agentNodes.value.length;
+  const items = agentNodes.value.length;
   const last = activity.value.lastActivityAt;
   if (activity.value.state === 'working' && last) return `last activity ${ activityAge(now.value - last) } ago`;
   return items ? `${ items } item${ items === 1 ? '' : 's' }` : '';
@@ -345,22 +326,36 @@ function jumpTo(messageId: string): void {
   window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId } }));
 }
 
-// Tab dots: tell the tab strip what this thread is doing.
-watch(() => activity.value.state, state => {
-  if (context.tabId) chatActivityByTab.set(context.tabId, state);
+function reportTabActivity(snapshot: ChatTabActivitySnapshot): void {
+  if (!context.tabId) return;
+  windowTabStrip?.setSnapshot(context.tabId, snapshot);
+  window.dispatchEvent(new CustomEvent('sulla:chat-activity', {
+    detail: { tabId: context.tabId, ...snapshot },
+  }));
+}
+
+// Include the short reason so the shell can show useful attention summaries
+// even when this chat lives in its own process-per-tab renderer.
+watch([
+  () => openCount.value ? 'you' as const : activity.value.state === 'you' ? 'waiting' as const : activity.value.state,
+  () => openCount.value
+    ? `${ openCount.value } pending request${ openCount.value === 1 ? '' : 's' }`
+    : activity.value.parts.slice(0, 2).join(' · ').slice(0, 240),
+], ([state, detail]) => {
+  reportTabActivity({ state, detail });
 }, { immediate: true });
 watch(hasItems, has => { if (!has) open.value = false; });
 
-let timer: ReturnType<typeof setInterval> | null = null;
 function clearConfirm(): void { confirmStop.value = '' }
 onMounted(() => {
-  timer = setInterval(() => { now.value = Date.now() }, 1000);
   window.addEventListener('click', clearConfirm);
 });
 onBeforeUnmount(() => {
-  if (timer) clearInterval(timer);
   window.removeEventListener('click', clearConfirm);
-  if (context.tabId) chatActivityByTab.delete(context.tabId);
+  if (context.tabId) {
+    reportTabActivity({ state: 'idle', detail: 'nothing running or scheduled' });
+    windowTabStrip?.clearSnapshot(context.tabId);
+  }
 });
 </script>
 

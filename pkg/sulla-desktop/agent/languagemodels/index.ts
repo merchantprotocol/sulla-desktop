@@ -102,6 +102,19 @@ export class LLMRegistryImpl {
     if (!providerId.trim()) {
       throw new Error('No AI model is connected yet. Connect Claude, ChatGPT, Grok or an API key to start chatting.');
     }
+    if (modelOverride) {
+      const { getModelProviderService } = await import('../services/ModelProviderService');
+      const metadata = (await getModelProviderService().getModelsForProvider(providerId)).find(model => model.id === modelOverride);
+      if (!metadata) throw new Error(`Model ${ providerId }/${ modelOverride } is unavailable in the validated catalog; saved pin retained`);
+      const { ModelCompatibilityService, ProviderClientStatus } = await import('./ModelCompatibilityService');
+      const { getCliStatus } = await import('../tools/models/shared');
+      const { getWorkerImageCliVersion } = await import('@pkg/backend/providerCliUpdates');
+      const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+      const clients = new ProviderClientStatus(() => SullaSettingsModel.get('approvedProviderCliVersions', {}), getWorkerImageCliVersion, getCliStatus);
+      await new ModelCompatibilityService(provider => clients.get(provider)).assertClient(providerId, metadata);
+      if (effort && !metadata.efforts?.some(level => level.id === effort)) throw new Error(`Unsupported effort ${ effort } for ${ providerId }/${ modelOverride }`);
+      if (metadata.selectionMode === 'automatic') modelOverride = undefined;
+    }
     // Effort only applies to the CLI providers that take it, and only with an explicit model.
     const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex') ? effort || '' : '';
     const key = modelOverride ? `provider:${ providerId }:${ modelOverride }${ runEffort ? `@${ runEffort }` : '' }` : `provider:${ providerId }`;
@@ -116,6 +129,10 @@ export class LLMRegistryImpl {
         // Same singleton concern as claude-code.
         const { createCodexService } = await import('./CodexService');
         svc = createCodexService(modelOverride, runEffort);
+      } else if (modelOverride && providerId === 'grok') {
+        // Keep explicit models separate from each other and the default singleton.
+        const { GrokService } = await import('./GrokService');
+        svc = await GrokService.create(modelOverride);
       } else if (modelOverride && providerId === 'opencode') {
         const { createOpenCodeService } = await import('./OpenCodeService');
         svc = createOpenCodeService(modelOverride);
@@ -184,8 +201,8 @@ export class LLMRegistryImpl {
   }
 
   /**
-   * Subconscious-aware service. Subconscious agents (observation writer,
-   * observation recall, summarizer) and spawned sub-agents run here at the
+   * Subconscious-aware service. Subconscious agents (memory recall,
+   * V7 memory writer, summarizer) and spawned sub-agents run here at the
    * 'fast' tier by default — cheap, quick recon so the orchestrator doesn't
    * burn expensive tokens on file searching.
    *
@@ -212,7 +229,7 @@ export class LLMRegistryImpl {
    * the role slots (primary / subconscious). Resolution failures also return
    * null rather than throwing so a bad agent config degrades to slot routing.
    */
-  async getAgentOverrideService(agentCfg?: { model?: string; provider?: string }): Promise<BaseLanguageModel | null> {
+  async getAgentOverrideService(agentCfg?: { model?: string; provider?: string; effort?: string }): Promise<BaseLanguageModel | null> {
     const model = typeof agentCfg?.model === 'string' ? agentCfg.model.trim() : '';
     const provider = typeof agentCfg?.provider === 'string' ? agentCfg.provider.trim() : '';
 
@@ -234,7 +251,7 @@ export class LLMRegistryImpl {
           : model)
         : undefined;
 
-      return await this.getServiceByProvider(effectiveProvider, modelOverride);
+      return await this.getServiceByProvider(effectiveProvider, modelOverride, agentCfg?.effort);
     } catch (err) {
       console.warn(`[LLMRegistry] Agent model override failed (provider="${ provider }", model="${ model }") — falling back to slot routing:`, err);
       return null;
@@ -426,7 +443,7 @@ export const getCurrentModel = async() => await LLMRegistry.getCurrentModel();
 export const getPrimaryService = async() => await LLMRegistry.getPrimaryService();
 export const getSecondaryService = async() => await LLMRegistry.getSecondaryService();
 export const getSecondaryProviderId = async() => await LLMRegistry.getSecondaryProviderId();
-export const getAgentOverrideService = async(agentCfg?: { model?: string; provider?: string; modelChoice?: import('./modelRoutingTypes').AgentModelChoice }) => {
+export const getAgentOverrideService = async(agentCfg?: { model?: string; provider?: string; effort?: string; modelChoice?: import('./modelRoutingTypes').AgentModelChoice }) => {
   if (agentCfg?.modelChoice) {
     return (await modelRouteService.resolve('agents', agentCfg.modelChoice))?.service ?? null;
   }

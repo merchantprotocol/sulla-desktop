@@ -6,13 +6,13 @@
 -->
 <template>
   <div
-    class="h-full overflow-hidden font-sans page-root flex flex-col"
+    class="h-full overflow-visible font-sans page-root flex flex-col"
     :class="{ dark: isDark }"
   >
     <AgentHeader
+      v-if="!isTabHost"
       :is-dark="isDark"
       :toggle-theme="toggleTheme"
-      :can-toggle-mode="canToggleMode"
     />
 
     <div v-if="browserActionError" role="alert" class="mx-4 rounded border border-red-500 p-2 text-sm">
@@ -259,9 +259,11 @@
           :tab-id="props.tabId"
           :is-active="props.isVisible"
           :initial-agent-id="agentChat?.agentId"
+          :handoff-agent-id="initialAgentId || undefined"
           :agent-tab-contract-id="agentChat?.contractId"
           :agent-tab-thread-id="agentChat?.threadId"
           @navigate-url="onNavigateUrl"
+          @handoff-agent-consumed="updateTab(props.tabId, { initialAgentId: undefined })"
         />
       </div>
     </template>
@@ -311,6 +313,7 @@
           :tab-id="props.tabId"
           :navigation="getTab(props.tabId)?.filesNavigation"
           @navigation-consumed="updateTab(props.tabId, { filesNavigation: undefined })"
+          @navigation-result="onFilesNavigationResult"
         />
       </div>
     </template>
@@ -356,6 +359,12 @@
     </template>
 
     <!-- Labs: experimental features panel -->
+    <template v-else-if="tabMode === 'capture-studio'">
+      <div class="flex-1 min-h-0 overflow-hidden">
+        <CaptureStudioTab :tab-id="props.tabId" />
+      </div>
+    </template>
+
     <template v-else-if="tabMode === 'labs'">
       <div class="flex-1 min-h-0 overflow-hidden">
         <LabsPage />
@@ -394,45 +403,50 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent, provide } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick, provide } from 'vue';
 
-import AgentCalendar from './AgentCalendar.vue';
-import AgentIntegrationDetail from './AgentIntegrationDetail.vue';
-import AgentIntegrations from './AgentIntegrations.vue';
+// Eager: the default tab for a new window is chat, so ChatPage, the welcome page
+// and the header are needed for first paint. Everything else is lazy below.
 // Swapped to the new componentized chat at ./chat/ChatPage.vue.
 // Old implementation at ./BrowserTabChat.vue is kept for rollback.
-import FilesPage from './FilesPage.vue';
-import DocumentPage from './DocumentPage.vue';
 import BrowserTabChat from './chat/ChatPage.vue';
-import HistoryTab from './HistoryTab.vue';
-import LabsPage from './LabsPage.vue';
 import NewTabWelcome from './NewTabWelcome.vue';
-import DecidePage from './DecidePage.vue';
-import RoutinesHome from './RoutinesHome.vue';
-import Conversations from './conversations/Conversations.vue';
-import VaultPage from './VaultPage.vue';
 import AgentHeader from './agent/AgentHeader.vue';
 import { useStartupProgress } from './agent/useStartupProgress';
+import { lazyScreen } from './agent/lazyScreen';
 
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import HtmlMessageRenderer from '@pkg/components/HtmlMessageRenderer.vue';
 import { isStudioSection, type StudioSection } from '@pkg/components/routines/studioSections';
 import { useBookmarks } from '@pkg/composables/useBookmarks';
-import { useBrowserTabs, type BrowserTabMode } from '@pkg/composables/useBrowserTabs';
+import { isBrowserTabTransferPending, useBrowserTabs, type BrowserTabMode, type FilesNavigationResult } from '@pkg/composables/useBrowserTabs';
 import { useFocusGuard } from '@pkg/composables/useFocusGuard';
 import { useTheme } from '@pkg/composables/useTheme';
 import { useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-// Heavy, rarely-open tab bodies load on first use instead of with the main
-// window: Monaco (file editor), xterm (terminal) and Vue Flow (routines
-// canvas). Each is only rendered inside its own v-if branch below.
-const AgentRoutines = defineAsyncComponent(() => import('./AgentRoutines.vue'));
-const FileEditorTab = defineAsyncComponent(() => import('./FileEditorTab.vue'));
-const SupportSessionTab = defineAsyncComponent(() => import('./SupportSessionTab.vue'));
-const TerminalTab = defineAsyncComponent(() => import('./TerminalTab.vue'));
-const PreferencesPage = defineAsyncComponent(() => import('./Preferences.vue'));
-const DockerPage = defineAsyncComponent(() => import('./Docker.vue'));
+// Tab bodies load on first use instead of with the agent window: each screen
+// is only rendered inside its own v-if branch below, so its code (and heavy
+// deps such as Monaco, xterm and Vue Flow) stays out of the first-paint bundle.
+// lazyScreen() adds a delayed loading pane and a Retry error pane.
+const AgentCalendar = lazyScreen(() => import('./AgentCalendar.vue'), 'AgentCalendar');
+const AgentIntegrationDetail = lazyScreen(() => import('./AgentIntegrationDetail.vue'), 'AgentIntegrationDetail');
+const AgentIntegrations = lazyScreen(() => import('./AgentIntegrations.vue'), 'AgentIntegrations');
+const FilesPage = lazyScreen(() => import('./FilesPage.vue'), 'FilesPage');
+const DocumentPage = lazyScreen(() => import('./DocumentPage.vue'), 'DocumentPage');
+const HistoryTab = lazyScreen(() => import('./HistoryTab.vue'), 'HistoryTab');
+const LabsPage = lazyScreen(() => import('./LabsPage.vue'), 'LabsPage');
+const CaptureStudioTab = lazyScreen(() => import('./capture-studio/CaptureStudioTab.vue'), 'CaptureStudioTab');
+const DecidePage = lazyScreen(() => import('./DecidePage.vue'), 'DecidePage');
+const RoutinesHome = lazyScreen(() => import('./RoutinesHome.vue'), 'RoutinesHome');
+const Conversations = lazyScreen(() => import('./conversations/Conversations.vue'), 'Conversations');
+const VaultPage = lazyScreen(() => import('./VaultPage.vue'), 'VaultPage');
+const AgentRoutines = lazyScreen(() => import('./AgentRoutines.vue'), 'AgentRoutines');
+const FileEditorTab = lazyScreen(() => import('./FileEditorTab.vue'), 'FileEditorTab');
+const SupportSessionTab = lazyScreen(() => import('./SupportSessionTab.vue'), 'SupportSessionTab');
+const TerminalTab = lazyScreen(() => import('./TerminalTab.vue'), 'TerminalTab');
+const PreferencesPage = lazyScreen(() => import('./Preferences.vue'), 'PreferencesPage');
+const DockerPage = lazyScreen(() => import('./Docker.vue'), 'DockerPage');
 
 const MODE_TITLES: Record<BrowserTabMode, string> = {
   welcome:       'New Tab',
@@ -456,26 +470,33 @@ const MODE_TITLES: Record<BrowserTabMode, string> = {
   preferences:   'Preferences',
   docker:        'Docker',
   'support-session': 'Support session',
+  'capture-studio': 'Capture Studio',
 };
+
+const isTabHost = new URLSearchParams(window.location.search).get('tabHost') === '1';
 
 const props = defineProps<{
   tabId:     string;
   isVisible: boolean;
 }>();
 
-const { isDark, toggleTheme, currentScheme, availableThemes } = useTheme();
+const { isDark, toggleTheme } = useTheme();
 
-const canToggleMode = computed(() => {
-  const schemeThemes = availableThemes.filter(t => t.scheme === currentScheme.value);
-  return schemeThemes.some(t => t.mode === 'light') && schemeThemes.some(t => t.mode === 'dark');
-});
 const { updateTab, getTab, createTab, promoteTab } = useBrowserTabs();
 const { findByUrl, addBookmark } = useBookmarks();
 const { showOverlay } = useStartupProgress();
 
+function onFilesNavigationResult(result:FilesNavigationResult):void {
+  const reply = result.opened
+    ? { opened: true, tabId: props.tabId, path: result.path, how: result.kind === 'folder' ? 'file-manager-folder' : 'file-manager-viewer' }
+    : { error: result.error || 'The File Manager could not select the requested item.' };
+  ipcRenderer.send(`agent-command-result:${ result.requestId }` as any, reply);
+}
+
 const tabMode = computed<BrowserTabMode>(() => getTab(props.tabId)?.mode || 'welcome');
 const tabContent = computed(() => getTab(props.tabId)?.content || '');
 const agentChat = computed(() => getTab(props.tabId)?.agentChat);
+const initialAgentId = computed(() => getTab(props.tabId)?.initialAgentId || '');
 
 function navigateToAgentParent(): void {
   const parentThreadId = agentChat.value?.parentThreadId;
@@ -881,7 +902,7 @@ let boundsFrame: number | null = null;
 let lastSentBounds = '';
 
 function sendBounds() {
-  if (boundsFrame !== null) return;
+  if (isBrowserTabTransferPending(props.tabId) || boundsFrame !== null) return;
   boundsFrame = requestAnimationFrame(() => {
     boundsFrame = null;
     sendBoundsNow();
@@ -889,6 +910,7 @@ function sendBounds() {
 }
 
 function sendBoundsNow() {
+  if (isBrowserTabTransferPending(props.tabId)) return;
   const el = viewContainerRef.value;
   if (!el) return;
   const rect = el.getBoundingClientRect();
@@ -1122,6 +1144,25 @@ function onStateUpdate(_event: unknown, state: { tabId: string; url: string; tit
 // ResizeObserver for bounds tracking
 let resizeObserver: ResizeObserver | null = null;
 
+function stopBoundsObservation(): void {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  if (boundsFrame !== null) {
+    cancelAnimationFrame(boundsFrame);
+    boundsFrame = null;
+  }
+}
+
+function onTransferRelease(event: Event): void {
+  if ((event as CustomEvent<{ tabId: string }>).detail?.tabId === props.tabId) stopBoundsObservation();
+}
+
+function onTransferActivated(event: Event): void {
+  if ((event as CustomEvent<{ tabId: string }>).detail?.tabId !== props.tabId) return;
+  lastSentBounds = '';
+  nextTick(() => sendBounds());
+}
+
 // ── Visibility management ──
 // SINGLE SOURCE OF TRUTH on the renderer side. This component is rendered
 // with v-show (never removed from DOM), so visibility of the underlying
@@ -1178,6 +1219,8 @@ onMounted(() => {
   ipcRenderer.on('browser-context-menu:ai-action' as any, onContextMenuAIAction);
   ipcRenderer.on('side-panel:state-changed' as any, onSidePanelStateChanged);
   window.addEventListener('sulla:mode-rail-select', onModeRailSelect);
+  window.addEventListener('sulla:browser-tab-transfer-release', onTransferRelease as EventListener);
+  window.addEventListener('sulla:browser-tab-transfer-activated', onTransferActivated as EventListener);
   window.addEventListener('sulla:tab-navigate', onExternalNavigate);
   window.addEventListener('sulla:open-secure-vault', onOpenSecureVault);
   window.addEventListener('sulla:vault-integration-saved', onVaultIntegrationSaved);
@@ -1201,6 +1244,8 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('sulla:mode-rail-select', onModeRailSelect);
+  window.removeEventListener('sulla:browser-tab-transfer-release', onTransferRelease as EventListener);
+  window.removeEventListener('sulla:browser-tab-transfer-activated', onTransferActivated as EventListener);
   window.removeEventListener('sulla:tab-navigate', onExternalNavigate);
   window.removeEventListener('sulla:open-secure-vault', onOpenSecureVault);
   window.removeEventListener('sulla:vault-integration-saved', onVaultIntegrationSaved);
@@ -1210,14 +1255,7 @@ onUnmounted(() => {
   ipcRenderer.removeListener('browser-context-menu:ai-action' as any, onContextMenuAIAction);
   ipcRenderer.removeListener('side-panel:state-changed' as any, onSidePanelStateChanged);
 
-  if (resizeObserver) {
-    resizeObserver.disconnect();
-    resizeObserver = null;
-  }
-  if (boundsFrame !== null) {
-    cancelAnimationFrame(boundsFrame);
-    boundsFrame = null;
-  }
+  stopBoundsObservation();
 
   if (viewCreated.value) {
     ipcRenderer.invoke('browser-tab-view:destroy', props.tabId);

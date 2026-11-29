@@ -6,6 +6,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { config } from './config.js';
+import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
 
 function unwrap(value: any): any {
   let current = value;
@@ -25,9 +26,9 @@ function unwrap(value: any): any {
 export class ScopedToolClient {
   constructor(private readonly token: string) {}
 
-  async call(tool: string, input: Record<string, unknown>, category = 'meta'): Promise<any> {
+  async call(tool: string, input: Record<string, unknown>, category?: string): Promise<any> {
     const slash = tool.indexOf('/');
-    const resolvedCategory = slash > 0 ? tool.slice(0, slash) : category;
+    const resolvedCategory = slash > 0 ? tool.slice(0, slash) : category ?? META_TOOL_CATEGORIES[tool] ?? 'meta';
     const resolvedTool = slash > 0 ? tool.slice(slash + 1) : tool;
     const response = await fetch(`${ config.managerUrl }/internal/tools/${ encodeURIComponent(resolvedCategory) }/${ encodeURIComponent(resolvedTool) }`, {
       method: 'POST',
@@ -37,8 +38,13 @@ export class ScopedToolClient {
       },
       body: JSON.stringify(input),
     });
-    const json = await response.json().catch(() => ({ error: `non-JSON response (${ response.status })` }));
-    if (!response.ok) throw new Error(json.error ?? `Tool ${ tool } failed with HTTP ${ response.status }`);
+    const json = await response.json().catch(() => response.ok ? { error: `non-JSON response (${ response.status })` } : null);
+    if (!response.ok) {
+      const error = json?.error;
+      if (typeof error === 'string') throw new Error(error);
+      if (typeof error?.message === 'string') throw new Error(error.message);
+      throw new Error(`Tool ${ tool } failed with HTTP ${ response.status }`);
+    }
     return unwrap(json);
   }
 }

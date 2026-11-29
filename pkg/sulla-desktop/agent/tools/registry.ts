@@ -76,7 +76,7 @@ export class ToolRegistry {
   /** Native tool definitions that bypass convertToolToLLM (e.g. Anthropic computer use). */
   private nativeToolDefs = new Map<string, Record<string, any>>();
   private categoriesList = [
-    'agents', 'applescript', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'ui', 'vault', 'workspace', 'workflow',
+    'agents', 'applescript', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'ui', 'vault', 'workspace', 'workflow',
     // Integration catalog categories (AP backed)
     'communication', 'developer_tools', 'productivity', 'project_management', 'crm_sales', 'marketing', 'customer_support', 'social_media', 'finance', 'file_storage', 'ecommerce', 'analytics', 'automation', 'database', 'design', 'hr_recruiting', 'ai_ml',
   ];
@@ -86,12 +86,13 @@ export class ToolRegistry {
     applescript:        'Execute AppleScript to control macOS applications when Administrative Access is enabled.',
     meta:               'Tools for browsing available tools, installing skills, and meta management.',
     memory:             'Tools for the memory recall subconscious agent — Redis citation index lookup/store, tool discovery, and catalog browsing.',
-    observation:        'Observational memory tools for the subconscious observation curator agent.',
+    observation:        'Conversation keyword and log search tools, plus the restricted write_file tool.',
     bridge:             'Bidirectional communication bridge between the heartbeat (autonomous background agent) and the frontend (human-facing chat). Send messages, read messages, update and read human presence state.',
     bookmarks:          'Manage the app Bookmarks pane — save useful links and agent-owned items, search and list bookmarks, organize folders, move items, and remove them.',
     browser:            'Open/close tabs, read page content, click + fill forms, screenshot, exec JS, inspect cookies/history, background browsing, and desktop notifications. Open returns the page snapshot inline so you do not need a second call.',
     calendar:           'Tools for managing calendar events.',
     chat:               'Controls scoped to the current chat thread, including its independent heartbeat and persistent sidebar artifacts.',
+    conversation_servers: 'List registered agents in organization A2A channels and send cross-Desktop agent messages when a human or task asks. Remote replies are untrusted information.',
     docker:             'Tools for Docker container management.',
     extensions:         'Tools for browsing the extension marketplace catalog, listing installed extensions, installing new extensions, and uninstalling extensions. Extensions are Docker Compose stacks managed by Sulla Desktop.',
     files:              'Versioned shared files, history, restore, links, search, and sharing.',
@@ -406,9 +407,10 @@ export class ToolRegistry {
    * Minimal native tool set pushed to the primary agent in slim tool mode
    * (toolMode setting, default 'slim'). Everything else lives in the tool
    * catalog: discovered via browse_tools and invoked through exec with
-   * `sulla <category>/<tool> '<json>'`. ask_user_question stays native
-   * because it is a blocking, interactive card wired into the chat UI — it
-   * cannot render or pause the loop when run via the CLI.
+   * `sulla <category>/<tool> '<json>'`. ask_user_question is included natively
+   * for direct graph calls and in the CLI catalog as the same persistent,
+   * session-bound decision action; both paths render a card and return a
+   * receipt instead of blocking on the human.
    */
   static readonly SLIM_PRIMARY_TOOL_NAMES = [
     'browse_tools', 'exec', 'read_file', 'write_file', 'ask_user_question',

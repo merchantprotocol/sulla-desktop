@@ -61,14 +61,41 @@ type vsockAddr string
 func (a vsockAddr) Network() string { return "vsock" }
 func (a vsockAddr) String() string  { return string(a) }
 
-type vsockConn struct{ *os.File }
+type vsockConn struct {
+	*os.File
+	closeOnce sync.Once
+}
+
+func (c *vsockConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		// A blocking os.File.Close cannot wake its own in-flight socket syscall.
+		// Control pins this descriptor until shutdown, avoiding fd-reuse races.
+		if raw, e := c.File.SyscallConn(); e == nil {
+			_ = raw.Control(func(fd uintptr) { _ = syscall.Shutdown(int(fd), syscall.SHUT_RDWR) })
+		}
+		err = c.File.Close()
+	})
+	return err
+}
 
 func (c *vsockConn) LocalAddr() net.Addr                { return vsockAddr("local") }
 func (c *vsockConn) RemoteAddr() net.Addr               { return vsockAddr("peer") }
 func (c *vsockConn) SetDeadline(t time.Time) error      { return c.File.SetDeadline(t) }
 func (c *vsockConn) SetReadDeadline(t time.Time) error  { return c.File.SetReadDeadline(t) }
 func (c *vsockConn) SetWriteDeadline(t time.Time) error { return c.File.SetWriteDeadline(t) }
-func (c *vsockConn) CloseWrite() error                  { return syscall.Shutdown(int(c.Fd()), syscall.SHUT_WR) }
+func (c *vsockConn) CloseWrite() error {
+	raw, err := c.File.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var shutdownErr error
+	err = raw.Control(func(fd uintptr) { shutdownErr = syscall.Shutdown(int(fd), syscall.SHUT_WR) })
+	if err != nil {
+		return err
+	}
+	return shutdownErr
+}
 
 type vsockRawListener struct {
 	fd   int
@@ -83,7 +110,7 @@ func (l *vsockRawListener) Accept() (net.Conn, error) {
 	if errno != 0 {
 		return nil, errno
 	}
-	return &vsockConn{os.NewFile(fd, "vsock-peer")}, nil
+	return &vsockConn{File: os.NewFile(fd, "vsock-peer")}, nil
 }
 func (l *vsockRawListener) Close() error   { return syscall.Close(l.fd) }
 func (l *vsockRawListener) Addr() net.Addr { return vsockAddr(fmt.Sprintf("any:%d", l.port)) }
@@ -135,6 +162,8 @@ func main() {
 	configureUser(a.log)
 	configureNetwork(a.log)
 	configureHostLoopback(a.log)
+	flowAvailable := a.startFlowServer()
+	flowSupported.Store(flowAvailable)
 	go a.controlServer()
 	go a.dockerProxy()
 	go a.execServer()
@@ -551,7 +580,7 @@ func (a *agent) controlServer() {
 func (a *agent) control(c net.Conn) {
 	defer c.Close()
 	a.log.Printf("control connection accepted")
-	_ = writeFrame(c, map[string]any{"type": "hello", "protocol": 1, "agentVersion": version, "bootUptimeMs": uptime()})
+	_ = writeFrame(c, map[string]any{"type": "hello", "protocol": 1, "agentVersion": version, "bootUptimeMs": uptime(), "flowControl": flowSupported.Load()})
 	for _, e := range a.state.replay() {
 		_ = writeFrame(c, e)
 	}
@@ -570,9 +599,10 @@ func (a *agent) control(c net.Conn) {
 	r := bufio.NewReaderSize(c, maxMessage)
 	for {
 		var req struct {
-			ID     int64  `json:"id"`
-			Method string `json:"method"`
-			UnixMS int64  `json:"unixMs"`
+			ID          int64  `json:"id"`
+			Method      string `json:"method"`
+			UnixMS      int64  `json:"unixMs"`
+			FlowControl bool   `json:"flowControl"`
 		}
 		if readFrame(r, &req) != nil {
 			return
@@ -581,6 +611,8 @@ func (a *agent) control(c net.Conn) {
 		case "status":
 			_ = writeFrame(c, map[string]any{"id": req.ID, "result": a.status()})
 		case "set-time":
+			hostFlowEnabled.Store(req.FlowControl)
+			hostFlowKnown.Do(func() { close(hostFlowReady) })
 			// Host is the authoritative time source; report drift on every
 			// boot/resume/periodic sample and avoid needless wall-clock steps.
 			if req.UnixMS <= 0 {
@@ -669,27 +701,16 @@ func proxyDocker(host net.Conn) {
 		return
 	}
 	defer guest.Close()
-	done := make(chan struct{}, 2)
-	copyHalf := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		done <- struct{}{}
-	}
-	go copyHalf(guest, host)
-	go copyHalf(host, guest)
-	<-done
-	<-done
+	splice(host, guest)
 }
 
 // stopUnit sends SIGTERM to a supervised unit and waits for it to exit.
-func (a *agent) stopUnit(name string, timeout time.Duration) {
+func (a *agent) stopUnit(name string, timeout time.Duration) bool {
 	a.unitsMu.Lock()
 	cmd := a.units[name]
 	a.unitsMu.Unlock()
 	if cmd == nil || cmd.Process == nil {
-		return
+		return true
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	deadline := time.Now().Add(timeout)
@@ -698,14 +719,19 @@ func (a *agent) stopUnit(name string, timeout time.Duration) {
 		_, running := a.units[name]
 		a.unitsMu.Unlock()
 		if !running {
-			return
+			return true
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	a.log.Printf("%s did not stop within %s", name, timeout)
+	return false
 }
 
 func (a *agent) shutdown() {
+	started := time.Now()
+	logStep := func(step string, stepStarted time.Time, result string) {
+		a.emit("shutdown-step", "", fmt.Sprintf("step=%s elapsed_ms=%d result=%s total_elapsed_ms=%d", step, time.Since(stepStarted).Milliseconds(), result, time.Since(started).Milliseconds()), "")
+	}
 	a.unitsMu.Lock()
 	if a.shutting {
 		a.unitsMu.Unlock()
@@ -717,13 +743,46 @@ func (a *agent) shutdown() {
 	// dockerd stops containers before it exits, and those may be databases on
 	// the data disk; containerd must outlive it. Cancelling the context
 	// SIGKILLs whatever is still running, so it comes last.
-	a.stopUnit("dockerd", 45*time.Second)
-	a.stopUnit("containerd", 10*time.Second)
+	step := time.Now()
+	if a.stopUnit("dockerd", 45*time.Second) {
+		logStep("dockerd-stop", step, "stopped")
+	} else {
+		logStep("dockerd-stop", step, "timeout")
+	}
+	step = time.Now()
+	if a.stopUnit("containerd", 10*time.Second) {
+		logStep("containerd-stop", step, "stopped")
+	} else {
+		logStep("containerd-stop", step, "timeout")
+	}
 	a.cancel()
+	step = time.Now()
 	syscall.Sync()
-	unmountDataDisk()
+	logStep("sync", step, "complete")
+	step = time.Now()
+	diskClean := true
+	if err := unmountDataDisk(); err != nil {
+		diskClean = false
+		logStep("data-disk-unmount", step, "failed")
+		a.log.Printf("shutdown data disk could not be made read-only: %v", err)
+	} else {
+		logStep("data-disk-unmount", step, "clean")
+	}
+	if !diskClean {
+		// Still power off: the data was synced above, and ext4 replays its
+		// journal safely at the next boot. Waiting for the host's force-stop
+		// would only stretch every quit to the full timeout.
+		a.emit("shutdown-incomplete", "", "data disk neither unmounted nor remounted read-only; powering off after sync", "")
+	}
 	if os.Getpid() == 1 {
-		_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+		step = time.Now()
+		err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
+		if err != nil {
+			logStep("poweroff", step, "failed")
+			a.log.Printf("shutdown poweroff failed: %v", err)
+		} else {
+			logStep("poweroff", step, "requested")
+		}
 	}
 }
 

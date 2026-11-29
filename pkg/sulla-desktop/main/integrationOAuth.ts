@@ -27,6 +27,7 @@ import { getOAuthService } from '@pkg/agent/services/OAuthService';
 import { integrations } from '@pkg/agent/integrations/catalog';
 import { flushPendingCredentials, pendingIntegrationIds, queuePendingCredential } from '@pkg/main/firstRun/pendingCredentials';
 import { firstRunTrace } from '@pkg/main/firstRun/firstRunTrace';
+import { FirstRunAiConnectionStatusCache } from '@pkg/main/FirstRunAiConnectionStatusCache';
 import { classifyIntegrationSaveFailure, integrationSaveFailureMessage } from '@pkg/main/integrationSaveFailure';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import Logging from '@pkg/utils/logging';
@@ -34,6 +35,7 @@ import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 import { OPENAI_COMPATIBLE_PROVIDERS, providerBaseUrl, type OpenAICompatibleProviderId } from '@pkg/agent/languagemodels/openAICompatibleProviders';
 import * as window from '@pkg/window';
 import { isAgentWebContents } from '@pkg/window/agentWindows';
+import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 
 const console = Logging.background;
 
@@ -281,7 +283,15 @@ async function verifyApiKey(providerId: ApiKeyProviderId, apiKey: string, values
       const modelsResponse = await fetch(provider.modelsUrl(values), { headers: provider.headers(apiKey, values), signal: AbortSignal.timeout(15_000) });
       if (modelsResponse.ok) models = verifiedChatModels(provider, await modelsResponse.json());
     }
-    if (!models.length && provider.staticModels) models = [...provider.staticModels];
+    if (providerId !== 'custom') {
+      const { sharedModelCatalog } = await import('@pkg/agent/languagemodels/sharedModelCatalog');
+      const catalog = await sharedModelCatalog.listModels(providerId);
+      if (!catalog.length) return { error: 'Validated Cloud model catalog unavailable. Your key has not been changed.', errorClass: 'catalog-unavailable' };
+      // Provider discovery is only a private credential/availability overlay.
+      // It cannot add model identities to the shared listing.
+      const accessible = new Set(models);
+      models = catalog.filter(model => accessible.has(model.id) || model.aliases?.some(alias => accessible.has(alias))).map(model => model.id);
+    }
     if (!models.length) return {
       error: `${ provider.name } accepted the key but returned no supported chat models.`,
       errorClass: 'no-chat-model',
@@ -313,7 +323,7 @@ async function verifyApiKey(providerId: ApiKeyProviderId, apiKey: string, values
 }
 
 function assertFirstRunOrMainSender(event: Electron.IpcMainInvokeEvent): void {
-  const sender = BrowserWindow.fromWebContents(event.sender);
+  const sender = agentWindowFromSender(event.sender);
   if (sender !== window.getWindow('first-run') && !isAgentWebContents(event.sender)) {
     throw new Error('AI connection is only available from a trusted Sulla window');
   }
@@ -349,6 +359,7 @@ export function initIntegrationOAuthEvents(): void {
       if (!response.ok) return { success: false, error: 'Sign-in failed.', reason: 'provider-error' };
       const tokens = await response.json() as Record<string, string>;
       await queuePendingCredential({ integrationId: payload.integrationId, accountId: payload.accountId || 'oauth', values: tokens, activate: true });
+      aiConnectionStatusCache.invalidate();
       return { success: true };
     }
     try {
@@ -379,7 +390,7 @@ export function initIntegrationOAuthEvents(): void {
           const body = response.ok ? await response.json() as { data?: { id?: string }[] } : null;
           const model = body?.data?.find(item => typeof item.id === 'string' && item.id)?.id;
           if (!model) throw new Error('Grok signed in, but the account could not access any models');
-          values.model = model;
+          // Authentication probe does not authorize a model selection.
         }
         await queuePendingCredential({
           integrationId: payload.integrationId, accountId: payload.accountId || 'oauth', values, activate: true,
@@ -393,6 +404,7 @@ export function initIntegrationOAuthEvents(): void {
       console.log(`${ LOG_PREFIX } OAuth flow completed for ${ payload.integrationId }`);
 
       firstRunTrace('oauth', 'flow completed', { integrationId: payload.integrationId, success: true, custody: payload.firstRun ? 'pending' : 'persisted' });
+      aiConnectionStatusCache.invalidate();
       return { success: true };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -470,7 +482,7 @@ export function initIntegrationOAuthEvents(): void {
       }
       const verification = await verifyApiKey(integrationId as ApiKeyProviderId, apiKey, values);
       if (verification.error) return { success: false, error: verification.error };
-      if (!values.model && verification.models?.[0]) values.model = verification.models[0];
+      // No implicit first-model selection. Preserve an explicit pin or leave unselected.
     }
 
     try {
@@ -491,6 +503,7 @@ export function initIntegrationOAuthEvents(): void {
         const accounts = await service.getAccounts(integrationId);
         if (accounts.length <= 1) await service.setActiveAccount(integrationId, accountId);
       }
+      aiConnectionStatusCache.invalidate();
       return { success: true };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -520,13 +533,13 @@ export function initIntegrationOAuthEvents(): void {
       return { success: false, error: verification.error || `${ provider.name } accepted the key but returned no supported chat models.` };
     }
     const models = verification.models;
-    const model = models[0];
+    const probeModel = models[0];
 
     // First run currently offers these three providers. Keep its one-token
     // capability probe while sharing the same model-list verification table.
     if (providerId === 'anthropic' || providerId === 'openai' || providerId === 'grok') {
       try {
-        const probe = probeRequest(providerId, model);
+        const probe = probeRequest(providerId, probeModel);
         const probeResponse = await fetch(probe.url, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...provider.headers(apiKey, values) },
@@ -549,17 +562,17 @@ export function initIntegrationOAuthEvents(): void {
     await queuePendingCredential({
       integrationId: providerId,
       accountId: 'default',
-      values: { api_key: apiKey, model, ...(workspaceId ? { workspace_id: workspaceId } : {}) },
+      values: { api_key: apiKey, ...(workspaceId ? { workspace_id: workspaceId } : {}) },
       activate: true,
     });
     const { getModelProviderService } = await import('@pkg/agent/services/ModelProviderService');
     await getModelProviderService().reconcilePrimaryProvider(false, providerId);
-    firstRunTrace('api-key', 'verification succeeded', { provider: providerId, model });
+    firstRunTrace('api-key', 'verification succeeded', { provider: providerId });
+    aiConnectionStatusCache.invalidate();
     return { success: true, models };
   });
 
-  ipcMainProxy.handle('first-run-ai:connection-status' as any, async(event: Electron.IpcMainInvokeEvent): Promise<{ pending: string[]; connected: boolean; loading: boolean }> => {
-    assertFirstRunOrMainSender(event);
+  const aiConnectionStatusCache = new FirstRunAiConnectionStatusCache(async() => {
     const aiProviderIds = new Set([
       'claude-code', 'codex',
       ...Object.values(integrations).filter(integration => integration.category === 'AI Infrastructure').map(integration => integration.id),
@@ -574,5 +587,12 @@ export function initIntegrationOAuthEvents(): void {
     } catch {
       return { pending, connected: pending.length > 0, loading: true };
     }
+  });
+  // Integration account mutations arrive on this existing renderer→main event.
+  ipcMainProxy.on('integration-value-changed' as any, () => aiConnectionStatusCache.invalidate());
+
+  ipcMainProxy.handle('first-run-ai:connection-status' as any, async(event: Electron.IpcMainInvokeEvent) => {
+    assertFirstRunOrMainSender(event);
+    return aiConnectionStatusCache.get();
   });
 }

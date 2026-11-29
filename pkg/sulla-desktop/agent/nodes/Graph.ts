@@ -94,16 +94,29 @@ export interface BaseThreadState {
   metadata: {
     action:                'direct_answer' | 'ask_clarification' | 'use_tools' | 'create_plan' | 'run_again';
     threadId:              string;
+    // Correlation id of the current graph run; set by BackendGraphWebSocketService and spawn_agent.
+    runId?:                string;
     wsChannel:             string;
     /**
      * Stable agent identity set when the graph is created. Unlike wsChannel,
      * this is not rewritten when a turn arrives through another transport.
      */
     agentId?:              string;
+    /** Runtime-reported models that returned output in this conversation. */
+    inheritedResumeModel?: import('../languagemodels/modelRouter').ModelCandidate;
+    workflowResponseModels?: import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue[];
+    /** Set by the canonical delegated launch path after the scope is validated. */
+    productOwnerWorkflowStep?: import('../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
     /** Conversation logger ID — set by workflow agent handler or graph creator */
     conversationId?:       string;
+    /** Whether this agent may see other agents and team-operation instructions. */
+    agentAwareness?:       boolean;
     /** Parent conversation ID (e.g. the workflow execution that spawned this graph) */
     parentConversationId?: string;
+
+    /** Attribution from a claimed answer dispatch or an awaited live approval. */
+    reportingDecisionFollowUp?: { id: string; threadId: string };
+    reportingSteerRevision?: number;
 
     reasoning?: string;
 
@@ -121,6 +134,11 @@ export interface BaseThreadState {
 
     /** Parent's ws channel, so a sub-agent can message the parent back via <channel:...>. */
     workflowParentChannel?: string;
+
+    /** Active remote-support capability; populated only for support-session turns. */
+    supportSessionId?: string;
+    supportContext?:    string;
+    allowedToolNames?:  string[];
 
     options: {
       abort?: AbortService;
@@ -189,6 +207,8 @@ export interface BaseThreadState {
 export interface AgentGraphState extends BaseThreadState {
   metadata: BaseThreadState['metadata'] & {
     agent?: {
+      /** From the resolved definition, never from its editable config. */
+      definitionBuiltin?: boolean;
       // Config (loaded at graph creation from config.yaml)
       name?:         string;
       description?:  string;
@@ -201,6 +221,7 @@ export interface AgentGraphState extends BaseThreadState {
       excludeSoul?:  boolean;         // if true, skip the global soul prompt from settings
       model?:        string;          // per-agent model override: explicit model ID or tier name ('fast'|'balanced'|'powerful')
       provider?:     string;          // per-agent provider override (defaults to primary provider when only model is set)
+      effort?:                   string;          // explicit per-job Codex reasoning effort
       runLocation?:  'vm' | 'container';
 
       // Execution outcomes (set during runtime)
@@ -396,11 +417,16 @@ export class Graph<TState = BaseThreadState> {
     const convId = (state as any).metadata.conversationId;
     if (convId && !isReentry) {
       const convLogger = getConversationLogger();
-      const agentName = (state as any).metadata.agent?.name || (state as any).metadata.wsChannel || 'unknown';
-      const parentId = (state as any).metadata.parentConversationId;
+      const meta = (state as AgentGraphState).metadata as AgentGraphState['metadata'] & { delegatedJobId?: string; parentConversationId?: string };
+      const agentName = meta.agent?.name || meta.wsChannel || 'unknown';
+      const parentId = meta.parentConversationId;
       convLogger.logGraphStarted(convId, agentName, {
-        agentId: (state as any).metadata.wsChannel,
-        channel: (state as any).metadata.wsChannel,
+        agentId: meta.wsChannel,
+        channel: meta.wsChannel,
+        graphOrigin: {
+          delegated: Boolean(meta.isSubAgent || meta.delegatedJobId),
+          builtin: meta.agent?.definitionBuiltin,
+        },
         parentId,
       });
       // Log the initial user message if present

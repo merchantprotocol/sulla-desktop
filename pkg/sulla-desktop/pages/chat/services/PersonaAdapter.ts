@@ -21,25 +21,28 @@
 
 import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
+import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg/shared/HumanSend';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
+import { OptimisticSendFeedback } from './OptimisticSendFeedback';
 import { VoiceAgentRouting } from './VoiceAgentRouting';
 import { VoiceTranscriptTagger } from './VoiceTranscriptTagger';
 import { ChatInterface, type ChatMessage as BackendMessage } from '../../agent/ChatInterface';
-import { asArtifactId, asMessageId, newAttachmentId, newMessageId, type ArtifactId } from '../types/chat';
+import { asArtifactId, asMessageId, newAttachmentId, newMessageId, type ArtifactId, type MessageId } from '../types/chat';
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
+import { A2aCardMarkup } from '../messages/a2aCardMarkup';
 
-import type { ChatController } from '../controller/ChatController';
+import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
-  Artifact, ArtifactStatus, WorkflowPayload, WorkflowNode, WorkflowEdge, HtmlPayload,
+  Artifact, ArtifactStatus, WorkflowPayload, WorkflowNode, WorkflowEdge, WorkflowRuntimeState,
 } from '../models/Artifact';
 import { kindFromName, type Attachment } from '../models/Attachment';
 import type {
   Message, UserMessage, SullaMessage, StreamingMessage, ThinkingMessage,
   ToolMessage, ToolApprovalMessage, ToolQuestionMessage, ChannelMessage, SubAgentMessage, SubAgentExchangeMessage, CitationMessage, ErrorMessage, NoticeMessage, HtmlMessage, InterimMessage,
-  PatchMessage, PatchHunk, ProactiveMessage,
+  PatchMessage, PatchHunk, ProactiveMessage, InlineFileReferenceMessage,
 } from '../models/Message';
 import type { ChatArtifactChangedEvent, ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
 
@@ -49,12 +52,15 @@ export interface PersonaAdapterOptions {
   agentTabContractId?: string;
   agentTabThreadId?:   string;
   supportSessionId?:    string;
+  supportSendBlocked?:  boolean;
   supportToolNames?:    string[];
 }
 
 export class PersonaAdapter {
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
+  private readonly optimisticSendFeedback: OptimisticSendFeedback;
+  private supportOptions: PersonaAdapterOptions;
   private ci:           ChatInterface;
   private readonly tabId?: string;
   private stopWatchers: WatchStopHandle[] = [];
@@ -64,6 +70,7 @@ export class PersonaAdapter {
   // starvation: no paint means no callback, while Stop appears to fix it only
   // because the completion path flushes synchronously.
   private readonly messageSyncScheduler = new StreamUpdateScheduler(() => this.syncMessages());
+  private readonly pendingA2aStatuses = new Map<string, NonNullable<BackendMessage['a2aDeliveryStatus']>>();
 
   /**
    * Mirrors ChatInterface.hasMessages — true once the user has sent their
@@ -99,33 +106,52 @@ export class PersonaAdapter {
   private workflowArtifacts = new Map<string, ArtifactId>();
   /** workflowRunId → name used when the artifact was first opened (stable across updates). */
   private workflowNames = new Map<string, string>();
-  /** Backend id → artifactId for html messages we've surfaced as artifacts. */
-  private htmlArtifacts = new Map<string, ArtifactId>();
   /** Backend id → artifactId for <workflow-artifact> blocks in text responses. */
   private staticWorkflowArtifacts = new Map<string, ArtifactId>();
   /** IDs of DB-backed artifacts currently reconciled into the controller. */
   private persistentArtifacts = new Set<string>();
+  /** Optimistic user bubbles awaiting their backend echo, keyed by normalized text. */
+  private readonly optimisticUserMessages = new Map<string, MessageId[]>();
+  private lastSendHopKeydownAt?: number;
+  private lastSendHopControllerAt?: number;
+  private pendingSendHop?: { threadId: string; marks: Record<string, number>; origin: number; messageCount: number; route: HumanSendPath };
 
   constructor(
     private readonly controller: ChatController,
     opts: PersonaAdapterOptions = {},
+    chatInterface?: ChatInterface,
   ) {
     this.tabId = opts.tabId;
-    (this as any)._supportOptions = opts;
-    this.ci = new ChatInterface(opts.channelId ?? 'sulla-desktop', opts.tabId);
+    this.supportOptions = { ...opts };
+    this.optimisticSendFeedback = new OptimisticSendFeedback(this.controller);
+    this.ci = chatInterface ?? new ChatInterface(opts.channelId ?? 'sulla-desktop', opts.tabId);
     this.persistentArtifacts = new Set(
       this.controller.artifacts.value.list.filter(artifact => artifact.persistent).map(artifact => artifact.id),
     );
     this.controller.setBackendThreadId(this.ci.threadId.value ?? '');
     this.hasSentMessage = this.ci.hasMessages;
 
-    // Tell the controller to delegate send/stop/continue to us.
-    this.controller.setSendHandler((text, attachments, opts) => this.send(text, attachments, opts?.inputSource, opts?.voiceTurnId, opts?.useCaseIntent, opts?.agentId, opts?.voiceIdentity));
-    this.controller.setInjectHandler((text, attachments) => this.inject(text, attachments));
-    this.controller.setRunHandlers({
-      onStop:     () => this.ci.stop(),
-      onContinue: () => this.ci.continueRun(),
+    const onSendHopKeydown = (event: Event) => { this.lastSendHopKeydownAt = Number((event as CustomEvent).detail); };
+    const onSendHopController = (event: Event) => { this.lastSendHopControllerAt = Number((event as CustomEvent).detail); };
+    window.addEventListener('sulla:send-hop-keydown', onSendHopKeydown);
+    window.addEventListener('sulla:send-hop-controller', onSendHopController);
+    this.stopWatchers.push(() => {
+      window.removeEventListener('sulla:send-hop-keydown', onSendHopKeydown);
+      window.removeEventListener('sulla:send-hop-controller', onSendHopController);
     });
+
+    // Tell the controller to delegate send/stop/continue to us.
+    this.controller.setSendHandler((text, attachments, opts) => this.send(text, attachments, opts?.inputSource, opts?.voiceTurnId, opts?.useCaseIntent, opts?.agentId, opts?.voiceIdentity, opts));
+    this.controller.setInjectHandler((text, attachments, opts) => this.inject(text, attachments, opts));
+    this.controller.setRunHandlers({
+      onStop:     (sendIds) => this.ci.stop(sendIds),
+      onContinue: () => this.ci.continueRun(),
+      onCancelSends: (sendIds) => { void this.ci.cancelHumanSends(sendIds) },
+    });
+    this.stopWatchers.push(this.ci.onHumanSendReceipt(receipt => {
+      if (receipt.status !== 'accepted') this.removeOptimisticHumanMessage(receipt.sendId);
+      this.controller.acknowledgeHumanSend(receipt);
+    }));
     const onArtifactChanged = (_event: unknown, change: ChatArtifactChangedEvent) => {
       if (change?.threadId !== this.ci.threadId.value) return;
       this.applyPersistentArtifact(change.artifact, !!change.focus);
@@ -141,15 +167,17 @@ export class PersonaAdapter {
     this.stopWatchers.push(() => ipcRenderer.removeListener('database:available', onDatabaseAvailable));
 
     const unsubscribeArtifactClose = this.controller.on('artifactClosed', (event) => {
-      if (!this.persistentArtifacts.has(event.artifactId)) return;
+      const threadId = this.ci.threadId.value;
+      if (!threadId || !this.persistentArtifacts.has(event.artifactId)) return;
       ipcRenderer.invoke('chat-artifacts:close', {
-        threadId: this.ci.threadId.value,
+        threadId,
         idOrName: event.artifactId,
       }).catch(err => console.warn('[PersonaAdapter] artifact close failed:', err));
     });
     this.stopWatchers.push(unsubscribeArtifactClose);
     this.loadPersistentArtifacts(this.ci.threadId.value ?? '').catch(err =>
       console.warn('[PersonaAdapter] artifact load failed:', err));
+    this.watchOptimisticUserMessages();
 
     // Pull in any messages that were already restored from localStorage.
     this.syncMessages();
@@ -171,15 +199,27 @@ export class PersonaAdapter {
     // this fires at most twice per turn, and the run-state/UI should not
     // wait a frame behind it.
     this.stopWatchers.push(
-      watch(() => this.ci.graphRunning.value, (running) => {
+      watch(() => this.ci.graphRunning.value, (running, previous) => {
         this.syncRunState(running);
+        // Only transient streaming/thinking projections depend on run state.
+        for (const message of this.ci.messages.value) {
+          if (message.kind === 'streaming' || message.kind === 'thinking') this.lastRawSignature.delete(message.id);
+        }
         this.messageSyncScheduler.flush();
+        // graphRunning starts false in each renderer, so its immediate value
+        // cannot distinguish a stale card from a call still live in another
+        // renderer. Settle only on a real backend true→false transition.
+        if (previous === true && !running) {
+          this.controller.settleInterruptedToolSteps();
+          const threadId = this.ci.threadId.value;
+          if (threadId) window.dispatchEvent(new CustomEvent('sulla:chat-run-ended', { detail: { threadId } }));
+        }
         if (opts.tabId) {
           window.dispatchEvent(new CustomEvent('sulla:chat-running', {
             detail: { tabId: opts.tabId, running },
           }));
         }
-      }),
+      }, { immediate: true }),
     );
 
     // showContinueButton goes high on max_loops — mirror into paused(limit).
@@ -213,7 +253,11 @@ export class PersonaAdapter {
             resolutionError: undefined,
           });
         } else if (message.kind === 'tool_question' && message.questionId === record.id) {
-          this.controller.updateMessage<ToolQuestionMessage>(message.id, { status: record.status === 'answered' ? 'answered' : 'timed_out', resolutionError: undefined });
+          this.controller.updateMessage<ToolQuestionMessage>(message.id, {
+            status: record.status === 'answered' ? 'answered' : 'timed_out',
+            ...(record.answers?.length ? { answers: record.answers } : {}),
+            resolutionError: undefined,
+          });
         }
       }
     };
@@ -330,7 +374,7 @@ export class PersonaAdapter {
 
   // ─── Intents dispatched by the controller ──────────────────────────
   private supportSessionMetadata():Record<string, unknown> {
-    const options = (this as any)._supportOptions as PersonaAdapterOptions | undefined;
+    const options = this.supportOptions;
     return options?.supportSessionId ? {
       supportSessionId: options.supportSessionId,
       allowedToolNames: options.supportToolNames || [],
@@ -338,26 +382,50 @@ export class PersonaAdapter {
     } : {};
   }
 
-  async send(text: string, attachments: Attachment[], inputSource?: 'voice', voiceTurnId?: string, useCaseIntent?: UseCaseIntentMetadata, intentAgentId?: string, voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number }): Promise<void> {
-    const aiStatus = await ipcRenderer.invoke('first-run-ai:connection-status' as any)
+  setSupportSessionContext(supportSessionId?: string, supportToolNames: string[] = [], supportSendBlocked = false): void {
+    this.supportOptions = { ...this.supportOptions, supportSessionId, supportSendBlocked, supportToolNames: [...supportToolNames] };
+  }
+
+  async send(text: string, attachments: Attachment[], inputSource?: 'voice', voiceTurnId?: string, useCaseIntent?: UseCaseIntentMetadata, intentAgentId?: string, voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number }, sendOptions?: SendOptions): Promise<void> {
+    if (this.supportOptions.supportSendBlocked) {
+      if (sendOptions?.sendId) throw new Error('Remote support readiness has expired.');
+      return;
+    }
+    const humanSend: HumanSendDispatch = {
+      sendId: sendOptions?.sendId ?? newHumanSendId(),
+      ...(sendOptions?.coalescedSendIds?.length ? { coalescedSendIds: [...sendOptions.coalescedSendIds] } : {}),
+      route: sendOptions?.route ?? 'idle',
+      path: sendOptions?.path ?? 'sent_fresh',
+      enqueuedAtMs: sendOptions?.enqueuedAtMs ?? Date.now(),
+    };
+    // Optimistically render the user turn and thinking state before awaiting readiness IPC.
+    const adapterStart = performance.now();
+    const hopOrigin = this.lastSendHopKeydownAt ?? this.lastSendHopControllerAt ?? adapterStart;
+    const hopMarks: Record<string, number> = {
+      ...(this.lastSendHopKeydownAt ? { keydown: 0 } : {}),
+      ...(this.lastSendHopControllerAt ? { controllerSend: Math.max(0, this.lastSendHopControllerAt - hopOrigin) } : {}),
+      adapterStart: Math.max(0, adapterStart - hopOrigin),
+    };
+    this.lastSendHopKeydownAt = undefined;
+    this.lastSendHopControllerAt = undefined;
+    const sendStartedAt = Date.now();
+    const optimistic = this.optimisticSendFeedback.show(text, attachments, sendStartedAt, asMessageId(`user_${ humanSend.sendId }`));
+    const optimisticRunMessageId = optimistic.id;
+    const optimisticText = optimistic.text;
+    hopMarks.userBubblePushed = performance.now() - hopOrigin;
+    const pendingIds = this.optimisticUserMessages.get(optimisticText) ?? [];
+    pendingIds.push(optimisticRunMessageId);
+    this.optimisticUserMessages.set(optimisticText, pendingIds);
+    hopMarks.thinkingShown = performance.now() - hopOrigin;
+    const statusPromise = ipcRenderer.invoke('first-run-ai:connection-status' as any)
       .catch(() => ({ connected: false, loading: true }));
+    await new Promise<void>(resolve => requestAnimationFrame(() => { hopMarks.userBubblePainted = performance.now() - hopOrigin; resolve(); }));
+    const aiStatus = await statusPromise;
+    hopMarks.connectionStatusResolved = performance.now() - hopOrigin;
     if (!aiStatus.loading && !aiStatus.connected) {
-      const createdAt = Date.now();
-      this.controller.appendMessage({
-        id:        asMessageId(`no-ai-user-${ createdAt }`),
-        kind:      'user',
-        text:      text.trim() || '(attached)',
-        attachments: attachments.map(a => ({ id: a.id, name: a.name, size: a.size, kind: a.kind, fileRef: a.fileRef })),
-        createdAt,
-      });
-      this.controller.appendMessage({
-        id:        asMessageId(`no-ai-notice-${ createdAt }`),
-        kind:      'notice',
-        text:      'Connect an AI model to start chatting',
-        action:    { label: 'Connect', kind: 'connect' },
-        createdAt: createdAt + 1,
-      });
-      this.controller.persistThread();
+      this.showDisconnectedFeedback(optimisticRunMessageId, optimisticText, text, attachments);
+      this.writeSendHop(this.controller.thread.value.id, hopMarks, 'sent_fresh');
+      if (sendOptions?.sendId) throw new Error('No connected AI provider accepted the message.');
       return;
     }
     const taggedText = inputSource === 'voice' && voiceIdentity
@@ -385,7 +453,36 @@ export class PersonaAdapter {
       ...(this.supportSessionMetadata()),
       ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
     };
-    await this.ci.send(selection, resolved.length ? resolved : undefined);
+    try {
+      if (this.isQueuedSendCancelled(sendOptions)) {
+        this.controller.removeMessage(optimisticRunMessageId);
+        const remainingIds = this.optimisticUserMessages.get(optimisticText)?.filter(id => id !== optimisticRunMessageId) ?? [];
+        if (remainingIds.length) this.optimisticUserMessages.set(optimisticText, remainingIds);
+        else this.optimisticUserMessages.delete(optimisticText);
+        return;
+      }
+      hopMarks.ipcSendIssued = performance.now() - hopOrigin;
+      this.pendingSendHop = { threadId: this.controller.thread.value.id, marks: hopMarks, origin: hopOrigin, messageCount: this.ci.messages.value.length, route: 'sent_fresh' };
+      if (this.supportOptions.supportSendBlocked) throw new Error('Remote support readiness has expired.');
+      const sendPath = await this.ci.send(selection, resolved.length ? resolved : undefined, humanSend);
+      if (sendPath === 'queued') {
+        this.pendingSendHop = undefined;
+        this.removeOptimisticHumanMessage(humanSend.sendId);
+        if (sendOptions?.sendId) this.controller.markHumanSendQueued(sendOptions.sendId);
+        this.writeSendHop(this.controller.thread.value.id, hopMarks, 'queued');
+      } else if (this.pendingSendHop) {
+        this.pendingSendHop.route = sendPath ?? 'sent_fresh';
+      }
+    } catch (error) {
+      this.pendingSendHop = undefined;
+      this.controller.removeMessage(optimisticRunMessageId);
+      const queuedIds = this.optimisticUserMessages.get(optimisticText)?.filter(id => id !== optimisticRunMessageId) ?? [];
+      if (queuedIds.length) this.optimisticUserMessages.set(optimisticText, queuedIds);
+      else this.optimisticUserMessages.delete(optimisticText);
+      this.controller.transitionRun({ type: 'error', message: 'Message could not be delivered' });
+      this.writeSendHop(this.controller.thread.value.id, hopMarks, humanSend.path ?? 'sent_fresh');
+      throw error;
+    }
     this.controller.setBackendThreadId(this.ci.threadId.value ?? '');
     // The message is already sent; a failed artifact refresh must not turn
     // send() into a rejection.
@@ -393,8 +490,106 @@ export class PersonaAdapter {
       console.warn('[PersonaAdapter] artifact load failed:', err));
   }
 
+  private showDisconnectedFeedback(optimisticId: MessageId, optimisticText: string, text: string, attachments: Attachment[]): void {
+    this.controller.removeMessage(optimisticId);
+    const queuedIds = this.optimisticUserMessages.get(optimisticText)?.filter(id => id !== optimisticId) ?? [];
+    if (queuedIds.length) this.optimisticUserMessages.set(optimisticText, queuedIds);
+    else this.optimisticUserMessages.delete(optimisticText);
+    this.controller.transitionRun({ type: 'idle' });
+    const createdAt = Date.now();
+    this.controller.appendMessage({
+      id:        asMessageId(`no-ai-user-${ createdAt }`),
+      kind:      'user',
+      text:      text.trim() || '(attached)',
+      attachments: attachments.map(a => ({ id: a.id, name: a.name, size: a.size, kind: a.kind, fileRef: a.fileRef })),
+      createdAt,
+    });
+    this.controller.appendMessage({
+      id:        asMessageId(`no-ai-notice-${ createdAt }`),
+      kind:      'notice',
+      text:      'Connect an AI model to start chatting',
+      action:    { label: 'Connect', kind: 'connect' },
+      createdAt: createdAt + 1,
+    });
+    this.controller.persistThread();
+  }
+
   private agentTextForVoice(text: string, identity: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number }): string {
     return this.voiceTranscriptTagger.agentText(text, identity);
+  }
+
+  private removeOptimisticHumanMessage(sendId: string): void {
+    const messageId = asMessageId(`user_${ sendId }`);
+    this.controller.removeMessage(messageId);
+    for (const [text, ids] of this.optimisticUserMessages) {
+      const remaining = ids.filter(id => id !== messageId);
+      if (remaining.length) this.optimisticUserMessages.set(text, remaining);
+      else this.optimisticUserMessages.delete(text);
+    }
+  }
+
+  private writeSendHop(threadId: string, marks: Record<string, number>, route: HumanSendPath): void {
+    ipcRenderer.send('send-hop:log', {
+      threadId,
+      messageCount: this.controller.messages.value.length,
+      route,
+      marks,
+    });
+  }
+
+  private flushPendingSendHop(): void {
+    const pending = this.pendingSendHop;
+    if (!pending) return;
+    this.pendingSendHop = undefined;
+    this.writeSendHop(pending.threadId, pending.marks, pending.route);
+  }
+
+  private watchOptimisticUserMessages(): void {
+    this.stopWatchers.push(watch(() => this.ci.messagesRevision.value, () => {
+      if (!this.optimisticUserMessages.size && !this.pendingSendHop) return;
+      this.reconcileOptimisticUserMessages();
+      const pendingHop = this.pendingSendHop;
+      const messages = this.ci.messages.value;
+      if (pendingHop && this.hasNewAssistantText(messages, pendingHop.messageCount)) {
+        requestAnimationFrame(() => {
+          if (this.pendingSendHop !== pendingHop) return;
+          pendingHop.marks.firstTokenPainted = performance.now() - pendingHop.origin;
+          this.pendingSendHop = undefined;
+          this.writeSendHop(pendingHop.threadId, pendingHop.marks, pendingHop.route);
+        });
+      }
+    }));
+  }
+
+  private hasNewAssistantText(messages: BackendMessage[], messageCount: number): boolean {
+    const start = Math.max(messageCount, messages.length - 20);
+    for (let index = messages.length - 1; index >= start; index--) {
+      const message = messages[index];
+      if (message.role === 'assistant' && (message.kind === 'text' || message.kind === 'streaming') && message.content.length > 0) return true;
+    }
+    return false;
+  }
+
+  private reconcileOptimisticUserMessages(): void {
+    if (!this.optimisticUserMessages.size) return;
+    const tail = this.ci.messages.value.slice(-20);
+    const transcript = this.controller.thread.value.messages;
+    for (const message of tail) {
+      if (message.role !== 'user' || this.seen.has(message.id)) continue;
+      for (const [text, ids] of this.optimisticUserMessages) {
+        if (!ids.length || !(message.content === text || message.content.endsWith(text) || (text === '(attached)' && (!message.content || message.content === '(image attached)')))) continue;
+        const optimisticId = ids.shift()!;
+        const existing = transcript.findIndex(item => item.id === optimisticId);
+        const mapped = this.mapBackendMessage(message);
+        if (mapped && existing >= 0) {
+          this.controller.updateMessage(optimisticId, mapped as Partial<Message>, existing);
+          this.seen.add(message.id);
+        }
+        else if (existing >= 0) this.controller.removeMessage(optimisticId);
+        if (!ids.length) this.optimisticUserMessages.delete(text);
+        break;
+      }
+    }
   }
 
   /**
@@ -403,17 +598,56 @@ export class PersonaAdapter {
    * graph is still running) or sends normally (if it finished between
    * the user's click and this call).
    */
-  async inject(text: string, attachments: Attachment[]): Promise<void> {
+  async inject(text: string, attachments: Attachment[], sendOptions?: SendOptions): Promise<void> {
+    const humanSend: HumanSendDispatch = {
+      sendId: sendOptions?.sendId ?? newHumanSendId(),
+      ...(sendOptions?.coalescedSendIds?.length ? { coalescedSendIds: [...sendOptions.coalescedSendIds] } : {}),
+      route: sendOptions?.route ?? 'steer',
+      path: 'injected',
+      enqueuedAtMs: sendOptions?.enqueuedAtMs ?? Date.now(),
+    };
     const mapped = attachments
       .map(a => a.file ? fileToAttachmentInput(a.file) : a.fileRef?.mime.startsWith('image/') ? filesReferenceToAttachmentInput(a.fileRef) : null)
       .filter(Boolean) as Promise<{ mediaType: string; base64: string }>[];
 
     const resolved = await Promise.all(mapped);
-    const metadata = attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : undefined;
-    await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata);
+    if (this.isQueuedSendCancelled(sendOptions)) return;
+    const metadata = {
+      ...(sendOptions?.inputSource ? { inputSource: sendOptions.inputSource } : {}),
+      ...(sendOptions?.voiceTurnId ? { voiceTurnId: sendOptions.voiceTurnId } : {}),
+      ...(sendOptions?.voiceIdentity ? { voiceIdentity: sendOptions.voiceIdentity } : {}),
+      ...(attachments.some(a => a.fileRef) ? { fileReferences: attachments.filter(a => a.fileRef).map(a => ({ ...a.fileRef, name: a.name, attachmentId: a.id })) } : {}),
+    };
+    const optimisticId = asMessageId(`user_${ humanSend.sendId }`);
+    if (!this.controller.thread.value.messages.some(message => message.id === optimisticId)) {
+      this.controller.appendMessage({
+        id: optimisticId,
+        kind: 'user',
+        text: text.trim() || '(attached)',
+        attachments: attachments.map(attachment => ({ id: attachment.id, name: attachment.name, size: attachment.size, kind: attachment.kind, fileRef: attachment.fileRef })),
+        createdAt: humanSend.enqueuedAtMs,
+      } satisfies UserMessage);
+    }
+    const optimisticText = text.trim() || '(attached)';
+    const pendingIds = this.optimisticUserMessages.get(optimisticText) ?? [];
+    if (!pendingIds.includes(optimisticId)) pendingIds.push(optimisticId);
+    this.optimisticUserMessages.set(optimisticText, pendingIds);
+    const hopOrigin = this.lastSendHopKeydownAt ?? this.lastSendHopControllerAt ?? performance.now();
+    const started = performance.now();
+    this.lastSendHopKeydownAt = undefined;
+    this.lastSendHopControllerAt = undefined;
+    const marks = { adapterStart: Math.max(0, started - hopOrigin), userBubblePushed: Math.max(0, performance.now() - hopOrigin), ipcSendIssued: Math.max(0, performance.now() - hopOrigin) };
+    this.pendingSendHop = { threadId: this.controller.thread.value.id, marks, origin: hopOrigin, messageCount: this.ci.messages.value.length, route: 'injected' };
+    await this.ci.injectMessage(text, resolved.length ? resolved : undefined, metadata, humanSend);
   }
 
-  stop(): void { this.ci.stop() }
+  private isQueuedSendCancelled(options?: SendOptions): boolean {
+    if (!options?.queueId) return false;
+    const queued = this.controller.queue.value.find(message => String(message.id) === options.queueId);
+    return !queued || queued.cancelledByStop === true;
+  }
+
+  stop(): void { this.ci.stop(); this.flushPendingSendHop() }
   continueRun(): void { this.ci.continueRun() }
   newChat(): void {
     this.ci.newChat();
@@ -428,7 +662,6 @@ export class PersonaAdapter {
     this.lastRawSignature.clear();
     this.workflowArtifacts.clear();
     this.workflowNames.clear();
-    this.htmlArtifacts.clear();
     this.staticWorkflowArtifacts.clear();
   }
 
@@ -448,9 +681,9 @@ export class PersonaAdapter {
     this.lastRawSignature.clear();
     this.workflowArtifacts.clear();
     this.workflowNames.clear();
-    this.htmlArtifacts.clear();
     this.staticWorkflowArtifacts.clear();
     this.persistentArtifacts.clear();
+    this.seen.clear();
     this.ci.dispose();
   }
 
@@ -479,7 +712,6 @@ export class PersonaAdapter {
   /** Known outcome of each decision by id, so re-mapped cards keep their resolved state. */
   private readonly decisionStatus = new Map<string, import('@pkg/shared/decisions').DecisionRecord['status']>();
   private readonly decisionExpiry = new Map<string, number>();
-
   private settleKnownDecisions(): void {
     this.controller.removeDuplicateMessages();
     for (const message of this.controller.thread.value.messages) {
@@ -491,6 +723,14 @@ export class PersonaAdapter {
         if (decision !== 'pending') this.controller.updateMessage<ToolApprovalMessage>(message.id, { decision });
       }
     }
+  }
+
+  /** A saved message keeps its own time: a restart replay or a stale first-seen cache must not restamp it. */
+  private keepCreatedAt(backendId: string, existing: Message | undefined, mapped: Message): Message {
+    const saved = existing?.createdAt;
+    if (typeof saved !== 'number' || !Number.isFinite(saved) || saved === mapped.createdAt) return mapped;
+    this.firstSeenAt.set(backendId, saved);
+    return { ...mapped, createdAt: saved };
   }
 
   /** A re-mapped card starts "pending"; never let that reopen one already resolved. */
@@ -520,15 +760,33 @@ export class PersonaAdapter {
   }
 
   private syncMessages(): void {
+    this.reconcileOptimisticUserMessages();
     const backend = this.ci.messages.value;
+    const transcript = this.controller.thread.value.messages;
+    const indexById = new Map(transcript.map((message, index) => [message.id, index]));
+    const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
+    for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
+    for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
+      for (const id of map.keys()) if (!liveIds.has(id)) map.delete(id);
+    }
+    for (const id of this.seenRunning) if (!liveIds.has(id)) this.seenRunning.delete(id);
     for (const b of backend) {
       if (!b?.id) continue;
+      if (b.readinessCleared) {
+        if (this.controller.messages.value.some(message => message.id === b.id)) {
+          this.controller.removeMessage(asMessageId(b.id));
+          this.controller.persistThread();
+        }
+        this.seen.add(b.id);
+        continue;
+      }
 
       const rawSig = this.rawSignature(b);
       if (this.seen.has(b.id) && this.lastRawSignature.get(b.id) === rawSig) continue;
       this.lastRawSignature.set(b.id, rawSig);
 
       const mapped = this.mapBackendMessage(b);
+      if (mapped && mapped.kind !== 'sulla' && mapped.kind !== 'streaming' && b.modelStatus) mapped.by = { agent: this.controller.thread.value.agentId ?? undefined, model: b.modelStatus.model, modelStatus: b.modelStatus };
       // A null mapping means the message is represented elsewhere (e.g. in the
       // artifact sidebar) and should not produce a transcript entry.
       if (!mapped) {
@@ -538,14 +796,29 @@ export class PersonaAdapter {
       }
       // Also update when the message was restored from the local save: appending
       // it again would create a duplicate card that updates can never reach.
-      const existing = this.controller.thread.value.messages.find(m => m.id === mapped.id);
+      const existingIndex = indexById.get(mapped.id);
+      const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
-        this.controller.updateMessage(mapped.id, this.keepResolution(existing, mapped) as Partial<Message>);
+        this.controller.updateMessage(mapped.id, this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)) as Partial<Message>, existingIndex);
       } else {
         this.seen.add(b.id);
         this.controller.appendMessage(mapped);
+        indexById.set(mapped.id, this.controller.thread.value.messages.length - 1);
       }
+    }
+    this.applyPendingA2aStatuses();
+  }
+
+  private applyPendingA2aStatuses(): void {
+    if (!this.pendingA2aStatuses.size) return;
+    const markup = new A2aCardMarkup();
+    for (const message of this.controller.thread.value.messages) {
+      if (message.kind !== 'sulla' && message.kind !== 'streaming') continue;
+      if (!message.text.includes('⟦SULLA_A2A:')) continue;
+      let text = message.text;
+      for (const status of this.pendingA2aStatuses.values()) text = markup.updateStatus(text, status);
+      if (text !== message.text) this.controller.updateMessage(message.id, { text } as any);
     }
   }
 
@@ -578,7 +851,6 @@ export class PersonaAdapter {
             kind,
             text,
             createdAt,
-            model: this.controller.model.value.name,
           } satisfies SullaMessage);
         }
         appended = true;
@@ -597,8 +869,9 @@ export class PersonaAdapter {
    * Must cover every backend field MessageDispatcher mutates in place after
    * a message's first push (verified against MessageDispatcher.ts): content,
    * `_completed`, toolCard.status/output/error, subAgentActivity.*, and
-   * workflowNode.status/output/error/nodeIndex/totalNodes. graphRunning is
-   * included because thinking/streaming completion falls back to it.
+   * workflowNode.status/output/error/nodeIndex/totalNodes. replyStreamId is
+   * included because the completed reply projection also depends on it. Graph-running
+   * transitions invalidate only streaming/thinking messages explicitly.
    * Other kinds (patch, citation, tool_approval, tool_question, channel,
    * proactive, html, workflow_document) are pushed once and never mutated,
    * so kind|role|contentLen already makes their signature stable.
@@ -606,7 +879,6 @@ export class PersonaAdapter {
   private rawSignature(b: BackendMessage): string {
     const contentLen = typeof b.content === 'string' ? b.content.length : -1;
     const completed = (b as any)._completed === true ? 1 : 0;
-    const running = this.ci.graphRunning.value ? 1 : 0;
     const tool = b.toolCard
       ? `${ b.toolCard.status }|${ b.toolCard.output?.length ?? -1 }|${ b.toolCard.error ?? '' }`
       : '';
@@ -617,7 +889,17 @@ export class PersonaAdapter {
       ? `${ b.workflowNode.status }|${ b.workflowNode.output?.length ?? -1 }|${ b.workflowNode.error ?? '' }|${ b.workflowNode.nodeIndex }|${ b.workflowNode.totalNodes }`
       : '';
     const fileReferences = Array.isArray(b.fileReferences) ? b.fileReferences.map((item:any) => `${ item.fileId }:${ item.versionId }`).join(',') : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ running }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }`;
+    const remoteA2a = b.metadata?.remoteA2a;
+    const remoteA2aSignature = remoteA2a ? JSON.stringify([
+      remoteA2a.cloudMessageId, remoteA2a.body.length, remoteA2a.sender.registrationId,
+      remoteA2a.sender.ownerDisplayName, remoteA2a.sender.displayName,
+      remoteA2a.sender.deviceId, remoteA2a.sender.deviceLabel,
+    ]) : '';
+    const remoteA2aStop = b.metadata?.remoteA2aStop;
+    const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
+      remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
+    ]) : '';
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
   }
 
   private syncRunState(running: boolean): void {
@@ -638,6 +920,30 @@ export class PersonaAdapter {
   private mapBackendMessage(b: BackendMessage): Message | null {
     const id = asMessageId(b.id);
     const createdAt = this.stableCreatedAt(b.id);
+
+    if (b.metadata?.remoteA2a) {
+      const envelope = b.metadata.remoteA2a;
+      return {
+        id,
+        kind: 'channel',
+        createdAt,
+        agent: envelope.sender.displayName,
+        channel: envelope.channelId,
+        text: '',
+        metadata: b.metadata,
+      } satisfies ChannelMessage;
+    }
+
+    if (b.metadata?.remoteA2aStop) {
+      return { id, kind: 'notice', createdAt, text: '', metadata: b.metadata } satisfies NoticeMessage;
+    }
+
+    if (b.kind === 'a2a_delivery_status' && b.a2aDeliveryStatus) {
+      this.pendingA2aStatuses.set(b.a2aDeliveryStatus.messageId, b.a2aDeliveryStatus);
+      while (this.pendingA2aStatuses.size > 500) this.pendingA2aStatuses.delete(this.pendingA2aStatuses.keys().next().value!);
+      this.applyPendingA2aStatuses();
+      return null;
+    }
 
     // Workflow node events drive a workflow artifact in the sidebar — they
     // should NOT appear as transcript messages.
@@ -700,11 +1006,23 @@ export class PersonaAdapter {
         kind:      'thinking',
         createdAt,
         thoughts,
+        ...(b.reportingActivity ? { reportingActivity: b.reportingActivity } : {}),
+        ...(b.chatToolActivity ? { chatToolActivity: b.chatToolActivity } : {}),
         startedAt: createdAt,
         completed,
         ...(completedAt !== undefined ? { completedAt } : {}),
         summary:   completed ? firstLineOf(b.content ?? '') : undefined,
       } satisfies ThinkingMessage;
+    }
+
+    if (b.kind === 'inline_file_reference' && b.inlineFileReference) {
+      const reference = b.inlineFileReference;
+      if (!reference.file_id || !reference.collection_id || !reference.tool_call_id || !reference.thread_id) return null;
+      return {
+        id, kind: 'inline_file_reference', createdAt,
+        fileId: reference.file_id, collectionId: reference.collection_id,
+        toolCallId: reference.tool_call_id, threadId: reference.thread_id,
+      } satisfies InlineFileReferenceMessage;
     }
 
     // Workflow document — `workflow/display` tool published a routine for
@@ -773,6 +1091,8 @@ export class PersonaAdapter {
         createdAt,
         reason:     b.toolApproval.reason,
         command:    b.toolApproval.command,
+        title:      b.toolApproval.title,
+        expiresAt:  b.toolApproval.expiresAt,
         decision:   this.approvalDecision(b.toolApproval.approvalId),
         approvalId: b.toolApproval.approvalId,
         origin:     b.toolApproval.origin,
@@ -797,7 +1117,8 @@ export class PersonaAdapter {
     }
 
     // Tool card
-    if (b.kind === 'tool' && b.toolCard) {
+    if (b.kind === 'tool') {
+      if (!b.toolCard || !['running', 'success', 'failed'].includes(b.toolCard.status)) return null;
       const status: ToolMessage['status'] =
         b.toolCard.status === 'success'
           ? 'ok'
@@ -808,13 +1129,17 @@ export class PersonaAdapter {
         id,
         kind: 'tool',
         createdAt,
+        recordedToolName: b.toolCard.toolName, providerTool: b.toolCard.providerTool, toolPayloadRef: b.toolCard.toolPayloadRef,
         tool: b.toolCard.label || b.toolCard.toolName || 'Tool',
         desc: b.toolCard.summary || b.toolCard.description || '',
         status,
-        input:        b.toolCard.input,
+        input:        b.toolCard.inputIsFull || b.toolCard.args === undefined ? b.toolCard.input : JSON.stringify(b.toolCard.args, null, 2),
         output:       toolOutputDetail(b.toolCard.output, b.toolCard.result),
         error:        b.toolCard.error ?? undefined,
         outputFormat: b.toolCard.outputFormat,
+        // Keep the backend's safe timing contract on the durable transcript row.
+        // TODO(T3 step contract): type `meta` on the shared toolCard contract once T2 lands.
+        meta:         (b.toolCard as typeof b.toolCard & { meta?: ToolMessage['meta'] }).meta,
       } satisfies ToolMessage;
     }
 
@@ -840,6 +1165,10 @@ export class PersonaAdapter {
         agent:   b.channelMeta?.senderId || 'Agent',
         channel,
         text:    b.content ?? '',
+        senderLabel: b.channelMeta?.senderLabel,
+        senderThreadId: b.channelMeta?.fromThreadId,
+        senderJobId: b.channelMeta?.senderJobId,
+        agentReporting: b.agentReporting,
       } satisfies ChannelMessage;
     }
 
@@ -905,6 +1234,7 @@ export class PersonaAdapter {
         createdAt,
         headline: b.proactive.headline,
         body:     b.proactive.body,
+        agentReporting: b.agentReporting,
         ...(b.proactive.result ? { result: b.proactive.result } : {}),
       } satisfies ProactiveMessage;
     }
@@ -918,12 +1248,6 @@ export class PersonaAdapter {
     if (b.kind === 'streaming') {
       const completed = (b as any)._completed === true || !this.ci.graphRunning.value;
       if (completed) {
-        // Mirror MessageDispatcher's auto-detect: if the finalized reply
-        // is pure <html>...</html>, surface it as an artifact and suppress
-        // the inline markdown render. Without this the completed stream
-        // hits TurnSulla (marked + DOMPurify) and paints the full page
-        // into the transcript at the same time the html artifact appears
-        // in the sidebar — the user sees the same content twice.
         const raw = b.content ?? '';
 
         // <workflow-artifact id="slug" name="..."> or self-closing variant.
@@ -962,21 +1286,17 @@ export class PersonaAdapter {
           }
         }
 
-        const htmlMatch = /^\s*<html\b[^>]*>([\s\S]*)<\/html>\s*$/i.exec(raw);
-
-        if (htmlMatch) {
-          const html = htmlMatch[1].trim();
-          const artifactId = this.ensureHtmlArtifact(b.id, html, createdAt);
-
-          return { id, kind: 'html', createdAt, html, artifactId } satisfies HtmlMessage;
-        }
         const fileReferences = [...(Array.isArray(b.fileReferences) ? b.fileReferences : []), ...parseDurableFileReferences(raw)];
         return {
           id,
           kind:  'sulla',
           createdAt,
           text:  raw,
-          model: this.controller.model.value.name,
+          decisionFollowUpId: b.decisionFollowUpId,
+          agentReporting: b.agentReporting,
+          ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+          ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
+          fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
           fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
         } satisfies SullaMessage;
       }
@@ -986,14 +1306,15 @@ export class PersonaAdapter {
         createdAt,
         text:      b.content ?? '',
         startedAt: createdAt,
+        ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+        decisionFollowUpId: b.decisionFollowUpId,
+        agentReporting: b.agentReporting,
       } satisfies StreamingMessage;
     }
 
-    // HTML reply — also surface as an artifact so the user can expand it.
+    // Old backend history may contain an HTML body without its original wrapper.
     if (b.kind === 'html') {
-      const html = b.content ?? '';
-      const artifactId = this.ensureHtmlArtifact(b.id, html, createdAt);
-      return { id, kind: 'html', createdAt, html, artifactId } satisfies HtmlMessage;
+      return { id, kind: 'html', createdAt, html: b.content ?? '', agentReporting: b.agentReporting } satisfies HtmlMessage;
     }
 
     // Speak messages are audio-only — skip in transcript.
@@ -1016,7 +1337,11 @@ export class PersonaAdapter {
       kind:  'sulla',
       createdAt,
       text:  b.content ?? '',
-      model: this.controller.model.value.name,
+      decisionFollowUpId: b.decisionFollowUpId,
+      agentReporting: b.agentReporting,
+      ...(b.terminalRunError === true ? { terminalRunError: true } : {}),
+      ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
+      fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
       fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
     } satisfies SullaMessage;
   }
@@ -1025,10 +1350,11 @@ export class PersonaAdapter {
   private stableCreatedAt(backendId: string): number {
     const existing = this.firstSeenAt.get(backendId);
     if (existing !== undefined) return existing;
-    // Backend ids start with their creation time (`1794753730205_ws_thinking`).
-    // Use it so a replay after a restart keeps the real time, not the replay time.
+    // Backend ids start with their creation time (`1794753730205_ws_thinking`), and
+    // user turns are minted as `user_<Date.now()>_<random>`. Use it so a replay after a
+    // restart keeps the real time, not the replay time.
     const now = Date.now();
-    const minted = Number(/^(\d{13})_/.exec(backendId)?.[1]);
+    const minted = Number(/^(?:user_)?(\d{13})_/.exec(backendId)?.[1]);
     const at = minted > 1_500_000_000_000 && minted <= now + 60_000 ? minted : now;
     this.firstSeenAt.set(backendId, at);
     return at;
@@ -1247,24 +1573,6 @@ export class PersonaAdapter {
     return artifactId;
   }
 
-  // ─── HTML artifact driver ─────────────────────────────────────────
-  private ensureHtmlArtifact(backendId: string, html: string, createdAt: number): ArtifactId {
-    const existing = this.htmlArtifacts.get(backendId);
-    const name = `HTML Reply — ${ shortStamp(createdAt) }`;
-    const payload: HtmlPayload = { html };
-    if (existing) {
-      this.controller.updateArtifact(existing, { payload, status: 'done' });
-      return existing;
-    }
-    const artifactId = this.controller.openArtifact('html', {
-      name,
-      payload,
-      status: 'done',
-    });
-    this.htmlArtifacts.set(backendId, artifactId);
-    return artifactId;
-  }
-
   private async loadPersistentArtifacts(threadId: string): Promise<void> {
     if (!threadId) return;
     const records = await ipcRenderer.invoke('chat-artifacts:list', { threadId }) as ChatArtifactRecord[] | null;
@@ -1368,14 +1676,12 @@ function firstLineOf(s: string): string {
 }
 
 function toolOutputDetail(output: unknown, result: unknown): string | undefined {
-  if (typeof output === 'string' && output.length > 0) return output;
-  if (result === undefined || result === null) return undefined;
-  if (typeof result === 'string') return result;
-  try {
-    return JSON.stringify(result, null, 2);
-  } catch {
-    return String(result);
+  if (result !== undefined) {
+    if (typeof result === 'string') return result;
+    try { return JSON.stringify(result, null, 2) ?? String(result) }
+    catch { return String(result) }
   }
+  return typeof output === 'string' ? output : undefined;
 }
 
 async function fileToAttachmentInput(file: File): Promise<{ mediaType: string; base64: string }> {
@@ -1395,7 +1701,7 @@ async function filesReferenceToAttachmentInput(file:{ fileId:string; versionId:s
 
 function mapWorkflowNodeState(
   status: 'running' | 'completed' | 'failed' | 'waiting',
-): WorkflowNode['state'] {
+): WorkflowRuntimeState {
   switch (status) {
   case 'running': return 'active';
   case 'completed': return 'done';

@@ -15,6 +15,7 @@ import { browserToolManifests } from './browser/manifests';
 import { calendarToolManifests } from './calendar/manifests';
 import { captureToolManifests } from './capture/manifests';
 import { chatToolManifests } from './chat/manifests';
+import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
 import { dockerToolManifests } from './docker/manifests';
 import { episodicToolManifests } from './episodic/manifests';
@@ -55,6 +56,7 @@ export const allToolManifests: ToolManifest[] = [
   ...browserToolManifests,
   ...calendarToolManifests,
   ...chatToolManifests,
+  ...conversationServersToolManifests,
   ...captureToolManifests,
   ...desktopToolManifests,
   ...dockerToolManifests,

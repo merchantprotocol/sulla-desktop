@@ -2,9 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
-
+import { savedWorkerModelStatus } from '../../languagemodels/workerModelBindings';
+import { AgentModelStatusRegistry } from '../AgentModelStatusRegistry';
 import { AgentResultGrounding } from './AgentResultGrounding';
-import { findProblem } from '../../../shared/agentResults/AgentResultCard';
+import { findProblem, resultTracking } from '../../../shared/agentResults/AgentResultCard';
 
 import type {
   AgentResultCardData, AgentResultEnvironment, AgentResultFinding, AgentResultItem, AgentResultPurpose, AgentResultStatus, AgentResultTone,
@@ -78,8 +79,18 @@ export class AgentResultCardBuilder {
     return { items: ('items' in outcome ? outcome.items : items).map(item => this.grounding.ground(item)) };
   }
 
+  /** Projects an existing receipt without rerunning its classifier or its agent. */
+  recorded(job: AgentJob, index: number): AgentResultItem | undefined {
+    const task = job.tasks[index];
+    if (!task) return undefined;
+    const result = task.completion ?? (task.threadId ? job.results.find(entry => entry?.threadId === task.threadId) : undefined)
+      ?? (job.tasks.length === 1 ? job.results[0] : undefined);
+    if (typeof result?.output !== 'string' || !result.output.trim()) return undefined;
+    return this.grounding.ground({ ...this.base(job, result, { task, index }), report: result.output });
+  }
+
   private task(job: AgentJob, result: AgentJobResult, index: number, count: number, taskIndex: number): { task?: AgentJobTask; index: number } {
-    const byThread = result.threadId ? job.tasks.findIndex(task => task.threadId === result.threadId) : -1;
+    const byThread = result.threadId ? job.tasks.findIndex(task => task?.threadId === result.threadId) : -1;
     if (byThread >= 0) return { task: job.tasks[byThread], index: byThread };
     const position = count === 1 && taskIndex >= 0 ? taskIndex : index;
     return { task: job.tasks[position], index: position };
@@ -99,6 +110,7 @@ export class AgentResultCardBuilder {
       threadId:    result.threadId || task?.threadId || undefined,
       durationMs:  started && ended && ended > started ? ended - started : undefined,
       model:       task?.model || undefined,
+      modelStatus: AgentModelStatusRegistry.get(task?.threadId) ?? savedWorkerModelStatus(task?.workerModelRoute) ?? (task?.model ? { model: task.model, provider: task.provider, effort: task.effort ?? null, source: 'requested' } : undefined),
       runLocation: task?.runLocation,
       workspace:   task?.workspacePath || undefined,
       startedAt:   started || undefined,
@@ -109,6 +121,7 @@ export class AgentResultCardBuilder {
       outcome:     this.firstSentence(report) || `${ STATUS_CHIP[status].verdict }.`,
       ...(status !== 'completed' ? { problem: findProblem(report) } : {}),
       report,
+      ...resultTracking(task),
     };
   }
 

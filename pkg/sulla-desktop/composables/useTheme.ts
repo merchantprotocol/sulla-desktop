@@ -7,7 +7,9 @@ import { ref, computed, onMounted, watch, type Ref } from 'vue';
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { startTypography } from '@pkg/composables/useTypography';
+import { setPrimaryColorMode, startPrimaryColor } from '@pkg/composables/usePrimaryColor';
 import { DEFAULT_THEME_ID } from '@pkg/config/theme';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 export type ThemeName = 'default-light' | 'default-dark' | 'ocean-light' | 'ocean-dark' | 'nord-light' | 'nord-dark' | 'protocol-dark' | 'protocol-light' | 'noir-dark' | 'noir-light' | 'studio-light';
 
@@ -40,6 +42,15 @@ export const availableThemes: ThemeOption[] = [
   { id: 'noir-light', scheme: 'noir', mode: 'light', label: 'Noir Light', isDark: false },
   { id: 'studio-light', scheme: 'studio', mode: 'light', label: 'Studio', isDark: false },
 ];
+
+/** Keep the switch useful for single-mode schemes by falling back to Default. */
+export function oppositeModeTheme(theme: string): ThemeName {
+  const current = availableThemes.find(candidate => candidate.id === theme);
+  if (!current) return 'default-light';
+  const mode = current.mode === 'dark' ? 'light' : 'dark';
+  return availableThemes.find(candidate => candidate.scheme === current.scheme && candidate.mode === mode)?.id
+    ?? (mode === 'dark' ? 'default-dark' : 'default-light');
+}
 
 export const themeGroups: ThemeGroup[] = [
   { scheme: 'default', label: 'Default', themes: availableThemes.filter(t => t.scheme === 'default') },
@@ -96,6 +107,7 @@ export class ThemeStore {
 
   readonly currentTheme: Ref<ThemeName> = ref<ThemeName>(DEFAULT_THEME);
   initialized = false;
+  private listeningForThemeChanges = false;
 
   constructor(private readonly settings: ThemeSettings) {}
 
@@ -118,6 +130,21 @@ export class ThemeStore {
     }
   }
 
+  applyCachedTheme(): void {
+    this.currentTheme.value = this.cachedTheme();
+    this.applyThemeClass(this.currentTheme.value);
+  }
+
+  private cachedTheme(): ThemeName {
+    try {
+      const stored = localStorage.getItem(THEME_STORAGE_KEY);
+      if (ThemeStore.isValidTheme(stored)) return stored;
+      return ThemeStore.migrateLegacyTheme(stored) ?? DEFAULT_THEME;
+    } catch {
+      return DEFAULT_THEME;
+    }
+  }
+
   async loadThemeFromSettings(): Promise<ThemeName> {
     try {
       const saved = await this.settings.get(THEME_SETTING_KEY, null);
@@ -132,18 +159,7 @@ export class ThemeStore {
       // SullaSettingsModel not ready yet — fall through to localStorage
     }
 
-    // Fallback: check localStorage (legacy support)
-    const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    if (ThemeStore.isValidTheme(stored)) {
-      return stored;
-    }
-    const migratedStored = ThemeStore.migrateLegacyTheme(stored);
-    if (migratedStored) {
-      return migratedStored;
-    }
-
-    // Final fallback
-    return DEFAULT_THEME;
+    return this.cachedTheme();
   }
 
   async persistTheme(theme: ThemeName): Promise<void> {
@@ -159,18 +175,20 @@ export class ThemeStore {
 
   /** Follow theme changes another window writes to localStorage. */
   listenForOtherWindows(): void {
-    window.addEventListener('storage', (e) => {
-      if (e.key === THEME_STORAGE_KEY) {
-        if (ThemeStore.isValidTheme(e.newValue)) {
-          this.currentTheme.value = e.newValue;
-        } else {
-          const migrated = ThemeStore.migrateLegacyTheme(e.newValue);
-          if (migrated) {
-            this.currentTheme.value = migrated;
-          }
-        }
-      }
+    if (this.listeningForThemeChanges) return;
+    this.listeningForThemeChanges = true;
+    const receive = (value: unknown) => {
+      const theme = ThemeStore.isValidTheme(value) ? value : ThemeStore.migrateLegacyTheme(value);
+      if (!theme) return;
+      this.currentTheme.value = theme;
+      this.applyThemeClass(theme);
+      // Receiving must not persist: that would rebroadcast the same change.
+    };
+    window.addEventListener('storage', (event) => {
+      if (event.key === THEME_STORAGE_KEY) receive(event.newValue);
     });
+    // Hosted tabs can have a different storage partition from the shell.
+    ipcRenderer.on('sulla:theme-changed', (_event, theme) => receive(theme));
   }
 }
 
@@ -207,22 +225,13 @@ export function useTheme() {
 
   /** Toggle between light and dark mode within the current scheme. */
   function toggleTheme(): void {
-    const current = availableThemes.find(t => t.id === currentTheme.value);
-    if (!current) {
-      setTheme('default-light');
-      return;
-    }
-    const newMode = current.mode === 'dark' ? 'light' : 'dark';
-    const target = availableThemes.find(t => t.scheme === current.scheme && t.mode === newMode);
-    // If the opposite mode doesn't exist for this scheme, stay put
-    if (target) {
-      setTheme(target.id);
-    }
+    setTheme(oppositeModeTheme(currentTheme.value));
   }
 
   // Apply theme class to document.documentElement whenever theme changes
   watch(currentTheme, (theme) => {
     store.applyThemeClass(theme);
+    setPrimaryColorMode(availableThemes.find(candidate => candidate.id === theme)?.isDark ? 'dark' : 'light');
   });
 
   onMounted(async() => {
@@ -232,12 +241,14 @@ export function useTheme() {
     }
     // Apply on mount in case the watch didn't fire (value unchanged)
     store.applyThemeClass(currentTheme.value);
+    // Each renderer applies its persisted primary override after the theme baseline.
+    startPrimaryColor(availableThemes.find(candidate => candidate.id === currentTheme.value)?.isDark ? 'dark' : 'light');
     // Every window mounts useTheme, so per-section typography loads here too.
     startTypography();
   });
 
   // Listen for cross-window localStorage changes
-  if (typeof window !== 'undefined' && !store.initialized) {
+  if (typeof window !== 'undefined') {
     store.listenForOtherWindows();
   }
 

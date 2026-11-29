@@ -1,6 +1,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
 
 import '../../Support/TestHomeEnv';
 
@@ -25,6 +26,14 @@ vi.mock('../../../services/ModelProviderService', () => ({
 // failed to install correctly") the moment the module loads, matching the
 // convention backgroundHandoff.spec.ts already uses.
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
+
+vi.mock('../../../../main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
+
+// Readiness is established for this fixture. The real wait and busy guards are exercised independently.
+vi.mock('../../../services/AgentExecutionReadiness', async(importOriginal) => ({
+  ...await importOriginal<typeof import('../../../services/AgentExecutionReadiness')>(),
+  waitForAutomaticAgentExecution: async() => {},
+}));
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
@@ -62,6 +71,10 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
    */
   function bareInstance(): InstanceType<typeof BackendGraphWebSocketService> {
     const instance = Object.create(BackendGraphWebSocketService.prototype);
+    instance.runLocationResolver = { resolve: () => 'vm' };
+    instance.recoveryAbort = new AbortController();
+    instance.readinessWaits = new Map();
+    instance.dispatchedRuns = new Set();
     (instance as any).activeAborts = new Map();
     (instance as any).resumeContexts = new Map();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
@@ -77,13 +90,13 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const channelId = 'sulla-desktop';
     const threadId = 'busy-guard-live-wait-thread';
     const manager = await registry.createJob(
-      [{ agentId: 'coding-manager-sol', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
       channelId, 'busy-guard-live-wait-root',
     );
     await registry.parkJobTask(manager.jobId, 0, 1); // DB-parked while "this process" still holds the thread below
 
     vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) =>
-      (slug === 'coding-manager-sol' ? { slug, run_location: 'vm' } as any : null));
+      (slug === 'coding-manager' ? { slug, enabled: true, status: 'production', run_location: 'vm' } as any : null));
 
     const instance = bareInstance();
     const liveAbort = new AbortService();
@@ -93,7 +106,7 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const target = (await messaging.AgentJobMessagingModel.targetsForJob(manager.jobId))[0];
     const record = await messaging.AgentJobMessagingModel.queueMessage(target, 'continue');
 
-    const woken = await instance.wakeParkedAgent(channelId, threadId, 'continue', 'coding-manager-sol', { jobMessageId: record.id, jobMessageThreadId: threadId });
+    const woken = await instance.wakeParkedAgent(channelId, threadId, 'continue', 'coding-manager', { jobMessageId: record.id, jobMessageThreadId: threadId });
 
     expect(woken).toBe(false);
     expect(dispatchSpy).not.toHaveBeenCalled();
@@ -111,13 +124,13 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const channelId = 'sulla-desktop';
     const threadId = 'busy-guard-dormant-wake-thread';
     const manager = await registry.createJob(
-      [{ agentId: 'coding-manager-sol', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
       channelId, 'busy-guard-dormant-wake-root',
     );
     await registry.parkJobTask(manager.jobId, 0, 1); // dormant: no live waiter in THIS process
 
     vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) =>
-      (slug === 'coding-manager-sol' ? { slug, run_location: 'vm' } as any : null));
+      (slug === 'coding-manager' ? { slug, enabled: true, status: 'production', run_location: 'vm' } as any : null));
 
     const executeCalls: string[] = [];
     let releaseFirstExecute: (() => void) | undefined;
@@ -141,7 +154,7 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
 
     // The dormant wake: no live run for this thread yet, so it actually
     // dispatches — left "in flight" on the paused gate below.
-    const firstWakePromise = instance.wakeParkedAgent(channelId, threadId, 'first message', 'coding-manager-sol', { jobMessageId: firstRecord.id, jobMessageThreadId: threadId });
+    const firstWakePromise = instance.wakeParkedAgent(channelId, threadId, 'first message', 'coding-manager', { jobMessageId: firstRecord.id, jobMessageThreadId: threadId });
 
     await vi.waitFor(() => expect(executeCalls).toEqual(['call-1']), { timeout: 2_000, interval: 10 });
     expect(instance.hasActiveRun(channelId, threadId)).toBe(true);
@@ -154,7 +167,7 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     // before attempting delivery, so the row exists durably regardless of
     // what the dispatch attempt below does with it.
     const secondRecord = await messaging.AgentJobMessagingModel.queueMessage(target, 'second message');
-    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', '[Message from orchestrator]\nsecond message', threadId, undefined, 'coding-manager-sol', 'system', {
+    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', '[Message from orchestrator]\nsecond message', threadId, undefined, 'coding-manager', 'system', {
       source: 'orchestrator_job_message', jobMessageId: secondRecord.id, jobMessageThreadId: threadId,
     });
 
@@ -173,5 +186,75 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     expect(dispatchSpy).toHaveBeenCalledTimes(3); // first wake + the busy direct attempt + the follow-up
     expect((await registry.getJob(manager.jobId))?.status).toBe('parked'); // re-parked, not left 'running'
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread(threadId)).toEqual([]); // both delivered, neither stranded or double-delivered
+  });
+
+  it('c) a heartbeat beat that races a turn already running is deferred, never aborting that live run', async() => {
+    // risk: irreversible side effect — a job heartbeat reaching dispatchToAgent with its own `source` is
+    // treated as a new human turn and replaces the active run, destroying the agent's work in progress.
+    // The beat goes through the real ChatHeartbeatDeliveryService and the real wakeParkedAgent.
+    const { ChatHeartbeatDeliveryService } = await import('../../../services/ChatHeartbeatDeliveryService');
+    const channelId = 'sulla-desktop';
+    const threadId = 'busy-guard-heartbeat-thread';
+    const manager = await registry.createJob(
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
+      channelId, 'busy-guard-heartbeat-root',
+    );
+    await registry.parkJobTask(manager.jobId, 0, 1);
+
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) =>
+      (slug === 'coding-manager' ? { slug, enabled: true, status: 'production', run_location: 'vm' } as any : null));
+
+    const executeCalls: string[] = [];
+    let releaseFirstExecute: (() => void) | undefined;
+    const firstExecuteGate = new Promise<void>(resolve => { releaseFirstExecute = resolve });
+    vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockImplementation(async() => ({
+      graph: {
+        execute: vi.fn(async() => {
+          executeCalls.push(`call-${ executeCalls.length + 1 }`);
+          if (executeCalls.length === 1) await firstExecuteGate;
+        }),
+      },
+      state: { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] },
+    } as any));
+
+    const instance = bareInstance();
+    (instance as any).recoveryAbort = new AbortController();
+    const dispatchSpy = vi.spyOn(instance as any, 'dispatchToAgent');
+    const abortKey = `${ channelId }|${ threadId }`;
+
+    const target = (await messaging.AgentJobMessagingModel.targetsForJob(manager.jobId))[0];
+    const firstRecord = await messaging.AgentJobMessagingModel.queueMessage(target, 'first message');
+    const firstWakePromise = instance.wakeParkedAgent(channelId, threadId, 'first message', 'coding-manager', { jobMessageId: firstRecord.id, jobMessageThreadId: threadId });
+    await vi.waitFor(() => expect(executeCalls).toEqual(['call-1']), { timeout: 2_000, interval: 10 });
+    const liveAbort = (instance as any).activeAborts.get(abortKey);
+    expect(liveAbort).toBeDefined();
+
+    // The race: the beat read the task as parked and passed wakeParkedAgent's own busy check just
+    // before the turn above took the thread, so only dispatchToAgent's guard stands in its way.
+    vi.spyOn(instance, 'hasActiveRun').mockReturnValueOnce(false);
+    const delivery = new ChatHeartbeatDeliveryService({
+      getJob: async() => ({ status: 'parked', parentChannel: channelId, tasks: [{ threadId, agentId: 'coding-manager', status: 'parked' }] }),
+      hasRunningChildren: async() => false,
+      wakeParkedAgent: (channel, thread, message, agentId, metadata) => instance.wakeParkedAgent(channel, thread, message, agentId, metadata),
+      send: async() => true,
+      now: () => Date.now(),
+    });
+
+    const result = await delivery.deliver(channelId, threadId, 'Heartbeat: report progress.', 5, { jobId: manager.jobId, taskIndex: 0 });
+
+    expect(result).toEqual({ delivered: false, skipped: true });
+    expect(dispatchSpy).toHaveBeenCalledTimes(2); // the first wake + the heartbeat's own dispatch
+    const heartbeatDispatch = dispatchSpy.mock.calls[1] as unknown[];
+    expect(heartbeatDispatch[2]).toBe('[Message from orchestrator]\nHeartbeat: report progress.');
+    expect(heartbeatDispatch[7]).toMatchObject({ source: 'orchestrator_job_message', origin: 'agent_heartbeat' });
+    await expect(dispatchSpy.mock.results[1].value).resolves.toBe('deferred');
+    expect(executeCalls).toEqual(['call-1']); // the beat never reached graph.execute
+    expect(liveAbort.aborted).toBe(false); // and the live run was not aborted
+    expect((instance as any).activeAborts.get(abortKey)).toBe(liveAbort);
+
+    releaseFirstExecute!();
+    await firstWakePromise;
+    await vi.waitFor(() => expect(instance.hasActiveRun(channelId, threadId)).toBe(false), { timeout: 2_000, interval: 10 });
+    expect(executeCalls).toEqual(['call-1']); // a dropped regular beat is not replayed as a follow-up turn
   });
 });

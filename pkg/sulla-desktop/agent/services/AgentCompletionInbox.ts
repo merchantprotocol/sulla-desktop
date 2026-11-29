@@ -21,6 +21,10 @@ export class CompletionInboxStore extends AgentCompletionInboxService {
 export { CompletionInboxStore as AgentCompletionInbox };
 export const completionInboxStore = {
   enqueue: (...args: Parameters<AgentCompletionInboxService['enqueue']>) => agentCompletionProvider.inbox.enqueue(...args),
+  registerStallValidator: (...args: Parameters<AgentCompletionInboxService['registerStallValidator']>) =>
+    agentCompletionProvider.inbox.registerStallValidator(...args),
+  currentEntries: (...args: Parameters<AgentCompletionInboxService['currentEntries']>) =>
+    agentCompletionProvider.inbox.currentEntries(...args),
   acknowledge: (...args: Parameters<AgentCompletionInboxService['acknowledge']>) => agentCompletionProvider.inbox.acknowledge(...args),
 };
 
@@ -28,6 +32,8 @@ export const registerCompletionIdleDispatcher = (...args: Parameters<typeof agen
   agentCompletionProvider.inbox.registerIdleDispatcher(...args);
 export const enqueueAgentCompletion = (...args: Parameters<typeof agentCompletionProvider.inbox.enqueue>) =>
   agentCompletionProvider.inbox.enqueue(...args);
+export const enqueueAgentCompletionQuietly = (...args: Parameters<typeof agentCompletionProvider.inbox.enqueueQuietly>) =>
+  agentCompletionProvider.inbox.enqueueQuietly(...args);
 export const notifyAgentCompletionsReady = (...args: Parameters<typeof agentCompletionProvider.inbox.notifyReady>) =>
   agentCompletionProvider.inbox.notifyReady(...args);
 export const setCompletionInboxStopped = (...args: Parameters<typeof agentCompletionProvider.inbox.setStopped>) =>

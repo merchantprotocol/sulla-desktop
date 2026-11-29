@@ -12,17 +12,23 @@ import cors from 'cors';
 import express, { Request, Response, NextFunction } from 'express';
 
 import { getMCPServerHost } from './MCPServerHost';
+import { ChatToolRequestSecurity } from './ChatToolRequestSecurity';
+import { HostRuntimeClockSyncEndpoint } from './runtimeClockSync';
 import { apiRequestTokenIsValid, sessionAllowsTool } from './toolSessionPolicy';
+import { AgentAwarenessPolicy, type AgentAwarenessSetting } from '@pkg/agent/services/AgentAwarenessPolicy';
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '../vault-broker';
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { containerRuntimeForExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { GraphRegistry, nextThreadId, nextMessageId } from '@pkg/agent/services/GraphRegistry';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
+import { ToolInputValidationError } from '@pkg/agent/tools/base';
 import { githubRepositoryFromArgs, scopeToolExecutionContext, scopeToolExecutionContextToAccount, scopeItemExecutionContext } from '@pkg/agent/tools/credentialScope';
 import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelector';
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
+import type { ToolResult as AgentToolResult } from '@pkg/agent/types';
 import { deriveCapabilitySigningKey, issueCapabilityToken, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
+import { toolRequestRejectionStatus } from '@pkg/runtime/desktopExecutor';
 import paths from '@pkg/utils/paths';
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
@@ -33,6 +39,7 @@ import { ToolDeadlinePolicy } from '../../../packages/runtime-protocol/src/toolD
 import { ApiChatRunFactory, OwnerIdentityUnavailableError } from './ApiChatRunFactory';
 import { getCurrentUserId } from './sullaCloudAuth';
 import { getBackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
+import { RemovedObservationCommand } from './RemovedObservationCommand';
 
 const CHAT_COMPLETIONS_PORT = parseInt('3000', 10);
 /** Tried in order when another Mac app already listens on the chat API port. */
@@ -79,6 +86,14 @@ export function chatCompletionsPort(): Promise<number> {
 }
 const API_TOKEN_FILE = 'chat-api-token.json';
 const WS_CHANNEL = 'tasker';
+
+function sendToolRejection(response: Response, result: AgentToolResult): boolean {
+  const status = toolRequestRejectionStatus(result.errorCode);
+  if (result.success || !status) return false;
+  const message = result.error ?? (typeof result.result === 'string' ? result.result : 'Desktop tool rejected the request');
+  response.status(status).json({ success: false, error: { code: result.errorCode, message } });
+  return true;
+}
 
 const EXECUTION_IDENTITY_FIELDS = ['sub', 'org_id', 'agent_id', 'pod_id', 'thread_id', 'job_id', 'device_id'] as const;
 const LOCAL_GITHUB_TOOLS = new Set([
@@ -134,6 +149,7 @@ export class ChatCompletionsServer {
     },
   );
   private readonly toolDeadlinePolicy = new ToolDeadlinePolicy();
+  private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   /** Grace for in-flight responses before open sockets are cut on stop. */
   static readonly CONNECTION_DRAIN_MS = 1_000;
   /** Upper bound on the agent-container sweep that runs on stop. */
@@ -146,11 +162,28 @@ export class ChatCompletionsServer {
   private readonly wsService = getWebSocketClientService();
   private taskerUnsubscribe: (() => void) | null = null;
   private apiToken:          string | null = null;
+  private guestClockSyncHandler: (() => Promise<void>) | undefined;
+  private readonly runtimeClockSyncEndpoint: HostRuntimeClockSyncEndpoint;
 
-  constructor() {
+  constructor(
+    agentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly removedObservationCommand: RemovedObservationCommand = new RemovedObservationCommand(),
+  ) {
+    this.agentAwarenessPolicy = agentAwarenessPolicy;
+    this.runtimeClockSyncEndpoint = new HostRuntimeClockSyncEndpoint(
+      () => this.apiToken ?? '',
+      async() => {
+        if (!this.guestClockSyncHandler) throw new Error('Guest clock sync is unavailable');
+        await this.guestClockSyncHandler();
+      },
+    );
     this.initializeTaskerWebSocketListener();
     this.setupMiddleware();
     this.setupRoutes();
+  }
+
+  setGuestClockSyncHandler(handler: () => Promise<void>): void {
+    this.guestClockSyncHandler = handler;
   }
 
   private initializeTaskerWebSocketListener(): void {
@@ -229,16 +262,20 @@ export class ChatCompletionsServer {
 
   }
 
-  private async loadApiToken(): Promise<void> {
+  private async loadApiToken(port: number): Promise<void> {
     const tokenPath = path.join(paths.appHome, API_TOKEN_FILE);
 
     // 1. Try reading from the token file (source of truth)
     try {
       const raw = await fs.promises.readFile(tokenPath, 'utf-8');
       const data = JSON.parse(raw);
-      if (data.token) {
-        this.apiToken = data.token;
+      const fileToken = data.token;
+      if (typeof fileToken === 'string' && fileToken.length > 0) {
+        this.apiToken = fileToken;
         console.log('[ChatCompletionsAPI] Bearer token loaded from file');
+        if (data.pid !== process.pid || data.port !== port) {
+          await this.refreshApiDescriptor(tokenPath, fileToken, port);
+        }
         return;
       }
     } catch {
@@ -259,7 +296,7 @@ export class ChatCompletionsServer {
     await fs.promises.mkdir(paths.appHome, { recursive: true });
     await fs.promises.writeFile(tokenPath, JSON.stringify({
       token: this.apiToken,
-      port:  await chatCompletionsPort(),
+      port,
       pid:   process.pid,
     }, null, 2), { mode: 0o600 });
     console.log(`[ChatCompletionsAPI] Bearer token written to ${ tokenPath }`);
@@ -269,6 +306,27 @@ export class ChatCompletionsServer {
       await SullaSettingsModel.set('sullaApiToken', this.apiToken, 'string');
     } catch {
       // DB may not be ready yet — that's fine, file is the primary store
+    }
+  }
+
+  private async refreshApiDescriptor(tokenPath: string, token: string, port: number): Promise<void> {
+    try {
+      const temporary = `${ tokenPath }.${ crypto.randomUUID() }.tmp`;
+      const file = await fs.promises.open(temporary, 'wx', 0o600);
+      try {
+        try {
+          await file.writeFile(JSON.stringify({ token, port, pid: process.pid }, null, 2));
+        } finally {
+          await file.close();
+        }
+        await fs.promises.rename(temporary, tokenPath);
+      } catch (error) {
+        await fs.promises.unlink(temporary);
+        throw error;
+      }
+    } catch {
+      // The file token still authenticates the server. Stale discovery must fail closed.
+      console.warn('[ChatCompletionsAPI] Could not refresh discovery descriptor; continuing with the existing token');
     }
   }
 
@@ -417,6 +475,17 @@ export class ChatCompletionsServer {
     // Private target for calls the catalog has authorized but that must execute
     // against Electron/Mac state. It accepts only Desktop's installation bearer
     // and private/loopback source addresses; capability tokens never enter here.
+    this.app.post('/internal/runtime/sync-clock', async(req: Request, res: Response) => {
+      const result = await this.runtimeClockSyncEndpoint.handle({
+        remoteAddress: req.socket.remoteAddress ?? '',
+        nonce:         req.header('x-sulla-clock-sync-nonce') ?? '',
+        signature:     req.header('x-sulla-clock-sync-signature') ?? '',
+      });
+      res.status(result.status).json(result.status === 200
+        ? { success: true }
+        : { success: false, error: result.error ?? 'unavailable' });
+    });
+
     this.app.post('/internal/desktop-executor/:category/:tool', async(req: Request, res: Response) => {
       const remote = req.socket.remoteAddress ?? '';
       const privateSource = /^(::1|::ffff:127\.|127\.|::ffff:10\.|10\.|::ffff:172\.(?:1[6-9]|2\d|3[01])\.|172\.(?:1[6-9]|2\d|3[01])\.|::ffff:192\.168\.|192\.168\.)/.test(remote);
@@ -449,16 +518,23 @@ export class ChatCompletionsServer {
         worker.executionContext = ctx;
         if (typeof ctx?.thread_id === 'string') {
           const graph = GraphRegistry.get(ctx.thread_id);
+          if (graph?.state && !this.agentAwarenessPolicy.allowsTool(graph.state.metadata, toolName)) {
+            return res.status(403).json({ success: false, error: { code: 'tool_not_available', message: 'not available to this agent' } });
+          }
           if (graph?.state) worker.setState?.(graph.state);
         }
         const deadline = AbortSignal.timeout(deadlineMs);
         worker.approvalSignal = deadline;
         const result = await Promise.race([
           worker.call(args),
-          new Promise((_resolve, reject) => deadline.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
+          new Promise<never>((_resolve, reject) => deadline.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
         ]);
+        if (sendToolRejection(res, result)) return;
         return res.json({ success: true, result });
       } catch (error) {
+        if (error instanceof ToolInputValidationError) {
+          return res.status(400).json({ success: false, error: { code: 'invalid_tool_input', message: error.message } });
+        }
         const timedOut = error instanceof Error && /deadline exceeded/i.test(error.message);
         // One line per failed tool call, so routine tool errors can be told apart from platform outages.
         console.warn(`[DesktopExecutor] ${ toolName } failed after ${ Date.now() - startedAt } ms: ${ (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 300) }`);
@@ -652,6 +728,7 @@ export class ChatCompletionsServer {
 
     try {
       state.metadata.wsChannel = agentId;
+      (state.metadata as any).desktopChatVisible = false;
 
       // Append new user messages
       for (const msg of messages) {
@@ -877,8 +954,6 @@ export class ChatCompletionsServer {
       // Individual stateless tools from mixed categories (where the rest of the category uses state).
       // These are tools whose parent category is NOT fully internal — only specific tools are exposed.
       const INTERNAL_INDIVIDUAL_TOOLS = [
-        { toolName: 'add_observational_memory', slug: 'memory' },
-        { toolName: 'remove_observational_memory', slug: 'memory' },
         { toolName: 'check_agent_jobs', slug: 'agents' },
       ];
 
@@ -1132,6 +1207,13 @@ export class ChatCompletionsServer {
 
   // ── CLI help handler ─────────────────────────────────────────────
 
+  /** Tool names the calling session may see; agents with "Sees other agents" off never see launch tools. */
+  private visibleToolNames(req: Request, names: string[]): string[] {
+    const token = req.header('X-Sulla-Tool-Session')?.trim();
+    const session = token ? getMCPServerHost().getToolSession(token) : null;
+    return session ? this.agentAwarenessPolicy.filterToolNames(names, session.state.metadata as AgentAwarenessSetting) : names;
+  }
+
   private async handleHelp(req: Request, res: Response) {
     try {
       const { toolRegistry } = await import('@pkg/agent/tools/registry');
@@ -1139,7 +1221,7 @@ export class ChatCompletionsServer {
 
       if (category) {
         // Category-specific help: list tools with descriptions and parameters
-        const toolNames = toolRegistry.getToolNamesForCategory(category);
+        const toolNames = this.visibleToolNames(req, toolRegistry.getToolNamesForCategory(category));
         if (toolNames.length === 0) {
           return res.status(404).json({ success: false, error: `Unknown category "${ category }"` });
         }
@@ -1201,7 +1283,7 @@ export class ChatCompletionsServer {
         text += `${ '─'.repeat(60) }\n`;
 
         for (const { category: cat, description } of categories) {
-          const toolCount = toolRegistry.getToolNamesForCategory(cat).length;
+          const toolCount = this.visibleToolNames(req, toolRegistry.getToolNamesForCategory(cat)).length;
           text += `  ${ cat.padEnd(22) } (${ toolCount } tools) ${ description.slice(0, 80) }\n`;
         }
 
@@ -1254,7 +1336,7 @@ export class ChatCompletionsServer {
             : '';
           return res.status(404).json({
             success: false,
-            error:   `Internal tool "${ prefixed }" or "${ endpoint }" not found.${ hint }`,
+            error:   this.removedObservationCommand.errorFor(slug, endpoint) || `Internal tool "${ prefixed }" or "${ endpoint }" not found.${ hint }`,
             suggestions,
           });
         }
@@ -1265,8 +1347,7 @@ export class ChatCompletionsServer {
         const canonicalCategory = String(tool.metadata?.category ?? '').trim();
         const isGitHubTool = canonicalCategory === 'github';
         const needsGitHubCredential = isGitHubTool && !LOCAL_GITHUB_TOOLS.has(toolName);
-        const sessionToken = req.header('X-Sulla-Tool-Session')?.trim();
-        const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
+        const { sessionToken, bearer, invoke } = new ChatToolRequestSecurity(req);
         const host = getMCPServerHost();
         const session = sessionToken ? host.getToolSession(sessionToken) : null;
         if (sessionToken && !session) {
@@ -1274,7 +1355,10 @@ export class ChatCompletionsServer {
         }
         if (session) {
           const allowed = (session.state.metadata as { allowedToolNames?: string[] }).allowedToolNames;
-          if (!sessionAllowsTool(allowed, toolName)) {
+          if (!this.agentAwarenessPolicy.allowsTool(session.state.metadata, toolName)) {
+            return res.status(403).json({ success: false, error: 'not available to this agent' });
+          }
+          if (!sessionAllowsTool(allowed, toolName, session.state.metadata, this.agentAwarenessPolicy)) {
             return res.status(403).json({ success: false, error: 'Tool not allowed for this session' });
           }
           if (session.executionContext && session.executionContext.exp <= Math.floor(Date.now() / 1000)) {
@@ -1438,13 +1522,19 @@ export class ChatCompletionsServer {
           }
         }
 
-        // The interactive tool (ask_user_question) needs a live chat channel
-        // to render its card. ToolExecutor injects sendChatMessage for
-        // in-process agent turns, but the CLI path
-        // (`sulla meta/ask_user_question`) hits this HTTP handler with a
-        // bare tool instance — without injection emitMessage() returns
-        // false and the card never appears in the UI. Wire a best-effort
-        // emitter that targets the active sulla-desktop chat.
+        // CLI tools that render interactive chat cards need a transport bound
+        // to the verified tool session before the fallback can inspect a
+        // transient tool.state. This keeps a `sulla` call on its originating
+        // thread instead of a default or stale channel.
+        if (session) {
+          const { ToolSessionChatTransport } = await import('@pkg/agent/tools/ToolSessionChatTransport');
+          new ToolSessionChatTransport().attach(tool, session.state);
+        }
+
+        // The interactive tools need a live chat channel to render their
+        // cards. ToolExecutor injects sendChatMessage for in-process turns;
+        // this fallback covers the CLI route when a verified graph state was
+        // already attached to the tool instance.
         const interactiveNames = new Set(['ask_user_question']);
         if (interactiveNames.has(toolName) && typeof (tool).sendChatMessage !== 'function') {
           try {
@@ -1453,7 +1543,9 @@ export class ChatCompletionsServer {
             const bound = (tool).state;
             const active = bound ? { state: bound, threadId: bound.metadata.threadId, wsChannel: bound.metadata.wsChannel } : null;
             const channel = active?.wsChannel || 'sulla-desktop';
-            const threadId = active?.threadId;
+            // A signed CLI capability carries the verified originating thread
+            // even when this HTTP request has no in-process graph state bound.
+            const threadId = active?.threadId || executionContext?.thread_id;
             const ws = getWebSocketClientService();
             (tool).sendChatMessage = async(
               content: string,
@@ -1503,8 +1595,9 @@ export class ChatCompletionsServer {
           const runtime = executionContext && !trustedDesktopSessionFallback
             ? containerRuntimeForExecution(executionContext, toolRegistry.getExecutionTarget(toolName))
             : undefined;
-          const invoke = () => tool.call(params);
-          const result = runtime ? await withAgentContainerRuntime(runtime, invoke) : await invoke();
+          const callTool = (): Promise<AgentToolResult> => invoke(tool, canonicalCategory, toolName, session?.state.metadata?.threadId, params);
+          const result = runtime ? await withAgentContainerRuntime(runtime, callTool) : await callTool();
+          if (sendToolRejection(res, result)) return;
           return res.json({ success: true, result });
         } finally { res.off('close', onDisconnect) }
       }
@@ -1581,6 +1674,9 @@ export class ChatCompletionsServer {
 
       res.json({ success: true, result: JSON.parse(JSON.stringify(result)) });
     } catch (error: any) {
+      if (error instanceof ToolInputValidationError) {
+        return res.status(400).json({ success: false, error: { code: 'invalid_tool_input', message: error.message } });
+      }
       console.error(`[ChatCompletionsAPI] Integration call failed (${ slug }/${ endpoint }):`, error);
 
       // Return structured upstream errors so the model can debug effectively
@@ -1992,8 +2088,8 @@ export class ChatCompletionsServer {
   }
 
   async start(requestedPort?: number): Promise<void> {
-    await this.loadApiToken();
     const port = requestedPort ?? await chatCompletionsPort();
+    await this.loadApiToken(port);
 
     // Loopback only: the guest reaches it through the runtime's forwarder,
     // which dials 127.0.0.1 on the Mac.

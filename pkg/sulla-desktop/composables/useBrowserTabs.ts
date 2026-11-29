@@ -5,17 +5,43 @@
 
 import { nextTick, reactive, readonly, ref, watch } from 'vue';
 
-import type { StudioSection } from '@pkg/components/routines/studioSections';
-import { ipcRenderer } from '@pkg/utils/ipcRenderer';
-import { shouldRunGc, shouldStartFresh, storageKey as makeStorageKey, WindowStorageMigrator } from './windowStorage';
+import { TabCloseGuardRegistry } from './TabCloseGuardRegistry';
+import { TabGroupModel } from './TabGroupModel';
+import { TabStripLayoutRepository } from './TabStripLayoutRepository';
+import { shouldRunGc, shouldStartFresh, storageKey as makeStorageKey, WindowStorageMigrator, withHostedTab } from './windowStorage';
 
-export type BrowserTabMode = 'welcome' | 'browser' | 'chat' | 'calendar' | 'integrations' | 'document' | 'secretary' | 'conversations' | 'vault' | 'account' | 'history' | 'routines' | 'marketplace' | 'labs' | 'file-editor' | 'terminal' | 'files' | 'paper' | 'decide' | 'preferences' | 'docker' | 'support-session';
+import type { StudioSection } from '@pkg/components/routines/studioSections';
+import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+
+const tabCloseGuards = new TabCloseGuardRegistry();
+
+export function registerBrowserTabCloseGuard(tabId: string, guard: () => Promise<boolean>): () => void {
+  return tabCloseGuards.register(tabId, guard);
+}
+
+export function shouldPersistTabList(search: string): boolean { return new URLSearchParams(search).get('tabHost') !== '1'; }
+
+export type BrowserTabMode = 'welcome' | 'browser' | 'chat' | 'calendar' | 'integrations' | 'document' | 'secretary' | 'conversations' | 'vault' | 'account' | 'history' | 'routines' | 'marketplace' | 'labs' | 'file-editor' | 'terminal' | 'files' | 'paper' | 'decide' | 'preferences' | 'docker' | 'support-session' | 'capture-studio';
 
 export interface FilesNavigationPayload {
   fileId?:  string;
+  versionId?: string;
   path?:    string;
   section?: string;
   collectionId?: string;
+  /** Correlates a files/open request with the viewer selection result. */
+  openRequestId?: string;
+  /** Keeps file paths distinct from folder-navigation paths. */
+  openKind?: 'file' | 'folder';
+}
+
+export interface FilesNavigationResult {
+  requestId: string;
+  opened: boolean;
+  path: string;
+  kind: 'file' | 'folder';
+  error?: string;
 }
 
 export interface BrowserTab {
@@ -47,6 +73,8 @@ export interface BrowserTab {
    */
   lastAccessedAt?: number;
   /** Durable launch metadata for a visible agent-owned chat thread. */
+  /** Agent selected for a normal, empty chat opened from the agent editor. */
+  initialAgentId?: string;
   /** Super-admin remote support tab. The session id is opaque and all details are refreshed from Cloud. */
   supportSession?: { sessionId: string };
   /** Temporary dirty editor state carried only across an in-session transfer. */
@@ -69,6 +97,7 @@ export interface ClosedTab {
   title:    string;
   favicon:  string;
   mode:     BrowserTabMode;
+  initialAgentId?: string;
   closedAt: number;
 }
 
@@ -76,6 +105,11 @@ const windowKey = new URLSearchParams(window.location.search).get('windowKey') |
 let adoptPending = new URLSearchParams(window.location.search).get('adoptPending') === '1';
 let adoptFallback: ReturnType<typeof setTimeout> | null = null;
 let closingAfterTransfer = false;
+const pendingTransferredTabIds = new Set<string>();
+
+export function isBrowserTabTransferPending(tabId: string): boolean {
+  return pendingTransferredTabIds.has(tabId);
+}
 
 export function shouldEnsureOneTab(): boolean {
   return !closingAfterTransfer;
@@ -88,7 +122,7 @@ const storageKey = (name: string) => makeStorageKey(windowKey, name);
 try {
   // Namespace GC runs once per app session, in the primary window only. Other
   // windows carry a frozen knownWindowKeys list and would delete newer windows' namespaces.
-  if (windowKey === 'main') {
+  if (windowKey === 'main' && new URLSearchParams(window.location.search).get('tabHost') !== '1') {
     const runGc = shouldRunGc(windowKey, sessionStorage);
     const known = JSON.parse(new URLSearchParams(window.location.search).get('knownWindowKeys') || '["main"]') as string[];
     const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i) || '');
@@ -204,7 +238,18 @@ const MAX_AGENT_TABS = 10;
 const AGENT_TAB_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const AGENT_TAB_CHECK_INTERVAL_MS = 60 * 1000;    // 1 minute
 
-const restoredTabs = shouldStartFresh(window.location.search, sessionStorage) ? [] : loadPersistedTabs();
+const persistedTabs = shouldStartFresh(window.location.search, sessionStorage) ? [] : loadPersistedTabs();
+// A tab host takes its own tab from the owner window (see withHostedTab).
+function hostedTabDescriptor(): { id: string | null; descriptor: unknown } {
+  const query = new URLSearchParams(window.location.search);
+  const id = query.get('tabHost') === '1' ? query.get('tabId') : null;
+  if (!id) return { id: null, descriptor: null };
+  try {
+    return { id, descriptor: ipcRenderer.sendSync('internal-tab-view:descriptor' as any, id) };
+  } catch { return { id, descriptor: null } }
+}
+const hostedTab = hostedTabDescriptor();
+const restoredTabs = withHostedTab(persistedTabs, hostedTab.id, hostedTab.descriptor);
 const tabs = reactive<BrowserTab[]>(restoredTabs);
 
 // Enforce the agent-tab cap. Called synchronously from the write paths that
@@ -242,7 +287,12 @@ function flushPersistTabs(): void {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  persistTabs([...tabs]);
+  const tabHostId = new URLSearchParams(window.location.search).get('tabId');
+  if (shouldPersistTabList(window.location.search)) persistTabs([...tabs]);
+  if (tabHostId) {
+    const tab = tabs.find(candidate => candidate.id === tabHostId);
+    if (tab) ipcRenderer.send('internal-tab-view:update' as any, tab.id, { ...tab });
+  }
 }
 
 watch(tabs, () => {
@@ -339,6 +389,7 @@ function loadClosedTabs(): ClosedTab[] {
 }
 
 function persistClosedTabs(list: ClosedTab[]): void {
+  if (!shouldPersistTabList(window.location.search)) return;
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, MAX_HISTORY)));
   } catch { /* best-effort */ }
@@ -364,6 +415,7 @@ function loadTabOrder(): string[] {
 }
 
 function persistTabOrder(order: string[]): void {
+  if (!shouldPersistTabList(window.location.search)) return;
   try {
     localStorage.setItem(ORDER_KEY, JSON.stringify(order));
   } catch { /* best-effort */ }
@@ -390,6 +442,7 @@ function loadPinnedTabs(): string[] {
 }
 
 function persistPinnedTabs(ids: string[]): void {
+  if (!shouldPersistTabList(window.location.search)) return;
   try {
     localStorage.setItem(PINNED_KEY, JSON.stringify(ids));
   } catch { /* best-effort */ }
@@ -423,6 +476,7 @@ export function getPersistedActiveTabId(): string | null {
 }
 
 export function persistActiveTabId(id: string | null): void {
+  if (!shouldPersistTabList(window.location.search)) return;
   try {
     if (id) {
       localStorage.setItem(ACTIVE_TAB_KEY, id);
@@ -482,30 +536,39 @@ function closeTabInHistory(tabId: string): void {
 }
 
 export function useBrowserTabs() {
+  const tabStripLayoutStorageKey = storageKey('tab-strip-layout');
+  const tabStripLayoutRepository = new TabStripLayoutRepository(localStorage, tabStripLayoutStorageKey);
+  const tabGroupModel = new TabGroupModel(tabStripLayoutRepository);
+  const orderTabIds = (ids: readonly string[], pins: readonly string[] = pinnedTabIds.value) =>
+    tabGroupModel.orderTabIds(ids, pins);
+
   const MODE_TITLES: Record<BrowserTabMode, string> = {
-    welcome:      'New Tab',
-    browser:      'New Tab',
-    chat:         'New Chat',
-    calendar:     'Calendar',
-    integrations: 'Integrations',
-    document:     'Document',
-    secretary:    'Secretary',
-    vault:        'Password Manager',
-    account:      'My Account',
-    history:      'History',
-    routines:     'Routines',
-    marketplace:  'Use Cases',
-    labs:         'Labs',
-    'file-editor': 'Editor',
-    terminal:     'Terminal',
-    files:        'File Manager',
-    paper:        'Paper',
-    decide:       'Decide',
-    preferences:  'Preferences',
-    docker:       'Docker',
+    welcome:           'New Tab',
+    browser:           'New Tab',
+    chat:              'New Chat',
+    calendar:          'Calendar',
+    integrations:      'Integrations',
+    document:          'Document',
+    secretary:         'Secretary',
+    conversations:     'Conversations',
+    vault:             'Password Manager',
+    account:           'My Account',
+    history:           'History',
+    routines:          'Routines',
+    marketplace:       'Use Cases',
+    labs:              'Labs',
+    'file-editor':     'Editor',
+    terminal:          'Terminal',
+    files:             'File Manager',
+    paper:             'Paper',
+    decide:            'Decide',
+    preferences:       'Preferences',
+    docker:            'Docker',
+    'support-session': 'Support session',
+    'capture-studio':  'Capture Studio',
   };
 
-  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
+  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
     const mode: BrowserTabMode = opts?.mode ?? (url === 'about:blank' ? 'welcome' : 'browser');
     const tab: BrowserTab = {
       id:             generateId(),
@@ -515,6 +578,7 @@ export function useBrowserTabs() {
       loading:        false,
       mode,
       lastAccessedAt: Date.now(),
+      ...(opts?.initialAgentId ? { initialAgentId: opts.initialAgentId } : {}),
       ...(opts?.agentChat ? { agentChat: opts.agentChat } : {}),
       ...(opts?.filesNavigation ? { filesNavigation: opts.filesNavigation } : {}),
       ...(opts?.documentFile ? { documentFile: opts.documentFile } : {}),
@@ -584,13 +648,15 @@ export function useBrowserTabs() {
     return createTab('about:blank', { mode: 'chat' });
   }
 
-  function closeTab(id: string) {
+  function removeTab(id: string): void {
     const idx = tabs.findIndex(t => t.id === id);
 
     if (idx !== -1) {
       // Record closure in conversation history
       closeTabInHistory(id);
       const removed = tabs[idx];
+      tabGroupModel.moveTabToGroup(`browser-${ id }`);
+      if (removed.mode === 'chat') window.dispatchEvent(new CustomEvent('sulla:chat-tab-closed', { detail: { tabId: id } }));
       if (previewTabId.value === id) previewTabId.value = null;
 
       // Save to closed-tab history (skip blank/welcome tabs)
@@ -601,6 +667,7 @@ export function useBrowserTabs() {
           title:    removed.title,
           favicon:  removed.favicon,
           mode:     removed.mode,
+          ...(removed.initialAgentId ? { initialAgentId: removed.initialAgentId } : {}),
           closedAt: Date.now(),
         });
         // Trim to max
@@ -618,11 +685,17 @@ export function useBrowserTabs() {
     }
   }
 
+  function closeTab(id: string): Promise<boolean> {
+    if (!tabs.some(tab => tab.id === id)) return Promise.resolve(false);
+    return tabCloseGuards.requestClose(id, () => removeTab(id));
+  }
+
   /** Remove a tab for an in-window transfer without closing its conversation. */
   function releaseTab(id: string): BrowserTab | null {
     const index = tabs.findIndex(tab => tab.id === id);
     if (index < 0) return null;
     const [tab] = tabs.splice(index, 1);
+    tabGroupModel.moveTabToGroup(`browser-${ id }`);
     if (previewTabId.value === id) previewTabId.value = null;
     const headerId = `browser-${ id }`;
     tabOrder.value = tabOrder.value.filter(existing => existing !== headerId);
@@ -646,7 +719,7 @@ export function useBrowserTabs() {
     const pinnedCount = orderedIds.filter(existing => pinnedTabIds.value.includes(existing)).length;
     const insertionIndex = transient?.pinned === true ? Math.min(index, pinnedCount) : Math.max(index, pinnedCount);
     orderedIds.splice(Math.max(0, Math.min(insertionIndex, orderedIds.length)), 0, headerId);
-    tabOrder.value = orderedIds;
+    tabOrder.value = orderTabIds(orderedIds);
     flushPersistTabs();
     return adopted;
   }
@@ -666,6 +739,7 @@ export function useBrowserTabs() {
       favicon: entry.favicon,
       loading: false,
       mode:    entry.mode,
+      ...(entry.initialAgentId ? { initialAgentId: entry.initialAgentId } : {}),
     };
 
     tabs.push(tab);
@@ -718,13 +792,15 @@ export function useBrowserTabs() {
 
     if (pinned) nextPinned.push(id);
 
+    if (pinned) tabGroupModel.moveTabToGroup(id);
+
     const ids = tabOrder.value.filter(tabId => tabId !== id);
     const pinnedSet = new Set(nextPinned);
     const boundary = ids.filter(tabId => pinnedSet.has(tabId)).length;
 
     ids.splice(boundary, 0, id);
     pinnedTabIds.value = nextPinned;
-    tabOrder.value = orderPinnedFirst(ids, nextPinned);
+    tabOrder.value = orderTabIds(ids, nextPinned);
   }
 
   function prunePinnedTabs(validIds: readonly string[]): void {
@@ -735,16 +811,12 @@ export function useBrowserTabs() {
   }
 
   function reorderTabs(fromIndex: number, toIndex: number): void {
-    const ids = orderPinnedFirst([...tabOrder.value], pinnedTabIds.value);
-    if (fromIndex < 0 || fromIndex >= ids.length || toIndex < 0 || toIndex >= ids.length) return;
-    const pinnedCount = ids.filter(id => pinnedTabIds.value.includes(id)).length;
-    const movingPinned = fromIndex < pinnedCount;
-    const constrainedTarget = movingPinned
-      ? Math.min(toIndex, pinnedCount - 1)
-      : Math.max(toIndex, pinnedCount);
-    const [moved] = ids.splice(fromIndex, 1);
-    ids.splice(constrainedTarget, 0, moved);
-    tabOrder.value = ids;
+    tabOrder.value = tabGroupModel.reorderTabIds(
+      tabOrder.value,
+      fromIndex,
+      toIndex,
+      pinnedTabIds.value,
+    );
   }
 
   /**
@@ -770,10 +842,10 @@ export function useBrowserTabs() {
   }
 
   return {
-    tabs:         readonly(tabs),
-    closedTabs:   readonly(closedTabs),
-    previewTabId: readonly(previewTabId),
-    pinnedTabIds: readonly(pinnedTabIds),
+    tabs:                     readonly(tabs),
+    closedTabs:               readonly(closedTabs),
+    previewTabId:             readonly(previewTabId),
+    pinnedTabIds:             readonly(pinnedTabIds),
     tabOrder,
     createTab,
     openInPreviewTab,
@@ -791,7 +863,24 @@ export function useBrowserTabs() {
     restoreHistoryTab,
     clearClosedTabs,
     reorderTabs,
+    tabGroupModel,
+    tabStripLayoutRepository,
+    tabStripLayoutStorageKey,
   };
+}
+
+/** The shell owns the tab list, including tabs opened from an isolated renderer. */
+export async function openWorkspaceTab(request: WorkspaceTabRequest): Promise<void> {
+  if (!shouldPersistTabList(window.location.search)) {
+    await ipcRenderer.invoke('internal-tab-view:open-workspace-tab', request);
+    return;
+  }
+  if (request.mode === 'paper') {
+    openDocumentTab(request.documentFile);
+    return;
+  }
+  const tab = useBrowserTabs().createTab('about:blank', request);
+  window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
 }
 
 /** Open one durable Paper tab per Files identity and focus it. */
@@ -825,12 +914,13 @@ export function openDocumentTab(documentFile: { fileId: string; path: string; co
  *
  * Returns true if a tab was found and closed.
  */
-export function closeTabByAssetId(assetId: string): boolean {
+export function closeTabByAssetId(assetId: string): Promise<boolean> {
   const tab = tabs.find(t => t.assetId === assetId);
-  if (!tab) return false;
+  if (!tab) return Promise.resolve(false);
 
-  const idx = tabs.findIndex(t => t.id === tab.id);
-  if (idx === -1) return false;
+  return tabCloseGuards.requestClose(tab.id, () => {
+    const idx = tabs.findIndex(t => t.id === tab.id);
+    if (idx === -1) return;
 
   // Record closure in conversation history
   closeTabInHistory(tab.id);
@@ -843,6 +933,7 @@ export function closeTabByAssetId(assetId: string): boolean {
       title:    tab.title,
       favicon:  tab.favicon,
       mode:     tab.mode,
+      ...(tab.initialAgentId ? { initialAgentId: tab.initialAgentId } : {}),
       closedAt: Date.now(),
     });
     if (closedTabs.length > MAX_HISTORY) {
@@ -871,7 +962,7 @@ export function closeTabByAssetId(assetId: string): boolean {
     } catch { /* non-browser context */ }
   }
 
-  return true;
+  });
 }
 
 export function applyTransferAdoption(adopt: (descriptor: BrowserTab) => unknown, descriptor: Record<string, unknown>, acknowledge: () => void): void {
@@ -881,34 +972,48 @@ export function applyTransferAdoption(adopt: (descriptor: BrowserTab) => unknown
   acknowledge();
 }
 
-/** Insertion index for a tab dropped at screenX: the first tab whose midpoint is right of the drop, else append. */
-export function transferDropIndex(screenX: number | undefined, tabs: readonly Pick<BrowserTab, 'id'>[]): number {
+export interface TabDropTarget {
+  id:    string;
+  left:  number;
+  width: number;
+}
+
+/** Return the insertion position in the destination's visual tab order. */
+export function tabDropIndexInVisualOrder(localX: number, visualOrder: readonly string[], targets: readonly TabDropTarget[]): number {
+  for (const target of targets) {
+    if (localX < target.left + target.width / 2) {
+      const index = visualOrder.indexOf(target.id);
+      if (index >= 0) return index;
+    }
+  }
+  return visualOrder.length;
+}
+
+/** Insertion index for a screen coordinate, resolved against the displayed grouped order. */
+export function transferDropIndex(screenX: number | undefined, visualOrder: readonly string[]): number {
   const tabEls = Array.from(document.querySelectorAll<HTMLElement>('.tab-item')).filter(el => {
     const rect = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
     return style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
   });
-  if (tabEls.length === 0) return tabs.length;
+  if (tabEls.length === 0) return visualOrder.length;
   const localX = (screenX ?? window.screenX) - window.screenX;
-  for (const el of tabEls) {
+  const targets = tabEls.flatMap(el => {
     const rect = el.getBoundingClientRect();
-    if (localX < rect.left + rect.width / 2) {
-      const tabId = el.getAttribute('href')?.match(/\/Browser\/([^/?#]+)/)?.[1];
-      const index = tabs.findIndex(tab => tab.id === tabId);
-      if (index >= 0) return index;
-    }
-  }
-  return tabs.length;
+    const headerId = el.dataset.tabId || `browser-${ el.getAttribute('href')?.match(/\/Browser\/([^/?#]+)/)?.[1] || '' }`;
+    return headerId && visualOrder.includes(headerId) ? [{ id: headerId, left: rect.left, width: rect.width }] : [];
+  });
+  return tabDropIndexInVisualOrder(localX, visualOrder, targets);
 }
 
 /** Adopt a dropped tab at its drop position. Works before the UI is mounted (no DOM tabs means append). */
 export function adoptTransferredTab(
-  store: Pick<ReturnType<typeof useBrowserTabs>, 'tabs' | 'adoptTab'>,
+  store: Pick<ReturnType<typeof useBrowserTabs>, 'tabs' | 'tabOrder' | 'adoptTab'>,
   descriptor: BrowserTab,
   transient: Record<string, unknown> | undefined,
   screenX: number | undefined,
 ): BrowserTab {
-  return store.adoptTab(descriptor, transferDropIndex(screenX, store.tabs), transient);
+  return store.adoptTab(descriptor, transferDropIndex(screenX, store.tabOrder.value), transient);
 }
 
 /**
@@ -924,6 +1029,7 @@ export async function releaseTransferredTab(
 ): Promise<void> {
   const index = store.tabs.findIndex(tab => tab.id === tabId);
   if (index < 0) return;
+  window.dispatchEvent(new CustomEvent('sulla:browser-tab-transfer-release', { detail: { tabId } }));
   if (getPersistedActiveTabId() === tabId) {
     const neighbour = store.tabs[index + 1] ?? store.tabs[index - 1];
     if (neighbour) window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: neighbour.id } }));
@@ -942,9 +1048,12 @@ ipcRenderer.on('tabs:release', (_event: unknown, transferId: string, tabId: stri
 });
 ipcRenderer.on('tabs:adopt', (_event: unknown, transferId: string, descriptor: Record<string, unknown>, transient?: Record<string, unknown>, screenX?: number) => {
   const tabId = String(descriptor.id || '');
+  pendingTransferredTabIds.add(tabId);
   applyTransferAdoption(value => adoptTransferredTab(transferTabs, value, transient, screenX), descriptor, () => ipcRenderer.send('tabs:transfer-adopted', transferId, tabId));
 });
 ipcRenderer.on('tabs:activate', (_event: unknown, _transferId: string, tabId: string) => {
+  pendingTransferredTabIds.delete(tabId);
+  window.dispatchEvent(new CustomEvent('sulla:browser-tab-transfer-activated', { detail: { tabId } }));
   if (transferTabs.tabs.some(tab => tab.id === tabId)) {
     persistActiveTabId(tabId);
     window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId } }));

@@ -6,15 +6,15 @@
 // BackendGraphWebSocketService.ts
 // Main-process agent dispatcher: routes messages on the sulla-desktop and
 // heartbeat channels to the default agent via GraphRegistry.
+import { randomUUID } from 'node:crypto';
 import { toolRegistry } from '@pkg/agent/tools/registry';
+import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import { SUPPORT_TOOL_NAMES } from '@pkg/agent/tools/support/manifests';
-import { AbortService } from './AbortService';
-import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
-import { enqueueAgentCompletion, formatCompletionBatch, registerCompletionIdleDispatcher, releaseAgentCompletionClaim, requeueAgentCompletionAfterFailure, requeueAgentCompletionQuietly, setCompletionInboxStopped, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
+import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
+import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
-import { agentDefinitionService } from './AgentDefinitionService';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
 import { agentWaitProvider } from './AgentWaitServices';
@@ -22,21 +22,28 @@ import { RunActivity } from './RunActivity';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
 import { parkedAgentRehydrator } from './ParkedAgentRehydrator';
 import { ChatErrorDiagnostics } from './ChatErrorDiagnostics';
-import { ThreadModelOverridePolicy } from './ThreadModelOverridePolicy';
-import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { getSchedulerService } from './SchedulerService';
 import { getWebSocketClientService, type WebSocketMessage } from './WebSocketClientService';
+import { ThreadModelOverridePolicy } from './ThreadModelOverridePolicy';
+import { settleHiddenAgentRuns } from './HiddenAgentRuns';
+import { AbortService } from './AbortService';
+import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, registerCompletionIdleDispatcher, releaseAgentCompletionClaim, requeueAgentCompletionAfterFailure, requeueAgentCompletionQuietly, setCompletionInboxStopped, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
+import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
+import { agentDefinitionService } from './AgentDefinitionService';
+import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
+import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
-import { injectSteer, steerText, takePendingSteers } from '../utils/steerChannel';
+import { awaitSteerAcknowledgements, injectSteer, steerText, takePendingSteers } from '../utils/steerChannel';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
-import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
+import { agentRestartResumePacket } from './AgentRestartResumePacket';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
-import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget } from './AgentInbox';
+import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget, type RemoteA2aStopEnvelope } from './AgentInbox';
+import type { A2aInboundEnvelope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
-import { DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
+import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
 import { postgresClient } from '../database/PostgresClient';
 
@@ -45,7 +52,13 @@ import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { DelegatedTurnPreparer } from './DelegatedTurnPreparer';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
 import { CompletionConsumptionRecorder } from './CompletionConsumptionRecorder';
+import { ParentInputWaitRecorder, type ParentInputWaitKind, type ParentInputWaitRecord } from './ParentInputWaitRecorder';
+import { SupportSessionPolicy } from './SupportSessionPolicy';
+import { DecisionAnswerDelivery, type DecisionAnswerDeliveryInput } from './DecisionAnswerDelivery';
+import { workerModelRouting, installWorkerRoute, detachTerminalWorkerChat, isWorkerMappingHumanTurn } from './WorkerModelRouting';
+import { ConversationThreadStore } from '../database/models/ConversationThreadStore';
 import { AgentTurnStopper } from './AgentTurnStopper';
+import { AgentOrchestratorMessageFormatter } from './AgentOrchestratorMessageFormatter';
 import { AgentRunLocationResolver } from './AgentRunLocationResolver';
 import { DesktopOrgCloudSession } from './CloudOrgMessagingTransport';
 import { DesktopOrgMessengerFactory } from './DesktopOrgMessengerFactory';
@@ -55,6 +68,12 @@ import type { OrgConversationStartRequest } from './OrgMessenger';
 import type { MessageEnvelope } from '@sulla/domain';
 import { OrgContactRequestDecisionPrompter } from './OrgContactRequestDecisionPrompter';
 import { PostgresOrgMessagingStateRepository } from '../app/Repositories/PostgresOrgMessagingStateRepository';
+import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
+import Logging from '@pkg/utils/logging';
+import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle } from './TurnTiming';
+import type { TurnTimingOutcome, TurnTimingProvider } from './TurnTiming';
+import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
@@ -70,6 +89,12 @@ const CALENDAR_CHANNEL_ID = 'calendar_event';
 // Responses emitted by the agent land back on this channel; the relay
 // client subscribes and forwards them up to Cloudflare → mobile.
 const MOBILE_RELAY_CHANNEL_ID = 'mobile-relay';
+
+export function mapInboxReceiptToA2aStatus(receipt: AgentInboxDeliveryReceipt | 'delivered' | 'queued' | 'duplicate'): { status: 'delivered' | 'failed'; reason?: string } {
+  if (receipt === 'failed') return { status: 'failed', reason: 'delivery failed' };
+  if (receipt === 'deferred' || receipt === 'queued') return { status: 'delivered', reason: 'queued' };
+  return { status: 'delivered' };
+}
 const CONVERSATION_CONTAINER_IDLE_MS = 30 * 60_000;
 const CONVERSATION_CONTAINER_SWITCH_WAIT_MS = 10 * 60_000;
 
@@ -94,12 +119,22 @@ let backendGraphWebSocketServiceInstance: BackendGraphWebSocketService | null = 
 
 export function getBackendGraphWebSocketService(): BackendGraphWebSocketService {
   if (!backendGraphWebSocketServiceInstance) {
+    if (agentExecutionReadiness.draining) throw executionAbort();
     backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService();
   }
   return backendGraphWebSocketServiceInstance;
 }
 
+export function drainAgentExecution(): Promise<void> {
+  agentExecutionReadiness.close();
+  const current = backendGraphWebSocketServiceInstance;
+  return (current?.drain() ?? Promise.resolve()).finally(() => {
+    if (backendGraphWebSocketServiceInstance === current) backendGraphWebSocketServiceInstance = null;
+  });
+}
+
 export class BackendGraphWebSocketService {
+  private readonly orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
   private readonly runLocationResolver = new AgentRunLocationResolver();
   private readonly wsService = getWebSocketClientService();
   private readonly schedulerService = getSchedulerService();
@@ -109,8 +144,24 @@ export class BackendGraphWebSocketService {
   // run in parallel. Previously this was keyed by channelId alone, which
   // made every new tab message abort the prior tab's still-running graph.
   private activeAborts = new Map<string, AbortService>();
+  /** Bounded, per-service idempotency ledger for renderer human sends. */
+  private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath }>();
+  private readonly cancelledHumanSends = new Set<string>();
+  private readonly humanSendInFlight = new Set<string>();
+  private readonly humanSendWaitRecorder = new HumanSendWaitRecorder(line => Logging.perf.log(line));
   private suspendedRuns = new Set<string>();
+  private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
+  private readonly readinessWaits = new Map<string, Set<AbortController>>();
+  private readonly dispatchedRuns = new Set<Promise<unknown>>();
+  private readonly recoveryAbort = new AbortController();
+  private recoveryStarted = false;
+  private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
+  private readonly parentInputWaitRecorder = new ParentInputWaitRecorder();
+  private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
+  private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
+  private decisionAnswerRetrying = false;
+  private decisionAnswerGeneration = 0;
   private readonly inboxReceiverResolver: AgentInboxReceiverResolver;
   private readonly inboxRunGuard: ReceiverRunGuard;
   private readonly orgMessengerFleet: OrgMessengerFleet;
@@ -126,15 +177,17 @@ export class BackendGraphWebSocketService {
   }>();
   private subscribedChannels = new Set<string>();
   private conversationContainers = new Map<string, {
+    workerMappingKey?: string;
     provider: string;
     model?: string;
+    providerCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot;
     agentId: string;
-    lifecycle: import('./AgentContainerLauncher').AgentContainerLifecycle;
-    idleTimer: ReturnType<typeof setTimeout>;
+    lifecycle:         import('./AgentContainerLauncher').AgentContainerLifecycle;
+    idleTimer:         ReturnType<typeof setTimeout>;
   }>();
   private conversationContainerStarts = new Map<string, Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
 
-  private hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
+  hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
     return [...this.activeAborts.keys()].some(key => key !== currentKey && key.endsWith(`|${ threadId }`));
   }
@@ -152,6 +205,77 @@ export class BackendGraphWebSocketService {
 
   private abortKey(channelId: string, threadId: string): string {
     return `${ channelId }|${ threadId }`;
+  }
+
+  private humanSendKey(channelId: string, threadId: string, sendId: string): string {
+    return `${ channelId }|${ threadId }|${ sendId }`;
+  }
+
+  private humanSendIds(send: HumanSendDispatch): string[] {
+    const ids = [send.sendId, ...(Array.isArray(send.coalescedSendIds) ? send.coalescedSendIds : [])];
+    return [...new Set(ids.filter(id => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))].slice(0, 101);
+  }
+
+  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected'): void {
+    for (const sendId of this.humanSendIds(send)) {
+      this.emitMessage(channelId, 'human_send_receipt', {
+        ...send,
+        sendId,
+        coalescedSendIds: undefined,
+        threadId,
+        thread_id: threadId,
+        status,
+      });
+    }
+  }
+
+  /** Accept once the backend owns the send in a graph state, never on optimistic UI alone. */
+  private acceptHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): boolean {
+    const key = this.humanSendKey(channelId, threadId, send.sendId);
+    const prior = this.humanSendReceipts.get(key);
+    if (prior) {
+      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted');
+      return true;
+    }
+    const sendIds = this.humanSendIds(send);
+    const sendKeys = sendIds.map(sendId => this.humanSendKey(channelId, threadId, sendId));
+    if (sendKeys.some(sendKey => this.cancelledHumanSends.has(sendKey))) {
+      this.emitHumanSendReceipt(channelId, send, threadId, 'cancelled');
+      for (const sendKey of sendKeys) this.humanSendInFlight.delete(sendKey);
+      return false;
+    }
+    for (const sendKey of sendKeys) {
+      this.humanSendReceipts.set(sendKey, { threadId, route: send.route, path: send.path });
+      this.humanSendInFlight.delete(sendKey);
+    }
+    if (this.humanSendReceipts.size > 2048) {
+      const oldest = this.humanSendReceipts.keys().next().value as string | undefined;
+      if (oldest) this.humanSendReceipts.delete(oldest);
+    }
+    for (const sendId of sendIds) this.humanSendWaitRecorder.accepted({ ...send, sendId, coalescedSendIds: undefined }, threadId);
+    this.emitHumanSendReceipt(channelId, send, threadId, 'accepted');
+    return true;
+  }
+
+  private rejectHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): void {
+    const key = this.humanSendKey(channelId, threadId, send.sendId);
+    const accepted = this.humanSendReceipts.get(key);
+    if (accepted) {
+      this.emitHumanSendReceipt(channelId, { ...send, route: accepted.route, path: accepted.path }, threadId, 'accepted');
+      return;
+    }
+    const sendKeys = this.humanSendIds(send).map(sendId => this.humanSendKey(channelId, threadId, sendId));
+    for (const sendKey of sendKeys) this.humanSendInFlight.delete(sendKey);
+    const status = sendKeys.some(sendKey => this.cancelledHumanSends.has(sendKey)) ? 'cancelled' : 'rejected';
+    this.emitHumanSendReceipt(channelId, send, threadId, status);
+  }
+
+  private cancelledHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): boolean {
+    const sendKeys = this.humanSendIds(send).map(sendId => this.humanSendKey(channelId, threadId, sendId));
+    if (!sendKeys.some(key => this.cancelledHumanSends.has(key))) return false;
+    this.emitHumanSendReceipt(channelId, send, threadId, 'cancelled');
+    for (const key of sendKeys) this.humanSendInFlight.delete(key);
+    return true;
   }
 
   private armConversationIdle(key: string, lifecycle: import('./AgentContainerLauncher').AgentContainerLifecycle): ReturnType<typeof setTimeout> {
@@ -173,6 +297,21 @@ export class BackendGraphWebSocketService {
 
   /** Returns true when the wake actually dispatched a turn, false when a live run is already in flight. */
   async wakeParkedAgent(channelId: string, threadId: string, message: string, agentId?: string, messageMeta: Record<string, unknown> = {}): Promise<boolean> {
+    // Do not await parked-state lookup before checking a live owner: that gap
+    // lets a busy turn finish and schedule its own continuation before this
+    // wake decides to start another graph for the same input.
+    const liveState = GraphRegistry.get(threadId);
+    const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
+    if (this.hasParentInputRun(channelId, threadId, liveState?.state)) {
+      if (liveWaiter && !liveState) {
+        console.warn(`[BackendGraphWS] Live waiter for thread ${ threadId } has no GraphRegistry state; waking without delivering the message.`);
+        agentJobLifecycle.wake(threadId);
+        return false;
+      }
+      return this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta);
+    }
+
+    await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
     const parked = await parkedAgentRehydrator.resolve(threadId);
     if (!parked) throw new Error(`Thread ${ threadId } is not a parked agent job.`);
     // The manager is blocked inside spawn_agent's own in-process wait for its
@@ -192,13 +331,10 @@ export class BackendGraphWebSocketService {
         agentJobLifecycle.wake(threadId);
         return false;
       }
-      injectSteer(delegated.state, {
-        id:        nextMessageId(),
-        role:      'user',
-        content:   `[Message from orchestrator]\n${ message }`,
-        timestamp: Date.now(),
-        metadata:  { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
-      } as any);
+      await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+        this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+        { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+        [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
       agentJobLifecycle.wake(threadId);
       return true;
     }
@@ -206,30 +342,24 @@ export class BackendGraphWebSocketService {
     // in-process waiter. Keep this wake on the same graph: inject now and
     // latch the wake for waitForWake() to consume once settlement begins.
     if (delegated && (delegated.state.metadata as any)?.delegatedRunActive) {
-      injectSteer(delegated.state, {
-        id:        nextMessageId(),
-        role:      'user',
-        content:   `[Message from orchestrator]\n${ message }`,
-        timestamp: Date.now(),
-        metadata:  { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
-      } as any);
+      await this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+        this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+        { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+        [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
       agentJobLifecycle.wake(threadId);
       return true;
     }
-    // A turn already in flight for this thread through dispatchToAgent
-    // itself (a prior dormant wake still running). Dispatching here would
-    // abort that live run out from under it. The message was already written
-    // to agent_job_messages by the caller before this call, so it is safe to
-    // leave it queued: the active run's own finally block redelivers any
-    // message still pending once it ends (see dispatchToAgent), or a CLI
-    // sub-agent picks it up at its next model-call boundary if the run keeps
-    // going.
+    // A turn already in flight for this thread through dispatchToAgent itself
+    // must receive the durable wake on its own GraphRegistry state. Never
+    // start a second graph for the same thread.
     if (this.hasActiveRun(channelId, threadId)) {
-      console.warn(`[BackendGraphWS] Deferred orchestrator wake for thread ${ threadId }: a turn is already running; the message stays queued for its next turn.`);
-      return false;
+      return this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+        this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+        { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+        [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
     }
     const receipt = await this.dispatchToAgent(channelId, channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-      `[Message from orchestrator]\n${ message }`, threadId, undefined, agentId || parked.agentId, 'system', {
+      this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')), threadId, undefined, agentId || parked.agentId, 'system', {
         source: 'orchestrator_job_message', ...messageMeta,
       });
     return receipt !== 'deferred';
@@ -249,6 +379,133 @@ export class BackendGraphWebSocketService {
     return [...unique.values()];
   }
 
+  private hasParentInput(state: AgentGraphState, kind: ParentInputWaitKind, inputId: string): boolean {
+    return state.messages.some((message: any) => Array.isArray(message?.metadata?.parentInputWait)
+      && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === kind && wait.inputId === inputId));
+  }
+
+  /** Drop active parent-input copies on abort; their durable source is what must retry. */
+  private releaseUnconsumedParentInputSteers(state: AgentGraphState): void {
+    const released = new Set((state.messages as any[]).filter(message =>
+      message?.metadata?.steerPending === true && Array.isArray(message?.metadata?.parentInputWait)));
+    if (!released.size) return;
+    state.messages.splice(0, state.messages.length, ...state.messages.filter(message => !released.has(message as any)));
+  }
+
+  private deferParentInputs(
+    kind: ParentInputWaitKind,
+    threadId: string,
+    inputIds: string[],
+    state: AgentGraphState,
+    queuedAtById: Map<string, number> = new Map(),
+  ): ParentInputWaitRecord[] {
+    const ids = [...new Set(inputIds)].filter(id => id && !this.hasParentInput(state, kind, id));
+    if (!ids.length) return [];
+    const deferredAtMs = Date.now();
+    const runId = typeof (state.metadata as any).runId === 'string' ? (state.metadata as any).runId : undefined;
+    return ids.map(inputId => this.parentInputWaitRecorder.deferred({
+      kind,
+      threadId,
+      inputId,
+      queuedAtMs: queuedAtById.get(inputId) ?? deferredAtMs,
+      deferredAtMs,
+      ...(runId ? { runId } : {}),
+    }));
+  }
+
+  private hasParentInputRun(channelId: string, threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    const metadata = state?.metadata as any;
+    return this.hasActiveRun(channelId, threadId)
+      || this.hasActiveRunOnAnotherChannel(channelId, threadId)
+      || Boolean(metadata?.runtimeRunnerActive)
+      || Boolean(metadata?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(threadId);
+  }
+
+  /** Route durable manager messages into a live graph without acknowledging before a provider boundary. */
+  steerOrchestratorMessageIfBusy(channelId: string, threadId: string, message: string, messageMeta: Record<string, unknown> = {}): boolean {
+    const graph = GraphRegistry.get(threadId);
+    if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return false;
+    const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
+    if (liveWaiter && !graph) {
+      agentJobLifecycle.wake(threadId);
+      return false;
+    }
+    const injected = this.injectActiveParentInput(channelId, threadId, 'orchestrator',
+      this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
+      { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
+      [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+    if (liveWaiter || Boolean((graph?.state.metadata as any)?.delegatedRunActive)) agentJobLifecycle.wake(threadId);
+    return injected;
+  }
+
+  private parentInputAcknowledger(
+    channelId: string,
+    threadId: string,
+    records: ParentInputWaitRecord[],
+    metadata: Record<string, any>,
+    completionConsumption?: CompletionConsumptionRecorder,
+  ): () => Promise<void> {
+    return async() => {
+      const completionIds = new Set(records.filter(wait => wait.kind === 'completion').map(wait => wait.inputId));
+      const completions = (Array.isArray(metadata.completionEntries) ? metadata.completionEntries as PendingCompletion[] : [])
+        .filter(entry => completionIds.has(CompletionKey.of(entry)));
+      for (const entry of completions) {
+        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+        await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+      }
+      (completionConsumption ?? this.activeCompletionConsumptions.get(this.abortKey(channelId, threadId)))?.confirmConsumed(completions);
+
+      const jobMessageIds = records.filter(wait => wait.kind === 'orchestrator').map(wait => wait.inputId);
+      if (jobMessageIds.length) await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, threadId);
+
+      const inboxMessageIds = records.filter(wait => wait.kind === 'agent_inbox').map(wait => wait.inputId);
+      if (inboxMessageIds.length) await this.agentInbox.acknowledgeEntries({ channel: channelId, threadId }, inboxMessageIds);
+    };
+  }
+
+  private injectActiveParentInput(
+    channelId: string,
+    threadId: string,
+    kind: ParentInputWaitKind,
+    content: string,
+    metadata: Record<string, any>,
+    inputIds: string[],
+    completionEntries: PendingCompletion[] = [],
+    queuedAtById: Map<string, number> = new Map(),
+  ): boolean {
+    const graph = GraphRegistry.get(threadId);
+    const state = graph?.state as AgentGraphState | undefined;
+    if (!state || !this.hasParentInputRun(channelId, threadId, state)) return false;
+    const ids = [...new Set(inputIds.filter(Boolean))];
+    const existing = ids.filter(id => this.hasParentInput(state, kind, id));
+    const newIds = ids.filter(id => !existing.includes(id));
+    if (ids.length && !newIds.length) return existing.length > 0;
+    const records = this.deferParentInputs(kind, threadId, newIds, state, queuedAtById);
+    if (newIds.length && !records.length) return existing.length > 0;
+    const selectedCompletions = kind === 'completion'
+      ? completionEntries.filter(entry => records.some(wait => wait.inputId === CompletionKey.of(entry)))
+      : [];
+    const nextMetadata = {
+      ...metadata,
+      ...(selectedCompletions.length ? { completionEntries: selectedCompletions } : {}),
+      ...(records.length ? { parentInputWait: records } : {}),
+    };
+    if (kind === 'completion') this.activeCompletionConsumptions.get(this.abortKey(channelId, threadId))?.recordInjected(selectedCompletions);
+    injectSteer(state as any, {
+      id: nextMessageId(),
+      role: 'user',
+      content,
+      timestamp: Date.now(),
+      metadata: nextMetadata,
+    } as any, records.length ? {
+      recorder: this.parentInputWaitRecorder,
+      onConsumed: this.parentInputAcknowledger(channelId, threadId, records, nextMetadata, this.activeCompletionConsumptions.get(this.abortKey(channelId, threadId))),
+    } : undefined);
+    for (const record of records) this.parentInputWaitRecorder.injected(record);
+    return true;
+  }
+
   /** True while a turn is in flight for this thread (an idle chat is not running). */
   hasActiveRun(channelId: string, threadId: string): boolean {
     return this.activeAborts.has(this.abortKey(channelId, threadId));
@@ -265,19 +522,37 @@ export class BackendGraphWebSocketService {
     return this.runInConversationContainer(state, channelId, threadId, action, onProgress, signal);
   }
 
-  private async runInConversationContainer<T>(state: AgentGraphState, channelId: string, threadId: string, action: () => T, onProgress?: (message: string) => void, signal?: AbortSignal): Promise<Awaited<T>> {
-    const { modelRouter } = await import('../languagemodels/modelRouter');
+  private async runInConversationContainer<T>(state: AgentGraphState, channelId: string, threadId: string, action: () => T, onProgress?: (message: string) => void, signal?: AbortSignal, assertOwner: () => void = () => {}): Promise<Awaited<T>> {
+    const routed = await this.resolveConversationContainerModel(state, signal);
+    assertOwner();
+    const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
+    return executeWithContainerLifecycleRecovery(
+      () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
+      lost => { assertOwner(); return this.recoverConversationContainer(channelId, threadId, provider, state, lost) },
+      action,
+    );
+  }
+
+  private async resolveConversationContainerModel(state: AgentGraphState, signal?: AbortSignal): Promise<ModelCandidate | undefined> {
+    const { InheritedModelUnavailableError, modelRouter } = await import('../languagemodels/modelRouter');
     const routedAgentId = resolveAgentIdentity(state.metadata);
     const definition = routedAgentId ? await agentDefinitionService.findBySlug(routedAgentId).catch(() => null) : null;
     const { effectiveModelChoice } = await import('../languagemodels/threadModelChoice');
-    const choice = effectiveModelChoice({ provider: state.metadata.agent?.provider, model: state.metadata.agent?.model, metadata: state.metadata, agentChoice: definition?.model_choice });
-    const routed = (await modelRouter.resolve('agents', choice))[0];
-    const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
-    return executeWithContainerLifecycleRecovery(
-      () => acquireWhenReady(() => this.conversationContainer(channelId, threadId, provider, state), message => onProgress?.(message), signal),
-      lost => this.recoverConversationContainer(channelId, threadId, provider, state, lost),
-      action,
-    );
+    const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
+    const inherited = !(state.metadata as any).workerModelChatOverride && state.metadata.inheritedResumeModel;
+    const choice = workerRoute ? undefined : effectiveModelChoice({ provider: state.metadata.agent?.provider, model: state.metadata.agent?.model, effort: state.metadata.agent?.effort, metadata: state.metadata, agentChoice: definition?.model_choice });
+    const { resolveModelSlot } = await import('../languagemodels/modelSlotRouting');
+    const target = resolveModelSlot(state.metadata as any) === 'subconscious' ? 'subconscious' : 'agents';
+    let candidates: ModelCandidate[];
+    if (workerRoute) candidates = await workerModelRouting.resolveRoute(workerRoute, signal);
+    else if (inherited) {
+      try { candidates = [await modelRouter.checkInheritedResume(inherited)]; }
+      catch (error) {
+        if (!(error instanceof InheritedModelUnavailableError)) throw error;
+        candidates = await modelRouter.resolve(target, choice);
+      }
+    } else candidates = await modelRouter.resolve(target, choice);
+    return candidates[0];
   }
 
   constructor(private readonly turnPreparer = new DelegatedTurnPreparer(), dependencies: { inboxRepository?: AgentInboxRepository; inboxReceiverResolver?: AgentInboxReceiverResolver; inboxRunGuard?: ReceiverRunGuard } = {}) {
@@ -285,11 +560,11 @@ export class BackendGraphWebSocketService {
     this.inboxRunGuard = dependencies.inboxRunGuard ?? new ReceiverRunGuard();
     this.inboxReceiverResolver = dependencies.inboxReceiverResolver ?? new DurableAgentInboxReceiverResolver(
       agentJobProvider.jobs,
-      channel => this.inboxThread({ channel }) ?? GraphRegistry.findThreadByChannel(channel),
+      channel => GraphRegistry.findThreadsByChannel(channel).map(candidate => ({ ...candidate, executing: this.hasActiveRun(channel, candidate.threadId) || this.inboxRunGuard.isActive({ channel, threadId: candidate.threadId }) })),
     );
     this.agentInbox = new AgentInbox(repository, {
       isRunning: target => this.inboxRunGuard.isActive(target) || this.inboxThread(target) !== undefined,
-      wake: async(target, batch, entries) => this.wakeInbox(target, batch, entries),
+      wake: async(target, batch, entries, context) => this.wakeInbox(target, batch, entries, context),
     }, this.inboxRunGuard);
     const orgSession = new DesktopOrgCloudSession();
     this.orgMessengerFleet = new OrgMessengerFleet(
@@ -312,14 +587,17 @@ export class BackendGraphWebSocketService {
   /** Lazy so bare test instances (Object.create) still get one. */
   private get delegatedCompletionHandoff(): DelegatedCompletionHandoff {
     return this.completionHandoff ??= new DelegatedCompletionHandoff(
-      { take: takeAgentCompletions, format: formatCompletionBatch },
+      { take: takeAgentCompletions, format: formatCompletionBatch, currentEntries: (...args) => completionInboxStore.currentEntries(...args) },
       agentJobLifecycle,
       {
         firstDelivered: entry => agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now()),
         acknowledge:    entry => agentJobProvider.completionAcknowledgements.acknowledge(entry),
       },
-      (state, message) => { injectSteer(state as any, message) },
+      (state, message, options) => { injectSteer(state as any, message, options) },
       nextMessageId,
+      Date.now,
+      this.parentInputWaitRecorder,
+      (channel, threadId, entries) => this.activeCompletionConsumptions.get(this.abortKey(channel, threadId))?.confirmConsumed(entries),
     );
   }
 
@@ -365,24 +643,318 @@ export class BackendGraphWebSocketService {
     this.orgMessengerFleet.onLiveEvent(topic, orgId);
   }
 
+  /** Store a Cloud message by its immutable id before returning to the cursor owner. */
+  async receiveRemoteA2a(input: A2aInboundEnvelope | RemoteA2aStopEnvelope): Promise<'duplicate' | 'queued' | 'delivered'> {
+    const envelope = this.validateRemoteA2aInput(input);
+    const stop = 'localAgentId' in envelope ? envelope : undefined;
+    const localAgentId = stop?.localAgentId ?? (envelope as A2aInboundEnvelope).recipientLocalAgentId;
+    const localThreadId = envelope.localThreadId;
+    // Remote Cloud roots are mapped by the listener to a dedicated local thread.
+    // Never resolve a bare agent name here: that can pick the human's current chat.
+    const target: AgentInboxTarget = { channel: localAgentId, threadId: localThreadId, agentId: localAgentId };
+    const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
+    const messageId = stop
+      ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
+      : `cloud-a2a:${ cloudMessageId }`;
+    const inboxEnvelope = stop
+      ? {
+        from: 'remote-a2a-system',
+        kind: 'peer' as const,
+        body: 'Remote A2A thread stopped after reaching the hop limit of ' + String(stop.maxHops) + '.',
+        ids: {
+          messageId,
+          remoteA2aStop: {
+            serverId: stop.serverId,
+            channelId: stop.channelId,
+            threadRootId: stop.threadRootId,
+            maxHops: stop.maxHops,
+            cloudMessageId: stop.cloudMessageId,
+          },
+        },
+      }
+      : {
+        from: (envelope as A2aInboundEnvelope).sender.ownerDisplayName,
+        kind: 'peer' as const,
+        body: (envelope as A2aInboundEnvelope).body,
+        senderLabel: (envelope as A2aInboundEnvelope).sender.displayName,
+        ids: { messageId, remoteA2a: envelope as A2aInboundEnvelope },
+      };
+    const receipt = await this.agentInbox.receive({
+      envelope: inboxEnvelope,
+      target: { ...target, agentId: localAgentId },
+    }, { returnAfterDurableEnqueue: true });
+    if (receipt !== 'duplicate') {
+      const metadata = stop
+        ? { remoteA2aStop: {
+          serverId: stop.serverId,
+          channelId: stop.channelId,
+          threadRootId: stop.threadRootId,
+          maxHops: stop.maxHops,
+          cloudMessageId: stop.cloudMessageId,
+        } }
+        : { remoteA2a: envelope as A2aInboundEnvelope };
+      this.emitMessage(localAgentId, 'remote_a2a_card', { threadId: localThreadId, metadata });
+    }
+    return receipt;
+  }
+
+  /** Durably surfaces a permanent poison-message skip in its isolated local A2A thread. */
+  async surfaceRemoteA2aSkipNotice(notice: RemoteA2aSkipNotice): Promise<void> {
+    const value = this.validateRemoteA2aSkipNotice(notice);
+    const target: AgentInboxTarget = { channel: value.localAgentId, threadId: value.localThreadId, agentId: value.localAgentId };
+    const messageId = `cloud-a2a-skip:${ encodeURIComponent(value.serverId) }:${ encodeURIComponent(value.channelId) }:${ encodeURIComponent(value.cloudMessageId) }:${ encodeURIComponent(value.localAgentId) }`;
+    await this.agentInbox.receive({
+      target,
+      envelope: {
+        from: 'remote-a2a-system',
+        kind: 'peer',
+        senderLabel: 'A2A delivery',
+        body: `Remote A2A message at Cloud sequence ${ value.seq } was skipped so later messages could continue. Reason: ${ value.reason }`,
+        ids: { messageId, remoteA2aSkip: value },
+      },
+    }, { returnAfterDurableEnqueue: true });
+  }
+
+  private validateRemoteA2aInput(input: unknown): A2aInboundEnvelope | RemoteA2aStopEnvelope {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A envelope');
+    const value = input as Record<string, unknown>;
+    const requiredText = (field: string, maxLength = 256): string => {
+      const item = value[field];
+      if (typeof item !== 'string' || !item.trim() || item.length > maxLength) throw new Error('Invalid remote A2A ' + field);
+      return item;
+    };
+    const isLocalAgentId = (agentId: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(agentId);
+    if (typeof value.localAgentId === 'string') {
+      const localAgentId = requiredText('localAgentId', 128);
+      const localThreadId = requiredText('localThreadId');
+      const maxHops = value.maxHops;
+      if (!isLocalAgentId(localAgentId) || !Number.isSafeInteger(maxHops) || Number(maxHops) < 1) {
+        throw new Error('Invalid remote A2A stop envelope');
+      }
+      return {
+        serverId: requiredText('serverId'),
+        channelId: requiredText('channelId'),
+        threadRootId: requiredText('threadRootId'),
+        localThreadId,
+        maxHops: Number(maxHops),
+        cloudMessageId: requiredText('cloudMessageId'),
+        localAgentId,
+      };
+    }
+
+    const senderValue = value.sender;
+    if (!senderValue || typeof senderValue !== 'object' || Array.isArray(senderValue)) throw new Error('Invalid remote A2A sender');
+    const sender = senderValue as Record<string, unknown>;
+    const text = (source: Record<string, unknown>, field: string, maxLength = 256): string => {
+      const item = source[field];
+      if (typeof item !== 'string' || !item.trim() || item.length > maxLength) throw new Error('Invalid remote A2A ' + field);
+      return item;
+    };
+    const recipientLocalAgentId = requiredText('recipientLocalAgentId', 128);
+    const localThreadId = requiredText('localThreadId');
+    const seq = value.seq;
+    const hopCount = value.hopCount;
+    const body = value.body;
+    if (!isLocalAgentId(recipientLocalAgentId)
+      || !Number.isSafeInteger(seq) || Number(seq) < 1
+      || !Number.isSafeInteger(hopCount) || Number(hopCount) < 1
+      || typeof body !== 'string' || !body.trim() || body.length > 4000) {
+      throw new Error('Invalid remote A2A message envelope');
+    }
+    const deviceLabel = sender.deviceLabel;
+    if (deviceLabel !== null && typeof deviceLabel !== 'string') throw new Error('Invalid remote A2A device label');
+    return {
+      cloudMessageId: requiredText('cloudMessageId'),
+      serverId: requiredText('serverId'),
+      channelId: requiredText('channelId'),
+      threadRootId: requiredText('threadRootId'),
+      localThreadId,
+      seq: Number(seq),
+      body,
+      hopCount: Number(hopCount),
+      sender: {
+        registrationId: text(sender, 'registrationId'),
+        displayName: text(sender, 'displayName'),
+        ownerDisplayName: text(sender, 'ownerDisplayName'),
+        deviceId: text(sender, 'deviceId'),
+        deviceLabel: deviceLabel as string | null,
+      },
+      recipientRegistrationId: requiredText('recipientRegistrationId'),
+      recipientLocalAgentId,
+      receivedAt: requiredText('receivedAt', 64),
+    };
+  }
+
+  private validateRemoteA2aSkipNotice(input: unknown): RemoteA2aSkipNotice {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A skip notice');
+    const value = input as Record<string, unknown>;
+    const text = (field: string, maxLength = 256): string => {
+      const item = value[field];
+      if (typeof item !== 'string' || !item.trim() || item.length > maxLength) throw new Error('Invalid remote A2A skip notice ' + field);
+      return item;
+    };
+    const seq = value.seq;
+    if (!Number.isSafeInteger(seq) || Number(seq) < 0) throw new Error('Invalid remote A2A skip notice sequence');
+    const localAgentId = text('localAgentId', 128);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(localAgentId)) throw new Error('Invalid remote A2A skip notice agent');
+    return {
+      cloudMessageId: text('cloudMessageId'),
+      serverId: text('serverId'),
+      channelId: text('channelId'),
+      threadRootId: text('threadRootId'),
+      localThreadId: text('localThreadId'),
+      localAgentId,
+      seq: Number(seq),
+      reason: text('reason', 512),
+    };
+  }
+
   private inboxThread(target: AgentInboxTarget): string | undefined {
-    if (target.threadId && this.hasActiveRun(target.channel, target.threadId)) return target.threadId;
+    if (target.threadId) return this.hasActiveRun(target.channel, target.threadId) ? target.threadId : undefined;
     const prefix = `${ target.channel }|`;
     return [...this.activeAborts.keys()].find(key => key.startsWith(prefix))?.slice(prefix.length);
   }
 
-  private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
+  private readonly deliveringDecisionThreads = new Set<string>();
+
+  private decisionThreadOwned(channel: string, threadId: string): boolean {
+    const metadata = GraphRegistry.get(threadId)?.state.metadata as any;
+    return this.hasActiveRun(channel, threadId) || !!metadata?.runtimeRunnerActive || !!metadata?.delegatedRunActive || agentJobLifecycle.hasLiveWaiter(threadId);
+  }
+
+  private async retryDecisionAnswers(): Promise<void> {
+    clearTimeout(this.decisionAnswerRetry); this.decisionAnswerRetry = undefined;
+    if (agentExecutionReadiness.draining) return;
+    if (this.decisionAnswerRetrying) { this.decisionAnswerRetry = setTimeout(() => { this.retryDecisionAnswers() }, 15_000); this.decisionAnswerRetry.unref?.(); return }
+    this.decisionAnswerRetrying = true;
+    const generation = this.decisionAnswerGeneration;
+    let pending = true;
+    try {
+      const { decisionService } = await import('./DecisionService');
+      const targets = await decisionService.pendingAnswerTargets([...this.deliveringDecisionThreads]);
+      if (generation !== this.decisionAnswerGeneration) return;
+      pending = targets.length > 0;
+      for (const target of targets) if (!this.inboxThread(target)) this.agentInbox.flush(target).catch(error => console.warn('[BackendGraphWS] Answer remains queued:', error?.name));
+    } catch { /* Durable records remain queued while storage reconnects. */ } finally { this.decisionAnswerRetrying = false }
+    if (generation !== this.decisionAnswerGeneration) return;
+    if (pending && !agentExecutionReadiness.draining) {
+      this.decisionAnswerRetry = setTimeout(() => { this.retryDecisionAnswers() }, 15_000);
+      this.decisionAnswerRetry.unref?.();
+    }
+  }
+
+  private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
+    if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip)) {
+      for (const entry of entries) {
+        const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip;
+        const receipt = remote
+          ? await this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true)
+          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
+        if (receipt === 'accepted') await this.agentInbox.acknowledgeEntries(target, [entry.envelope.ids.messageId]);
+        if (receipt !== 'accepted') return receipt;
+      }
+      return 'accepted';
+    }
+    return this.wakeInboxBatch(target, batch, entries);
+  }
+
+  private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxDeliveryReceipt> {
     const threadId = target.threadId || this.inboxThread(target);
-    return await this.dispatchToAgent(
+    const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
+    const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
+      || Boolean((targetState?.metadata as any)?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(threadId));
+    const inboxMessageId = entry.envelope.ids.messageId;
+    const metadata = {
+      source: 'agent_inbox',
+      inputSource: 'system',
+      inboxMessageIds: [inboxMessageId],
+      ...(entry.envelope.ids.remoteA2a ? { remoteA2a: entry.envelope.ids.remoteA2a } : {}),
+      ...(entry.envelope.ids.remoteA2aStop ? { remoteA2aStop: entry.envelope.ids.remoteA2aStop } : {}),
+      ...(entry.envelope.ids.remoteA2aSkip ? { remoteA2aSkip: entry.envelope.ids.remoteA2aSkip } : {}),
+    };
+    const content = this.agentInbox.render([entry]);
+    if (activeThreadRun && threadId) {
+      const injected = await this.injectActiveParentInput(
+        target.channel,
+        threadId,
+        'agent_inbox',
+        content,
+        metadata,
+        [inboxMessageId],
+        [],
+        new Map([[inboxMessageId, entry.queuedAtMs ?? Date.now()]]),
+      );
+      return injected ? 'deferred' : 'failed';
+    }
+    // AgentInbox.flush owns this reservation while calling wake; only an
+    // independently active reservation should defer an otherwise idle wake.
+    if (this.inboxThread(target) || (this.inboxRunGuard.isActive(target) && !runGuardReserved)) return 'deferred';
+    return this.dispatchToAgent(
       target.channel,
       target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-      batch,
+      content,
       threadId,
       undefined,
-      target.agentId,
+      target.agentId || target.channel,
       'system',
-      { source: 'agent_inbox', inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId), relayed: entries.some(entry => entry.envelope.ids.relayed === true) },
+      metadata,
     );
+  }
+
+  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
+    const human = entries.every(entry => entry.envelope.kind === 'human');
+    const threadId = target.threadId || this.inboxThread(target);
+    const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
+    const activeThreadRun = !!target.threadId && (this.hasActiveRun(target.channel, target.threadId)
+      || Boolean((targetState?.metadata as any)?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(target.threadId));
+    const steerEntries = entries.filter(entry => entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision');
+    if (activeThreadRun && steerEntries.length) {
+      const inboxMessageIds = steerEntries.map(entry => entry.envelope.ids.messageId);
+      const queuedAtById = new Map(steerEntries.map(entry => [entry.envelope.ids.messageId, entry.queuedAtMs ?? Date.now()] as [string, number]));
+      await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', this.agentInbox.render(steerEntries), {
+        source: 'agent_inbox',
+        inputSource: 'system',
+        inboxMessageIds,
+        relayed: steerEntries.some(entry => entry.envelope.ids.relayed === true),
+      }, inboxMessageIds, [], queuedAtById);
+      // Deferred is intentionally not acknowledged: the provider-boundary
+      // callback owns that transition, while Stop falls back to the durable row.
+      return 'deferred';
+    }
+    if (this.inboxThread(target) || this.inboxRunGuard.isActive(target)
+      || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))) return 'deferred';
+    if (human && threadId) this.deliveringDecisionThreads.add(threadId);
+    try {
+      let receiverAgentId = target.agentId;
+      if (human) {
+        const recordedIdentity = entries[0]?.target?.agentId;
+        // On the shared desktop channel the recorded receiver may be only the transport default
+        // (conversation_history.agent_id); an exact agent saved on the thread is the real role.
+        const recordedSharedDefault = target.channel === SULLA_DESKTOP_CHANNEL_ID && recordedIdentity === SULLA_DESKTOP_CHANNEL_ID;
+        let savedIdentity = (!recordedIdentity || recordedSharedDefault) && threadId ? resolveAgentIdentity((GraphRegistry.get(threadId)?.state ?? await loadThreadState(threadId))?.metadata) : '';
+        // After a restart or Redis expiry the graph is rebuilt with only the shared default identity;
+        // the exact agent the user selected on the linked chat is then the saved role. A failed read
+        // throws, so the answer stays undelivered for retry instead of running on the default agent.
+        if (target.channel === SULLA_DESKTOP_CHANNEL_ID && threadId && (!recordedIdentity || recordedSharedDefault) && (!savedIdentity || savedIdentity === SULLA_DESKTOP_CHANNEL_ID)) {
+          const selected = await ConversationThreadStore.findSelectedAgent(threadId);
+          if (selected && selected !== SULLA_DESKTOP_CHANNEL_ID) savedIdentity = selected;
+        }
+        receiverAgentId = (recordedSharedDefault ? savedIdentity || recordedIdentity : recordedIdentity || savedIdentity) || target.agentId || (target.channel !== SULLA_DESKTOP_CHANNEL_ID && target.channel !== HEARTBEAT_CHANNEL_ID ? target.channel : undefined);
+      }
+      return await this.dispatchToAgent(
+        target.channel,
+        target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+        batch,
+        threadId,
+        undefined,
+        receiverAgentId,
+        human ? 'keyboard' : 'system',
+        { source: 'agent_inbox', workerMappingNewHumanTurn: human, inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId), relayed: entries.some(entry => entry.envelope.ids.relayed === true) },
+        entries.filter(entry => entry.envelope.ids.messageId.startsWith('decision-answer:')).map(entry => ({ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt ?? ''), body: entry.envelope.body })),
+      );
+    } finally { if (human && threadId) this.deliveringDecisionThreads.delete(threadId); }
   }
 
   /**
@@ -395,14 +967,48 @@ export class BackendGraphWebSocketService {
    * it (and the job it is waiting to complete) blocked forever.
    */
   private async handleCompletionWake(channelId: string, threadId: string): Promise<void> {
-    if (this.hasActiveRun(channelId, threadId)) return;
+    await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+    if (this.hasActiveRun(channelId, threadId)) {
+      const claimed = takeAgentCompletions(channelId, threadId);
+      if (!claimed.length) return;
+      const regular = claimed.filter(entry => !CompletionKey.isStall(entry));
+      const stalls = claimed.filter(entry => CompletionKey.isStall(entry));
+      if (regular.length) {
+        // Do not await advisory-stall validation before steering real helper
+        // results: a later completion could otherwise overtake this batch.
+        const queuedAtById = new Map(regular.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
+        const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(regular), {
+          source: 'sub_agent_completion',
+          inputSource: 'system',
+          completionEntries: regular,
+        }, regular.map(CompletionKey.of), regular, queuedAtById);
+        if (!injected) for (const entry of regular) {
+          if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
+          else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+        }
+      }
+      if (stalls.length) {
+        const currentStalls = await completionInboxStore.currentEntries(channelId, threadId, stalls);
+        if (!currentStalls.length) return;
+        const queuedAtById = new Map(currentStalls.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
+        const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(currentStalls), {
+          source: 'sub_agent_completion',
+          inputSource: 'system',
+          completionEntries: currentStalls,
+        }, currentStalls.map(CompletionKey.of), currentStalls, queuedAtById);
+        if (!injected) for (const entry of currentStalls) {
+          if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
+          else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+        }
+      }
+      return;
+    }
     const delegated = GraphRegistry.get(threadId);
     // A runner-owned delegated manager (parked or mid-turn) gets the batch
     // injected and its runner woken; never a second, disconnected turn.
     if (await this.delegatedCompletionHandoff.deliver(channelId, threadId, delegated?.state as any)) return;
     const entries = takeAgentCompletions(channelId, threadId);
     if (!entries.length) return;
-    const content = formatCompletionBatch(entries);
     // Same trigger mapping as handleChannelMessage: only heartbeat has its own
     // trigger; mobile-relay and custom agent channels dispatch as sulla-desktop.
     const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
@@ -419,8 +1025,8 @@ export class BackendGraphWebSocketService {
       }
       const parked = await parkedAgentRehydrator.resolve(threadId);
       const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      return this.dispatchToAgent(channelId, triggerType, content, threadId, undefined, threadAgentId, 'system', {
-        source: 'sub_agent_completion', completionEntries: entries,
+      return this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
+        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
       });
     }).catch(err => {
       // Requeue (enqueue would drop these claimed entries as duplicates) with
@@ -431,9 +1037,23 @@ export class BackendGraphWebSocketService {
     });
   }
 
+  async drain(): Promise<void> {
+    this.recoveryAbort.abort();
+    for (const waits of this.readinessWaits.values()) for (const wait of waits) wait.abort();
+    this.unsubscribes.forEach(unsubscribe => unsubscribe());
+    this.unsubscribes = [];
+    agentWaitProvider.scheduler.stop();
+    for (const abort of this.activeAborts.values()) abort.abort();
+    GraphRegistry.abortRuntimeRuns();
+    await Promise.all([Promise.allSettled([...this.dispatchedRuns]), settleHiddenAgentRuns()]);
+    this.dispose();
+  }
+
   dispose(): void {
     this.orgMessagingAbort?.abort();
     this.orgMessagingAbort = undefined;
+    this.decisionAnswerGeneration++;
+    clearTimeout(this.decisionAnswerRetry); this.decisionAnswerRetry = undefined;
     this.unsubscribes.forEach(unsub => unsub());
     this.unsubscribes = [];
     for (const [, abort] of this.activeAborts) {
@@ -490,6 +1110,7 @@ export class BackendGraphWebSocketService {
     threadId: string,
     provider: string,
     state: AgentGraphState,
+    recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const agentId = String((state.metadata as any).agentId ?? state.metadata.wsChannel ?? '');
@@ -512,7 +1133,7 @@ export class BackendGraphWebSocketService {
         await starting.catch(() => undefined);
         continue;
       }
-      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key);
+      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot);
       this.conversationContainerStarts.set(key, start);
       try {
         return await start;
@@ -527,8 +1148,48 @@ export class BackendGraphWebSocketService {
 
   private async createOrReuseConversationContainer(
     channelId: string, threadId: string, provider: string, state: AgentGraphState, key: string,
+    recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const existing = this.conversationContainers.get(key);
+    const metadata = state.metadata as any;
+    const route = !metadata.workerModelChatOverride && metadata.workerModelRoute;
+    let providerCliSnapshot = recoveryCliSnapshot;
+    const delegatedJobId = metadata.delegatedJobId ?? metadata.workerModelTask?.jobId;
+    const recordedTaskIndex = Number.isInteger(metadata.delegatedTaskIndex)
+      ? Number(metadata.delegatedTaskIndex)
+      : (Number.isInteger(metadata.workerModelTask?.taskIndex) ? Number(metadata.workerModelTask.taskIndex) : undefined);
+    let delegatedTaskIndex = recordedTaskIndex;
+    let workspacePath: string | undefined;
+    let recoverExistingWorkspace = false;
+    if (delegatedJobId) {
+      const { getJob } = await import('../tools/agents/jobRegistry');
+      const job = await getJob(String(delegatedJobId));
+      if (!job) throw new Error(`Delegated job ${ String(delegatedJobId) } is no longer available`);
+      if (delegatedTaskIndex === undefined) {
+        const matchingTaskIndexes = job.tasks.flatMap((task, index) => task.threadId === threadId ? [index] : []);
+        if (matchingTaskIndexes.length === 1) delegatedTaskIndex = matchingTaskIndexes[0];
+      }
+      if (!Number.isInteger(delegatedTaskIndex) || delegatedTaskIndex! < 0) {
+        throw new Error(`Delegated thread ${ threadId } does not match a saved task in job ${ String(delegatedJobId) }`);
+      }
+      const task = job.tasks[delegatedTaskIndex!];
+      if (!task || task.threadId !== threadId) {
+        throw new Error(`Delegated thread ${ threadId } does not match a saved task in job ${ String(delegatedJobId) }`);
+      }
+      providerCliSnapshot ??= task?.providerCliSnapshot;
+      workspacePath = task?.workspacePath;
+      recoverExistingWorkspace = Boolean(workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey));
+    } else if (!providerCliSnapshot) {
+      // Ordinary chats capture the approved selection once per root container.
+      // A vanished container passes its captured snapshot through recovery; an
+      // existing lifecycle keeps its own snapshot even when settings change.
+      providerCliSnapshot = recoveryCliSnapshot ?? existing?.providerCliSnapshot;
+      if (!providerCliSnapshot && !existing && !recoveryCliSnapshot) {
+        const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
+        providerCliSnapshot = await captureProviderCliSnapshot();
+      }
+    }
+    let workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot ?? null]);
     const model = state.metadata.agent?.model;
     // The container's capability token, Files actor and runtime binding all
     // carry the agent it was built for (AgentContainerLauncher), so it is
@@ -544,7 +1205,7 @@ export class BackendGraphWebSocketService {
     // Compare what the container's provider bridge actually pins: slot aliases
     // ('primary', …) pin nothing, while 'fast' pins the resolved light model.
     const pinned = (value: string | undefined) => cliPinnedModelId(provider, value);
-    if (existing && !existing.lifecycle.closed && existing.agentId === agentId && ((existing.provider === provider && pinned(existing.model) === pinned(model)) || inUse)) {
+    if (existing && existing.workerMappingKey === workerMappingKey && !existing.lifecycle.closed && existing.agentId === agentId && ((existing.provider === provider && pinned(existing.model) === pinned(model)) || inUse)) {
       clearTimeout(existing.idleTimer);
       return existing.lifecycle;
     }
@@ -557,14 +1218,27 @@ export class BackendGraphWebSocketService {
         .catch(error => console.warn('[BackendGraphWS] Failed to close dead conversation container:', error));
       this.conversationContainers.delete(key);
     }
+    // Closing an idle or switched ordinary root is a new container launch, so
+    // it adopts the current approved CLI selection. Recovery is the exception:
+    // it must retain the vanished root's snapshot.
+    if (!delegatedJobId && !recoveryCliSnapshot && existing) {
+      const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
+      providerCliSnapshot = await captureProviderCliSnapshot();
+      workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot]);
+    }
     const { createAgentContainerLifecycle } = await import('./AgentContainerLauncher');
     const lifecycle = await createAgentContainerLifecycle({
-      jobId: `chat-${ threadId }`, taskIndex: 0, provider,
-      model, state,
+      kind: delegatedJobId ? 'delegated' : 'chat',
+      jobId: delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+      taskIndex: delegatedJobId ? delegatedTaskIndex! : 0,
+      provider,
+      model, state, providerCliSnapshot, workspacePath,
+      recoverExistingWorkspace,
+      legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey: conversationPersistenceKey(channelId, threadId, state),
     });
     const idleTimer = this.armConversationIdle(key, lifecycle);
-    this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer });
+    this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
     return lifecycle;
   }
 
@@ -577,6 +1251,7 @@ export class BackendGraphWebSocketService {
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const current = this.conversationContainers.get(key);
+    const recoveryCliSnapshot = current?.lifecycle === lost ? current.providerCliSnapshot : undefined;
     if (current?.lifecycle === lost) {
       clearTimeout(current.idleTimer);
       this.conversationContainers.delete(key);
@@ -584,7 +1259,7 @@ export class BackendGraphWebSocketService {
     await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
       .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
     console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-    return await this.conversationContainer(channelId, threadId, provider, state);
+    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
   }
 
   /**
@@ -595,10 +1270,18 @@ export class BackendGraphWebSocketService {
   reinitialize(): void {
     console.log('[BackendGraphWS] reinitialize — re-subscribing to all channels after system resume');
     this.dispose();
-    this.initialize();
+    this.initialize(false);
+    this.retryDecisionAnswers();
   }
 
-  private initialize(): void {
+  private initialize(recover = true): void {
+    const subscriptionGeneration = this.decisionAnswerGeneration;
+    import('./DecisionService').then(({ decisionService }) => {
+      if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
+      this.unsubscribes.push(decisionService.subscribe(record => {
+        if (record.answerDelivery === 'queued') this.retryDecisionAnswers();
+      }));
+    });
     this.wsService.connect(SULLA_DESKTOP_CHANNEL_ID);
     const sullaUnsub = this.wsService.onMessage(SULLA_DESKTOP_CHANNEL_ID, (msg) => {
       this.handleChannelMessageSafely(SULLA_DESKTOP_CHANNEL_ID, 'sulla-desktop', msg);
@@ -644,44 +1327,182 @@ export class BackendGraphWebSocketService {
     this.deregisterAgent('workbench').catch(err =>
       console.warn('[BackendGraphWS] Failed to clear retired agent registration:', err));
 
-    // Subscribe to every enabled custom-agent channel stored in Postgres.
-    this.subscribeToAgentChannels().catch(err =>
-      console.warn('[BackendGraphWS] Failed to subscribe to agent channels:', err));
+    if (recover && !this.recoveryStarted) {
+      this.recoveryStarted = true;
+      this.recoverWhenReady().catch(error => {
+        if (error?.name !== 'AbortError') console.warn('[BackendGraphWS] Agent recovery failed:', error);
+      });
+    } else if (!recover) {
+      this.subscribeWhenReady().catch(error => {
+        if (error?.name !== 'AbortError') console.warn('[BackendGraphWS] Channel resubscription failed:', error);
+      });
+    }
+  }
 
-    // The database-backed completion outbox must replay only after the graph
-    // channels are subscribed; otherwise a recovered wake can be emitted into
-    // an empty in-process bus and incorrectly acknowledged as delivered.
-    recoverPendingAgentCompletions().catch(err =>
-      console.warn('[BackendGraphWS] Failed to recover agent completions:', err));
-    this.agentInbox.replayPending().catch(err =>
-      console.warn('[BackendGraphWS] Failed to replay pending agent inbox messages:', err));
-    const interruptedRecovery = new InterruptedAgentRecoveryService(
-      agentJobProvider.states,
-      async(job, taskIndex) => {
+  private async subscribeWhenReady(): Promise<void> {
+    await agentExecutionReadiness.wait(this.recoveryAbort.signal);
+    await this.subscribeToAgentChannels();
+  }
+
+  private async recoverWhenReady(): Promise<void> {
+    for (;;) {
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      try {
+        await this.recoverRuntimeWork();
+        return;
+      } catch (error: any) {
+        if (error?.name === 'AbortError' || this.recoveryAbort.signal.aborted) return;
+        console.warn('[BackendGraphWS] Agent recovery waiting for services:', error);
+        await new Promise(resolve => setTimeout(resolve, 3000));
+      }
+    }
+  }
+
+  private async recoverRuntimeWork(): Promise<void> {
+    const { awaitAgentContainerRuntimeRehydration, probeAgentContainerRuntime } = await import('./AgentContainerRuntimeRegistry');
+    await awaitAgentContainerRuntimeRehydration();
+    await this.subscribeToAgentChannels();
+    await agentWaitProvider.scheduler.start();
+    // Provider import and heartbeat storage can wait on vault/DB initialization; neither may gate job recovery.
+    void import('../app/Providers/ChatHeartbeatServiceProvider')
+      .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.rehydrateJobHeartbeats())
+      .catch(error => console.warn('[BackendGraphWS] Job heartbeat recovery failed:', error));
+    await recoverPendingAgentCompletions();
+    await this.agentInbox.replayPending();
+    await this.retryDecisionAnswers();
+    type Job = import('../tools/agents/jobRegistry').AgentJob;
+    const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);
+    const runningKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>
+      task.status === 'running' && task.threadId && !task.returnedAt ? [keyOf(task, index)] : []));
+    // Undefined until the durable job claim succeeds. A claim consumes one restart
+    // attempt for the whole job, not one per sibling or decision recheck.
+    const pending = new Map<string, Set<string> | undefined>((await agentJobProvider.jobs.jobsForList(1, false))
+      .filter(job => job.createdAt <= this.recoveryCutoff && job.status === 'running' && job.visibility !== 'tab')
+      .map(job => [job.jobId, undefined]));
+    const eligibleTask = async(job: Job, taskIndex: number): Promise<boolean> => {
+      const task = job.tasks[taskIndex];
+      if (!task || task.status !== 'running' || !task.threadId || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
+      const remaining = pending.get(job.jobId);
+      const key = keyOf(task, taskIndex);
+      if (remaining && !remaining.has(key)) return false;
+      const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
+      if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
+        remaining?.delete(key); // A live owner has taken responsibility for this task.
+        return false;
+      }
+      if (runtime === undefined || this.deliveringDecisionThreads.has(task.threadId)) return false;
+      return !await this.hasPendingDecision(task.threadId);
+    };
+    const eligible = async(job: Job): Promise<boolean> => {
+      const exhausted = (job.restartResumeCount ?? 0) >= 2;
+      let canResume = false;
+      for (let taskIndex = 0; taskIndex < job.tasks.length; taskIndex++) {
         const task = job.tasks[taskIndex];
-        const channel = job.parentChannel || 'sulla-desktop';
-        await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-          `[Runtime restart recovery]\nThe previous runtime stopped while this delegated task was running. Continue from the durable thread state, preserve the original contract, and call return_result exactly once when finished.`,
-          task.threadId, undefined, task.agentId, 'system', { source: 'runtime_restart_recovery', delegatedJobId: job.jobId });
+        if (await eligibleTask(job, taskIndex)) {
+          if (!exhausted) return true;
+          canResume = true;
+        } else if (exhausted && ['queued', 'running', 'parked', 'blocked'].includes(task.status) && !task.returnedAt) {
+          // The repository exhausts a whole job. Preserve work owned by a live or parked sibling.
+          return false;
+        }
+      }
+      return canResume;
+    };
+    const recovery = new InterruptedAgentRecoveryService({
+      claimInterruptedJobs: max => agentJobProvider.states.claimInterruptedJobs(max, eligible),
+      recoveryCandidates:   async() => {
+        const candidates = (await agentJobProvider.jobs.jobsForList(1, false))
+          .filter(job => pending.has(job.jobId) && job.status === 'running');
+        const active = new Set(candidates.map(job => job.jobId));
+        for (const id of pending.keys()) if (!active.has(id)) pending.delete(id);
+        return candidates;
       },
-      (job, reason) => {
-        if (!job.parentChannel || !job.parentThreadId) return;
-        enqueueAgentCompletion(job.parentChannel, job.parentThreadId, { jobId: job.jobId, taskIndex: -1, results: [], failureReason: reason });
+      claimInterruptedJob: async(id, max) => {
+        const remaining = pending.get(id);
+        if (remaining) {
+          // List rows omit thread/generation. Recheck the full durable row but
+          // never charge the job again or adopt a newer task generation.
+          const job = await agentJobProvider.jobs.job(id);
+          const active = job?.status === 'running' && job.visibility !== 'tab' ? runningKeys(job) : new Set<string>();
+          for (const key of remaining) if (!active.has(key)) remaining.delete(key);
+          return { resumable: job && remaining.size ? [job] : [], exhausted: [] };
+        }
+        const claimed = await agentJobProvider.states.claimInterruptedJob(id, max, eligible);
+        for (const job of claimed.resumable) pending.set(id, runningKeys(job));
+        if (claimed.exhausted.length) pending.delete(id);
+        return claimed;
       },
-    );
-    interruptedRecovery.recover().catch(err => console.warn('[BackendGraphWS] Failed to recover interrupted agent jobs:', err));
-    agentWaitProvider.scheduler.start().catch(err => console.warn('[BackendGraphWS] Failed to recover delegated task waits:', err));
-    // No spawn_agent runner survives a restart, so a return recorded by a
-    // runner that died (or by a dormant wake turn that predates this fix)
-    // would otherwise never reach its parent.
-    returnedTaskSettlement.settleStranded()
-      .then(count => { if (count) console.log(`[BackendGraphWS] Settled ${ count } returned delegated task(s) left without a runner`); })
-      .catch(err => console.warn('[BackendGraphWS] Failed to settle stranded returned tasks:', err));
+    }, (job, taskIndex) => {
+      // Dispatch owns/records the running turn. Do not wait for a possibly
+      // hours-long worker before admitting its siblings or the next job.
+      this.resumeInterruptedTask(job, taskIndex);
+      pending.get(job.jobId)?.delete(keyOf(job.tasks[taskIndex], taskIndex));
+      return Promise.resolve();
+    }, (job, reason) => {
+      if (job.parentChannel && job.parentThreadId) enqueueAgentCompletion(job.parentChannel, job.parentThreadId, { jobId: job.jobId, taskIndex: -1, results: [], failureReason: reason });
+    }, 2, undefined, eligibleTask);
+    await returnedTaskSettlement.settleStranded();
     if ((process as any).type === 'browser') {
       this.orgMessagingAbort?.abort();
       this.orgMessagingAbort = new AbortController();
       this.orgMessengerFleet.run(this.orgMessagingAbort.signal).catch(error => console.warn('[BackendGraphWS] Org messaging stopped unexpectedly:', error));
     }
+    while (pending.size && !this.recoveryAbort.signal.aborted) {
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      try {
+        await recovery.recover();
+      } catch (error) {
+        if (this.recoveryAbort.signal.aborted) return;
+        console.warn('[BackendGraphWS] Retaining pending recovery tasks while services reconnect:', error);
+      }
+      for (const [id, remaining] of pending) if (remaining?.size === 0) pending.delete(id);
+      if (pending.size) await this.waitForRecoveryRecheck();
+    }
+  }
+
+  private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number): void {
+    const run = (async() => {
+      await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+      const task = job.tasks[taskIndex];
+      const channel = job.parentChannel || 'sulla-desktop';
+      const checkin = await this.restartResumeCheckin(job.jobId, taskIndex);
+      if (this.recoveryAbort.signal.aborted) return;
+      const receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+        agentRestartResumePacket(job, task, taskIndex, checkin),
+        task.threadId, undefined, task.agentId, 'system', {
+          source: 'runtime_restart_recovery', delegatedJobId: job.jobId, delegatedTaskIndex: taskIndex, generation: task.generation ?? 1,
+        });
+      if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
+    })();
+    this.dispatchedRuns.add(run);
+    run.catch(error => {
+      if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
+    }).finally(() => this.dispatchedRuns.delete(run));
+  }
+
+  private async restartResumeCheckin(jobId: string, taskIndex: number): Promise<import('../database/models/AgentJobMessagingModel').AgentJobCheckin | null> {
+    try {
+      return (await agentJobProvider.messaging.telemetryForJob(jobId))[taskIndex]?.latestCheckin ?? null;
+    } catch (error) {
+      console.warn('[BackendGraphWS] Resume check-in unavailable; continuing with durable workspace:', error);
+      return null;
+    }
+  }
+
+  private waitForRecoveryRecheck(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const signal = this.recoveryAbort.signal;
+      const abort = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); reject(Object.assign(new Error('Recovery stopped'), { name: 'AbortError' })) };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, 30_000);
+      timer.unref?.();
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+    });
+  }
+
+  private async hasPendingDecision(threadId: string): Promise<boolean> {
+    const { PendingDecisionRepository } = await import('../repositories/PendingDecisionRepository');
+    return new PendingDecisionRepository(postgresClient).hasPendingForConversation(threadId);
   }
 
   /**
@@ -728,10 +1549,22 @@ export class BackendGraphWebSocketService {
     try {
       await this.handleChannelMessage(channelId, triggerType, msg);
     } catch (err: any) {
+      if (err?.name === 'AbortError' || agentExecutionReadiness.draining) return;
       console.error(`[BackendGraphWS] ${ msg.type } on ${ channelId } failed before the agent started:`, err);
       if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
       const threadId = typeof data?.threadId === 'string' ? data.threadId : undefined;
+      const rawSend = data?.humanSend as Partial<HumanSendDispatch> | undefined;
+      const send = typeof rawSend?.sendId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(rawSend.sendId) && threadId
+        ? {
+          sendId: rawSend.sendId,
+          ...(Array.isArray(rawSend.coalescedSendIds) ? { coalescedSendIds: rawSend.coalescedSendIds.filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)).slice(0, 100) } : {}),
+          route: rawSend.route === 'steer' || rawSend.route === 'new_turn' ? rawSend.route : 'idle',
+          path: rawSend.path === 'queued' || rawSend.path === 'injected' ? rawSend.path : 'sent_fresh',
+          enqueuedAtMs: typeof rawSend.enqueuedAtMs === 'number' && Number.isFinite(rawSend.enqueuedAtMs) ? rawSend.enqueuedAtMs : Date.now(),
+        } satisfies HumanSendDispatch
+        : undefined;
+      if (send && threadId) this.rejectHumanSend(channelId, threadId, send);
       this.emitMessage(channelId, 'assistant_message', {
         content:   `Agent error: ${ err?.message || String(err) }`,
         role:      'assistant',
@@ -749,6 +1582,13 @@ export class BackendGraphWebSocketService {
     _triggerType: 'sulla-desktop' | 'heartbeat',
     msg: WebSocketMessage,
   ): Promise<void> {
+    const candidateThread = (msg.data as { threadId?: unknown } | null)?.threadId;
+    if (channelId !== MOBILE_RELAY_CHANNEL_ID && typeof candidateThread === 'string' && candidateThread.startsWith('remote_')
+        && ['user_message', 'inject_message', 'stop_run'].includes(msg.type)) return;
+    if ((msg.type === 'user_message' || msg.type === 'inject_message') && msg.data && typeof msg.data === 'object') {
+      const data = msg.data as any;
+      msg = { ...msg, data: { ...data, metadata: DecisionAnswerDelivery.publicMetadata(data.metadata) } };
+    }
     if (msg.type === 'stop_run') {
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
       const stopThreadId = typeof data?.threadId === 'string' ? data.threadId.trim() : '';
@@ -762,8 +1602,23 @@ export class BackendGraphWebSocketService {
         console.warn(`[BackendGraphWS:stop_run] ignored unscoped stop for channelId=${ channelId }, tabId=${ stopTabId || '(none)' }`);
         return;
       }
+      if (channelId === MOBILE_RELAY_CHANNEL_ID) {
+        const run = this.relayRuns.get(stopThreadId);
+        if (!run || run.id !== data?.relayRunId) return;
+        run.controller.abort();
+      }
+      for (const wait of this.readinessWaits?.get(this.abortKey(channelId, stopThreadId)) ?? []) wait.abort();
       this.activeAborts.get(this.abortKey(channelId, stopThreadId))?.abort();
       setCompletionInboxStopped(channelId, stopThreadId, true);
+      return;
+    }
+
+    if (msg.type === 'decision_answer_queued') {
+      const { decisionService } = await import('./DecisionService');
+      const record = await decisionService.find((msg.data as any)?.decisionId);
+      if (record?.channel === channelId && record.kind === 'question' && record.answerDelivery === 'queued') {
+        this.retryDecisionAnswers();
+      }
       return;
     }
 
@@ -771,11 +1626,69 @@ export class BackendGraphWebSocketService {
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
       const envelope = data?.envelope;
       if (!envelope?.ids?.messageId || !envelope?.body || envelope?.kind !== 'peer') return;
-      const target = await this.inboxReceiverResolver.resolve(channelId);
-      await this.agentInbox.receive({
-        envelope,
-        target,
+      let target: AgentInboxTarget;
+      try {
+        target = await this.inboxReceiverResolver.resolve(channelId, envelope.targetId, envelope.replyToThreadId ?? data?.targetThreadId);
+      } catch (error) {
+        if (error instanceof AmbiguousAgentInboxTargetError || error instanceof NoAgentInboxTargetError) {
+          const senderChannel = String(envelope.senderChannel || '');
+          const senderThreadId = String(envelope.senderThreadId || '');
+          if (senderChannel && senderThreadId) {
+            this.emitMessage(senderChannel, 'subconscious_message', {
+              content: `a2a delivery ${ envelope.ids.messageId } failed`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: senderThreadId,
+              a2aDeliveryStatus: { messageId: envelope.ids.messageId, status: 'failed', reason: error.message },
+            });
+            await this.agentInbox.receive({
+              envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${error.message} Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
+              target: { channel: senderChannel, threadId: senderThreadId, agentId: senderChannel },
+            });
+          } else console.warn('[BackendGraphWS] peer routing error could not wake sender: sender thread/channel missing', { senderChannel, senderThreadId });
+          return;
+        }
+        throw error;
+      }
+      let receipt: Awaited<ReturnType<AgentInbox['receive']>> | AgentInboxDeliveryReceipt;
+      try {
+        receipt = await this.agentInbox.receive({ envelope, target });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const senderChannel = String(envelope.senderChannel || '');
+        const senderThreadId = String(envelope.senderThreadId || '');
+        if (senderChannel && senderThreadId) {
+          this.emitMessage(senderChannel, 'subconscious_message', {
+            content: `a2a delivery ${envelope.ids.messageId} failed`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: senderThreadId,
+            a2aDeliveryStatus: { messageId: envelope.ids.messageId, status: 'failed', reason },
+          });
+          await this.agentInbox.receive({
+            envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${reason} Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
+            target: { channel: senderChannel, threadId: senderThreadId, agentId: senderChannel },
+          });
+        }
+        return;
+      }
+      this.emitMessage(channelId, 'subconscious_message', {
+        content: envelope.body, role: 'assistant', kind: 'channel_message',
+        // The sender's structured blocker/contract intent is authoritative.
+        agentReporting: envelope.kind === 'blocker' || envelope.kind === 'contract' ? 'brief' : undefined,
+        thread_id: target.threadId,
+        senderId: envelope.from,
+        senderChannel: envelope.senderChannel,
+        senderLabel: envelope.senderLabel,
+        senderJobId: envelope.senderJobId,
+        fromThreadId: envelope.senderThreadId,
+        targetId: envelope.targetId,
       });
+      if (envelope.senderChannel && envelope.senderThreadId) {
+        const delivery = mapInboxReceiptToA2aStatus(receipt);
+        this.emitMessage(envelope.senderChannel, 'subconscious_message', {
+          content: `a2a delivery ${ envelope.ids.messageId } ${ delivery.status }${ delivery.reason ? ` (${delivery.reason})` : '' }`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: envelope.senderThreadId,
+          a2aDeliveryStatus: { messageId: envelope.ids.messageId, ...delivery },
+        });
+        if (delivery.status === 'failed') await this.agentInbox.receive({
+          envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${delivery.reason || 'delivery failed'}. Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
+          target: { channel: envelope.senderChannel, threadId: envelope.senderThreadId, agentId: envelope.senderChannel },
+        });
+      }
       return;
     }
 
@@ -796,17 +1709,126 @@ export class BackendGraphWebSocketService {
       return;
     }
 
+    // Human send receipt/cancellation protocol is scoped to one channel/thread.
+    // Dedupe state is keyed by opaque ids only; message content never enters the ledger or perf log.
+    const humanData = typeof msg.data === 'string' ? {} : (msg.data as any);
+    const humanThreadId = typeof humanData?.threadId === 'string' ? humanData.threadId : undefined;
+    const rawHumanSend = humanData?.humanSend as Partial<HumanSendDispatch> | undefined;
+    const sendId = typeof rawHumanSend?.sendId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(rawHumanSend.sendId)
+      ? rawHumanSend.sendId
+      : undefined;
+    const enqueuedAtMs = typeof rawHumanSend?.enqueuedAtMs === 'number' && Number.isFinite(rawHumanSend.enqueuedAtMs)
+      ? rawHumanSend.enqueuedAtMs
+      : Date.now();
+    const send: HumanSendDispatch | undefined = sendId ? {
+      sendId,
+      ...(Array.isArray(rawHumanSend?.coalescedSendIds) ? { coalescedSendIds: rawHumanSend.coalescedSendIds.filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)).slice(0, 100) } : {}),
+      route: rawHumanSend?.route === 'steer' || rawHumanSend?.route === 'new_turn' ? rawHumanSend.route : 'idle',
+      path: rawHumanSend?.path === 'queued' || rawHumanSend?.path === 'injected' ? rawHumanSend.path : 'sent_fresh',
+      enqueuedAtMs,
+    } : undefined;
+
+    const suppliedContent = typeof humanData?.content === 'string' ? humanData.content.trim() : '';
+    const suppliedAttachments = Array.isArray(humanData?.metadata?.attachments) && humanData.metadata.attachments.length > 0;
+    const suppliedFiles = Array.isArray(humanData?.metadata?.fileReferences) && humanData.metadata.fileReferences.length > 0;
+    if (send && humanThreadId && !suppliedContent && !suppliedAttachments && !suppliedFiles) {
+      this.rejectHumanSend(channelId, humanThreadId, send);
+      return;
+    }
+
+    if (msg.type === 'cancel_human_send') {
+      const threadId = humanThreadId;
+      const sendIds = Array.isArray(humanData?.sendIds) ? humanData.sendIds : [];
+      if (!threadId) return;
+      for (const rawId of sendIds) {
+        if (typeof rawId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawId)) continue;
+        const key = this.humanSendKey(channelId, threadId, rawId);
+        const accepted = this.humanSendReceipts.get(key);
+        if (accepted) {
+          this.emitHumanSendReceipt(channelId, { sendId: rawId, route: accepted.route, path: accepted.path, enqueuedAtMs }, threadId, 'accepted');
+          continue;
+        }
+        this.cancelledHumanSends.add(key);
+        this.humanSendInFlight.delete(key);
+        if (this.cancelledHumanSends.size > 2048) {
+          const oldest = this.cancelledHumanSends.values().next().value as string | undefined;
+          if (oldest) this.cancelledHumanSends.delete(oldest);
+        }
+        this.emitHumanSendReceipt(channelId, {
+          sendId: rawId,
+          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
+          path: rawHumanSend?.path === 'queued' ? 'queued' : 'injected',
+          enqueuedAtMs,
+        }, threadId, 'cancelled');
+      }
+      return;
+    }
+
+    const sendKey = sendId && humanThreadId ? this.humanSendKey(channelId, humanThreadId, sendId) : undefined;
+    if (send && sendKey) {
+      const existingReceipt = this.humanSendReceipts.get(sendKey);
+      if (existingReceipt) {
+        this.emitHumanSendReceipt(channelId, { ...send, route: existingReceipt.route, path: existingReceipt.path }, humanThreadId!, 'accepted');
+        return;
+      }
+      if (this.cancelledHumanSends.has(sendKey)) {
+        this.emitHumanSendReceipt(channelId, send, humanThreadId!, 'cancelled');
+        return;
+      }
+      if (this.humanSendInFlight.has(sendKey)) return;
+      this.humanSendInFlight.add(sendKey);
+    }
+
     // ── Inject message into running graph state (no execution trigger) ──
-    if (msg.type === 'inject_message') {
+    const incomingMetadata = humanData?.metadata as Record<string, unknown> | undefined;
+    const routeChanging = !!(incomingMetadata?.agentId || incomingMetadata?.workflowId || incomingMetadata?.useCaseIntent
+      || incomingMetadata?.inputSource === 'voice' || (Array.isArray(incomingMetadata?.attachments) && incomingMetadata.attachments.length > 0));
+    const shouldSteerUserMessage = msg.type === 'user_message' && !!send && !routeChanging;
+    const routeThreadId = humanThreadId ?? (typeof humanData?.threadId === 'string' ? humanData.threadId : undefined);
+    const routeRun = routeThreadId ? this.activeAborts.get(this.abortKey(channelId, routeThreadId)) : undefined;
+    const routeGraph = routeThreadId ? GraphRegistry.get(routeThreadId) : undefined;
+    const routeGraphBusy = !!routeGraph && (
+      agentJobLifecycle.hasLiveWaiter(routeThreadId!)
+      || (routeGraph.state.metadata as any)?.delegatedRunActive === true
+    );
+    if (send && routeChanging && routeThreadId && ((routeRun && !routeRun.signal.aborted) || routeGraphBusy)) {
+      // Do not replace a live turn when renderer state lagged behind the
+      // backend. Tell the renderer to keep the original send visibly queued;
+      // it can retry with the same id after the active turn ends.
+      this.rejectHumanSend(channelId, routeThreadId, { ...send, route: 'new_turn', path: 'queued' });
+      return;
+    }
+    if (msg.type === 'inject_message' || shouldSteerUserMessage) {
       const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
       const content = (data?.content ?? '').trim();
       const threadId = data?.threadId as string | undefined;
-      if (!content || !threadId) return;
+      const hasAttachments = (Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0)
+        || (Array.isArray(data?.metadata?.fileReferences) && data.metadata.fileReferences.length > 0);
+      if ((!content && !hasAttachments) || !threadId) return;
+      if (channelId === MOBILE_RELAY_CHANNEL_ID) {
+        const run = this.relayRuns.get(threadId);
+        if (!run || run.id !== data?.relayRunId || run.controller.signal.aborted) return;
+      }
 
       // Only a thread with a run in flight can absorb a steer. A registered
       // but idle graph would just hold the message with nobody to read it.
-      const existing = this.activeAborts.has(this.abortKey(channelId, threadId)) ? GraphRegistry.get(threadId) : undefined;
+      const runKey = this.abortKey(channelId, threadId);
+      const activeRun = this.activeAborts.get(runKey);
+      const existing = activeRun && !activeRun.signal.aborted ? GraphRegistry.get(threadId) : undefined;
       if (existing) {
+        if (existing.state.metadata.supportSessionId !== data?.metadata?.supportSessionId && data?.metadata?.supportSessionId) {
+          await this.applySupportSessionCapability(existing.state, data?.metadata);
+        }
+        if (send && humanThreadId && this.cancelledHumanSend(channelId, humanThreadId, send)) return;
+        // The run can finish while support capabilities are loaded. Only append
+        // to the state still owned by the same live run; otherwise fall through
+        // to a fresh dispatch so no final-iteration steer is orphaned.
+        const sameLiveRun = activeRun !== undefined && this.activeAborts.get(runKey) === activeRun
+          && !activeRun.signal.aborted
+          && GraphRegistry.get(threadId)?.state === existing.state;
+        if (!sameLiveRun) {
+          console.info(`[BackendGraphWS] Run changed while accepting a human send for thread ${ threadId }; handing it to a fresh turn`);
+        } else {
         // Run in flight — steer it without starting a new execution
         const attachments = data?.metadata?.attachments as any[] | undefined;
         const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
@@ -818,19 +1840,24 @@ export class BackendGraphWebSocketService {
           : contextualContent;
 
         injectSteer(existing.state, {
-          id:        nextMessageId(),
+          id:        send ? `user_${ send.sendId }` : nextMessageId(),
           role:      'user',
           content:   messageContent,
           timestamp: Date.now(),
           metadata:  {
             ...data?.metadata,
+            ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs } : {}),
             source: data?.metadata?.source || 'inject',
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
         } as any);
-        console.log(`[BackendGraphWS] Steered running thread ${ threadId }: ${ content.slice(0, 50) }...`);
+        if (send) this.acceptHumanSend(channelId, threadId, { ...send, route: 'steer', path: 'injected' });
+        console.log(`[BackendGraphWS] Steered running thread ${ threadId }`);
         return;
+        }
       }
+
+      if (channelId === MOBILE_RELAY_CHANNEL_ID) return;
 
       // Graph not found — fall through to full dispatch (triggers execution)
       console.log(`[BackendGraphWS] inject_message: no running state for thread ${ threadId }, falling back to full dispatch`);
@@ -840,7 +1867,8 @@ export class BackendGraphWebSocketService {
 
     const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
     const content = (data?.content ?? '').trim();
-    const hasAttachments = Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0;
+    const hasAttachments = (Array.isArray(data?.metadata?.attachments) && data.metadata.attachments.length > 0)
+      || (Array.isArray(data?.metadata?.fileReferences) && data.metadata.fileReferences.length > 0);
     if (!content && !hasAttachments) return;
 
     // A hidden sub-agent opened in a tab is still driven by its spawn_agent
@@ -851,17 +1879,33 @@ export class BackendGraphWebSocketService {
     // turn's lifecycle the same way: inject and release its waiter instead of
     // falling through to a disconnected new dispatchToAgent turn below.
     const parkedWaiter = typeof data?.threadId === 'string' && agentJobLifecycle.hasLiveWaiter(data.threadId);
-    if (content && delegated && (parkedWaiter || (delegated.state.metadata as any)?.delegatedRunActive)) {
-      injectSteer(delegated.state, {
-        id:        nextMessageId(),
-        role:      'user',
-        content,
-        timestamp: Date.now(),
-        metadata:  { ...data?.metadata, source: data?.metadata?.source || 'inject', inputSource: data?.metadata?.inputSource || 'keyboard' },
-      } as any);
-      if (parkedWaiter) agentJobLifecycle.wake(data.threadId as string);
-      console.log(`[BackendGraphWS] Steered delegated run ${ data.threadId }: ${ content.slice(0, 50) }...`);
-      return;
+    if ((content || hasAttachments) && delegated && (parkedWaiter || (delegated.state.metadata as any)?.delegatedRunActive)) {
+      const delegatedState = delegated.state;
+      const hasLiveWaiter = parkedWaiter;
+      if (delegatedState.metadata.supportSessionId !== data?.metadata?.supportSessionId && data?.metadata?.supportSessionId) {
+        await this.applySupportSessionCapability(delegatedState, data?.metadata);
+      }
+      if (send && humanThreadId && this.cancelledHumanSend(channelId, humanThreadId, send)) return;
+      const stillDelegated = GraphRegistry.get(data.threadId as string)?.state === delegatedState
+        && (hasLiveWaiter || (delegatedState.metadata as any)?.delegatedRunActive);
+      if (stillDelegated) {
+        injectSteer(delegatedState, {
+          id:        send ? `user_${ send.sendId }` : nextMessageId(),
+          role:      'user',
+          content,
+          timestamp: Date.now(),
+          metadata:  {
+            ...data?.metadata,
+            ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs } : {}),
+            source: data?.metadata?.source || 'inject',
+            inputSource: data?.metadata?.inputSource || 'keyboard',
+          },
+        } as any);
+        if (send) this.acceptHumanSend(channelId, data.threadId as string, { ...send, route: 'steer', path: 'injected' });
+        if (parkedWaiter) agentJobLifecycle.wake(data.threadId as string);
+        console.log(`[BackendGraphWS] Steered delegated run ${ data.threadId }`);
+        return;
+      }
     }
 
     // ThreadId is owned by the frontend chat interface — reuse it to maintain conversation
@@ -882,27 +1926,106 @@ export class BackendGraphWebSocketService {
     const overrideAgentId = metadata?.agentId as string | undefined;
     const inputSource = metadata?.inputSource as string | undefined;
 
-    await this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, metadata);
+    if (channelId === MOBILE_RELAY_CHANNEL_ID) {
+      if (msg.type !== 'user_message' || !threadIdFromMsg || typeof data?.relayRunId !== 'string'
+          || this.relayRuns.has(threadIdFromMsg)) return;
+      const run = { id: data.relayRunId as string, controller: new AbortController() };
+      this.relayRuns.set(threadIdFromMsg, run);
+      let status: string = 'failed';
+      try {
+        status = await this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId,
+          overrideAgentId, inputSource, metadata, undefined, run.controller);
+      } finally {
+        this.relayRuns.delete(threadIdFromMsg);
+        this.emitMessage(channelId, 'relay_dispatch_complete', {
+          thread_id: threadIdFromMsg, relayRunId: run.id,
+          outcome: run.controller.signal.aborted ? 'stopped' : status,
+        });
+      }
+      return;
+    }
+
+    const route: HumanSendRoute = threadIdFromMsg && this.activeAborts.has(this.abortKey(channelId, threadIdFromMsg)) ? 'new_turn' : 'idle';
+    const acceptedSend: HumanSendDispatch | undefined = send ? {
+      ...send,
+      route,
+      path: 'sent_fresh',
+    } : undefined;
+    const dispatchMetadata = {
+      ...metadata,
+      workerMappingNewHumanTurn: isWorkerMappingHumanTurn(msg.type, channelId, metadata),
+      ...(acceptedSend ? { humanSend: acceptedSend } : {}),
+    };
+    const dispatch = this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, dispatchMetadata);
+    if (acceptedSend && threadIdFromMsg) {
+      void dispatch.then(status => {
+        if (status !== 'accepted') this.rejectHumanSend(channelId, threadIdFromMsg, acceptedSend);
+      }).catch(() => this.rejectHumanSend(channelId, threadIdFromMsg, acceptedSend));
+      return;
+    }
+    await dispatch;
   }
 
-  private async dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>): Promise<AgentInboxDeliveryReceipt> {
+  private async applySupportSessionCapability(state: AgentGraphState, metadata?: Record<string, unknown>): Promise<void> {
+    const policy = new SupportSessionPolicy();
+    const supportSessionId = policy.sessionForTurn(state.metadata.supportSessionId, metadata?.supportSessionId);
+    if (supportSessionId) {
+      const supportTabTools = policy.remoteToolNames(SUPPORT_TOOL_NAMES);
+      state.metadata.supportSessionId = supportSessionId;
+      state.metadata.allowedToolNames = supportTabTools;
+      state.metadata.supportContext = policy.remoteContext();
+      (state as any).llmTools = await Promise.all(supportTabTools.map(name => toolRegistry.convertToolToLLM(name)));
+    }
+  }
+
+  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController): Promise<AgentInboxDeliveryReceipt> {
+    const threadId = threadIdFromMsg || nextThreadId();
+    const key = this.abortKey(channelId, threadId);
+    const controller = relayController ?? new AbortController();
+    const waiters = this.readinessWaits.get(key) ?? new Set<AbortController>();
+    waiters.add(controller);
+    this.readinessWaits.set(key, waiters);
+    const run = (async(): Promise<AgentInboxDeliveryReceipt> => {
+      try {
+        const automatic = inputSource === 'system' || channelId === HEARTBEAT_CHANNEL_ID || metadata?.source === 'system_resume';
+        await AgentReadinessStatus.wait(automatic ? waitForAutomaticAgentExecution : agentExecutionReadiness.wait.bind(agentExecutionReadiness), controller.signal, (content, status) => {
+          this.emitMessage(channelId, 'assistant_message', {
+            content, ...status, role: 'assistant', kind: 'progress', thread_id: threadId,
+          });
+          return Promise.resolve();
+        });
+        if (controller.signal.aborted || agentExecutionReadiness.draining) return 'deferred';
+        // The guard ends here. Normal dispatch still replaces/steers active turns as before.
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal);
+      } catch (error: any) {
+        if (error?.name === 'AbortError') return 'deferred';
+        throw error;
+      } finally {
+        waiters.delete(controller);
+        if (!waiters.size) this.readinessWaits.delete(key);
+      }
+    })();
+    this.dispatchedRuns.add(run);
+    run.finally(() => this.dispatchedRuns.delete(run)).catch(() => undefined);
+    if (!threadIdFromMsg) this.emitMessage(channelId, 'thread_created', { threadId });
+    return run;
+  }
+
+  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal): Promise<AgentInboxDeliveryReceipt> {
+    const answerInputs = decisionInputs ?? [];
+    const decisionTurn = answerInputs.length > 0;
+    const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
+    if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
+    const automatedMessage = metadata?.source === 'orchestrator_job_message' ||
+      (metadata?.source === 'agent_inbox' && inputSource === 'system');
+    if (automatedMessage && threadIdFromMsg && await parkedAgentRehydrator.isTerminalDelegatedThread(threadIdFromMsg)) {
+      console.info(`[BackendGraphWS] Message undeliverable to inactive job thread ${ threadIdFromMsg }`);
+      return 'failed';
+    }
+    const wasActiveForWorkerMapping = !!threadIdFromMsg && this.hasActiveRun(channelId, threadIdFromMsg);
     const completionConsumption = new CompletionConsumptionRecorder();
     const { getModelProviderService } = await import('./ModelProviderService');
     const modelProvider = getModelProviderService();
-    // Before the saved model choice loads (it waits for the vault on a
-    // relaunch), an empty provider is not evidence that no AI is connected.
-    // Give it a minute rather than bouncing the user's first message.
-    for (let waited = 0; !modelProvider.isInitialized() && channelId !== HEARTBEAT_CHANNEL_ID && waited < 60; waited++) {
-      await new Promise(resolve => setTimeout(resolve, 1_000));
-    }
-    if (!modelProvider.isInitialized() && channelId !== HEARTBEAT_CHANNEL_ID) {
-      this.emitMessage(channelId, 'assistant_message', {
-        content: 'Sulla is still starting up. Send your message again in a moment.',
-        role: 'assistant', kind: 'error', thread_id: threadIdFromMsg,
-      });
-      firstRunTrace('chat', 'chat held: model choice not loaded yet', { channelId });
-      return 'failed';
-    }
     if (!modelProvider.isInitialized() || !modelProvider.getPrimaryProvider().trim()) {
       if (channelId === HEARTBEAT_CHANNEL_ID) {
         console.info('[BackendGraphWS] Skipped heartbeat: no AI provider is connected');
@@ -919,16 +2042,17 @@ export class BackendGraphWebSocketService {
     // Otherwise create a new one and notify the frontend via thread_created.
     const isNewThread = !threadIdFromMsg;
     const threadId = threadIdFromMsg || nextThreadId();
-    if (metadata?.source !== 'sub_agent_completion') {
+    if (!decisionTurn && !restartTurn && metadata?.source !== 'sub_agent_completion') {
       const pendingCompletions = takeAgentCompletions(channelId, threadId);
       if (pendingCompletions.length) {
-        message = `${ message }\n\n${ formatCompletionBatch(pendingCompletions) }`;
         metadata = {
           ...metadata,
           completionEntries: pendingCompletions,
+          renderCompletionEntries: true,
         };
       }
     }
+
     const explicitAgentId = typeof overrideAgentId === 'string' ? overrideAgentId.trim() : '';
     const defaultAgentId = await getAgentIdForTrigger(triggerType) || channelId;
     let agentId = explicitAgentId || defaultAgentId;
@@ -954,6 +2078,9 @@ export class BackendGraphWebSocketService {
 
     let state: AgentGraphState | undefined;
     let turnConsumedInput = false;
+    let turnTiming: TurnTiming | undefined;
+    let turnTimingLifecycle: TurnTimingDispatchLifecycle | undefined;
+    let turnOutcome: TurnTimingOutcome = 'ok';
     const abortKey = this.abortKey(channelId, threadId);
     let runAbort: AbortService | undefined;
     // Set only for a dormant parked job (no live in-process waiter) this turn
@@ -962,13 +2089,40 @@ export class BackendGraphWebSocketService {
     // duration rather than lying 'parked' while it is actually executing.
     let wakeTurnToRepark: { jobId: string; taskIndex: number } | undefined;
 
-    const isCurrentRun = () => this.activeAborts.get(abortKey) === runAbort;
+    const isCurrentRun = () => (!(decisionTurn || restartTurn) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
+    const assertDecisionOwner = () => {
+      if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))) {
+        const interrupted = new Error('Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
+      }
+    };
 
     try {
-      const result = await GraphRegistry.getOrCreateAgentGraph(agentId, threadId) as { graph: any; state: AgentGraphState };
+      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn);
+      if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
+        parkedIdentity.taskIndex !== metadata?.delegatedTaskIndex || (parkedIdentity.task.generation ?? 1) !== metadata?.generation ||
+        parkedIdentity.task.status !== 'running' || parkedIdentity.task.returnedAt || await this.hasPendingDecision(threadId))) return 'deferred';
+      const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
-      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId);
+      if (decisionTurn || restartTurn) {
+        if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
+        if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
+        runAbort = new AbortService();
+        this.activeAborts.set(abortKey, runAbort);
+      }
+
+      if (restartTurn && metadata?.source !== 'sub_agent_completion') {
+        const pendingCompletions = takeAgentCompletions(channelId, threadId);
+        if (pendingCompletions.length) {
+          completionConsumption.recordInjected(pendingCompletions);
+          metadata = {
+            ...metadata,
+            completionEntries: pendingCompletions,
+            renderCompletionEntries: true,
+          };
+        }
+      }
+
       if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
 
       if (newRoute) {
@@ -976,32 +2130,22 @@ export class BackendGraphWebSocketService {
         // Persist before execution so a renderer refresh or process interruption
         // cannot lose the sticky route chosen for this thread.
         await saveThreadState(state);
+        assertDecisionOwner();
       }
 
       // A support tab supplies an opaque session id every turn. Resolve the
       // fixed tool set here rather than trusting renderer-provided names. If an
       // active session ends, the tab omits the id and the old capability is
       // synchronously removed before this turn can execute.
-      const supportSessionId = typeof metadata?.supportSessionId === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(metadata.supportSessionId)
-        ? metadata.supportSessionId : '';
-      if (supportSessionId) {
-        (state.metadata as any).supportSessionId = supportSessionId;
-        const supportTabTools = [...SUPPORT_TOOL_NAMES, 'github_trigger_workflow_run'];
-        (state.metadata as any).allowedToolNames = supportTabTools;
-        (state.metadata as any).supportContext = typeof metadata?.supportContext === 'string' ? metadata.supportContext : '';
-        (state as any).llmTools = await Promise.all(supportTabTools.map(name => toolRegistry.convertToolToLLM(name)));
-      } else if ((state.metadata as any).supportSessionId) {
-        delete (state.metadata as any).supportSessionId;
-        delete (state.metadata as any).allowedToolNames;
-        delete (state.metadata as any).supportContext;
-        delete (state as any).llmTools;
-      }
+      await this.applySupportSessionCapability(state, metadata);
+      assertDecisionOwner();
 
       // A saved/cached thread carries a historical copy of its agent config.
       // Run-location is deployment policy, so resolve it from the canonical row
       // on every dispatch before applying an explicit per-turn override.
       const currentDefinition = await agentDefinitionService.findBySlug(agentId);
-      if (currentDefinition) {
+      assertDecisionOwner();
+      if (currentDefinition && (!parkedIdentity || !state.metadata.agent?.runLocation)) {
         state.metadata.agent = {
           ...(state.metadata.agent ?? {}),
           runLocation: currentDefinition.run_location,
@@ -1011,6 +2155,7 @@ export class BackendGraphWebSocketService {
       // Model choices from the chat picker are scoped to this thread state;
       // they never mutate ModelProviderService or global settings.
       state.metadata.agent = new ThreadModelOverridePolicy().apply(state.metadata.agent as any, threadModelSelection);
+      if (metadata?.workerMappingNewHumanTurn && threadModelSelection.mode !== 'unchanged') (state.metadata as any).workerModelChatOverride = threadModelSelection.mode === 'explicit';
 
       if (metadata?.runLocation === 'vm' || metadata?.runLocation === 'container') {
         state.metadata.agent = { ...(state.metadata.agent ?? {}), runLocation: metadata.runLocation };
@@ -1025,6 +2170,20 @@ export class BackendGraphWebSocketService {
         });
       }
 
+      let deferredStalls: PendingCompletion[] = [];
+      let regularCompletions: PendingCompletion[] | undefined;
+      if (!decisionTurn && Array.isArray(metadata?.completionEntries)) {
+        const claimed: PendingCompletion[] = metadata.completionEntries;
+        const entries = claimed.some(entry => entry.noticeKind === 'stall')
+          ? await completionInboxStore.currentEntries(channelId, threadId, claimed) : claimed;
+        metadata = { ...metadata, completionEntries: entries };
+        if (!entries.length && metadata.source === 'sub_agent_completion' && !message && !metadata.attachments?.length && !metadata.fileReferences?.length) return 'accepted';
+        deferredStalls = entries.filter(entry => CompletionKey.isStall(entry));
+        regularCompletions = entries.filter(entry => !CompletionKey.isStall(entry));
+        if (metadata.renderCompletionEntries) message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+        delete metadata.renderCompletionEntries;
+      }
+
       // Completion and orchestrator wakes are accumulated instead of
       // superseding the active parent. Human/new-turn messages still replace
       // the prior turn. An orchestrator wake (source 'orchestrator_job_message',
@@ -1032,20 +2191,25 @@ export class BackendGraphWebSocketService {
       // already written to agent_job_messages by the caller before this
       // dispatch, and the finally block below redelivers anything still
       // pending once the active run ends.
-      if ((metadata?.source === 'sub_agent_completion' || metadata?.source === 'orchestrator_job_message' || metadata?.source === 'agent_inbox') && this.activeAborts.has(abortKey)) {
-        if (metadata?.source === 'sub_agent_completion') {
+      if ((metadata?.source === 'sub_agent_completion' || metadata?.source === 'orchestrator_job_message' || metadata?.source === 'agent_inbox') && this.activeAborts.has(abortKey) && (!decisionTurn || !isCurrentRun())) {
+        const kind: ParentInputWaitKind = metadata.source === 'sub_agent_completion' ? 'completion'
+          : metadata.source === 'orchestrator_job_message' ? 'orchestrator' : 'agent_inbox';
+        const completionEntries = kind === 'completion' ? metadata.completionEntries ?? [] : [];
+        const ids = kind === 'completion' ? completionEntries.map((entry: PendingCompletion) => CompletionKey.of(entry))
+          : kind === 'orchestrator' ? [metadata.jobMessageId, ...(Array.isArray(metadata.jobMessageIds) ? metadata.jobMessageIds : [])].filter((id: unknown): id is string => typeof id === 'string')
+            : (Array.isArray(metadata.inboxMessageIds) ? metadata.inboxMessageIds : []).filter((id: unknown): id is string => typeof id === 'string');
+        const injected = await this.injectActiveParentInput(channelId, threadId, kind, String(message ?? ''), metadata, ids, completionEntries);
+        if (!injected && kind === 'completion') {
           // Claimed by the caller's take: requeue clears that claim (enqueue would drop them).
-          // No wake: the active run drains the inbox when it ends.
-          for (const entry of metadata.completionEntries ?? []) requeueAgentCompletionQuietly(channelId, threadId, entry);
+          for (const entry of completionEntries) requeueAgentCompletionQuietly(channelId, threadId, entry);
         }
         return 'deferred';
       }
-      // The completion is now part of this turn's input. Persist consumption
-      // before the model call so a process restart cannot replay it as new.
-      for (const entry of this.claimedCompletionEntries(state, metadata)) {
+      // Keep completion claims owned while the graph runs. Active steers are
+      // acknowledged by their provider-boundary callback; ordinary completion
+      // inputs are committed only after the graph actually consumes them.
+      for (const entry of decisionTurn ? [] : this.claimedCompletionEntries(state, metadata)) {
         completionConsumption.recordInjected([entry]);
-        await agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
-        await agentJobProvider.completionAcknowledgements.acknowledge(entry);
       }
       if (metadata?.source !== 'sub_agent_completion') setCompletionInboxStopped(channelId, threadId, false);
 
@@ -1058,6 +2222,7 @@ export class BackendGraphWebSocketService {
       if (parkedIdentity && parkedIdentity.task.status === 'parked') {
         await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
         wakeTurnToRepark = { jobId: parkedIdentity.job.jobId, taskIndex: parkedIdentity.taskIndex };
+        assertDecisionOwner();
       }
 
       // Abort any prior run still in flight FOR THIS SAME THREAD before
@@ -1065,8 +2230,9 @@ export class BackendGraphWebSocketService {
       // tabs sharing the same WebSocket channel can run in parallel.
       // Rapid double-sends from the same tab still get coalesced because
       // they share a thread id.
+      if ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted)) return 'deferred';
       const prior = this.activeAborts.get(abortKey);
-      if (prior) {
+      if (prior && prior !== runAbort) {
         try {
           prior.abort();
         } catch {
@@ -1077,10 +2243,13 @@ export class BackendGraphWebSocketService {
 
       // Create abort service for this run.
       // Set state first so stop_run can't race between activeAborts and state.
-      const abort = new AbortService();
+      const abort = runAbort ?? new AbortService();
       runAbort = abort;
       state.metadata.options.abort = abort;
+      delete state.metadata.reportingDecisionFollowUp;
       this.activeAborts.set(abortKey, abort);
+      this.activeCompletionConsumptions.set(abortKey, completionConsumption);
+      const initialSteerRevision = state.metadata.reportingSteerRevision;
       this.resumeContexts.set(abortKey, {
         channelId, triggerType, threadId, scopedWorkflowId, overrideAgentId, inputSource,
       });
@@ -1091,6 +2260,14 @@ export class BackendGraphWebSocketService {
 
       // Route responses back to the originating channel
       state.metadata.wsChannel = channelId;
+      // Only turns initiated by the Desktop renderer's visible chat may emit
+      // inline file cards. This is a trusted server-side signal; mobile relay,
+      // relayed turns, chat-completions API calls, and sub-agents never qualify.
+      (state.metadata as any).desktopChatVisible = channelId === SULLA_DESKTOP_CHANNEL_ID
+        && triggerType === 'sulla-desktop'
+        && metadata?.relayed !== true
+        && (state.metadata as any).isSubAgent !== true
+        && (state.metadata as any).userVisibleBrowser !== false;
       // Relayed organization turns are explicitly marked so BaseTool can
       // require approval for writes while still running as this Desktop's user.
       (state.metadata as any).relayed = metadata?.relayed === true;
@@ -1109,6 +2286,15 @@ export class BackendGraphWebSocketService {
 
       // Inter-agent wake: propagate replyToThread so ChannelTagExtractor on this
       // agent can include toThreadId when routing responses back to the caller.
+      if (decisionTurn) {
+        const { decisionService } = await import('./DecisionService');
+        const started = await decisionService.startAnswers(answerInputs, threadId);
+        if (started.length !== answerInputs.length || !isCurrentRun() || runAbort?.signal.aborted) {
+          await decisionService.finishAnswers(answerInputs, threadId, false);
+          return 'deferred';
+        }
+      }
+
       if (metadata?.replyToThread) {
         (state.metadata as any).replyToThread = String(metadata.replyToThread);
       }
@@ -1126,17 +2312,36 @@ export class BackendGraphWebSocketService {
         ]
         : contextualMessage;
 
-      state.messages.push({
-        id:        nextMessageId(),
-        role:      'user',
-        content:   messageContent,
-        timestamp: Date.now(),
-        metadata:  {
-          ...metadata,
-          source: metadata?.source || 'backend',
-          inputSource: inputSource || 'keyboard',
-        },
-      } as any);
+      const humanSend = metadata?.humanSend as HumanSendDispatch | undefined;
+      if (humanSend && this.cancelledHumanSend(channelId, threadId, humanSend)) return 'deferred';
+
+      DeferredStallInput.beginDispatch(state);
+      if (deferredStalls.length) state.messages.push({
+        id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
+        metadata: DeferredStallInput.metadata(channelId, threadId, deferredStalls),
+      });
+      if (!deferredStalls.length || contextualMessage || hasAttachments) {
+        const inputMessage = {
+          id:        humanSend ? `user_${ humanSend.sendId }` : nextMessageId(),
+          role:      'user',
+          content:   messageContent,
+          timestamp: Date.now(),
+          metadata:  {
+            ...metadata,
+            ...(humanSend ? { humanSendId: humanSend.sendId, humanSendIds: this.humanSendIds(humanSend), humanSendEnqueuedAtMs: humanSend.enqueuedAtMs } : {}),
+            ...(deferredStalls.length ? { completionEntries: regularCompletions } : {}),
+            source: metadata?.source || 'backend',
+            inputSource: inputSource || 'keyboard',
+          },
+        } as any;
+        if (Array.isArray(metadata?.parentInputWait) && metadata.parentInputWait.length) {
+          injectSteer(state as any, inputMessage, {
+            recorder: this.parentInputWaitRecorder,
+            onConsumed: this.parentInputAcknowledger(channelId, threadId, metadata.parentInputWait, metadata, completionConsumption),
+          });
+        } else DeferredStallInput.appendActionable(state, inputMessage);
+        if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
+      }
 
       // Resume from current node if the agent was waiting for user input
       const resumeNodeId = state.metadata.waitingForUser === true
@@ -1150,27 +2355,98 @@ export class BackendGraphWebSocketService {
       this.prepareFreshTurn(state);
 
       const startNode = shouldResumeFromCurrentNode ? resumeNodeId : 'input_handler';
+      const newHumanSelection = !parkedIdentity && metadata?.workerMappingNewHumanTurn && !wasActiveForWorkerMapping && !shouldResumeFromCurrentNode;
+      if (newHumanSelection && ((state.metadata as any).workerModelRoute || state.metadata.inheritedResumeModel || (state.metadata as any).savedInheritedModel) && (state.metadata as any).delegatedJobId) {
+        const terminal = await parkedAgentRehydrator.isTerminalDelegatedThread(threadId);
+        assertDecisionOwner();
+        if (terminal) detachTerminalWorkerChat(state);
+      }
+      if (newHumanSelection && !(state.metadata as any).delegatedJobId) {
+        let route;
+        if (!(state.metadata as any).workerModelChatOverride) {
+          const leadRoute = agentId === 'account-manager' && channelId === SULLA_DESKTOP_CHANNEL_ID && !decisionTurn
+            ? await (await import('./ProductOwnerWorkflow')).productOwnerWorkflow.productOwnerLeadRoute(threadId) : undefined;
+          route = leadRoute ?? await workerModelRouting.newRoute(agentId);
+        }
+        assertDecisionOwner();
+        installWorkerRoute(state, route);
+      }
       // Front-door repair channels stay in the VM during the staged rollout,
       // even if an old client sends a container override or its bound agent row changes.
       // Nothing can run in the guest on the Sulla runtime; there every agent runs in a container.
-      const runLocation = this.resolveRunLocation(state, channelId);
+      const runLocation = parkedIdentity && state.metadata.agent?.runLocation
+        ? effectiveAgentRunLocation(state.metadata.agent.runLocation)
+        : this.resolveRunLocation(state, channelId);
       const tracedProvider = String(state.metadata.agent?.provider || '').trim();
       firstRunTrace('chat', 'chat started', { providerId: tracedProvider || 'primary', runLocation, channelId });
-      if (runLocation === 'container') {
-        await this.runInConversationContainer(state, channelId, threadId, () => graph.execute(state, startNode), message => this.emitMessage(channelId, 'assistant_message', {
-          content: message, role: 'assistant', kind: 'progress', thread_id: threadId,
-        }), runAbort?.signal);
-      } else {
-        await graph.execute(state, startNode);
+      const normalizedProvider = tracedProvider.toLowerCase();
+      const timingProvider: TurnTimingProvider = normalizedProvider === 'codex'
+        ? 'codex'
+        : normalizedProvider.includes('claude')
+          ? 'claude'
+          : ['openai', 'anthropic', 'api'].includes(normalizedProvider) ? 'api' : 'other';
+      const selectedModel = state.metadata.agent?.model;
+      const model = timingProvider === 'codex' || timingProvider === 'claude'
+        ? cliPinnedModelId(normalizedProvider, selectedModel) ?? null
+        : typeof selectedModel === 'string' && selectedModel.trim() ? selectedModel.trim() : null;
+      const runId = randomUUID();
+      const timingContext = new TurnTimingDispatchContext(state.metadata as any, channelId, triggerType, HEARTBEAT_CHANNEL_ID);
+      turnTiming = new TurnTiming({
+        clock: new SystemTurnTimingClock(),
+        perfLog: Logging.perf,
+        runId,
+        surface: timingContext.surface,
+        provider: timingProvider,
+        model,
+        threadId,
+        jobId: timingContext.jobId,
+        taskIndex: timingContext.taskIndex,
+        startedAtMs: Date.now(),
+      });
+      turnTimingLifecycle = new TurnTimingDispatchLifecycle(turnTiming, state);
+      (state.metadata as any).runId = runId;
+      Object.defineProperty(state, '__turnTiming', { value: turnTiming, configurable: true, enumerable: false });
+      // Only the claim-owned late-answer dispatch may attribute its reply.
+      // Do not source this from client-provided chat metadata.
+      if (decisionTurn && threadId && state.metadata.reportingSteerRevision === initialSteerRevision) {
+        state.metadata.reportingDecisionFollowUp = { id: answerInputs[0].id, threadId };
       }
-      // Completion claims are acknowledged only after a successful graph turn actually consumed them.
-      for (const entry of this.claimedCompletionEntries(state, metadata)) await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+      if (runLocation === 'container') {
+        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
+          content: message, role: 'assistant', kind: 'progress', thread_id: threadId,
+        }), runAbort?.signal, assertDecisionOwner), runAbort?.signal);
+      } else {
+        assertDecisionOwner();
+        await turnTimingLifecycle.executeGraph(() => graph.execute(state, startNode), runAbort?.signal);
+      }
+      assertDecisionOwner();
+      await awaitSteerAcknowledgements(state as any);
+      // A completion steer still pending at the graph boundary was not seen;
+      // leave it for the existing post-run continuation. All other entries
+      // are committed only after this successful graph consumed the input.
+      const pendingCompletionIds = new Set((state.messages as any[]).flatMap(message =>
+        message?.metadata?.steerPending === true && Array.isArray(message?.metadata?.completionEntries)
+          ? message.metadata.completionEntries.map((entry: PendingCompletion) => CompletionKey.of(entry))
+          : []));
+      for (const entry of decisionTurn ? [] : this.claimedCompletionEntries(state, metadata)) {
+        if (!completionConsumption.hasPending(entry)) continue;
+        if (pendingCompletionIds.has(CompletionKey.of(entry))) continue;
+        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+        await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+        completionConsumption.confirmConsumed([entry]);
+      }
       for (const message of state.messages as any[]) {
-        if (message?.metadata?.source === 'sub_agent_completion') delete message.metadata.completionEntries;
+        if (!decisionTurn && message?.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
+      }
+      if (decisionTurn) {
+        const { decisionService } = await import('./DecisionService');
+        await decisionService.finishAnswers(answerInputs, threadId, true);
       }
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
+      turnOutcome = err?.name === 'AbortError' ? 'aborted' : 'error';
+      turnTimingLifecycle?.setOutcome(turnOutcome);
       if (err?.name === 'AbortError' && state) {
         // Cleanly aborted by user. If a newer run superseded this one, leave
         // the shared thread state alone so the new run is not poisoned.
@@ -1205,96 +2481,157 @@ export class BackendGraphWebSocketService {
         });
       }
     } finally {
-      if (isCurrentRun()) {
-        if (turnConsumedInput) {
+      try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }
+      if (state && isCurrentRun()) delete state.metadata.reportingDecisionFollowUp;
+      if (decisionTurn && !turnConsumedInput) {
+        try { const { decisionService } = await import('./DecisionService'); await decisionService.finishAnswers(answerInputs, threadId, false) } catch { /* Lease recovery restores the saved answer without replaying it. */ }
+      }
+      await (async() => {
+        if (isCurrentRun()) {
+          if (state) await awaitSteerAcknowledgements(state as any);
+          if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
+          if (turnConsumedInput) {
           // An orchestrator job message (send_job_message waking a parked
           // manager) is acked only now, after the turn it was handed to
           // actually ran — not when wakeParkedAgent was first called. A turn
           // that never reached graph.execute leaves the message pending so
           // it is redelivered rather than lost.
-          const jobMessageIds = [
-            ...(typeof metadata?.jobMessageId === 'string' ? [metadata.jobMessageId] : []),
-            ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string') : []),
-          ];
-          const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
-          if (jobMessageIds.length && jobMessageThreadId) {
-            await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
+            const boundaryAcknowledgedIds = new Set((Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait : [])
+              .filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator')
+              .map((wait: ParentInputWaitRecord) => wait.inputId));
+            const jobMessageIds = [
+              ...(typeof metadata?.jobMessageId === 'string' && !boundaryAcknowledgedIds.has(metadata.jobMessageId) ? [metadata.jobMessageId] : []),
+              ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string' && !boundaryAcknowledgedIds.has(id)) : []),
+            ];
+            const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
+            if (jobMessageIds.length && jobMessageThreadId) {
+              await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
+            }
+          } else {
+            completionConsumption.confirmAnswered(state?.messages ?? []);
+            if (!runAbort?.signal.aborted) {
+              const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
+                message?.metadata?.steerPending === true
+                  && Array.isArray(message?.metadata?.parentInputWait)
+                  && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'completion')
+                  ? message.metadata.completionEntries ?? []
+                  : []);
+              completionConsumption.handoff(handedCompletions);
+            }
+            await completionConsumption.releaseOnAbort(async entry => {
+              if (runAbort?.signal.aborted) requeueAgentCompletionQuietly(channelId, threadId, entry);
+              else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+              await agentJobProvider.completionAcknowledgements.release(entry);
+            });
+            for (const message of state?.messages ?? []) {
+              if (message.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
+            }
           }
-        } else {
-          // Results the model already answered stay acknowledged; only unseen ones go back to the inbox.
-          completionConsumption.confirmAnswered(state?.messages ?? []);
-          await completionConsumption.releaseOnAbort(async entry => {
-            // A failed turn retries with backoff; a stopped one waits quietly (stop means stop).
-            if (runAbort?.signal.aborted) requeueAgentCompletionQuietly(channelId, threadId, entry);
-            else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
-            await agentJobProvider.completionAcknowledgements.release(entry);
-          });
-          for (const message of state?.messages ?? []) {
-            if ((message as any)?.metadata?.source === 'sub_agent_completion') delete (message as any).metadata.completionEntries;
+          // Truthful status: a dormant parked job this turn woke is re-parked
+          // now unless the turn itself completed/failed/stopped it (parkTask
+          // only acts while the job is still 'running', so this is a no-op then).
+          // A return_result made during the turn is settled and delivered here
+          // instead: no spawn_agent runner is left to hand it to the parent.
+          if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
+          if (decisionTurn && !isCurrentRun()) return;
+          this.activeAborts.delete(abortKey);
+          if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
+          this.resumeContexts.delete(abortKey);
+          releaseChatActivity(`graph:${ abortKey }`);
+
+          // An unconsumed active inbox steer is carried into the explicit
+          // continuation below. Flushing its durable row here would launch a
+          // second graph on the same thread and duplicate the message.
+          const inboxSteerPending = !runAbort?.signal.aborted && (state?.messages ?? []).some((message: any) =>
+            message?.metadata?.steerPending === true
+              && Array.isArray(message?.metadata?.parentInputWait)
+              && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox'));
+          if (!inboxSteerPending) {
+            await this.agentInbox?.flush({ channel: channelId, threadId, agentId })
+              .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
           }
-        }
-        // Truthful status: a dormant parked job this turn woke is re-parked
-        // now unless the turn itself completed/failed/stopped it (parkTask
-        // only acts while the job is still 'running', so this is a no-op then).
-        // A return_result made during the turn is settled and delivered here
-        // instead: no spawn_agent runner is left to hand it to the parent.
-        if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
-        this.activeAborts.delete(abortKey);
-        this.resumeContexts.delete(abortKey);
-        releaseChatActivity(`graph:${ abortKey }`);
 
-        // Error, abort and success all release queued peer messages as one follow-up batch.
-        await this.agentInbox?.flush({ channel: channelId, threadId, agentId })
-          .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
+          if (decisionTurn && this.activeAborts.has(abortKey)) return;
 
-        // Keep a durable transcript for tabs that mount after their first run
-        // has already started or completed. The renderer can hydrate this
-        // snapshot before it begins consuming live events.
-        if (state) {
-          try {
-            await saveThreadState(state);
-          } catch (error) {
-            console.error(`[BackendGraphWS] Failed to save thread ${ threadId } after dispatch:`, error);
+          // Keep a durable transcript for tabs that mount after their first run
+          // has already started or completed. The renderer can hydrate this
+          // snapshot before it begins consuming live events.
+          if (state) {
+            try {
+              await saveThreadState(state);
+            } catch (error) {
+              console.error(`[BackendGraphWS] Failed to save thread ${ threadId } after dispatch:`, error);
+            }
           }
-        }
 
-        // A steer that landed after the agent's last look at the transcript
-        // would otherwise sit unread in an idle thread. Run it as a new turn.
-        // Skipped when the run was stopped by the user — stop means stop.
-        const leftovers = state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
-        const completions = !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
-        if (leftovers.length || completions.length) {
-          const leftoverCompletionEntries = leftovers.flatMap((message: any) => Array.isArray(message.metadata?.completionEntries) ? message.metadata.completionEntries : []);
-          const allCompletions = [...leftoverCompletionEntries, ...completions].filter((entry, index, all) => all.findIndex(candidate => candidate.jobId === entry.jobId && candidate.taskIndex === entry.taskIndex) === index);
-          const text = [leftovers.map(steerText).filter(Boolean).join('\n\n'), formatCompletionBatch(completions)].filter(Boolean).join('\n\n');
-          const images = leftovers.flatMap((m: any) => Array.isArray(m.content) ? m.content.filter((b: any) => b?.type === 'image') : []);
-          const fileReferences = leftovers.flatMap((message:any) => Array.isArray(message.metadata?.fileReferences) ? message.metadata.fileReferences : []);
-          console.log(`[BackendGraphWS] ${ leftovers.length } steer(s) arrived as thread ${ threadId } finished — running them as a follow-up turn`);
-          this.dispatchToAgent(channelId, triggerType, text || '(attached)', threadId, scopedWorkflowId, overrideAgentId, inputSource, {
-            ...(images.length || fileReferences.length ? { attachments: images, fileReferences } : {}),
-            ...(allCompletions.length ? { source: 'sub_agent_completion', completionEntries: allCompletions } : {}),
-          })
-            .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up steer:', err));
-        } else if (!runAbort?.signal.aborted) {
+          if (decisionTurn && this.activeAborts.has(abortKey)) return;
+
+          // A steer that landed after the agent's last look at the transcript
+          // would otherwise sit unread in an idle thread. Run it as a new turn.
+          // Skipped when the run was stopped by the user — stop means stop.
+          const leftovers = state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
+          const completions = !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
+          if (leftovers.length || completions.length) {
+            const completionSteers = leftovers.filter(message => DeferredStallInput.read(message)
+              || (message.metadata?.source === 'sub_agent_completion' && Array.isArray(message.metadata.completionEntries)));
+            const leftoverCompletionEntries: PendingCompletion[] = completionSteers.flatMap(message =>
+              DeferredStallInput.read(message)?.entries ?? message.metadata?.completionEntries ?? []);
+            const allCompletions = [...new Map([...leftoverCompletionEntries, ...completions].map(entry => [CompletionKey.of(entry), entry])).values()];
+            const parentInputWait = leftovers.flatMap((message: any) => Array.isArray(message.metadata?.parentInputWait) ? message.metadata.parentInputWait : []);
+            const jobMessageIds = parentInputWait.filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator').map((wait: ParentInputWaitRecord) => wait.inputId);
+            const inboxMessageIds = parentInputWait.filter((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox').map((wait: ParentInputWaitRecord) => wait.inputId);
+            // Completion text is rebuilt at handoff so an expired advisory cannot slip through as plain text.
+            const userLeftovers = leftovers.filter(message => !completionSteers.includes(message));
+            const text = userLeftovers.map(steerText).filter(Boolean).join('\n\n');
+            const images = leftovers.flatMap((m: any) => Array.isArray(m.content) ? m.content.filter((b: any) => b?.type === 'image') : []);
+            const fileReferences = leftovers.flatMap((message:any) => Array.isArray(message.metadata?.fileReferences) ? message.metadata.fileReferences : []);
+            const continuationSendIds = [...new Set(userLeftovers.flatMap((message: any) => {
+              if (Array.isArray(message.metadata?.humanSendIds)) return message.metadata.humanSendIds.filter((id: unknown): id is string => typeof id === 'string');
+              return typeof message.metadata?.humanSendId === 'string' ? [message.metadata.humanSendId] : [];
+            }))].filter(id => /^[A-Za-z0-9_.:-]{1,128}$/.test(id)).slice(0, 101);
+            const enqueuedAtTimes = userLeftovers.map((message: any) => message.metadata?.humanSendEnqueuedAtMs)
+              .filter((value: unknown): value is number => typeof value === 'number' && Number.isFinite(value));
+            const continuationSend: HumanSendDispatch | undefined = continuationSendIds.length ? {
+              sendId: continuationSendIds[0],
+              ...(continuationSendIds.length > 1 ? { coalescedSendIds: continuationSendIds.slice(1) } : {}),
+              route: 'new_turn',
+              path: 'sent_fresh',
+              enqueuedAtMs: enqueuedAtTimes.length ? Math.min(...enqueuedAtTimes) : Date.now(),
+            } : undefined;
+            console.log(`[BackendGraphWS] ${ leftovers.length } steer(s) arrived as thread ${ threadId } finished — running them as a follow-up turn`);
+            this.dispatchToAgent(channelId, triggerType, text || (allCompletions.length ? '' : '(attached)'), threadId, scopedWorkflowId, overrideAgentId, inputSource, {
+              source: allCompletions.length ? 'sub_agent_completion' : 'turn_continuation',
+              ...(images.length || fileReferences.length ? { attachments: images, fileReferences } : {}),
+              ...(continuationSend ? { humanSend: continuationSend } : {}),
+              ...(allCompletions.length ? { completionEntries: allCompletions, renderCompletionEntries: true } : {}),
+              ...(parentInputWait.length ? { parentInputWait } : {}),
+              ...(parentInputWait.length ? { parentInputWaitBoundary: 'followup' } : {}),
+              ...(jobMessageIds.length ? { jobMessageIds, jobMessageThreadId: threadId } : {}),
+              ...(inboxMessageIds.length ? { inboxMessageIds } : {}),
+            })
+              .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up steer:', err));
+          } else if (!runAbort?.signal.aborted && (turnConsumedInput || metadata?.source !== 'orchestrator_job_message')) {
           // An orchestrator message that arrived while this thread was busy
           // (wakeParkedAgent or dispatchToAgent's own busy-guard declined to
           // dispatch for it) is not a steer and would otherwise be stranded
           // once this run ends with activeAborts clear. Redeliver anything
-          // still pending now that the thread is idle again.
-          const pendingJobMessages = await AgentJobMessagingModel.pendingMessagesForThread(threadId).catch(err => {
-            console.warn('[BackendGraphWS] Failed to check for stranded orchestrator messages:', (err as Error).message);
-            return [];
-          });
-          if (pendingJobMessages.length) {
-            const text = pendingJobMessages.map(entry => entry.message).join('\n\n');
-            console.log(`[BackendGraphWS] ${ pendingJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
-            this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, inputSource, {
-              source: 'orchestrator_job_message', jobMessageIds: pendingJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
-            })
-              .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up orchestrator message:', err));
+          // still pending now that the thread is idle again. A failed delivery
+          // keeps its messages pending without immediately retrying itself.
+            const pendingJobMessages = await AgentJobMessagingModel.pendingMessagesForThread(threadId).catch(err => {
+              console.warn('[BackendGraphWS] Failed to check for stranded orchestrator messages:', (err as Error).message);
+              return [];
+            });
+            if (pendingJobMessages.length) {
+              const text = pendingJobMessages.map(entry => entry.message).join('\n\n');
+              console.log(`[BackendGraphWS] ${ pendingJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
+              this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, inputSource, {
+                source: 'orchestrator_job_message', jobMessageIds: pendingJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
+              })
+                .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up orchestrator message:', err));
+            }
           }
         }
-      }
+      })();
     }
     return turnConsumedInput ? 'accepted' : 'failed';
   }

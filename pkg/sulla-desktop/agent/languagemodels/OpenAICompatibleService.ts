@@ -64,6 +64,9 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     return [{ field: 'api_key', target: 'header', name: 'authorization', scheme: 'Bearer' }];
   }
 
+  /** Auth lane metadata lets worker mappings reject a Grok API-key request before it leaves Desktop. */
+  protected workerAuthMode(): 'api-key'|'oauth' { return 'api-key' }
+
   /** Credential upkeep before each brokered request (e.g. vault OAuth refresh). */
   protected async beforeProviderRequest(): Promise<void> {}
 
@@ -98,10 +101,14 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         const signal = this.combinedSignal(options?.signal, timeoutMs);
         await this.beforeProviderRequest();
         const payload = this.buildFetchOptions(body, signal);
+        options?.onModelRequestStart?.();
         const res = await providerFetch(this.providerId ?? this.config.id, url, payload, options?.executionContext, {
           streaming:  false,
           preserveHttpErrors: true,
           injections: this.brokerInjections(),
+          state: options?.state,
+          model: this.model,
+          authMode: this.workerAuthMode(),
         });
 
         if (!res.ok) {
@@ -208,10 +215,14 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         const signal = this.combinedSignal(options?.signal, timeoutMs);
         await this.beforeProviderRequest();
         const payload = this.buildFetchOptions(body, signal);
+        options?.onModelRequestStart?.();
         const res = await providerFetch(this.providerId ?? this.config.id, url, payload, options?.executionContext, {
           streaming:  true,
           preserveHttpErrors: true,
           injections: this.brokerInjections(),
+          state: options?.state,
+          model: this.model,
+          authMode: this.workerAuthMode(),
         });
 
         if (!res.ok) {
@@ -275,6 +286,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
 
     let content = '';
     let finishReason: string | undefined;
+    let reportedModel: string | undefined;
     let reasoning = '';
     const toolCallDeltas = new Map<number, { id?: string; name: string; arguments: string }>();
     let promptTokens = 0;
@@ -294,6 +306,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
       }
 
       const choice = parsed.choices?.[0];
+      if (choice && typeof parsed.model === 'string') reportedModel = parsed.model;
 
       if (!choice) {
         // Usage-only chunk (some providers send usage in a separate final chunk)
@@ -395,6 +408,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         prompt_tokens:      promptTokens,
         completion_tokens:  completionTokens,
         model:              this.model,
+        reportedModel,
         tool_calls:         toolCalls.length > 0 ? toolCalls : undefined,
         finish_reason:      this.normalizeFinishReason(finishReason),
         reasoning:          reasoning.trim() || undefined,
@@ -524,6 +538,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     let content = '';
     let reasoning = '';
     let finishReason: string | undefined;
+    let reportedModel: string | undefined;
     const toolCalls: { id?: string; name: string; args: any }[] = [];
     let promptTokens = 0;
     let completionTokens = 0;
@@ -576,6 +591,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
 
       case 'response.completed':
       case 'response.incomplete': {
+        if (typeof parsed.response?.model === 'string') reportedModel = parsed.response.model;
         const usage = parsed.response?.usage;
 
         if (usage) {
@@ -622,6 +638,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
         prompt_tokens:     promptTokens,
         completion_tokens: completionTokens,
         model:             this.model,
+        reportedModel,
         tool_calls:        toolCalls.length > 0 ? toolCalls : undefined,
         finish_reason:     this.normalizeFinishReason(finishReason),
         reasoning:         reasoning.trim() || undefined,
@@ -783,7 +800,7 @@ export class OpenAICompatibleService extends BaseLanguageModel {
     }
 
     if (body.response_format) {
-      transformed.response_format = body.response_format;
+      transformed.text = { format: body.response_format };
     }
 
     return transformed;

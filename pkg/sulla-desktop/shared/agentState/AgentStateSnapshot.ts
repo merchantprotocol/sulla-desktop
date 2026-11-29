@@ -8,6 +8,9 @@
  * manager's approval: main and renderer are built against this exact shape.
  */
 
+import type { AgentModelStatusValue } from './AgentModelStatus';
+import type { ResultTracking } from '../agentResults/AgentResultCard';
+
 export type AgentStopAttribution = { agentId: string; threadId: string } | { system: string } | 'human';
 
 export type AgentRowState =
@@ -21,7 +24,7 @@ export type AgentRowState =
  | 'stopped' // stopped by a human or parent
  | 'done'; // returned its result
 
-export interface AgentStateRow {
+export interface AgentStateRow extends ResultTracking {
  /** Stable row key: `${jobId}:${taskIndex}` */
  key: string;
  jobId: string;
@@ -36,6 +39,14 @@ export interface AgentStateRow {
  /** 0 = launched directly from the root chat. */
  depth: number;
  agentId: string | null;
+ /** True when this agent definition's live can_call policy permits delegation. */
+ canLaunchAgents?: boolean;
+ /** Product Owner stage recorded when this task was delegated. */
+ workflowStep?: import('../productOwnerWorkflow').DelegatedWorkflowStep;
+ responseModels?: AgentModelStatusValue[];
+ /** Explicit existing Projects task assignment. */
+ taskId?:            string;
+ modelStatus?:       AgentModelStatusValue;
  label: string;
  visibility: 'hidden' | 'tab';
  state: AgentRowState;
@@ -57,6 +68,10 @@ export interface AgentStateRow {
  endedAt: string | null;
  /** Latest task-scoped activity across start, check-in, model/tool turn, and settlement. */
  lastActivityAt: string;
+ /** Cumulative discrete provider-request/tool-step actions observed during this run. */
+ actionCount?: number;
+ /** Latest discrete action for live status text: kind and a safe label (tool name or "model call"), never arguments. */
+ lastAction?: { kind: 'model' | 'tool'; label: string; at: string } | null;
  lastCheckinAt: string | null;
  lastCheckinSummary: string | null;
  /** The oldest tool call the task is still running (e.g. a long shell command), when known. */
@@ -81,9 +96,9 @@ export interface AgentStateSnapshot {
 /** Result of a Message / Stop action. `stale` = the row was no longer live; the caller should resync. */
 export interface AgentActionResult {
  ok: boolean;
- stale?: boolean;
- error?: string;
- snapshot?: AgentStateSnapshot;
+  stale?: boolean;
+  error?: string;
+  snapshot?: AgentStateSnapshot;
 }
 
 /** IPC channel names. */

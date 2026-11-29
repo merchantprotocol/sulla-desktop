@@ -6,14 +6,13 @@
 -->
 <!--
   Composer — the only container in the bottom region. Orchestrates:
-    • Thread status line and its details, docked at the top of the card
+    • Thread status line and its details, docked above the card
     • Queue strip (visible only when queued messages exist)
     • Attachment tray (visible when staged attachments exist)
     • Command popover (slash / mention autocomplete)
-    • Run controls (stop / continue)
+    • Stop / limit-continue through the Send button (no separate run row)
     • Either the textarea OR the voice panel, mutually exclusive
     • Mic + paperclip buttons
-    • Keyboard hints row below the input underline
 
   Reads everything from the controller. The only "logic" here is:
     1. send() / queue()   on Enter
@@ -26,7 +25,6 @@
     class="composer-wrap"
   >
     <div class="composer-inner">
-      <RunControls />
       <CommandPopover @choose="choosePopoverItem" />
       <ShelfPanel
         v-if="shelfRequest"
@@ -34,43 +32,79 @@
         :request="shelfRequest"
         @close="shelfRequest = null"
       />
-      <!--
-        One dock: the status line and its details are the top of the message
-        box, one solid surface with no gaps for the transcript to show through.
-      -->
-      <div class="composer-card">
-        <!-- Kept mounted in the side dock (it also drives the tab dots); the tabs and lanes show its content there. -->
+      <!-- Kept mounted in the side dock (it also drives the tab dots); the tabs and lanes show its content there. -->
+      <div class="composer-up-row">
         <div class="dock-status">
-          <ThreadStatusLine>
-            <template #end>
-              <span
-                class="dock-divider"
-                aria-hidden="true"
-              />
-              <button
-                type="button"
-                class="dock-move"
-                :class="{ on: drawerOpen }"
-                :title="drawerOpen ? 'Close the side panel' : 'Open the side panel'"
-                :aria-label="drawerOpen ? 'Close the side panel' : 'Open the side panel: agents, results, decisions and files'"
-                :aria-pressed="drawerOpen"
-                @click="setPosition(drawerOpen ? 'bottom' : 'side')"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
-                ><rect
-                  x="3"
-                  y="4"
-                  width="18"
-                  height="16"
-                  rx="2"
-                /><path d="M15 4v16" /></svg>
-              </button>
-            </template>
-          </ThreadStatusLine>
+          <slot name="status-line">
+            <!-- Keep its tab-dot activity wiring alive; the roll-up owns the visible line. -->
+            <ThreadStatusLine v-show="false" />
+            <StatusRollup
+              v-if="statusThreadId && threadActivity"
+              class="dock-rollup"
+              :thread-id="statusThreadId"
+              :check-ins="statusCheckIns"
+              :root-fallback="statusRootFallback"
+              @consumer-attached="threadActivity?.attachConsumer()"
+              @consumer-detached="threadActivity?.detachConsumer()"
+              @consumed="threadActivity.consumeCheckIns()"
+              @shown="threadActivity?.statusItemShown($event)"
+            />
+            <span class="dock-divider" aria-hidden="true" />
+            <button
+              type="button"
+              class="dock-move"
+              :class="{ on: drawerOpen }"
+              :title="drawerOpen ? 'Close the side panel' : 'Open the side panel'"
+              :aria-label="drawerOpen ? 'Close the side panel' : 'Open the side panel: agents, results, decisions and files'"
+              :aria-pressed="drawerOpen"
+              @click="setPosition(drawerOpen ? 'bottom' : 'side')"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
+            </button>
+          </slot>
         </div>
+        <div class="composer-agent-picker">
+          <button
+            v-if="!remoteChat.remote.value"
+            class="model-btn"
+            type="button"
+            :aria-label="`Choose model: ${selectionLabel}`"
+            :title="selectionTitle"
+            @click="controller.openModal('model')"
+          >
+            <span class="model-avatar">{{ modelInitial }}</span>
+            <span class="model-name">{{ selectionLabel }}</span>
+            <span class="model-caret" aria-hidden="true">▾</span>
+          </button>
+          <select
+            v-else
+            class="model-btn remote-model"
+            aria-label="Model"
+            :value="remoteModelKey"
+            @change="onRemoteModel"
+          >
+            <option value="">Choose model</option>
+            <option v-for="model in remoteChat.models.value" :key="modelKey(model)" :value="modelKey(model)">
+              {{ model.modelId }} · {{ model.providerId }}
+            </option>
+          </select>
+          <EnvironmentPicker
+            v-if="remoteChat.available.value || remoteChat.remote.value"
+            :selected="remoteSelected"
+            :devices="remoteDevices"
+            :bound="Boolean(remoteChat.bound.value || controller.messages.value.length)"
+            @choose="chooseEnvironment"
+          />
+        </div>
+      </div>
+      <div class="composer-card">
         <div class="composer-top">
+          <div v-if="remoteChat.bound.value" class="remote-chat-status" role="status">
+            <strong>{{ remoteChat.bound.value.name }}</strong> ·
+            <span class="remote-chat-dot" :class="{ live: remoteChat.status.value.startsWith('Connected') }" aria-hidden="true" />
+            {{ remoteChat.status.value }}
+          </div>
+          <div v-if="remoteChat.note.value || remoteWarning" class="remote-chat-status" role="status">{{ remoteChat.note.value || remoteWarning }}</div>
           <div
             v-if="replyTo"
             class="reply-chip"
@@ -111,24 +145,23 @@
               </label>
             </div>
           </div>
-
-        </div>
-
-        <div
-          :class="['composer', { recording: isRecording }]"
-          @mousedown="focusFromBar"
-        >
-          <span class="glyph">—</span>
-
           <div v-if="useCases.open.value" class="usecase-strip">
             <div class="usecase-strip-hd">
               <span class="usecase-lbl">Use cases</span>
               <span>{{ useCases.strip.items.length }} {{ useCases.strip.items.length === 1 ? 'match' : 'matches' }}</span>
               <span class="usecase-sp" />
               <span v-if="useCases.strip.latencyMs" class="usecase-lat">{{ useCases.strip.latencyMs }} ms</span>
-              <button type="button" class="usecase-strip-x" tabindex="-1" aria-label="Hide suggestions" title="Hide until the topic changes (Esc)" @mousedown.prevent @click="useCases.dismiss()">×</button>
+              <button
+                type="button"
+                class="usecase-strip-x" tabindex="-1" aria-label="Hide suggestions" title="Hide until the topic changes (Esc)" @mousedown.prevent @click="useCases.dismiss()"
+              >
+                ×
+              </button>
             </div>
-            <ul id="usecase-list" class="usecase-list" role="listbox" aria-label="Suggested use cases" @mousedown.prevent>
+            <ul
+              id="usecase-list"
+              class="usecase-list" role="listbox" aria-label="Suggested use cases" @mousedown.prevent
+            >
               <li
                 v-for="(item, index) in useCases.strip.items"
                 :id="`usecase-option-${ index }`"
@@ -144,6 +177,23 @@
               </li>
             </ul>
           </div>
+        </div>
+
+        <div
+          class="composer-capsule"
+          :class="glowClasses" :style="{ '--glow-c': glowColor }"
+          :data-glow-level="glow.state.level"
+        >
+          <div class="composer-halo composer-halo--breathing" aria-hidden="true" :style="{ animation: glow.state.active && !glow.state.paused ? 'composer-glow-breathe 3.2s ease-in-out infinite' : 'none' }" />
+          <div class="composer-halo" aria-hidden="true" />
+          <div class="composer-halo composer-halo--stalled" aria-hidden="true" />
+          <div
+          :class="['composer', 'composer-pill', { recording: isRecording }]"
+          @mousedown="focusFromBar"
+        >
+          <span class="glyph">—</span>
+          <ComposerAttach :open="filesMenuOpen" @pick="toggleFilesMenu" />
+          <FilesAttachMenu :open="filesMenuOpen" :recent="recentFiles" :recording="screenRecording" :uploading="filesImporting" :upload-error="filesImportError" @browse="browseFiles" @upload="uploadFromMac" @choose="stageFilesReference" @screenshot="takeScreenshot" @record="toggleScreenRecording" />
 
           <!-- Text mode -->
           <ComposerInput
@@ -168,77 +218,21 @@
             @stop="stopVoice(true)"
           />
 
-          <div class="composer-tools">
-            <ComposerAttach :open="filesMenuOpen" @pick="toggleFilesMenu" />
-            <FilesAttachMenu :open="filesMenuOpen" :recent="recentFiles" :recording="screenRecording" :uploading="filesImporting" :upload-error="filesImportError" @browse="browseFiles" @upload="uploadFromMac" @choose="stageFilesReference" @screenshot="takeScreenshot" @record="toggleScreenRecording" />
+          <div class="composer-tools" :class="{ 'remote-enabled': remoteChat.available.value || remoteChat.remote.value }">
             <HeartbeatControl />
-            <button class="model-btn" type="button" :title="side ? `${selectionTitle} · ${usagePercent}% of context used` : selectionTitle" :style="{ '--usage': `${usagePercent}%` }" @click="controller.openModal('model')">
-              <span class="model-avatar">{{ modelInitial }}</span>
-              <span class="model-name">{{ selectionLabel }}</span>
-              <span class="model-caret">▾</span>
-            </button>
-            <span class="tool-spacer" />
-            <button class="usage-meter" type="button" title="Context usage" @click="controller.openModal('tokens')">
-              <span class="usage-ring" :style="{ '--usage': `${usagePercent}%` }" />
-              <span>{{ usagePercent }}%</span>
-            </button>
             <ComposerMic :live="isRecording" @toggle="toggleVoice" />
             <ComposerSend
-              :running="controller.isRunning.value"
+              :running="remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value"
               :can-send="canSendDraft"
+              :continuable="canContinueFromSend"
               @send="onSend(draft)"
             />
           </div>
 
         </div>
+        </div>
       </div>
 
-      <div
-        class="hints"
-        :class="{ 'hints-contextual': contextualHints }"
-      >
-        <div class="classic-guide">
-          <span><kbd>⏎</kbd> send</span>
-          <span><kbd>hold ␣</kbd> talk</span>
-          <span><kbd>⌘/</kbd> voice</span>
-          <span><kbd>?</kbd> help</span>
-        </div>
-        <div class="noir-guide">
-          <template v-if="isRecording">
-            <span><kbd>⌘/</kbd> stop listening</span>
-          </template>
-          <template v-else-if="controller.popover.value.open">
-            <span><kbd>↑↓</kbd> choose</span>
-            <span><kbd>⏎</kbd> run</span>
-            <span><kbd>esc</kbd> close</span>
-          </template>
-          <template v-else-if="useCases.intent.value">
-            <span><kbd>⏎</kbd> {{ intentSendHint }}</span>
-            <span><kbd>⌫</kbd> remove chip (empty draft)</span>
-            <span><kbd>⇧⏎</kbd> new line</span>
-          </template>
-          <template v-else-if="useCases.open.value && useCases.strip.active >= 0">
-            <span><kbd>↑↓</kbd> choose</span>
-            <span><kbd>⏎</kbd> pick</span>
-            <span><kbd>esc</kbd> back to typing</span>
-          </template>
-          <template v-else-if="useCases.open.value">
-            <span><kbd>⏎</kbd> send</span>
-            <span><kbd>↓</kbd> suggestions</span>
-            <span><kbd>{{ modKey }}1–5</kbd> pick</span>
-            <span><kbd>esc</kbd> hide</span>
-          </template>
-          <template v-else-if="draft.trim()">
-            <span><kbd>⏎</kbd> send</span>
-            <span><kbd>⇧⏎</kbd> new line</span>
-          </template>
-          <template v-else>
-            <span><kbd>/</kbd> commands</span>
-            <span><kbd>@</kbd> context</span>
-            <span><kbd>⌘/</kbd> voice</span>
-          </template>
-        </div>
-      </div>
     </div>
   </div>
 </template>
@@ -246,40 +240,47 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue';
 
-import ComposerInput      from './ComposerInput.vue';
-import { DockPositions } from '../../composables/useDockPosition';
-import ComposerMic        from './ComposerMic.vue';
-import ComposerAttach     from './ComposerAttach.vue';
-import ComposerVoicePanel from './ComposerVoicePanel.vue';
-import ComposerSend       from './ComposerSend.vue';
 import AttachmentTray     from './AttachmentTray.vue';
-import QueueStrip         from './QueueStrip.vue';
-import RunControls        from './RunControls.vue';
-import HeartbeatControl   from './HeartbeatControl.vue';
 import CommandPopover     from './CommandPopover.vue';
-import ThreadStatusLine   from './ThreadStatusLine.vue';
-import ShelfPanel         from './ShelfPanel.vue';
+import ComposerAttach     from './ComposerAttach.vue';
+import ComposerInput      from './ComposerInput.vue';
+import ComposerMic        from './ComposerMic.vue';
+import ComposerSend       from './ComposerSend.vue';
+import ComposerVoicePanel from './ComposerVoicePanel.vue';
+import { ComposerGlow }    from './ComposerGlow';
+import EnvironmentPicker from './EnvironmentPicker.vue';
 import FilesAttachMenu, { type FilesReference } from './FilesAttachMenu.vue';
+import HeartbeatControl   from './HeartbeatControl.vue';
+import QueueStrip         from './QueueStrip.vue';
+import ShelfPanel         from './ShelfPanel.vue';
+import StatusRollup       from './StatusRollup.vue';
+import ThreadStatusLine   from './ThreadStatusLine.vue';
+import type { StatusRollupItem } from './StatusRollupQueue';
 
 import { FIRST_RUN_STARTER_PROMPT_KEY } from '../../../firstRunStarter';
+import { useArtifactMentions } from '../../composables/useArtifactMentions';
+import { useCommandPopover } from '../../composables/useCommandPopover';
+import { DockPositions } from '../../composables/useDockPosition';
+import { useSelectionLabel } from '../../composables/useSelectionLabel';
+import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
+import { useUseCaseSuggestions } from '../../composables/useUseCaseSuggestions';
+import { ChatController } from '../../controller/ChatController';
+import { LocalStoragePersister } from '../../services/LocalStoragePersister';
+import { asThreadId } from '../../types/chat';
 import { useChatController } from '../../controller/useChatController';
 import { composeReply, replyExcerpt } from '../../messages/replyQuote';
 import { ShelfNotes, type ShelfRequest } from '../../messages/shelfNote';
-import { useCommandPopover } from '../../composables/useCommandPopover';
-import { useArtifactMentions } from '../../composables/useArtifactMentions';
-import { useSelectionLabel } from '../../composables/useSelectionLabel';
+import { defaultSlashCommands, type SlashCommand, type MentionTarget } from '../../models/Command';
+import { canContinue } from '../../models/RunState';
 import { AttachmentService } from '../../services/AttachmentService';
 import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
-import { useUseCaseSuggestions } from '../../composables/useUseCaseSuggestions';
-import type { SuggestedUseCase, SuggestedUseCaseType, UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
-
-import { defaultSlashCommands, type SlashCommand, type MentionTarget } from '../../models/Command';
-
+import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
+import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import type { SuggestedUseCase, SuggestedUseCaseType, UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
-
+import { usePrimaryColor } from '@pkg/composables/usePrimaryColor';
 const controller = useChatController();
-
 // Injected by ChatPage when nested inside a browser tab — lets us open the
 // browser directly when the user types a bare URL instead of a chat message.
 const navigateUrl = inject<((url: string) => void) | undefined>('chat:navigate-url', undefined);
@@ -297,6 +298,165 @@ function looksLikeUrl(input: string): boolean {
 }
 
 const draft        = ref('');
+const { createTab } = useBrowserTabs();
+const activityContext = inject<{ tabId?: string; backendThreadId?: Ref<string | undefined> }>('chat:activity-context', {});
+const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
+const statusThreadId = computed(() => activityContext.backendThreadId?.value);
+const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
+const statusRootFallback = computed(() => threadActivity?.rootFallback.value ?? null);
+const remoteTransport: RemoteChatTransport = {
+  connect: bound => ipcRenderer.invoke('remote-chat:connect', bound),
+  send: frame => ipcRenderer.invoke('remote-chat:send', frame),
+  listen: receive => {
+    const listener = (_event: unknown, frame: Record<string, unknown>) => receive(frame);
+    ipcRenderer.on('remote-chat:frame', listener);
+    return () => ipcRenderer.removeListener('remote-chat:frame', listener);
+  },
+  history: (...args) => ipcRenderer.invoke('remote-chat:history', ...args) as ReturnType<RemoteChatTransport['history']>,
+};
+const remoteChat = new RemoteChatSession(controller, remoteTransport, text => {
+  if (draft.value.trim() === text) draft.value = '';
+}, () => tabActive?.value !== false);
+const isRunActive = computed(() => ComposerGlow.isRunning(remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value, threadActivity?.projection.value.agents ?? []));
+const isDocumentHidden = ref(false);
+function updateDocumentVisibility(): void {
+  isDocumentHidden.value = document.visibilityState === 'hidden' || !document.hasFocus();
+}
+
+// ─── Breathing glow (approved Capsule mockup) ───────────────────────
+// Driven only by events the app already emits: ChatController's run state and
+// transcript events, plus the thread's sub-agent check-ins from ChatPage.
+const { primaryColor } = usePrimaryColor(), glow = new ComposerGlow(), glowColor = computed(() => ComposerGlow.resolveColor(primaryColor.value, 'var(--accent)'));
+const glowClasses = computed(() => ({
+  'is-running':      isRunActive.value,
+  'document-hidden': isDocumentHidden.value,
+  'glow-on':         glow.state.active,
+  'glow-stream':     glow.state.streaming,
+  'glow-deep':       glow.state.deep,
+  'glow-stalled':    glow.state.stalled,
+  'glow-hit':        glow.state.pulses.hit,
+  'glow-soft':       glow.state.pulses.soft,
+  'glow-tick':       glow.state.pulses.tick,
+  'glow-settle':     glow.state.pulses.settle,
+}));
+watch(isRunActive, (active) => {
+  // Only a run that finished normally settles; a stop, error or limit pause just fades.
+  const finished = remoteChat.remote.value || controller.runState.value.phase === 'idle';
+  glow.setActive(active, !active && finished);
+}, { immediate: true });
+watch(() => isDocumentHidden.value || tabActive?.value === false, paused => glow.setPaused(paused), { immediate: true });
+function onStatusItemObserved(item: StatusRollupItem): void {
+  if (item.threadId !== statusThreadId.value) return;
+  if (item.role !== 'root') { glow.checkIn(); return; }
+  if (item.phase === 'start' && item.correlationId) { glow.toolStarted(item.correlationId); return; }
+  if (item.phase === 'result' && item.correlationId) { glow.toolFinished(item.correlationId); return; }
+  glow.action();
+}
+
+watch(() => [statusThreadId.value, statusCheckIns.value] as const, ([threadId, items], previous) => {
+  if (!previous) return;
+  const [previousThreadId, previousItems] = previous;
+  if (threadId !== previousThreadId) return;
+  for (const item of items) {
+    if (!item.updateOnly && !previousItems.some(previousItem => previousItem.key === item.key)) onStatusItemObserved(item);
+  }
+}, { immediate: true, flush: 'sync' });
+const streamedTextLengths = new Map<string, number>();
+const glowSubscriptions = [
+  controller.on('runStateChanged', ({ from, to }) => {
+    if (to.phase === 'streaming') glow.setStreaming(true);
+    else if (from.phase === 'streaming') glow.setStreaming(false);
+  }),
+  controller.on('messageAppended', ({ message }) => {
+    if (message.kind !== 'streaming') return;
+    const id = String(message.id);
+    streamedTextLengths.clear();
+    streamedTextLengths.set(id, message.text.length);
+    glow.streamed();
+  }),
+  controller.on('messageUpdated', ({ messageId, patch }) => {
+    const id = String(messageId);
+    const message = controller.messages.value.find(candidate => candidate.id === messageId);
+    if (patch.kind === 'streaming') {
+      const text = message && 'text' in message && typeof message.text === 'string' ? message.text : undefined;
+      if (text !== undefined) streamedTextLengths.set(id, text.length);
+      glow.streamed();
+      return;
+    }
+    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !('text' in patch) || typeof patch.text !== 'string') return;
+    const previousLength = streamedTextLengths.get(id);
+    if (previousLength !== undefined && patch.text.length > previousLength) glow.streamed();
+    streamedTextLengths.set(id, patch.text.length);
+  }),
+];
+const modelKey = (model: RemoteModel) => JSON.stringify([model.providerId, model.modelId]);
+const remoteModelKey = computed(() => remoteChat.model.value ? modelKey(remoteChat.model.value) : '');
+const remoteDevices = remoteChat.pickerDevices;
+const remoteSelected = computed<RemoteDevice | undefined>(() => {
+  const id = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
+  if (!id) return undefined;
+  return remoteDevices.value.find(device => device.id === id) ?? { id, name: 'Device', models: [] };
+});
+const remoteWarning = computed(() => {
+  if (!remoteChat.remote.value) return '';
+  if (!remoteChat.chosen.value) return `${ remoteSelected.value?.name ?? 'Device' } is unavailable. Your draft stays here.`;
+  if (!remoteChat.model.value || !remoteChat.models.value.some(model => modelKey(model) === remoteModelKey.value)) {
+    return 'Choose a model available on this device.';
+  }
+  return '';
+});
+function onRemoteModel(event: Event): void {
+  const key = (event.target as HTMLSelectElement).value;
+  remoteChat.model.value = remoteChat.models.value.find(model => modelKey(model) === key);
+  remoteChat.note.value = '';
+}
+async function openDiscoveredThread(canonicalId: string): Promise<void> {
+  const discovery = controller.remoteDiscoveries.value.find(item => item.binding.threadId === canonicalId);
+  if (!discovery) return;
+  const persister = new LocalStoragePersister();
+  const existing = persister.list().find(state => state.thread.remote?.threadId === canonicalId
+    && state.thread.remote.accountId === discovery.binding.accountId
+    && state.thread.remote.workspaceId === discovery.binding.workspaceId);
+  const id = existing?.thread.id ?? asThreadId(`t_view_${canonicalId}`);
+  let state = existing ?? await persister.loadAsync(id).catch(() => undefined);
+  if (state === undefined) return; // A DB error is not a cache miss.
+  if (!controller.remoteDiscoveries.value.some(item => item.binding.threadId === canonicalId
+      && item.binding.accountId === discovery.binding.accountId && item.binding.workspaceId === discovery.binding.workspaceId)) return;
+  if (!state) {
+    const blank = new ChatController();
+    try {
+      state = blank.serialize();
+      state.thread = { ...state.thread, id, title: `Remote chat · ${ discovery.binding.name }`,
+        updatedAt: discovery.updatedAt, remote: discovery.binding };
+      persister.save(state);
+    } finally { blank.dispose() }
+  } else if (!state.thread.remote || state.thread.remote.accountId !== discovery.binding.accountId
+      || state.thread.remote.workspaceId !== discovery.binding.workspaceId
+      || state.thread.remote.threadId !== canonicalId || state.thread.remote.deviceId !== discovery.binding.deviceId) {
+    return;
+  }
+  const tab = createTab('about:blank', { mode: 'chat', title: state.thread.title });
+  persister.setTabThread(tab.id, id);
+  window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+}
+
+function chooseEnvironment(device?: RemoteDevice): void {
+  const bound = remoteChat.bound.value;
+  if ((bound?.deviceId ?? remoteChat.selected.value?.id) === device?.id) return;
+  if (bound || controller.messages.value.length || controller.isRunning.value) {
+    const tab = createTab('about:blank', { mode: 'chat' });
+    // Only hand off the environment identity. Never put a draft or a model choice on an auto-send path.
+    if (device) sessionStorage.setItem(`remote-chat-environment:${ tab.id }`, JSON.stringify({ id: device.id, name: device.name }));
+    window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+    return;
+  }
+  remoteChat.select(device);
+  if (device) {
+    remoteChat.model.value = device.models.find(model =>
+      model.providerId === controller.thread.value.providerId && model.modelId === controller.model.value.id);
+  }
+  nextTick(() => inputRef.value?.focus());
+}
 // Excerpt the next message replies to; empty when not replying.
 const replyTo = ref('');
 const inputRef     = ref<InstanceType<typeof ComposerInput> | null>(null);
@@ -310,28 +470,21 @@ function onScreenRecordingState(_event:unknown, state:{ recording?:boolean }):vo
 const filesImporting = ref(false);
 const filesImportError = ref('');
 
-// ─── Placeholder + keyboard hints ──────────────────────────────────
+// ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
   return controller.isRunning.value
     ? 'send while Sulla is working — queued'
     : 'Ask Sulla anything…';
 });
 
-const canSendDraft = computed(() => !filesImporting.value && (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value));
+const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.value
+  ? !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
+  : (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value)));
+// The Send button turns into Continue only for a local run paused at its step
+// limit with nothing typed; it resumes on click only, never on Enter.
+const canContinueFromSend = computed(() => !remoteChat.remote.value && canContinue(controller.runState.value));
 const { label: selectionLabel, title: selectionTitle } = useSelectionLabel();
 const modelInitial = computed(() => selectionLabel.value.trim().charAt(0).toUpperCase() || 'S');
-const contextLimit = computed(() => {
-  const raw = controller.model.value.ctx.toLowerCase().replace(/\s*ctx\s*/, '');
-  const amount = Number.parseFloat(raw);
-  if (!Number.isFinite(amount) || amount <= 0) return 0;
-  if (raw.endsWith('m')) return amount * 1_000_000;
-  if (raw.endsWith('k')) return amount * 1_000;
-  return amount;
-});
-const usagePercent = computed(() => {
-  if (!contextLimit.value) return 0;
-  return Math.min(100, Math.round((controller.usage.value.totalTokens / contextLimit.value) * 100));
-});
 
 // ─── Right drawer (side dock): the status row's button opens or closes it ───
 const { position: dockPosition, setPosition } = DockPositions.use();
@@ -350,16 +503,6 @@ const useCases = useUseCaseSuggestions({
   isNarrow: () => window.matchMedia?.('(max-width: 640px)').matches ?? false,
 });
 const intentLabel = computed(() => useCases.intent.value ? useCases.directive.label(useCases.intent.value) : { verb: '', title: '' });
-const intentSendHint = computed(() => {
-  const picked = useCases.intent.value?.item;
-  if (!picked) return 'send';
-  if (picked.type === 'agent') return `send to ${ picked.title }`;
-  if (picked.type === 'skill') return 'send with skill';
-
-  return `send + run ${ picked.title }`;
-});
-/** The hint row says something beyond the placeholder: recording, a menu, a draft or a use case. */
-const contextualHints = computed(() => isRecording.value || controller.popover.value.open || !!useCases.intent.value || useCases.open.value || !!draft.value.trim());
 function pickUseCase(item: SuggestedUseCase): void {
   useCases.pick(item);
   inputRef.value?.focus();
@@ -496,6 +639,14 @@ function onSend(text: string): void {
   // Holding send here prevents a draft from racing ahead without the file.
   if (filesImporting.value) return;
   const trimmed = text.trim();
+  if (remoteChat.remote.value) {
+    if (controller.staged.value.length || useCases.intent.value || replyTo.value) {
+      remoteChat.note.value = 'Remove attachments, replies, and use-case actions before sending to this device.';
+      return;
+    }
+    void remoteChat.sendDraft(trimmed);
+    return;
+  }
 
   // Only navigate on the very first message (empty history) — no surrounding words.
   if (navigateUrl && looksLikeUrl(trimmed) && !trimmed.includes(' ') && !controller.staged.value.length && controller.messages.value.length === 0) {
@@ -544,6 +695,7 @@ function onSend(text: string): void {
 }
 
 function onKeydown(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return;
   const p = controller.popover.value;
   if (!p.open && e.key === 'Escape' && replyTo.value) {
     e.preventDefault();
@@ -677,6 +829,7 @@ watch(() => tabActive?.value, (active) => {
 });
 
 function toggleVoice(): void {
+  if (remoteChat.remote.value) return;
   void voiceAdapter.toggle();
 }
 
@@ -684,7 +837,21 @@ function stopVoice(commit: boolean): void {
   void voiceAdapter.stop(commit);
 }
 
+const refreshRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(); else void ipcRenderer.invoke('remote-chat:check-identity').catch(() => undefined) };
+const resumeRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(true) };
+let remoteRefreshTimer: ReturnType<typeof setInterval>;
+watch(() => tabActive?.value, resumeRemote);
 onBeforeUnmount(() => {
+  glowSubscriptions.forEach(unsubscribe => unsubscribe());
+  glow.dispose();
+  remoteChat.dispose();
+  controller.openRemoteDiscovery = undefined;
+  clearInterval(remoteRefreshTimer);
+  document.removeEventListener('visibilitychange', updateDocumentVisibility);
+  window.removeEventListener('blur', updateDocumentVisibility);
+  window.removeEventListener('focus', updateDocumentVisibility);
+  window.removeEventListener('online', resumeRemote);
+  window.removeEventListener('focus', resumeRemote);
   voiceAdapter.dispose();
   window.removeEventListener('chat:reply', onReplyFromTurn as EventListener);
   window.removeEventListener('chat:draft', onDraftFromCard as EventListener);
@@ -745,6 +912,24 @@ async function prefillFirstRunStarter(): Promise<void> {
 }
 
 onMounted(() => {
+  updateDocumentVisibility();
+  document.addEventListener('visibilitychange', updateDocumentVisibility);
+  window.addEventListener('blur', updateDocumentVisibility);
+  window.addEventListener('focus', updateDocumentVisibility);
+  remoteChat.mount();
+  controller.openRemoteDiscovery = id => { void openDiscoveredThread(id) };
+  if (activityContext.tabId) {
+    const key = `remote-chat-environment:${ activityContext.tabId }`;
+    const handoff = sessionStorage.getItem(key);
+    if (handoff) {
+      sessionStorage.removeItem(key);
+      try { remoteChat.select({ ...JSON.parse(handoff), models: [] }) } catch { /* Ignore a malformed local handoff. */ }
+    }
+  }
+  refreshRemote();
+  remoteRefreshTimer = setInterval(refreshRemote, 12000);
+  window.addEventListener('online', resumeRemote);
+  window.addEventListener('focus', resumeRemote);
   ipcRenderer.on('capture-studio:recording-state', onScreenRecordingState);
   window.addEventListener('chat:reply', onReplyFromTurn as EventListener);
   window.addEventListener('chat:draft', onDraftFromCard as EventListener);
@@ -759,210 +944,127 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 
 <style scoped>
 .composer-wrap {
-  position: absolute; bottom: 12px; left: 12%; right: 12%;
-  z-index: 15;
+  position: absolute; bottom: 0; left: 0; right: 0; z-index: 15;
+  box-sizing: border-box; padding: 0 20px 48px;
+  container-name: composer-wrap; container-type: inline-size;
 }
-.chat-root.artifact-open .composer-wrap { left: 10%; right: 10%; }
-.composer-inner {
-  max-width: 960px; margin: 0 auto;
-  position: relative;
-}
-.chat-root.artifact-open .composer-inner { max-width: 720px; }
-.composer-card, .composer-top, .composer-tools, .classic-guide { display: contents; }
-.model-btn, .usage-meter, .tool-spacer, .noir-guide { display: none; }
-
-.composer {
-  display: flex; align-items: baseline; gap: 18px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--accent-glow);
-  transition: border-color 0.2s ease;
-}
-.composer:focus-within {
-  border-bottom-color: var(--accent-hover);
-  box-shadow: 0 14px 20px -14px var(--accent-glow);
-}
-.composer.recording { border-bottom-color: var(--accent-hover); }
-.composer.recording .glyph { color: var(--accent-hover); animation: chat-pulse 1.2s infinite; }
-
-.glyph {
-  font-family: var(--font-display); font-style: italic; font-size: 24px;
-  color: var(--accent-hover); line-height: 0.6; flex-shrink: 0;
-}
-
-.hints {
-  display: flex; justify-content: flex-end; gap: 18px;
-  margin-top: 8px;
-  font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.3em;
-  text-transform: uppercase; color: var(--text-muted);
-}
-.hints span::before {
-  content: ""; display: inline-block; width: 1px; height: 9px;
-  background: var(--border-default); margin-right: 14px; vertical-align: -1px;
-}
-.hints span:first-child::before { display: none; }
-.hints kbd {
-  font-family: var(--font-mono); font-size: 9px;
-  padding: 1px 5px; border-radius: 3px;
-  background: var(--accent-dim);
-  border: 1px solid var(--accent-dim);
-  color: var(--text-muted); margin-right: 4px;
-}
-
-
-.hidden-file-input {
-  display: none;
-}
-
-/* Noir is a visual skin over the existing controller and keyboard behavior. */
-/* The dock is solid: see-through glass let transcript text show behind the status details. */
-.composer-wrap {
-  bottom: 0;
-  left: 0;
-  right: 0;
-  padding: 0 20px 14px;
-}
-.composer-inner {
-  max-width: 760px;
-}
+.composer-inner { position: relative; width: 100%; max-width: 760px; min-width: 0; margin: 0 auto; }
 .chat-root.artifact-open .composer-wrap { left: 0; right: 0; }
 .chat-root.artifact-open .composer-inner { max-width: 760px; }
-.composer-card {
-  display: block;
-  position: relative;
-  border-radius: 22px;
-  background: color-mix(in srgb, var(--bg-surface-alt) 72%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-default) 87.5%, transparent), 0 16px 44px var(--bg-overlay);
-  backdrop-filter: blur(22px) saturate(135%);
-  transition: box-shadow 0.3s cubic-bezier(.22, 1, .36, 1),
-    transform 0.58s linear(0, .0258, .09, .1763, .2732, .3724, .4683, .5573, .6376, .7082, .7689, .8202, .8628, .8976, .9256, .9476, .9648, .9778, .9875, .9945, .9994, 1.0026, 1.0047, 1.0058, 1.0062, 1.0062, 1.0059, 1.0055, 1.0049, 1.0043, 1.0036, 1.0031, 1.0025, 1.002, 1.0016, 1.0013, 1);
+.composer-up-row { display: flex; align-items: flex-end; gap: 12px; min-width: 0; margin-bottom: 12px; padding: 0 10px; }
+.dock-status { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; max-width: 470px; }
+.dock-rollup { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.dock-status :deep(.status-rollup) { min-width: 0; }
+.dock-status :deep(.status-rollup__line) { max-width: 100%; overflow: hidden; }
+.dock-status :deep(.ta) { border-bottom: 0; }
+.dock-status :deep(.ta-row), .dock-status :deep(.ta-row-working), .dock-status :deep(.ta-row-you), .dock-status :deep(.ta-row-stalled) { border-radius: 99px; background: transparent; }
+.dock-status :deep(.ta-line) { min-height: 34px; height: 34px; padding: 0 14px; border-radius: 99px; background: var(--bg-surface); box-shadow: var(--elev-rest, var(--shadow-sm)); }
+.dock-status :deep(.ta-line:hover:not(:disabled)) { background: var(--bg-surface-hover, var(--bg-surface)); }
+.composer-agent-picker { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: 0 1 auto; min-width: 0; max-width: 58%; margin-left: auto; }
+.composer-agent-picker .model-btn {
+  display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; max-width: 190px; height: 34px;
+  padding: 0 14px 0 6px; border: 0; border-radius: 99px; color: var(--text-secondary); background: var(--bg-surface);
+  box-shadow: var(--elev-rest, var(--shadow-sm)); font: 500 12.5px var(--font-body); cursor: pointer;
 }
-.composer-card:focus-within {
-  transform: translateY(-2px);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-hover) 55%, transparent),
-    0 0 0 4px color-mix(in srgb, var(--accent) 12%, transparent), 0 0 44px color-mix(in srgb, var(--accent) 16%, transparent),
-    0 20px 56px var(--bg-page);
+.composer-agent-picker .model-btn:hover { background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface)); }
+.composer-agent-picker .remote-model { padding: 0 10px; }
+.model-avatar { display: grid; place-items: center; width: 22px; height: 22px; flex: 0 0 22px; border-radius: 50%; color: var(--primary-color-text-override, var(--accent)); background: color-mix(in srgb, var(--accent) 16%, var(--bg-surface)); font-size: 11px; font-weight: 600; }
+.model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-caret { color: var(--text-muted); font-size: 9px; }
+.composer-agent-picker :deep(.environment-pill) { height: 34px; box-shadow: var(--elev-rest, var(--shadow-sm)); }
+.composer-card { position: relative; display: block; min-width: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; backdrop-filter: none; }
+.composer-top { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin: 0 10px 10px; }
+.remote-chat-status { min-width: 0; padding: 4px 8px; border-radius: 10px; color: var(--text-secondary); background: color-mix(in srgb, var(--bg-surface) 88%, transparent); font-size: 12px; }
+.remote-chat-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
+.remote-chat-dot.live { background: var(--status-success, var(--accent)); }
+.composer-capsule { position: relative; isolation: isolate; min-width: 0; }
+/* Breathing glow: pre-painted layers; only opacity and transform change (ComposerGlow.ts drives the classes). */
+.composer-capsule {
+  --glow-level-o: .2; --glow-o: .2; --glow-c: var(--primary-color-override, var(--accent));
+  --glow-ease: cubic-bezier(.22, 1, .36, 1); --glow-ease-in: cubic-bezier(.16, 1, .3, 1);
 }
-.composer-card {
-  background: var(--bg-surface);
-  box-shadow: inset 0 0 0 1px var(--border-default), var(--elev-float);
+.composer-capsule[data-glow-level="1"] { --glow-level-o: .36; }
+.composer-capsule[data-glow-level="2"] { --glow-level-o: .52; }
+.composer-capsule[data-glow-level="3"] { --glow-level-o: .66; }
+.composer-capsule.glow-on { --glow-o: max(.56, var(--glow-level-o)); } .composer-capsule.glow-stream { --glow-o: max(var(--glow-o), .62); }
+.composer-capsule.glow-deep { --glow-o: max(var(--glow-o), .56); }
+.composer-halo {
+  position: absolute; z-index: -1; inset: -30px -30px -42px; pointer-events: none;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--glow-c) 56%, transparent), color-mix(in srgb, var(--glow-c) 22%, transparent) 55%, transparent);
+  opacity: 0; transform: none; transition: opacity 2600ms var(--glow-ease), transform 2600ms var(--glow-ease); will-change: opacity, transform;
 }
-/* The "you can type here" ring is for the message box, not for clicks in the status details. */
-.composer-card:focus-within:not(:has(.composer:focus-within)) { transform: none; box-shadow: inset 0 0 0 1px var(--border-default), var(--elev-float); }
-.composer-card:focus-within {
-  /* Clear "you can type here" ring: solid accent edge plus a visible halo. */
-  box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 0 4px color-mix(in srgb, var(--accent) 28%, transparent), var(--elev-float);
+/* ChatPage clips its column; keep the halo inside the wrapper's safe x padding on narrow panes. */
+@container composer-wrap (max-width: 780px) {
+  .composer-halo { left: -20px; right: -20px; }
 }
-.composer-top {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 0 10px;
+@container composer-wrap (max-width: 680px) {
+  .composer-halo { left: -10px; right: -10px; }
+}
+.composer-halo--stalled { --glow-c: var(--status-warning, #f0a020); }
+.composer-capsule.glow-on .composer-halo--breathing {
+  opacity: var(--glow-o);
+  transition-duration: 1600ms;
+}
+.composer-capsule.glow-on .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) { opacity: 0; transition-duration: 1600ms; }
+.composer-capsule.glow-on .composer-halo--stalled { opacity: 0; }
+.composer-capsule.glow-soft .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) { opacity: .72; transition-duration: 280ms; }
+.composer-capsule.glow-tick .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) { opacity: .88; transition-duration: 110ms; }
+.composer-capsule.glow-hit .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) {
+  opacity: 1; transform: scale(1.03, 1.2); transition-duration: 200ms; transition-timing-function: var(--glow-ease-in);
+}
+.composer-capsule.glow-stalled .composer-halo:not(.composer-halo--breathing) { opacity: 0; }
+.composer-capsule.glow-stalled .composer-halo--breathing { --glow-c: var(--status-warning, #f0a020); --glow-o: .55; }
+.composer-capsule.glow-stalled .composer-halo--stalled { opacity: .55; transition-duration: 1600ms; }
+.composer-capsule.glow-settle .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) { opacity: 1; transform: scale(1.03, 1.2); transition-duration: 320ms; }
+.composer-capsule.document-hidden .composer-halo { visibility: hidden; transition: none; animation-play-state: paused; }
+@keyframes composer-glow-breathe {
+  0%, 100% { opacity: var(--glow-o); transform: scale(.98, 1.02); }
+  50% { opacity: min(.88, calc(var(--glow-o) + .2)); transform: scale(1.03, 1.2); }
 }
 .composer {
-  display: flex;
-  align-items: stretch;
-  gap: 0;
-  min-height: 102px;
-  padding: 0;
-  flex-wrap: wrap;
-  border: 0;
-  box-shadow: none;
+  position: relative; z-index: 1; display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0;
+  min-height: 64px; height: auto; padding: 0 10px; border: 0; border-radius: 32px; background: var(--bg-surface);
+  box-shadow: 0 1px 2px rgba(20,26,44,.07), 0 14px 34px rgba(20,26,44,.12); transition: box-shadow .18s ease;
 }
-.composer:focus-within,
-.composer.recording { border: 0; box-shadow: none; }
-.glyph { display: none; }
-.composer-tools {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  width: 100%;
-  min-height: 52px;
-  padding: 6px 8px 8px;
-  border-top: 1px solid color-mix(in srgb, var(--border-default) 43.75%, transparent);
-}
-.model-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 30px;
-  max-width: 190px;
-  margin: 0 4px;
-  padding: 0 10px 0 3px;
-  border: 0;
-  border-radius: 15px;
-  color: var(--text-secondary);
-  background: color-mix(in srgb, var(--border-default) 37.5%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-default) 62.5%, transparent);
-  font: 500 12.5px var(--font-body);
-  cursor: pointer;
-}
-.model-btn:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.model-avatar {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
-  border-radius: 50%;
-  color: var(--text-on-accent);
-  background: linear-gradient(135deg, #a8c0dc, var(--accent));
-  font-size: 11px;
-  font-weight: 700;
-}
-.model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-caret { color: var(--text-dim); font-size: 9px; }
-.tool-spacer { display: block; flex: 1; }
-.usage-meter {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 8px;
-  border: 0;
-  color: var(--text-dim);
-  background: transparent;
-  font: 11px var(--font-mono);
-  cursor: pointer;
-}
-.usage-ring {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: conic-gradient(var(--accent-hover) 0 var(--usage), color-mix(in srgb, var(--border-default) 75%, transparent) var(--usage) 100%);
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), var(--bg-page) calc(100% - 2.5px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 3px), var(--bg-page) calc(100% - 2.5px));
-}
-.hints {
-  position: relative;
-  justify-content: center;
-  min-height: 14px;
-  margin-top: 9px;
-  gap: 0;
-  color: var(--text-dim);
-  font-size: 10.5px;
-  letter-spacing: 0;
-  text-transform: none;
-}
-.classic-guide { display: none; }
-.noir-guide { display: flex; gap: 4px; }
-.noir-guide span::before { display: none; }
-.hints kbd {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  color: var(--text-muted);
-  background: transparent;
-  font-size: inherit;
-  font-weight: 500;
-}
-.noir-guide span:not(:last-child)::after { content: " ·"; color: var(--text-dim); }
+:global(.dark) .composer { box-shadow: 0 14px 34px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.07); }
+.composer.recording .glyph, .glyph { display: none; }
+.composer-tools { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; width: auto; min-width: 0; min-height: 0; padding: 0; border: 0; }
+.hidden-file-input { display: none; }
+.composer-wrap :deep(button:focus-visible), .composer-wrap :deep(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.composer-top .usecase-strip { margin: 0; }
+.reply-chip { margin: 0; }
 
 @media (max-width: 680px) {
   .composer-wrap { padding-right: 10px; padding-left: 10px; }
-  .model-name, .usage-meter > span:last-child { display: none; }
+  .composer-agent-picker { gap: 6px; }
+  .composer-agent-picker .model-btn { padding-right: 8px; }
+  .model-name, .model-caret { display: none; }
+  .composer-agent-picker :deep(.environment-pill span:first-of-type) { display: none; }
 }
-
+/* Phone (approved mockup): the round pill buttons shrink from 44px to 38px. */
+@media (max-width: 759.98px) {
+  .composer-pill :deep(.attach-btn), .composer-pill :deep(.heartbeat-heart),
+  .composer-pill :deep(.mic-btn), .composer-pill :deep(.composer-send) {
+    width: 38px; height: 38px; flex-basis: 38px;
+  }
+}
+@media (max-width: 540px) {
+  .composer-up-row { gap: 8px; }
+  .composer-agent-picker { max-width: 46%; gap: 4px; }
+  .composer-agent-picker button.model-btn { width: 34px; justify-content: center; padding: 0 6px; }
+  .composer-agent-picker select.remote-model { width: min(120px, calc(100% - 38px)); min-width: 84px; padding: 0 4px; font-size: 11px; }
+  .composer-agent-picker :deep(.environment-pill) { width: 34px; justify-content: center; padding: 0; }
+  .composer-agent-picker :deep(.environment-pill span:last-child) { display: none; }
+  .composer { gap: 2px; padding: 0 6px; }
+  .composer-top { margin: 0 4px 8px; }
+  .composer-top .usecase-strip { max-width: 100%; overflow: hidden; }
+}
 @media (prefers-reduced-motion: reduce) {
-  .composer-card { animation: none; transition: none; }
+  /* Steady glow at the activity level: no pulses, no scale. */
+  .composer-capsule .composer-halo { transform: none !important; animation: none !important; transition: opacity .6s linear !important; }
+  .composer-capsule.glow-on:not(.glow-stalled) .composer-halo--breathing { opacity: var(--glow-o) !important; }
+  .composer-capsule.glow-on.glow-stalled .composer-halo--breathing { opacity: .55 !important; }
+  .composer-capsule.glow-on:not(.glow-stalled) .composer-halo:not(.composer-halo--stalled):not(.composer-halo--breathing) { opacity: 0 !important; } .composer-capsule.glow-settle:not(.glow-on) .composer-halo { opacity: 0 !important; }
 }
 @keyframes usecase-strip-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 /* ─── Use-case suggestions (approved mockup: mockups/usecase-suggestions) ─── */
@@ -1018,7 +1120,7 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
   animation: usecase-strip-in 0.24s cubic-bezier(.22, 1, .36, 1) both;
 }
 .usecase-chip .usecase-type { display: none; }
-.usecase-verb { color: var(--accent-hover); }
+.usecase-verb { color: var(--primary-color-text-override, var(--accent-hover)); }
 .usecase-chip b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .usecase-inputs { display: flex; flex-wrap: wrap; gap: 6px; padding-left: 2px; }
 .usecase-field {
@@ -1081,6 +1183,9 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 .dock-move:hover { background: color-mix(in srgb, var(--text-primary) 8%, transparent); color: var(--text-primary); }
 .dock-move:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .dock-move svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
-.dock-move.on { color: var(--accent); }
+.dock-move.on { color: var(--primary-color-text-override, var(--accent)); }
 </style>
 <style scoped src="../../styles/composer-field.css"></style>
+
+<style scoped>
+</style>

@@ -1,3 +1,10 @@
+import { findAgentBySlug } from '../../shared/agentJobNames';
+import { agentDefinitionService } from './AgentDefinitionService';
+import { modelRouter } from '../languagemodels/modelRouter';
+import { AgentAwarenessPolicy } from './AgentAwarenessPolicy';
+
+import type { AgentCostTier, AgentDefinition, AgentModelSlot } from '../database/models/AgentDefinitionModel';
+import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -24,11 +31,9 @@
  *   - suggestAgentsForText(text)  → ranked cards for the current situation
  */
 
-import { agentDefinitionService } from './AgentDefinitionService';
-
-import type { AgentCostTier, AgentDefinition, AgentModelSlot } from '../database/models/AgentDefinitionModel';
-
 export interface AgentDirectoryCard {
+  modelChoice?:  AgentModelChoice | null;
+  modelMapping?: string;
   slug:          string;
   name:          string;
   description:   string;
@@ -95,6 +100,7 @@ export function isFrontDoorAgent(agent: AgentDefinition): boolean {
 
 export function toDirectoryCard(agent: AgentDefinition): AgentDirectoryCard {
   return {
+    modelChoice:   agent.model_choice,
     slug:          agent.slug,
     name:          agent.name,
     description:   agent.description,
@@ -137,12 +143,23 @@ export function scoreCard(card: AgentDirectoryCard, text: string): number {
 
 export async function listAgentDirectory(opts: AgentDirectoryQuery = {}): Promise<AgentDirectoryCard[]> {
   const agents = await agentDefinitionService.list();
-  const slugFilter = opts.slugs?.length && !opts.slugs.includes(CAN_CALL_WILDCARD) ? new Set(opts.slugs) : null;
+  const identities = agents.map(agent => ({ slug: agent.slug, isBuiltin: agent.is_builtin }));
+  const slugFilter = opts.slugs?.length && !opts.slugs.includes(CAN_CALL_WILDCARD)
+    ? new Set(opts.slugs.map(slug => findAgentBySlug(identities, slug)?.slug)) : null;
   let cards = agents
     .filter(agent => opts.includeInactive || isActiveAgent(agent))
     .filter(agent => !slugFilter || slugFilter.has(agent.slug))
     .map(toDirectoryCard);
 
+  const bindings = (await modelRouter.getEditableState()).workerBindings ?? {};
+  cards = cards.map(card => {
+    const definition = agents.find(agent => agent.slug === card.slug)!;
+    const binding = bindings[card.slug];
+    const modelMapping = binding?.agentId === definition.id
+      ? `Configured worker mapping: ${ binding.candidates.map(row => `${ row.model } / ${ row.effort || 'provider default' }`).join(' then ') }. Launch by agentId; model overrides do not bypass this mapping.`
+      : card.modelChoice?.mode === 'class' ? `Inherits ${ card.modelChoice.class } model settings.` : undefined;
+    return { ...card, modelMapping };
+  });
   const query = opts.query?.trim();
   if (query) {
     cards = cards
@@ -164,6 +181,7 @@ export function suggestAgentsForText(text: string, limit = 3): Promise<AgentDire
 export function formatCardLine(card: AgentDirectoryCard): string {
   const meta = [card.costTier ? `${ card.costTier } cost` : '', card.model ?? ''].filter(Boolean).join(', ');
   const parts = [`- **${ card.slug }** (${ card.name }${ meta ? `; ${ meta }` : '' }): ${ card.whenToCall }`];
+  if (card.modelMapping) parts.push(`  Models: ${ card.modelMapping }`);
   if (card.whenNotToCall) parts.push(`  Not for: ${ card.whenNotToCall }`);
   if (card.send) parts.push(`  Send: ${ card.send }`);
   if (card.returns) parts.push(`  Returns: ${ card.returns }`);
@@ -177,10 +195,11 @@ export function formatCardLine(card: AgentDirectoryCard): string {
 export async function buildAgentTeamBlock(opts: AgentTeamBlockOptions = {}): Promise<string> {
   const maxChars = opts.maxChars ?? 4000;
   const self = opts.forAgentSlug ? await agentDefinitionService.findBySlug(opts.forAgentSlug) : null;
+  if (self && !new AgentAwarenessPolicy().canSeeOtherAgents(self)) return '';
   const scoped = self?.can_call.length ? self.can_call : undefined;
 
   let cards = await listAgentDirectory({ slugs: scoped });
-  cards = cards.filter(card => card.slug !== opts.forAgentSlug);
+  cards = cards.filter(card => card.slug !== (self?.slug ?? opts.forAgentSlug));
   if (opts.query?.trim()) {
     const ranked = cards.map(card => ({ card, score: scoreCard(card, opts.query!) }));
     cards = ranked.sort((a, b) => b.score - a.score || a.card.slug.localeCompare(b.card.slug)).map(entry => entry.card);

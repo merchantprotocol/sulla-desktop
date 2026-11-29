@@ -24,9 +24,11 @@
  */
 
 import { sessionAllowsTool } from './toolSessionPolicy';
+import type { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { containerRuntimeForExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
+import { ToolSessionChatTransport } from '@pkg/agent/tools/ToolSessionChatTransport';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import type { ToolExecutionTarget } from '@pkg/agent/tools/executionTargets';
 
@@ -38,7 +40,10 @@ export interface GraphToolCallResult {
 }
 
 interface ToolWorker {
+  name?:             string;
+  metadata?:         { category?: unknown };
   executionContext?: ToolExecutionContext;
+  sendChatMessage?:  (content: string, kind?: string, extras?: Record<string, unknown>) => Promise<boolean>;
   call(args: Record<string, unknown>): Promise<{ success: boolean; result?: unknown; error?: unknown }>;
   invoke?(args: Record<string, unknown>, state: BaseThreadState): Promise<{ success: boolean; result?: unknown; error?: unknown }>;
 }
@@ -46,8 +51,9 @@ interface ToolWorker {
 export type ToolResolver = (name: string) => Promise<ToolWorker>;
 
 export interface GraphToolExecutionOptions {
-  state:            BaseThreadState;
-  executionContext: ToolExecutionContext;
+  state:             BaseThreadState;
+  /** Present only for container runtimes; in-VM sessions run with the bound state alone. */
+  executionContext?: ToolExecutionContext;
   executionTarget(name: string): ToolExecutionTarget | undefined;
 }
 
@@ -57,11 +63,14 @@ export interface GraphToolExecutionOptions {
  * (non-empty allowedToolNames), null for unrestricted sessions — those
  * already have the full CLI catalog and need no projection.
  */
-export function resolveGraphToolSurface(metadata: unknown): string[] | null {
+export function resolveGraphToolSurface(metadata: unknown, awarenessPolicy: AgentAwarenessPolicy): string[] | null {
   const meta = (metadata ?? {}) as Record<string, unknown>;
   const allowed = meta.allowedToolNames;
   if (!Array.isArray(allowed) || allowed.length === 0) return null;
-  return allowed.filter((name): name is string => typeof name === 'string');
+  return awarenessPolicy.filterToolNames(
+    allowed.filter((name): name is string => typeof name === 'string'),
+    { agent_awareness: meta.agentAwareness as boolean | undefined },
+  );
 }
 
 /**
@@ -72,13 +81,18 @@ export function resolveGraphToolSurface(metadata: unknown): string[] | null {
 export function buildGraphToolHandler(
   allowedTools: string[],
   getTool: ToolResolver,
-  execution?: GraphToolExecutionOptions,
+  execution: GraphToolExecutionOptions,
+  awarenessPolicy: AgentAwarenessPolicy,
 ) {
+  const chatTransport = new ToolSessionChatTransport();
   return async({ tool, args }: { tool: string; args?: Record<string, unknown> }): Promise<GraphToolCallResult> => {
     // `exec` in the surface means full Sulla catalog authority (same rule as
     // the CLI session gate), so dispatched workers can reach github/*,
     // files/*, etc. here too — sandboxed CLI providers have no other path.
-    if (!sessionAllowsTool(allowedTools, tool)) {
+    if (!awarenessPolicy.allowsTool(execution.state.metadata, tool)) {
+      return { content: [{ type: 'text', text: `sulla_tool: '${ tool }' is not available to this agent.` }], isError: true };
+    }
+    if (!sessionAllowsTool(allowedTools, tool, execution.state.metadata, awarenessPolicy)) {
       return {
         content: [{ type: 'text', text: `sulla_tool: "${ tool }" is not in this agent's graph-stamped tool surface. Allowed: ${ allowedTools.join(', ') }` }],
         isError: true,
@@ -88,8 +102,11 @@ export function buildGraphToolHandler(
       const worker = await getTool(tool);
       let result;
       if (execution) {
-        worker.executionContext = execution.executionContext;
-        const runtime = containerRuntimeForExecution(execution.executionContext, execution.executionTarget(tool));
+        if (execution.executionContext) worker.executionContext = execution.executionContext;
+        chatTransport.attach(worker, execution.state);
+        const runtime = execution.executionContext
+          ? containerRuntimeForExecution(execution.executionContext, execution.executionTarget(tool))
+          : undefined;
         const invoke = () => worker.invoke
           ? worker.invoke(args ?? {}, execution.state)
           : worker.call(args ?? {});

@@ -39,31 +39,38 @@
         @close="controller.toggleHistory()"
       />
 
-      <main class="main">
-        <!--
-          Header backdrop: blurred, dimmed bar behind StatusBadges +
-          SessionMark so transcript content scrolling up doesn't collide
-          with the header chrome. Sits below the badges (z-index) but
-          above the transcript.
-        -->
-        <div class="header-backdrop" aria-hidden="true" />
-        <!--
-          Composer backdrop: same fade trick at the bottom so transcript
-          content scrolling up doesn't fight the composer. Masked on the
-          right (left over from the removed Canvas glow; kept so the
-          bottom edge looks the same).
-        -->
-        <div class="composer-backdrop" aria-hidden="true" />
-        <ChatHeader />
-        <SearchBar />
+      <main ref="mainRef" class="main">
+        <div class="chat-column" :class="{ 'chart-gutter': chartInGutter }">
+          <!--
+            Composer backdrop: bottom fade so transcript
+            content scrolling up doesn't fight the composer. Masked on the
+            right (left over from the removed Canvas glow; kept so the
+            bottom edge looks the same).
+          -->
+          <div class="composer-backdrop" aria-hidden="true" />
+          <ChatHeader v-model:reporting-level="reportingLevel" />
+          <SearchBar />
 
-        <EmptyState
-          v-if="!hasTranscript"
-          :suggestions="suggestions"
-          @pick="onSuggestion"
-        />
-        <Transcript v-else />
-        <Composer />
+          <EmptyState
+            v-if="!hasTranscript"
+            :suggestions="suggestions"
+            @pick="onSuggestion"
+          />
+          <Transcript v-else :reporting-level="reportingLevel">
+            <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
+            <template v-if="chartRoot" #aside>
+              <WorkerChart
+                :root="chartRoot"
+                :chat-column-width="appWidth"
+                :snippet-tick="snippetTick"
+                :action-blips="actionBlips"
+                :now="activityNow"
+                @open-agent="openChartAgent"
+              />
+            </template>
+          </Transcript>
+          <Composer v-if="!props.supportSendBlocked" />
+        </div>
       </main>
 
       <template v-if="!dockSide">
@@ -115,31 +122,36 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
 
+import ArtifactSidebar   from './components/artifact/ArtifactSidebar.vue';
 import Canvas             from './components/chrome/Canvas.vue';
 import ChatHeader         from './components/chrome/ChatHeader.vue';
 import DropOverlay        from './components/chrome/DropOverlay.vue';
 import ModelSwitcherModal from './components/chrome/ModelSwitcherModal.vue';
+import SearchBar          from './components/chrome/SearchBar.vue';
 import ShortcutsModal     from './components/chrome/ShortcutsModal.vue';
 import TokenUsageModal    from './components/chrome/TokenUsageModal.vue';
-import SearchBar          from './components/chrome/SearchBar.vue';
 
 import Transcript        from './components/transcript/Transcript.vue';
 import Composer          from './components/composer/Composer.vue';
-import ArtifactSidebar   from './components/artifact/ArtifactSidebar.vue';
+import WorkerChart       from './components/workerChart/WorkerChart.vue';
 import HistoryRail       from './components/history/HistoryRail.vue';
 import EmptyState        from './components/empty/EmptyState.vue';
 import ChatFilesDrawer from './components/files/ChatFilesDrawer.vue';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
+import { ChatDecisions } from './composables/useChatDecisions';
 import { DockPositions } from './composables/useDockPosition';
+import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
+import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
 
 import { restoreChatFromHistory } from './services/historyRestore';
 
 import { AgentModelSelectorController } from '@pkg/pages/agent/AgentModelSelectorController';
+import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 
 import { ChatController }        from './controller/ChatController';
 import { ThreadRegistry }        from './controller/ThreadRegistry';
@@ -157,9 +169,12 @@ import { usePushToTalk }         from './composables/usePushToTalk';
 import { useResizeSync }         from './composables/useResizeSync';
 
 import { ipcRenderer }           from '@pkg/utils/ipcRenderer';
+import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ShelfNotes } from './messages/shelfNote';
 import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
 
+import type { ReportingLevel } from './models/ReportingLevel';
+import { TraceDisclosureController } from './components/transcript/traceDisclosure';
 import type { Thread }   from './models/Thread';
 import { asThreadId, type ThreadId } from './types/chat';
 
@@ -189,6 +204,11 @@ const props = defineProps<{
   initialModelId?: string;
   /** Agent persona preselected by launch_agent_tab. */
   initialAgentId?: string;
+  /**
+   * One-time agent selection for a normal chat (the agent editor's Try). Applied only to a
+   * brand-new thread, then reported consumed; a later human choice in the chat always wins.
+   */
+  handoffAgentId?:     string;
   /** Contract metadata used to acknowledge and hydrate an agent-owned tab. */
   agentTabContractId?: string;
   agentTabThreadId?:   string;
@@ -197,11 +217,14 @@ const props = defineProps<{
   isActive?: boolean;
   supportSessionId?: string;
   supportToolNames?: string[];
+  supportSendBlocked?: boolean;
+  supportLocalChat?: boolean;
 }>();
 
 // ─── Emits (to BrowserTab for URL opening) ─────────────────────────
 const emit = defineEmits<{
   (e: 'navigate-url', url: string): void;
+  (e: 'handoff-agent-consumed'): void;
 }>();
 
 // ─── Registry + controller (single-source-of-truth root) ─────────
@@ -216,7 +239,14 @@ function initController(): ChatController {
     const storedId = persister.getTabThread(props.tabId);
     if (storedId) {
       const state = persister.load(storedId);
-      if (state) return registry.open(state, props.tabId);
+      if (state) {
+        // An oversized thread's cache holds only its recent tail. Mark it partial BEFORE any save,
+        // so the store never treats this view as the complete thread; then fill in the rest from the DB.
+        const tailOnly = persister.isTailOnlyCache(state);
+        const opened = registry.open(tailOnly ? { ...state, partialHistory: true } : state, props.tabId);
+        if (tailOnly) void completeTailOnlyHistory(storedId);
+        return opened;
+      }
       // localStorage miss — but the thread may still live in the durable
       // conversations DB backup. This is the normal case when reopening
       // from the History sidebar: threads scribed by the relay/mobile
@@ -229,8 +259,12 @@ function initController(): ChatController {
       void hydrateFromDbBackup(storedId);
     }
   }
+  // Only a tab with no saved thread to restore starts brand new.
+  startedNewThread = !pendingRestoreId;
   return registry.create({ tabId: props.tabId });
 }
+/** True when initController made a new thread rather than restoring this tab's saved one. */
+let startedNewThread = false;
 
 // Async DB-backup rehydration for a tab whose thread blob wasn't in
 // localStorage. Runs after initController returns; hydrates the live
@@ -240,6 +274,9 @@ function initController(): ChatController {
 // pointer — otherwise a failed/slow DB load permanently orphans the real
 // conversation behind an empty thread.
 let pendingRestoreId: ThreadId | null = null;
+// Set once the human picks Default, a model or an agent in this tab. A slower
+// restore must not replace that newer choice with the saved one.
+let humanSelectedModel = false;
 
 async function hydrateFromDbBackup(id: ThreadId): Promise<void> {
   // Restored tabs mount at app start, often before Postgres is reachable —
@@ -251,7 +288,14 @@ async function hydrateFromDbBackup(id: ThreadId): Promise<void> {
       if (dbState) {
         // Don't clobber a conversation the user already started in the
         // provisional thread while the load was in flight.
-        if (controller.thread.value.messages.length === 0) controller.hydrate(dbState);
+        if (controller.thread.value.messages.length === 0) {
+          const pick = humanSelectedModel
+            ? { model: controller.model.value, providerId: controller.thread.value.providerId ?? null, agentId: controller.thread.value.agentId ?? null }
+            : null;
+          controller.hydrate(dbState);
+          if (pick) controller.selectForChat(pick.model, pick.providerId, pick.agentId);
+          else restoreSelectorFromThread();
+        }
         if (props.tabId) persister.setTabThread(props.tabId, controller.thread.value.id);
         return;
       }
@@ -271,13 +315,36 @@ async function hydrateFromDbBackup(id: ThreadId): Promise<void> {
   }
 }
 
+// Same bounded retry as hydrateFromDbBackup. A failure keeps the cached tail and the
+// tab pointer; nothing else in the open chat (run, queue, staging, model) is touched.
+async function completeTailOnlyHistory(id: ThreadId): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const dbState = await persister.loadAsync(id, { preferDatabase: true });
+      if (dbState && controller.thread.value.id === id) controller.mergeCanonicalHistory(dbState.thread.messages);
+      return;
+    } catch (e) {
+      console.error(`[ChatPage] full history read failed (attempt ${ attempt + 1 }):`, e);
+      await new Promise(resolve => setTimeout(resolve, 2_000 * (attempt + 1)));
+    }
+  }
+}
+
 const controller = initController();
 onMounted(async() => {
   const threadId = controller.thread.value.backendThreadId;
   if (!threadId) return;
   try {
+    const settlementCutoff = Date.now();
     const running = await ipcRenderer.invoke('chat:run-state', 'sulla-desktop', threadId);
-    if (!running) return;
+    if (running === false) {
+      // This IPC asks the backend for the authoritative state of this thread;
+      // local graphRunning alone starts false on every renderer load.
+      if (controller.isRunning.value) return;
+      controller.settleInterruptedToolSteps(settlementCutoff);
+      return;
+    }
+    if (running !== true) return;
     controller.restoreActiveRun();
     window.dispatchEvent(new CustomEvent('sulla:chat-running', { detail: { tabId: props.tabId, running: true } }));
   } catch (error) {
@@ -286,6 +353,15 @@ onMounted(async() => {
 });
 if (props.initialAgentId && !controller.thread.value.agentId) {
   controller.selectForChat(controller.model.value, controller.thread.value.providerId ?? null, props.initialAgentId);
+}
+// Try's handoff selects the agent once, on the brand-new thread only, which then keeps
+// agentId itself. A restored thread (remount, reopen, restart) keeps whatever the human
+// picked since, including Default or a plain model. The tab drops the handoff either way.
+if (props.handoffAgentId) {
+  if (startedNewThread && !controller.thread.value.agentId) {
+    controller.selectForChat(controller.model.value, controller.thread.value.providerId ?? null, props.handoffAgentId);
+  }
+  emit('handoff-agent-consumed');
 }
 
 // ─── Shared model selector (source of truth for selected model) ───
@@ -306,6 +382,7 @@ const modelSelector   = new AgentModelSelectorController({
   modelName:   _modelName,
   modelMode:   _modelMode,
   onSelectForChat: ({ providerId, modelId, agentId, label }) => {
+    humanSelectedModel = true;
     const known = findModel(modelId);
     const selected = modelId
       ? known ?? { id: modelId, name: label || modelId, tier: 'hosted' as const, ctx: '' }
@@ -314,11 +391,15 @@ const modelSelector   = new AgentModelSelectorController({
   },
 });
 controller.agentModelOf = agentId => modelSelector.agentOptions.value.find(agent => agent.slug === agentId)?.model;
-modelSelector.start().then(() => {
-  if (controller.thread.value.providerId || controller.thread.value.agentId) {
-    modelSelector.restoreForChat(controller.thread.value.providerId, controller.model.value.id, controller.thread.value.agentId);
-  }
-}).catch(error => console.warn('[ChatPage] Failed to initialize model selector:', error));
+/** Point the selector at this chat's own saved pin (provider, exact model, agent). */
+function restoreSelectorFromThread(): void {
+  const { providerId, agentId } = controller.thread.value;
+  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId);
+}
+// Restore before the mirror below first runs, so it reads the chat's pin instead of
+// clearing controller.model; the selector keeps that pin when its settings load later.
+restoreSelectorFromThread();
+modelSelector.start().catch(error => console.warn('[ChatPage] Failed to initialize model selector:', error));
 
 // Mirror the selector's active model into ChatController.model so the
 // status badge, PersonaAdapter payload, and anything else reading
@@ -346,9 +427,12 @@ watch(
 );
 
 // Provide so every descendant can call `useChatController()`.
+const reportingLevel = ref<ReportingLevel>('info');
 provide(ChatControllerKey, controller);
 provide(ThreadRegistryKey, registry);
 provide(ModelSelectorKey,  modelSelector);
+const traceDisclosure = new TraceDisclosureController();
+provide('chat:trace-disclosure', traceDisclosure);
 // Composer's voice reads this: only the tab on screen speaks.
 provide('chat:is-active', toRef(props, 'isActive'));
 
@@ -366,10 +450,14 @@ const adapter = new PersonaAdapter(controller, {
   agentTabThreadId:   props.agentTabThreadId,
   supportSessionId:    props.supportSessionId,
   supportToolNames:    props.supportToolNames,
+  supportSendBlocked:  props.supportSendBlocked,
 });
+watch(() => [props.supportSessionId, props.supportToolNames, props.supportSendBlocked] as const, ([sessionId, names, blocked]) => {
+  adapter.setSupportSessionContext(sessionId, names || [], blocked);
+}, { immediate: true, flush: 'sync' });
 const onSupportPrompt = (event:Event) => {
   const detail = (event as CustomEvent<{tabId?:string;text?:string}>).detail;
-  if (!props.supportSessionId || detail?.tabId !== props.tabId || !detail.text) return;
+  if ((!props.supportSessionId && !props.supportLocalChat) || detail?.tabId !== props.tabId || !detail.text || props.supportSendBlocked) return;
   void adapter.send(detail.text, []);
 };
 window.addEventListener('sulla:support-chat-prompt', onSupportPrompt);
@@ -389,6 +477,35 @@ const subAgentTarget = ref<SubAgentConversationTarget | null>(null);
 const subAgentParentThreadId = computed(() => adapter.backendThreadId);
 // The composer's activity line reads this thread's agents and reports its state to the tab strip.
 provide('chat:activity-context', { tabId: props.tabId, backendThreadId: subAgentParentThreadId });
+const mainDecisionTranscript = computed(() => !props.agentTabContractId && !props.agentTabThreadId &&
+  !props.initialAgentId && !props.supportSessionId && !controller.thread.value.agentId);
+const transcriptDecisionIds = computed(() => controller.messages.value.flatMap(message => {
+  const id = message.kind === 'tool_approval' ? message.approvalId :
+    mainDecisionTranscript.value && message.kind === 'tool_question' ? message.questionId : undefined;
+  return id ? [id] : [];
+}));
+provide('chat:main-decision-transcript', mainDecisionTranscript);
+const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds, mainDecisionTranscript);
+const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
+if (!agentStateClient) throw new Error('AgentStateClient is not provided');
+const threadAgentActivity = useThreadAgentActivity({
+  snapshot: agentStateClient.snapshot,
+  threadId: subAgentParentThreadId,
+  decisions: chatDecisionStore.decisions,
+  // The primary agent's own tool calls and steps come from this chat's transcript.
+  transcript: controller.messages,
+  primaryAgentName: computed(() => {
+    const agentId = controller.thread.value.agentId;
+    const named = agentId ? modelSelector.agentOptions.value.find(agent => agent.slug === agentId)?.name : '';
+    return named || modelSelector.chatDefaultAgentName.value || 'Sulla';
+  }),
+  traceHistory: (parentThreadId, jobId, taskIndex) => ipcRenderer.invoke('agents:trace-history', parentThreadId, jobId, taskIndex) as Promise<AgentTraceHistoryData | null>,
+});
+const chartRoot = threadAgentActivity.chartRoot;
+const snippetTick = threadAgentActivity.snippetTick;
+const actionBlips = threadAgentActivity.actionBlips;
+const activityNow = () => threadAgentActivity.clock.value;
+provide(THREAD_AGENT_ACTIVITY_KEY, threadAgentActivity);
 
 function openSubAgentConversation(target: SubAgentConversationTarget): void {
   subAgentTarget.value = target;
@@ -407,7 +524,10 @@ const hasArtifact      = computed(() => controller.artifacts.value.list.length >
 // LRU-evicted after 20 tabs, so a conversation reopened from History (its
 // transcript hydrated from the thread store / DB) would otherwise be hidden
 // behind the empty "new chat" landing.
-const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.thread.value.messages.length > 0);
+const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.thread.value.messages.length > 0 ||
+  chatDecisionStore.decisions.value.some(record => record.kind === 'approval' && record.payload?.filesPublishRequestId &&
+    ['pending', 'deferred'].includes(record.status) &&
+    (record.conversationId === subAgentParentThreadId.value || record.relatedConversationIds?.includes(subAgentParentThreadId.value ?? '') === true)));
 const artifactExpanded = ref(false);
 
 function onArtifactExpand(ev: Event): void {
@@ -629,10 +749,38 @@ usePushToTalk({
 // Composer resize sync — keep Transcript padding in lockstep with composer height.
 const mainRef     = ref<HTMLElement | null>(null);
 const composerRef = ref<HTMLElement | null>(null);
+const appWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
+
+function updateAppWidth(): void { appWidth.value = window.innerWidth }
+// The chart sits in the transcript's right gutter from 900px up; below that it is
+// WorkerChart's 24px overlay rail and the messages keep the full width.
+const chartInGutter = computed(() => hasTranscript.value && Boolean(chartRoot.value) && appWidth.value >= 900);
+onMounted(() => window.addEventListener('resize', updateAppWidth));
+onBeforeUnmount(() => window.removeEventListener('resize', updateAppWidth));
+
+async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
+  const projection = threadAgentActivity.projection.value;
+  const selected = projection.agents.find(agent => agent.row.key === agentId);
+  if (!selected) {
+    // The chart's virtual chat root is already open; focus its existing message/stop controls.
+    if (chartRoot.value?.id === agentId) mainRef.value?.querySelector<HTMLTextAreaElement>('.composer-wrap textarea')?.focus();
+    return;
+  }
+
+  const row = selected.row;
+  if (!row.canOpen) return;
+  const parent = row.parentJobId !== null && row.parentTaskIndex !== null
+    ? projection.agents.find(agent => agent.row.jobId === row.parentJobId && agent.row.taskIndex === row.parentTaskIndex)?.row
+    : undefined;
+  const parentThreadId = parent?.threadId || row.rootThreadId || subAgentParentThreadId.value;
+  if (!parentThreadId) return;
+  const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
+  if (!opened) console.warn('[ChatPage] WorkerChart could not open agent tab', row.key);
+}
 
 onMounted(() => {
-  mainRef.value     = document.querySelector('.chat-root .main');
-  composerRef.value = document.querySelector('.chat-root .composer-wrap');
+  // Tabs remain mounted. Measure this chat's composer, never another tab's.
+  composerRef.value = mainRef.value?.querySelector('.composer-wrap') ?? null;
   void loadRecentHistory();
 });
 
@@ -832,46 +980,27 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 0; bottom: 0;
   left: 0; right: 0;
+  display: flex;
   overflow: hidden;
   transition: left 0.35s ease, right 0.35s ease;
 }
-
-/*
- * Header backdrop — blurred, dimmed gradient behind SessionMark
- * (z-12) and StatusBadges (z-21). Sits above the transcript so
- * scrolled content fades out under the header chrome instead of
- * colliding with it.
- */
-.header-backdrop {
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  height: 78px;
-  z-index: 10;
-  pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    var(--bg-surface) 0%,
-    color-mix(in srgb, var(--bg-surface) 78%, transparent) 55%,
-    transparent 100%
-  );
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  mask-image: linear-gradient(
-    to bottom,
-    var(--bg-page) 0%,
-    var(--bg-page) 65%,
-    var(--bg-hover) 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    var(--bg-page) 0%,
-    var(--bg-page) 65%,
-    var(--bg-hover) 100%
-  );
+.chat-column {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
 }
+/*
+ * While the worker chart sits in the transcript's right gutter (100px chart +
+ * 16px inset), the composer and its backdrop stay to the left of it, where
+ * they were when the chart was a column beside the chat.
+ */
+.chat-column.chart-gutter { --chart-gutter-w: 116px; }
+.main .chat-column.chart-gutter :deep(.composer-wrap) { right: var(--chart-gutter-w); }
 
 /*
- * Composer backdrop — mirror of the header fade at the bottom of .main.
+ * Composer backdrop — fades the transcript at the bottom of .main.
  * Sits below the Composer (z-15) and above the Transcript so messages
  * scrolling up fade out under the input row. Masked horizontally on
  * the right: left over from the removed Canvas glow, kept so the bottom
@@ -879,7 +1008,7 @@ onBeforeUnmount(() => {
  */
 .composer-backdrop {
   position: absolute;
-  bottom: 0; left: 0; right: 0;
+  bottom: 0; left: 0; right: var(--chart-gutter-w, 0px);
   height: 180px;
   z-index: 10;
   pointer-events: none;
