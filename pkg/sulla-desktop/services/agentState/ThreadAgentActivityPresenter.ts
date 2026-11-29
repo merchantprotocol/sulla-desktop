@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { AgentTreeBuilder, type AgentTreeNode } from './AgentTreeBuilder';
 
@@ -23,7 +24,7 @@ export interface ThreadAgentActivityProjection {
   threadId?: string;
   scope: ThreadAgentScope;
   decisionIds: readonly string[];
-  pendingDecisionIds: readonly string[];
+  openDecisionIds: readonly string[];
   roots: ThreadAgentActivityNode[];
   agents: readonly PresentedThreadAgent[];
 }
@@ -46,7 +47,7 @@ export class ThreadAgentActivityPresenter {
   private checkins = new Map<string, ObservedAgentCheckin[]>();
   private activity = new Map<string, ObservedAgentActivity[]>();
   private actionCounts = new Map<string, number>();
-  private current: ThreadAgentActivityProjection = { scope: 'empty', decisionIds: [], pendingDecisionIds: [], roots: [], agents: [] };
+  private current: ThreadAgentActivityProjection = { scope: 'empty', decisionIds: [], openDecisionIds: [], roots: [], agents: [] };
 
   project(snapshot: AgentStateSnapshot, threadId: string | undefined, now = Date.now(), decisions: readonly DecisionRecord[] = []): ThreadAgentActivityProjection {
     const threadChanged = !this.initialized || this.activeThreadId !== threadId;
@@ -56,7 +57,7 @@ export class ThreadAgentActivityPresenter {
       this.checkins.clear();
       this.activity.clear();
       this.actionCounts.clear();
-      this.current = { threadId, scope: 'empty', decisionIds: [], pendingDecisionIds: [], roots: [], agents: [] };
+      this.current = { threadId, scope: 'empty', decisionIds: [], openDecisionIds: [], roots: [], agents: [] };
     }
     if (!snapshot || snapshot.version < this.acceptedVersion ||
       (snapshot.version === this.acceptedVersion && !!this.lastSnapshot && snapshot !== this.lastSnapshot)) return this.current;
@@ -71,13 +72,13 @@ export class ThreadAgentActivityPresenter {
 
     const decisionIds = [...new Set(flat.flatMap(node => node.row.decisionIds ?? []))];
     const scopedThreads = new Set(flat.map(node => node.row.threadId).filter((id): id is string => !!id));
-    const pendingDecisions = decisions.filter(decision => ['pending', 'deferred'].includes(decision.status) && decision.expiresAt > now &&
+    const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && decision.conversationId === scoped.ownerThreadId)));
-    const pendingDecisionIds = pendingDecisions.map(decision => decision.id);
-    const pendingByThread = new Set(pendingDecisions.map(decision => decision.conversationId));
-    const pendingByOwner = new Set(pendingDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
-    const needsYouRows = new Set(flat.filter(node => pendingByThread.has(node.row.threadId ?? '') ||
-      (node.row.decisionIds ?? []).some(id => pendingByOwner.has(id))).map(node => node.row.key));
+    const openDecisionIds = openDecisions.map(decision => decision.id);
+    const openByThread = new Set(openDecisions.map(decision => decision.conversationId));
+    const openByOwner = new Set(openDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
+    const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||
+      (node.row.decisionIds ?? []).some(id => openByOwner.has(id))).map(node => node.row.key));
     const agents = flat.map(node => this.present(node.row, needsYouRows.has(node.row.key)));
     const byKey = new Map(agents.map(agent => [agent.row.key, agent]));
     const roots = scoped.roots.map(node => this.presentTree(node, byKey));
@@ -85,7 +86,7 @@ export class ThreadAgentActivityPresenter {
       threadId,
       scope: scoped.scope,
       decisionIds,
-      pendingDecisionIds,
+      openDecisionIds,
       roots,
       agents,
     };
@@ -149,9 +150,10 @@ export class ThreadAgentActivityPresenter {
     for (const key of this.actionCounts.keys()) if (!scopedKeys.has(key)) this.actionCounts.delete(key);
   }
 
-  private present(row: AgentStateRow, hasPendingDecision: boolean): PresentedThreadAgent {
+  private present(row: AgentStateRow, hasOpenDecision: boolean): PresentedThreadAgent {
     const initials = ThreadAgentActivityPresenter.initials(row.agentId, row.key);
-    const urgency: ThreadAgentUrgency = row.state === 'failed' ? 'failed' : row.state === 'blocked' || hasPendingDecision ? 'needs-you' : 'normal';
+    // Agent blockers are for their parent to resolve; only an active decision is a user-attention badge.
+    const urgency: ThreadAgentUrgency = row.state === 'failed' ? 'failed' : hasOpenDecision ? 'needs-you' : 'normal';
     return {
       row,
       agentId: row.agentId,
