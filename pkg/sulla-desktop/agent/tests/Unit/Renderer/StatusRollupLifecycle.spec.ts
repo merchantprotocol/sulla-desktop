@@ -40,6 +40,8 @@ describe('StatusRollup lifecycle', () => {
     const checkIn = createItem();
     const app = createSSRApp(StatusRollup, {
       threadId: 'thread-1',
+      active:   true,
+      runEpoch: 0,
       checkIns: [checkIn],
       onShown,
     });
@@ -60,7 +62,7 @@ describe('StatusRollup lifecycle', () => {
 
     const wrapper = mount(StatusRollup, {
       attachTo: document.body,
-      props: { threadId: 'thread-1', checkIns: [checkIn] },
+      props: { threadId: 'thread-1', active: true, runEpoch: 0, checkIns: [checkIn] },
     });
     mountedWrapper = wrapper;
 
@@ -100,7 +102,7 @@ describe('StatusRollup lifecycle', () => {
     const nextCheckIn = { ...checkIn, key: 'check-in-2', agentId: 'agent-2', agentName: 'Worker Two', text: 'The second worker is ready', observedAt: Date.now() };
     const wrapper = mount(StatusRollup, {
       attachTo: document.body,
-      props: { threadId: 'thread-1', checkIns: [checkIn] },
+      props: { threadId: 'thread-1', active: true, runEpoch: 0, checkIns: [checkIn] },
     });
     mountedWrapper = wrapper;
 

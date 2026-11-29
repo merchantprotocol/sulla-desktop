@@ -33,10 +33,6 @@ import type { Ref } from 'vue';
 
 const MAX_THINKING_CHARS    = 10_000;
 
-function capText(s: string, max: number): string {
-  return s.length <= max ? s : s.slice(s.length - max);
-}
-
 function uniqueMessageId(ctx: DispatchContext, baseId: string): string {
   let id = baseId;
   for (let n = 1; ctx.messages.some(message => message.id === id); n++) id = `${ baseId }_${ n }`;
@@ -49,11 +45,14 @@ function appendThinkingMessage(ctx: DispatchContext, agentId: string, msgThreadI
   // record. Otherwise a later status can jump ahead of a decision or evidence.
   if (!reportingActivity && !last?.reportingActivity && !last?.chatToolActivity && last?.kind === 'thinking' && last.role === 'assistant' && last.channelId === agentId
     && last.threadId === msgThreadId && !last._completed) {
-    ctx.messages[ctx.messages.length - 1] = {
-      ...last,
-      content: capText(last.content + '\n\n' + content, MAX_THINKING_CHARS),
-    };
-    return;
+    const combined = `${ last.content }\n\n${ content }`;
+    if (combined.length <= MAX_THINKING_CHARS) {
+      ctx.messages[ctx.messages.length - 1] = { ...last, content: combined };
+      return;
+    }
+    // The cap bounds each accumulated bubble, not the history: seal it and
+    // start another so long native thoughts are never tail-truncated.
+    last._completed = true;
   }
 
   const id = uniqueMessageId(ctx, `${ Date.now() }_ws_thinking`);
@@ -401,12 +400,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const target = kindRaw === 'streaming_complete' ? 'streaming' : 'thinking';
     if (target === 'streaming' && replyStreamId) {
       const reportedModel = typeof data.reportedModel === 'string' ? data.reportedModel.trim() : '';
+      const replyDisposition = data.replyDisposition === 'interim' || data.replyDisposition === 'final'
+        ? data.replyDisposition as 'interim' | 'final' : undefined;
+      const replyMessages = ctx.messages.filter(message => message.kind === 'streaming' && message.channelId === agentId &&
+        message.threadId === msgThreadId && message.replyStreamId === replyStreamId);
       // Final turn intent may arrive after the provider already closed this
       // segment; apply it by ID to the completed bubble as well as the live one.
-      const closing = agentReporting ? ctx.messages.findLast(message =>
-        message.kind === 'streaming' && message.channelId === agentId && message.threadId === msgThreadId &&
-        message.replyStreamId === replyStreamId) : undefined;
-      if (closing) closing.agentReporting = agentReporting;
+      const targetSegment = Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+      const closing = (agentReporting || replyDisposition) ? (targetSegment === undefined
+        ? replyMessages.at(-1)
+        : replyMessages.findLast(message => message.replySegment === targetSegment) ?? replyMessages.at(-1)) : undefined;
+      if (closing && agentReporting) closing.agentReporting = agentReporting;
+      if (closing && replyDisposition) closing.replyDisposition = replyDisposition;
       for (const message of ctx.messages) {
         if (message.kind !== 'streaming' || message.channelId !== agentId || message.threadId !== msgThreadId ||
           message.replyStreamId !== replyStreamId) continue;

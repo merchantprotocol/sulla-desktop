@@ -516,12 +516,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/languagemodels/SSEStreamReader.ts": {
-      "rules": {
-        "procedural-module": 1
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/languagemodels/TogetherService.ts": {
       "rules": {
         "mutable-state": 1

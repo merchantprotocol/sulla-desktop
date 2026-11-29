@@ -113,7 +113,7 @@ function registerLine(id: string, element: unknown): void { props.registerElemen
 .dtr-conversation { box-sizing: border-box; width: 100%; margin: 0; padding: 8px 0 28px; }
 .dtr-turn { margin: 0 0 8px; }
 /* Approved row geometry: 24px icon column plus 10px text gap; the opaque icon backplate masks the centered rail. */
-.dtr-trace { position: relative; margin: 6px 0 0; padding: 0; list-style: none; }
+.dtr-trace { position: relative; width: 100%; box-sizing: border-box; margin: 6px 0 0; padding: 0; list-style: none; }
 .dtr-trace::before { content: ''; position: absolute; left: 11.5px; top: 14px; bottom: 14px; width: 1px; background: var(--border-muted); }
 .dtr-th { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; padding-left: 34px; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .dtr-th strong { color: var(--text-primary); font-size: 13px; font-weight: 600; }
@@ -126,18 +126,19 @@ function registerLine(id: string, element: unknown): void { props.registerElemen
 .dtr-message-label { display: block; margin: 0 0 4px; color: var(--text-muted); font: 10px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em; text-transform: uppercase; }
 .dtr-message[data-kind="user"] { display: flex; justify-content: flex-end; margin: 24px 0 16px; padding: 0; }
 .dtr-message[data-kind="user"] .dtr-message-content { margin-left: 0; }
-.dtr-message[data-kind="user"] :deep(.chat-turn.you) { box-sizing: border-box; width: fit-content; max-width: min(620px, 86%); padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--accent); box-shadow: 0 1px 2px rgb(20 40 60 / 12%); text-align: left; }
-.dtr-message[data-kind="user"] :deep(.chat-turn.you .chat-body) { color: var(--text-on-accent, #fff); font-family: var(--font-body); font-size: 14px; font-style: normal; line-height: 1.5; }
+.dtr-message[data-kind="user"] :deep(.chat-turn.you) { box-sizing: border-box; width: fit-content; max-width: min(620px, 86%); padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--accent); box-shadow: var(--elev-rest); text-align: left; }
+.dtr-message[data-kind="user"] :deep(.chat-turn.you .chat-body) { color: var(--text-on-accent); font-family: var(--font-body); font-size: 14px; font-style: normal; line-height: 1.5; }
 .dtr-message[data-kind="user"] :deep(.chat-turn.you .noir-time) { display: none; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"]) { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 10px; margin-top: 10px; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"])::before { content: ''; grid-column: 1; grid-row: 1; z-index: 1; width: 24px; height: 24px; margin: 0 auto; border-radius: 50%; background: var(--bg-page); }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"])::after { content: ''; grid-column: 1; grid-row: 1; z-index: 2; width: 9px; height: 9px; margin: 7.5px auto; border-radius: 50%; background: var(--accent); }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"]) .dtr-message-content { grid-column: 2; margin-left: 0; max-width: 720px; padding-top: 1px; color: var(--text-primary); font-size: 15px; line-height: 1.6; }
-.dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla) { margin: 0; max-width: none; gap: 0; }
+.dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla) { margin: 0 0 -30px; max-width: none; gap: 0; padding-bottom: 30px; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla .chat-body) { color: var(--text-primary); font-family: var(--font-body); font-size: 15px; line-height: 1.6; letter-spacing: 0; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla .chat-body p) { margin: 0 0 8px; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla .chat-body p:last-child) { margin-bottom: 0; }
-.dtr-activity { display: flex; gap: 8px; padding: 2px 0 2px 34px; color: var(--text-secondary); font-size: 13px; line-height: 20px; list-style: none; overflow-wrap: anywhere; }
+.dtr-activity { display: flex; box-sizing: border-box; width: 100%; min-width: 0; gap: 8px; padding: 2px 0 2px 34px; color: var(--text-secondary); font: 13px/20px var(--font-body); list-style: none; overflow-wrap: anywhere; }
+.dtr-activity > span:last-child { min-width: 0; }
 .dtr-activity-label { color: var(--text-muted); font: 10px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em; text-transform: uppercase; }
 .dtr-waiting { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 10px; align-items: start; padding: 2px 0; list-style: none; }
 .dtr-waiting-ic { position: relative; z-index: 1; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--bg-page); color: var(--accent); }

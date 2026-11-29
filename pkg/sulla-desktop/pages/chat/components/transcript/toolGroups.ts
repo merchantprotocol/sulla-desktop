@@ -5,6 +5,8 @@
 
 import { ChatToolReporting } from '@pkg/agent/tools/ChatToolReporting';
 import type { AgentResultItem } from '@pkg/shared/agentResults/AgentResultCard';
+import { DecisionAttention } from '@pkg/shared/decisionAttention';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
 import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
@@ -57,22 +59,58 @@ export class TranscriptReporting {
   constructor(private readonly agentMessages = new A2aCardMarkup()) {}
 
   /** Project one active thread, never reorder or change its retained messages. */
-  entries(messages: readonly Message[], level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): TranscriptEntry[] {
+  entries(
+    messages: readonly Message[],
+    level: ReportingLevel,
+    needsHumanDecision?: (item: AgentResultItem) => boolean,
+    decisionRecords: readonly DecisionRecord[] = [],
+    viewLevel: ReportingLevel = level,
+  ): TranscriptEntry[] {
     const entries: TranscriptEntry[] = [];
     const seen = new Set<string>();
+    const decisionsById = new Map(decisionRecords.map(record => [record.id, record]));
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       for (const entry of this.project(message, level, needsHumanDecision)) {
-        if (entry.essential || rank[entry.level] <= rank[level]) entries.push(entry);
+        if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById)) entries.push(entry);
       }
     }
     return entries;
   }
 
+  private isVisibleAtLevel(
+    entry: TranscriptEntry,
+    level: ReportingLevel,
+    viewLevel: ReportingLevel,
+    decisionsById: ReadonlyMap<string, DecisionRecord>,
+  ): boolean {
+    if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
+    // Brief excludes live and explicitly interim assistant segments; only the
+    // turn-ending segment is marked final by the stream-completion sentinel.
+    if (level === 'fatal' && entry.kind === 'card' &&
+      (entry.message.kind === 'streaming' ||
+        (entry.message.kind === 'sulla' && entry.message.replyDisposition === 'interim'))) return false;
+    return !!entry.essential || rank[entry.level] <= rank[level];
+  }
+
+  /** Hide questions while an agent holds them, and after an agent has answered. */
+  private isAgentToAgentQuestion(entry: TranscriptEntry, decisionsById: ReadonlyMap<string, DecisionRecord>): boolean {
+    if (entry.kind !== 'card' || entry.message.kind !== 'tool_question' || !entry.message.questionId) return false;
+    const record = decisionsById.get(entry.message.questionId);
+    if (record?.kind !== 'question') return false;
+    if (record.route?.authority === 'human' || record.route?.chain[record.route.holderIndex]?.kind === 'human') return false;
+    return DecisionAttention.heldByAgent(record) || record.answeredBy?.kind === 'agent';
+  }
+
   /** Stable Standard projection shared by Standard and Detailed; Brief remains filtered. */
-  standardEntries(messages: readonly Message[], level: ReportingLevel, needsHumanDecision?: (item: AgentResultItem) => boolean): TranscriptEntry[] {
-    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision);
+  standardEntries(
+    messages: readonly Message[],
+    level: ReportingLevel,
+    needsHumanDecision?: (item: AgentResultItem) => boolean,
+    decisionRecords: readonly DecisionRecord[] = [],
+  ): TranscriptEntry[] {
+    return this.entries(messages, level === 'fatal' ? 'fatal' : 'info', needsHumanDecision, decisionRecords, level);
   }
 
   /** Insert a paragraph gap before streamed text only when its nearest text
