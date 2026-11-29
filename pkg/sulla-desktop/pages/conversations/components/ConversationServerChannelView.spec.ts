@@ -31,6 +31,10 @@ describe('ConversationServerChannelView selection reactivity', () => {
         conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true,
       });
       if (channelName === 'conversation-servers:messages-full') return Promise.resolve(cloudPage);
+      if (channelName === 'conversation-servers:thread') return Promise.resolve({
+        supported: true,
+        value: { root: cloudPage.messages[0], replies: [], hasMore: false, nextBefore: null, latestSeq: 1 },
+      });
       return Promise.resolve(undefined);
     });
   });
@@ -57,8 +61,8 @@ describe('ConversationServerChannelView selection reactivity', () => {
     expect(invoke.mock.calls.filter(([name]) => name === 'conversation-servers:messages-full')).toHaveLength(1);
 
     await wrapper.setProps({
-      server: { ...server },
-      channels: [{ ...channel }],
+      server: { ...server, name: 'Organization renamed' },
+      channels: [{ ...channel, name: 'team-renamed' }],
       members: [],
       memberNames: [],
       orgMembers: [],
@@ -67,6 +71,62 @@ describe('ConversationServerChannelView selection reactivity', () => {
 
     expect(invoke.mock.calls.filter(([name]) => name === 'conversation-servers:messages-full')).toHaveLength(1);
     expect(wrapper.text()).toContain('Timeline survives a panel refresh');
+    expect(wrapper.text()).toContain('Organization renamed');
+    wrapper.unmount();
+  });
+
+  it('refreshes org capabilities when the panel finishes a reload', async () => {
+    // risk: capability accuracy; a completed panel reload must not retain stale interaction flags
+    const wrapper = mount(ConversationServerChannelView, { props: {
+      server,
+      orgId: 'org-a',
+      currentUserId: 'user-a',
+      channels: [channel],
+      members: [],
+      memberNames: [],
+      orgMembers: [],
+      unreadByChannel: {},
+      selectedChannelId: 'channel-a',
+      composer: new ConversationChannelComposer(),
+      canManageServer: false,
+      serverLoading: false,
+      serverError: '',
+    } });
+    await flushPromises();
+    expect(invoke.mock.calls.filter(([name]) => name === 'conversation-servers:capabilities')).toHaveLength(1);
+
+    await wrapper.setProps({ serverLoading: true });
+    await wrapper.setProps({ serverLoading: false });
+    await flushPromises();
+
+    expect(invoke.mock.calls.filter(([name]) => name === 'conversation-servers:capabilities')).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it('blocks replies in announcement threads for non-managers but allows a manager', async () => {
+    // risk: authorization; only server managers may post replies in announcement threads
+    const wrapper = mount(ConversationServerChannelView, { props: {
+      server,
+      orgId: 'org-a',
+      currentUserId: 'user-a',
+      channels: [{ ...channel, kind: 'announcement' }],
+      members: [],
+      memberNames: [],
+      orgMembers: [],
+      unreadByChannel: {},
+      selectedChannelId: 'channel-a',
+      composer: new ConversationChannelComposer(),
+      canManageServer: false,
+      serverLoading: false,
+      serverError: '',
+    } });
+    await flushPromises();
+    await wrapper.get('button[aria-label="Open thread"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('form.cc-thread-reply').exists()).toBe(false);
+
+    await wrapper.setProps({ canManageServer: true });
+    expect(wrapper.find('form.cc-thread-reply').exists()).toBe(true);
     wrapper.unmount();
   });
 });

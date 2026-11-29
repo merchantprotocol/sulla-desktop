@@ -19,6 +19,7 @@ const props = withDefaults(defineProps<{
   channelId?: string;
   capabilities?: ConversationChannelCapabilities;
   canManagePins?: boolean;
+  showThreadButton?: boolean;
   busy?: boolean;
 }>(), {
   entry: null,
@@ -26,6 +27,7 @@ const props = withDefaults(defineProps<{
   channelId: '',
   capabilities: () => ({ conversationChannelThreads: false, conversationChannelReactions: false, conversationChannelPins: false }),
   canManagePins: false,
+  showThreadButton: true,
   busy: false,
 });
 
@@ -60,7 +62,8 @@ function segmentKey(segment: ConversationChannelMessageSegment, index: number): 
 </script>
 
 <template>
-  <div class="conversation-server-a2a-card-wrap">
+  <div class="conversation-server-a2a-card-wrap sv-agent-wrap">
+    <span class="sv-avatar" aria-hidden="true">{{ card.agentName.slice(0, 1).toUpperCase() }}</span>
     <article class="conversation-server-a2a-card">
       <header class="conversation-server-a2a-card__header">
         <strong>{{ card.agentName }}</strong>
@@ -85,7 +88,7 @@ function segmentKey(segment: ConversationChannelMessageSegment, index: number): 
       </footer>
     </article>
     <div v-if="entry" class="cs-a2a-actions">
-      <button v-if="capabilities.conversationChannelThreads" type="button" :disabled="busy" @click="openThread">{{ entry.message.replyCount ? `${entry.message.replyCount} ${entry.message.replyCount === 1 ? 'reply' : 'replies'}` : 'Thread' }}</button>
+      <button v-if="showThreadButton && capabilities.conversationChannelThreads && !entry.message.threadRootId" type="button" :disabled="busy" @click="openThread">{{ entry.message.replyCount ? `${entry.message.replyCount} ${entry.message.replyCount === 1 ? 'reply' : 'replies'}` : 'Thread' }}</button>
       <span v-if="entry.message.pinnedAt" class="cs-a2a-pinned" role="status">Pinned</span>
       <button v-if="capabilities.conversationChannelPins && canManagePins" type="button" :disabled="busy" @click="togglePin">{{ entry.message.pinnedAt ? 'Unpin' : 'Pin' }}</button>
       <ConversationChannelReactions
@@ -100,7 +103,8 @@ function segmentKey(segment: ConversationChannelMessageSegment, index: number): 
 </template>
 
 <style scoped>
-.conversation-server-a2a-card-wrap{min-width:0;max-width:780px;overflow-wrap:anywhere}
+.conversation-server-a2a-card-wrap{display:flex;align-items:flex-start;gap:10px;min-width:0;max-width:780px;overflow-wrap:anywhere}
+.sv-avatar{display:grid;width:26px;height:26px;flex:none;place-items:center;border-radius:50%;background:color-mix(in srgb,var(--accent-primary) 45%,var(--surface-1,var(--bg-surface)));color:var(--text-on-accent,var(--text-primary));font-size:11px;font-weight:700}
 .conversation-server-a2a-card{min-width:0;max-width:700px;overflow:hidden;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-1,var(--bg-surface));color:var(--text-primary)}
 .conversation-server-a2a-card__header{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--border-subtle);background:color-mix(in srgb,var(--accent-primary) 10%,var(--surface-1,var(--bg-surface)))}
 .conversation-server-a2a-card__header strong{font-size:13px;font-weight:600}

@@ -69,13 +69,24 @@ const NO_CAPABILITIES: ConversationChannelCapabilities = {
   conversationChannelPins: false,
 };
 
-/** Owns org-scoped channel selection, request generations, capability gating and history cursors. */
+// Workers' deployment-wide flags are true at src/routes/conversation-servers.ts@487a8a4;
+// public interaction requests still pass through the joined-server gate in the Cloud client.
+const DEPLOYMENT_CAPABILITIES: ConversationChannelCapabilities = {
+  conversationChannelThreads: true,
+  conversationChannelReactions: true,
+  conversationChannelPins: true,
+};
+
+type CachedCapabilities = { value: ConversationChannelCapabilities; expiresAt: number };
+
+/** Owns channel selection, org/public interaction scope, capability gating and history cursors. */
 export class ConversationServerChannelViewController {
   private readonly gateway: ConversationServerChannelViewGateway;
   private readonly scopedInteractions: OrganizationScopedInteractions;
   private readonly threadPane: ConversationChannelThreadPaneModel;
-  private readonly capabilityCache = new Map<string, ConversationChannelCapabilities>();
+  private readonly capabilityCache = new Map<string, CachedCapabilities>();
   private readonly capabilityRequests = new Map<string, Promise<ConversationChannelCapabilities>>();
+  private readonly capabilityEpochs = new Map<string, number>();
   private readonly listeners = new Set<(state: ConversationServerChannelViewState) => void>();
   private generation = 0;
   private currentState: ConversationServerChannelViewState;
@@ -110,13 +121,6 @@ export class ConversationServerChannelViewController {
     });
   }
 
-  get contentState(): 'empty' | 'welcome' | 'messages' | 'loading' | 'history-error' {
-    if (this.currentState.historyError) return 'history-error';
-    if (this.currentState.loading && !this.currentState.messages.length) return 'loading';
-    if (this.currentState.messages.length) return 'messages';
-    return this.currentState.selection.channelId ? 'welcome' : 'empty';
-  }
-
   subscribe(listener: (state: ConversationServerChannelViewState) => void): () => void {
     this.listeners.add(listener);
     listener(this.currentState);
@@ -144,6 +148,8 @@ export class ConversationServerChannelViewController {
         return;
       }
       work.push(this.loadCapabilities(normalized.orgId, generation));
+    } else if (normalized.serverVisibility === 'public') {
+      this.publish({ ...this.currentState, capabilities: DEPLOYMENT_CAPABILITIES });
     }
     if (normalized.channelId) work.push(this.loadPage(generation, normalized, undefined, 'replace'));
     await Promise.all(work);
@@ -222,6 +228,24 @@ export class ConversationServerChannelViewController {
     return this.threadPane.reply(body);
   }
 
+  async refreshCapabilities(): Promise<void> {
+    const selection = this.currentState.selection;
+    if (selection.serverVisibility !== 'organization' || !selection.orgId) return;
+    this.invalidateCapabilities(selection.orgId);
+    await this.loadCapabilities(selection.orgId, this.generation);
+  }
+
+  invalidateCapabilities(orgId?: string): void {
+    const orgIds = orgId
+      ? [orgId]
+      : Array.from(new Set([...this.capabilityCache.keys(), ...this.capabilityRequests.keys()]));
+    for (const id of orgIds) {
+      this.capabilityEpochs.set(id, this.capabilityEpoch(id) + 1);
+      this.capabilityCache.delete(id);
+      this.capabilityRequests.delete(id);
+    }
+  }
+
   dispose(): void {
     this.generation += 1;
     this.threadPane.close();
@@ -230,32 +254,42 @@ export class ConversationServerChannelViewController {
   }
 
   private async loadCapabilities(orgId: string, generation: number): Promise<void> {
+    const epoch = this.capabilityEpoch(orgId);
     this.publish({ ...this.currentState, capabilitiesLoading: true });
     try {
       const capabilities = await this.capabilitiesFor(orgId);
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || epoch !== this.capabilityEpoch(orgId)) return;
       this.publish({ ...this.currentState, capabilities, capabilitiesLoading: false });
     } catch {
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || epoch !== this.capabilityEpoch(orgId)) return;
       this.publish({ ...this.currentState, capabilities: NO_CAPABILITIES, capabilitiesLoading: false });
     }
   }
 
   private capabilitiesFor(orgId: string): Promise<ConversationChannelCapabilities> {
     const cached = this.capabilityCache.get(orgId);
-    if (cached) return Promise.resolve(cached);
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.value);
+    if (cached) this.capabilityCache.delete(orgId);
     const pending = this.capabilityRequests.get(orgId);
     if (pending) return pending;
-    const request = this.gateway.capabilities(orgId).then((capabilities) => {
-      this.capabilityCache.set(orgId, capabilities);
-      this.capabilityRequests.delete(orgId);
+    const epoch = this.capabilityEpoch(orgId);
+    let request: Promise<ConversationChannelCapabilities>;
+    request = this.gateway.capabilities(orgId).then((capabilities) => {
+      if (epoch === this.capabilityEpoch(orgId)) {
+        this.capabilityCache.set(orgId, { value: capabilities, expiresAt: Date.now() + 60_000 });
+      }
+      if (this.capabilityRequests.get(orgId) === request) this.capabilityRequests.delete(orgId);
       return capabilities;
     }, (error: unknown) => {
-      this.capabilityRequests.delete(orgId);
+      if (this.capabilityRequests.get(orgId) === request) this.capabilityRequests.delete(orgId);
       throw error;
     });
     this.capabilityRequests.set(orgId, request);
     return request;
+  }
+
+  private capabilityEpoch(orgId: string): number {
+    return this.capabilityEpochs.get(orgId) ?? 0;
   }
 
   private async loadPage(
@@ -362,8 +396,10 @@ export class ConversationServerChannelViewController {
     }
   }
 
-  private scopedRequest<T extends { serverId: string; channelId: string }>(input: T): T & { orgId: string } {
-    const orgId = this.currentState.selection.orgId;
+  private scopedRequest<T extends { serverId: string; channelId: string }>(input: T): T & { orgId?: string } {
+    const selection = this.currentState.selection;
+    if (selection.serverVisibility === 'public') return input;
+    const orgId = selection.orgId;
     if (!orgId) throw new Error('Select an organization to use channel interactions.');
     return { ...input, orgId };
   }
@@ -429,7 +465,7 @@ export class ConversationServerChannelViewController {
   }
 }
 
-/** Adds the current org scope to every interaction request without weakening the shared S1 contract types. */
+/** Pins org requests and leaves public interactions on the joined-server authorization path. */
 class OrganizationScopedInteractions implements ConversationChannelInteractions {
   private readonly delegate: ConversationChannelInteractions;
   private orgId = '';
@@ -470,7 +506,7 @@ class OrganizationScopedInteractions implements ConversationChannelInteractions 
     return this.delegate.capabilities(orgId);
   }
 
-  private withOrg<T extends { serverId: string; channelId: string }>(input: T): T & { orgId: string } {
-    return { ...input, orgId: this.orgId };
+  private withOrg<T extends { serverId: string; channelId: string }>(input: T): T & { orgId?: string } {
+    return this.orgId ? { ...input, orgId: this.orgId } : input;
   }
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   ConversationChannelCapabilities,
   ConversationChannelInteractionResult,
@@ -293,12 +293,59 @@ describe('ConversationServerChannelViewController', () => {
     await controller.select(selection('org-a', 'server-a', null));
     expect(controller.state.selection.channelName).toBe('');
     expect(controller.state.messages).toEqual([]);
-    expect(controller.contentState).toBe('empty');
+    expect(controller.state.selection.channelId).toBeNull();
+    expect(controller.state.loading).toBe(false);
     await controller.select(selection('org-a', 'server-a', 'empty-channel', 'introductions'));
     expect(controller.state.selection.channelName).toBe('introductions');
     expect(controller.state.messages).toEqual([]);
-    expect(controller.contentState).toBe('welcome');
+    expect(controller.state.selection.channelId).toBe('empty-channel');
+    expect(controller.state.loading).toBe(false);
+    expect(controller.state.historyError).toBeNull();
     expect(gateway.messageRequests).toHaveLength(1);
+    controller.dispose();
+  });
+
+  it('expires org capabilities after 60 seconds and refreshes them on panel reload', async () => {
+    // risk: capability accuracy; stale thread/reaction/pin flags must expire and panel reloads must invalidate the cache
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const gateway = new FakeConversationServerChannelGateway();
+    gateway.pages = [{ messages: [], hasMore: false }, { messages: [], hasMore: false }, { messages: [], hasMore: false }];
+    const controller = new ConversationServerChannelViewController(gateway);
+    try {
+      await controller.select(selection('org-a', 'server-a', 'channel-a'));
+      now.mockReturnValue(60_999);
+      await controller.select(selection('org-a', 'server-a', 'channel-b'));
+      expect(gateway.capabilitiesRequests).toEqual(['org-a']);
+
+      now.mockReturnValue(61_000);
+      await controller.select(selection('org-a', 'server-a', 'channel-c'));
+      expect(gateway.capabilitiesRequests).toEqual(['org-a', 'org-a']);
+      await controller.refreshCapabilities();
+      expect(gateway.capabilitiesRequests).toEqual(['org-a', 'org-a', 'org-a']);
+    } finally {
+      controller.dispose();
+      now.mockRestore();
+    }
+  });
+
+  it('uses deployment capabilities and joined-server interaction scope for public channels', async () => {
+    // risk: permissions; public interactions use the joined-server gate and never inherit an organization id
+    const gateway = new FakeConversationServerChannelGateway();
+    gateway.pages = [{ messages: [message('public-m1', 1)], hasMore: false }];
+    const controller = new ConversationServerChannelViewController(gateway);
+    await controller.select({ ...selection(null, 'public-server', 'public-channel'), serverVisibility: 'public' });
+
+    expect(controller.state.capabilities).toEqual({
+      conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true,
+    });
+    expect(gateway.capabilitiesRequests).toEqual([]);
+    controller.openThread({ serverId: 'public-server', channelId: 'public-channel', rootId: 'public-m1' });
+    await controller.threadPaneModel.load({ serverId: 'public-server', channelId: 'public-channel', rootId: 'public-m1' });
+    expect(await controller.toggleReaction({ serverId: 'public-server', channelId: 'public-channel', messageId: 'public-m1', emoji: '👍', add: true })).toBe(true);
+
+    expect(gateway.threadRequests[0]).toMatchObject({ serverId: 'public-server', channelId: 'public-channel', rootId: 'public-m1' });
+    expect(gateway.threadRequests[0]).not.toHaveProperty('orgId');
+    expect(gateway.reactionRequests[0]).not.toHaveProperty('orgId');
     controller.dispose();
   });
 

@@ -56,7 +56,10 @@ export class DesktopConversationServerIpcClient implements ServerChannelIpc {
       case 'conversation-servers:messages-full': return this.ipc.invoke(channel, input as ConversationChannelMessagesRequest);
       case 'conversation-servers:create-channel': return this.ipc.invoke(channel, input as ConversationChannelCreateInput);
       case 'conversation-servers:messages': return this.ipc.invoke(channel, input as { serverId: string; channelId: string; before?: number });
-      case 'conversation-servers:send-message': return this.ipc.invoke(channel, input as { serverId: string; channelId: string; body: string });
+      case 'conversation-servers:send-message': {
+        const request = input as { serverId: string; channelId: string; body: string; orgId?: string };
+        return this.ipc.invoke(channel, request);
+      }
       case 'conversation-servers:read': return this.ipc.invoke(channel, input as { serverId: string; channelId: string; seq: number });
       default: throw new Error('Unsupported conversation server IPC channel.');
     }
@@ -124,10 +127,15 @@ export class DesktopConversationServerChannelViewGateway implements Conversation
   }
 
   async sendMessage(input: { orgId: string | null; serverId: string; channelId: string; body: string }): Promise<void> {
+    // The main IPC handler accepts only server/channel/body and routes to the legacy client, so it
+    // cannot use orgId with the org-verifying interactions client. This endpoint is server/channel
+    // scoped in Workers (ChannelMessageService + ConversationServerAccess), and the controller only
+    // dispatches when those IDs still match its active selection.
     await this.ipc.invoke('conversation-servers:send-message', {
       serverId: input.serverId,
       channelId: input.channelId,
       body: input.body,
+      ...(input.orgId ? { orgId: input.orgId } : {}),
     });
   }
 

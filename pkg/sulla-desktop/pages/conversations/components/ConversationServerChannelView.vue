@@ -25,7 +25,7 @@ import ConversationServerA2aCard from './ConversationServerA2aCard.vue';
 
 type Person = { userId: string; displayName: string; role?: string };
 type UnreadCounts = Record<string, { unreadCount?: number; mentionCount?: number; unread?: number; mentions?: number }>;
-type ChannelGroupId = 'team' | 'private' | 'announcements' | 'agents' | 'support' | 'other';
+type ChannelGroupId = 'team' | 'private' | 'announcements' | 'agents' | 'support' | 'channels' | 'other';
 
 const props = defineProps<{
   server: ConversationServer;
@@ -46,10 +46,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   'select-channel': [channelId: string];
   'set-default': [level: NotificationLevel];
-  'set-channel-notification': [level: NotificationLevel | null];
-  'set-channel-override': [level: NotificationLevel | null];
+  'set-channel-notification': [change: { channelId: string; level: NotificationLevel | null }];
+  'set-channel-override': [change: { channelId: string; level: NotificationLevel | null }];
   'refresh-unread': [serverId: string];
-  'refresh-server': [];
   'open-secretary': [];
   'channel-created': [channel: ConversationChannelCreated];
 }>();
@@ -87,15 +86,31 @@ const channel = computed(() => props.channels.find((item) => item.id === props.s
 const groups = computed<Array<{ id: ChannelGroupId; label: string; rows: ConversationChannel[] }>>(() => {
   const kindOf = (item: ConversationChannel): string => (item as ConversationChannel & { kind: string }).kind;
   const knownKinds = new Set(['text', 'announcement', 'a2a', 'support']);
-  const unknown = props.channels.filter((item) => !item.private && !knownKinds.has(kindOf(item)));
-  return [
-    { id: 'team', label: 'TEAM', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'text') },
-    { id: 'private', label: 'PRIVATE', rows: props.channels.filter((item) => item.private) },
-    { id: 'announcements', label: 'ANNOUNCEMENTS', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'announcement') },
-    { id: 'agents', label: 'AGENTS', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'a2a') },
-    { id: 'support', label: 'SUPPORT', rows: props.channels.filter((item) => !item.private && kindOf(item) === 'support') },
-    { id: 'other', label: 'OTHER', rows: unknown },
-  ];
+  const organization = props.server.visibility === 'organization';
+  const definitions: { id: ChannelGroupId; label: string; kind: string }[] = organization
+    ? [
+      { id: 'team', label: 'TEAM', kind: 'text' },
+      { id: 'private', label: 'PRIVATE', kind: 'private-text' },
+      { id: 'announcements', label: 'ANNOUNCEMENTS', kind: 'announcement' },
+      { id: 'agents', label: 'AGENTS', kind: 'a2a' },
+      { id: 'support', label: 'SUPPORT', kind: 'support' },
+    ]
+    : [
+      { id: 'announcements', label: 'ANNOUNCEMENTS', kind: 'announcement' },
+      { id: 'channels', label: 'CHANNELS', kind: 'text' },
+      { id: 'support', label: 'SUPPORT', kind: 'support' },
+      { id: 'agents', label: 'AGENTS', kind: 'a2a' },
+    ];
+  const populated = definitions.map((group) => ({
+    ...group,
+    rows: props.channels.filter((item) => group.kind === 'private-text'
+      ? item.private && kindOf(item) === 'text'
+      : !(organization && item.private && kindOf(item) === 'text') && kindOf(item) === group.kind),
+  })).filter((group) => group.rows.length > 0);
+  const unknown = props.channels.filter((item) => !(organization && item.private && kindOf(item) === 'text') && !knownKinds.has(kindOf(item)));
+  if (unknown.length) populated.push({ id: 'other', label: 'OTHER', kind: 'other', rows: unknown });
+  if (populated.length) return populated;
+  return [{ id: organization ? 'team' : 'channels', label: organization ? 'TEAM' : 'CHANNELS', kind: 'text', rows: [] }];
 });
 const names = computed(() => {
   const entries = new Map<string, string>();
@@ -105,7 +120,7 @@ const names = computed(() => {
 });
 const creatingChannelKind = computed<ConversationChannelKind>(() => createGroup.value === 'announcements'
   ? 'announcement'
-  : createGroup.value === 'agents' ? 'a2a' : 'text');
+  : createGroup.value === 'agents' ? 'a2a' : createGroup.value === 'support' ? 'support' : 'text');
 const creatingPrivateChannel = computed(() => createGroup.value === 'private');
 const privateChannelMembers = computed(() => {
   const source = props.server.visibility === 'organization'
@@ -154,16 +169,19 @@ const channelSubtitle = computed(() => {
   if (channel.value.private) return 'Private channel';
   if (channel.value.kind === 'a2a') return 'Agent-to-agent channel';
   if (channel.value.kind === 'announcement') return 'Announcements';
+  if ((channel.value as ConversationChannel & { kind: string }).kind === 'support') return 'Support forum';
   return 'Team channel';
 });
 const capabilities = computed<ConversationChannelCapabilities>(() => state.value.capabilities);
 const canManagePins = computed(() => props.canManageServer);
 const serverDefaultLabel = computed(() => levels.find((level) => level.id === props.server.notificationDefault)?.label ?? 'All messages');
-const channelNotificationLabel = computed(() => channel.value?.notificationPreference
-  ? 'Your channel override'
-  : channel.value?.notificationOverride
-    ? `Using channel default · ${levelLabel(channel.value.notificationOverride)}`
-    : `Using server default · ${levelLabel(props.server.notificationDefault)}`);
+function channelNotificationLabel(item: ConversationChannel): string {
+  return item.notificationPreference
+    ? 'Your channel override'
+    : item.notificationOverride
+      ? `Using channel default · ${levelLabel(item.notificationOverride)}`
+      : `Using server default · ${levelLabel(props.server.notificationDefault)}`;
+}
 
 function thisCaseTitle(value: string): string {
   return value ? value[0].toUpperCase() + value.slice(1) : 'Member';
@@ -246,14 +264,8 @@ function onPin(input: { input: ConversationChannelPinRequest; pinned: boolean })
   void controller.togglePin({ ...input.input, pinned: input.pinned });
 }
 
-function cardFor(message: ConversationChannelMessage): ConversationServerA2aCardViewModel {
-  return cardAdapter.adapt(props.server.visibility, message, names.value.get(message.authorUserId) ?? 'Member') ?? {
-    agentName: 'Agent',
-    body: message.body,
-    status: 'Stored',
-    attribution: 'Member',
-    storageOnlyCaveat: 'Storage only, not delivery or read confirmation',
-  };
+function cardFor(message: ConversationChannelMessage): ConversationServerA2aCardViewModel | null {
+  return cardAdapter.adapt(props.server.visibility, message, names.value.get(message.authorUserId) ?? 'Member');
 }
 
 function retryHistory(): void { void controller.refresh(); }
@@ -262,18 +274,17 @@ function closeThread(): void { controller.closeThread(); }
 function openServerDefaultMenu(): void { openMenu.value = openMenu.value === 'server-default' ? '' : 'server-default'; }
 function openChannelMenu(channelId: string): void {
   const wasOpen = openMenu.value === channelId;
-  emit('select-channel', channelId);
   openMenu.value = wasOpen ? '' : channelId;
 }
 
-function choosePersonalNotification(level: NotificationLevel | null): void {
+function choosePersonalNotification(channelId: string, level: NotificationLevel | null): void {
   openMenu.value = '';
-  emit('set-channel-notification', level);
+  emit('set-channel-notification', { channelId, level });
 }
 
-function chooseChannelDefault(level: NotificationLevel | null): void {
+function chooseChannelDefault(channelId: string, level: NotificationLevel | null): void {
   openMenu.value = '';
-  emit('set-channel-override', level);
+  emit('set-channel-override', { channelId, level });
 }
 
 function displayRole(role: string): string {
@@ -340,6 +351,10 @@ watch(() => [channel.value?.name ?? '', props.server.name] as const, ([channelNa
   controller.updateSelectionNames({ channelName, serverName });
 }, { immediate: true, flush: 'sync' });
 
+watch(() => props.serverLoading, (loading, wasLoading) => {
+  if (wasLoading && !loading) void controller.refreshCapabilities();
+}, { flush: 'sync' });
+
 watch(() => [state.value.loading, state.value.messages.length, state.value.threadRootId] as const, () => { void nextTick(attachMessageScroll); });
 watch(() => props.selectedChannelId, () => { openMenu.value = ''; }, { flush: 'sync' });
 
@@ -391,20 +406,20 @@ onBeforeUnmount(() => {
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></svg>
                 </button>
                 <div v-if="openMenu === item.id" class="cs-notification-menu" role="group" :aria-label="`Notification settings for ${item.name}`">
-                  <strong>{{ channelNotificationLabel }}</strong>
-                  <button v-for="level in levels" :key="level.id" type="button" role="menuitemradio" :aria-checked="item.notificationLevel === level.id" @click="choosePersonalNotification(level.id)">{{ level.label }}</button>
-                  <button type="button" @click="choosePersonalNotification(null)">Reset your preference</button>
+                  <strong>{{ channelNotificationLabel(item) }}</strong>
+                  <button v-for="level in levels" :key="level.id" type="button" role="menuitemradio" :aria-checked="item.notificationLevel === level.id" @click="choosePersonalNotification(item.id, level.id)">{{ level.label }}</button>
+                  <button type="button" @click="choosePersonalNotification(item.id, null)">Reset your preference</button>
                   <template v-if="props.canManageServer">
                     <strong class="cs-menu-divider">Channel default</strong>
-                    <button v-for="level in levels" :key="`override-${level.id}`" type="button" role="menuitemradio" :aria-checked="item.notificationOverride === level.id" @click="chooseChannelDefault(level.id)">{{ level.label }}</button>
-                    <button type="button" @click="chooseChannelDefault(null)">Clear channel default</button>
+                    <button v-for="level in levels" :key="`override-${level.id}`" type="button" role="menuitemradio" :aria-checked="item.notificationOverride === level.id" @click="chooseChannelDefault(item.id, level.id)">{{ level.label }}</button>
+                    <button type="button" @click="chooseChannelDefault(item.id, null)">Clear channel default</button>
                   </template>
                 </div>
               </div>
             </div>
           </template>
-          <p v-if="!group.rows.length && !props.serverLoading && props.channels.length === 0 && group.id === 'team'" class="cs-empty-channels">No channels</p>
         </section>
+        <p v-if="!props.serverLoading && props.channels.length === 0" class="cs-empty-channels">No channels yet.</p>
       </nav>
 
       <footer class="cs-user-footer">
@@ -451,7 +466,8 @@ onBeforeUnmount(() => {
           >
             <template #agent-card="{ message, entry }">
               <ConversationServerA2aCard
-                :card="cardFor(message)"
+                v-if="cardFor(message)"
+                :card="cardFor(message)!"
                 :entry="entry"
                 :server-id="props.server.id"
                 :channel-id="props.selectedChannelId"
@@ -484,7 +500,7 @@ onBeforeUnmount(() => {
           :root-id="state.threadRootId"
           :server-visibility="props.server.visibility"
           :capabilities="capabilities"
-          :can-reply="props.server.visibility === 'organization'"
+          :can-reply="channel.kind !== 'announcement' || props.canManageServer"
           :can-manage-pins="canManagePins"
           :online="online"
           :names="names"
@@ -495,16 +511,17 @@ onBeforeUnmount(() => {
           @reaction="onReaction"
           @pin="onPin"
           @reply-sent="retryHistory"
-          @retry-load="retryHistory"
         >
           <template #agent-card="{ message, entry }">
             <ConversationServerA2aCard
-              :card="cardFor(message)"
+              v-if="cardFor(message)"
+              :card="cardFor(message)!"
               :entry="entry"
               :server-id="props.server.id"
               :channel-id="channel.id"
               :capabilities="capabilities"
               :can-manage-pins="canManagePins"
+              :show-thread-button="false"
               :busy="state.busyMessageIds.has(message.id)"
               @open-thread="onOpenThread"
               @reaction="onReaction"
@@ -649,7 +666,6 @@ onBeforeUnmount(() => {
 .cs-channel-view :deep(.cc-compose){margin-right:20px;margin-left:20px}
 .cs-channel-view :deep(.cc-compose-foot button[aria-label="Insert a mention"]::after){content:" Member"}
 .cs-channel-view :deep(.cc-message-list){background:var(--bg-page)}
-.cs-channel-view :deep(.cc-message:has(.conversation-server-a2a-card-wrap)>.cc-avatar){border-radius:8px;background:var(--accent-dim);color:var(--accent-primary-hover)}
 .cs-channel-view :deep(.cc-message:has(.conversation-server-a2a-card-wrap) .cc-message-actions){display:none}
 .cs-channel-view :focus-visible{outline:2px solid var(--accent-primary);outline-offset:2px}
 @media(max-width:1100px){.cs-channel-view{grid-template-columns:220px minmax(300px,1fr) 220px;min-width:740px}.cs-chat-header{padding-right:12px;padding-left:12px}.cs-channel-view :deep(.cc-messages){padding-right:12px;padding-left:12px}.cs-channel-view :deep(.cc-compose){margin-right:12px;margin-left:12px}}

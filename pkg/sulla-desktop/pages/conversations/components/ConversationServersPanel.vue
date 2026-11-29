@@ -28,7 +28,6 @@ const discoveredServers = computed(() => {
   return publicServers.value.filter(item => !query || item.name.toLocaleLowerCase().includes(query));
 });
 const organizationServers = computed(() => servers.value.filter(item => item.visibility === 'organization'));
-const channel = computed(() => channels.value.find(item => item.id === selectedChannel.value));
 const canManageServer = computed(() => !!props.currentUserId && !!server.value && (server.value.ownerUserId === props.currentUserId
   || members.value.some(member => member.userId === props.currentUserId && ['owner', 'admin'].includes(member.role))));
 const levels: { id: NotificationLevel; label: string }[] = [{ id: 'all', label: 'All messages' }, { id: 'mentions', label: 'Only @mentions' }, { id: 'nothing', label: 'Nothing' }];
@@ -164,15 +163,16 @@ async function setDefault(level: NotificationLevel): Promise<void> {
   catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not update server notifications'; }
 }
 
-async function setChannelOverride(level: NotificationLevel | null): Promise<void> {
-  if (!server.value || !channel.value || !canManageServer.value) return;
-  try { await ipcRenderer.invoke('conversation-servers:set-channel-override', { serverId: server.value.id, channelId: channel.value.id, level }); await load(); }
+async function setChannelOverride(change: { channelId: string; level: NotificationLevel | null }): Promise<void> {
+  if (!server.value || !channels.value.some(item => item.id === change.channelId) || !canManageServer.value) return;
+  try { await ipcRenderer.invoke('conversation-servers:set-channel-override', { serverId: server.value.id, channelId: change.channelId, level: change.level }); await load(); }
   catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not update channel notification default'; }
 }
 
-async function setChannel(level: NotificationLevel | null): Promise<void> {
-  if (!server.value || !channel.value || channel.value.notificationAvailable === false) return;
-  try { await ipcRenderer.invoke('conversation-servers:set-channel-notification', { serverId: server.value.id, channelId: channel.value.id, level }); await load(); }
+async function setChannel(change: { channelId: string; level: NotificationLevel | null }): Promise<void> {
+  const target = channels.value.find(item => item.id === change.channelId);
+  if (!server.value || !target || target.notificationAvailable === false) return;
+  try { await ipcRenderer.invoke('conversation-servers:set-channel-notification', { serverId: server.value.id, channelId: target.id, level: change.level }); await load(); }
   catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not update notifications'; }
 }
 
@@ -252,7 +252,6 @@ onBeforeUnmount(() => { latestLoad += 1; });
       @set-channel-notification="setChannel"
       @set-channel-override="setChannelOverride"
       @refresh-unread="loadUnread"
-      @refresh-server="load"
       @open-secretary="$emit('open-secretary')"
       @channel-created="handleChannelCreated"
     />

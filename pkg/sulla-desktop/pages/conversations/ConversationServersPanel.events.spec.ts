@@ -36,6 +36,10 @@ function invokeResult(channel: string, arg?: unknown): unknown {
   if (channel === 'conversation-servers:members') return [];
   if (channel === 'conversation-servers:channel-preference') return { preference: null, channelOverride: null };
   if (channel === 'conversation-servers:messages') return { messages: [] };
+  if (channel === 'conversation-servers:messages-full') return { messages: [], hasMore: false, nextBefore: null, latestSeq: 0 };
+  if (channel === 'conversation-servers:capabilities') return {
+    conversationChannelThreads: true, conversationChannelReactions: true, conversationChannelPins: true,
+  };
   if (channel === 'conversation-servers:unread') return { channels: [] };
   return undefined;
 }
@@ -82,8 +86,8 @@ describe('ConversationServersPanel composer events', () => {
     wrapper.unmount();
   });
 
-  it('never renders members from the previous organization after switching during a members request', async () => {
-    // risk: tenant isolation; a delayed member response from org A cannot render after switching the panel to org B
+  it('never renders members from the previous organization after switching servers during a members request', async () => {
+    // risk: tenant isolation; a delayed member response from org A cannot render after selecting org B
     const previousMembers = new Deferred<{ userId: string; role: string }[]>();
     invoke.mockImplementation((channel: string, arg?: unknown) => {
       if (channel === 'org-conversations:organizations') return Promise.resolve([
@@ -100,6 +104,12 @@ describe('ConversationServersPanel composer events', () => {
       if (channel === 'conversation-servers:members') return Promise.resolve([{ userId: 'second-owner', role: 'owner' }]);
       if (channel === 'conversation-servers:channel-preference') return Promise.resolve({ preference: null, channelOverride: null });
       if (channel === 'conversation-servers:unread') return Promise.resolve({ channels: [] });
+      if (channel === 'org-conversations:directory' && arg === 'second-org-id') return Promise.resolve({
+        directory: { people: [{ userId: 'second-owner', displayName: 'Second organization owner' }] },
+      });
+      if (channel === 'org-conversations:memberships' && arg === 'second-org-id') return Promise.resolve({
+        memberships: [{ userId: 'second-owner', role: 'owner' }],
+      });
       return Promise.resolve(undefined);
     });
     const wrapper = mount(ConversationServersPanel, {
@@ -109,16 +119,14 @@ describe('ConversationServersPanel composer events', () => {
     await wrapper.get('[aria-label="Organization server"]').trigger('click');
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('conversation-servers:members', 'org'));
 
-    await wrapper.setProps({
-      orgId: 'second-org-id',
-      people: [{ userId: 'second-owner', displayName: 'Second organization owner', role: 'owner' }],
-    });
-    expect(wrapper.findAll('.cs-member-name').map(member => member.text())).not.toContain('Old organization member');
+    await wrapper.get('[aria-label="Second organization server"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.find('[aria-label="second-team, notifications All messages"]').exists()).toBe(true));
+    expect(wrapper.findAll('.cs-member-name').map(member => member.text())).toContain('Second organization owner');
     previousMembers.resolve([{ userId: 'old-member', role: 'member' }]);
     await flushPromises();
 
+    expect(wrapper.findAll('.cs-member-name').map(member => member.text())).toContain('Second organization owner');
     expect(wrapper.findAll('.cs-member-name').map(member => member.text())).not.toContain('Old organization member');
-    expect(wrapper.find('[aria-label="second-team, notifications All messages"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -138,6 +146,43 @@ describe('ConversationServersPanel composer events', () => {
 
     expect(wrapper.get('.cs-channel-group[aria-label="SUPPORT"]').text()).toContain('help-desk');
     expect(wrapper.get('.cs-channel-group[aria-label="OTHER"]').text()).toContain('custom-room');
+    wrapper.unmount();
+  });
+
+  it('matches Cloud channel-kind groups, keeping private announcements and agents in their kind groups', async () => {
+    // risk: data accuracy; private announcement/agent channels retain their kind while only private text enters PRIVATE
+    const organizationChannels = [
+      { id: 'team-channel', serverId: 'org', name: 'team', kind: 'text', private: false, notificationLevel: 'all' },
+      { id: 'private-text', serverId: 'org', name: 'private-text', kind: 'text', private: true, notificationLevel: 'all' },
+      { id: 'private-announcement', serverId: 'org', name: 'private-announcement', kind: 'announcement', private: true, notificationLevel: 'all' },
+      { id: 'private-agent', serverId: 'org', name: 'private-agent', kind: 'a2a', private: true, notificationLevel: 'all' },
+      { id: 'support-channel', serverId: 'org', name: 'support', kind: 'support', private: false, notificationLevel: 'all' },
+    ];
+    const publicChannels = [
+      { id: 'public-announcement', serverId: 'public', name: 'announcements', kind: 'announcement', private: false, notificationLevel: 'all' },
+      { id: 'public-text', serverId: 'public', name: 'channels', kind: 'text', private: false, notificationLevel: 'all' },
+      { id: 'public-support', serverId: 'public', name: 'support', kind: 'support', private: false, notificationLevel: 'all' },
+      { id: 'public-agent', serverId: 'public', name: 'agents', kind: 'a2a', private: false, notificationLevel: 'all' },
+    ];
+    invoke.mockImplementation((channel: string, arg?: unknown) => {
+      if (channel === 'conversation-servers:channels') return Promise.resolve(arg === 'org' ? organizationChannels : publicChannels);
+      return Promise.resolve(invokeResult(channel, arg));
+    });
+    const wrapper = mount(ConversationServersPanel, { props: { orgId: 'org-id', currentUserId: 'user', people: [] } });
+    await flushPromises();
+    await wrapper.get('[aria-label="Organization server"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.findAll('.cs-channel-row')).toHaveLength(5));
+
+    expect(wrapper.findAll('.cs-channel-group').map(group => group.attributes('aria-label')))
+      .toEqual(['TEAM', 'PRIVATE', 'ANNOUNCEMENTS', 'AGENTS', 'SUPPORT']);
+    expect(wrapper.findAll('.cs-channel-group[aria-label="PRIVATE"] .cs-channel-row')).toHaveLength(1);
+    expect(wrapper.find('.cs-channel-group[aria-label="ANNOUNCEMENTS"] .cs-channel-lock').exists()).toBe(true);
+    expect(wrapper.find('.cs-channel-group[aria-label="AGENTS"] .cs-channel-lock').exists()).toBe(true);
+
+    await wrapper.get('[aria-label="Public server"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.findAll('.cs-channel-row')).toHaveLength(4));
+    expect(wrapper.findAll('.cs-channel-group').map(group => group.attributes('aria-label')))
+      .toEqual(['ANNOUNCEMENTS', 'CHANNELS', 'SUPPORT', 'AGENTS']);
     wrapper.unmount();
   });
 
@@ -252,6 +297,40 @@ describe('ConversationServersPanel composer events', () => {
     expect(wrapper.get('.cs-rail').element.lastElementChild?.getAttribute('aria-label')).toBe('Back');
     await wrapper.get('[aria-label="Back"]').trigger('click');
     expect(wrapper.emitted('exit')).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it('applies a notification preference to a non-selected row without switching channels', async () => {
+    // risk: navigation/data accuracy; row-scoped settings must not silently change the active channel
+    const organizationChannels = [
+      { id: 'org-channel', serverId: 'org', name: 'team', kind: 'text', private: false, notificationLevel: 'all' },
+      { id: 'private-channel', serverId: 'org', name: 'private', kind: 'text', private: true, notificationLevel: 'all' },
+    ];
+    invoke.mockImplementation((channel: string, arg?: unknown) => {
+      if (channel === 'conversation-servers:channels' && arg === 'org') return Promise.resolve(organizationChannels);
+      if (channel === 'conversation-servers:set-channel-notification') return Promise.resolve({ preference: 'nothing' });
+      return Promise.resolve(invokeResult(channel, arg));
+    });
+    const wrapper = mount(ConversationServersPanel, { props: { orgId: 'org-id', currentUserId: 'user', people: [] } });
+    await flushPromises();
+    await wrapper.get('[aria-label="Organization server"]').trigger('click');
+    await vi.waitFor(() => expect(wrapper.findAll('.cs-channel-row')).toHaveLength(2));
+
+    let rows = wrapper.findAll('.cs-channel-row');
+    expect(rows[0].classes()).toContain('active');
+    await rows[1].get('.cs-bell').trigger('click');
+    expect(wrapper.findAll('.cs-channel-row')[0].classes()).toContain('active');
+    const nothing = wrapper.findAll('.cs-channel-row')[1].findAll('.cs-notification-menu button').find(button => button.text() === 'Nothing');
+    expect(nothing).toBeDefined();
+    await nothing!.trigger('click');
+
+    expect(invoke).toHaveBeenCalledWith('conversation-servers:set-channel-notification', {
+      serverId: 'org', channelId: 'private-channel', level: 'nothing',
+    });
+    await flushPromises();
+    rows = wrapper.findAll('.cs-channel-row');
+    expect(rows[0].classes()).toContain('active');
+    expect(rows[1].classes()).not.toContain('active');
     wrapper.unmount();
   });
 
