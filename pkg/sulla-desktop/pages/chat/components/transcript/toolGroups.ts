@@ -46,18 +46,18 @@ const cards: Record<CardMessage['kind'], Classification> = {
   pane_reference:        { label: 'Reply', level: 'info', essential: true },
 };
 
-const toolStatuses = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);
-// Standard view retains the established friendly labels; Detailed view uses
-// recorded tool names and full payloads instead of this presentation map.
-const toolLabels = new Map([
-  ['Agents', 'Agents'], ['Bash', 'Shell'], ['Bridge', 'Bridge'], ['Browser', 'Browser'],
-  ['Calendar', 'Calendar'], ['Database', 'Database'], ['Docker', 'Docker'], ['Extensions', 'Extensions'],
-  ['File', 'File'], ['Git', 'Git'], ['GitHub', 'GitHub'], ['Host', 'Host'], ['Memory', 'Memory'],
-  ['Integrations', 'Integrations'], ['Redis', 'Redis'], ['Search', 'Search'], ['Skills', 'Skills'],
-  ['Slack', 'Slack'], ['Vault', 'Vault'], ['Workflow', 'Workflow'], ['Workspace', 'Workspace'],
-]);
-
 export class TranscriptReporting {
+  private static readonly toolStatuses: ReadonlyMap<string, string> = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);
+  // Standard view retains the established friendly labels; Detailed view uses
+  // recorded tool names and full payloads instead of this presentation map.
+  private static readonly toolLabels: ReadonlyMap<string, string> = new Map([
+    ['Agents', 'Agents'], ['Bash', 'Shell'], ['Bridge', 'Bridge'], ['Browser', 'Browser'],
+    ['Calendar', 'Calendar'], ['Database', 'Database'], ['Docker', 'Docker'], ['Extensions', 'Extensions'],
+    ['File', 'File'], ['Git', 'Git'], ['GitHub', 'GitHub'], ['Host', 'Host'], ['Memory', 'Memory'],
+    ['Integrations', 'Integrations'], ['Redis', 'Redis'], ['Search', 'Search'], ['Skills', 'Skills'],
+    ['Slack', 'Slack'], ['Vault', 'Vault'], ['Workflow', 'Workflow'], ['Workspace', 'Workspace'],
+  ]);
+
   constructor(private readonly agentMessages = new A2aCardMarkup()) {}
 
   /** Project one active thread, never reorder or change its retained messages. */
@@ -216,8 +216,8 @@ export class TranscriptReporting {
     // known formatter label are shown, with their established friendly label.
     if (!/^\d+_tool_[\w.-]+$/.test(message.id)) return undefined;
     const isMemory = ChatToolReporting.isMemoryTool(message.recordedToolName);
-    const label = isMemory ? 'Memory' : toolLabels.get(message.tool);
-    const status = toolStatuses.get(message.status);
+    const label = isMemory ? 'Memory' : TranscriptReporting.toolLabels.get(message.tool);
+    const status = TranscriptReporting.toolStatuses.get(message.status);
     return label && status ? `${ label } · ${ status }` : undefined;
   }
 }

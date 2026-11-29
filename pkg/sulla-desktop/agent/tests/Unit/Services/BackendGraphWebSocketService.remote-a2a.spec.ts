@@ -99,7 +99,10 @@ function createIdleDispatchService(repository = new MemoryInboxRepository()) {
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const scheduler = new ManualScheduler();
   const guard = new ReceiverRunGuard();
-  const dispatchToAgent = vi.fn(async(): Promise<AgentInboxDeliveryReceipt> => 'accepted');
+  // Mirrors the leading parameters of the private BackendGraphWebSocketService.dispatchToAgent.
+  const dispatchToAgent = vi.fn(async(
+    _channelId: string, _triggerType: string, _message: string, _threadId?: string, _scopedWorkflowId?: string, _overrideAgentId?: string,
+  ): Promise<AgentInboxDeliveryReceipt> => 'accepted');
   service.inboxRunGuard = guard;
   service.wsService = { send: vi.fn() };
   service.hasActiveRun = () => false;

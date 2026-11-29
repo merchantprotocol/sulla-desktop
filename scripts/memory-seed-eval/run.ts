@@ -57,7 +57,7 @@ async function main(): Promise<void> {
     // A cue passes when recall surfaces ANY of its acceptable subjects (and, separately, skills).
     let subjectHits=0, subjectTotal=0, skillHits=0, skillTotal=0;
     for (const [index,cue] of cues.entries()) {
-      const recalled = await recallV7SubjectMemory([cue.cue],`eval-${ process.pid }-${ index }`,true) || '';
+      const recalled = (await recallV7SubjectMemory([cue.cue],`eval-${ process.pid }-${ index }`,true))?.text ?? '';
       const chosen = [...recalled.matchAll(/^## project-([a-z0-9-]+)\.md/gm)].map(m => m[1]);
       const shownSkills = [...labelOf].filter(([,label]) => recalled.includes(`### ${ label }\n_Trigger:`)).map(([slug]) => slug);
       const subjectHit = cue.subjects.length ? cue.subjects.some(s => chosen.includes(s)) : null;

@@ -140,7 +140,13 @@ const descendantContextRecord = computed(() => {
 const checking = computed(() => !!((mainDecisionTranscript.value || props.msg.kind === 'tool_approval') && decisionId.value && decisions.checkingInline(decisionId.value)));
 const decisionCardKey = computed(() => inlineRecord.value ? 'saved' : checking.value ? 'loading' : 'original');
 const blocked = computed(() => checking.value || !!(inlineRecord.value && decisions.busy(inlineRecord.value.id)));
-const active = computed(() => !!inlineRecord.value && DecisionAttention.humanActionable(inlineRecord.value, decisions.now.value));
+const answerable = computed(() => {
+  const record = inlineRecord.value;
+  if (!record) return false;
+  return record.kind === 'question'
+    ? DecisionAttention.acceptsHumanAnswer(record, decisions.now.value)
+    : DecisionAttention.humanActionable(record, decisions.now.value);
+});
 const decisionLabel = computed(() => {
   const record = inlineRecord.value;
   if (!record) return undefined;
@@ -148,13 +154,13 @@ const decisionLabel = computed(() => {
   if (record.kind === 'approval' && (record.status === 'expired' || record.expiresAt <= decisions.now.value)) return 'Expired';
   // Keep the original Done/Replied or Answered state for a finished answer.
   if (record.status === 'answered' || record.answerDelivery === 'delivered') return undefined;
-  if (active.value && record.status === 'expired' && !record.answerDelivery) return 'Sulla stopped waiting. Your answer will be queued in this chat.';
-  return !active.value || record.answerDelivery ? DecisionAttention.label(record, decisions.now.value) : undefined;
+  if (answerable.value && record.status === 'expired' && !record.answerDelivery) return 'Sulla stopped waiting. Your answer will be queued in this chat.';
+  return !answerable.value || record.answerDelivery ? DecisionAttention.label(record, decisions.now.value) : undefined;
 });
 function approvalMessage(message: ToolApprovalMessage): ToolApprovalMessage {
   const record = inlineRecord.value;
   if (!record) return message;
-  const decision = record.status === 'approved' || record.status === 'denied' ? record.status : active.value ? 'pending' : 'timed_out';
+  const decision = record.status === 'approved' || record.status === 'denied' ? record.status : answerable.value ? 'pending' : 'timed_out';
   const presentation = record.approvalPresentation;
   return {
     ...message,
@@ -171,12 +177,12 @@ function approvalMessage(message: ToolApprovalMessage): ToolApprovalMessage {
 function questionMessage(message: ToolQuestionMessage): ToolQuestionMessage {
   const record = inlineRecord.value;
   if (!record) return message;
-  const status = active.value ? 'pending' : (record.status === 'answered' || record.attention === 'answered' || record.answers?.length) ? 'answered' : 'timed_out';
+  const status = answerable.value ? 'pending' : (record.status === 'answered' || record.attention === 'answered' || record.answers?.length) ? 'answered' : 'timed_out';
   return {
     ...message,
     status,
     expiresAt: record.expiresAt,
-    answers: active.value ? undefined : record.answers,
+    answers: answerable.value ? undefined : record.answers,
     resolutionError: decisions.actionError(record.id),
     resolutionNote: undefined,
   };

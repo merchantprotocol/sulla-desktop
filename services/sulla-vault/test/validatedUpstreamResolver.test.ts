@@ -85,7 +85,7 @@ describe('UpstreamHttpClient DNS resolution', () => {
 
   it('evicts the least-recently-used host when the cache reaches its configured bound', async() => {
     // risk: availability — attacker-controlled distinct hostnames cannot grow resolver memory without bound.
-    const lookup = vi.fn(async() => publicAddresses);
+    const lookup = vi.fn(async(_hostname: string) => publicAddresses);
     const resolver = new ValidatedUpstreamResolver({ lookup, maxCacheEntries: 2, now: () => 0 });
 
     await resolver.resolve('first.example.test');

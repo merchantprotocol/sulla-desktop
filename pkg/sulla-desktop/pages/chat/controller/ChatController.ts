@@ -265,12 +265,7 @@ export class ChatController {
     // Voice, queue, and other non-composer entry points must not reach the local graph.
     if (this.remoteDraftSelected || this.thread.value.remote) return;
     if (isRunning(this.runState.value)) {
-      const route: HumanSendRoute = attachments.length || opts.useCaseIntent || opts.agentId || opts.inputSource === 'voice' ? 'new_turn' : 'steer';
-      const queued = this.queueMessage(text, attachments, { ...opts, route });
-      if (queued && !attachments.length && !queued.useCaseIntent && !queued.agentId && queued.inputSource !== 'voice' && this.injectHandler) {
-        this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivering', route: 'steer' });
-        this.enqueueQueuedDispatch(queued.id);
-      }
+      this.queueMessage(text, attachments, { ...opts, route: 'new_turn' });
       return;
     }
     const trimmed = text.trim();
@@ -334,6 +329,14 @@ export class ChatController {
     this.injectHandler = h;
   }
 
+  canInjectQueuedMessage(id: QueuedId): boolean {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued || queued.deliveryStatus === 'delivering') return false;
+    return !isRunning(this.runState.value) || !(
+      queued.attachments.length > 0 || queued.agentId || queued.useCaseIntent || queued.inputSource === 'voice'
+    );
+  }
+
   queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): QueuedMessage | undefined {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return undefined;
@@ -342,7 +345,7 @@ export class ChatController {
       id:          newQueuedId(),
       sendId:      opts.sendId ?? newHumanSendId(),
       ...(opts.coalescedSendIds?.length ? { coalescedSendIds: [...opts.coalescedSendIds] } : {}),
-      route:       opts.route ?? (opts.useCaseIntent || opts.agentId || opts.inputSource === 'voice' ? 'new_turn' : 'steer'),
+      route:       opts.route ?? 'new_turn',
       deliveryStatus: 'pending',
       enqueuedAtMs: opts.enqueuedAtMs ?? queuedAt,
       text:        trimmed,
@@ -363,10 +366,7 @@ export class ChatController {
 
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
-    if (!q) return;
-
-    if (q.deliveryStatus === 'delivering') return;
-    if (isRunning(this.runState.value) && (q.attachments.length || q.useCaseIntent || q.agentId || q.inputSource === 'voice')) return;
+    if (!q || !this.canInjectQueuedMessage(id)) return;
     if (q.cancelledByStop) {
       this.updateQueuedMessage(id, {
         sendId: newHumanSendId(),

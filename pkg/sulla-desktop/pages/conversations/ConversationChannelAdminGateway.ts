@@ -26,15 +26,16 @@ export class ConversationChannelAdminGateway {
     const requestedKind = input?.kind;
     const requestedMemberUserIds = input?.memberUserIds;
     const memberUserIds = Array.isArray(requestedMemberUserIds) ? requestedMemberUserIds : [];
+    const createdMemberUserIds = channel?.memberUserIds;
     const validKind = typeof channel?.kind === 'string'
       && (CONVERSATION_CHANNEL_KINDS as readonly string[]).includes(channel.kind);
     if (!channel || typeof channel.id !== 'string' || !channel.id.trim()
       || !serverId || channel.serverId !== serverId || typeof channel.name !== 'string' || !channel.name.trim()
       || !name || !validKind || channel.kind !== requestedKind || channel.private !== (input?.private === true)
       || requestedMemberUserIds !== undefined && !Array.isArray(requestedMemberUserIds)
-      || !Array.isArray(channel.memberUserIds) || channel.memberUserIds.some((member) => typeof member !== 'string')
-      || new Set(channel.memberUserIds).size !== channel.memberUserIds.length
-      || !memberUserIds.every((member) => channel.memberUserIds.includes(member))
+      || !Array.isArray(createdMemberUserIds) || createdMemberUserIds.some((member) => typeof member !== 'string')
+      || new Set(createdMemberUserIds).size !== createdMemberUserIds.length
+      || !memberUserIds.every((member) => createdMemberUserIds.includes(member))
       || channel.name !== name) {
       throw new Error('Channel creation response was invalid.');
     }
@@ -44,7 +45,7 @@ export class ConversationChannelAdminGateway {
       name: channel.name as string,
       kind: channel.kind as ConversationChannelCreated['kind'],
       private: channel.private as boolean,
-      memberUserIds: [...channel.memberUserIds] as string[],
+      memberUserIds: [...createdMemberUserIds] as string[],
     };
   }
 

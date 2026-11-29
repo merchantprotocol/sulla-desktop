@@ -282,7 +282,7 @@ it('preserves existing destination rows/markers and rolls back only changes 0174
 it('does not resurrect a built-in deleted after migration and retains its legacy tombstone', async() => {
   await setMaps({});
   await migrate();
-  expect((await db.query("SELECT slug FROM agent_definitions WHERE id = 'stable'")).rows[0].slug).toBe('advisor');
+  expect((await db.query<{ slug: string }>("SELECT slug FROM agent_definitions WHERE id = 'stable'")).rows[0].slug).toBe('advisor');
 
   await db.query("DELETE FROM agent_definitions WHERE id = 'stable'");
   await rollback();

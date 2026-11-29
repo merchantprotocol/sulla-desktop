@@ -108,6 +108,26 @@ describe('recordingFilename', () => {
   });
 });
 
+describe('useRecorder source streams', () => {
+  it('records each source from exactly the stream it was given, so the saved camera file is the processed preview stream', () => {
+    // risk: data accuracy, because the saved video must be the processed camera output the user previewed (effects on),
+    // never a raw or swapped stream. Replaces the CE-1 Electron "raw recording" mutant with a direct check.
+    const recorded: MediaStream[] = [];
+    class StreamCapturingRecorder extends FinalChunkRecorder {
+      constructor(stream: MediaStream, options: MediaRecorderOptions) { super(stream, options); recorded.push(stream); }
+    }
+    vi.stubGlobal('MediaRecorder', StreamCapturingRecorder);
+    const processedCamera = recordingStream();
+    const screen = recordingStream();
+    const recorder = useRecorder({ manageUnmount: false, fileSystem: new MemoryRecordingFileSystem(), capturesDir: '/memory/captures' });
+    recorder.startSession([{ id: 'cam', type: 'camera', stream: processedCamera }, { id: 'screen', type: 'screen', stream: screen }]);
+    expect(recorded).toHaveLength(2);
+    expect(recorded).toContain(processedCamera);
+    expect(recorded).toContain(screen);
+    expect(recorded.every(stream => stream === processedCamera || stream === screen)).toBe(true);
+  });
+});
+
 describe('useRecorder finalization', () => {
   it('waits for the final asynchronous MediaRecorder chunk before publishing the manifest', async() => {
     // risk: recording integrity — a close cannot release streams or publish a manifest before the final chunk is persisted.

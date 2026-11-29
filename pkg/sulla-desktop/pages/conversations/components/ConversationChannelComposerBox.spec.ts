@@ -5,7 +5,7 @@
 
 import { flushPromises, mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
-import { ConversationChannelComposer } from '../ConversationChannelComposer';
+import { ConversationChannelComposer, type ConversationChannelSubmission } from '../ConversationChannelComposer';
 import ConversationChannelComposerBox from './ConversationChannelComposerBox.vue';
 
 const baseProps = (composer = new ConversationChannelComposer()) => ({
@@ -100,7 +100,7 @@ describe('ConversationChannelComposerBox', () => {
     const props = {
       ...baseProps(),
       mentions: [{ id: 'user-a', name: 'Ada' }],
-      sendMessage: vi.fn(async () => { throw new Error('network detail'); }),
+      sendMessage: vi.fn(async (_submission: ConversationChannelSubmission): Promise<unknown> => { throw new Error('network detail'); }),
     };
     const wrapper = mount(ConversationChannelComposerBox, { props });
     const textarea = wrapper.get('textarea');

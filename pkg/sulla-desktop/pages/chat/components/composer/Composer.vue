@@ -464,7 +464,7 @@ const filesImportError = ref('');
 // ─── Placeholder ────────────────────────────────────────────────────
 const placeholder = computed(() => {
   return statusRunActive.value
-    ? 'Message Sulla — it will steer the current turn'
+    ? 'send while Sulla is working — queued'
     : 'Ask Sulla anything…';
 });
 

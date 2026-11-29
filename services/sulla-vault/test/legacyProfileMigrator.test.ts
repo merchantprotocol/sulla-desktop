@@ -40,12 +40,13 @@ function setup(options: { failCopy?: string; owner?: { kdfCloudUserId?: string; 
       drop: async () => { dest.clear(); dropped = true; },
       withTransaction: async (_db, operation) => {
         const staged = new Map<string, readonly Record<string, unknown>[]>();
-        await operation({ prepare: async tables => tables, copy: async (table, rows) => {
+        const result = await operation({ prepare: async tables => tables, copy: async (table, rows) => {
           if (!backupDone) throw new Error('backup missing');
           if (table === options.failCopy) throw new Error('interrupted');
           staged.set(table, cloneRows(rows));
         } });
         staged.forEach((rows, table) => dest.set(table, rows));
+        return result;
       },
       rows: async (_db, table) => dest.get(table) ?? [],
     },

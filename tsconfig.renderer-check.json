@@ -12,7 +12,6 @@
     "pkg/sulla-desktop/entry/support.ts",
     "pkg/sulla-desktop/entry/updates.ts",
     "pkg/sulla-desktop/entry/first-run.ts",
-    "pkg/sulla-desktop/entry/side-panel.ts",
-    "pkg/sulla-desktop/entry/capture-studio.ts"
+    "pkg/sulla-desktop/entry/side-panel.ts"
   ]
 }

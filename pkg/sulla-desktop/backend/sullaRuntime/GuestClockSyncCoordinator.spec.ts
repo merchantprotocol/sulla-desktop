@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { describe, expect, it } from 'vitest';
+
 import {
   GuestClockSyncCoordinator,
   type GuestClockSyncCoordinatorOptions,

@@ -66,26 +66,27 @@ vi.mock('@pkg/pages/chat/services/VoiceSessionAdapter', async() => {
 });
 vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
   const { ref } = await import('vue');
+  const device = { id: 'fixture-device', name: 'Fixture device', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
   class RemoteChatSession {
+    remote = ref(false);
+    available = ref(true);
+    running = ref(false);
+    bound = ref<unknown>(undefined);
+    selected = ref<unknown>(undefined);
+    chosen = ref(false);
+    models = ref(device.models);
+    model = ref<unknown>(undefined);
+    pickerDevices = ref([device]);
+    status = ref('Disconnected');
+    note = ref('');
+    select = vi.fn((selected: unknown) => { this.selected.value = selected; this.chosen.value = true; });
+    sendDraft = vi.fn();
+    canSend = vi.fn(() => true);
+    refresh = vi.fn();
+    mount = vi.fn();
+    dispose = vi.fn();
+
     constructor() {
-      const device = { id: 'fixture-device', name: 'Fixture device', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
-      this.remote = ref(false);
-      this.available = ref(true);
-      this.running = ref(false);
-      this.bound = ref(undefined);
-      this.selected = ref(undefined);
-      this.chosen = ref(false);
-      this.models = ref(device.models);
-      this.model = ref(undefined);
-      this.pickerDevices = ref([device]);
-      this.status = ref('Disconnected');
-      this.note = ref('');
-      this.select = vi.fn(selected => { this.selected.value = selected; this.chosen.value = true; });
-      this.sendDraft = vi.fn();
-      this.canSend = vi.fn(() => true);
-      this.refresh = vi.fn();
-      this.mount = vi.fn();
-      this.dispose = vi.fn();
       fixture.remoteSessions.push(this);
     }
   }

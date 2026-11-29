@@ -89,8 +89,13 @@ describe('BL-044 provider health is a temporary routing hint', () => {
 
   it('an explicit request is a hard pin with no alternate-provider candidates', async () => {
     const subject = router();
-    expect(await subject.resolve('agents', { mode: 'pin', provider: 'anthropic', model: 'fixed' })).toEqual([{ provider: 'anthropic', model: 'fixed' }]);
+    expect(await subject.resolve('agents', { mode: 'pin', provider: 'anthropic', model: 'next' })).toEqual([{ provider: 'anthropic', model: 'next' }]);
     expect((await subject.resolve('agents'))[0]?.provider).toBe('openai');
+  });
+
+  it('a pin to a model the validated catalog does not advertise is refused, never swapped for another route', async () => {
+    // risk: data accuracy, because an explicit human choice must not silently run on a different provider or model.
+    await expect(router().resolve('agents', { mode: 'pin', provider: 'anthropic', model: 'fixed' })).rejects.toThrow('Model anthropic/fixed is unavailable in the validated catalog; saved pin retained');
   });
 
   it('matches the consecutive-failure reset model across random health event sequences', async () => {
@@ -113,8 +118,9 @@ describe('vault discovery outages', () => {
   it('tries configured unknown-status providers through their normal authenticated execution path', async () => {
     const subject = new ModelRouter(() => ({
       getAvailableProviders: async () => [{ id: 'openai', connected: false, connectionStatus: 'unknown' }, { id: 'anthropic', connected: false }],
-      getModelsForProvider: async () => [],
+      getModelsForProvider: async (id: string) => [{ id: id === 'openai' ? 'top' : 'next' }],
     }));
+    // risk: availability, because a status-lookup outage must not hide a configured provider; a plain disconnect still does.
     expect(await subject.resolve('agents')).toEqual([{ provider: 'openai', model: 'top' }]);
     expect((await subject.providerInfo()).find(provider => provider.id === 'openai')).toMatchObject({ connected: false, status: 'error' });
   });

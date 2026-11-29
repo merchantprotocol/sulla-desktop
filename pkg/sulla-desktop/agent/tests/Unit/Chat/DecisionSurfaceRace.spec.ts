@@ -10,14 +10,15 @@ import { defineComponent, h, provide, ref } from 'vue';
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 
-// The chat inline card and the Decide page are two independent renderer surfaces; both reach the
+// The chat inline card and the Decide page's answer panel (DecideAnswerPanel + DecideAnswerPanelController,
+// wired exactly as DecidePage wires them) are two independent renderer surfaces; both reach the
 // real main-process DecisionService through decisions:resolve. Only the database and the Electron
 // bridge are replaced: persistence by an in-memory repository with the same conditional-update
 // semantics as HumanDecisionRepository.settle (UPDATE … WHERE status IN ('pending','deferred')).
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: vi.fn(async() => []) } }));
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: vi.fn() }) }));
 vi.mock('@pkg/pages/chat/components/transcript/TurnSulla.vue', () => ({ default: {} }));
-const nav = vi.hoisted(() => ({ push: vi.fn(async() => undefined), restored: [] as string[] }));
+const nav = vi.hoisted(() => ({ push: vi.fn(async() => undefined), openChat: vi.fn(async() => ({ ok: true as const })), restored: [] as string[] }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: nav.push }) }));
 vi.mock('@pkg/pages/chat/services/historyRestore', () => ({ restoreChatFromHistory: (entry: { id: string }) => { nav.restored.push(entry.id); return { id: `tab-${ entry.id }` } } }));
 
@@ -44,15 +45,18 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 }));
 
 import { DecisionService } from '@pkg/agent/services/DecisionService';
-import DecidePage from '@pkg/pages/DecidePage.vue';
 import MessageRouter from '@pkg/pages/chat/components/transcript/MessageRouter.vue';
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import ToolQuestion from '@pkg/pages/chat/components/tool/ToolQuestion.vue';
 import { ChatDecisions } from '@pkg/pages/chat/composables/useChatDecisions';
+import DecideAnswerPanel from '@pkg/pages/chat/decisions/DecideAnswerPanel.vue';
+import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
+import { DecisionConversationOpener } from '@pkg/pages/chat/decisions/DecisionConversationOpener';
 import type { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import type { ToolApprovalMessage, ToolQuestionMessage } from '@pkg/pages/chat/models/Message';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 /** In-memory human_decisions table. `settle` is a single conditional write, like the SQL it replaces. */
 class InMemoryDecisionTable {
@@ -141,19 +145,30 @@ function mountInlineCard(message: ToolQuestionMessage | ToolApprovalMessage) {
   return { wrapper, controller };
 }
 
-function mountDecidePage() {
-  const wrapper = mount(DecidePage);
+/**
+ * The Decide surface: the answer panel for the record as Decide lists it (read over the bridge), with its
+ * controller wired to ipcRenderer and a list refresh, the same way DecidePage constructs it.
+ */
+async function mountDecidePanel(id: string) {
+  const listed = (await ipcRenderer.invoke('decisions:list') as DecisionRecord[]).find(row => row.id === id)!;
+  const record = ref(listed);
+  const panel = new DecideAnswerPanelController(
+    { invoke: (channel, response) => ipcRenderer.invoke(channel, response) },
+    async() => { record.value = (await ipcRenderer.invoke('decisions:list') as DecisionRecord[]).find(row => row.id === id) ?? record.value },
+  );
+  const opener = new DecisionConversationOpener({ open: nav.openChat });
+  panel.open(listed);
+  const wrapper = mount(defineComponent({ setup: () => () => h(DecideAnswerPanel, { record: record.value, panel, opener }) }));
   mounted.push(wrapper);
   return wrapper;
 }
 
-const decideCard = (page: ReturnType<typeof mount>, title: string) => page.findAll('article.decision').find(card => card.text().includes(title))!;
-
-describe('one answer when the inline card and the Decide page submit the same decision', () => {
+describe('one answer when the inline card and the Decide answer panel submit the same decision', () => {
   let desk: DecisionDesk;
   beforeEach(() => {
     bridge.handlers.clear();
     nav.push.mockClear();
+    nav.openChat.mockClear();
     nav.restored.length = 0;
     desk = new DecisionDesk();
   });
@@ -167,18 +182,17 @@ describe('one answer when the inline card and the Decide page submit the same de
     void result.then(delivered);
 
     const inline = mountInlineCard({ id: asMessageId('original-question'), kind: 'tool_question', createdAt: record.createdAt, status: 'pending', questions, questionId: record.id });
-    const decide = mountDecidePage();
+    const decide = await mountDecidePanel(record.id);
     await flushPromises();
 
     const card = inline.wrapper.getComponent(ToolQuestion);
     await card.get('[role=radio]').trigger('click');
-    const onDecide = decideCard(decide, 'Where should it deploy?');
-    // Decide's own-answer field: its option radios hand Electron a reactive proxy (reported separately).
-    await onDecide.get('input[aria-label="Your own answer"]').setValue('Production');
+    const production = decide.findAll('label.option').find(option => option.text().includes('Production'))!;
+    await production.get('input[type=radio]').trigger('change');
 
     const release = desk.table.hold();
     await card.get('button.qc-submit').trigger('click');
-    await onDecide.findAll('button').find(button => button.text() === 'Send answer')!.trigger('click');
+    await decide.findAll('button').find(button => button.text() === 'Send answer')!.trigger('click');
     release();
     await flushPromises();
 
@@ -191,6 +205,7 @@ describe('one answer when the inline card and the Decide page submit the same de
     expect(card.props('msg')).toMatchObject({ status: 'answered', answers: [{ question: 'Where should it deploy?', selected: ['Staging'] }] });
     expect(decide.get('[role=alert]').text()).not.toBe('');
     expect(nav.push).not.toHaveBeenCalled();
+    expect(nav.openChat).not.toHaveBeenCalled();
     expect(inline.controller.answerQuestion).not.toHaveBeenCalled();
     expect(inline.controller.send).not.toHaveBeenCalled();
   });
@@ -199,12 +214,12 @@ describe('one answer when the inline card and the Decide page submit the same de
     // risk: irreversible side effects — an approval executes the waiting operation exactly once, with one outcome.
     const { record, result } = await desk.service.request({ kind: 'approval', conversationId: owner, channel: 'sulla-desktop', title: 'Publish the preview?', toolName: 'publish_preview' } as any);
     const inline = mountInlineCard({ id: asMessageId('original-approval'), kind: 'tool_approval', createdAt: record.createdAt, approvalId: record.id, reason: 'User permission required', command: 'preview --publish', decision: 'pending' });
-    const decide = mountDecidePage();
+    const decide = await mountDecidePanel(record.id);
     await flushPromises();
 
     const release = desk.table.hold();
     await inline.wrapper.getComponent(ToolApproval).get('button.approve').trigger('click');
-    await decideCard(decide, 'Publish the preview?').findAll('button').find(button => button.text() === 'Deny')!.trigger('click');
+    await decide.findAll('button').find(button => button.text() === 'Deny')!.trigger('click');
     release();
     await flushPromises();
 
@@ -214,6 +229,8 @@ describe('one answer when the inline card and the Decide page submit the same de
     await expect(result).resolves.toMatchObject({ status: 'approved' });
     expect(desk.changes.filter(change => change.id === record.id && ['approved', 'denied'].includes(change.status))).toEqual([expect.objectContaining({ status: 'approved' })]);
     expect(inline.wrapper.getComponent(ToolApproval).props('msg').decision).toBe('approved');
+    expect(decide.get('[role=alert]').text()).not.toBe('');
     expect(nav.push).not.toHaveBeenCalled();
+    expect(nav.openChat).not.toHaveBeenCalled();
   });
 });
