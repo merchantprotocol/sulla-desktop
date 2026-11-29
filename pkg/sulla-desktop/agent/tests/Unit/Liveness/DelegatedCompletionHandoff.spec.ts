@@ -8,7 +8,7 @@ vi.mock('../../../../utils/logging', () => ({ default: { perf: { log: () => unde
 
 vi.mock('../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: {} }));
 vi.mock('../../../tools/agents/jobDelivery', () => ({ deliverJobCompletion: vi.fn(), returnedJobResult: vi.fn() }));
-vi.mock('../../../tools/agents/jobRegistry', () => ({ completeJob: vi.fn(), getJob: vi.fn(), parkJobTask: vi.fn(), recordTaskCompletion: vi.fn(), resumeParkedJob: vi.fn() }));
+vi.mock('../../../tools/agents/jobRegistry', () => ({ completeJob: vi.fn(), getJob: vi.fn(), parkJobTask: vi.fn(), recordTaskCompletion: vi.fn(), recordTaskCompletionOnce: vi.fn(), resumeParkedJob: vi.fn() }));
 vi.mock('../../../services/ReturnedTaskSettlement', () => ({ ReturnedTaskSettlement: class { settle = vi.fn() } }));
 
 import { AgentCompletionInboxService, type PendingCompletion } from '../../../app/Services/AgentCompletionInboxService';

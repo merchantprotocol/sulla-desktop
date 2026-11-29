@@ -261,7 +261,10 @@ const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.sta
     return Promise.resolve(alive);
   },
   lastCheckin: (jobId, taskIndex) => agentJobProvider.messaging.latestCheckinAt(jobId, taskIndex),
-}, agentJobProvider.activity);
+}, agentJobProvider.activity, Date.now, {}, undefined, undefined, {
+  // Loaded on first use so the lifecycle singletons stay out of this module's load order.
+  settle: async(jobId, taskIndex) => (await import('@pkg/agent/services/AgentJobLifecycleService')).returnedTaskSettlement.settle(jobId, taskIndex),
+});
 const agentStatePublisher = new AgentStatePublisher(agentJobProvider.states, agentStateProjector);
 const strandedManagerLifecycle = new StrandedManagerLifecycle(agentJobProvider.stranded, app);
 

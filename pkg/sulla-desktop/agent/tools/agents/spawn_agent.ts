@@ -26,7 +26,7 @@ import {
   getTaskAbortSignal,
   markCompletionDelivered,
   markTaskCompletionDelivered,
-  recordTaskCompletion,
+  recordTaskCompletionOnce,
   stoppedTaskResult,
   MAX_SUBAGENT_DEPTH,
   resolveAgentDepth,
@@ -37,6 +37,7 @@ import { agentWaitProvider } from '../../services/AgentWaitServices';
 import { AgentWaitRequest } from '../../services/AgentWaitRequest';
 import { DelegatedTurnSettlementPolicy, MissingContractAfterReminderError } from '../../services/DelegatedTurnSettlementPolicy';
 import { DelegatedFreshTurnRunner } from '../../services/DelegatedFreshTurnRunner';
+import { RunnerTaskSettlement } from '../../services/RunnerTaskSettlement';
 import { threadSlug } from './threadSlug';
 import { DEFAULT_AGENT_RUN_LOCATION } from '../../database/models/AgentDefinitionModel';
 import {
@@ -175,6 +176,11 @@ export class SpawnAgentWorker extends BaseTool {
   constructor(
     private readonly turnPreparer = new DelegatedTurnPreparer(),
     private readonly tabVisibility = new TabVisibilityResolver(new JobLineageRootChatThreadFinder(findTaskByThread)),
+    private readonly runnerSettlement = new RunnerTaskSettlement({
+      recordTaskCompletionOnce: (jobId, taskIndex, result) => recordTaskCompletionOnce(jobId, taskIndex, result),
+      getJob:                   jobId => getJob(jobId),
+      deliver:                  (job, results, taskIndex, failureReason) => deliverJobCompletion(job, results, taskIndex, failureReason),
+    }),
   ) {
     super();
   }
@@ -1176,11 +1182,9 @@ export class SpawnAgentWorker extends BaseTool {
         };
       }
 
-      if (activityJobId) {
-        await recordTaskCompletion(activityJobId, index, result);
-        const failureReason = result.status === 'error' ? result.output : undefined;
-        const settledJob = await getJob(activityJobId);
-        if (settledJob) await deliverJobCompletion(settledJob, [result], index, failureReason);
+      // A settler may already have recorded and delivered this task; only the CAS winner delivers.
+      if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
+        console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
       }
       // Completion anywhere can release a slot for this FIFO queue.
       await budgetWorkerAdmission.slotMayHaveFreed();

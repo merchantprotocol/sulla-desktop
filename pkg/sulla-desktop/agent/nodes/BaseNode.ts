@@ -1926,7 +1926,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Provider-run tool starts are discrete actions as well as liveness. This
     // recorder deduplicates provider ids before the transcript bridge emits them.
     const providerToolActionRecorder = new ProviderToolActionRecorder(state.metadata, RunActivity);
-    const toolActivity = new TurnToolActivity(state.metadata, undefined, undefined, providerToolActionRecorder);
+    const toolActivity = new TurnToolActivity(state.metadata, undefined, undefined, undefined, undefined, providerToolActionRecorder);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
     const onLiveness = (event?: { type?: string; spanId?: string }): void => {
       if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);

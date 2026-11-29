@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 
 import { RunActivity } from './RunActivity';
 import { runTools, type RunToolTracker } from './RunToolTracker';
+import { StateToolsInFlight } from './StateToolsInFlight';
 
 type ActivityToucher = Pick<typeof RunActivity, 'touch'>;
 type ProviderToolActionSink = Pick<typeof RunActivity, 'recordActionForMetadata'>;
@@ -64,6 +65,10 @@ export class TurnToolActivity {
     private readonly metadata: any,
     private readonly tools: Pick<RunToolTracker, 'started' | 'finished'> = runTools,
     private readonly activity: ActivityToucher = RunActivity,
+    /** This state's own in-flight calls, which a sub-agent watchdog reads (shared run keys cannot tell states apart). */
+    private readonly ledger: StateToolsInFlight | undefined = metadata && typeof metadata === 'object' ? StateToolsInFlight.of(metadata) : undefined,
+    private readonly clock: () => number = Date.now,
+    /** Counts each provider tool start once on the activity meters; liveness never depends on it. */
     private readonly actionRecorder?: ProviderToolActionRecorder,
   ) {}
 
@@ -73,6 +78,7 @@ export class TurnToolActivity {
     this.open.add(callId);
     this.actionRecorder?.started(callId, name);
     this.tools.started(this.metadata, this.scoped(callId), name || 'a tool');
+    this.ledger?.started(this.scoped(callId), name || 'a tool', this.clock());
   }
 
   finished(callId: string | undefined): void {
@@ -80,6 +86,7 @@ export class TurnToolActivity {
     if (!callId || !this.open.delete(callId)) return;
     this.actionRecorder?.finished(callId);
     this.tools.finished(this.metadata, this.scoped(callId));
+    this.ledger?.finished(this.scoped(callId));
   }
 
   /** The turn ended: nothing it started is still running. */
@@ -87,6 +94,7 @@ export class TurnToolActivity {
     for (const callId of this.open) {
       this.actionRecorder?.finished(callId);
       this.tools.finished(this.metadata, this.scoped(callId));
+      this.ledger?.finished(this.scoped(callId));
     }
     this.open.clear();
   }

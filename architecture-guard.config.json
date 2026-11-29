@@ -14,9 +14,16 @@
     "services/sulla-vault/src/browserEnvelope/syncRunner.ts": {
       "reason": "Today's v3 Cloud vault sync runner (SR). It stays in service until Replica replaces it (M3 desktop vault OOP); bug fixes only. New sync code goes in browserEnvelope/sync/ or the Replica, not here.",
       "until": "Replica replaces CloudVaultSyncRunner (epic/vault-oop); then delete the file and this entry together.",
-      "maxLines": 517,
+      "maxLines": 541,
       "exports": ["CloudSyncAuthority", "CloudSyncError", "CloudVaultSyncRunner", "SyncOp", "UnlockedUserKey"],
-      "exceptions": []
+      "exceptions": [
+        {
+          "date": "2026-11-29",
+          "reason": "Re-baseline to main as it stands: #2570, #2574 and #2585 (instant password sync, waitForRemoteChange) grew the file from 517 to 541 lines without an exception while main's architecture-guard was red. Ratchet only; moving waitForRemoteChange into browserEnvelope/sync/ is tracked under Architecture debt (frozen 2026-11-29) in TASKS.md.",
+          "approvedBy": "Product Owner via L1 Coding Manager (wave 1 architecture-guard ratchet decision)",
+          "pr": "#3090"
+        }
+      ]
     }
   }
 }
