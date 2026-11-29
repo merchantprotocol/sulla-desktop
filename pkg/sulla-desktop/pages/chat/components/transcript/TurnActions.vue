@@ -127,8 +127,8 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
   opacity: 0; visibility: hidden;
   transition: opacity .15s cubic-bezier(.22, 1, .36, 1) .35s, visibility 0s linear .5s;
 }
-.chat-turn:hover > .tact,
-.chat-turn:focus-within > .tact,
+:global(.chat-turn:hover > .tact),
+:global(.chat-turn:focus-within > .tact),
 .tact:hover, .tact:focus-within, .tact.tact-latest {
   /* inherit, not visible: a chat tab in the background is visibility:hidden, and
      "visible" here would paint these buttons over whatever page is in front. */
@@ -136,14 +136,19 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
   transition-delay: 0s, 0s;
 }
 
-/* Every reply reserves its own row. Keep older buttons in the tab order:
-   visibility:hidden would prevent keyboard focus from revealing them. */
+/* Older reply controls live in the turn's net-zero bottom inset. Keeping the
+   row absolutely positioned lets hover and keyboard focus reveal it without
+   changing the transcript's measured height. */
 .tact-sulla {
-  flex-wrap: wrap; justify-content: flex-start; min-height: 30px; margin: 6px 0 0 -8px;
+  flex-wrap: wrap; justify-content: flex-start; margin: 6px 0 0 -8px;
   visibility: inherit; transition-property: opacity;
 }
+.tact-sulla:not(.tact-latest) {
+  position: absolute; inset-inline-start: -8px; bottom: 0; z-index: 2;
+  max-width: 100%; min-height: 30px; height: 30px; margin: 0; overflow: visible;
+}
 .tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
-.chat-turn:hover > .tact-sulla:not(.tact-latest) { pointer-events: auto; }
+:global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }
 /* Under a user bubble: just below it, with an invisible bridge so the pointer can cross the gap. */
 .tact-you { position: absolute; top: 100%; right: 0; padding-top: 4px; }
 .tact-you::before { content: ""; position: absolute; left: 0; right: 0; top: -6px; height: 10px; }

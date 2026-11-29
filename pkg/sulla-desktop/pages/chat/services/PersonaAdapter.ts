@@ -899,7 +899,7 @@ export class PersonaAdapter {
     const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
   }
 
   private syncRunState(running: boolean): void {
@@ -1294,6 +1294,7 @@ export class PersonaAdapter {
           text:  raw,
           decisionFollowUpId: b.decisionFollowUpId,
           agentReporting: b.agentReporting,
+          ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
           ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
           ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
           fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
