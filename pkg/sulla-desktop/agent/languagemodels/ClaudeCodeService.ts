@@ -1250,9 +1250,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             liveness.toolFinished(event.toolUseId);
             callbacks.onToolEvent?.(event);
           },
-        }, Date.now, (name, ms, resultChars) => {
-          perf.log(`[ToolTiming] tool=${ name } ms=${ ms } resultChars=${ resultChars } convId=${ convId }`);
-        });
+        }, Date.now);
         let firstTokenAt = 0;
         const runStartedAt = Date.now();
         let spawnedAt = 0;
@@ -1669,6 +1667,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
               stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
+              const spanId = String(ev.index ?? 'claude-thinking');
+              try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_start', spanId }) } catch { /* timing observer */ }
               return;
             }
 
@@ -1676,6 +1676,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // last thought isn't stranded below the boundary/throttle gates.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'thinking') {
               flushThinking(true);
+              const spanId = String(ev.index ?? 'claude-thinking');
+              try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_end', spanId }) } catch { /* timing observer */ }
               return;
             }
           }

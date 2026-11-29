@@ -8,6 +8,13 @@ import { computed, reactive } from 'vue';
 
 import type { PersonaEmotion, PersonaStatus, PersonaTemplateId } from '@pkg/agent';
 import { AgentPersonaService } from '@pkg/agent';
+import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+
+/** The only remote A2A metadata the chat transcript is allowed to consume. */
+export interface RemoteA2aMessageMetadata {
+  remoteA2a?: A2aInboundEnvelope;
+  remoteA2aStop?: RemoteA2aStopMetadata;
+}
 
 export interface ChatMessage {
   id:        string;
@@ -15,6 +22,7 @@ export interface ChatMessage {
   threadId?: string;
   role:      'user' | 'assistant' | 'error' | 'system';
   content:   string;
+  metadata?: RemoteA2aMessageMetadata;
   readinessCleared?: boolean;
   terminalRunError?: boolean;
   decisionFollowUpId?: string;

@@ -12,6 +12,7 @@
 //   3. Done. TypeScript will force you to handle it everywhere that matters.
 
 import type { AgentResultCardData } from '@pkg/shared/agentResults/AgentResultCard';
+import type { RemoteA2aMessageMetadata } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 
 import type { ArtifactId, AttachmentId, MessageId } from '../types/chat';
 
@@ -46,6 +47,8 @@ export interface MessageBase {
   /** For pinning/bookmarking */
   agentReporting?: 'brief' | 'standard';
   pinned?:            boolean;
+  /** Backend provenance for inbound remote A2A cards; remote text stays in metadata. */
+  metadata?:          RemoteA2aMessageMetadata;
   /** The agent and model that were running when this block arrived (work blocks only). */
   by?:                { agent?: string; model?: string; modelStatus?: import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue };
 }

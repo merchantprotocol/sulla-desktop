@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
+
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
@@ -44,6 +46,22 @@ describe('PendingDecisionRepository', () => {
 
     await expect(repository.listTranscriptDecisions('root-thread', ['child-approval'])).resolves.toEqual([record]);
     expect(query).toHaveBeenCalledWith(expect.stringContaining("COALESCE(record->'relatedConversationIds'"), ['root-thread', ['child-approval']]);
+  });
+
+  it('loads bounded past descendant decisions by exact root ancestry without changing Files history', async() => {
+    // risk: consent integrity — old descendant outcomes must return after reload without pulling unrelated chats or Files-publish history.
+    const record = { id: 'old-child-decision', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'], kind: 'approval', status: 'approved' } as any;
+    const query = vi.fn(async() => [{ record }]);
+    const repository = new PendingDecisionRepository({ query });
+
+    await expect(repository.listDescendantTranscriptHistory('root-thread', 5_000)).resolves.toEqual([record]);
+    const [sql, params] = query.mock.calls[0];
+    expect(sql).toContain("record->>'conversationId'<>$1");
+    expect(sql).toContain("COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1");
+    expect(sql).toContain("NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NULL");
+    expect(sql).toContain('ORDER BY (record->>\'createdAt\')::bigint DESC,id DESC LIMIT $2');
+    expect(params?.[0]).toBe('root-thread');
+    expect(params?.[1]).toBe(1_000);
   });
 
   it('expires durable Files approvals and returns the changed decision for subscribers', async() => {
@@ -171,5 +189,52 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toEqual([expect.objectContaining({ id })]);
     await database.query("UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','\"queued\"') WHERE id=$1", [id]);
     await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toEqual([]);
+  });
+
+  it('returns only settled descendant history in stable order and preserves Files publish behavior', async() => {
+    // risk: data accuracy — root history must use exact ancestry, omit live actions and Files-publish records, and preserve settled outcomes.
+    const prefix = `descendant-history-${randomUUID()}`;
+    const now = Date.now();
+    const makeRecord = (suffix: string, input: Partial<DecisionRecord> & Pick<DecisionRecord, 'conversationId' | 'kind' | 'status' | 'createdAt'>): DecisionRecord => ({
+      id: `${prefix}-${suffix}`, channel: 'worker', title: suffix, expiresAt: now + 60_000,
+      relatedConversationIds: ['child-thread', 'root-history-thread'],
+      ...input,
+    } as DecisionRecord);
+    const records = [
+      makeRecord('latest-settled', { conversationId: 'child-thread', kind: 'approval', status: 'approved', attention: 'answered', createdAt: 30 }),
+      makeRecord('dismissed-question', { conversationId: 'child-thread', kind: 'question', status: 'pending', attention: 'dismissed', createdAt: 25,
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('task-true-question', { conversationId: 'child-thread', kind: 'question', status: 'answered', attention: 'answered', createdAt: 22,
+        questions: [{ question: 'Finish sign-in?', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }],
+        answers: [{ question: 'Finish sign-in?', selected: ['Done'] }] }),
+      makeRecord('expired-approval', { conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active', createdAt: 20, expiresAt: now - 1 }),
+      makeRecord('answered-question', { conversationId: 'child-thread', kind: 'question', status: 'answered', attention: 'answered', createdAt: 15,
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('active-approval', { conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active', createdAt: 100 }),
+      makeRecord('active-question', { conversationId: 'child-thread', kind: 'question', status: 'pending', attention: 'active', createdAt: 90,
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('root-owned', { conversationId: 'root-history-thread', kind: 'approval', status: 'approved', createdAt: 40 }),
+      makeRecord('unrelated', { conversationId: 'other-child', relatedConversationIds: ['other-child', 'other-root'], kind: 'approval', status: 'approved', createdAt: 80 }),
+      makeRecord('files-publish', { conversationId: 'child-thread', kind: 'approval', status: 'approved', createdAt: 70,
+        payload: { filesPublishRequestId: 'files-request' } }),
+    ];
+    const ids = records.map(record => record.id);
+
+    try {
+      for (const record of records) {
+        await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+          [record.id, prefix, record.status, JSON.stringify(record)]);
+      }
+
+      const history = await repository.listDescendantTranscriptHistory('root-history-thread');
+      expect(history.map(record => record.id)).toEqual([
+        `${prefix}-latest-settled`, `${prefix}-dismissed-question`, `${prefix}-task-true-question`, `${prefix}-expired-approval`, `${prefix}-answered-question`,
+      ]);
+      expect(history.find(record => record.id === `${prefix}-task-true-question`)?.questions?.[0].task).toBe(true);
+      const unrelatedRoot = await repository.listDescendantTranscriptHistory('other-root');
+      expect(unrelatedRoot.map(record => record.id)).not.toContain(`${prefix}-task-true-question`);
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
+    }
   });
 });

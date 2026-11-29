@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import type { BaseThreadState } from '../../nodes/Graph';
 import type { ThreadStateLogger } from './ThreadStateRepository';
 
 export const THREAD_STATE_TTL_SECONDS = 3600;
