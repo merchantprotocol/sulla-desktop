@@ -10,7 +10,7 @@ import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository
 import { HumanDecisionRepository } from '../../../app/Repositories/HumanDecisionRepository';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { DecisionService } from '../../../services/DecisionService';
-import { DecisionHolderNotifier } from '../../../services/DecisionHolderNotifier';
+import { DecisionHolderNotifier, type DecisionHolderDelivery } from '../../../services/DecisionHolderNotifier';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { BlockerDecisionPublisher } from '../../../services/BlockerDecisionPublisher';
 import { TestDatabase } from '../../Support/TestDatabase';
@@ -70,16 +70,17 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const decisionRecords = new HumanDecisionRepository(queryClient as any);
     const holderDeliveries: Array<{ jobId?: string; taskIndex?: number; message: string }> = [];
     const parkQuestionAsker = vi.fn(async() => false);
-    const holder = new DecisionHolderNotifier({
+    const holderDelivery: DecisionHolderDelivery = {
       sendJob: async(input) => {
         holderDeliveries.push({ jobId: input.jobId, taskIndex: input.taskIndex, message: input.message });
         return { successBoolean: true, responseString: JSON.stringify({ queuedForNextBoundary: 1 }) };
       },
-      enqueueChat: async(_channel, _thread, entry) => { holderDeliveries.push({ message: entry.notice }); return true; },
+      enqueueChat: (_channel, _thread, entry) => { holderDeliveries.push({ message: entry.notice }); return true; },
       canUseTool: async() => true,
       humanIsActive: async() => false,
       canSteer: async() => true,
-    } as any);
+    };
+    const holder = new DecisionHolderNotifier(holderDelivery);
     const answerer = new LateDecisionAnswerHandler(pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true }, {
       send: async(jobId, taskIndex, message) => {
         const target = (await messages.targetsForJob(jobId, taskIndex))[0];
@@ -228,13 +229,14 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const queryClient = { query: async(sql: string, params?: unknown[]) => database.query(sql, params) };
     const pending = new PendingDecisionRepository(queryClient as any);
     const delivered: Array<{ jobId: string; taskIndex: number; message: string }> = [];
-    const holder = new DecisionHolderNotifier({
+    const holderDelivery: DecisionHolderDelivery = {
       sendJob: async(input) => { delivered.push(input); return { successBoolean: true, responseString: '{"queuedForNextBoundary":1}' }; },
-      enqueueChat: async() => true,
+      enqueueChat: () => true,
       canUseTool: async() => true,
       humanIsActive: async() => false,
       canSteer: async() => true,
-    } as any);
+    };
+    const holder = new DecisionHolderNotifier(holderDelivery);
     const decisions = new DecisionService(undefined, { pendingDecisions: pending as any,
       decisions: new HumanDecisionRepository(queryClient as any) as any, holderNotifier: holder as any,
       askerWaiter: { park: async() => undefined, parkQuestionAsker: async() => false } as any });
