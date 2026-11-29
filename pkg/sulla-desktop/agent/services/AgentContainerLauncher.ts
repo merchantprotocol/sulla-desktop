@@ -60,6 +60,8 @@ import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGu
 import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { onSteer, steerText } from '../utils/steerChannel';
 import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
+import { ChannelTagExtractor } from '../controllers/ChannelTagExtractor';
+import type { StreamContext } from '../controllers/Extractor';
 import { resolveMemorySeedDir } from '../utils/sullaPaths';
 
 import { ensureOnDemandService, setOnDemandServiceDemand } from '@pkg/backend/onDemandServices';
@@ -91,6 +93,40 @@ const IDLE_MS = 30 * 60_000;
 const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
+
+/** The routing half of ChannelTagExtractor that a container stream needs. */
+export type AgentContainerChannelRouter = Pick<ChannelTagExtractor, 'processChunk' | 'flushStream'>;
+
+/**
+ * Channel handling for the direct Claude/Codex container stream. Completed
+ * `<channel:…>` blocks are routed through the same ChannelTagExtractor the
+ * in-process path uses, and replaced by its durable A2A marker: Standard and
+ * Brief hide it, Detailed shows the agent-message row. One router per run
+ * keeps delivery exactly-once across segments and the terminal flush.
+ */
+export class AgentContainerChannelTagStream {
+  private visibleText = '';
+
+  constructor(
+    private readonly context: StreamContext,
+    private readonly router: AgentContainerChannelRouter = new ChannelTagExtractor(),
+  ) {}
+
+  append(text: string): void {
+    this.visibleText += this.router.processChunk(text, this.context);
+  }
+
+  currentText(): string { return this.visibleText; }
+
+  /** What the live bubble shows: protocol wrappers stripped, A2A markers kept. */
+  visibleContent(): string { return stripProtocolTagsStreaming(this.visibleText); }
+
+  /** Close one visible bubble without releasing a candidate split over segments. */
+  closeSegment(): void { this.visibleText = ''; }
+
+  /** Flush only at the provider's terminal boundary; unfinished syntax stays literal. */
+  finish(): void { this.visibleText += this.router.flushStream(); }
+}
 /**
  * On a small guest the 4g limit is larger than the guest itself, so the guest
  * kernel's OOM killer is what bounds an agent. Make it pick the agent (whose
@@ -1961,7 +1997,11 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       });
       let output = '';
       let providerBuffer = '';
-      let streamText = '';
+      const containerChannelStream = new AgentContainerChannelTagStream({
+        state: run.state,
+        threadId: String(run.state.metadata.threadId || ''),
+        channel: String(run.state.metadata.wsChannel || 'sulla-desktop'),
+      }, new ChannelTagExtractor());
       let replyStreamId = crypto.randomUUID();
       let lastStreamFlush = 0;
       let settled = false;
@@ -2024,6 +2064,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           reject(new AggregateError(error ? [error, cleanupError] : [cleanupError], 'Agent container cleanup remains pending'));
           return;
         }
+        containerChannelStream.finish();
         closeStreamingSegment();
         replyDisposition.finish(!error);
         emitProvider('', 'thinking_complete').catch(() => {});
@@ -2076,13 +2117,13 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         const now = Date.now();
         if (!force && now - lastStreamFlush < 50) return;
         lastStreamFlush = now;
-        const content = stripProtocolTagsStreaming(streamText);
+        const content = containerChannelStream.visibleContent();
         if (content.trim()) emitProvider(content, 'streaming').catch(() => {});
       };
       const closeStreamingSegment = () => {
         flushStream(true);
-        if (streamText.trim()) replyDisposition.closeStreamingSegment(replyStreamId);
-        streamText = '';
+        if (containerChannelStream.currentText().trim()) replyDisposition.closeStreamingSegment(replyStreamId);
+        containerChannelStream.closeSegment();
         replyStreamId = crypto.randomUUID();
       };
       const activity = (message: string) => {
@@ -2109,7 +2150,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
             else runTools.finished(run.state.metadata, item.id);
           }
           if (kind === 'agent_message' && event.type === 'item.completed' && typeof item.text === 'string') {
-            streamText += `${ streamText.trim() ? '\n\n' : '' }${ item.text }`;
+            containerChannelStream.append(`${ containerChannelStream.currentText().trim() ? '\n\n' : '' }${ item.text }`);
             closeStreamingSegment();
           } else if (event.type === 'item.started') {
             if (kind === 'command_execution') activity(typeof item.command === 'string' ? `$ ${ item.command.slice(0, 120) }` : 'Running a shell command');
@@ -2122,7 +2163,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         }
         const nested = event.event;
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'text_delta' && typeof nested.delta.text === 'string') {
-          streamText += nested.delta.text;
+          containerChannelStream.append(nested.delta.text);
           flushStream();
         }
         if (nested?.type === 'content_block_delta' && nested.delta?.type === 'thinking_delta' && typeof nested.delta.thinking === 'string') {

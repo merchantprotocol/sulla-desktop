@@ -1994,6 +1994,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       throw error;
     } finally {
       await providerTools.interrupted(); toolActivity.close();
+      // ChannelTagStreamFilter withholds an open candidate until the matching
+      // close tag arrives. If the provider ended (or failed) with malformed,
+      // unclosed syntax, release it literally before closing the UI bubble.
+      const unclassifiedTail = controller.flushStream();
+      if (unclassifiedTail) {
+        displayBuffer += unclassifiedTail;
+        if (!contentBuffer.trim()) contentBuffer = unclassifiedTail;
+      }
       // Close partial output on failure too, before recovery starts another stream.
       // End-of-turn flush. `onActivity` only fires segment boundaries while
       // the model is still producing activity; a stream that ends naturally
@@ -2202,7 +2210,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     }
 
     // Defence-in-depth: strip agent protocol XML before any user-visible output
-    content = role === 'assistant' && (kind === 'text' || !kind) ? stripProtocolTagsForUi(content) : stripProtocolTags(content);
+    content = role === 'assistant' && (kind === 'text' || kind === 'streaming' || !kind)
+      ? stripProtocolTagsForUi(content)
+      : stripProtocolTags(content);
     // Segment-boundary sentinels (streaming_complete, thinking_complete)
     // and structured-payload kinds (citation) carry meaning in `kind`/
     // `extras` with intentionally empty content. Don't drop them here —

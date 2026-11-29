@@ -11,100 +11,228 @@ import type { Extractor, StreamContext } from './Extractor';
 import type { NormalizedResponse } from '../languagemodels/BaseLanguageModel';
 
 const OPEN = '<channel:';
-const BLOCK = /<channel:([\w.-]+(?:#[\w.-]+)?)([^>]*)>([\s\S]*?)<\/channel:[\w.-]+(?:#[\w.-]+)?>/i;
-const MAX_HOLDBACK = 200;
+const OPENING = /^<channel:([\w.-]+(?:#[\w.-]+)?)([^>]*)>/i;
+const MAX_PARTIAL_OPENING = 200;
+const MAX_HELD_BLOCK = 64 * 1024;
+export const CHANNEL_TAG_OVERSIZED_MESSAGE = '[Channel message was not delivered because it exceeded the 64 KiB limit.]';
 export const A2A_CARD_MARKER = '⟦SULLA_A2A:';
 
 interface ChannelCard { id: string; to: string; targetId?: string; body: string; status: 'sent'; }
 
-function marker(card: ChannelCard): string {
-  return `${ A2A_CARD_MARKER }${ Buffer.from(JSON.stringify(card)).toString('base64url') }⟧`;
-}
 
-/** Incremental, code-aware channel-tag parser. Only incomplete trailing openers are buffered. */
-export class ChannelTagExtractor implements Extractor {
-  readonly name = 'channel';
+/**
+ * Buffers a possible agent-to-agent block until it can be classified. In
+ * particular, seeing `>` in `<channel:target>` is not enough to publish it:
+ * the body remains private until the matching closing tag arrives. An
+ * incomplete/malformed candidate is emitted literally when the stream ends;
+ * blocks over 64 KiB are malformed and fail open as plain text to bound RAM.
+ */
+export class ChannelTagStreamFilter {
   private pending = '';
+  private discardingOversizedBlock = false;
+  private discardedBlockTail = '';
   private fenced = false;
   private inlineTicks = 0;
-  private dispatchedBodies = new Map<string, string>();
+  private lastProcessedCharacter = '';
 
-  enrichPrompt(systemPrompt: string): string { return systemPrompt; }
+  constructor(
+    private readonly onBlock: (target: string, attributes: string, body: string, ctx: StreamContext) => string,
+    private readonly onOversizedBlock: () => string = () => CHANNEL_TAG_OVERSIZED_MESSAGE,
+  ) {}
 
   processChunk(chunk: string, ctx: StreamContext): string {
+    if (this.discardingOversizedBlock) {
+      const combined = this.discardedBlockTail + chunk;
+      const closing = this.findClosingTag(combined, 0);
+      if (!closing) {
+        // Keep a bounded suffix so a closer split over provider chunks is still recognized.
+        this.discardedBlockTail = combined.slice(-(MAX_HELD_BLOCK - 1));
+        return '';
+      }
+      this.discardingOversizedBlock = false;
+      this.discardedBlockTail = '';
+      chunk = combined.slice(closing.index + closing.length);
+    }
+
     this.pending += chunk;
     const { output, remainder } = this.consume(this.pending, ctx, false);
-    this.pending = remainder.slice(-MAX_HOLDBACK);
+    this.pending = remainder;
     return output;
   }
 
-  processComplete(reply: NormalizedResponse, ctx: StreamContext): string {
-    const input = reply.content;
-    this.pending = '';
-    this.fenced = false;
-    this.inlineTicks = 0;
-    const { output } = this.consume(input, ctx, true);
-    reply.content = output.trim();
-    return reply.content;
+  processComplete(text: string, ctx: StreamContext): string {
+    this.reset();
+    return this.consume(text, ctx, true).output;
+  }
+
+  /** Release an unfinished candidate as ordinary text at the end of a turn. */
+  flush(): string {
+    // Once a block crosses the cap its body is intentionally lost; never turn a
+    // later final flush into a path for publishing that private text.
+    const remainder = this.discardingOversizedBlock ? '' : this.pending;
+    this.reset();
+    return remainder;
   }
 
   reset(): void {
     this.pending = '';
+    this.discardingOversizedBlock = false;
+    this.discardedBlockTail = '';
     this.fenced = false;
     this.inlineTicks = 0;
-    this.dispatchedBodies.clear();
+    this.lastProcessedCharacter = '';
   }
 
-  private consume(input: string, ctx: StreamContext, final: boolean): { output: string; remainder: string } {
+  private consume(
+    input: string,
+    ctx: StreamContext,
+    final: boolean,
+  ): { output: string; remainder: string } {
     let output = '';
     let i = 0;
+    const append = (text: string): void => {
+      output += text;
+      if (text) this.lastProcessedCharacter = text.at(-1) ?? this.lastProcessedCharacter;
+    };
+
     while (i < input.length) {
       if (!this.inlineTicks && input.startsWith('```', i)) {
         this.fenced = !this.fenced;
-        output += '```'; i += 3; continue;
+        append('```'); i += 3; continue;
       }
       if (!this.fenced && input[i] === '`') {
         let ticks = 1;
         while (input[i + ticks] === '`') ticks++;
         this.inlineTicks = this.inlineTicks ? (this.inlineTicks === ticks ? 0 : this.inlineTicks) : ticks;
-        output += '`'.repeat(ticks); i += ticks; continue;
+        append('`'.repeat(ticks)); i += ticks; continue;
       }
       if (!this.fenced && !this.inlineTicks && input[i] === '<') {
         const tail = input.slice(i);
-        if (OPEN.startsWith(tail.toLowerCase()) && !final) return { output, remainder: tail };
+        if (OPEN.toLowerCase().startsWith(tail.toLowerCase()) && !final) return { output, remainder: tail };
+
         if (tail.toLowerCase().startsWith(OPEN)) {
-          const match = BLOCK.exec(tail);
-          if (match && match.index === 0) {
-            const quote = input[i - 1];
-            const isQuotedExample = (quote === '"' || quote === "'") && input[i + match[0].length] === quote;
-            if (isQuotedExample) {
-              output += match[0];
-              i += match[0].length;
-              continue;
-            }
-            const [rawTarget, targetId] = String(match[1]).trim().split('#', 2);
-            const target = rawTarget.toLowerCase();
-            const body = String(match[3]).trim();
-            const key = `${target}#${targetId || ''}::${body}`;
-            if (body) {
-              let cardMarker = this.dispatchedBodies.get(key);
-              if (!cardMarker) {
-                const messageId = crypto.randomUUID();
-                cardMarker = marker({ id: messageId, to: target, targetId, body, status: 'sent' });
-                this.dispatchedBodies.set(key, cardMarker);
-                this.dispatchChannel(ctx, target, body, String(match[2]), targetId, messageId);
-              }
-              output += cardMarker;
-            } else output += match[0];
-            i += match[0].length;
+          const opening = OPENING.exec(tail);
+          if (!opening) {
+            if (!final && !tail.includes('>') && tail.length <= MAX_PARTIAL_OPENING) return { output, remainder: tail };
+            append(input[i++]);
             continue;
           }
-          if (!final && !tail.includes('>') && tail.length <= MAX_HOLDBACK) return { output, remainder: tail };
+
+          const target = opening[1]!;
+          const attributes = opening[2] ?? '';
+          const closing = this.findClosingTag(tail, opening[0].length);
+          const closeAt = closing?.index ?? -1;
+          if (!closing) {
+            // A nested opener invalidates the outer candidate. Preserve its
+            // literal prefix, then allow the inner candidate to be classified.
+            const nestedAt = tail.toLowerCase().indexOf(OPEN, opening[0].length);
+            if (!final && nestedAt >= 0) {
+              append(tail.slice(0, nestedAt));
+              i += nestedAt;
+              continue;
+            }
+            if (!final && tail.length <= MAX_HELD_BLOCK) return { output, remainder: tail };
+            if (tail.length > MAX_HELD_BLOCK) {
+              // Oversized candidates are not safe to deliver or display. Tell
+              // the user without exposing the body, then discard through the
+              // eventual closer using bounded memory.
+              append(this.onOversizedBlock());
+              if (!final) {
+                this.discardingOversizedBlock = true;
+                this.discardedBlockTail = tail.slice(-(MAX_HELD_BLOCK - 1));
+              }
+              i = input.length;
+              continue;
+            }
+            // End-of-reply malformed tags are plain text, never routing syntax.
+            append(input[i++]);
+            continue;
+          }
+
+          const blockLength = closeAt + closing.length;
+          const raw = tail.slice(0, blockLength);
+          if (blockLength > MAX_HELD_BLOCK) {
+            // Oversized blocks are never routed or shown as raw protocol text.
+            append(this.onOversizedBlock());
+            i += blockLength;
+            continue;
+          }
+          const openingQuote = i > 0 ? input[i - 1] : this.lastProcessedCharacter;
+          const following = tail[blockLength];
+          if ((openingQuote === '"' || openingQuote === "'") && following === undefined && !final) {
+            // Wait one character to tell a quoted example from a real message.
+            return { output, remainder: tail };
+          }
+          if ((openingQuote === '"' || openingQuote === "'") && following === openingQuote) {
+            append(raw);
+            i += blockLength;
+            continue;
+          }
+
+          const body = tail.slice(opening[0].length, closeAt);
+          append(this.onBlock(target, attributes, body, ctx));
+          i += blockLength;
+          continue;
         }
       }
-      output += input[i++];
+      append(input[i++]);
     }
     return { output, remainder: '' };
+  }
+
+  private findClosingTag(text: string, from: number): { index: number; length: number } | undefined {
+    // Keep the historical closer grammar (its channel/id need not repeat the
+    // opener's selector); routing always uses the opener target above.
+    const closingPattern = /<\/channel:[\w.-]+(?:#[\w.-]+)?>/ig;
+    closingPattern.lastIndex = from;
+    const match = closingPattern.exec(text);
+    return match ? { index: match.index, length: match[0].length } : undefined;
+  }
+}
+
+/** Routes completed channel blocks while the filter keeps their live body private. */
+export class ChannelTagExtractor implements Extractor {
+  readonly name = 'channel';
+  private streamFilter: ChannelTagStreamFilter;
+  private dispatchedBodies = new Map<string, string>();
+
+  constructor() {
+    this.streamFilter = new ChannelTagStreamFilter((target, attrs, body, ctx) => this.extractBlock(target, attrs, body, ctx));
+  }
+
+  enrichPrompt(systemPrompt: string): string { return systemPrompt; }
+
+  processChunk(chunk: string, ctx: StreamContext): string {
+    return this.streamFilter.processChunk(chunk, ctx);
+  }
+
+  processComplete(reply: NormalizedResponse, ctx: StreamContext): string {
+    reply.content = this.streamFilter.processComplete(reply.content, ctx).trim();
+    return reply.content;
+  }
+
+  flushStream(): string { return this.streamFilter.flush(); }
+
+  reset(): void {
+    this.streamFilter.reset();
+    this.dispatchedBodies.clear();
+  }
+
+  private extractBlock(rawTarget: string, attrs: string, rawBody: string, ctx: StreamContext): string {
+    const [rawChannel, targetId] = String(rawTarget).trim().split('#', 2);
+    const target = rawChannel!.toLowerCase();
+    const body = rawBody.trim();
+    if (!body) return '';
+
+    const key = `${target}#${targetId || ''}::${body}`;
+    let cardMarker = this.dispatchedBodies.get(key);
+    if (!cardMarker) {
+      const messageId = crypto.randomUUID();
+      cardMarker = `${ A2A_CARD_MARKER }${ Buffer.from(JSON.stringify({ id: messageId, to: target, targetId, body, status: 'sent' } satisfies ChannelCard)).toString('base64url') }⟧`;
+      this.dispatchedBodies.set(key, cardMarker);
+      this.dispatchChannel(ctx, target, body, attrs, targetId, messageId);
+    }
+    return cardMarker;
   }
 
   private dispatchChannel(ctx: StreamContext, targetChannel: string, body: string, attrs: string, targetId?: string, messageId = crypto.randomUUID()): void {
@@ -123,7 +251,9 @@ export class ChannelTagExtractor implements Extractor {
         : '';
       const replyThreadId: string = parentThreadId || replyToThread;
       const ws = getWebSocketClientService();
-      void ws.send(targetChannel, { type: 'agent_inbox_message', data: { receiverChannel: targetChannel, targetThreadId: !targetId && parentThreadId ? parentThreadId : undefined, envelope: { from: senderId, kind: 'peer', body, senderChannel, senderThreadId: fromThreadId || undefined, senderJobId: senderJobId || undefined, senderLabel, targetId, replyToThreadId: !targetId && replyThreadId ? replyThreadId : undefined, ids: { messageId, threadId: fromThreadId || undefined, jobId: senderJobId || undefined } } } });
+      Promise.resolve(ws.send(targetChannel, { type: 'agent_inbox_message', data: { receiverChannel: targetChannel, targetThreadId: !targetId && parentThreadId ? parentThreadId : undefined, envelope: { from: senderId, kind: 'peer', body, senderChannel, senderThreadId: fromThreadId || undefined, senderJobId: senderJobId || undefined, senderLabel, targetId, replyToThreadId: !targetId && replyThreadId ? replyThreadId : undefined, ids: { messageId, threadId: fromThreadId || undefined, jobId: senderJobId || undefined } } } }))
+        .then(delivered => { if (delivered === false) console.warn(`[ChannelTagExtractor] message ${ messageId } to "${ targetChannel }" was not accepted by the message bus`); })
+        .catch(err => console.warn(`[ChannelTagExtractor] message ${ messageId } to "${ targetChannel }" failed to send:`, err));
       const action = /\b(?:interrupt|wake)\b/i.test(attrs) ? 'inbox (legacy modifier ignored)' : 'inbox';
       console.log(`[ChannelTagExtractor] routed → channel="${ targetChannel }" from="${ senderChannel }" action=${ action } fromThread=${ fromThreadId.slice(-8) } replyThread=${ replyThreadId.slice(-8) } chars=${ body.length }`);
     } catch (err) { console.warn('[ChannelTagExtractor] dispatch failed:', err); }
