@@ -443,7 +443,9 @@ export class ServiceLifecycleManager extends EventEmitter {
    * A service that failed but is retrying, or waits on the vault, may still
    * start before the timeout; only one whose failure is final rejects early.
    */
-  async waitUntilStarted(name: string, timeoutMs = 15_000): Promise<void> {
+  /** `signal` lets a caller stop waiting early; aborting removes its listeners and rejects. */
+  async waitUntilStarted(name: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error(`Wait for lifecycle service '${ name }' was aborted`);
     if (this._shuttingDown) throw new Error(`Lifecycle service '${ name }' is unavailable during shutdown`);
     if (this.started.has(name)) return;
     if (this.failedForGood(name)) throw new Error(`Lifecycle service '${ name }' failed to start`);
@@ -456,6 +458,7 @@ export class ServiceLifecycleManager extends EventEmitter {
         this.off('startup:complete', onStartupComplete);
         this.off('shutdown:begin', onShutdown);
         this.off('service:status', onServiceStatus);
+        signal?.removeEventListener('abort', onAbort);
         if (error) reject(error);
         else resolve();
       };
@@ -471,11 +474,13 @@ export class ServiceLifecycleManager extends EventEmitter {
         if (this.failedForGood(name)) finish(new Error(`Lifecycle service '${ name }' failed to start`));
       };
       const onShutdown = () => finish(new Error(`Lifecycle service '${ name }' became unavailable during shutdown`));
+      const onAbort = () => finish(new Error(`Wait for lifecycle service '${ name }' was aborted`));
 
       this.on('service:ready', onServiceReady);
       this.on('startup:complete', onStartupComplete);
       this.on('shutdown:begin', onShutdown);
       this.on('service:status', onServiceStatus);
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       // Close the gap between the checks above and listener registration.
       if (this.started.has(name)) finish();
