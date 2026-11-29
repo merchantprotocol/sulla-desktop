@@ -566,7 +566,7 @@ export class ConversationServersA2aListener {
     const permanent = (reason: string): never => {
       throw new PermanentConversationServersA2aMessageError(reason, localAgentId, localThreadId, threadRootId);
     };
-    if (!card || typeof card !== 'object') permanent('Cloud sender metadata was missing.');
+    if (!card || typeof card !== 'object') return permanent('Cloud sender metadata was missing.');
     const registrationId = this.requiredCloudText(card.registrationId, 'sender registration id', permanent);
     const deviceId = this.requiredCloudText(card.deviceId, 'sender device id', permanent);
     const displayName = this.nullableDisplayName(card.displayName, 'Unknown agent', permanent);
