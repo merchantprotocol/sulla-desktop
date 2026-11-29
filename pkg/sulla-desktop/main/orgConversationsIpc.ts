@@ -8,6 +8,7 @@ import { ConversationServersCloudClient, type CreateConversationServerInput } fr
 import { ConversationChannelInteractionsCloudClient } from './ConversationChannelInteractionsCloudClient';
 import { ConversationChannelAdminCloudClient } from './ConversationChannelAdminCloudClient';
 import type { ConversationChannelCreateInput } from '../shared/conversationChannelAdminContract';
+import type { ChannelAgent } from '../shared/conversationServerA2a';
 import type {
   ConversationChannelMessagesRequest,
   ConversationChannelPinRequest,
@@ -36,7 +37,7 @@ export class OrgConversationsIpcController implements IpcController {
     private readonly backend: () => OrgConversationsBackend,
     private readonly memberships: Pick<OrgMembershipsCloudClient, 'list'> = new OrgMembershipsCloudClient(),
     private readonly invitations: Pick<TeamInvitationsCloudClient, 'listPending'> = new TeamInvitationsCloudClient(),
-    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread'> = new ConversationServersCloudClient(),
+    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread' | 'listChannelAgents'> = new ConversationServersCloudClient(),
     private readonly interactions: Pick<ConversationChannelInteractionsCloudClient, 'capabilities' | 'messagesFull' | 'listThread' | 'postReply' | 'addReaction' | 'removeReaction' | 'pin' | 'unpin'> = new ConversationChannelInteractionsCloudClient(),
     private readonly channelAdmin: Pick<ConversationChannelAdminCloudClient, 'createChannel'> = new ConversationChannelAdminCloudClient(
       undefined,
@@ -60,6 +61,7 @@ export class OrgConversationsIpcController implements IpcController {
     this.ipc.handle('conversation-servers:create-channel', (_event, input: ConversationChannelCreateInput) => this.channelAdmin.createChannel(input));
     this.ipc.handle('conversation-servers:channels', (_event, serverId: string) => this.servers.channels(serverId));
     this.ipc.handle('conversation-servers:members', (_event, serverId: string) => this.servers.members(serverId));
+    this.ipc.handle('conversation-servers:channel-agents', (_event, input: { serverId: string; channelId: string }): Promise<ChannelAgent[]> => this.servers.listChannelAgents(input.serverId, input.channelId));
     this.ipc.handle('conversation-servers:channel-preference', (_event, input: { serverId: string; channelId: string }) => this.servers.channelPreference(input.serverId, input.channelId));
     this.ipc.handle('conversation-servers:set-default', (_event, input: { serverId: string; level: 'all' | 'mentions' | 'nothing' }) => this.servers.setServerDefault(input.serverId, input.level));
     this.ipc.handle('conversation-servers:set-channel-notification', (_event, input: { serverId: string; channelId: string; level: 'all' | 'mentions' | 'nothing' | null }) => this.servers.setChannelPreference(input.serverId, input.channelId, input.level));

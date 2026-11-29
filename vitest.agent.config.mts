@@ -69,6 +69,9 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabAgentHeaderLifecycle.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupMenuActions.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupPopoverBridge.spec.ts',
+    'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/MemberRailGrouper.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationA2aInfoViewBuilder.spec.ts',
   ];
 }
 
