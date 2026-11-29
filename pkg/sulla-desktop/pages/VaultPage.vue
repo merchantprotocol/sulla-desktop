@@ -16,7 +16,7 @@
       class="vault-state"
       :label="starting ? 'Waiting for Password Vault…' : 'Opening Password Vault…'"
       :error="error"
-      @retry="open"
+      @retry="retryOpen"
     />
   </div>
 </template>
@@ -48,13 +48,113 @@ const loading = ref(true);
 const error = ref('');
 const starting = ref(false);
 const loadPolicy = new ConfigurationLoadPolicy();
-let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let opening = false;
 const ownerId = crypto.randomUUID();
 let observer: ResizeObserver | null = null;
 let stopActiveWatch: WatchStopHandle | null = null;
 let lifecycleGeneration = 0;
 const claimant: Claimant = { ownerId, modal: props.modal, reopen: () => { void open() } };
+
+interface VaultOpenTimerDriver {
+  now(): number;
+  set(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+  clear(timer: ReturnType<typeof setTimeout>): void;
+}
+type VaultOpenExitReason =
+  | 'duplicate renderer open ignored'
+  | 'renderer generation superseded before IPC'
+  | 'tab is not visible or does not own the view'
+  | 'renderer generation superseded while IPC was pending'
+  | 'main process cancelled the open request'
+  | 'renderer generation superseded after IPC failure'
+  | 'transient vault open failure'
+  | 'vault open failed'
+  | 'renderer hid the vault view';
+type VaultOpenRetryReason =
+  | 'the prior attempt was cancelled'
+  | 'the vault tab is still preparing'
+  | 'the open request was cancelled'
+  | 'the vault service may still be starting';
+
+/** Keeps the loading state bounded even when no open IPC promise ever settles. */
+class VaultOpenRecovery {
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private startedAt: number | null = null;
+  private timedOut = false;
+  private reason = '';
+
+  constructor(
+    private readonly timers: VaultOpenTimerDriver,
+    private readonly onTimeout: (reason: string) => void,
+    private readonly logger: Pick<Console, 'info'>,
+    private readonly timeoutMs = 10_000,
+  ) {}
+
+  begin(): void {
+    if (this.watchdogTimer !== null || this.timedOut) return;
+    this.startedAt = this.timers.now();
+    this.watchdogTimer = this.timers.set(() => {
+      this.watchdogTimer = null;
+      this.timedOut = true;
+      this.clearRetry();
+      const elapsedMs = this.elapsedMs();
+      this.logger.info(`[VaultView] renderer open cancelled reason=10s watchdog expired elapsedMs=${ elapsedMs }`);
+      this.onTimeout(this.reason);
+    }, this.timeoutMs);
+  }
+
+  noteReason(reason: VaultOpenRetryReason): void { this.reason = reason }
+
+  retry(callback: () => void, delayMs = 2_000): void {
+    if (this.timedOut || this.retryTimer !== null) return;
+    this.retryTimer = this.timers.set(() => {
+      this.retryTimer = null;
+      callback();
+    }, delayMs);
+  }
+
+  clearRetry(): void {
+    if (this.retryTimer !== null) this.timers.clear(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  hasPendingWork(): boolean {
+    return this.retryTimer !== null || this.watchdogTimer !== null;
+  }
+
+  reset(): void {
+    this.clearRetry();
+    if (this.watchdogTimer !== null) this.timers.clear(this.watchdogTimer);
+    this.watchdogTimer = null;
+    this.startedAt = null;
+    this.timedOut = false;
+    this.reason = '';
+  }
+
+  elapsedMs(startedAt: number | null = this.startedAt): number {
+    return startedAt === null ? 0 : Math.max(0, Math.round(this.timers.now() - startedAt));
+  }
+
+  logExit(reason: VaultOpenExitReason, startedAt: number): void {
+    this.logger.info(`[VaultView] renderer open cancelled reason=${ reason } elapsedMs=${ this.elapsedMs(startedAt) }`);
+  }
+}
+
+const recovery = new VaultOpenRecovery(
+  {
+    now: () => performance.now(),
+    set: (callback, delayMs) => setTimeout(callback, delayMs),
+    clear: timer => clearTimeout(timer),
+  },
+  reason => {
+    if (!props.active || viewHolder() !== claimant || document.hidden || !(loading.value || starting.value)) return;
+    loading.value = false;
+    starting.value = false;
+    error.value = `The vault didn't load${ reason ? `: ${ reason }` : ''}. Try again.`;
+  },
+  console,
+);
 
 function canOpen(): boolean {
   return props.active && viewHolder() === claimant && !document.hidden;
@@ -63,11 +163,17 @@ function canOpen(): boolean {
 function retryWhenVisible(): void {
   starting.value = true;
   if (!canOpen()) return;
-  retryTimer = setTimeout(() => { retryTimer = null; void open() }, 2_000);
+  recovery.retry(() => { void open({ automatic: true }) });
 }
 
 async function onVisibilityChange(): Promise<void> {
-  if (!canOpen() || opening || retryTimer || error.value) return;
+  if (!canOpen()) return;
+  if (opening) {
+    recovery.reset();
+    recovery.begin();
+    return;
+  }
+  if (error.value) return;
   if (loading.value || starting.value) {
     await open();
     return;
@@ -85,53 +191,88 @@ function bounds(): { x: number; y: number; width: number; height: number } | nul
   return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
 }
 
-async function open(): Promise<void> {
-  const generation = ++lifecycleGeneration;
-  if (retryTimer) clearTimeout(retryTimer);
-  retryTimer = null;
-  loading.value = true;
-  error.value = '';
-  await nextTick();
-  if (!canOpen() || generation !== lifecycleGeneration) return;
-  const rect = bounds();
-  // A restored tab can mount before the shell gives its native host a size.
-  if (!rect) {
-    retryWhenVisible();
+interface VaultOpenOptions { retry?: boolean; automatic?: boolean }
+
+async function open(options: VaultOpenOptions = {}): Promise<void> {
+  const startedAt = performance.now();
+  if (opening && !options.retry) {
+    recovery.logExit('duplicate renderer open ignored', startedAt);
     return;
   }
+  if (!options.automatic) recovery.reset();
+  const generation = ++lifecycleGeneration;
   opening = true;
+  loading.value = true;
+  starting.value = false;
+  error.value = '';
+  recovery.begin();
   try {
-    const result = await ipcRenderer.invoke('vault:view-open', rect, {
-      integrationId: props.integrationId,
-      accountId:     props.accountId,
-      surface:       props.surface,
-      siteUrl:       props.siteUrl,
-      tabId:         props.tabId,
-      ownerId,
-      theme:        readVaultTheme(document),
-      restoreFiles: props.restoreFiles,
-      connect:      props.connect ? JSON.parse(JSON.stringify(props.connect)) : undefined,
-    });
-    if (generation !== lifecycleGeneration) return;
-    if (result.state === 'cancelled') {
+    if (options.retry) {
+      recovery.noteReason('the prior attempt was cancelled');
+      await ipcRenderer.invoke('vault:view-hide', ownerId).catch(() => undefined);
+    }
+    await nextTick();
+    if (!canOpen() || generation !== lifecycleGeneration) {
+      recovery.logExit(generation !== lifecycleGeneration ? 'renderer generation superseded before IPC' : 'tab is not visible or does not own the view', startedAt);
+      return;
+    }
+    const rect = bounds();
+    // A restored tab can mount before the shell gives its native host a size.
+    if (!rect) {
+      recovery.noteReason('the vault tab is still preparing');
       retryWhenVisible();
       return;
     }
-    loading.value = false;
-    starting.value = false;
-  } catch (cause) {
-    if (generation !== lifecycleGeneration) return;
-    if (loadPolicy.isTransient(cause)) {
-      retryWhenVisible();
-      return;
+    try {
+      const result = await ipcRenderer.invoke('vault:view-open', rect, {
+        integrationId: props.integrationId,
+        accountId:     props.accountId,
+        surface:       props.surface,
+        siteUrl:       props.siteUrl,
+        tabId:         props.tabId,
+        ownerId,
+        retry:         options.retry,
+        theme:         readVaultTheme(document),
+        restoreFiles:  props.restoreFiles,
+        connect:       props.connect ? JSON.parse(JSON.stringify(props.connect)) : undefined,
+      });
+      if (generation !== lifecycleGeneration) {
+        recovery.logExit('renderer generation superseded while IPC was pending', startedAt);
+        return;
+      }
+      if (result?.state === 'cancelled') {
+        recovery.noteReason('the open request was cancelled');
+        recovery.logExit('main process cancelled the open request', startedAt);
+        retryWhenVisible();
+        return;
+      }
+      if (result?.state !== 'opened') throw new Error('Vault open returned no view');
+      recovery.reset();
+      loading.value = false;
+      starting.value = false;
+    } catch (cause) {
+      if (generation !== lifecycleGeneration) {
+        recovery.logExit('renderer generation superseded after IPC failure', startedAt);
+        return;
+      }
+      if (loadPolicy.isTransient(cause)) {
+        recovery.noteReason('the vault service may still be starting');
+        recovery.logExit('transient vault open failure', startedAt);
+        retryWhenVisible();
+        return;
+      }
+      recovery.logExit('vault open failed', startedAt);
+      recovery.reset();
+      loading.value = false;
+      starting.value = false;
+      error.value = 'The vault could not be opened. Retry to try again.';
     }
-    loading.value = false;
-    starting.value = false;
-    error.value = cause instanceof Error ? cause.message : 'The local vault service did not answer.';
   } finally {
     if (generation === lifecycleGeneration) opening = false;
   }
 }
+
+function retryOpen(): void { void open({ retry: true }) }
 
 watch(currentTheme, async() => {
   await nextTick();
@@ -141,10 +282,10 @@ watch(currentTheme, async() => {
 });
 
 function hide(): void {
+  if (opening || recovery.hasPendingWork()) recovery.logExit('renderer hid the vault view', performance.now());
   lifecycleGeneration += 1;
   opening = false;
-  if (retryTimer) clearTimeout(retryTimer);
-  retryTimer = null;
+  recovery.reset();
   void ipcRenderer.invoke('vault:view-hide', ownerId);
 }
 
@@ -163,6 +304,7 @@ function deactivate(): void {
 }
 
 onMounted(() => {
+  if (props.active) recovery.begin();
   document.addEventListener('visibilitychange', onVisibilityChange);
   observer = new ResizeObserver(() => {
     const rect = bounds();

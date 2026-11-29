@@ -35,6 +35,8 @@ interface VaultWindowState {
   attached: boolean;
   ready: boolean;
   isolatedSession: Electron.Session | null;
+  preparedView: CreatedVaultView | null;
+  preparingView: Promise<void> | null;
   ownerId: string | null;
   attachedOwnerId: string | null;
   generation: number;
@@ -55,6 +57,14 @@ interface VaultOpenTimings {
   createViewMs: number;
   onLoadURLComplete?: (durationMs: number) => void;
 }
+type VaultViewExitReason =
+  | 'reservation stale before view show'
+  | 'view validation failed'
+  | 'reservation superseded during view creation'
+  | 'tab host disposed before attachment'
+  | 'reservation superseded while loading vault UI'
+  | 'reservation superseded after view load failure'
+  | 'reservation superseded before view attach';
 
 /** Dedicated human-only vault view. It is never registered as a browser tab. */
 export class VaultViewManager {
@@ -65,7 +75,8 @@ export class VaultViewManager {
     if (!state) {
       state = {
         view: null, bounds: null, hostBounds: undefined, hostCleanup: null, attached: false, ready: false,
-        isolatedSession: null, ownerId: null, attachedOwnerId: null, generation: 0, window, themeCss: '',
+        isolatedSession: null, preparedView: null, preparingView: null,
+        ownerId: null, attachedOwnerId: null, generation: 0, window, themeCss: '',
         themeKey: null, themeUpdate: Promise.resolve(), keepAliveTimer: null, expiryTimer: null,
         sessionExpiresAt: null, targetUrl: null,
       };
@@ -113,7 +124,12 @@ export class VaultViewManager {
     preparedView?: CreatedVaultView | null,
     timings?: VaultOpenTimings,
   ): Promise<boolean> {
-    if (!this.isCurrent(reservation)) { this.discardPreparedView(preparedView ?? null); return false; }
+    const requestedAt = performance.now();
+    if (!this.isCurrent(reservation)) {
+      this.logOpenExit('reservation stale before view show', requestedAt, preparedView?.view ?? null);
+      this.discardPreparedView(preparedView ?? null);
+      return false;
+    }
     let target: URL;
     let placement: Electron.Rectangle;
     const state = this.windows.get(reservation.windowId);
@@ -123,14 +139,20 @@ export class VaultViewManager {
       if (!state || state.window !== window || window.isDestroyed()) throw new Error('Vault parent window is unavailable');
     } catch (error) {
       // The prepared renderer and its session are not adopted yet; nothing else would close them.
+      this.logOpenExit('view validation failed', requestedAt, preparedView?.view ?? state?.view ?? null);
       this.discardPreparedView(preparedView ?? null);
       throw error;
     }
     state.themeCss = this.themeCssOrUnthemed(theme, 'open');
     const startedAt = performance.now();
     if (!state.view || state.view.webContents.isDestroyed() || !state.isolatedSession) {
-      const created = preparedView ?? await this.createView(window);
-      if (!this.isCurrent(reservation)) { this.discardCreatedView(created); return false; }
+      const created = preparedView ?? state.preparedView ?? await this.createView(window);
+      if (!this.isCurrent(reservation)) {
+        this.logOpenExit('reservation superseded during view creation', startedAt, created.view);
+        if (state.preparedView !== created) this.discardCreatedView(created);
+        return false;
+      }
+      if (state.preparedView === created) state.preparedView = null;
       state.view = created.view;
       state.isolatedSession = created.session;
       state.targetUrl = null;
@@ -150,6 +172,7 @@ export class VaultViewManager {
     const targetChanged = sessionExpired || !oldTarget || !this.samePageTarget(oldTarget, target);
     const dispose = host?.onDisposed(() => this.destroyOwner(reservation.ownerId, window));
     if (host && !dispose) {
+      this.logOpenExit('tab host disposed before attachment', startedAt, view);
       this.destroyOwner(reservation.ownerId, window);
       return false;
     }
@@ -169,21 +192,30 @@ export class VaultViewManager {
     try {
       const previousPaint = state.themeUpdate;
       if (targetChanged) await view.webContents.loadURL(target.toString());
-      if (!this.isCurrent(reservation)) return false;
+      if (!this.isCurrent(reservation)) {
+        this.logOpenExit('reservation superseded while loading vault UI', startedAt, view);
+        return false;
+      }
       state.targetUrl = target.toString();
       await (state.themeUpdate === previousPaint ? this.paintTheme(state, view) : state.themeUpdate);
     } catch (error) {
-      if (!this.isCurrent(reservation)) return false;
+      if (!this.isCurrent(reservation)) {
+        this.logOpenExit('reservation superseded after view load failure', startedAt, view);
+        return false;
+      }
       this.destroyOwner(reservation.ownerId, window);
       throw error;
     }
 
-    if (!this.isCurrent(reservation)) return false;
+    if (!this.isCurrent(reservation)) {
+      this.logOpenExit('reservation superseded before view attach', startedAt, view);
+      return false;
+    }
     state.ready = true;
     this.placeView(state);
     const loadURLMs = Math.round(performance.now() - loadStartedAt);
     timings?.onLoadURLComplete?.(loadURLMs);
-    console.info(`[VaultView] open timing waitUntilStarted=${timings?.waitUntilStartedMs ?? 0}ms createHumanSession=${timings?.createHumanSessionMs ?? 0}ms createView=${timings?.createViewMs ?? Math.round(loadStartedAt - startedAt)}ms loadURL=${loadURLMs}ms total=${Math.round(performance.now() - (timings?.requestedAt ?? startedAt))}ms`);
+    console.info(`[VaultView] open timing waitUntilStarted=${timings?.waitUntilStartedMs ?? 0}ms createHumanSession=${timings?.createHumanSessionMs ?? 0}ms createView=${timings?.createViewMs ?? Math.round(loadStartedAt - startedAt)}ms loadURL=${loadURLMs}ms total=${Math.round(performance.now() - (timings?.requestedAt ?? startedAt))}ms viewId=${ view.webContents.id }`);
     return true;
   }
 
@@ -191,11 +223,25 @@ export class VaultViewManager {
     return this.applyTheme(state, view).catch(error => console.warn('Vault theme update failed', error));
   }
 
-  /** Prepare the expensive isolated renderer while the IPC layer creates its human session. */
-  async prepareView(window: Electron.BrowserWindow): Promise<CreatedVaultView | null> {
+  /** Prepare one isolated renderer per window while the IPC layer creates its human session. */
+  async prepareView(window: Electron.BrowserWindow): Promise<void> {
     const state = this.stateFor(window);
-    if (state.view && !state.view.webContents.isDestroyed() && state.isolatedSession) return null;
-    return this.createView(window);
+    if (state.view && !state.view.webContents.isDestroyed() && state.isolatedSession) return;
+    if (state.preparedView) return;
+    if (state.preparingView) return state.preparingView;
+
+    let preparing: Promise<void>;
+    preparing = this.createView(window).then(created => {
+      if (state.preparingView !== preparing || state.ownerId === null || window.isDestroyed()) {
+        this.discardCreatedView(created);
+        return;
+      }
+      state.preparedView = created;
+    }).finally(() => {
+      if (state.preparingView === preparing) state.preparingView = null;
+    });
+    state.preparingView = preparing;
+    return preparing;
   }
 
   discardPreparedView(created: CreatedVaultView | null): void {
@@ -260,7 +306,13 @@ export class VaultViewManager {
     if (state.ownerId === ownerId) {
       state.ownerId = null;
       state.generation += 1;
+      // Let a retry start a fresh renderer even if the stale factory promise never settles.
+      state.preparingView = null;
       released = true;
+      if (!state.view && state.preparedView) {
+        this.discardCreatedView(state.preparedView);
+        state.preparedView = null;
+      }
     }
     if (state.attachedOwnerId === ownerId) {
       this.clearPlacement(state);
@@ -330,7 +382,10 @@ export class VaultViewManager {
     if (state.expiryTimer) clearTimeout(state.expiryTimer);
     state.expiryTimer = null;
     this.clearPlacement(state);
+    state.preparingView = null;
     if (state.view && !state.view.webContents.isDestroyed()) state.view.webContents.close();
+    if (state.preparedView) this.discardCreatedView(state.preparedView);
+    state.preparedView = null;
     state.view = null;
     state.themeKey = null;
     state.themeCss = '';
@@ -377,6 +432,15 @@ export class VaultViewManager {
   private discardCreatedView(created: CreatedVaultView): void {
     if (!created.view.webContents.isDestroyed()) created.view.webContents.close();
     void created.session.clearStorageData();
+  }
+
+  private logOpenExit(
+    reason: VaultViewExitReason,
+    startedAt: number,
+    view: WebContentsView | null,
+  ): void {
+    const viewId = view && !view.webContents.isDestroyed() ? view.webContents.id : 'none';
+    console.info(`[VaultView] manager open cancelled reason=${ reason } elapsedMs=${ Math.max(0, Math.round(performance.now() - startedAt)) }ms viewId=${ viewId }`);
   }
 
   private validateUrl(raw: string): URL {

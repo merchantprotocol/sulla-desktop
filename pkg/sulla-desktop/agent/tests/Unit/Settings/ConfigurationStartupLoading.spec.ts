@@ -100,6 +100,51 @@ describe('configuration startup', () => {
     expect(openVault).toHaveBeenCalledTimes(3);
   });
 
+  it('shows an unavailable retry state after ten seconds when the open IPC never settles and logs no caller data', async() => {
+    // risk: an unresolved IPC invoke must never leave the Password Vault tab blank forever
+    const marker = 'synthetic-session-marker';
+    openVault.mockImplementation(() => new Promise(() => undefined));
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    vault = mount(VaultPage, { props: { tabId: 'tab?session=' + marker } });
+
+    await flushPromises();
+    expect(vault.get('[role=status]').exists()).toBe(true);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(vault.get('[role=status]').exists()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(vault.get('[role=alert] button').text()).toBe('Retry');
+    expect(vault.get('[role=alert]').text()).toContain('Try again.');
+    const logs = info.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(logs).toContain('[VaultView] renderer open cancelled reason=10s watchdog expired');
+    expect(logs).not.toContain(marker);
+    expect(logs).not.toContain('session=');
+    expect(logs).not.toContain('tabId=');
+  });
+
+  it('starts a fresh open on Retry after the watchdog and clears the fallback when ready', async() => {
+    // risk: the user must recover without reopening the tab after a hung open request
+    let resolveFirst!: (result: { state: string }) => void;
+    openVault.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+      .mockResolvedValueOnce({ state: 'opened' });
+    vault = mount(VaultPage);
+
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(vault.get('[role=alert] button').text()).toBe('Retry');
+    const ownerId = openVault.mock.calls[0][1].ownerId;
+
+    await vault.get('[role=alert] button').trigger('click');
+    await flushPromises();
+
+    expect(invoke).toHaveBeenCalledWith('vault:view-hide', ownerId);
+    expect(openVault).toHaveBeenCalledTimes(2);
+    expect(vault.find('[role=alert]').exists()).toBe(false);
+    expect(vault.find('[role=status]').exists()).toBe(false);
+    resolveFirst({ state: 'opened' });
+    await flushPromises();
+  });
+
   it('waits for the restored Vault tab to have a usable size before opening the native view', async() => {
     hostWidth = 0;
     openVault.mockResolvedValueOnce({ state: 'opened' });

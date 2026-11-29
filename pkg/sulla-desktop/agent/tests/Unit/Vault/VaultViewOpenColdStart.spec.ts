@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const f = vi.hoisted(() => ({
   lifecycle:          null as any,
   createHumanSession: null as any,
+  info:               vi.fn(),
 }));
 
 vi.mock('electron', () => {
@@ -16,7 +17,7 @@ vi.mock('electron', () => {
   return { default: { app, session: {} }, app, WebContentsView: class {} };
 });
 vi.mock('@pkg/utils/logging', () => {
-  const log = { log() {}, debug() {}, info() {}, warn() {}, error() {}, sync() {} };
+  const log = { log() {}, debug() {}, info: (...args: unknown[]) => f.info(...args), warn() {}, error() {}, sync() {} };
 
   return { default: new Proxy({}, { get: () => log }) };
 });
@@ -41,7 +42,7 @@ import { VaultViewManager, type VaultViewReservation } from '@pkg/window/vaultVi
 class RecordingVaultViewManager extends VaultViewManager {
   readonly shown: string[] = [];
 
-  override async prepareView(): Promise<null> { return null }
+  override async prepareView(): Promise<void> {}
 
   override show(reservation: VaultViewReservation, _window: Electron.BrowserWindow, url: string): Promise<boolean> {
     if (!this.isCurrent(reservation)) return Promise.resolve(false);
@@ -76,9 +77,9 @@ async function registerHandlers(): Promise<void> {
   await new VaultViewIpc().register(ctx);
 }
 
-function open(ownerId: string, event: unknown = trusted) {
+function open(ownerId: string, event: unknown = trusted, extraHint: Record<string, unknown> = {}) {
   const outcome: { settled: boolean; value?: any; error?: Error } = { settled: false };
-  const promise = handlers.get('vault:view-open')!(event, bounds, { ownerId, surface: 'page' }).then(
+  const promise = handlers.get('vault:view-open')!(event, bounds, { ownerId, surface: 'page', ...extraHint }).then(
     (value) => { Object.assign(outcome, { settled: true, value }) },
     (error) => { Object.assign(outcome, { settled: true, error }) },
   );
@@ -96,6 +97,7 @@ function registerVault(options: { initMs?: number; fails?: boolean } = {}): void
 
 beforeEach(async() => {
   vi.useFakeTimers();
+  f.info.mockReset();
   f.lifecycle = new ServiceLifecycleManager();
   f.createHumanSession = vi.fn(() => Promise.resolve({ url: 'https://vault.test/vault/index.html', expiresAt: 4_102_444_800_000 }));
   await registerHandlers();
@@ -227,6 +229,26 @@ describe('opening the vault view during a cold start', () => {
     await again.promise;
     expect(again.outcome.value).toMatchObject({ state: 'opened' });
     expect(views.shown).toEqual(['vault-tab /vault/index.html']);
+  });
+
+  it('logs a safe cancellation when hidden and allows the same tab to reopen before the old wait settles', async() => {
+    // risk: a stale open must not be deduplicated forever after switching away and back
+    const hidden = open('safe-owner', trusted, { tabId: 'synthetic-token-123' });
+    await handlers.get('vault:view-hide')!(trusted, 'safe-owner');
+    registerVault();
+    const reopened = open('safe-owner', trusted, { tabId: 'synthetic-token-123' });
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.all([hidden.promise, reopened.promise]);
+
+    expect(hidden.outcome.value).toEqual({ state: 'cancelled' });
+    expect(reopened.outcome.value).toMatchObject({ state: 'opened' });
+    expect(f.createHumanSession).toHaveBeenCalledOnce();
+    const logs = f.info.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(logs).toContain('[VaultView] IPC open cancelled reason=vault view hidden while opening');
+    expect(logs).not.toContain('synthetic-token-123');
+    expect(logs).not.toContain('https://');
+    expect(logs).not.toContain('grant=');
+    expect(logs).not.toContain('#');
   });
 
   it('leaves the lifecycle default wait at 15s for every other caller', async() => {
