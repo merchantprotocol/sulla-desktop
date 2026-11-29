@@ -282,6 +282,13 @@ export class DecisionService {
     });
   }
 
+  /** Bounded history for the human root transcript; exact stored ancestry excludes unrelated chats. */
+  async listTranscriptHistory(conversationId: string): Promise<DecisionRecord[]> {
+    if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
+    // listForConversation snapshots live ancestry before this history request; do not repeat that recursive scan.
+    return this.pendingDecisions.listDescendantTranscriptHistory(conversationId, 1_000);
+  }
+
   async dismiss(id: string, conversationId: string): Promise<{ settled: boolean }> {
     const entry = this.waiting.get(id);
     if (entry?.busy) return { settled: false };
