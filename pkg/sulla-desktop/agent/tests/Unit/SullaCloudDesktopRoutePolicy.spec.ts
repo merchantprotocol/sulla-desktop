@@ -165,10 +165,21 @@ describe('Sulla Cloud desktop route policy', () => {
 
   it('allows only the scoped Cloud routes required for cross-Desktop A2A', () => {
     // risk: authorization and delivery; A2A must reach Workers' membership/device checks, not be rejected by the local vault broker
+    // SullaCloudService checks URL.pathname, so after/includeReplies remain query data for the exact messages route.
+    const messagesWithCursor = new URL(
+      '/conversation-servers/server-1/channels/channel-1/messages?limit=50&after=23&includeReplies=1',
+      'https://sulla.test',
+    ).pathname;
     const allowed: Array<[string, string]> = [
+      ['GET', '/cloud-dashboard/v1/organizations'],
+      ['GET', '/conversation-servers'],
+      ['GET', '/conversation-servers/server-1'],
+      ['GET', '/conversation-servers/server-1/channels'],
       ['PUT', '/conversation-servers/agent-registrations'],
       ['DELETE', '/conversation-servers/agent-registrations/registration-1'],
       ['GET', '/conversation-servers/server-1/channels/channel-1/agents'],
+      ['GET', messagesWithCursor],
+      ['POST', '/conversation-servers/server-1/channels/channel-1/messages'],
       ['POST', '/conversation-servers/server-1/channels/channel-1/messages/message-1/thread'],
     ];
     for (const [method, route] of allowed) {
