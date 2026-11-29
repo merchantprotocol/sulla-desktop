@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
-import { newMessageId } from '@pkg/pages/chat/types/chat';
+import { newAttachmentId, newMessageId } from '@pkg/pages/chat/types/chat';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 
 describe('ChatController human queue routing', () => {
@@ -97,6 +97,33 @@ describe('ChatController human queue routing', () => {
     expect(controller.visibleQueue.value).toMatchObject([
       { text: 'inspect this', route: 'new_turn', deliveryStatus: 'pending', attachments: [image] },
     ]);
+    controller.dispose();
+  });
+
+  it('blocks live injection for attachment-only rows until Stop, then permits an explicit fresh turn', () => {
+    // risk: Send now must not discard binary attachment data, but Stop must leave the row explicitly sendable
+    const controller = new ChatController();
+    const send = vi.fn();
+    const inject = vi.fn();
+    const image = { id: newAttachmentId(), name: 'diagram.png', kind: 'image' as const, size: '8 B' };
+    controller.setSendHandler(send);
+    controller.setInjectHandler(inject);
+    controller.transitionRun({ type: 'send', messageId: newMessageId() });
+    controller.send('', [image]);
+    const queued = controller.queue.value[0];
+
+    expect(controller.canInjectQueuedMessage(queued.id)).toBe(false);
+    controller.injectQueuedMessage(queued.id);
+    expect(inject).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(controller.queue.value).toMatchObject([{ attachments: [image], deliveryStatus: 'pending' }]);
+
+    controller.stop();
+    expect(controller.isRunning.value).toBe(false);
+    expect(controller.canInjectQueuedMessage(queued.id)).toBe(true);
+    controller.injectQueuedMessage(queued.id);
+    expect(inject).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith('(attached)', [image], expect.objectContaining({ route: 'idle', path: 'sent_fresh' }));
     controller.dispose();
   });
 

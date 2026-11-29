@@ -315,6 +315,14 @@ export class ChatController {
     this.injectHandler = h;
   }
 
+  canInjectQueuedMessage(id: QueuedId): boolean {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued || queued.deliveryStatus === 'delivering') return false;
+    return !isRunning(this.runState.value) || !(
+      queued.attachments.length > 0 || queued.agentId || queued.useCaseIntent || queued.inputSource === 'voice'
+    );
+  }
+
   queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): QueuedMessage | undefined {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return undefined;
@@ -344,10 +352,7 @@ export class ChatController {
 
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
-    if (!q) return;
-
-    if (q.deliveryStatus === 'delivering') return;
-    if (isRunning(this.runState.value) && (q.attachments.length || q.useCaseIntent || q.agentId || q.inputSource === 'voice')) return;
+    if (!q || !this.canInjectQueuedMessage(id)) return;
     if (q.cancelledByStop) {
       this.updateQueuedMessage(id, {
         sendId: newHumanSendId(),

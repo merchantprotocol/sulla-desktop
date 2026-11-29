@@ -130,6 +130,7 @@
                         type="button"
                         class="p-1 rounded text-content-muted browser-action-success transition-colors"
                         title="Send now (inject into running conversation)"
+                        :disabled="Boolean(graphRunning && (msg.attachments?.length || msg.metadata?.agentId || msg.metadata?.workflowId || msg.metadata?.useCaseIntent || msg.metadata?.inputSource === 'voice'))"
                         @click="injectQueuedMessage(msg.id)"
                       >
                         <svg
