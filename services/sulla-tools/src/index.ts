@@ -141,6 +141,9 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
   }
 
   let status = 200;
+  // A stopped or disconnected caller ends a forwarded Desktop call, including an approval wait it is in.
+  const callerGone = new AbortController();
+  response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
   const deadlineMs = toolDeadlines.deadlineMs(tool.name, tool.operationTypes, { category: tool.category, manifestDeadlineMs: tool.deadlineMs, args });
   const startedAt = Date.now();
   try {
@@ -172,7 +175,7 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
           clearTimeout(timer!);
         }
       })()
-      : await desktop.execute(ctx, category, requested, args, { deadlineMs, operationTypes: tool.operationTypes });
+      : await desktop.execute(ctx, category, requested, args, { deadlineMs, operationTypes: tool.operationTypes, signal: callerGone.signal });
     if (tool.executionTarget !== 'catalog') {
       const forwarded = result as Awaited<ReturnType<typeof desktop.execute>>;
       if (!forwarded.success) status = toolRequestRejectionStatus(forwarded.error?.code) ?? (forwarded.error?.code === 'deadline_exceeded' ? 504 : 503);
