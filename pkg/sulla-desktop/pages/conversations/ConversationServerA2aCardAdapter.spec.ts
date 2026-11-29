@@ -119,4 +119,49 @@ describe('ConversationServerA2aCardAdapter', () => {
 
     expect(viewModel?.body).toBe(body);
   });
+
+  describe('Cloud sender and recipient metadata', () => {
+    const cloudMessage = (a2a: unknown, overrides: Record<string, unknown> = {}) => asChannelMessage({
+      ...baseMessage, agentCard: undefined, id: 'a2a-message-0123456789', a2a, ...overrides,
+    });
+    const parties = {
+      sender: { registrationId: 'agent-1', agentName: 'Release Manager', ownerDisplayName: 'Jo Owner', deviceId: 'device-abcdef123456', deviceLabel: null },
+      recipient: { registrationId: 'agent-2', agentName: 'QA Manager' },
+    };
+
+    it('builds sender person, agent and device plus the recipient agent, with storage-only status', () => {
+      // risk: data accuracy; the card must show the real sender and recipient and never claim delivery
+      const viewModel = adapter.adapt('organization', cloudMessage(parties), 'Fallback name');
+
+      expect(viewModel).toMatchObject({
+        agentName: 'Release Manager',
+        status: 'Stored',
+        attribution: 'Jo Owner',
+        storageOnlyCaveat: 'Storage only, not delivery or read confirmation',
+        sender: { agent: 'Release Manager', person: 'Jo Owner', device: 'device-a…' },
+        recipient: { agent: 'QA Manager', person: null, device: null },
+        messageRef: 'a2a-mess…',
+      });
+    });
+
+    it('prefers the owner-named device label and falls back to the directory name for the person', () => {
+      // risk: data accuracy; the device label the owner chose identifies the machine
+      const viewModel = adapter.adapt('public', cloudMessage({
+        sender: { ...parties.sender, deviceLabel: 'Studio Mac', ownerDisplayName: null, agentName: null },
+        recipient: null,
+      }), 'Directory Name');
+
+      expect(viewModel?.sender).toEqual({ agent: 'Unknown agent', person: null, device: 'Studio Mac' });
+      expect(viewModel?.attribution).toBe('Directory Name');
+      expect(viewModel?.recipient).toBeNull();
+    });
+
+    it('refuses sender metadata that does not belong to the authoring agent or an unsupported server', () => {
+      // risk: provenance; a card can never be attributed to an agent that did not author the message
+      expect(adapter.adapt('organization', cloudMessage({ ...parties, sender: { ...parties.sender, registrationId: 'agent-9' } }), 'Owner')).toBeNull();
+      expect(adapter.adapt('organization', cloudMessage(parties, { authorAgentId: null }), 'Owner')).toBeNull();
+      expect(adapter.adapt('direct', cloudMessage(parties), 'Owner')).toBeNull();
+      expect(adapter.adapt('organization', cloudMessage(undefined), 'Owner')).toBeNull();
+    });
+  });
 });

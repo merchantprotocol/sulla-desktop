@@ -1,0 +1,52 @@
+/*
+ * Sulla Desktop · https://sulladesktop.com · SPDX-License-Identifier: GPL-2.0-or-later
+ * Shared primitives for the channel pane components, copied from the approved mockup
+ * (Projects/sulla-desktop/mockups/conversations/servers-and-channels.html). Loaded scoped by
+ * each S2 component; colours/radii come only from ConversationDesignTokens.css variables.
+ */
+button{font:inherit;color:inherit;cursor:pointer}
+svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+
+.avatar{position:relative;width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#9ec1d3,#3a7fa0);color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center;flex:none}
+.avatar.m{background:linear-gradient(135deg,#f0c38e,#d98a0a)}
+.avatar.d{background:linear-gradient(135deg,#b7a7e0,#6b4fbf)}
+.avatar.p{background:linear-gradient(135deg,#9ad7b4,#1f9d55)}
+.avatar.a{background:linear-gradient(135deg,#1a2332,#3a7fa0)}
+.avatar.sm{width:20px;height:20px;font-size:9px}
+.avatar.lg{width:34px;height:34px;font-size:13px}
+.avatar.bot{border-radius:8px;background:linear-gradient(135deg,#3a7fa0,#1a2332)}
+.avatar.bot.theirs{background:linear-gradient(135deg,#8a74d6,#3b2a78)}
+
+.btn{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:8px;border:1px solid var(--line-2);background:var(--card-solid);font-size:12.5px;font-weight:500;color:var(--text);white-space:nowrap}
+.btn:hover{border-color:var(--accent-line);color:var(--accent-2)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.pri:hover{background:var(--accent-2);color:#fff}
+.btn.sm{padding:3px 8px;font-size:11.5px;border-radius:6px}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+.btn.ghost:hover,.btn.ghost.on{background:var(--ink-05);color:var(--text)}
+.btn svg.i{width:13px;height:13px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
+.pill svg.i{width:11px;height:11px}
+.pill.idle{background:var(--idle-soft);color:var(--muted)}
+.pill.ok{background:var(--ok-soft);color:var(--ok)}
+.pill.warn{background:var(--warn-soft);color:var(--warn)}
+.pill.bad{background:var(--bad-soft);color:var(--bad)}
+.pill.acc{background:var(--accent-soft);color:var(--accent-2)}
+.pill.agent{background:var(--agent-soft);color:var(--agent)}
+
+.who{font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px}
+.who.you{background:var(--accent-soft);color:var(--accent-2)}
+.who.theirs{background:var(--agent-soft);color:var(--agent)}
+.who.human{background:var(--idle-soft);color:var(--muted)}
+.who.team{background:var(--ok-soft);color:var(--ok)}
+.who.role{background:var(--paper-2);color:var(--muted)}
+.mention{color:var(--accent-2);background:var(--accent-soft);padding:0 3px;border-radius:4px;font-weight:600}
+.code{font-family:var(--mono);font-size:11.5px;background:var(--bg-surface-alt);border:1px solid var(--line);border-radius:6px;padding:1px 5px}
+
+.sys{align-self:center;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted);padding:5px 12px;border-radius:999px;background:var(--ink-05);max-width:92%;text-align:center}
+.sys svg.i{width:13px;height:13px;flex:none}
+.sys.bad{background:var(--bad-soft);color:var(--bad)}
+.sys.ok{background:var(--ok-soft);color:var(--ok)}
+.sys button{border:0;background:transparent;color:var(--accent-2);font-weight:600;padding:0}
