@@ -16,22 +16,19 @@ export interface ActivityDiagnosticPort {
   clearTaskKey(taskKey: string): void;
 }
 
-/**
- * Whitelisted, production-enabled activity trace (keys, event type names and
- * counts only). A key/stage logs only when its count changes, and the whole
- * logger emits at most `maxLinesPerWindow` lines per second: excess lines are
- * dropped and summarized by count on the next emitted line. No timers.
- */
-export class ActivityDiagnosticLogger implements ActivityDiagnosticPort {
-  static readonly windowMs = 1_000;
-  static readonly maxLinesPerWindow = 10;
-  /** Upper bound on remembered key/stage counts if a caller never clears its keys. */
-  static readonly maxTrackedEntries = 2_000;
+interface PendingDiagnosticTask {
+  readonly lines: Map<ActivityDiagnosticStage, string>;
+  lastLoggedAt?: number;
+  nextStage: ActivityDiagnosticStage;
+  timer?: ReturnType<typeof setTimeout>;
+}
 
-  private readonly lastCounts = new Map<string, number>();
-  private windowStartedAt = Number.NEGATIVE_INFINITY;
-  private linesInWindow = 0;
-  private dropped = 0;
+/** Whitelisted, production-enabled activity trace, coalesced to one line/key/second. */
+export class ActivityDiagnosticLogger implements ActivityDiagnosticPort {
+  private static readonly rateLimitMs = 1_000;
+  private static readonly stages: readonly ActivityDiagnosticStage[] = ['spawn', 'run', 'publisher'];
+  private static readonly maxTrackedTasks = 2_000;
+  private readonly tasks = new Map<string, PendingDiagnosticTask>();
 
   constructor(
     private readonly sink: ActivityDiagnosticSink = Logging.background,
@@ -40,61 +37,91 @@ export class ActivityDiagnosticLogger implements ActivityDiagnosticPort {
 
   spawnTaskKey(taskKey: string): void {
     const key = ActivityDiagnosticLogger.safeTaskKey(taskKey);
-    if (!key || !this.changed('spawn', key, 0)) return;
-    this.emit(`[activity-diag] spawn key=${ key }`);
+    if (!key) return;
+    this.enqueue(key, 'spawn', `[activity-diag] spawn key=${ key }`);
   }
 
   runAction(taskKey: string, category: ActivityDiagnosticCategory, cumulativeCount: number): void {
     const key = ActivityDiagnosticLogger.safeTaskKey(taskKey);
     if (!key || !['request_start', 'tool_start', 'tool_end'].includes(category)) return;
     if (!Number.isSafeInteger(cumulativeCount) || cumulativeCount < 0) return;
-    if (!this.changed('run', key, cumulativeCount)) return;
-    this.emit(`[activity-diag] run key=${ key } event=${ category } count=${ cumulativeCount }`);
+    this.enqueue(key, 'run', `[activity-diag] run key=${ key } event=${ category } count=${ cumulativeCount }`);
   }
 
   publishRow(taskKey: string, actionCount: number, snapshotVersion: number): void {
     const key = ActivityDiagnosticLogger.safeTaskKey(taskKey);
     if (!key || !Number.isSafeInteger(actionCount) || actionCount < 0 || !Number.isSafeInteger(snapshotVersion) || snapshotVersion < 0) return;
-    if (!this.changed('publisher', key, actionCount)) return;
-    this.emit(`[activity-diag] publisher key=${ key } actionCount=${ actionCount } version=${ snapshotVersion }`);
+    this.enqueue(key, 'publisher', `[activity-diag] publisher row=${ key } actionCount=${ actionCount } version=${ snapshotVersion }`);
   }
 
-  /** The task finished: forget everything remembered for its key. */
   clearTaskKey(taskKey: string): void {
     const key = ActivityDiagnosticLogger.safeTaskKey(taskKey);
     if (!key) return;
-    for (const stage of ['spawn', 'run', 'publisher'] as const) this.lastCounts.delete(`${ stage }|${ key }`);
+    const task = this.tasks.get(key);
+    if (task?.timer !== undefined) clearTimeout(task.timer);
+    this.tasks.delete(key);
   }
 
-  /** Test/inspection hook: number of remembered key/stage counts. */
-  get trackedEntries(): number { return this.lastCounts.size }
+  private enqueue(key: string, stage: ActivityDiagnosticStage, line: string): void {
+    const task = this.taskFor(key);
+    if (!task) return;
+    task.lines.set(stage, line);
 
-  private changed(stage: ActivityDiagnosticStage, key: string, count: number): boolean {
-    const entry = `${ stage }|${ key }`;
-    if (this.lastCounts.get(entry) === count) return false;
-    this.lastCounts.delete(entry);
-    this.lastCounts.set(entry, count);
-    for (const oldest of this.lastCounts.keys()) {
-      if (this.lastCounts.size <= ActivityDiagnosticLogger.maxTrackedEntries) break;
-      this.lastCounts.delete(oldest);
-    }
-    return true;
-  }
-
-  private emit(line: string): void {
     const now = this.clock();
-    if (now - this.windowStartedAt >= ActivityDiagnosticLogger.windowMs) {
-      this.windowStartedAt = now;
-      this.linesInWindow = 0;
-    }
-    if (this.linesInWindow >= ActivityDiagnosticLogger.maxLinesPerWindow) {
-      this.dropped++;
+    if (task.lastLoggedAt === undefined || now - task.lastLoggedAt >= ActivityDiagnosticLogger.rateLimitMs) {
+      this.flush(key, task, now);
       return;
     }
-    this.linesInWindow++;
-    const summary = this.dropped ? ` dropped=${ this.dropped }` : '';
-    this.dropped = 0;
-    try { this.sink.debug(`${ line }${ summary }`) } catch { /* Diagnostics must never interrupt activity tracking. */ }
+    this.schedule(key, task, task.lastLoggedAt + ActivityDiagnosticLogger.rateLimitMs - now);
+  }
+
+  private flush(key: string, task: PendingDiagnosticTask, now: number): void {
+    if (!task.lines.size) return;
+    if (task.lastLoggedAt !== undefined && now - task.lastLoggedAt < ActivityDiagnosticLogger.rateLimitMs) {
+      this.schedule(key, task, task.lastLoggedAt + ActivityDiagnosticLogger.rateLimitMs - now);
+      return;
+    }
+
+    const start = ActivityDiagnosticLogger.stages.indexOf(task.nextStage);
+    let selected: ActivityDiagnosticStage | undefined;
+    for (let offset = 0; offset < ActivityDiagnosticLogger.stages.length; offset++) {
+      const candidate = ActivityDiagnosticLogger.stages[(start + offset) % ActivityDiagnosticLogger.stages.length];
+      if (task.lines.has(candidate)) { selected = candidate; break }
+    }
+    if (!selected) return;
+
+    const line = task.lines.get(selected)!;
+    task.lines.delete(selected);
+    task.lastLoggedAt = now;
+    const selectedIndex = ActivityDiagnosticLogger.stages.indexOf(selected);
+    task.nextStage = ActivityDiagnosticLogger.stages[(selectedIndex + 1) % ActivityDiagnosticLogger.stages.length];
+    try { this.sink.debug(line) } catch { /* Diagnostics must never interrupt activity tracking. */ }
+
+    if (task.lines.size) this.schedule(key, task, ActivityDiagnosticLogger.rateLimitMs);
+  }
+
+  private schedule(key: string, task: PendingDiagnosticTask, delayMs: number): void {
+    if (task.timer !== undefined) return;
+    task.timer = setTimeout(() => {
+      task.timer = undefined;
+      if (this.tasks.get(key) === task) this.flush(key, task, this.clock());
+    }, Math.max(1, delayMs));
+  }
+
+  private taskFor(key: string): PendingDiagnosticTask | undefined {
+    const existing = this.tasks.get(key);
+    if (existing) {
+      this.tasks.delete(key);
+      this.tasks.set(key, existing);
+      return existing;
+    }
+    // Keep rate-limit state for every active key. If the bound is reached,
+    // suppress new diagnostics rather than evicting an active key and allowing
+    // it to exceed the per-key limit after being observed again.
+    if (this.tasks.size >= ActivityDiagnosticLogger.maxTrackedTasks) return undefined;
+    const task: PendingDiagnosticTask = { lines: new Map(), nextStage: ActivityDiagnosticLogger.stages[0] };
+    this.tasks.set(key, task);
+    return task;
   }
 
   private static safeTaskKey(value: string): string | undefined {
