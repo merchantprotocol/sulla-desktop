@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { MessageEnvelope, ParticipantAddress } from '@sulla/domain';
+import Logging from '@pkg/utils/logging';
 import { ConversationServersCloudClient, type CreateConversationServerInput } from './ConversationServersCloudClient';
 import { ConversationChannelInteractionsCloudClient } from './ConversationChannelInteractionsCloudClient';
 import { ConversationChannelAdminCloudClient } from './ConversationChannelAdminCloudClient';
@@ -37,7 +38,10 @@ export class OrgConversationsIpcController implements IpcController {
     private readonly invitations: Pick<TeamInvitationsCloudClient, 'listPending'> = new TeamInvitationsCloudClient(),
     private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread'> = new ConversationServersCloudClient(),
     private readonly interactions: Pick<ConversationChannelInteractionsCloudClient, 'capabilities' | 'messagesFull' | 'listThread' | 'postReply' | 'addReaction' | 'removeReaction' | 'pin' | 'unpin'> = new ConversationChannelInteractionsCloudClient(),
-    private readonly channelAdmin: Pick<ConversationChannelAdminCloudClient, 'createChannel'> = new ConversationChannelAdminCloudClient(),
+    private readonly channelAdmin: Pick<ConversationChannelAdminCloudClient, 'createChannel'> = new ConversationChannelAdminCloudClient(
+      undefined,
+      Logging.background,
+    ),
   ) {}
 
   /** Org roles and invitations are keyed by the org id, which the backend resolves for the requested org. */
