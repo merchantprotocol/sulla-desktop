@@ -95,12 +95,28 @@ describe('ConversationChannelAdminCloudClient', () => {
     }
   });
 
-  it('sanitizes transport and malformed-success responses', async () => {
-    // risk: data privacy; transport errors and malformed responses must not reveal raw backend or session data
-    const networkFailure = new ConversationChannelAdminCloudClient(async () => { throw new Error('private upstream response'); });
-    const error = await networkFailure.createChannel(input).catch((reason: Error) => reason);
-    expect(error.message).toContain('Could not reach Sulla Cloud');
-    expect(error.message).not.toContain('private upstream response');
+  it('preserves transport failures and includes an unclassified Cloud HTTP error', async () => {
+    // risk: availability diagnosis; transport failures and Cloud refusals must not be collapsed into a misleading generic error
+    const transportCause = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('getaddrinfo EAI_AGAIN cloud.example; Authorization: Bearer do-not-log-this'), { code: 'EAI_AGAIN' }),
+    });
+    const warnings: unknown[][] = [];
+    const networkFailure = new ConversationChannelAdminCloudClient(async () => { throw transportCause; }, {
+      warn: (...details: unknown[]) => warnings.push(details),
+    });
+    await expect(networkFailure.createChannel(input)).rejects.toBe(transportCause);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0][1]).toMatchObject({
+      name: 'TypeError',
+      message: 'fetch failed',
+      cause: { name: 'Error', message: expect.stringContaining('EAI_AGAIN'), code: 'EAI_AGAIN' },
+    });
+    expect(JSON.stringify(warnings[0])).not.toContain('do-not-log-this');
+
+    const cloudRefusal = new ConversationChannelAdminCloudClient(async () => new Response(
+      JSON.stringify({ error: 'cross_desktop_a2a_org_disabled' }), { status: 403 },
+    ));
+    await expect(cloudRefusal.createChannel(input)).rejects.toThrow('cross_desktop_a2a_org_disabled');
 
     const invalidResponse = new ConversationChannelAdminCloudClient(async () => new Response('not-json', { status: 201 }));
     await expect(invalidResponse.createChannel(input)).rejects.toThrow('invalid channel response');

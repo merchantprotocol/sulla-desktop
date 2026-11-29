@@ -88,12 +88,14 @@ export class ConversationAgentRegistrar {
           failedPairs.add(pairKey);
           const message = this.errorMessage(error);
           const refusalStatus = this.definitiveRefusalStatus(error);
+          const httpStatus = error instanceof A2aCloudError ? error.httpStatus : undefined;
+          const status = httpStatus === undefined ? '' : ` (HTTP ${ httpStatus })`;
           if (refusalStatus !== null) {
-            this.logger.debug?.(`[ConversationAgentRegistrar] Registration refused for org=${ orgId }, agent=${ agent.localAgentId }, status=${ refusalStatus }: ${ message }`);
+            this.logger.warn(`[ConversationAgentRegistrar] Registration refused for org=${ orgId }, agent=${ agent.localAgentId }: ${ message}${ status }`);
             // Flag-disabled and forbidden organizations are resolved as not registered. They must
             // not make otherwise-valid organizations unreadable to the inbound listener.
           } else {
-            this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message }`);
+            this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message}${ status }`);
             if (cached?.status === 'active') {
               nextByPair.set(pairKey, cached);
               nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
