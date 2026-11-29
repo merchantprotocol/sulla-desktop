@@ -119,15 +119,16 @@ const frontMatter = computed(() => props.draft?.state === 'ready' && props.draft
 const language = computed(() => (props.path.split('.').pop() ?? '').toLowerCase());
 const lineCount = computed(() => props.draft?.state === 'ready' && 'lineCount' in props.draft ? props.draft.lineCount : 0);
 const lineView = computed(() => (props.mode === 'changes' && !!props.diff) || (props.draft?.state === 'ready' && props.draft.kind === 'code'));
-const shownLabel = computed(() => {
-  if (!lineView.value) return lineCount.value ? `${ lineCount.value } lines · scroll for the rest` : 'Scroll for the rest';
-  const total = props.mode === 'changes' && props.diff ? props.segments.reduce((sum, segment) => sum + (segment.type === 'row' ? 1 : 0), 0) : lineCount.value;
-  return `Showing about ${ Math.min(visibleLines.value, total) } of ${ total } lines · scroll for more`;
-});
 const moreLabel = computed(() => {
   const changes = props.moreChanges ?? 0;
   if (changes) return `${ changes.toLocaleString() } more ${ changes === 1 ? 'change' : 'changes' } not shown`;
   return `${ (props.moreRows ?? 0).toLocaleString() } more lines not shown`;
+});
+const shownLabel = computed(() => {
+  if (!lineView.value) return lineCount.value ? `${ lineCount.value } lines · scroll for the rest` : 'Scroll for the rest';
+  const total = props.mode === 'changes' && props.diff ? props.segments.reduce((sum, segment) => sum + (segment.type === 'row' ? 1 : 0), 0) : lineCount.value;
+  const more = props.mode === 'changes' && props.diff && props.moreRows ? ` · ${ moreLabel.value }` : ' · scroll for more';
+  return `Showing about ${ Math.min(visibleLines.value, total) } of ${ total } lines${ more }`;
 });
 const unsupportedLabel = computed(() => {
   if (props.draft?.state !== 'unsupported') return '';
