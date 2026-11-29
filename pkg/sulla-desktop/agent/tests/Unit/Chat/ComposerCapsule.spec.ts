@@ -170,6 +170,13 @@ describe('Capsule chat composer', () => {
     return wrapper;
   }
 
+  /** The halo breathes through its scoped CSS class; the capsule carries one breath half-cycle. */
+  function expectBreathing(duration: string | false): void {
+    expect(capsule().get('.composer-halo--breathing').classes().includes('is-breathing')).toBe(duration !== false);
+    expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('');
+    if (duration) expect((capsule().get('.composer-capsule').element as HTMLElement).style.getPropertyValue('--glow-breath-duration')).toBe(duration);
+  }
+
   function textarea(): HTMLTextAreaElement {
     return capsule().get('textarea.input').element as HTMLTextAreaElement;
   }
@@ -189,7 +196,7 @@ describe('Capsule chat composer', () => {
 
     const messageId = controller.messages.value[0]!.id;
     ['search', 'write'].forEach(tool => { controller.transitionRun({ type: 'spawnTool', messageId, tool }); expect(controller.isRunning.value).toBe(true); controller.transitionRun({ type: 'toolDone' }); expect(controller.isRunning.value).toBe(true); });
-    expect(capsule().get('.composer-halo--breathing').element.style.animation).toContain('composer-glow-breathe');
+    expectBreathing('2.2s');
     expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(true, true);
 
     const visibilityState = vi.spyOn(document, 'visibilityState', 'get');
@@ -197,10 +204,12 @@ describe('Capsule chat composer', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expectBreathing(false);
     visibilityState.mockReturnValue('visible');
     document.dispatchEvent(new Event('visibilitychange'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
+    expectBreathing('2.2s');
     visibilityState.mockRestore();
 
     focus?.mockReturnValue(false);
@@ -215,19 +224,19 @@ describe('Capsule chat composer', () => {
     expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
     controller.stop();
     await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('none');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expectBreathing(false);
 
     const remote = fixture.remoteSessions.at(-1);
     activityFixture.projection.value.agents = [{ state: 'working' }]; await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).toEqual(expect.arrayContaining(['is-running', 'glow-on']));
-    expect(capsule().get('.composer-halo--breathing').element.style.animation).toContain('composer-glow-breathe');
+    expectBreathing('3.8s');
     // Sub-agents only: the status line stays live (same rule as the glow) while the chart root is idle.
     expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(true, false);
     activityFixture.projection.value.agents = [{ state: 'quiet' }]; remote.remote.value = true; remote.running.value = true;
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).toContain('is-running');
     remote.running.value = false; await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('none');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expectBreathing(false);
     expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(false, false);
   });
 

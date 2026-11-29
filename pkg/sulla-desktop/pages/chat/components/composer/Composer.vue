@@ -182,10 +182,10 @@
 
         <div
           class="composer-capsule"
-          :class="glowClasses" :style="{ '--glow-c': glowColor }"
+          :class="glowClasses" :style="{ '--glow-c': glowColor, '--glow-breath-duration': breathDuration }"
           :data-glow-level="glow.state.level"
         >
-          <div class="composer-halo composer-halo--breathing" aria-hidden="true" :style="{ animation: glow.state.active && !glow.state.paused ? breathAnimation : 'none' }" />
+          <div :class="['composer-halo', 'composer-halo--breathing', { 'is-breathing': glow.breathing }]" aria-hidden="true" />
           <div class="composer-halo" aria-hidden="true" />
           <div class="composer-halo composer-halo--stalled" aria-hidden="true" />
           <div
@@ -331,7 +331,9 @@ function updateDocumentVisibility(): void {
 // transcript events, plus the thread's sub-agent check-ins from ChatPage.
 const { primaryColor } = usePrimaryColor(), glow = new ComposerGlow(), glowColor = computed(() => ComposerGlow.resolveColor(primaryColor.value, 'var(--accent)'));
 // Approved mockup: one breath every 4.4s while Sulla works; 7.6s while only its agents work.
-const breathAnimation = computed(() => `composer-glow-breathe ${ statusRunActive.value ? '2.2s' : '3.8s' } ease-in-out infinite alternate`);
+// The animation itself lives in the scoped CSS below: scoped @keyframes are renamed per
+// component, so an inline `animation:` name would never match them.
+const breathDuration = computed(() => ComposerGlow.breathDuration(statusRunActive.value));
 const glowClasses = computed(() => ({
   'is-running':      isRunActive.value,
   'document-hidden': isDocumentHidden.value,
@@ -1021,6 +1023,10 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 .composer-capsule.glow-stalled .composer-halo--breathing { --glow-c: var(--status-warning); --glow-o: .55; }
 .composer-capsule.glow-stalled .composer-halo--stalled { opacity: .55; transition-duration: 1600ms; }
 .composer-capsule.document-hidden .composer-halo { visibility: hidden; transition: none; animation-play-state: paused; }
+/* Must stay in the same scoped block as the @keyframes so the compiler renames both together. */
+.composer-capsule .composer-halo--breathing.is-breathing {
+  animation: composer-glow-breathe var(--glow-breath-duration, 2.2s) ease-in-out infinite alternate;
+}
 @keyframes composer-glow-breathe {
   from { opacity: var(--glow-o); transform: scale(var(--glow-scale-x), .9); }
   to { opacity: min(.95, calc(var(--glow-o) + .22)); transform: scale(var(--glow-scale-x), 1.2); }

@@ -59,6 +59,14 @@ export class ComposerGlow {
     return primaryColor?.trim() || `var(--primary-color-override, ${ accent })`;
   }
 
+  /** Half of one breath (CSS runs it `alternate`): a breath every 4.4 s while Sulla works, 7.6 s while only its agents do. */
+  static readonly breathHalfMs: Readonly<{ root: number; agents: number }> = { root: 2_200, agents: 3_800 };
+
+  /** CSS duration for one direction of the breath. */
+  static breathDuration(rootTurn: boolean): string {
+    return `${ (rootTurn ? ComposerGlow.breathHalfMs.root : ComposerGlow.breathHalfMs.agents) / 1_000 }s`;
+  }
+
   static readonly windowMs = 6_000;
   static readonly deepAfterMs = 2_500;
   static readonly stalledAfterMs = 90_000;
@@ -96,6 +104,11 @@ export class ComposerGlow {
     }
     this.syncTicker();
     this.recompute();
+  }
+
+  /** The halo breathes only while a run is active and the window is visible. */
+  get breathing(): boolean {
+    return this.mutable.active && !this.mutable.paused;
   }
 
   setPaused(paused: boolean): void {
