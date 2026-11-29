@@ -13,7 +13,8 @@ import { BoundedThreadKeyLedger, type StatusRollupItem, type StatusRollupShownEv
 import { StatusSubscriptionWindow } from '../components/composer/StatusSubscriptionWindow';
 import { DetailedTraceProjection } from '../components/transcript/DetailedTraceProjection';
 import type { Message } from '../models/Message';
-import type { WorkerChartSnippetTick, WorkerChartAgent } from '../components/workerChart/WorkerChartController';
+import type { WorkerChartSnippetTick } from '../components/workerChart/WorkerChartController';
+import type { WorkerChartAgent } from '../components/workerChart/workerChartModel';
 import { ActivityTrail } from '../messages/sideDock';
 import { ThreadAgentActivityMapper, type ThreadAgentRunningActionStatus } from './ThreadAgentActivityMapper';
 import { ThreadAgentEventBuffer, ThreadAgentEventProjectionDiff, ThreadAgentHistoryCursor } from './ThreadAgentActivityEvents';

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { nextTick, ref, type Ref } from 'vue';
 
@@ -71,6 +71,23 @@ vi.mock('@pkg/pages/chat/services/VoiceSessionAdapter', async() => {
 vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
   const { ref } = await import('vue');
   class RemoteChatSession {
+    declare remote: Ref<boolean>;
+    declare available: Ref<boolean>;
+    declare running: Ref<boolean>;
+    declare bound: Ref<unknown>;
+    declare selected: Ref<unknown>;
+    declare chosen: Ref<boolean>;
+    declare models: Ref<{ providerId: string; modelId: string }[]>;
+    declare model: Ref<unknown>;
+    declare pickerDevices: Ref<unknown[]>;
+    declare status: Ref<string>;
+    declare note: Ref<string>;
+    declare select: Mock<(selected: unknown) => void>;
+    declare sendDraft: Mock;
+    declare canSend: Mock<() => boolean>;
+    declare refresh: Mock;
+    declare mount: Mock;
+    declare dispose: Mock;
     constructor() {
       const device = { id: 'fixture-device', name: 'Fixture device', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
       this.remote = ref(false);
@@ -84,7 +101,7 @@ vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
       this.pickerDevices = ref([device]);
       this.status = ref('Disconnected');
       this.note = ref('');
-      this.select = vi.fn(selected => { this.selected.value = selected; this.chosen.value = true; });
+      this.select = vi.fn((selected: unknown) => { this.selected.value = selected; this.chosen.value = true; });
       this.sendDraft = vi.fn();
       this.canSend = vi.fn(() => true);
       this.refresh = vi.fn();
@@ -172,7 +189,7 @@ describe('Capsule chat composer', () => {
   /** The halo breathes through its scoped CSS class; the capsule carries one breath half-cycle. */
   function expectBreathing(duration: string | false): void {
     expect(capsule().get('.composer-halo--breathing').classes().includes('is-breathing')).toBe(duration !== false);
-    expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('');
+    expect((capsule().get('.composer-halo--breathing').element as HTMLElement).style.animation).toBe('');
     if (duration) expect((capsule().get('.composer-capsule').element as HTMLElement).style.getPropertyValue('--glow-breath-duration')).toBe(duration);
   }
 

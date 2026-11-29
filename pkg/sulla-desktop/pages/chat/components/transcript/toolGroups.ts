@@ -10,7 +10,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
 import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
-import type { Message } from '../../models/Message';
+import type { Message, ToolMessage } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 
 export type CardMessage = Exclude<Message, { kind: 'thinking' | 'tool' }>;

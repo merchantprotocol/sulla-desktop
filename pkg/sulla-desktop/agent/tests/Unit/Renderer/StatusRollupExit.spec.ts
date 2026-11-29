@@ -49,7 +49,7 @@ describe('StatusRollup ghost exit', () => {
     await wrapper.setProps({ checkIns: [first, second, third] });
     await nextTick();
 
-    const initial = Array.from(wrapper.element.querySelectorAll<HTMLElement>('.status-rollup__ghost'));
+    const initial = Array.from((wrapper.element as HTMLElement).querySelectorAll<HTMLElement>('.status-rollup__ghost'));
     expect(initial.map(ghost => ghost.textContent)).toEqual([
       expect.stringContaining(first.text), expect.stringContaining(second.text),
     ]);
