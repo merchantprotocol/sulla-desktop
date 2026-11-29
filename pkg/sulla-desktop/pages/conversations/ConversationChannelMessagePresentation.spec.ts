@@ -22,8 +22,8 @@ const message = (
 } as ConversationChannelMessage);
 
 describe('ConversationChannelMessagePresentation', () => {
-  it('orders server sequence, inserts one divider per local day, and groups adjacent authors', () => {
-    // risk: data accuracy; out-of-order API fixtures must display the same chronology and grouping as Cloud
+  it('orders server sequence and inserts one divider per local day without grouping message rows', () => {
+    // risk: data accuracy; every message must retain its own Cloud-style author header
     const presenter = new ConversationChannelMessagePresentation({ locale: 'en-US' });
     const entries = presenter.timeline([
       message('m3', 3, 'u1', '2026-11-28T10:06:00.000Z', 'third'),
@@ -35,10 +35,21 @@ describe('ConversationChannelMessagePresentation', () => {
     expect(entries.map((entry) => entry.kind === 'message' ? entry.message.id : entry.kind)).toEqual([
       'day', 'm1', 'm2', 'm3', 'day', 'm4',
     ]);
-    expect(entries.filter((entry) => entry.kind === 'message').map((entry) => entry.groupPosition)).toEqual([
-      'first', 'middle', 'last', 'single',
+    expect(entries.filter((entry) => entry.kind === 'message').map((entry) => entry.message.id)).toEqual([
+      'm1', 'm2', 'm3', 'm4',
     ]);
     expect(entries.filter((entry) => entry.kind === 'day')).toHaveLength(2);
+  });
+
+  it('parses Cloud mention tokens with any non-angle-bracket user id', () => {
+    // risk: data accuracy; agent/member IDs outside the former character allowlist must keep their identity
+    const presenter = new ConversationChannelMessagePresentation();
+    const segments = presenter.messageBody('Hi <@agent/user+ops@example.test>');
+
+    expect(segments).toEqual([
+      { kind: 'text', text: 'Hi ' },
+      { kind: 'mention', userId: 'agent/user+ops@example.test', label: '@Member' },
+    ]);
   });
 
   it('projects mentions, links, code, emoji and hostile markup as text-only segments', () => {

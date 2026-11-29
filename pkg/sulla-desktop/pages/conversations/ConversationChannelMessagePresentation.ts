@@ -11,8 +11,6 @@ export type ConversationChannelMessageSegment =
   | { kind: 'link'; text: string; href: string }
   | { kind: 'inline-code' | 'code-block'; text: string };
 
-export type ConversationChannelMessageGroupPosition = 'single' | 'first' | 'middle' | 'last';
-
 export interface ConversationChannelDayDivider {
   kind: 'day';
   key: string;
@@ -29,7 +27,6 @@ export interface ConversationChannelMessageEntry {
   avatarInitials: string;
   timeLabel: string;
   dateKey: string;
-  groupPosition: ConversationChannelMessageGroupPosition;
   segments: ConversationChannelMessageSegment[];
 }
 
@@ -46,12 +43,10 @@ interface OrderedMessage {
 
 /** Projects API messages into safe, ordered timeline entries for the Vue message list. */
 export class ConversationChannelMessagePresentation {
-  private readonly groupWindowMs: number;
   private readonly locale?: string;
 
-  constructor(options: { locale?: string; groupWindowMs?: number } = {}) {
+  constructor(options: { locale?: string } = {}) {
     this.locale = options.locale;
-    this.groupWindowMs = Math.max(0, options.groupWindowMs ?? 5 * 60 * 1000);
   }
 
   timeline(
@@ -83,14 +78,7 @@ export class ConversationChannelMessagePresentation {
         });
       }
       if (dateKey) previousDateKey = dateKey;
-      entries.push(this.messageEntry(
-        current,
-        ordered[index - 1]?.message,
-        ordered[index + 1]?.message,
-        dateKey,
-        names,
-        viewerUserId,
-      ));
+      entries.push(this.messageEntry(current, dateKey, names, viewerUserId));
     }
     return entries;
   }
@@ -101,7 +89,7 @@ export class ConversationChannelMessagePresentation {
     const token = new RegExp(
       fence + '([A-Za-z0-9_-]*)\\r?\\n([\\s\\S]*?)' + fence
         + '|' + tick + '([^' + tick + '\\n]+)' + tick
-        + '|<@([A-Za-z0-9._:-]+)>|https?:\\/\\/[^\\s<]+',
+        + '|<@([^>]+)>|https?:\\/\\/[^\\s<]+',
       'g',
     );
     const segments: ConversationChannelMessageSegment[] = [];
@@ -132,8 +120,6 @@ export class ConversationChannelMessagePresentation {
 
   private messageEntry(
     current: OrderedMessage,
-    previous: ConversationChannelMessage | undefined,
-    next: ConversationChannelMessage | undefined,
     dateKey: string,
     names: ReadonlyMap<string, string>,
     viewerUserId?: string,
@@ -141,9 +127,6 @@ export class ConversationChannelMessagePresentation {
     const message = current.message;
     const authorId = this.authorId(message);
     const authorName = names.get(authorId) || (authorId && authorId === viewerUserId ? 'You' : 'Member');
-    const previousJoins = previous !== undefined && this.isSameGroup(previous, message, dateKey);
-    const nextJoins = next !== undefined && this.isSameGroup(message, next, dateKey);
-    const groupPosition = previousJoins ? (nextJoins ? 'middle' : 'last') : (nextJoins ? 'first' : 'single');
     const date = current.timestamp === undefined ? undefined : new Date(current.timestamp);
     const body = typeof message.body === 'string' ? message.body : '';
     return {
@@ -155,7 +138,6 @@ export class ConversationChannelMessagePresentation {
       avatarInitials: this.initials(authorName),
       timeLabel: date ? date.toLocaleTimeString(this.locale, { hour: 'numeric', minute: '2-digit' }) : '',
       dateKey,
-      groupPosition,
       segments: this.messageBody(body, names),
     };
   }
@@ -191,15 +173,6 @@ export class ConversationChannelMessagePresentation {
 
   private dateKey(date: Date): string {
     return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
-  }
-
-  private isSameGroup(left: ConversationChannelMessage, right: ConversationChannelMessage, dateKey: string): boolean {
-    const authorId = this.authorId(left);
-    if (!dateKey || !authorId || authorId !== this.authorId(right)) return false;
-    const leftTime = this.timestamp(left);
-    const rightTime = this.timestamp(right);
-    if (leftTime === undefined || rightTime === undefined || rightTime < leftTime || rightTime - leftTime > this.groupWindowMs) return false;
-    return this.dateKey(new Date(leftTime)) === dateKey && this.dateKey(new Date(rightTime)) === dateKey;
   }
 
   private initials(name: string): string {

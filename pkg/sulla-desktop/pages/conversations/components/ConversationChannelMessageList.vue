@@ -14,6 +14,7 @@ const props = withDefaults(defineProps<{
   messages: readonly ConversationChannelMessage[];
   serverId: string;
   channelId: string;
+  serverVisibility?: 'organization' | 'public';
   serverName?: string;
   channelName?: string;
   description?: string;
@@ -28,6 +29,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   serverName: '',
   channelName: '',
+  serverVisibility: 'organization',
   description: '',
   loading: false,
   historyError: null,
@@ -83,6 +85,7 @@ const stateKind = computed<'welcome' | 'empty' | 'loading' | 'history-error' | n
           :entry="entry"
           :server-id="serverId"
           :channel-id="channelId"
+          :server-visibility="serverVisibility"
           :capabilities="capabilities"
           :can-manage-pins="canManagePins"
           :busy="busyMessageIds.has(entry.message.id)"

@@ -26,10 +26,6 @@
 .cc-inline-code { padding: 1px 4px; }
 .cc-code-block { display: block; overflow-x: auto; padding: 8px 10px; white-space: pre; }
 .cc-avatar { display: grid; width: 26px; height: 26px; flex: none; place-items: center; border-radius: 50%; background: color-mix(in srgb, var(--accent-primary) 45%, var(--surface-1, var(--bg-surface))); color: var(--text-on-accent, var(--text-primary)); font-size: 11px; font-weight: 700; }
-.cc-message.cc-group-middle .cc-avatar,
-.cc-message.cc-group-last .cc-avatar { visibility: hidden; }
-.cc-message.cc-group-middle .cc-message-header,
-.cc-message.cc-group-last .cc-message-header { display: none; }
 .cc-message-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 6px; }
 .cc-message-actions button,
 .cc-reactions button,
@@ -64,19 +60,19 @@
 .cc-compose textarea::placeholder { color: var(--text-muted); }
 .cc-compose-foot { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 11px; }
 .cc-compose-foot > span { flex: 1; }
-.cc-compose-foot button { padding: 5px 9px; }
+.cc-compose-foot button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; }
+.cc-compose-foot button svg { width: 16px; height: 16px; flex: none; }
 .cc-compose-foot .cc-send { border-color: var(--accent-primary); background: var(--accent-primary); color: var(--text-on-accent, var(--text-primary)); font-weight: 600; }
 .cc-compose-error { margin: 5px 0 0; color: var(--status-error); font-size: 11px; }
 .cc-mention-picker { position: absolute; z-index: 2; bottom: calc(100% + 7px); left: 10px; display: grid; min-width: 200px; max-height: 220px; gap: 2px; overflow: auto; padding: 5px; border: 1px solid var(--border-default); border-radius: 9px; background: var(--surface-1, var(--bg-surface)); box-shadow: var(--shadow-md, var(--shadow-sm, none)); }
 .cc-mention-picker button { padding: 6px 8px; border: 0; text-align: left; }
 .cc-mention-picker button:hover { background: var(--accent-dim); }
-.cc-thread-pane { display: flex; flex: 0 0 361px; flex-direction: column; overflow: hidden; border-left: 1px solid var(--border-subtle); }
+.cc-thread-pane { display: flex; flex: 0 1 42%; min-width: 170px; flex-direction: column; overflow: hidden; border-left: 1px solid var(--border-subtle); }
 .cc-thread-header { display: flex; min-height: 57px; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border-subtle); }
 .cc-thread-header h3 { margin: 0; font-size: 13px; font-weight: 650; }
-.cc-thread-header button { padding: 4px 8px; }
+.cc-thread-header-actions { display: flex; align-items: center; gap: 6px; }
+.cc-thread-header-actions button { padding: 4px 8px; }
 .cc-thread-content { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 12px; overflow-y: auto; padding: 14px; }
-.cc-thread-paging { display: flex; justify-content: center; }
-.cc-thread-paging button { padding: 5px 9px; }
 .cc-thread-reply { display: grid; flex: none; gap: 7px; margin: 8px 12px 12px; padding: 9px; border: 1px solid var(--border-default); border-radius: 10px; background: var(--surface-1, var(--bg-surface)); }
 .cc-thread-reply label { color: var(--text-secondary); font-size: 11px; font-weight: 600; }
 .cc-thread-reply textarea { min-height: 48px; resize: vertical; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-1, var(--bg-surface)); color: var(--text-primary); font: inherit; }
@@ -85,4 +81,7 @@
 @media (max-width: 700px) {
   .cc-messages { padding-right: 14px; padding-left: 14px; }
   .cc-compose { margin-right: 14px; margin-left: 14px; }
+}
+@media (max-width: 850px) {
+  .cc-thread-pane { min-width: 0; border-left: 0; border-top: 1px solid var(--border-subtle); }
 }

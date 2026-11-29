@@ -71,10 +71,13 @@ describe('ConversationChannelMessageList', () => {
     ]);
     expect(wrapper.find('script').exists()).toBe(false);
     expect(wrapper.find('a').attributes('href')).toBe('https://example.test/');
+    expect(wrapper.findAll('.cc-message-header')).toHaveLength(3);
+    expect(wrapper.findAll('.cc-avatar')).toHaveLength(3);
 
     const reaction = wrapper.get('button[aria-label="React 🔥"]');
     expect(reaction.attributes('aria-pressed')).toBe('true');
     expect(reaction.text()).toContain('3');
+    expect(wrapper.get('button[aria-label="React 👍"]').text()).toBe('👍');
     await reaction.trigger('click');
     expect(wrapper.emitted('reaction')?.[0]).toEqual([{
       serverId: 'server-a',
@@ -96,6 +99,7 @@ describe('ConversationChannelMessageList', () => {
   it('forwards stored agent cards to the named slot and exposes loading, welcome, and history error states', async () => {
     // risk: privacy; the card adapter receives only the stored public card and state transitions remain explicit
     const agentMessage = makeMessage('agent-1', 1, 'owner-a', '2026-11-28T12:00:00.000Z', 'Stored note', {
+      authorAgentId: 'agent-a',
       kind: 'a2a',
       agentCard: {
         agentId: 'agent-a',
@@ -113,6 +117,8 @@ describe('ConversationChannelMessageList', () => {
         channelId: 'channel-a',
         channelName: 'agents',
         serverName: 'Design',
+        names: new Map([['owner-a', 'Ada Owner']]),
+        serverVisibility: 'organization',
       },
       slots: {
         'agent-card': ({ message }: { message: ConversationChannelMessage }) => h('strong', { class: 'stored-card' }, message.agentCard?.displayName),
@@ -130,5 +136,51 @@ describe('ConversationChannelMessageList', () => {
     expect(wrapper.emitted('retry-history')).toEqual([[]]);
     await wrapper.setProps({ historyError: null, channelName: '' });
     expect(wrapper.find('.cc-empty').exists()).toBe(true);
+  });
+
+  it('renders validated agent provenance by default and keeps a same-owner human row header', async () => {
+    // risk: provenance/privacy; agent-authored content must not appear as the owner's own words
+    const agentMessage = makeMessage('agent-1', 1, 'owner-a', '2026-11-28T12:00:00.000Z', 'Stored note', {
+      authorAgentId: 'agent-a',
+      kind: 'a2a',
+      agentCard: {
+        agentId: 'agent-a',
+        ownerUserId: 'owner-a',
+        displayName: 'Studio Agent',
+        risk: 'low',
+        provenance: 'owner_attributed',
+        status: 'stored',
+      },
+    });
+    const humanMessage = makeMessage('human-2', 2, 'owner-a', '2026-11-28T12:02:00.000Z', 'Human follow-up');
+    const names = new Map([['owner-a', 'Ada Owner']]);
+    const wrapper = mount(ConversationChannelMessageList, {
+      props: {
+        messages: [agentMessage, humanMessage],
+        serverId: 'server-a',
+        channelId: 'channel-a',
+        channelName: 'agents',
+        serverVisibility: 'organization',
+        names,
+      },
+    });
+
+    expect(wrapper.findAll('.cc-message-header')).toHaveLength(2);
+    expect(wrapper.text()).toContain('Agent agent-a');
+    expect(wrapper.text()).toContain('Attributed by Ada Owner');
+    expect(wrapper.text()).toContain('Storage only, not delivery or read confirmation');
+    expect(wrapper.text()).toContain('Human follow-up');
+    expect(wrapper.find('.conversation-server-a2a-card').exists()).toBe(true);
+
+    const invalidCard = {
+      ...agentMessage,
+      id: 'invalid-agent',
+      agentCard: { ...agentMessage.agentCard!, agentId: 'different-agent' },
+    };
+    await wrapper.setProps({ messages: [invalidCard] });
+    expect(wrapper.find('.conversation-server-a2a-card').exists()).toBe(false);
+    expect(wrapper.get('.cc-message-header strong').text()).toBe('Agent agent-a · attributed by Ada Owner');
+    expect(wrapper.text()).not.toContain('Storage only, not delivery or read confirmation');
+    expect(wrapper.text()).not.toContain('Attributed by Ada Owner');
   });
 });

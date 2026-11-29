@@ -1,6 +1,6 @@
 <!-- Sulla Desktop · https://sulladesktop.com · SPDX-License-Identifier: GPL-2.0-or-later -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useSlots, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue';
 import type {
   ConversationChannelCapabilities,
   ConversationChannelPinRequest,
@@ -12,9 +12,11 @@ import ConversationChannelStates from './ConversationChannelStates.vue';
 
 const props = withDefaults(defineProps<{
   model: ConversationChannelThreadPaneModel;
+  orgId: string;
   serverId: string;
   channelId: string;
   rootId: string;
+  serverVisibility?: 'organization' | 'public';
   capabilities: ConversationChannelCapabilities;
   canReply?: boolean;
   canManagePins?: boolean;
@@ -27,6 +29,7 @@ const props = withDefaults(defineProps<{
   canReply: false,
   canManagePins: false,
   online: true,
+  serverVisibility: 'organization',
   names: () => new Map(),
   viewerUserId: '',
   presentation: () => new ConversationChannelMessagePresentation(),
@@ -45,8 +48,10 @@ const slots = useSlots();
 const hasAgentCardSlot = computed(() => Boolean(slots['agent-card']));
 const state = ref(props.model.state);
 const replyBody = ref('');
+const threadContent = ref<HTMLElement | null>(null);
 let currentModel = props.model;
 let unsubscribe = currentModel.subscribe((nextState) => { state.value = nextState; });
+let scopeRevision = 0;
 
 watch(() => props.model, (nextModel) => {
   unsubscribe();
@@ -56,18 +61,19 @@ watch(() => props.model, (nextModel) => {
 });
 
 watch(
-  () => [props.model, props.serverId, props.channelId, props.rootId] as const,
-  ([model, serverId, channelId, rootId]) => {
-    if (serverId && channelId && rootId) {
+  () => [props.model, props.orgId, props.serverId, props.channelId, props.rootId] as const,
+  ([model, orgId, serverId, channelId, rootId]) => {
+    if (orgId && serverId && channelId && rootId) {
       void model.load({ serverId, channelId, rootId });
     } else {
       model.close();
     }
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 );
 
-watch(() => [props.serverId, props.channelId, props.rootId] as const, () => {
+watch(() => [props.orgId, props.serverId, props.channelId, props.rootId] as const, () => {
+  scopeRevision += 1;
   replyBody.value = '';
 });
 
@@ -85,7 +91,18 @@ function reload(): void {
 }
 
 async function loadOlder(): Promise<void> {
-  await props.model.loadOlder();
+  const model = props.model;
+  const scopeRevisionAtRequest = scopeRevision;
+  const scopeKey = [props.orgId, props.serverId, props.channelId, props.rootId].join(':');
+  const content = threadContent.value;
+  const scrollHeight = content?.scrollHeight ?? 0;
+  const scrollTop = content?.scrollTop ?? 0;
+  await model.loadOlder();
+  await nextTick();
+  if (content && threadContent.value === content && props.model === model && scopeRevision === scopeRevisionAtRequest
+    && [props.orgId, props.serverId, props.channelId, props.rootId].join(':') === scopeKey) {
+    content.scrollTop = scrollTop + content.scrollHeight - scrollHeight;
+  }
 }
 
 async function submitReply(): Promise<void> {
@@ -103,7 +120,18 @@ async function submitReply(): Promise<void> {
   <aside class="cc-thread-pane" aria-label="Thread">
     <header class="cc-thread-header">
       <h3>Thread</h3>
-      <button type="button" aria-label="Close thread" @click="emit('close')">×</button>
+      <div class="cc-thread-header-actions">
+        <button
+          v-if="state.hasMore"
+          type="button"
+          aria-label="Load older replies"
+          :disabled="state.loadingOlder"
+          @click="loadOlder"
+        >
+          {{ state.loadingOlder ? 'Loading…' : 'Older' }}
+        </button>
+        <button type="button" aria-label="Close thread" @click="emit('close')">×</button>
+      </div>
     </header>
     <ConversationChannelStates
       v-if="state.loading && !state.root"
@@ -115,7 +143,7 @@ async function submitReply(): Promise<void> {
       :error-message="state.loadError"
       @retry="reload"
     />
-    <div v-else class="cc-thread-content" role="log" aria-live="polite">
+    <div v-else ref="threadContent" class="cc-thread-content" role="log" aria-live="polite">
       <template v-for="entry in entries" :key="entry.key">
         <div v-if="entry.kind === 'day'" class="cc-day" role="separator">
           <span>{{ entry.label }}</span>
@@ -125,6 +153,7 @@ async function submitReply(): Promise<void> {
           :entry="entry"
           :server-id="serverId"
           :channel-id="channelId"
+          :server-visibility="serverVisibility"
           :capabilities="capabilities"
           :show-thread-button="false"
           :can-manage-pins="canManagePins"
@@ -139,11 +168,6 @@ async function submitReply(): Promise<void> {
       </template>
       <p v-if="state.root && !state.replies.length && !state.loading" role="status">No replies yet.</p>
       <div v-if="state.pageError" class="cc-thread-error" role="status">{{ state.pageError }}</div>
-      <nav v-if="state.hasMore" class="cc-thread-paging" aria-label="Thread history pages">
-        <button type="button" :disabled="state.loadingOlder" @click="loadOlder">
-          {{ state.loadingOlder ? 'Loading…' : 'Load older replies' }}
-        </button>
-      </nav>
     </div>
     <form
       v-if="state.root && canReply && !state.loading && !state.loadError"

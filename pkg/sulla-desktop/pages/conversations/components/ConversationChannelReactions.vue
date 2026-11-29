@@ -44,7 +44,7 @@ function toggle(emoji: string): void {
       :aria-pressed="reaction.reacted"
       @click="toggle(reaction.emoji)"
     >
-      {{ reaction.emoji }}<span class="cc-reaction-count">{{ reaction.count }}</span>
+      {{ reaction.emoji }}<span v-if="reaction.count > 0" class="cc-reaction-count">{{ reaction.count }}</span>
     </button>
   </div>
 </template>

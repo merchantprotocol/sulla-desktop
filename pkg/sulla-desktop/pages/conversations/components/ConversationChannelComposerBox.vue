@@ -7,6 +7,8 @@ import {
   type ConversationChannelTarget,
 } from '../ConversationChannelComposer';
 
+defineOptions({ inheritAttrs: false });
+
 interface ConversationChannelMentionCandidate {
   id: string;
   name: string;
@@ -30,7 +32,6 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits<{
-  submit: [submission: ConversationChannelSubmission];
   sent: [submission: ConversationChannelSubmission];
   'send-error': [payload: { submission: ConversationChannelSubmission; error: unknown }];
   'draft-change': [body: string];
@@ -100,6 +101,7 @@ function toggleMentionPicker(): void {
 }
 
 async function selectMention(candidate: ConversationChannelMentionCandidate): Promise<void> {
+  if (!mentionOpen.value) return;
   const cursor = textarea.value?.selectionStart ?? draft.value.length;
   const range = mentionRange.value ?? { start: cursor, end: cursor };
   const token = '<@' + candidate.id + '> ';
@@ -117,6 +119,12 @@ async function selectMention(candidate: ConversationChannelMentionCandidate): Pr
   textarea.value?.setSelectionRange(nextCursor, nextCursor);
 }
 
+function onMentionOptionKeydown(event: KeyboardEvent, candidate: ConversationChannelMentionCandidate): void {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  event.preventDefault();
+  void selectMention(candidate);
+}
+
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && mentionOpen.value) {
     event.preventDefault();
@@ -124,7 +132,7 @@ function onKeydown(event: KeyboardEvent): void {
     mentionRange.value = null;
     return;
   }
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     void submitMessage();
   }
@@ -136,7 +144,6 @@ async function submitMessage(): Promise<void> {
   const submission = props.composer.capture(submittedTarget, draft.value);
   if (!submission || submission.body.length > 4000) return;
   const send = props.sendMessage;
-  emit('submit', submission);
   localSending.value = true;
   sendError.value = null;
   try {
@@ -170,30 +177,44 @@ async function submitMessage(): Promise<void> {
     />
     <div class="cc-compose-foot">
       <button
+        type="button"
+        class="cc-attach-unavailable"
+        disabled
+        title="Attachments aren’t available in channels"
+        aria-label="Attachments aren’t available in channels"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 11l-8 8a5 5 0 0 1-7-7l9-9a3 3 0 0 1 4 4l-9 9a1 1 0 0 1-2-2l8-8" />
+        </svg>
+      </button>
+      <button
         v-if="mentions.length"
         type="button"
-        aria-label="Insert a mention"
+        title="Mention a member"
+        aria-label="Mention a member"
         :aria-expanded="mentionOpen"
-        aria-haspopup="listbox"
         @click="toggleMentionPicker"
       >
-        @
+        @ Member
       </button>
       <span>{{ online ? 'Enter to send · Shift+Enter for a new line' : 'Offline · message will stay in this draft' }}</span>
-      <small aria-live="polite">{{ draft.length }}/4000</small>
       <button class="cc-send" type="submit" :disabled="!canSend">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 12l16-8-6 16-2-7z" />
+        </svg>
         {{ isSending ? 'Sending…' : 'Send' }}
       </button>
     </div>
     <p v-if="mentionError" class="cc-compose-error" role="status">{{ mentionError }}</p>
     <p v-if="sendError" class="cc-compose-error" role="status">{{ sendError }}</p>
-    <div v-if="mentionOpen" id="cc-mention-picker" class="cc-mention-picker" role="listbox" aria-label="Mention a member">
+    <div v-if="mentionOpen" id="cc-mention-picker" class="cc-mention-picker" role="group" aria-label="Mention a member">
       <button
         v-for="candidate in filteredMentions"
         :key="candidate.id"
         type="button"
-        role="option"
         @mousedown.prevent="selectMention(candidate)"
+        @click="selectMention(candidate)"
+        @keydown="onMentionOptionKeydown($event, candidate)"
       >
         {{ candidate.name }}
       </button>
