@@ -139,6 +139,8 @@ class TranscriptFixture {
   lastRunContextMessages: ChatMessage[] = [];
   /** Real stream extractor to run tokens through; identity when unset. */
   extractor: { processChunk(token: string, ctx: any): string } | undefined;
+  /** Deliver provider tool cards (ToolExecutor's bus messages) to this chat, as the app's message bus does. */
+  routeToolCards = false;
   private readonly dispatcher = createMessageDispatcher();
 
   constructor() {
@@ -148,6 +150,12 @@ class TranscriptFixture {
   emit(data: Record<string, unknown>): void {
     this.emitted.push({ ...data });
     this.dispatcher.dispatch(this.context as any, 'fixture-agent', 'fixture-thread', { type: 'assistant_message', data } as any);
+    this.adapter.syncMessages();
+  }
+
+  /** One raw bus message (e.g. a `progress` tool card) delivered to the same dispatcher the chat uses. */
+  dispatchRaw(message: { type: string; data: Record<string, unknown> }): void {
+    this.dispatcher.dispatch(this.context as any, 'fixture-agent', 'fixture-thread', message as any);
     this.adapter.syncMessages();
   }
 
@@ -207,6 +215,13 @@ class TranscriptFixture {
       fixture.emit({ content, role, kind, thread_id: 'fixture-thread', ...extras });
       return true;
     };
+    if (this.routeToolCards) {
+      // The real bus send is synchronous up to ipcRenderer.send; deliver the same way.
+      vi.spyOn(node.toolExecutor, 'dispatchToWebSocket').mockImplementation(async(_connection: unknown, message: unknown) => {
+        fixture.dispatchRaw(message as { type: string; data: Record<string, unknown> });
+        return true;
+      });
+    }
     return node;
   }
 
@@ -274,9 +289,10 @@ class ContainerReplayFixture {
 
   constructor(private readonly transcript: TranscriptFixture, clockStepMs = 100) {
     this.stream = new ContainerReplyStream(
-      (content, kind, replyStreamId, replyDisposition) => this.transcript.emit({
+      (content, kind, replyStreamId, replyDisposition, replySegment) => this.transcript.emit({
         content, role: 'assistant', kind, thread_id: 'fixture-thread',
         ...(replyStreamId ? { replyStreamId } : {}), ...(replyDisposition ? { replyDisposition } : {}),
+        ...(replySegment !== undefined ? { replySegment } : {}),
       }),
       new StreamSegmentPolicy(() => `container-segment-${ ++this.ids }`),
       () => (this.clock += clockStepMs),
@@ -1113,4 +1129,52 @@ it.each([
 
   expect(fixture.emitted.filter(message => message.kind === 'text').map(message => message.content)).toEqual([final]);
   expect(fixture.replyTexts()).toEqual([...streamed, final]);
+});
+
+// risk: data accuracy — Claude Code hands BaseNode every line of one stdout chunk synchronously, while
+// ProviderToolTranscript sends the tool card a microtask later. The card then lands between two chunks
+// of the answer bubble and seals it; the answer's next chunk must update that bubble, never add a copy.
+it('shows the answer once when its tool card arrives after the answer bubble opened', async() => {
+  const fixture = new TranscriptFixture();
+  fixture.routeToolCards = true;
+  const before = 'Let me check the logs.';
+  const after = 'The logs show the job finished at 10:42 with no errors.';
+  await fixture.replayAgentProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      // One stdout chunk: text, tool_use, tool_result and the next message, with no await in between.
+      callbacks.onToken(before);
+      callbacks.onToolStarted({ toolUseId: 'toolu_1', toolName: 'Read', input: { file_path: 'logs/job.log' } });
+      callbacks.onToolEvent({ toolUseId: 'toolu_1', toolName: 'Read', input: { file_path: 'logs/job.log' }, result: 'exit 0', resultChars: 6 });
+      callbacks.onToken(after);
+      return { content: `${ before }\n\n${ after }`, metadata: { model: 'fixture-model' } };
+    },
+  }, 'done');
+
+  const replyRows = fixture.context.messages.filter(message => message.kind === 'streaming');
+  expect(fixture.context.messages.some(message => message.kind === 'tool')).toBe(true);
+  expect(replyRows.map(message => [message.content, message.replySegment])).toEqual([[before, 0], [after, 1]]);
+  expect(fixture.replyTexts()).toEqual([before, after]);
+  const repliesAt = (level: 'fatal' | 'info' | 'debug') => fixture.reporting.entries(fixture.chat.messages.value, level)
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(repliesAt('fatal')).toEqual([after]);
+  expect(repliesAt('info')).toEqual([before, after]);
+  expect(repliesAt('debug')).toEqual([before, after]);
+});
+
+// risk: data accuracy — a container reply bubble is identified by its segment id alone. Another tool card
+// on the same chat (the parent's or a sibling's) can seal it mid-message; its later chunks still update it.
+it('keeps a container reply in one bubble when an unrelated tool card seals it mid-message', () => {
+  const fixture = new TranscriptFixture();
+  const container = new ContainerReplayFixture(fixture);
+  container.stream.handleProviderEvent(claudeMessage('message_start'));
+  container.stream.handleProviderEvent(claudeText('The job '));
+  fixture.dispatchRaw({ type: 'progress', data: { phase: 'tool_call', toolRunId: 'parent-tool-1', toolName: 'exec', args: {}, thread_id: 'fixture-thread' } });
+  container.stream.handleProviderEvent(claudeText('finished.'));
+  container.stream.handleProviderEvent(claudeMessage('message_stop'));
+  container.stream.close('completed');
+
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming').map(message => message.content)).toEqual(['The job finished.']);
+  expect(fixture.replyTexts()).toEqual(['The job finished.']);
 });
