@@ -126,7 +126,7 @@ export class VaultViewManager {
   ): Promise<boolean> {
     const requestedAt = performance.now();
     if (!this.isCurrent(reservation)) {
-      this.logOpenExit('reservation stale before view show', requestedAt, preparedView?.view ?? null);
+      this.logOpenExit('reservation stale before view show', requestedAt);
       this.discardPreparedView(preparedView ?? null);
       return false;
     }
@@ -139,7 +139,7 @@ export class VaultViewManager {
       if (!state || state.window !== window || window.isDestroyed()) throw new Error('Vault parent window is unavailable');
     } catch (error) {
       // The prepared renderer and its session are not adopted yet; nothing else would close them.
-      this.logOpenExit('view validation failed', requestedAt, preparedView?.view ?? state?.view ?? null);
+      this.logOpenExit('view validation failed', requestedAt);
       this.discardPreparedView(preparedView ?? null);
       throw error;
     }
@@ -148,7 +148,7 @@ export class VaultViewManager {
     if (!state.view || state.view.webContents.isDestroyed() || !state.isolatedSession) {
       const created = preparedView ?? state.preparedView ?? await this.createView(window);
       if (!this.isCurrent(reservation)) {
-        this.logOpenExit('reservation superseded during view creation', startedAt, created.view);
+        this.logOpenExit('reservation superseded during view creation', startedAt);
         if (state.preparedView !== created) this.discardCreatedView(created);
         return false;
       }
@@ -172,7 +172,7 @@ export class VaultViewManager {
     const targetChanged = sessionExpired || !oldTarget || !this.samePageTarget(oldTarget, target);
     const dispose = host?.onDisposed(() => this.destroyOwner(reservation.ownerId, window));
     if (host && !dispose) {
-      this.logOpenExit('tab host disposed before attachment', startedAt, view);
+      this.logOpenExit('tab host disposed before attachment', startedAt);
       this.destroyOwner(reservation.ownerId, window);
       return false;
     }
@@ -193,14 +193,14 @@ export class VaultViewManager {
       const previousPaint = state.themeUpdate;
       if (targetChanged) await view.webContents.loadURL(target.toString());
       if (!this.isCurrent(reservation)) {
-        this.logOpenExit('reservation superseded while loading vault UI', startedAt, view);
+        this.logOpenExit('reservation superseded while loading vault UI', startedAt);
         return false;
       }
       state.targetUrl = target.toString();
       await (state.themeUpdate === previousPaint ? this.paintTheme(state, view) : state.themeUpdate);
     } catch (error) {
       if (!this.isCurrent(reservation)) {
-        this.logOpenExit('reservation superseded after view load failure', startedAt, view);
+        this.logOpenExit('reservation superseded after view load failure', startedAt);
         return false;
       }
       this.destroyOwner(reservation.ownerId, window);
@@ -208,14 +208,14 @@ export class VaultViewManager {
     }
 
     if (!this.isCurrent(reservation)) {
-      this.logOpenExit('reservation superseded before view attach', startedAt, view);
+      this.logOpenExit('reservation superseded before view attach', startedAt);
       return false;
     }
     state.ready = true;
     this.placeView(state);
     const loadURLMs = Math.round(performance.now() - loadStartedAt);
     timings?.onLoadURLComplete?.(loadURLMs);
-    console.info(`[VaultView] open timing waitUntilStarted=${timings?.waitUntilStartedMs ?? 0}ms createHumanSession=${timings?.createHumanSessionMs ?? 0}ms createView=${timings?.createViewMs ?? Math.round(loadStartedAt - startedAt)}ms loadURL=${loadURLMs}ms total=${Math.round(performance.now() - (timings?.requestedAt ?? startedAt))}ms viewId=${ view.webContents.id }`);
+    console.info(`[VaultView] open timing waitUntilStarted=${timings?.waitUntilStartedMs ?? 0}ms createHumanSession=${timings?.createHumanSessionMs ?? 0}ms createView=${timings?.createViewMs ?? Math.round(loadStartedAt - startedAt)}ms loadURL=${loadURLMs}ms total=${Math.round(performance.now() - (timings?.requestedAt ?? startedAt))}ms`);
     return true;
   }
 
@@ -434,13 +434,9 @@ export class VaultViewManager {
     void created.session.clearStorageData();
   }
 
-  private logOpenExit(
-    reason: VaultViewExitReason,
-    startedAt: number,
-    view: WebContentsView | null,
-  ): void {
-    const viewId = view && !view.webContents.isDestroyed() ? view.webContents.id : 'none';
-    console.info(`[VaultView] manager open cancelled reason=${ reason } elapsedMs=${ Math.max(0, Math.round(performance.now() - startedAt)) }ms viewId=${ viewId }`);
+  /** Logs an allowlisted reason and elapsed time only: no view, window or owner ids, URLs or error text. */
+  private logOpenExit(reason: VaultViewExitReason, startedAt: number): void {
+    console.info(`[VaultView] manager open cancelled reason=${ reason } elapsedMs=${ Math.max(0, Math.round(performance.now() - startedAt)) }`);
   }
 
   private validateUrl(raw: string): URL {
