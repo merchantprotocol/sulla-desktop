@@ -69,8 +69,8 @@ describe.skipIf(!databaseUrl)('stored namespace (real Postgres)', () => {
     expect(rows.map(row => row.path)).toEqual(['x', 'x/y', 'x/y/w', 'x/y/z']);
     expect(rows.find(row => row.path === 'x/y')).toMatchObject({ created_by_type: 'agent-or-device', description: expect.stringMatching(/^Created by bot on \d{4}-\d{2}-\d{2} — needs description$/) });
     // A human capability (no agent/job) gets no agent description. Real identities are always kind 'capability'
-    // (auth.ts), so created_by_type is not asserted here: the 'user' branch is unreachable today (routed as a product question).
-    expect(rows.find(row => row.path === 'x/y/w')).toMatchObject({ description: null });
+    // (auth.ts), so the guard records them as 'agent-or-device' (StoredNamespaceGuard.insertMissingFolders).
+    expect(rows.find(row => row.path === 'x/y/w')).toMatchObject({ created_by_type: 'agent-or-device', description: null });
   });
 
   // risk: lost updates — a broad namespace edit excludes a scoped create in the same collection until it commits.
