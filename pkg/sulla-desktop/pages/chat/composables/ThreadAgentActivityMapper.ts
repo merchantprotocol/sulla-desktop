@@ -298,7 +298,7 @@ export class ThreadAgentActivityMapper {
     if (agent.urgency === 'failed' || agent.state === 'lost') return 'failed';
     if (agent.urgency === 'needs-you') return 'needs-you';
     if (agent.state === 'quiet') return 'idle';
-    if (agent.state === 'queued' || agent.state === 'parked') return 'parked';
+    if (agent.state === 'queued' || agent.state === 'parked' || agent.state === 'blocked') return 'parked';
     if (agent.state === 'done' || agent.state === 'stopped') return 'done';
     return 'working';
   }
