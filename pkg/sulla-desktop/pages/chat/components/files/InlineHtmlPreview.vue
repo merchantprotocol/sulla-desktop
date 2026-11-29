@@ -14,6 +14,10 @@
         :src="previewUrl"
         :aria-label="'Preview of ' + name"
         webpreferences="nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no"
+        @did-attach="handleGuestAttached('inline', previewGeneration)"
+        @dom-ready="handleGuestReady('inline', previewGeneration)"
+        @did-finish-load="handleGuestReady('inline', previewGeneration)"
+        @did-fail-load="handleDidFailLoad('inline', previewGeneration, $event)"
         @render-process-gone="handleRenderProcessGone"
         @unresponsive="handleUnresponsive"
       />
@@ -21,6 +25,7 @@
     <div v-if="renderError" class="preview-error" role="alert">
       <span>{{ renderError }}</span>
       <button type="button" @click="reloadPreview">Reload</button>
+      <button type="button" @click="openInTab">Open in tab</button>
     </div>
 
     <dialog
@@ -44,22 +49,32 @@
         :src="previewUrl"
         :aria-label="'Full-screen preview of ' + name"
         webpreferences="nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no"
+        @did-attach="handleGuestAttached('fullscreen', previewGeneration)"
+        @dom-ready="handleGuestReady('fullscreen', previewGeneration)"
+        @did-finish-load="handleGuestReady('fullscreen', previewGeneration)"
+        @did-fail-load="handleDidFailLoad('fullscreen', previewGeneration, $event)"
         @render-process-gone="handleRenderProcessGone"
         @unresponsive="handleUnresponsive"
       />
       <div v-if="fullscreenOpen && renderError" class="preview-error" role="alert">
         <span>{{ renderError }}</span>
         <button type="button" @click="reloadPreview">Reload</button>
+        <button type="button" @click="openInTab">Open in tab</button>
       </div>
     </dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
-import { InlineHtmlPreviewDocument, type InlineFileActionReference } from './inlineFilePreview';
+import {
+  INLINE_HTML_PREVIEW_READINESS_TIMEOUT_MS,
+  InlineHtmlPreviewDocument,
+  InlineHtmlPreviewReadiness,
+  type InlineFileActionReference,
+} from './inlineFilePreview';
 
 const props = defineProps<{
   fileId: string;
@@ -86,6 +101,23 @@ const shouldMountPreview = computed(() => hasIntersected.value);
 const previewGeneration = ref(0);
 const renderError = ref('');
 let intersectionObserver: IntersectionObserver | undefined;
+type PreviewGuestId = 'inline' | 'fullscreen';
+
+const previewReadiness = new InlineHtmlPreviewReadiness(() => {
+  if (!renderError.value) renderError.value = "This HTML preview couldn't load.";
+}, INLINE_HTML_PREVIEW_READINESS_TIMEOUT_MS);
+
+watch(() => ({
+  inline: shouldMountPreview.value && !renderError.value,
+  fullscreen: fullscreenOpen.value && !renderError.value,
+  generation: previewGeneration.value,
+}), ({ inline, fullscreen, generation }) => {
+  if (inline) previewReadiness.mountGuest('inline', generation);
+  else previewReadiness.unmountGuest('inline', generation);
+
+  if (fullscreen) previewReadiness.mountGuest('fullscreen', generation);
+  else previewReadiness.unmountGuest('fullscreen', generation);
+}, { flush: 'post' });
 
 onMounted(() => {
   const root = previewRoot.value;
@@ -104,19 +136,66 @@ onMounted(() => {
   intersectionObserver.observe(root);
 });
 
-onBeforeUnmount(() => intersectionObserver?.disconnect());
+onBeforeUnmount(() => {
+  intersectionObserver?.disconnect();
+  previewReadiness.dispose();
+});
+
+interface WebviewLoadFailureEvent extends Event {
+  errorCode?: number;
+  errorDescription?: string;
+  isMainFrame?: boolean;
+}
+
+function isGuestActive(guestId: PreviewGuestId): boolean {
+  return guestId === 'inline' ? shouldMountPreview.value : fullscreenOpen.value;
+}
+
+function handleGuestAttached(guestId: PreviewGuestId, generation: number): void {
+  if (renderError.value || generation !== previewGeneration.value || !isGuestActive(guestId)) return;
+  // The mount watcher starts the timer; did-attach is an idempotent fallback
+  // for Electron versions that report guest attachment after the DOM update.
+  previewReadiness.mountGuest(guestId, generation);
+}
+
+function handleGuestReady(guestId: PreviewGuestId, generation: number): void {
+  if (renderError.value || generation !== previewGeneration.value || !isGuestActive(guestId)) return;
+  previewReadiness.markReady(guestId, generation);
+}
+
+function handleDidFailLoad(guestId: PreviewGuestId, generation: number, event: Event): void {
+  if (renderError.value || generation !== previewGeneration.value || !isGuestActive(guestId)) return;
+  const failure = event as WebviewLoadFailureEvent;
+  if (failure.errorCode === -3 || failure.isMainFrame !== true) return;
+
+  const description = (failure.errorDescription ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/data:[^\s"'<>)]*/gi, '[HTML document]')
+    .slice(0, 160);
+  showPreviewError(description
+    ? `This HTML preview couldn't load. ${description}`
+    : "This HTML preview couldn't load.");
+}
+
+function showPreviewError(message: string): void {
+  previewReadiness.stop();
+  renderError.value = message;
+}
 
 function handleRenderProcessGone(): void {
-  renderError.value = 'The HTML preview stopped unexpectedly.';
+  showPreviewError('The HTML preview stopped unexpectedly.');
 }
 
 function handleUnresponsive(): void {
-  renderError.value = 'The HTML preview is not responding.';
+  showPreviewError('The HTML preview is not responding.');
 }
 
 function reloadPreview(): void {
+  const nextGeneration = previewGeneration.value + 1;
+  previewReadiness.reset(nextGeneration);
   renderError.value = '';
-  previewGeneration.value++;
+  previewGeneration.value = nextGeneration;
 }
 
 function openFullscreen(trigger: HTMLElement): void {
