@@ -31,6 +31,23 @@ describe('Capsule composer glow', () => {
     glow.dispose();
   });
 
+  // risk: live feedback — the halo breathes only during a visible active run, at the root or sub-agent pace.
+  it('breathes only while a run is active and visible, faster for the root turn than for sub-agents alone', () => {
+    const glow = new ComposerGlow();
+    expect(glow.breathing).toBe(false);
+    glow.setActive(true);
+    expect(glow.breathing).toBe(true);
+    glow.setPaused(true);
+    expect(glow.breathing).toBe(false);
+    glow.setPaused(false);
+    expect(glow.breathing).toBe(true);
+    glow.setActive(false);
+    expect(glow.breathing).toBe(false);
+    expect(ComposerGlow.breathDuration(true)).toBe('2.2s');
+    expect(ComposerGlow.breathDuration(false)).toBe('3.8s');
+    glow.dispose();
+  });
+
   // risk: UI accuracy — the primary-color preference takes precedence, with the active theme accent as its fallback.
   it('resolves the live primary setting before falling back to the theme accent', () => {
     expect(ComposerGlow.resolveColor('#6b57c9', 'var(--accent)')).toBe('#6b57c9');
