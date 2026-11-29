@@ -76,7 +76,7 @@ import mainEvents from '@pkg/main/mainEvents';
 import { refreshVaultPinnedSessions } from '@pkg/main/vaultTls';
 import { refreshFilesPinnedSessions } from '@pkg/main/sullaFilesTls';
 import {
-  SULLA_FILES_GUEST_MOUNT_PATH, SULLA_FILES_GUEST_PARENT_PATH, SULLA_FILES_GUEST_FUSE_BIND, prepareSullaFilesGuestAnchorDraining,
+  SULLA_FILES_GUEST_MOUNT_PATH, SULLA_FILES_GUEST_PARENT_PATH, SULLA_FILES_GUEST_FUSE_BIND, FilesAnchorPeerGroupNotice, prepareSullaFilesGuestAnchorDraining,
 } from '@pkg/backend/guestMountInfo';
 import { getSullaFilesBackups } from '@pkg/main/sullaFilesBackups';
 import { getSullaFilesMountManager } from '@pkg/main/sullaFilesMountManager';
@@ -176,7 +176,7 @@ function bootFailure(error: unknown): SullaRuntimeBootError {
  * `sulla-runtime exec`.
  */
 /** Bundled image names (packaging/bundled-images.yaml) that Postgres and Redis run from; loaded and started first. */
-const DATABASE_IMAGE_NAMES = new Set(['sulla-postgres', 'redis']);
+const DATABASE_IMAGE_NAMES: readonly string[] = ['sulla-postgres', 'redis'];
 
 export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor {
   constructor(arch: Architecture) {
@@ -227,6 +227,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   #startupBuildCacheGcGeneration?: number;
   /** FUSE adapter services whose dead mount was drained; restart the process in-place. */
   #staleFilesAdapters = new Set<string>();
+  /** Warns once per VM session when the Files anchor still shares the /mnt peer group. */
+  readonly #filesAnchorPeerGroupNotice = new FilesAnchorPeerGroupNotice();
   #lastFilesFuseRestartMs?: number;
   /** Every compose service with a fixed container_name, from the last prepared compose file. */
   #composeTargets: ComposeServiceTarget[] = [];
@@ -1083,7 +1085,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
     // The DB images must exist in the guest before Compose is allowed to start
     // these services; otherwise a fresh install can trigger a network pull.
-    await this.loadBundledImages(image => DATABASE_IMAGE_NAMES.has(image.name));
+    await this.loadBundledImages(image => DATABASE_IMAGE_NAMES.includes(image.name));
     this.assertManagedServicesGeneration(generation);
 
     // Start readiness gates early, alongside non-DB image import and proxy
@@ -1096,7 +1098,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     // the agent network/egress setup and compose; agents depend on the proxy.
     await this.progressTracker.action('Loading bundled container images', 40, async() => {
       t = Date.now();
-      await this.loadBundledImages(image => !image.onDemand && !DATABASE_IMAGE_NAMES.has(image.name));
+      await this.loadBundledImages(image => !image.onDemand && !DATABASE_IMAGE_NAMES.includes(image.name));
       this.assertManagedServicesGeneration(generation);
       console.log(`[startup-perf] loadBundledImages: ${ Date.now() - t }ms`);
     });
@@ -1779,7 +1781,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
    */
   private async prepareSullaFilesGuestMount(compose: any): Promise<boolean> {
     try {
-      const { drained } = await prepareSullaFilesGuestAnchorDraining(this);
+      const { drained } = await prepareSullaFilesGuestAnchorDraining(this, SULLA_FILES_GUEST_MOUNT_PATH, this.#filesAnchorPeerGroupNotice);
 
       if (drained > 0) {
         console.warn(`[Sulla] ${ SULLA_FILES_GUEST_MOUNT_PATH } had ${ drained } stale adapter mount(s); detached them`);

@@ -73,6 +73,9 @@ export class GitHubAnnotationReporter {
 
   report(project, diagnostics, staleFingerprints) {
     if (this.githubActions) {
+      // GitHub keeps only the first 10 error annotations per step, so one list of every
+      // new error goes first; per-line annotations follow for the diff view.
+      if (diagnostics.length > 0) this.commandWriter(`${this.listAnnotationFor(project, diagnostics)}\n`);
       for (const diagnostic of diagnostics) this.commandWriter(`${this.annotationFor(diagnostic)}\n`);
     }
     if (this.summaryPath) this.summaryAppender(this.summaryPath, this.summaryFor(project, diagnostics, staleFingerprints));
@@ -81,6 +84,20 @@ export class GitHubAnnotationReporter {
   annotationFor(diagnostic) {
     const title = `typecheck-gate new error ${diagnostic.code}`;
     return `::error file=${this.escapeProperty(diagnostic.file)},line=${diagnostic.line},title=${this.escapeProperty(title)}::${this.escapeData(diagnostic.message)}`;
+  }
+
+  listAnnotationFor(project, diagnostics, maxLength = 60_000) {
+    const title = `typecheck-gate ${diagnostics.length} new error(s) in ${project}`;
+    let list = '';
+    let shown = 0;
+    for (const diagnostic of diagnostics) {
+      const line = `${diagnostic.file}:${diagnostic.line} ${diagnostic.code} ${diagnostic.message}\n`;
+      if (list.length + line.length > maxLength) break;
+      list += line;
+      shown++;
+    }
+    if (shown < diagnostics.length) list += `... and ${diagnostics.length - shown} more (see the step summary)\n`;
+    return `::error title=${this.escapeProperty(title)}::${this.escapeData(list.trimEnd())}`;
   }
 
   summaryFor(project, diagnostics, staleFingerprints) {

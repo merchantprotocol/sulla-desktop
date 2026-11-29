@@ -437,7 +437,7 @@ import { listAudioDevices } from './capture-studio/composables/useMicCapture';
 import { useMicRecording, type MicQualityMode } from './capture-studio/composables/useMicRecording';
 import { CaptureSessionLifecycle } from './capture-studio/effects/CaptureSessionLifecycle';
 import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSourceTileReplacer';
-import { CaptureAudioDriverOwnership } from './capture-studio/services/CaptureAudioDriverOwnership';
+import { CaptureSourceStartup } from './capture-studio/services/CaptureSourceStartup';
 import { CaptureContextMenuRouter } from './capture-studio/services/CaptureContextMenuRouter';
 import { PlaybackTileController } from './capture-studio/services/PlaybackTileController';
 import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
@@ -479,30 +479,14 @@ let pendingCloseRequest: Promise<boolean> | null = null;
 let unregisterCaptureCloseGuard: (() => void) | null = null;
 let windowCloseRequestIds: string[] = [];
 // All entry points (UI, setup and RPC) share the parent teardown barrier.
-mediaSources.acquireScreen = captureLifecycle.protect(mediaSources.acquireScreen);
-mediaSources.acquireScreenForSource = captureLifecycle.protect(mediaSources.acquireScreenForSource);
-mediaSources.switchScreen = captureLifecycle.protect(mediaSources.switchScreen);
-mediaSources.acquireCamera = captureLifecycle.protect(mediaSources.acquireCamera);
-mediaSources.acquireCameraForSource = captureLifecycle.protect(mediaSources.acquireCameraForSource);
+const sourceStartup = new CaptureSourceStartup(captureLifecycle);
+sourceStartup.protectMediaSources(mediaSources);
 const screenTileReplacer = new CaptureSourceTileReplacer(
   (tileId, deviceId) => mediaSources.acquireScreenForSource(tileId, deviceId),
   () => { if (!captureLifecycle.isClosing) updateStreamAssignments(); },
 );
-mediaSources.switchCameraForSource = captureLifecycle.protect(mediaSources.switchCameraForSource);
-mediaSources.switchCamera = captureLifecycle.protect(mediaSources.switchCamera);
-mediaSources.setCameraQuality = captureLifecycle.protect(mediaSources.setCameraQuality);
-mediaSources.setScreenQuality = captureLifecycle.protect(mediaSources.setScreenQuality);
-// The ownership adapter wraps the raw IPC acquisition, so its success receipt
-// is recorded before the outer lifecycle guard can reject a close race.
-const audioOwnership = new CaptureAudioDriverOwnership({
-  startMic: audioDriver.startMic.bind(audioDriver),
-  stopMic: audioDriver.stopMic.bind(audioDriver),
-  startSpeaker: audioDriver.startSpeaker.bind(audioDriver),
-  stopSpeaker: audioDriver.stopSpeaker.bind(audioDriver),
-});
-audioDriver.startMic = captureLifecycle.protect((formats, isCancelled) => audioOwnership.acquireMic(formats, isCancelled));
-audioDriver.startSpeaker = captureLifecycle.protect(() => audioOwnership.acquireSpeaker());
-speakerCapture.acquireNative = captureLifecycle.protect(speakerCapture.acquireNative);
+// Mic, BlackHole and native loopback starts go through the same barrier.
+const audioOwnership = sourceStartup.protectAudio(audioDriver, speakerCapture);
 const tracksOpen = ref(false);
 const currentLayout = ref('pip');
 const cameraShape = ref('circle');
@@ -825,7 +809,7 @@ async function disableSystemAudio(): Promise<void> {
 
 // ─── Source toggles (wired to real capture) ───
 async function toggleSrc(src: Source) {
-  return captureLifecycle.track(async() => {
+  return sourceStartup.startSource(async() => {
   if (captureLifecycle.isClosing) return;
   if (src.type === 'camera') {
     try { mediaSources.assertCameraMutable(src.id); }

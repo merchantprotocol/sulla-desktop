@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
-import type { DecisionRecord } from '@pkg/shared/decisions';
+import type { DecisionRecord, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 
 const postgresSuite = TestDatabase.available() ? describe : describe.skip;
 const database = new TestDatabase();
@@ -26,7 +26,7 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
   it('lets exactly one human, holder, or expired-deadline transition win and retains prior history', async() => {
     // risk: authorization — a concurrent human click, current-parent answer and deadline sweep cannot double-settle one question.
     const id = `decision-cas-${ randomUUID() }`;
-    const history = [{ threadId: 'previous-thread', agentId: 'previous', action: 'passed', at: 2 }];
+    const history: DecisionRouteHistoryEntry[] = [{ threadId: 'previous-thread', agentId: 'previous', action: 'passed', at: 2 }];
     const record: DecisionRecord = {
       id, conversationId: 'asker-thread', channel: 'chat', title: 'Pick one', kind: 'question',
       status: 'pending', attention: 'active', createdAt: 1, expiresAt: 9999,

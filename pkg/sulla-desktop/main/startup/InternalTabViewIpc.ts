@@ -4,10 +4,12 @@
 
 import Electron from 'electron';
 
+import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
+import { OwnerChatNavigationService } from './OwnerChatNavigationService';
 
 /** IPC boundary for isolated internal-tab renderers. */
 export class InternalTabViewIpc implements MainProcessIpcStep {
@@ -15,6 +17,7 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
 
   async register({ ipc }: MainProcessIpcContext): Promise<void> {
     const manager = InternalTabViewManager.getInstance();
+    new OwnerChatNavigationService(manager, ConversationHistoryModel, ipc).register();
     const owner = (event: Electron.IpcMainInvokeEvent): Electron.BrowserWindow => {
       const win = agentWindowFromSender(event.sender);
       if (!win || win.isDestroyed()) throw new Error('Untrusted internal tab caller');
