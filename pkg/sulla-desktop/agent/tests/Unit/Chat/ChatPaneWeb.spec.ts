@@ -39,6 +39,9 @@ describe('chat pane web session (top-level guest)', () => {
     const command = session.navigate('example.com');
     expect(command).toEqual({ type: 'load', url: 'https://example.com/' });
     expect(session.snapshot()).toMatchObject({ status: 'loading', address: 'https://example.com/' });
+    // The blank document can finish after the address was submitted (command queued until dom-ready): still loading.
+    session.loadFinished();
+    expect(session.snapshot().status).toBe('loading');
     guestLoads(session, 'https://example.com/');
     expect(session.snapshot()).toMatchObject({ status: 'ready', error: '', address: 'https://example.com/' });
   });

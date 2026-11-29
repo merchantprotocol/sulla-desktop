@@ -74,8 +74,9 @@ export class SullaFilesIpcProvider {
       logger,
     ).install();
     // The chat pane's browser: public web pages as top-level guests, same isolation, its own in-memory session.
+    // It keeps an HTTP cache for browsing (back/forward, reloads); the partition is not `persist:`, so it lives in memory only.
     new InlineHtmlPreviewSessionPolicy(
-      Electron.session.fromPartition(CHAT_PANE_WEB_PARTITION, { cache: false }),
+      Electron.session.fromPartition(CHAT_PANE_WEB_PARTITION),
       Electron.app,
       openUrlInApp,
       () => false,
