@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { DURABLE_FILE_ID_PATTERN } from '@pkg/shared/filesReferences';
+import { DURABLE_FILE_ID_PATTERN, parseDurableFileReferences } from '@pkg/shared/filesReferences';
+import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
 
 import type { CitationMessage } from '../models/Message';
 
 type Source = CitationMessage['sources'][number];
 export interface SupportingReportFile { fileId: string; path: string; collectionId: string; }
+export interface SupportingReportDownloadTarget { fileId: string; name: string; versionId?: string; }
 interface FilesIpc { invoke(channel: string, input?: unknown): Promise<any>; }
 const AMBIGUOUS = 'More than one saved file matches this reference. Choose the report in Files.';
 
@@ -35,6 +37,18 @@ export class SupportingReportResolver {
     if (exact.length && await this.isFolder(origin)) throw new Error(AMBIGUOUS);
     const found = [...exact, ...(candidate ? await this.matches(candidate) : [])];
     return SupportingReportResolver.one([...new Map(found.map(file => [`${ file.collectionId }\u0000${ file.fileId }`, file])).values()]);
+  }
+
+  /** Resolve, revalidate, and derive native-save metadata from the exact authorized Files record. */
+  async downloadTarget(source: Source): Promise<SupportingReportDownloadTarget> {
+    const file = await this.file(source);
+    await this.verify(file);
+    const versionId = parseDurableFileReferences(String(source.url ?? '').trim()).find(reference => reference.fileId === file.fileId)?.versionId;
+    return {
+      fileId: file.fileId,
+      name: SullaFileBookmarkLink.nameOf(file.path),
+      ...(versionId ? { versionId } : {}),
+    };
   }
 
   /** A `sulla-file://<id>` link resolves to that file only when Files still has it; otherwise the path rules apply. */
