@@ -79,6 +79,7 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
+  'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:descriptor': (tabId: string) => void;
@@ -448,6 +449,7 @@ export interface IpcMainInvokeEvents {
   'browser-tab-view:focus':         (tabId: string | null, clearOnlyIfFocusedTabId?: string, sentAt?: number) => void;
   'browser-tab-view:exec-js':       (tabId: string, code: string) => unknown;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
+  'internal-tab-view:open-owner-chat': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationInput) => import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationResult;
   'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => void;
   'internal-tab-view:chrome-ready': () => void;
   'internal-tab-view:bounds': (tabId: string, bounds: Electron.Rectangle) => void;
@@ -1407,6 +1409,7 @@ export interface IpcRendererEvents {
   'app:shutting-down': () => void;
   'internal-tab-view:crashed': (tabId: string) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
+  'internal-tab-view:owner-chat-request': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationRequest) => void;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;

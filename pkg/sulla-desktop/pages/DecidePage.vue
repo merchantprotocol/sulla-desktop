@@ -81,9 +81,9 @@
           type="button"
           class="decision-route-action"
           :class="{ 'decision-primary': item.presentation.turn === 'yours' }"
-          :aria-expanded="answerPanel.isOpen(item.record)"
-          :aria-controls="`decision-panel-${item.record.id}`"
-          @click="answerPanel.toggle(item.record)"
+          :aria-expanded="item.presentation.turn !== 'settled' && answerPanel.isOpen(item.record)"
+          :aria-controls="item.presentation.turn === 'settled' ? undefined : `decision-panel-${item.record.id}`"
+          @click="item.presentation.turn === 'settled' ? openConversation(item.record) : answerPanel.toggle(item.record)"
         >
           {{ routeButton(item.record, item.presentation.turn) }}
         </button>
@@ -273,11 +273,10 @@
 </template>
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { useRouter } from 'vue-router';
 
 import { useDecisions } from '@pkg/composables/useDecisions';
-import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { DecisionConversationTargetResolver } from '@pkg/pages/chat/decisions/DecisionConversationTargetResolver';
+import { OwnerChatNavigationClient } from '@pkg/pages/chat/decisions/OwnerChatNavigationClient';
 import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 import { useDecisionRoutePresenter } from '@pkg/pages/chat/decisions/useDecisionRoutePresenter';
 import DecisionHolderLine from '@pkg/pages/chat/components/tool/DecisionHolderLine.vue';
@@ -301,7 +300,6 @@ const routeSections = computed(() => [
 ].filter(group => group.items.length));
 const legacyRecords = computed(() => records.value.filter(record => !record.route));
 const legacyPendingCount = computed(() => pending.value.filter(record => !record.route).length);
-const router = useRouter();
 const settings = ref(false);
 const search = ref('');
 const busy = ref('');
@@ -311,6 +309,7 @@ const policies = ref<Policy[]>([]);
 const filtered = computed(() => policies.value.filter(p => `${ p.category } ${ p.name } ${ p.description }`.toLowerCase().includes(search.value.toLowerCase())));
 const categories = computed(() => [...new Set(filtered.value.map(p => p.category))].sort());
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+const ownerChatNavigation = new OwnerChatNavigationClient((channel, request) => ipcRenderer.invoke(channel, request));
 async function openSettings() {
   try { policies.value = await ipcRenderer.invoke('decisions:policies'); settings.value = true; actionError.value = '' } catch (e) { actionError.value = `Could not load approval settings: ${ reason(e) }` }
 }
@@ -318,10 +317,14 @@ async function setPolicy(policy: Policy, required: boolean) {
   busy.value = policy.name;
   try { await ipcRenderer.invoke('decisions:set-policy', policy.name, required); policy.required = required; actionError.value = '' } catch (e) { actionError.value = `Policy was not saved: ${ reason(e) }` } finally { busy.value = '' }
 }
-function openConversation(item: DecisionRecord) {
+async function openConversation(item: DecisionRecord) {
   const rootConversationId = conversationTarget.resolve(item);
-  const tab = restoreChatFromHistory({ id: rootConversationId, thread_id: rootConversationId, type: 'graph', title: item.title });
-  router.push(`/Browser/${ tab.id }`).catch(() => { actionError.value = 'Could not open the original conversation.' });
+  const result = await ownerChatNavigation.open(rootConversationId, item.title);
+  actionError.value = result.ok ? '' : result.reason === 'missing'
+    ? 'Could not open the original conversation: it is missing from chat history.'
+    : result.reason === 'archived'
+      ? 'Could not open the original conversation: it has been archived.'
+      : 'Could not open the original conversation.';
 }
 function routeButton(record: DecisionRecord, turn: DecisionRouteTurn): string {
   if (turn === 'settled') return 'View';
