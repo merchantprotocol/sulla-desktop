@@ -41,14 +41,14 @@ export class IpcPublishDraftContentReader implements PublishDraftContentReader {
   }
 }
 
-const IMAGE_EXTENSIONS = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
-const CODE_EXTENSIONS = new Set([
-  '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log', '.mjs', '.cjs',
-  '.mdx', '.php', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml',
-]);
-
 /** Decides how a draft may be shown. Only Use Case files are ever rendered inline. */
 export class PublishDraftClassifier {
+  private readonly imageExtensions: ReadonlySet<string> = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
+  private readonly codeExtensions: ReadonlySet<string> = new Set([
+    '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log', '.mjs', '.cjs',
+    '.mdx', '.php', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml',
+  ]);
+
   inlineAllowed(path: string): boolean {
     return /^\/?(?:Sulla\/)?Use Cases\//.test(path) && !path.split('/').includes('..');
   }
@@ -67,8 +67,8 @@ export class PublishDraftClassifier {
     if (ext === '.html' || ext === '.htm') return 'html';
     if (ext === '.csv' || ext === '.tsv' || type === 'text/csv') return 'csv';
     if (ext === '.pdf' || type === 'application/pdf') return 'pdf';
-    if (IMAGE_EXTENSIONS.has(ext)) return 'image';
-    if (CODE_EXTENSIONS.has(ext) || type.startsWith('text/') || type === 'application/json' || type.endsWith('yaml')) return 'code';
+    if (this.imageExtensions.has(ext)) return 'image';
+    if (this.codeExtensions.has(ext) || type.startsWith('text/') || type === 'application/json' || type.endsWith('yaml')) return 'code';
     if (!ext || type === 'application/octet-stream') return 'text';
     return undefined;
   }

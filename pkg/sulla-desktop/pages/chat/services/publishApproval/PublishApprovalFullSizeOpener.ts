@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { FilesNavigationPayload } from '@pkg/composables/useBrowserTabs';
+import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 
 export interface PublishFullSizeTarget { fileId: string; versionId: string; path: string; title: string }
 
@@ -12,7 +12,7 @@ export interface PublishApprovalFullSizeOpener {
   open(target: PublishFullSizeTarget): Promise<void>;
 }
 
-export type PublishWorkspaceTabOpener = (request: { mode: 'files'; title: string; filesNavigation: FilesNavigationPayload }) => Promise<void> | void;
+export type PublishWorkspaceTabOpener = (request: Extract<WorkspaceTabRequest, { mode: 'files' }>) => Promise<void> | void;
 
 /** Fallback until the chat artifact pane exists: a Files tab pinned to the draft version. Never Decide. */
 export class TabPublishApprovalFullSizeOpener implements PublishApprovalFullSizeOpener {
@@ -22,7 +22,7 @@ export class TabPublishApprovalFullSizeOpener implements PublishApprovalFullSize
     await this.openTab({
       mode: 'files',
       title: target.title,
-      filesNavigation: { fileId: target.fileId, versionId: target.versionId, path: target.path, section: 'detail', openKind: 'file' },
+      filesNavigation: { fileId: target.fileId, versionId: target.versionId, path: target.path, section: 'detail' },
     });
   }
 }
