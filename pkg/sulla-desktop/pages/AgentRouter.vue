@@ -110,7 +110,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch, onMounted, onUnmounted, provide } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { isNavigationFailure, NavigationFailureType, useRoute, useRouter } from 'vue-router';
 
 import AgentHeader from './agent/AgentHeader.vue';
 import StartupOverlay from './agent/StartupOverlay.vue';
@@ -135,6 +135,7 @@ import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinatio
 import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
+import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
@@ -151,6 +152,11 @@ async function answerPermission(granted:boolean){const prompt=permissionPrompt.v
 
 const route = useRoute();
 const router = useRouter();
+const ownerChatNavigation = new OwnerChatNavigationHandler(
+  ipcRenderer as unknown as OwnerChatNavigationIpc,
+  restoreChatFromHistory,
+  tabId => router.push(`/Browser/${ tabId }`).then(failure => !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)),
+);
 const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
 const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
 const filesOpenCommandHandler = new FilesOpenCommandHandler({
@@ -792,6 +798,7 @@ const presenceTracker = getHumanPresenceTracker();
 
 
 onMounted(async() => {
+  ownerChatNavigation.start();
   window.addEventListener('sulla:chrome-ready', onChromeReady, { once: true });
   ipcRenderer.on('app:shutting-down' as any, onAppShuttingDown as any);
   ipcRenderer.on('internal-tab-view:crashed' as any, onInternalTabCrashed as any);
@@ -839,6 +846,7 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  ownerChatNavigation.stop();
   window.removeEventListener('sulla:chrome-ready', onChromeReady);
   ipcRenderer.removeListener('app:shutting-down' as any, onAppShuttingDown as any);
   window.removeEventListener('sulla:no-ai-banner', onNoAiBannerChange);
