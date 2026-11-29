@@ -51,9 +51,18 @@ class InlineApprovalFlowHarness {
   readonly pending = {
     ancestry: vi.fn(async() => []),
     findById: vi.fn(async(id: string) => this.records.get(id)),
+    openPublishApprovalsForFile: vi.fn(async(fileId: string) => [...this.records.values()]
+      .filter(record => ['pending', 'deferred'].includes(record.status) && record.payload?.fileId === fileId)),
     expireOpenDecisions: vi.fn(async() => [] as DecisionRecord[]),
   };
-  readonly decisions = new DecisionService(undefined, { decisions: this.repository as any, pendingDecisions: this.pending as any });
+  // Chat-card delivery and the parent FYI are external side effects; keep them in memory so no test touches Postgres or the bus.
+  readonly decisions = new DecisionService(undefined, {
+    decisions:         this.repository as any,
+    pendingDecisions:  this.pending as any,
+    parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+    cardWriter:        { deliver: vi.fn(async() => true), replay: vi.fn(async() => [] as string[]) } as any,
+    cardBackfillStore: { liveWithoutCard: vi.fn(async() => [] as DecisionRecord[]), addMissing: vi.fn(async() => false) },
+  });
   readonly request = vi.fn(async() => ({ ok: true, status: 200 }));
   readonly errors: string[] = [];
   readonly publisher = new FilesPublishDecisionApplier(this.decisions, async() => ({ request: this.request }), message => this.errors.push(message));
@@ -69,7 +78,7 @@ class InlineApprovalFlowHarness {
   async decide(action: 'approved' | 'denied' | 'expired') {
     const { record, result } = await this.decisions.request({
       kind: 'approval', title: "Activate agent 'coding-manager' v1.0.0?", toolName: 'files_request_publish',
-      conversationId: 'chat-thread', channel: 'chat-channel', payload: { filesPublishRequestId: 'request/7' },
+      conversationId: 'chat-thread', channel: 'chat-channel', payload: { filesPublishRequestId: 'request/7', fileId: 'file-7', versionId: 'version-7' },
     }, 30 * 60_000);
     if (action === 'expired') await this.decisions.expire(record.id);
     else await this.decisions.resolve({ id: record.id, conversationId: record.conversationId, action }, { kind: 'human' });
@@ -121,7 +130,7 @@ describe('Files publish decision flow', () => {
     try {
       const { record } = await flow.decisions.request({
         kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'chat-thread', channel: 'chat-channel',
-        payload: { filesPublishRequestId: 'request/note' },
+        payload: { filesPublishRequestId: 'request/note', fileId: 'file-note', versionId: 'version-note' },
       }, 7 * 24 * 60 * 60_000);
       await flow.decisions.resolve({ id: record.id, conversationId: record.conversationId, action: 'denied', note: 'The manifest still exposes credentials.' }, { kind: 'human' });
       await vi.waitFor(() => expect(flow.notifications).toHaveLength(1));
@@ -253,7 +262,7 @@ describe('Files publish decision flow', () => {
     const flow = new InlineApprovalFlowHarness();
     const { record } = await flow.decisions.request({
       kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'child-thread', channel: 'root-channel',
-      payload: { filesPublishRequestId: 'request/7' },
+      payload: { filesPublishRequestId: 'request/7', fileId: 'file-7', versionId: 'version-7' },
       requestedBy: { agentId: 'codex-luna-worker', label: 'Publish the agent', jobId: 'job-1', taskIndex: 0 },
     }, 7 * 24 * 60 * 60_000);
     const restarted = new DecisionService(undefined, { decisions: flow.repository as any, pendingDecisions: flow.pending as any });

@@ -357,13 +357,13 @@ describe('DecisionService', () => {
       }),
       settleDurablePublish: vi.fn(async() => { status = 'approved'; return true; }),
     };
-    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: { ancestry: vi.fn(async() => []) } as any });
+    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: { ancestry: vi.fn(async() => []), openPublishApprovalsForFile: vi.fn(async() => []) } as any });
     const deliver = vi.fn(async() => true);
     const coordinator = new PublishApprovalCoordinator(service, { deliver }, { for: async() => 'Publish approved.' });
     coordinator.start();
     const { record } = await service.request({
       kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'thread-1', channel: 'channel-1',
-      payload: { filesPublishRequestId: 'publish-1' },
+      payload: { filesPublishRequestId: 'publish-1', fileId: 'file-1', versionId: 'version-1' },
     } as any, 60_000);
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));
@@ -383,13 +383,13 @@ describe('DecisionService', () => {
       insert: vi.fn(async() => undefined),
       expirePending: vi.fn(async() => expired),
     };
-    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: { ancestry: vi.fn(async() => []) } as any });
+    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: { ancestry: vi.fn(async() => []), openPublishApprovalsForFile: vi.fn(async() => []) } as any });
     const deliver = vi.fn(async() => true);
     const coordinator = new PublishApprovalCoordinator(service, { deliver }, { for: async() => 'Publish expired.' });
     coordinator.start();
     const { record } = await service.request({
       kind: 'approval', title: 'Publish?', toolName: 'files_request_publish', conversationId: 'thread-1', channel: 'channel-1',
-      payload: { filesPublishRequestId: 'publish-1' },
+      payload: { filesPublishRequestId: 'publish-1', fileId: 'file-1', versionId: 'version-1' },
     } as any, 60_000);
     const changed: any[] = [];
     service.subscribe(next => changed.push(next));

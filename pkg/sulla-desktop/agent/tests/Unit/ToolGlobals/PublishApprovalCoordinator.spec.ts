@@ -23,7 +23,7 @@ function decision(status: DecisionRecord['status'], id = 'decision-1'): Decision
 const router = new PublishApprovalRouter({ taskForThread: async() => null });
 const wording = new PublishApprovalOutcomeMessage({ name: async() => 'Jonathon' });
 const APPROVED = `[Human decision] Jonathon approved publishing "Activate agent 'coding-manager' v2" (decision approved).`;
-const DENIED = `[Human decision] Jonathon denied publishing "Activate agent 'coding-manager' v2" (decision denied).`;
+const DENIED = `[Human decision] Jonathon declined publishing "Activate agent 'coding-manager' v2" (decision denied).`;
 const EXPIRED = `[Human decision] The request to publish "Activate agent 'coding-manager' v2" (decision expired) expired: request a fresh publish if still needed.`;
 
 class DecisionFeed {
@@ -56,7 +56,7 @@ describe('PublishApprovalCoordinator', () => {
     const unnamed = new PublishApprovalOutcomeMessage({ name: async() => '  ' });
     const unreadable = new PublishApprovalOutcomeMessage({ name: async() => { throw new Error('settings unavailable') } });
 
-    await expect(unnamed.for(decision('denied', 'd-9'))).resolves.toBe(`[Human decision] The human denied publishing "Activate agent 'coding-manager' v2" (decision d-9).`);
+    await expect(unnamed.for(decision('denied', 'd-9'))).resolves.toBe(`[Human decision] The human declined publishing "Activate agent 'coding-manager' v2" (decision d-9).`);
     await expect(unreadable.for(decision('approved', 'd-9'))).resolves.toBe(`[Human decision] The human approved publishing "Activate agent 'coding-manager' v2" (decision d-9).`);
   });
 
