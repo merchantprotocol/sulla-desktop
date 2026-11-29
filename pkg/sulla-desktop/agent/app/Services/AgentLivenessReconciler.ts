@@ -7,6 +7,9 @@ import type { AgentStateService } from './AgentStateService';
 import type { AgentTaskActivityCheckin, AgentTaskActivityProjector } from './AgentTaskActivityProjector';
 import { AgentJobLivenessPolicy } from '../../services/AgentJobLivenessPolicy';
 import { LiveTaskStatusProjector } from './LiveTaskStatusProjector';
+import { ReturnedTaskSettlement } from '../../services/ReturnedTaskSettlement';
+/** Settles a task that called return_result but whose runner is gone (ReturnedTaskSettlement). */
+export interface ReturnedTaskSettler { settle(jobId: string, taskIndex: number): Promise<boolean>; }
 export interface AgentLivenessProbe { graph(task: AgentJobTask): boolean; container(task: AgentJobTask): Promise<boolean | undefined>; lastCheckin(jobId: string, taskIndex: number): Promise<number | null>; }
 export interface AgentLivenessConfig { quietAfterMs: number; lostAfterMs: number; intervalMs: number; }
 const DEFAULT_CONFIG: AgentLivenessConfig = { quietAfterMs: 5 * 60_000, lostAfterMs: 2 * 60 * 60_000, intervalMs: 30_000 };
@@ -21,7 +24,8 @@ export class AgentLivenessReconciler {
   constructor(private readonly states: AgentStateService, private readonly probe: AgentLivenessProbe,
     private readonly activity: AgentTaskActivityProjector,
     private readonly clock: () => number = Date.now, config: Partial<AgentLivenessConfig> = {}, policy = new AgentJobLivenessPolicy(),
-    private readonly liveTasks: LiveTaskStatusProjector = new LiveTaskStatusProjector()) {
+    private readonly liveTasks: LiveTaskStatusProjector = new LiveTaskStatusProjector(),
+    private readonly returnedTasks?: ReturnedTaskSettler) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.policy = policy;
     if (this.config.lostAfterMs <= this.config.quietAfterMs) throw new Error('lostAfterMs must be greater than quietAfterMs');
@@ -40,10 +44,19 @@ export class AgentLivenessReconciler {
     let lost = 0;
     const jobs = await this.states.jobsBeforeReady();
     for (const job of jobs) for (const [taskIndex, task] of job.tasks.entries()) {
-      // Only open work can be lost. A task that already returned or finished (for
-      // example a BLOCKED result waiting on the human's decision) is settled.
-      if (!this.liveTasks.isLive(task)) continue;
       const isTab = job.visibility === 'tab' || task.visibility === 'tab' || task.promotedToTab === true;
+      // Only open work can be lost. A task that already returned or finished (for
+      // example a BLOCKED result waiting on the human's decision) is never lost.
+      if (!this.liveTasks.isLive(task)) {
+        // A return nobody settled, with no runner, graph or container left to settle
+        // it, would otherwise sit open forever: hand it to the parent instead.
+        if (!isTab && ReturnedTaskSettlement.isUnsettledReturn(task) && !this.probe.graph(task)
+          && await this.probe.container(task) === false) {
+          await this.returnedTasks?.settle(job.jobId, taskIndex)
+            .catch(error => console.warn(`[AgentLivenessReconciler] could not settle returned task ${ job.jobId }#${ taskIndex }:`, error));
+        }
+        continue;
+      }
       // Parked includes agents/wait with a durable future wake. It is an
       // intentional dormant lifecycle state, not evidence of a lost runtime.
       if (isTab || task.status === 'parked' || (task.wakeAt !== undefined && task.wakeAt > this.clock())) continue;

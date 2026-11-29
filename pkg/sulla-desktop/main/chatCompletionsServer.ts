@@ -40,6 +40,7 @@ import { ApiChatRunFactory, OwnerIdentityUnavailableError } from './ApiChatRunFa
 import { getCurrentUserId } from './sullaCloudAuth';
 import { getBackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
 import { RemovedObservationCommand } from './RemovedObservationCommand';
+import { HumanWaitAwareDeadline } from '@pkg/agent/services/HumanWaitAwareDeadline';
 
 const CHAT_COMPLETIONS_PORT = parseInt('3000', 10);
 /** Tried in order when another Mac app already listens on the chat API port. */
@@ -507,6 +508,7 @@ export class ChatCompletionsServer {
       const startedAt = Date.now();
       let toolName = `${ category }/${ requested }`;
       let operationTypes: readonly string[] = [];
+      let deadline: HumanWaitAwareDeadline | undefined;
       try {
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
         const worker = await toolRegistry.createToolForCategory(category, requested);
@@ -523,11 +525,17 @@ export class ChatCompletionsServer {
           }
           if (graph?.state) worker.setState?.(graph.state);
         }
-        const deadline = AbortSignal.timeout(deadlineMs);
-        worker.approvalSignal = deadline;
+        // The deadline covers the tool's own work. A human approval wait pauses it and
+        // ends only on the decision, its expiry, or the caller going away.
+        deadline = new HumanWaitAwareDeadline(deadlineMs);
+        const callerGone = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) callerGone.abort() });
+        worker.approvalSignal = AbortSignal.any([callerGone.signal, deadline.signal]);
+        worker.humanWaitScope = deadline;
+        const deadlineSignal = deadline.signal;
         const result = await Promise.race([
           worker.call(args),
-          new Promise<never>((_resolve, reject) => deadline.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
+          new Promise<never>((_resolve, reject) => deadlineSignal.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
         ]);
         if (sendToolRejection(res, result)) return;
         return res.json({ success: true, result });
@@ -546,6 +554,8 @@ export class ChatCompletionsServer {
             ...(timedOut ? { details: this.toolDeadlinePolicy.timeoutDetails(toolName, deadlineMs, Date.now() - startedAt, operationTypes) } : {}),
           },
         });
+      } finally {
+        deadline?.dispose();
       }
     });
 

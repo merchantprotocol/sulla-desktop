@@ -21,7 +21,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
 
-import { AgentLivenessReconciler } from '../../../app/Services/AgentLivenessReconciler';
+import { AgentLivenessReconciler, type ReturnedTaskSettler } from '../../../app/Services/AgentLivenessReconciler';
 import { AgentStateService, type AgentStateStore } from '../../../app/Services/AgentStateService';
 import { AgentTaskActivityProjector } from '../../../app/Services/AgentTaskActivityProjector';
 import { ClaudeToolEventTracker } from '../../../languagemodels/claudeToolEvents';
@@ -29,8 +29,9 @@ import { CliStallRecoveryPolicy } from '../../../languagemodels/CliStallRecovery
 import { RunActivityTracker } from '../../../services/RunActivity';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock } from '../../../services/RunLivenessClock';
 import { RunToolTracker } from '../../../services/RunToolTracker';
+import { ReturnedTaskSettlement } from '../../../services/ReturnedTaskSettlement';
 import { TurnToolActivity } from '../../../services/TurnToolActivity';
-import type { AgentJob, AgentJobTask } from '../../../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
 
 const MINUTE = 60_000;
 
@@ -55,12 +56,12 @@ class WorkerFleet {
   readonly store: InMemoryJobStore;
   private readonly reconciler: AgentLivenessReconciler;
 
-  constructor(jobs: AgentJob[], sweep: { quietAfterMs: number; lostAfterMs: number }) {
+  constructor(jobs: AgentJob[], sweep: { quietAfterMs: number; lostAfterMs: number }, returnedTasks?: ReturnedTaskSettler) {
     this.store = new InMemoryJobStore(jobs);
     const states = new AgentStateService(this.store, { jobs: new Map() }, () => this.now);
     const projector = new AgentTaskActivityProjector(this.activity, () => this.now);
     this.reconciler = new AgentLivenessReconciler(states, { graph: () => false, container: async() => false, lastCheckin: async() => null },
-      projector, () => this.now, sweep);
+      projector, () => this.now, sweep, undefined, undefined, returnedTasks);
   }
 
   /** Metadata a task's graph carries: its job key, then its own task key. */
@@ -183,10 +184,10 @@ describe('worker liveness guards after the dead-run watcher removal', () => {
     expect(await fleet.at(LONG_TOOL_CEILING_MS + STRICT_SWEEP.lostAfterMs + MINUTE).sweep()).toBe(1);
   });
 
-  it('C6: a Claude Code run in one 90-minute Bash call is alive, and past the ceiling is reported hung and never retried', () => {
+  it('C6 (RunLivenessClock with Claude Code watchdog settings): a 90-minute Bash call is alive, and past the ceiling is hung and not retry-safe', () => {
     // risk: orchestration liveness — the Claude watchdog kills or replays a run blocked on a long build
-    // Wired as ClaudeCodeService wires its watchdog: 15-minute silence limit, the shared tool ceiling,
-    // and tool starts/results relayed from ClaudeToolEventTracker.
+    // RunLivenessClock-level: the same settings and ClaudeToolEventTracker relay ClaudeCodeService.ts
+    // wires (15-minute silence limit, shared tool ceiling); ClaudeCodeService's spawn path is not driven here.
     let now = 0;
     const liveness = new RunLivenessClock(15 * MINUTE, LONG_TOOL_CEILING_MS, () => now);
     const tools = new ClaudeToolEventTracker({
@@ -201,13 +202,15 @@ describe('worker liveness guards after the dead-run watcher removal', () => {
     const verdict = liveness.verdict();
     expect(verdict).toMatchObject({ kind: 'tool_hung', tool: { name: 'Bash' } });
     expect(liveness.describeHungTool()).toBe('tool still running for 121m: Bash');
-    // The once-only stall retry never replays a turn with an unresolved tool.
-    expect(new CliStallRecoveryPolicy().createFault(liveness.describeHungTool(), liveness.toolsInFlight, true))
+    // The once-only stall retry never replays a turn with a tool still in flight.
+    expect(liveness.toolsInFlight).toBe(1);
+    expect(new CliStallRecoveryPolicy().createFault(liveness.describeHungTool(), liveness.toolsInFlight, false))
       .toMatchObject({ kind: 'stall', retrySafe: false, unsafeToFallback: true });
   });
 
-  it('C7: keeps a worker waiting on the human\'s approval alive past the tool ceiling', async() => {
-    // risk: orchestration liveness — an agent waiting on Jonathon's approval is reaped as a hung tool or dead agent
+  it('isHumanWaitTool exemption: a human-wait tool in flight past the ceiling still holds the task', async() => {
+    // risk: orchestration liveness — a tool that waits on the human is reaped as a hung tool or dead agent
+    // (ask_user_question itself returns a receipt at once; this guards the exemption, the real C7 waits are below)
     const fleet = new WorkerFleet([job('approval', [task()])], STRICT_SWEEP);
     const turn = fleet.turn(WorkerFleet.taskMetadata('approval', 0));
     turn.started('approve-1', 'ask_user_question');
@@ -217,8 +220,8 @@ describe('worker liveness guards after the dead-run watcher removal', () => {
     expect(fleet.activity.toolInFlight('approval#0')).toBeUndefined();
   });
 
-  it('C7: a Claude Code run waiting on a Sulla approval tool past the ceiling is neither killed nor retried', () => {
-    // risk: orchestration liveness — the CLI watchdog kills a run while the human decides
+  it('isHumanWaitTool exemption (RunLivenessClock, Claude Code settings): an MCP human-wait tool past the ceiling is alive', () => {
+    // risk: orchestration liveness — the CLI watchdog kills a run whose tool is waiting on the human
     let now = 0;
     const liveness = new RunLivenessClock(15 * MINUTE, LONG_TOOL_CEILING_MS, () => now);
     liveness.start();
@@ -242,5 +245,51 @@ describe('worker liveness guards after the dead-run watcher removal', () => {
     expect(await fleet.sweep()).toBe(0);
     expect(fleet.status('decision', 0)).toBe('blocked');
     expect(fleet.status('decision', 1)).toBe('running');
+  });
+
+  it('C7: does not mark lost a task that ended with AGENT_BLOCKED (finished, never returned) and waits on the human', async() => {
+    // risk: orchestration liveness — the AGENT_BLOCKED wrapper path records finishedAt only, then the sweep calls it lost
+    const fleet = new WorkerFleet([job('wrapper-blocked', [
+      task({ status: 'blocked', finishedAt: 5 * MINUTE }),
+      task(),
+    ])], { quietAfterMs: 5 * MINUTE, lostAfterMs: 2 * 60 * MINUTE });
+    fleet.activity.begin('wrapper-blocked#1');
+    fleet.at(LONG_TOOL_CEILING_MS + 60 * MINUTE).activity.touch(WorkerFleet.taskMetadata('wrapper-blocked', 1));
+    expect(await fleet.sweep()).toBe(0);
+    expect(fleet.status('wrapper-blocked', 0)).toBe('blocked');
+  });
+
+  it('holds an open blocker that is still running a tool, like a running task', async() => {
+    // risk: orchestration liveness — a worker that reported a blocker but is mid-build is reaped as silent
+    const fleet = new WorkerFleet([job('blocker-busy', [task({ status: 'blocked' })])], STRICT_SWEEP);
+    fleet.turn(WorkerFleet.taskMetadata('blocker-busy', 0)).started('build-1', 'yarn build');
+    expect(await fleet.at(90 * MINUTE).sweep()).toBe(0);
+    expect(fleet.status('blocker-busy')).toBe('blocked');
+  });
+
+  it('settles a returned task whose runner, graph and container are gone instead of skipping it forever', async() => {
+    // risk: lifecycle — a recorded return_result never reaches the parent and the job never closes
+    const delivered: AgentJobResult[][] = [];
+    let fleet!: WorkerFleet;
+    const settlement = new ReturnedTaskSettlement({
+      getJob:               async jobId => fleet.store.job(jobId),
+      liveJobs:             async() => fleet.store.allJobs(),
+      resultFor:            (_task, label, threadId) => ({ label, status: 'completed', output: 'returned output', threadId }),
+      recordTaskCompletion: async(jobId, taskIndex, result) => {
+        const current = (await fleet.store.job(jobId))!;
+        current.tasks[taskIndex] = { ...current.tasks[taskIndex], status: 'completed', completion: result, finishedAt: fleet.now };
+        await fleet.store.replaceState({ ...current, status: 'completed' });
+      },
+      deliver:              async(_job, results) => { delivered.push(results); return true },
+      completeJob:          async() => {},
+      hasLiveRunner:        () => false,
+    });
+    fleet = new WorkerFleet([job('returned', [task({ returnedAt: 3 * MINUTE })])], STRICT_SWEEP, settlement);
+    expect(await fleet.at(4 * MINUTE).sweep()).toBe(0);
+    expect(fleet.status('returned')).toBe('completed');
+    expect(delivered).toEqual([[{ label: 'Worker', status: 'completed', output: 'returned output', threadId: '' }]]);
+    // Settled once: a later sweep finds nothing open.
+    expect(await fleet.at(5 * MINUTE).sweep()).toBe(0);
+    expect(delivered).toHaveLength(1);
   });
 });
