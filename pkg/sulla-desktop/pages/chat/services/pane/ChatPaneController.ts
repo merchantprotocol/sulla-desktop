@@ -53,7 +53,8 @@ export class ChatPaneController {
   }
 
   apply(event: ChatPaneShowEvent): ChatPaneShowOutcome {
-    if (!event || event.threadId !== this.threadId) return 'other-thread';
+    // A chat without a backend thread id yet owns no pane events (an empty id must never match an empty id).
+    if (!event || !this.threadId || event.threadId !== this.threadId) return 'other-thread';
     if (typeof event.requestId !== 'string' || !event.requestId) return 'invalid';
     if (this.seenRequests.has(event.requestId)) return 'duplicate';
     const item = this.identity.sanitize(event.item);
@@ -118,7 +119,7 @@ export class ChatPaneController {
   private update(patch: Partial<ChatPaneViewState>): void {
     this.state = { ...this.state, ...patch };
     const { ratio, item, open, userClosed, shownAt } = this.state;
-    this.store.save(this.threadId, { ratio, item, open, userClosed, shownAt });
+    if (this.threadId) this.store.save(this.threadId, { ratio, item, open, userClosed, shownAt });
     for (const listener of [...this.listeners]) listener(this.snapshot());
   }
 

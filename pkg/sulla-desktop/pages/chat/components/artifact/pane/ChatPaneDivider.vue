@@ -24,12 +24,14 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 
+import type { ChatPaneSplitGeometry } from '@pkg/pages/chat/services/pane/ChatPaneSplitGeometry';
+
 /**
- * Pointer + keyboard divider. Emits the chat share in percent of `container`;
- * the controller clamps it. Recomputed from the live container rect on every
+ * Pointer + keyboard divider. Emits the chat share in percent (see
+ * ChatPaneSplitGeometry); the controller clamps it. Recomputed from the live container rect on every
  * move, so resizing the window mid-drag stays consistent.
  */
-const props = defineProps<{ ratio: number; container: HTMLElement | null }>();
+const props = defineProps<{ ratio: number; container: HTMLElement | null; geometry: ChatPaneSplitGeometry }>();
 const emit = defineEmits<{ resize: [ratio: number]; nudge: [delta: number] }>();
 const dragging = ref(false);
 
@@ -44,8 +46,8 @@ function onPointerMove(event: PointerEvent): void {
   const grip = event.currentTarget as HTMLElement;
   if (!dragging.value || !grip.hasPointerCapture(event.pointerId) || !props.container) return;
   const rect = props.container.getBoundingClientRect();
-  if (rect.width <= 0) return;
-  emit('resize', ((event.clientX - rect.left) * 100) / rect.width);
+  const ratio = props.geometry.ratioAt(event.clientX, rect.left, rect.width);
+  if (Number.isFinite(ratio)) emit('resize', ratio);
 }
 
 function onPointerEnd(event: PointerEvent): void {

@@ -40,7 +40,7 @@ export class ChatPaneShowListener {
     if (!payload || typeof payload !== 'object') return;
     const event = payload as ChatPaneShowEvent;
     // Another chat's pane event is never applied here, even transiently.
-    if (event.threadId !== this.controller.threadId) return;
+    if (!this.controller.threadId || event.threadId !== this.controller.threadId) return;
     if (event.origin !== 'agent' && event.origin !== 'user') return;
     this.onOutcome(this.controller.apply(event), event);
   }

@@ -12,6 +12,7 @@ import { ChatPaneFileWatcher, type ChatPaneTimers } from './ChatPaneFileWatcher'
 import type { ChatPaneIpc } from './ChatPaneIpc';
 import { ChatPaneItemIdentity } from './ChatPaneItemIdentity';
 import { ChatPaneShowListener } from './ChatPaneShowListener';
+import { ChatPaneSplitGeometry } from './ChatPaneSplitGeometry';
 import { ChatPaneStateStore, type ChatPaneStorage } from './ChatPaneStateStore';
 import { ChatPaneTabOpener, type ChatPaneTabPorts } from './ChatPaneTabOpener';
 import { ChatPaneWebSession } from './ChatPaneWebSession';
@@ -37,6 +38,7 @@ export class ChatPaneServices {
   readonly artifacts: ChatPaneArtifactSource;
   readonly tabs: ChatPaneTabOpener;
   readonly clock: ChatPaneClock;
+  readonly split: ChatPaneSplitGeometry;
 
   constructor(private readonly deps: ChatPaneServiceDependencies) {
     this.address = new ChatPaneAddress();
@@ -46,6 +48,7 @@ export class ChatPaneServices {
     this.artifacts = new ChatPaneArtifactSource(deps.ipc);
     this.tabs = new ChatPaneTabOpener(deps.ipc, deps.tabPorts, this.address);
     this.clock = new ChatPaneClock(deps.now);
+    this.split = new ChatPaneSplitGeometry();
   }
 
   createController(threadId: string): ChatPaneController {
