@@ -539,20 +539,35 @@ describe('useThreadAgentActivity', () => {
     expect(activity.runEpoch.value).toBe(2);
   });
 
-  // risk: stale activity — when the chat and its sub-agents go idle, buffered and late events are dropped.
-  it('clears the buffered event when the run ends and ignores late activity until the next run', async() => {
+  // risk: stale activity — a terminal turn clears buffered child events, and late child activity never replays after remount.
+  it.each([
+    ['turn completion', 'done'],
+    ['stop', 'stopped'],
+    ['error', 'failed'],
+  ] as const)('clears ticker state on %s and ignores late child activity after remount', async(_ending, terminalState) => {
     const now = Date.parse('2026-11-23T17:02:00.000Z');
-    const worker = { ...new RowFactory().create('worker:0', 'thread-a', null), lastActivityAt: iso(now - 60_000) };
-    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [worker] });
-    const activity = useActivityWithConsumer({ snapshot, threadId: ref<string | undefined>('thread-a'), now: () => now });
-    snapshot.value = { version: 2, generatedAt: iso(now + 1), rows: [{ ...worker, lastCheckinAt: iso(now + 1), lastCheckinSummary: 'Before end' }] };
+    const liveChild = { ...new RowFactory().create('worker-job:0', 'thread-a', null), lastActivityAt: iso(now - 60_000) };
+    const snapshot = ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [liveChild] });
+    const threadId = ref<string | undefined>('thread-a');
+    const activity = useActivityWithConsumer({ snapshot, threadId, now: () => now });
+    snapshot.value = { version: 2, generatedAt: iso(now + 1), rows: [{ ...liveChild, lastCheckinAt: iso(now + 1), lastCheckinSummary: 'Before end' }] };
     await nextTick();
     expect(activity.checkIns.value.map(item => item.text)).toContain('Before end');
 
     activity.setRunActive(false);
     expect(activity.checkIns.value).toEqual([]);
-    snapshot.value = { version: 3, generatedAt: iso(now + 2), rows: [{ ...worker, state: 'done', endedAt: iso(now + 2), lastCheckinAt: iso(now + 2), lastCheckinSummary: 'Late' }] };
+
+    snapshot.value = {
+      version: 3, generatedAt: iso(now + 2),
+      rows: [{ ...liveChild, state: terminalState, endedAt: iso(now + 2), lastActivityAt: iso(now + 2), lastCheckinAt: iso(now + 2), lastCheckinSummary: 'Late' }],
+    };
     await nextTick();
+    expect(activity.checkIns.value).toEqual([]);
+
+    const remounted = useThreadAgentActivity({ snapshot, threadId, now: () => now + 3 });
+    remounted.setRunActive(false);
+    remounted.attachConsumer();
+    expect(remounted.checkIns.value).toEqual([]);
     expect(activity.checkIns.value).toEqual([]);
   });
 
