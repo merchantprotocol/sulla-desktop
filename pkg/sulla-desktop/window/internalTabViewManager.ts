@@ -241,15 +241,38 @@ export class InternalTabViewManager {
     }
   }
 
-  reload(owner: Electron.BrowserWindow, tabId: string): void {
+  reload(owner: Electron.BrowserWindow, tabId: string, force = false): void {
     const tab = this.tabs.get(tabId);
     if (tab?.owner === owner && !tab.view.webContents.isDestroyed()) {
       this.clearChatRunning(tabId, tab);
       tab.crashed = false;
       tab.visible = true;
       if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
-      tab.view.webContents.reload();
+      if (force) tab.view.webContents.reloadIgnoringCache();
+      else tab.view.webContents.reload();
     }
+  }
+
+  /**
+   * The internal tab the user is looking at in this window: the focused visible
+   * tab if one has focus, otherwise the first visible one. Null when none is shown.
+   */
+  visibleTabFor(owner: Electron.BrowserWindow): string | null {
+    let firstVisible: string | null = null;
+    for (const [tabId, tab] of this.tabs) {
+      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.transferring || tab.view.webContents.isDestroyed()) continue;
+      if (tab.view.webContents.isFocused?.()) return tabId;
+      firstVisible ??= tabId;
+    }
+    return firstVisible;
+  }
+
+  /** Cmd+R target: reload the visible internal tab of this window. Returns false when none is shown. */
+  reloadVisibleTab(owner: Electron.BrowserWindow, force: boolean): boolean {
+    const tabId = this.visibleTabFor(owner);
+    if (!tabId) return false;
+    this.reload(owner, tabId, force);
+    return true;
   }
 
   moveToWindow(tabId: string, target: Electron.BrowserWindow): boolean {
