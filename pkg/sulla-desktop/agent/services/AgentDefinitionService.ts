@@ -77,12 +77,16 @@ function legacyModelSlot(value: unknown): AgentModelSlot | null {
 
 /** Runtime-facing facade for database-backed agent definitions. */
 export class AgentDefinitionService {
+  private readonly routableAgentListeners = new Set<() => void>();
+
   get(id: string): Promise<AgentDefinition | null> { return AgentDefinitionModel.get(id) }
   findBySlug(slug: string): Promise<AgentDefinition | null> { return AgentDefinitionModel.findBySlug(slug) }
   list(status?: AgentDefinitionStatus): Promise<AgentDefinition[]> { return AgentDefinitionModel.list(status) }
-  create(input: AgentDefinitionInput): Promise<AgentDefinition> {
+  async create(input: AgentDefinitionInput): Promise<AgentDefinition> {
     if (isRetiredCodingManagerSlug(input.slug)) throw new Error(`Agent ${ input.slug } is retired and cannot be created.`);
-    return AgentDefinitionModel.create(input);
+    const created = await AgentDefinitionModel.create(input);
+    this.notifyRoutableAgentsChanged();
+    return created;
   }
   async update(id: string, patch: AgentDefinitionPatch, expectedUpdatedAt?: string): Promise<AgentDefinition | null> {
     const current = await this.get(id);
@@ -93,7 +97,9 @@ export class AgentDefinitionService {
     const promptFiles = patch.promptContent !== undefined && patch.promptFiles === undefined
       ? { ...current.prompt_files, 'prompt.md': patch.promptContent }
       : patch.promptFiles;
-    return AgentDefinitionModel.update(id, { ...patch, ...(promptFiles ? { promptFiles } : {}) }, expectedUpdatedAt);
+    const updated = await AgentDefinitionModel.update(id, { ...patch, ...(promptFiles ? { promptFiles } : {}) }, expectedUpdatedAt);
+    if (updated && this.affectsRoutableAgents(patch)) this.notifyRoutableAgentsChanged();
+    return updated;
   }
 
   async setStatus(id: string, status: AgentDefinitionStatus): Promise<AgentDefinition | null> {
@@ -102,9 +108,31 @@ export class AgentDefinitionService {
     if (isRetiredCodingManagerSlug(current.slug) && status !== 'archive') {
       throw new Error(`Agent ${ current.slug } is retired and cannot be unarchived.`);
     }
-    return AgentDefinitionModel.setStatus(id, status);
+    const updated = await AgentDefinitionModel.setStatus(id, status);
+    if (updated) this.notifyRoutableAgentsChanged();
+    return updated;
   }
-  delete(id: string): Promise<boolean> { return AgentDefinitionModel.delete(id) }
+  async delete(id: string): Promise<boolean> {
+    const deleted = await AgentDefinitionModel.delete(id);
+    if (deleted) this.notifyRoutableAgentsChanged();
+    return deleted;
+  }
+
+  onRoutableAgentsChanged(listener: () => void): () => void {
+    this.routableAgentListeners.add(listener);
+    return () => this.routableAgentListeners.delete(listener);
+  }
+
+  private affectsRoutableAgents(patch: AgentDefinitionPatch): boolean {
+    return patch.enabled !== undefined || patch.status !== undefined || patch.name !== undefined;
+  }
+
+  private notifyRoutableAgentsChanged(): void {
+    for (const listener of this.routableAgentListeners) {
+      try { listener() } catch { /* a lifecycle observer cannot block the definition save */ }
+    }
+  }
+
   removeFromEditor(id: string) { return AgentDefinitionModel.removeFromEditor(id) }
 
   /** Import legacy directories once. Existing DB slugs always win. */
