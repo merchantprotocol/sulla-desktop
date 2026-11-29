@@ -33,10 +33,6 @@ import type { Ref } from 'vue';
 
 const MAX_THINKING_CHARS    = 10_000;
 
-function capText(s: string, max: number): string {
-  return s.length <= max ? s : s.slice(s.length - max);
-}
-
 function uniqueMessageId(ctx: DispatchContext, baseId: string): string {
   let id = baseId;
   for (let n = 1; ctx.messages.some(message => message.id === id); n++) id = `${ baseId }_${ n }`;
@@ -49,11 +45,14 @@ function appendThinkingMessage(ctx: DispatchContext, agentId: string, msgThreadI
   // record. Otherwise a later status can jump ahead of a decision or evidence.
   if (!reportingActivity && !last?.reportingActivity && !last?.chatToolActivity && last?.kind === 'thinking' && last.role === 'assistant' && last.channelId === agentId
     && last.threadId === msgThreadId && !last._completed) {
-    ctx.messages[ctx.messages.length - 1] = {
-      ...last,
-      content: capText(last.content + '\n\n' + content, MAX_THINKING_CHARS),
-    };
-    return;
+    const combined = `${ last.content }\n\n${ content }`;
+    if (combined.length <= MAX_THINKING_CHARS) {
+      ctx.messages[ctx.messages.length - 1] = { ...last, content: combined };
+      return;
+    }
+    // The cap bounds each accumulated bubble, not the history: seal it and
+    // start another so long native thoughts are never tail-truncated.
+    last._completed = true;
   }
 
   const id = uniqueMessageId(ctx, `${ Date.now() }_ws_thinking`);

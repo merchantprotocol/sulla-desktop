@@ -22,13 +22,16 @@ export class ClaudeAssistantMessageStream {
   private hasText = false;
   private readonly streamedTextByBlock = new Map<number, string>();
   private hasUnindexedStreamText = false;
+  private streamedText = '';
 
   constructor(private readonly callbacks: { onMessageBoundary?: () => void }) {}
 
   noteText(blockIndex?: number, text?: string): void {
     this.hasText = true;
+    if (typeof text !== 'string') return;
+    this.streamedText += text;
     if (typeof blockIndex === 'number' && Number.isInteger(blockIndex) && blockIndex >= 0) {
-      this.streamedTextByBlock.set(blockIndex, (this.streamedTextByBlock.get(blockIndex) ?? '') + (text ?? ''));
+      this.streamedTextByBlock.set(blockIndex, (this.streamedTextByBlock.get(blockIndex) ?? '') + text);
     } else {
       this.hasUnindexedStreamText = true;
     }
@@ -45,22 +48,42 @@ export class ClaudeAssistantMessageStream {
 
   /**
    * Use whole-message text blocks as a fallback when their stream deltas were
-   * absent, or append only an unstreamed suffix when a block was partial.
+   * absent, append only an unstreamed suffix when a block was partial, and
+   * prefer the canonical block over silently dropping text if it diverges.
    * Tool-use blocks remain in their original order so narration is flushed
    * before the corresponding tool activity.
    */
   projectAssistantBlocks(blocks: readonly unknown[]): ClaudeAssistantBlock[] {
     const projected: ClaudeAssistantBlock[] = [];
+    let unindexedRemainder = this.streamedText;
     blocks.forEach((block, index) => {
       if (this.isToolUseBlock(block)) {
         projected.push(block);
         return;
       }
-      if (!this.isTextBlock(block) || this.hasUnindexedStreamText) return;
+      if (!this.isTextBlock(block)) return;
 
-      const streamed = this.streamedTextByBlock.get(index);
-      const remainingText = streamed === undefined ? block.text
-        : block.text.startsWith(streamed) ? block.text.slice(streamed.length) : '';
+      let remainingText: string;
+      if (this.hasUnindexedStreamText) {
+        if (!unindexedRemainder) remainingText = block.text;
+        else if (unindexedRemainder.startsWith(block.text)) {
+          unindexedRemainder = unindexedRemainder.slice(block.text.length);
+          return;
+        }
+        else if (block.text.startsWith(unindexedRemainder)) {
+          remainingText = block.text.slice(unindexedRemainder.length);
+          unindexedRemainder = '';
+        }
+        else {
+          remainingText = block.text;
+          unindexedRemainder = '';
+        }
+      } else {
+        const streamed = this.streamedTextByBlock.get(index);
+        remainingText = streamed === undefined ? block.text
+          : block.text.startsWith(streamed) ? block.text.slice(streamed.length)
+            : streamed.startsWith(block.text) ? '' : block.text;
+      }
       if (remainingText) projected.push({ type: 'text', text: remainingText });
       if (remainingText) this.hasText = true;
     });
@@ -77,6 +100,7 @@ export class ClaudeAssistantMessageStream {
   private resetStreamedText(): void {
     this.streamedTextByBlock.clear();
     this.hasUnindexedStreamText = false;
+    this.streamedText = '';
   }
 
   private isTextBlock(block: unknown): block is ClaudeAssistantTextBlock {
