@@ -9,10 +9,12 @@
  * specs run the real HttpDesktopExecutor against a real local HTTP server wired
  * like /internal/desktop-executor (DesktopExecutorResponse + HumanWaitAwareDeadline
  * + a real BaseTool that needs approval). Timings are scaled down; the protocol
- * is the same.
+ * is the same. Agent specs replace global fetch with a network guard, so the
+ * executor gets a loopback-only fetch built on node:http with a streamed body.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -71,6 +73,29 @@ class LocalDesktop {
   }
 }
 
+/** fetch over node:http for 127.0.0.1 only: streamed body, abort before and after the headers. */
+class LoopbackFetch {
+  readonly fetch = ((input: string | URL, init: RequestInit = {}) => this.request(String(input), init)) as typeof fetch;
+
+  private request(url: string, init: RequestInit): Promise<Response> {
+    if (!url.startsWith('http://127.0.0.1:')) return Promise.reject(new Error(`LoopbackFetch refuses ${ url }`));
+    const signal = init.signal ?? undefined;
+    const aborted = () => new DOMException('This operation was aborted', 'AbortError');
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(aborted()); return }
+      const request = http.request(url, { method: init.method, headers: init.headers as Record<string, string> }, response => {
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) if (typeof value === 'string') headers.set(name, value);
+        signal?.addEventListener('abort', () => response.destroy(aborted()), { once: true });
+        resolve(new Response(Readable.toWeb(response) as unknown as ReadableStream<Uint8Array>, { status: response.statusCode ?? 500, headers }));
+      });
+      signal?.addEventListener('abort', () => { request.destroy(aborted()); reject(aborted()) }, { once: true });
+      request.on('error', reject);
+      request.end(typeof init.body === 'string' ? init.body : undefined);
+    });
+  }
+}
+
 /** The /internal/desktop-executor wiring from chatCompletionsServer. */
 function desktopExecutorRoute(tool: ApprovedWriteTool): Handler {
   return async(_req, res) => {
@@ -94,6 +119,7 @@ function desktopExecutorRoute(tool: ApprovedWriteTool): Handler {
 }
 
 const desktop = new LocalDesktop();
+const loopback = new LoopbackFetch();
 const ctx = { request_id: 'req-human-wait' } as any;
 
 afterEach(async() => {
@@ -107,7 +133,7 @@ describe('direct Desktop executor hop does not cap a human approval wait', () =>
     toolDecisionPort.register(new DelayedHumanDecisionPort(DEADLINE_MS * 5));
     const tool = new ApprovedWriteTool(5);
     const endpoint = await desktop.start(desktopExecutorRoute(tool));
-    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS });
+    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS, fetchImpl: loopback.fetch });
 
     const result = await executor.execute(ctx, 'test', 'approved_write', {}, { deadlineMs: DEADLINE_MS, operationTypes: ['execute'] });
 
@@ -121,7 +147,7 @@ describe('direct Desktop executor hop does not cap a human approval wait', () =>
     toolDecisionPort.register(new DelayedHumanDecisionPort(DEADLINE_MS * 2));
     const tool = new ApprovedWriteTool(DEADLINE_MS * 10);
     const endpoint = await desktop.start(desktopExecutorRoute(tool));
-    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS });
+    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS, fetchImpl: loopback.fetch });
 
     const startedAt = Date.now();
     const result = await executor.execute(ctx, 'test', 'approved_write', {}, { deadlineMs: DEADLINE_MS, operationTypes: ['execute'] });
@@ -133,7 +159,7 @@ describe('direct Desktop executor hop does not cap a human approval wait', () =>
   it('keeps the fixed deadline for a call that never waits on a human', async() => {
     // risk: a hung Desktop tool with no approval would hold its worker forever
     const endpoint = await desktop.start(() => { /* never answers */ });
-    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS * 100 });
+    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS * 100, fetchImpl: loopback.fetch });
 
     const startedAt = Date.now();
     const result = await executor.execute(ctx, 'test', 'slow', {}, { deadlineMs: DEADLINE_MS });
@@ -149,7 +175,7 @@ describe('direct Desktop executor hop does not cap a human approval wait', () =>
       res.write(' ');
       // ...and no heartbeat after that.
     });
-    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS });
+    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS, fetchImpl: loopback.fetch });
 
     const result = await executor.execute(ctx, 'test', 'frozen', {}, { deadlineMs: DEADLINE_MS * 100 });
 
