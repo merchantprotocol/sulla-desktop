@@ -72,6 +72,24 @@ describe('HumanDecisionRepository', () => {
     expect(client.calls[0].params).toEqual(['d-9']);
     await expect(new HumanDecisionRepository(new FakeQueryClient([])).expirePending('d-9')).resolves.toBeUndefined();
   });
+
+  // risk: irreversible side effects — transcript reads must expire only unavailable generic approvals, never live waiters or durable Files approvals.
+  it('expires only authorized generic approval IDs without a waiter or current session owner', async() => {
+    const expired = { ...record, status: 'expired' } as DecisionRecord;
+    const client = new FakeQueryClient([{ record: expired }]);
+    const repo = new HumanDecisionRepository(client);
+
+    await expect(repo.expireUnavailableApprovals('session-a', ['d-1', 'd-2'], ['d-2'])).resolves.toEqual([expired]);
+    const sql = client.calls[0].sql.replace(/\s+/g, ' ');
+    expect(sql).toContain('WHERE id = ANY($1::text[]) AND status IN (\'pending\', \'deferred\') AND record->>\'kind\'=\'approval\'');
+    expect(sql).toContain("AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NULL");
+    expect(sql).toContain('AND (session_id <> $2 OR NOT (id = ANY($3::text[])))');
+    expect(client.calls[0].params).toEqual([['d-1', 'd-2'], 'session-a', ['d-2']]);
+
+    const empty = new FakeQueryClient([{ record: expired }]);
+    await expect(new HumanDecisionRepository(empty).expireUnavailableApprovals('session-a', [], [])).resolves.toEqual([]);
+    expect(empty.query).not.toHaveBeenCalled();
+  });
 });
 
 describe('ToolApprovalPolicyRepository', () => {

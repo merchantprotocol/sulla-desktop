@@ -3,11 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import readline from 'node:readline';
+
 import { Service } from '@sulla/foundation';
-import type { BaseThreadState } from '../../nodes/Graph';
+
+import { CHECKPOINT_ID, FileThreadCheckpointRepository, THREAD_STATE_TTL_SECONDS } from './FileThreadCheckpointRepository';
+
 import type { ConversationHistoryRecord } from '../../database/models/ConversationHistoryModel';
+import type { BaseThreadState } from '../../nodes/Graph';
+
+export { FileThreadCheckpointRepository, THREAD_STATE_TTL_SECONDS };
 
 export interface ThreadStateRepository {
   save(state: BaseThreadState): Promise<void>;
@@ -32,6 +39,7 @@ export interface ThreadStateLogger {
   error(message: string, ...details: unknown[]): void;
 }
 
+const MAX_REDIS_CHECKPOINT_BYTES = 1024 * 1024;
 export class MemoryThreadStateRepository extends Service implements ThreadStateRepository {
   private readonly states = new Map<string, BaseThreadState>();
   async save(state: BaseThreadState): Promise<void> { this.states.set(state.metadata.threadId, structuredClone(state)); }
@@ -44,7 +52,17 @@ export class MemoryThreadStateRepository extends Service implements ThreadStateR
 
 export class RedisThreadStateRepository extends Service implements ThreadStateRepository {
   private static readonly KEY_PREFIX = 'sulla:threadstate:';
-  constructor(private readonly clientSource: RedisThreadStateClientSource, private readonly ttlSeconds = 3600) { super(); }
+  private readonly memoryHeads = new Map<string, { id: string; state: BaseThreadState; expiresAt: number }>();
+  private probeFailureLogged = false;
+  constructor(
+    private readonly clientSource: RedisThreadStateClientSource,
+    private readonly ttlSeconds = THREAD_STATE_TTL_SECONDS,
+    private readonly files?: FileThreadCheckpointRepository,
+    private readonly logger: ThreadStateLogger = console,
+    // Monotonic: a wall-clock jump must never evict a head whose Redis pointer is still live.
+    private readonly now: () => number = () => performance.now(),
+  ) { super() }
+
   async available(): Promise<boolean> {
     const client = this.clientSource.getClient();
     if (client.status !== 'ready') return false;
@@ -55,19 +73,127 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
       return false;
     }
   }
+
   async save(state: BaseThreadState): Promise<void> {
-    await this.clientSource.getClient().setex(
-      this.key(state.metadata.threadId), this.ttlSeconds, JSON.stringify(structuredClone(state)),
-    );
+    const thread = state.metadata.threadId;
+    const json = JSON.stringify(state);
+    const client = this.clientSource.getClient();
+    // Only remove the exact head observed before this publication. A concurrent
+    // process may win SETEX after this read; sweeping the whole folder could
+    // then unlink that process's live payload.
+    const replacedId = await this.currentFileId(thread, client);
+    let id: string | undefined;
+    if (Buffer.byteLength(json) > MAX_REDIS_CHECKPOINT_BYTES) {
+      try {
+        if (!this.files) throw new Error('No checkpoint storage configured');
+        id = await this.files.write(thread, json);
+      } catch {
+        this.logger.error('[ThreadStateStore] Payload write failed; using an expiring memory checkpoint');
+        const memoryId = randomUUID();
+
+        const publication = client.setex(this.key(thread), this.ttlSeconds, JSON.stringify({ sullaCheckpointMemory: 1, id: memoryId }));
+        this.evictExpiredMemoryHeads();
+        await publication;
+        // Measured after SETEX returns, so the Redis pointer always expires first.
+        this.memoryHeads.set(thread, { id: memoryId, state: JSON.parse(json), expiresAt: this.now() + this.ttlSeconds * 1000 });
+        await this.files?.published(thread, undefined, replacedId, this.ttlSeconds);
+        return;
+      }
+    }
+    // SETEX is the only publication point. Never discover a head from disk.
+    const publication = client.setex(this.key(thread), this.ttlSeconds,
+      id ? JSON.stringify({ sullaCheckpointFile: 1, id }) : json);
+    this.evictExpiredMemoryHeads();
+    await publication;
+    this.memoryHeads.delete(thread);
+    await this.files?.published(thread, id, replacedId, this.ttlSeconds);
   }
+
   async load(threadId: string): Promise<BaseThreadState | null> {
-    const json = await this.clientSource.getClient().get(this.key(threadId));
-    return json ? structuredClone(JSON.parse(json) as BaseThreadState) : null;
+    // Captured before the GET: another thread's save may evict the copy while the reply is in flight.
+    const head = this.memoryHeads.get(threadId);
+    const reply = this.clientSource.getClient().get(this.key(threadId));
+    this.evictExpiredMemoryHeads();
+    const json = await reply;
+    const value = json ? JSON.parse(json) : null;
+    const kind = this.pointerKind(value);
+    if (kind === 'memory' && head && head.id === value.id) return structuredClone(head.state);
+    this.memoryHeads.delete(threadId);
+    if (kind === 'memory') return null;
+    if (kind !== 'file') return value;
+    if (!this.files) throw new Error('No checkpoint storage configured');
+    return this.files.read(threadId, value.id);
   }
+
   async delete(threadId: string): Promise<void> {
-    await this.clientSource.getClient().del(this.key(threadId));
+    const client = this.clientSource.getClient();
+    const replacedId = await this.currentFileId(threadId, client);
+    const removed = await client.del(this.key(threadId));
+    this.memoryHeads.delete(threadId);
+    // DEL's integer reply is the confirmation boundary. Remove only the UUID
+    // read before DEL; if another process publishes concurrently its fresh UUID
+    // is never part of this cleanup set.
+    if (Number(removed) > 0) await this.files?.remove(threadId, replacedId);
   }
-  private key(threadId: string): string { return RedisThreadStateRepository.KEY_PREFIX + threadId; }
+
+  // Idle threads are never loaded again, so any thread's save or load checks expired copies. Redis expiry is
+  // wall-clock, so the local deadline only says when to ask: a copy goes only once its pointer is gone or replaced.
+  private evictExpiredMemoryHeads(): void {
+    const now = this.now();
+
+    this.memoryHeads.forEach(async(head, thread) => {
+      if (head.expiresAt > now) return;
+      head.expiresAt = Infinity; // A pending probe owns this head's next deadline.
+      let json: string | null | undefined;
+
+      try {
+        json = await this.clientSource.getClient().get(this.key(thread));
+      } catch {
+        if (!this.probeFailureLogged) {
+          this.probeFailureLogged = true;
+          try {
+            this.logger.error('[ThreadStateStore] Could not check memory checkpoint expiry');
+          } catch { /* A logging failure must not strand the probe deadline. */ }
+        }
+      }
+      if (this.memoryHeads.get(thread) !== head) return;
+      if (json === undefined || this.isMemoryPointer(json, head.id)) head.expiresAt = this.now() + Math.min(this.ttlSeconds, 60) * 1000;
+      else this.memoryHeads.delete(thread);
+    });
+  }
+
+  private isMemoryPointer(json: string | null, id: string): boolean {
+    try {
+      const value = json ? JSON.parse(json) : null;
+      return this.pointerKind(value) === 'memory' && value.id === id;
+    } catch {
+      return false;
+    }
+  }
+
+  private pointerKind(value: Record<string, unknown> | null): 'file' | 'memory' | undefined {
+    if (!value || typeof value !== 'object' || !Object.hasOwn(value, 'id') ||
+        typeof value.id !== 'string' || !CHECKPOINT_ID.test(value.id)) return;
+    const keys = Object.keys(value);
+
+    if (keys.length !== 2) return;
+    if (keys.includes('sullaCheckpointFile') && value.sullaCheckpointFile === 1) return 'file';
+    if (keys.includes('sullaCheckpointMemory') && value.sullaCheckpointMemory === 1) return 'memory';
+  }
+
+  private key(threadId: string): string { return RedisThreadStateRepository.KEY_PREFIX + threadId }
+
+  private async currentFileId(thread: string, client: RedisThreadStateClient): Promise<string | undefined> {
+    if (!this.files) return;
+    try {
+      const json = await client.get(this.key(thread));
+      const value = json ? JSON.parse(json) as Record<string, unknown> : null;
+      return value !== null && this.pointerKind(value) === 'file' ? value.id as string : undefined;
+    } catch {
+      // GC is best-effort; a failed read must never prevent the foreground SETEX/DEL.
+      return;
+    }
+  }
 }
 
 export class LogRecoveryThreadStateRepository extends Service implements ThreadStateRepository {
@@ -128,28 +254,42 @@ export class LogRecoveryThreadStateRepository extends Service implements ThreadS
 }
 
 export class FallbackThreadStateRepository extends Service implements ThreadStateRepository {
+  private readonly operations = new Map<string, Promise<unknown>>();
+
   constructor(
     private readonly redis: RedisThreadStateRepository,
     private readonly memory: ThreadStateRepository,
     private readonly recovery: ThreadStateRepository,
     private readonly logger: ThreadStateLogger,
-  ) { super(); }
+  ) { super() }
+
   async save(state: BaseThreadState): Promise<void> {
-    if (await this.redis.available()) {
-      try {
-        await this.redis.save(state);
-        this.logger.log(`[ThreadStateStore] Saved thread ${ state.metadata.threadId } to Redis`);
-        return;
-      } catch (error) { this.logger.error('[ThreadStateStore] Redis save failed, using memory fallback:', error); }
-    }
-    await this.memory.save(state);
+    const snapshot = structuredClone(state);
+    await this.sequence(snapshot.metadata.threadId, async() => {
+      if (await this.redis.available()) {
+        try {
+          await this.redis.save(snapshot);
+          await this.memory.delete(snapshot.metadata.threadId);
+          return;
+        } catch {
+          // Redis errors and JSON parse errors can embed private checkpoint contents.
+          this.logger.error('[ThreadStateStore] Checkpoint save failed; using memory fallback');
+        }
+      }
+      await this.memory.save(snapshot);
+    });
   }
+
   async load(threadId: string): Promise<BaseThreadState | null> {
+    return this.sequence(threadId, () => this.loadSnapshot(threadId));
+  }
+
+  private async loadSnapshot(threadId: string): Promise<BaseThreadState | null> {
     if (await this.redis.available()) {
       try {
         const state = await this.redis.load(threadId);
-        if (state) { this.logger.log(`[ThreadStateStore] Loaded thread ${ threadId } from Redis`); return state; }
-      } catch (error) { this.logger.error('[ThreadStateStore] Redis load failed, checking memory fallback:', error); }
+        if (state) return state;
+      } catch { this.logger.error('[ThreadStateStore] Checkpoint read failed; trying fallback') }
     }
     const fallback = await this.memory.load(threadId);
     if (fallback) return fallback;
@@ -162,13 +302,31 @@ export class FallbackThreadStateRepository extends Service implements ThreadStat
       return null;
     }
   }
+
   async delete(threadId: string): Promise<void> {
+    return await this.sequence(threadId, async() => {
+      await this.deleteCachedState(threadId);
+      await this.memory.delete(threadId);
+    });
+  }
+
+  private async deleteCachedState(threadId: string): Promise<void> {
     if (await this.redis.available()) {
       try {
         await this.redis.delete(threadId);
         this.logger.log(`[ThreadStateStore] Deleted thread ${ threadId } from Redis`);
-      } catch (error) { this.logger.error('[ThreadStateStore] Redis delete failed:', error); }
+      } catch (error) { this.logger.error('[ThreadStateStore] Redis delete failed:', error) }
     }
-    await this.memory.delete(threadId);
+  }
+
+  private async sequence<T>(threadId: string, operation: () => Promise<T>): Promise<T> {
+    const pending = this.operations.get(threadId);
+    const current = pending ? pending.then(operation, operation) : operation();
+    this.operations.set(threadId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.operations.get(threadId) === current) this.operations.delete(threadId);
+    }
   }
 }

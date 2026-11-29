@@ -28,7 +28,7 @@
     <details class="fy-past" :open="pastOpen" @toggle="pastOpen = ($event.target as HTMLDetailsElement).open">
       <summary>Past · {{ past.length }}{{ store.hasMore.value ? '+' : '' }}</summary>
       <article v-for="record in past" :key="record.id" :data-decision-id="record.id" class="fy-past-item">
-        <div class="fy-meta"><span>{{ DecisionAttention.label(record, store.now.value) }} · {{ LineTimes.shortTime(record.createdAt) }}</span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
+        <div class="fy-meta"><span>{{ DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value) }} · {{ LineTimes.shortTime(record.createdAt) }}</span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
         <h3>{{ record.title }}</h3>
         <p v-if="record.supersededBy" class="fy-muted">These same questions have a saved answer on a newer request. This older copy does not need another answer.</p>
         <p v-for="answer in record.answers" :key="answer.question" class="fy-answer"><b>{{ record.questions?.find(question => question.question === answer.question)?.header || answer.question }}</b><br>{{ answer.selected.join(', ') }}</p>
@@ -64,15 +64,15 @@ const actions = AgentResultActions.useAgentResultActions();
 const controller = useChatController();
 const context = inject<{ backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 const owner = context.backendThreadId;
-const active = computed(() => store.decisions.value.filter(record => DecisionAttention.active(record, store.now.value)));
-const past = computed(() => store.decisions.value.filter(record => !DecisionAttention.active(record, store.now.value)));
+const active = computed(() => store.decisions.value.filter(record => DecisionAttention.humanActionable(record, store.now.value)));
+const past = computed(() => store.decisions.value.filter(record => !DecisionAttention.humanActionable(record, store.now.value)));
 const pastOpen = ref(false);
 watch(owner, () => { pastOpen.value = false; });
 let focusedVersion = -1;
 watch(() => [store.openVersion.value, store.decisions.value] as const, async() => {
   const id = store.selectedId.value; if (!id || focusedVersion === store.openVersion.value) return;
   const record = store.decisions.value.find(record => record.id === id); if (!record) return;
-  if (!DecisionAttention.active(record, store.now.value)) pastOpen.value = true;
+  if (!DecisionAttention.humanActionable(record, store.now.value)) pastOpen.value = true;
   await nextTick();
   const card = [...(root.value?.querySelectorAll<HTMLElement>('[data-decision-id]') ?? [])].find(element => element.dataset.decisionId === id);
   if (card) { focusedVersion = store.openVersion.value; card.scrollIntoView?.({ block: 'nearest' }); card.querySelector<HTMLElement>('button,input,summary')?.focus({ preventScroll: true }); }

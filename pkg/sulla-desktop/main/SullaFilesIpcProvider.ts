@@ -70,6 +70,7 @@ export class SullaFilesIpcProvider {
       openUrlInApp,
       url => preview.allowsCapabilityOrigin(url),
       INLINE_HTML_PREVIEW_PARTITION,
+      logger,
     ).install();
     const previewRead = new SullaFilesIpcPreviewReadService(api);
     this.deps.registerUseCaseSuggestions(watcher);
