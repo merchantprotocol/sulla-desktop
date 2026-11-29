@@ -116,13 +116,15 @@ describe('agent editor lifecycle contract', () => {
   });
 
   it('saves a team member through its existing worker mapping without changing the owner routing card', async() => {
+    // risk: data accuracy, because the member's model must be written only through its own worker binding (with
+    // its revision/token CAS), and editing it must never rewrite the owner's team or the member's model choice.
     const owner = { ...agent, id: 'owner-1', slug: 'account-manager', name: 'Product Owner', canCall: ['builder'] };
     const builder = { ...agent, id: 'builder-1', slug: 'builder', name: 'Builder', canCall: [], modelChoice: { mode: 'class', class: 'coding' } };
-    const savedTiers = { version: 1, tiers: [{ candidates: [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }] }], crossCompanyFallback: true, allowLaunchOverride: 'listed' };
+    const savedCandidates = [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }];
     let currentRouting: any = {
       ...routing,
       workers: [{ id: owner.id, slug: owner.slug }, { id: builder.id, slug: builder.slug }],
-      workerBindings: { builder: { agentId: builder.id, revision: 1, editToken: 'builder-token', candidates: savedTiers.tiers[0].candidates, modelTiers: savedTiers } },
+      workerBindings: { builder: { agentId: builder.id, revision: 1, editToken: 'builder-token', candidates: savedCandidates } },
       providers: [{ id: 'codex', name: 'OpenAI Codex', connected: true, local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null,
         models: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: [{ id: 'medium' }, { id: 'high' }] }] }],
     };
@@ -132,7 +134,7 @@ describe('agent editor lifecycle contract', () => {
       if (name === 'model-routing:get') return Promise.resolve(structuredClone(currentRouting));
       if (name === 'model-routing:worker-set') {
         currentRouting = { ...currentRouting, workerBindings: { ...currentRouting.workerBindings, builder: {
-          ...currentRouting.workerBindings.builder, revision: 2, editToken: 'next-token', candidates: args[0].modelTiers.tiers.flatMap((tier: any) => tier.candidates), modelTiers: args[0].modelTiers,
+          ...currentRouting.workerBindings.builder, revision: 2, editToken: 'next-token', candidates: args[0].candidates,
         } } };
         return Promise.resolve(structuredClone(currentRouting));
       }
@@ -143,22 +145,21 @@ describe('agent editor lifecycle contract', () => {
     });
     const wrapper = mount(StudioAgentsPage, { global: { stubs: {
       StudioTopbar: { template: '<div />' },
-      AgentDirectoryTab: { props: ['agents'], emits: ['edit'], template: '<button @click="$emit(\'edit\', agents[0])">Edit owner</button>' },
+      AgentDirectoryTab: { props: ['agents'], emits: ['edit'], template: '<button @click="$emit(\'edit\', agents.find(a => a.slug === \'builder\'))">Edit builder</button>' },
     } } });
     await flushPromises();
-    await wrapper.findAll('button').find(button => button.text() === 'Edit owner')!.trigger('click');
-    await wrapper.findAll('button').find(button => button.text() === 'Team')!.trigger('click');
-    await wrapper.find('[aria-label="Tier 1, model 1 effort"]').setValue('high');
+    await wrapper.findAll('button').find(button => button.text() === 'Edit builder')!.trigger('click');
+    await flushPromises();
+    await wrapper.find('[aria-label="Reasoning effort"]').setValue('high');
     await wrapper.findAll('button').find(button => button.text() === 'Save')!.trigger('click');
     await flushPromises();
     const saved = f.invoke.mock.calls.find(call => call[0] === 'model-routing:worker-set');
-    expect(saved?.[1]).toMatchObject({ slug: 'builder', agentId: builder.id, expectedRevision: 1, expectedToken: 'builder-token',
-      modelTiers: { tiers: [{ candidates: [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }] }] } });
-    const ownerUpdate = f.invoke.mock.calls.find(call => call[0] === 'agent-definitions:update');
-    expect(ownerUpdate?.[2].canCall).toEqual(['builder']);
-    expect(ownerUpdate?.[2]).not.toHaveProperty('modelTiers');
-    expect(wrapper.find('.team-shell').exists()).toBe(true);
-    wrapper.unmount();
+    expect(saved?.[1]).toEqual({ slug: 'builder', agentId: builder.id, expectedRevision: 1, expectedToken: 'builder-token',
+      candidates: [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }] });
+    const updates = f.invoke.mock.calls.filter(call => call[0] === 'agent-definitions:update');
+    expect(updates.map(call => call[1])).toEqual([builder.id]);
+    expect(updates[0][2]).not.toHaveProperty('modelChoice');
+    expect(updates[0][2].canCall ?? []).toEqual([]);
   });
 
   it('sends all editable routing and capability fields through the existing update IPC', async() => {
