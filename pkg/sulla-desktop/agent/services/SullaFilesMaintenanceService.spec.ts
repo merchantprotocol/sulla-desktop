@@ -18,12 +18,13 @@ import {
   SullaFilesMaintenanceService,
   SullaFilesMaintenanceServiceProvider,
   type SullaFilesMaintenanceDependencies,
-} from './SullaFilesMaintenanceService.ts';
+} from './SullaFilesMaintenanceService';
 
 function dependencies(overrides:Partial<SullaFilesMaintenanceDependencies> = {}) {
   const job = { cancel: vi.fn() };
+  const scheduleJob = vi.fn((_rule: string, _run: () => Promise<void>) => job);
   const deps = {
-    scheduleJob:     vi.fn(() => job),
+    scheduleJob,
     servicePassword: vi.fn(async() => 'files-token'),
     fetch:           vi.fn(async() => Response.json({ expiredFiles: 0, deletedChunks: 0 })),
     filesFetch:      vi.fn(async() => Response.json({ expiredFiles: 3, deletedChunks: 7 })),
@@ -33,7 +34,7 @@ function dependencies(overrides:Partial<SullaFilesMaintenanceDependencies> = {})
     warn:            vi.fn(),
     ...overrides,
   };
-  return { job, deps };
+  return { job, scheduleJob, deps };
 }
 
 describe('SullaFilesMaintenanceService', () => {
@@ -59,10 +60,10 @@ describe('SullaFilesMaintenanceService', () => {
 
   it('posts maintenance to the pinned local Files origin with the service token', async() => {
     // risk: authentication — maintenance must use the pinned TLS transport and the Files service token.
-    const { deps } = dependencies();
+    const { scheduleJob, deps } = dependencies();
     const service = new SullaFilesMaintenanceService(deps);
     service.initialize();
-    const run = (deps.scheduleJob.mock.calls[0] as unknown as [string, () => Promise<void>])[1];
+    const run = scheduleJob.mock.calls[0][1];
     await run();
     expect(deps.filesFetch).toHaveBeenCalledWith('https://127.0.0.1:30124/v1/local/maintenance', expect.objectContaining({ method: 'POST', headers: { 'x-sulla-files-token': 'files-token' } }));
     expect(deps.fetch).not.toHaveBeenCalled();
