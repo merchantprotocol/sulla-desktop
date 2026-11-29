@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type {
+  ConversationChannelA2aParties,
   ConversationChannelAgentCard,
   ConversationChannelCapabilities,
   ConversationChannelMessage,
@@ -92,6 +93,8 @@ export class ConversationChannelMessageNormalizer {
     };
     const agentCard = this.normalizeAgentCard(message.agentCard, normalized);
     if (agentCard) normalized.agentCard = agentCard;
+    const a2a = this.normalizeA2aParties(message, normalized);
+    if (a2a) normalized.a2a = a2a;
     if (message.threadRootId === null || this.nonEmptyString(message.threadRootId)) normalized.threadRootId = message.threadRootId as string | null;
     if (Number.isSafeInteger(message.replyCount) && (message.replyCount as number) >= 0) normalized.replyCount = message.replyCount as number;
     if (Array.isArray(message.reactions)) normalized.reactions = message.reactions
@@ -151,6 +154,39 @@ export class ConversationChannelMessageNormalizer {
     if (this.nonEmptyString(card.displayName)) normalized.displayName = card.displayName;
     if (card.risk === 'low' || card.risk === 'medium' || card.risk === 'high') normalized.risk = card.risk;
     return normalized;
+  }
+
+  /**
+   * Keeps Cloud's sender card (agent, owner person, device) and recipient agent for agent-authored
+   * messages. The sender registration must be the message's authoring agent so a card can never
+   * claim another agent's identity; a recipient whose echoed id disagrees loses its display name.
+   */
+  private normalizeA2aParties(raw: Record<string, unknown>, message: ConversationChannelMessage): ConversationChannelA2aParties | undefined {
+    const card = this.asObject(raw.agentCard);
+    if (!card || !message.authorAgentId || card.registrationId !== message.authorAgentId
+      || !this.nonEmptyString(card.deviceId)) return undefined;
+    const agentName = this.displayName(card.displayName);
+    const ownerDisplayName = this.displayName(card.ownerDisplayName);
+    const deviceLabel = this.displayName(card.deviceLabel);
+    if (agentName === undefined || ownerDisplayName === undefined || deviceLabel === undefined) return undefined;
+    return {
+      sender: { registrationId: message.authorAgentId, agentName, ownerDisplayName, deviceId: card.deviceId, deviceLabel },
+      recipient: this.normalizeA2aRecipient(raw),
+    };
+  }
+
+  private normalizeA2aRecipient(raw: Record<string, unknown>): ConversationChannelA2aParties['recipient'] {
+    if (!this.nonEmptyString(raw.recipientAgentId)) return null;
+    const recipient = this.asObject(raw.recipient);
+    const echoed = recipient && recipient.registrationId === raw.recipientAgentId ? this.displayName(recipient.displayName) : null;
+    return { registrationId: raw.recipientAgentId, agentName: echoed ?? null };
+  }
+
+  /** Null/blank becomes null; anything that is not a bounded string is malformed (undefined). */
+  private displayName(value: unknown): string | null | undefined {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== 'string' || value.length > 256) return undefined;
+    return value.trim() ? value.trim() : null;
   }
 
   private normalizeReaction(input: unknown): ConversationChannelReaction | null {
