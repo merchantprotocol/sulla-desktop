@@ -165,7 +165,7 @@ describe('explicit agent activation routing', () => {
     // risk: asynchronous registry broadcast drops activation of a newly-opened tab
     const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
     const { useBrowserTabs } = await import('./useBrowserTabs');
-    const handler = vi.mocked(ipcRenderer.on).mock.calls.find(call => call[0] === 'tabs:request-activation')?.[1] as any;
+    const handler = vi.mocked(ipcRenderer.on).mock.calls.find(([channel]: readonly unknown[]) => channel === 'tabs:request-activation')?.[1] as any;
     const store = useBrowserTabs();
     let knownAtNavigation = false;
     const navigate = (event: Event) => {
