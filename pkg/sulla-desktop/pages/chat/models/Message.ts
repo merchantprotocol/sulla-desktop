@@ -88,6 +88,8 @@ export interface SullaMessage extends MessageBase {
   decisionFollowUpId?: string;
   /** Stable identifier shared by completed text segments from one assistant turn. */
   replyStreamId?: string;
+  /** Distinguishes an interim stream segment from the turn-ending answer in Brief mode. */
+  replyDisposition?: 'interim' | 'final';
   kind:            'sulla';
   text:            string;        // markdown-ish; rendered by prose component
   /** Legacy snapshots may contain a selector value, not the model that ran. */

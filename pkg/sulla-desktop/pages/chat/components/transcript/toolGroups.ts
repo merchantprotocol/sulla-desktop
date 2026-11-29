@@ -64,10 +64,19 @@ export class TranscriptReporting {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       for (const entry of this.project(message, level, needsHumanDecision)) {
-        if (entry.essential || rank[entry.level] <= rank[level]) entries.push(entry);
+        if (this.isVisibleAtLevel(entry, level)) entries.push(entry);
       }
     }
     return entries;
+  }
+
+  private isVisibleAtLevel(entry: TranscriptEntry, level: ReportingLevel): boolean {
+    // Brief excludes live and explicitly interim assistant segments; only the
+    // turn-ending segment is marked final by the stream-completion sentinel.
+    if (level === 'fatal' && entry.kind === 'card' &&
+      (entry.message.kind === 'streaming' ||
+        (entry.message.kind === 'sulla' && entry.message.replyDisposition === 'interim'))) return false;
+    return !!entry.essential || rank[entry.level] <= rank[level];
   }
 
   /** Stable Standard projection shared by Standard and Detailed; Brief remains filtered. */
