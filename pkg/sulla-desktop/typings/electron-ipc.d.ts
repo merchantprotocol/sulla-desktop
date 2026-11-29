@@ -321,6 +321,11 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:read': (input: { serverId: string; channelId: string; seq: number }) => Record<string, unknown>;
   'conversation-servers:unread': (serverId: string) => Record<string, unknown>;
 
+  // Conversations Discover (S4): listed public servers, self-join, invite redemption.
+  'conversation-servers:discover': () => import('@pkg/main/ConversationServersCloudClient').ConversationDiscoverServer[];
+  'conversation-servers:join': (serverId: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
+  'conversation-servers:accept-invite': (token: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
+
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };
   'org-conversations:inbox': (org?: string) => { membership: { orgId: string; name: string }; messages: readonly import('@sulla/domain').MessageEnvelope['data'][] };

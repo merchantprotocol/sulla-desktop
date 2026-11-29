@@ -89,6 +89,7 @@ export function initSullaEvents(): void {
   ipcControllers.modelRouting.register();
   ipcControllers.modelDefaults.register();
   ipcControllers.orgConversations.register();
+  ipcControllers.conversationDiscovery.register();
   initConversationHistoryIpc();
   initThreadShelfIpc();
   initRemoteChatViewerIpc();
