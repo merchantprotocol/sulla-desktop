@@ -6,11 +6,14 @@
 import { reactive } from 'vue';
 
 import { answerSelection } from '@pkg/pages/chat/messages/questionAnswer';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 
 interface DecisionResolveResult {
   settled: boolean;
   reason?: string;
+  late?: boolean;
+  closed?: boolean;
 }
 
 export interface DecisionResolveIpc {
@@ -28,7 +31,11 @@ export class DecideAnswerPanelController {
     confirmations: new Map<string, string>(),
   });
 
-  constructor(private readonly ipc: DecisionResolveIpc, private readonly refresh: () => Promise<void>) {}
+  constructor(
+    private readonly ipc: DecisionResolveIpc,
+    private readonly refresh: () => Promise<void>,
+    private readonly actionability: DecisionActionability = new DecisionActionability(),
+  ) {}
 
   get isBusy(): boolean { return this.state.busyDecisionId !== null }
 
@@ -39,7 +46,11 @@ export class DecideAnswerPanelController {
   }
 
   canAnswer(record: DecisionRecord): boolean {
-    return record.status === 'pending' || record.status === 'deferred';
+    return this.actionability.acceptsHumanAnswer(record);
+  }
+
+  canDefer(record: DecisionRecord): boolean {
+    return this.actionability.isHumanActionable(record);
   }
 
   selected(record: DecisionRecord, index: number): string[] {
@@ -92,13 +103,13 @@ export class DecideAnswerPanelController {
         ...(answers ? { answers } : {}),
       };
       const result = await this.ipc.invoke('decisions:resolve', response);
-      if (!result.settled) {
-        this.state.errors.set(record.id, result.reason?.trim() || 'Request was not accepted.');
+      if (!result.settled || result.closed) {
+        this.state.errors.set(record.id, result.reason?.trim() || 'Your answer was not recorded. Please retry.');
         await this.refreshAfterFailure(record);
         return false;
       }
 
-      this.state.confirmations.set(record.id, action === 'deferred' ? 'Decision deferred.' : 'Decision recorded.');
+      this.state.confirmations.set(record.id, result.reason?.trim() || (action === 'deferred' ? 'Decision deferred.' : 'Decision recorded.'));
       try {
         await this.refresh();
       } catch (error) {
@@ -122,7 +133,7 @@ export class DecideAnswerPanelController {
   }
 
   private isActionAllowed(record: DecisionRecord, action: DecisionResponse['action']): boolean {
-    if (action === 'deferred') return true;
+    if (action === 'deferred') return this.actionability.isHumanActionable(record);
     return record.kind === 'approval'
       ? action === 'approved' || action === 'denied'
       : action === 'answered';

@@ -153,6 +153,7 @@
                 Send answer
               </button>
               <button
+                v-if="answerPanel.canDefer(item.record)"
                 type="button"
                 :disabled="answerPanel.isBusy"
                 @click="answerPanel.submit(item.record, 'deferred')"
@@ -177,7 +178,6 @@
             </section>
             <p v-else-if="item.record.kind === 'question'">No question details were recorded.</p>
           </template>
-          <a href="#" class="decision-route-chat" :aria-label="`Open chat for ${item.record.title}`" @click.prevent="openConversation(item.record)">Open chat</a>
         </div>
       </li>
       </ul>

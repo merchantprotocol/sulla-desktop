@@ -5,6 +5,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecideAnswerPanelController, type DecisionResolveIpc } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 
@@ -19,8 +20,12 @@ const approval: DecisionRecord = {
   approvalPresentation: { reason: 'Requested by a delegated worker', command: 'deploy --environment staging', origin: { kind: 'tool' } },
 };
 
-function controller(ipc: DecisionResolveIpc, refresh = vi.fn(async() => {})): DecideAnswerPanelController {
-  return new DecideAnswerPanelController(ipc, refresh);
+function controller(
+  ipc: DecisionResolveIpc,
+  refresh = vi.fn(async() => {}),
+  actionability = new DecisionActionability({ now: () => 1 }),
+): DecideAnswerPanelController {
+  return new DecideAnswerPanelController(ipc, refresh, actionability);
 }
 
 function successfulIpc(): DecisionResolveIpc {
@@ -101,13 +106,66 @@ describe('DecideAnswerPanelController', () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses answer controls for an expired record even if a route still presents it as actionable', async() => {
-    // risk: consent — expired records must never accept a late human decision from a stale row.
+  it('submits exactly one late answer for an expired active question, but does not offer defer', async() => {
+    // risk: answerability — an expired active question must reach the backend late-answer handler without permitting a defer.
+    const expiredQuestion = { ...question, status: 'expired' as const, attention: 'active' as const, expiresAt: 10_000 };
     const ipc = successfulIpc();
+    const panel = controller(ipc, vi.fn(async() => {}), new DecisionActionability({ now: () => 10_001 }));
+
+    expect(panel.canAnswer(expiredQuestion)).toBe(true);
+    expect(panel.canDefer(expiredQuestion)).toBe(false);
+    await panel.submit(expiredQuestion, 'answered');
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({
+      id: expiredQuestion.id, conversationId: expiredQuestion.conversationId, action: 'answered',
+    }));
+    expect(await panel.submit(expiredQuestion, 'deferred')).toBe(false);
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['expired approval', { ...approval, status: 'expired' as const, attention: 'active' as const, expiresAt: 10_000 }, 'approved'],
+    ['already answered question', { ...question, attention: 'answered' as const }, 'answered'],
+  ] as const)('refuses to submit an %s', async(_name, record, action) => {
+    // risk: permissions — closed approvals and already answered questions cannot be changed from a stale Decide row.
+    const ipc = successfulIpc();
+    const panel = controller(ipc, vi.fn(async() => {}), new DecisionActionability({ now: () => 10_001 }));
+
+    expect(panel.canAnswer(record)).toBe(false);
+    await panel.submit(record, action);
+    expect(ipc.invoke).not.toHaveBeenCalled();
+  });
+
+  it('shows a closed late-answer reason as an error even when settled is true', async() => {
+    // risk: consent — a closed request must not be presented as an accepted answer.
+    const ipc: DecisionResolveIpc = { invoke: vi.fn(async() => ({ settled: true, late: true, closed: true, reason: 'The original chat is no longer available.' })) };
     const panel = controller(ipc);
 
-    expect(panel.canAnswer({ ...question, status: 'expired' })).toBe(false);
-    await panel.submit({ ...question, status: 'expired' }, 'answered');
-    expect(ipc.invoke).not.toHaveBeenCalled();
+    expect(await panel.submit(question, 'answered')).toBe(false);
+
+    expect(panel.errorFor(question)).toBe('The original chat is no longer available.');
+    expect(panel.confirmationFor(question)).toBeUndefined();
+  });
+
+  it('shows a settled late-answer reason instead of the generic confirmation', async() => {
+    // risk: data accuracy — the user needs to know a late answer was queued rather than merely recorded.
+    const ipc: DecisionResolveIpc = { invoke: vi.fn(async() => ({ settled: true, late: true, reason: 'Answer queued in the original chat.' })) };
+    const panel = controller(ipc);
+
+    expect(await panel.submit(question, 'answered')).toBe(true);
+
+    expect(panel.confirmationFor(question)).toBe('Answer queued in the original chat.');
+  });
+
+  it('keeps the settled confirmation and reports a refresh rejection', async() => {
+    // risk: data accuracy — a successful answer stays confirmed even if refreshing the list fails.
+    const ipc = successfulIpc();
+    const refresh = vi.fn(async() => { throw new Error('renderer disconnected'); });
+    const panel = controller(ipc, refresh);
+
+    expect(await panel.submit(question, 'answered')).toBe(true);
+
+    expect(panel.confirmationFor(question)).toBe('Decision recorded.');
+    expect(panel.errorFor(question)).toBe('Decision recorded, but the list could not be refreshed: renderer disconnected');
   });
 });
