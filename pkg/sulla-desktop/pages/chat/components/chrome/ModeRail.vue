@@ -112,10 +112,9 @@
       <button
         v-if="active === 'chat'"
         type="button"
-        :class="['mode-btn', { active: chatFilesOpen }]"
+        class="mode-btn"
         data-tooltip="File Explorer"
         aria-label="File Explorer"
-        :aria-pressed="chatFilesOpen"
         @click="$emit('toggle-chat-files')"
       >
         <span class="icon">
@@ -192,7 +191,6 @@ const props = defineProps<{
   active?:        string;
   activeSubTab?:  string;
   bookmarksOpen?: boolean;
-  chatFilesOpen?: boolean;
   railApps?:      RecipeRailApp[];
   extensions?:    ExtensionRailItem[];
 }>();
