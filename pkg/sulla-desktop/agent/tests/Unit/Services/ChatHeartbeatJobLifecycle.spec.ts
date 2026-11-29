@@ -7,7 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
 vi.mock('@pkg/agent/services/GraphRegistry', () => ({ GraphRegistry: { get: vi.fn() } }));
-const network = vi.hoisted(() => ({ wake: vi.fn(async() => true), send: vi.fn(async() => true) }));
+// wake mirrors BackendGraphWebSocketService.wakeParkedAgent(channel, threadId, message, agentId, metadata).
+const network = vi.hoisted(() => ({
+  wake: vi.fn(async(_channel: string, _threadId: string, _message: string, _agentId?: string, _metadata?: Record<string, unknown>) => true),
+  send: vi.fn(async() => true),
+}));
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: network.send }) }));
 vi.mock('@pkg/agent/services/AgentWaitServices', () => ({ agentWaitProvider: { repository: { pending: async() => null } } }));
 vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({

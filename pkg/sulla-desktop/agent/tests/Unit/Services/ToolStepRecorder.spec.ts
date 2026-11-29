@@ -9,7 +9,7 @@ import { ClaudeToolEventTracker } from '../../../languagemodels/claudeToolEvents
 import { CodexToolEventEmitter } from '../../../languagemodels/codexToolEvents';
 import { ProviderToolTranscript, ProviderToolTranscriptSink } from '../../../nodes/ProviderToolTranscript';
 import { ToolStepRecorder } from '../../../services/ToolStepRecorder';
-import { TurnTiming } from '../../../services/TurnTiming';
+import { TurnTiming, type TurnTimingOutcome } from '../../../services/TurnTiming';
 
 class TestClock {
   constructor(private value = 1_000) {}
@@ -30,7 +30,7 @@ class RecorderFixture {
     runId: 'run-safe-1', provider: 'codex', clock: this.clock, timing: this.timing,
   });
 
-  finish(outcome: 'ok' | 'error' | 'cancelled' = 'ok'): Record<string, any> {
+  finish(outcome: TurnTimingOutcome = 'ok'): Record<string, any> {
     this.timing.finish(outcome);
     return JSON.parse(this.log[0].replace(/^\[TurnTiming\] /, ''));
   }
@@ -174,7 +174,7 @@ it('closes outstanding steps as failed when the run is aborted', () => {
   recorder.recordClaudeToolStart('tool-open', 'Bash', { command: 'git status' });
   clock.advance(17);
   controller.abort();
-  timing.finish('cancelled');
+  timing.finish('aborted');
 
   const record = JSON.parse(log[0].replace(/^\[TurnTiming\] /, ''));
   expect(record.toolSteps[0]).toMatchObject({ name: 'git', durationMs: 17, ok: false });

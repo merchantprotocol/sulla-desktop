@@ -9,10 +9,12 @@ import {
   type PresentedThreadAgent,
   type ThreadAgentActivityProjection,
 } from '@pkg/services/agentState/ThreadAgentActivityPresenter';
-import type { StatusRollupItem, StatusRollupShownEvent } from '../components/composer/StatusRollupQueue';
+import { BoundedThreadKeyLedger, type StatusRollupItem, type StatusRollupShownEvent } from '../components/composer/StatusRollupQueue';
+import { StatusSubscriptionWindow } from '../components/composer/StatusSubscriptionWindow';
 import { DetailedTraceProjection } from '../components/transcript/DetailedTraceProjection';
 import type { Message } from '../models/Message';
-import type { WorkerChartSnippetTick, WorkerChartAgent } from '../components/workerChart/WorkerChartController';
+import type { WorkerChartSnippetTick } from '../components/workerChart/WorkerChartController';
+import type { WorkerChartAgent } from '../components/workerChart/workerChartModel';
 import { ActivityTrail } from '../messages/sideDock';
 import { ThreadAgentActivityMapper, type ThreadAgentRunningActionStatus } from './ThreadAgentActivityMapper';
 import { ThreadAgentEventBuffer, ThreadAgentEventProjectionDiff, ThreadAgentHistoryCursor } from './ThreadAgentActivityEvents';
@@ -47,19 +49,22 @@ export interface ThreadAgentActivity {
   readonly runEpoch: Readonly<Ref<number>>;
   /** Shared cumulative action deltas so opening a surface does not reset its meter history. */
   readonly activityTrail: ActivityTrail;
-  /** Undelivered events for this chat's own transcript and proven sub-agent tree, oldest first. */
+  /** At most the newest live event for this chat's own transcript/sub-agent tree. */
   readonly checkIns: ComputedRef<StatusRollupItem[]>;
   /** Authorized full check-in history for each scoped task, shared with Detailed's inline trace. */
   readonly traceHistories: ComputedRef<ReadonlyMap<string, AgentTraceHistoryData>>;
-  /** Marks the status-rollup as the active consumer of buffered events. */
+  /** Starts a fresh timestamp-bounded status-line subscription. */
   attachConsumer(): void;
-  /** Stops buffering events when the status-rollup is not mounted. */
+  /** Stops delivery and discards any transient event when the status-rollup unmounts. */
   detachConsumer(): void;
-  /** Removes events after the status queue has taken ownership of them. */
+  /** Removes the transient event after the line has consumed it. */
   consumeCheckIns(): void;
-  /** Gates transient events for the active local or remote chat turn. */
-  setRunActive(active: boolean): void;
-  readonly rootFallback: ComputedRef<StatusRollupItem | null>;
+  /**
+   * Gates transient events while this chat has live work: its own turn or any
+   * working sub-agent. `rootTurnActive` drives the worker chart's root state and
+   * defaults to `active`.
+   */
+  setRunActive(active: boolean, rootTurnActive?: boolean): void;
   readonly chartRoot: ComputedRef<WorkerChartAgent | null>;
   readonly snippetTick: Readonly<Ref<WorkerChartSnippetTick | null>>;
   /** Relays each newly shown status snippet as a sequenced chart marker tick. */
@@ -125,6 +130,12 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
   let pendingTranscript: { threadId: string; messages: readonly Message[]; agentName: string } | undefined;
   let snippetSequence = 0;
   const snippetTick = ref<WorkerChartSnippetTick | null>(null);
+  const shownKeysByThread = new BoundedThreadKeyLedger();
+  const subscription = new StatusSubscriptionWindow(now);
+
+  const rememberShown = (threadId: string, key: string): void => {
+    shownKeysByThread.remember(threadId, key);
+  };
   const runEpoch = ref(0);
   let runActive = true;
   const chatTurnActive = ref(false);
@@ -144,6 +155,8 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     transcriptTimer = undefined;
     pendingTranscript = undefined;
     activeThreadId = threadId;
+    if (consumerAttached) subscription.open();
+    else subscription.close();
     eventBuffer.clear();
     snippetTick.value = null;
     actionBlipSequences.clear();
@@ -161,10 +174,12 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     transcriptPrimed = false;
   };
 
-  const append = (item: StatusRollupItem): void => {
-    if (!runActive || !activeThreadId || item.threadId !== activeThreadId) return;
-    if (consumerAttached) eventBuffer.append(item);
-    else eventBuffer.appendNewest(item);
+  /** `backlog` rows already existed when their source was first read; `live` rows are deltas seen since. */
+  const append = (item: StatusRollupItem, delivery: 'backlog' | 'live' = 'live'): void => {
+    if (!runActive || !consumerAttached || !activeThreadId || item.threadId !== activeThreadId) return;
+    const fresh = delivery === 'backlog' ? subscription.acceptsBacklog(item.observedAt) : subscription.acceptsLive(item.observedAt);
+    if (!fresh || shownKeysByThread.has(item.threadId, item.key)) return;
+    eventBuffer.append(item);
   };
 
   const stateEvent = (agent: PresentedThreadAgent, threadId: string, version: number, at: number): StatusRollupItem =>
@@ -184,24 +199,29 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       const toolChanged = Boolean(previousTool) !== Boolean(tool) || Boolean(previousTool && tool &&
         (previousTool.name !== tool.name || previousTool.since !== tool.since));
       const stateChanged = !previous || previous.state !== agent.state;
+      const activityAt = mapper.timestamp(row.lastActivityAt) ?? mapper.timestamp(row.endedAt);
+      const toolAt = mapper.timestamp(tool?.since) ?? activityAt;
+      // A transition seen live happened by this snapshot, even when its producer derived it from
+      // silence (quiet, lost) and never moved lastActivityAt. Source time stays for first reads only.
+      const transitionAt = Math.max(activityAt ?? Number.NEGATIVE_INFINITY, snapshotAt);
 
       if (!snapshotPrimed || !previous) {
-        append(stateEvent(agent, threadId, snapshot.version, mapper.timestamp(row.lastActivityAt, snapshotAt) ?? snapshotAt));
-        if (tool?.name?.trim()) append(mapper.tool(agent, threadId, tool.name.trim(), mapper.timestamp(tool.since, snapshotAt) ?? snapshotAt,
-          `agent-tool-start:${threadId}:${row.key}:${tool.since}:${tool.name}:${snapshot.version}`, 'started', `agent:${threadId}:${row.key}:${tool.since}:${tool.name}`));
+        if (activityAt !== null) append(stateEvent(agent, threadId, snapshot.version, activityAt), 'backlog');
+        if (tool?.name?.trim() && toolAt !== null) append(mapper.tool(agent, threadId, tool.name.trim(), toolAt,
+          `agent-tool-start:${threadId}:${row.key}:${tool.since}:${tool.name}:${snapshot.version}`, 'started', `agent:${threadId}:${row.key}:${tool.since}:${tool.name}`), 'backlog');
       } else {
-        if (stateChanged) append(stateEvent(agent, threadId, snapshot.version, snapshotAt));
+        if (stateChanged) append(stateEvent(agent, threadId, snapshot.version, transitionAt));
         if (toolChanged) {
           if (previousTool?.name?.trim()) {
-            append(mapper.tool(previous, threadId, previousTool.name.trim(), mapper.timestamp(row.lastActivityAt, snapshotAt) ?? snapshotAt,
+            append(mapper.tool(previous, threadId, previousTool.name.trim(), transitionAt,
               `agent-tool-finish:${threadId}:${row.key}:${previousTool.since}:${previousTool.name}:${snapshot.version}`,
               agent.state === 'failed' ? 'failed' : 'finished', `agent:${threadId}:${row.key}:${previousTool.since}:${previousTool.name}`));
           }
-          if (tool?.name?.trim()) append(mapper.tool(agent, threadId, tool.name.trim(), mapper.timestamp(tool.since, snapshotAt) ?? snapshotAt,
+          if (tool?.name?.trim() && toolAt !== null) append(mapper.tool(agent, threadId, tool.name.trim(), toolAt,
             `agent-tool-start:${threadId}:${row.key}:${tool.since}:${tool.name}:${snapshot.version}`, 'started', `agent:${threadId}:${row.key}:${tool.since}:${tool.name}`));
         }
-        if (!stateChanged && !toolChanged && !checkinChanged && row.lastActivityAt !== previous.row.lastActivityAt) {
-          append(mapper.liveActivity(agent, threadId, mapper.timestamp(row.lastActivityAt, snapshotAt) ?? snapshotAt,
+        if (!stateChanged && !toolChanged && !checkinChanged && row.lastActivityAt !== previous.row.lastActivityAt && activityAt !== null) {
+          append(mapper.liveActivity(agent, threadId, activityAt,
             `agent-activity:${threadId}:${row.key}:${row.lastActivityAt}`));
         }
       }
@@ -212,7 +232,8 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       const item = useSnapshotCheckin ? mapper.snapshotCheckin(agent, threadId) : null;
       let diff = snapshotCheckinDiffs.get(row.key);
       if (!diff) { diff = new ThreadAgentEventProjectionDiff(); snapshotCheckinDiffs.set(row.key, diff); }
-      diff.diff(item ? [item] : []).forEach(append);
+      const checkinDelivery = !snapshotPrimed || !previous ? 'backlog' : 'live';
+      diff.diff(item ? [item] : []).forEach(event => append(event, checkinDelivery));
       currentRows.set(row.key, agent);
     }
 
@@ -234,11 +255,11 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     if (firstRead) {
       const latest = items[items.length - 1];
       cursor.prime(items);
-      if (latest && !snapshotCheckinDiffs.get(agent.row.key)?.has(latest.key)) append(latest);
+      if (latest && !snapshotCheckinDiffs.get(agent.row.key)?.has(latest.key)) append(latest, 'backlog');
       historyPrimed.add(key);
       return;
     }
-    cursor.select(items).forEach(append);
+    cursor.select(items).forEach(item => append(item));
   };
 
   const loadHistory = (agent: PresentedThreadAgent, threadId: string): void => {
@@ -261,7 +282,7 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
         if (item && latest) {
           let diff = snapshotCheckinDiffs.get(latest.row.key);
           if (!diff) { diff = new ThreadAgentEventProjectionDiff(); snapshotCheckinDiffs.set(latest.row.key, diff); }
-          diff.diff([item]).forEach(append);
+          diff.diff([item]).forEach(event => append(event));
         }
         return;
       }
@@ -320,16 +341,18 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
 
   const applyTranscript = (pending: { threadId: string; messages: readonly Message[]; agentName: string }): void => {
     if (activeThreadId !== pending.threadId || !pending.messages.length) return;
-    const items = mapper.primaryTrace(pending.messages, pending.threadId, pending.agentName, now());
     if (!transcriptPrimed) {
+      // Rows without their own timestamp are treated as old on the first read.
+      const items = mapper.primaryTrace(pending.messages, pending.threadId, pending.agentName, Number.NEGATIVE_INFINITY);
       if (!items.length) return;
       const latest = items[items.length - 1];
       transcriptProjection.prime(items);
-      if (latest) append(latest);
+      if (latest) append(latest, 'backlog');
       transcriptPrimed = true;
       return;
     }
-    transcriptProjection.diff(items).forEach(append);
+    const items = mapper.primaryTrace(pending.messages, pending.threadId, pending.agentName, now());
+    transcriptProjection.diff(items).forEach(item => append(item));
   };
 
   const flushTranscript = (): void => {
@@ -388,23 +411,32 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     activityTrail,
     checkIns: computed(() => eventItems.value),
     traceHistories,
-    attachConsumer: () => { consumerAttached = true; },
+    attachConsumer: () => {
+      if (consumerAttached) return;
+      eventBuffer.clear();
+      consumerAttached = true;
+      subscription.open();
+    },
     detachConsumer: () => {
       consumerAttached = false;
-      eventBuffer.retainNewest();
+      subscription.close();
+      eventBuffer.clear();
     },
     consumeCheckIns: () => eventBuffer.consume(),
-    setRunActive: (active: boolean) => {
-      if (active && !runActive) runEpoch.value++;
+    setRunActive: (active: boolean, rootTurnActive = active) => {
+      if (active && !runActive) {
+        runEpoch.value++;
+        if (consumerAttached) subscription.open();
+      }
       runActive = active;
-      chatTurnActive.value = active;
+      chatTurnActive.value = rootTurnActive;
       if (!active) eventBuffer.clear();
     },
-    rootFallback: computed(() => mapper.rootFallback(projection.value, sources.threadId.value, snapshotClockValue.value)),
     chartRoot: computed(() => mapper.chartRoot(projection.value, sources.threadId.value, chatTurnActive.value)),
     snippetTick,
     statusItemShown: (event: StatusRollupShownEvent) => {
       if (!event.agentId || event.threadId !== sources.threadId.value) return;
+      rememberShown(event.threadId, event.key);
       snippetTick.value = { agentId: event.agentId, sequence: ++snippetSequence };
     },
   };

@@ -64,7 +64,7 @@ describe('Codex usage and transcript reseeding', () => {
     };
     vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
 
-    const service = new CodexService('gpt-5.5', 'medium') as any;
+    const service = new CodexService() as any;
     vi.spyOn(service, 'getSession').mockResolvedValue(undefined);
     vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue({ prefix: '', stableHash: '' });
     const recorded: unknown[] = [];

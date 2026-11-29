@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { DecisionConversationTargetResolver } from './DecisionConversationTargetResolver';
 import { DecisionRoutePresenter } from './DecisionRoutePresenter';
 
@@ -136,8 +137,8 @@ describe('DecisionRoutePresenter', () => {
     expect(humanTurn.trail.at(-1)?.actorRole).toBe('you');
   });
 
-  it('classifies actionable top counts and keeps settled and route-less records out of routed groups', () => {
-    // risk: decision visibility — settled work must not inflate actionable counts, while legacy pending items still count as yours.
+  it('derives counts from the shared predicate for routed and legacy items', () => {
+    // risk: data accuracy — stale external counts must not inflate the human-actionable total.
     const yours = record({ id: 'human-turn', route: { ...record().route!, holderIndex: 2 } });
     const withAgent = record({ id: 'agent-turn' });
     const settled = record({ id: 'settled', status: 'answered', answeredBy: { kind: 'human' } });
@@ -146,7 +147,63 @@ describe('DecisionRoutePresenter', () => {
     expect(groups.yourTurn.map(item => item.record.id)).toEqual(['human-turn']);
     expect(groups.withAgent.map(item => item.record.id)).toEqual(['agent-turn']);
     expect(groups.settled.map(item => item.record.id)).toEqual(['settled']);
-    expect(presenter.counts([yours, withAgent, settled, legacy], 2)).toEqual({ yourTurn: 3, withAgent: 1 });
+    expect(presenter.counts([yours, withAgent, settled, legacy])).toEqual({ yourTurn: 2, withAgent: 1 });
+  });
+
+  it('groups expired approvals as settled, keeps inbox questions counted without expiry labels, and matches the rail count', () => {
+    // risk: data accuracy — the visible human-actionable list, route groups and navigation badge must share one deadline rule.
+    const expiredApproval = record({
+      id: 'expired-approval', kind: 'approval', expiresAt: now - 1,
+      route: { ...record().route!, holderIndex: 2 },
+    });
+    const inboxQuestion = record({
+      id: 'inbox-question', kind: 'question', expiresAt: now - 1, payload: { answerRoute: 'inbox' },
+      route: { ...record().route!, holderIndex: 2, holderDeadline: undefined },
+    });
+    const futureApproval = record({
+      id: 'future-approval', kind: 'approval', expiresAt: now + 1,
+      route: { ...record().route!, holderIndex: 2 },
+    });
+    const records = [expiredApproval, inboxQuestion, futureApproval];
+    const actionability = new DecisionActionability({ now: () => now });
+    const railItems = actionability.filterHumanActionable(records);
+    const groups = presenter.group(records);
+
+    expect(groups.settled.map(item => item.record.id)).toContain('expired-approval');
+    expect(groups.yourTurn.map(item => item.record.id)).toEqual(expect.arrayContaining(['inbox-question', 'future-approval']));
+    expect(presenter.present(expiredApproval)).toMatchObject({ turn: 'settled', statusLabel: 'Expired', holderLine: 'Expired' });
+    expect(presenter.present(inboxQuestion)).toMatchObject({ turn: 'yours', statusLabel: 'Your turn', secondaryLine: undefined, statusTimeLabel: '' });
+    expect(presenter.present(inboxQuestion).trail.at(-1)?.actionLabel).toBe('Your turn');
+    expect(railItems).toHaveLength(groups.yourTurn.length);
+    expect(presenter.counts(records).yourTurn).toBe(railItems.length);
+  });
+
+  it('counts an expired active question as settled while exposing its late-answer capability', () => {
+    // risk: data accuracy — an expired request is not a live turn or rail count even when its chat answer remains valid.
+    const expiredQuestion = record({
+      id: 'expired-question', status: 'expired', attention: 'active', expiresAt: now - 1,
+      route: { ...record().route!, holderIndex: 2 },
+    });
+    const actionability = new DecisionActionability({ now: () => now });
+    const groups = presenter.group([expiredQuestion]);
+    const presentation = presenter.present(expiredQuestion);
+
+    expect(actionability.isHumanActionable(expiredQuestion)).toBe(false);
+    expect(actionability.filterHumanActionable([expiredQuestion])).toEqual([]);
+    expect(groups.yourTurn).toEqual([]);
+    expect(groups.settled.map(item => item.record.id)).toEqual(['expired-question']);
+    expect(presenter.counts([expiredQuestion]).yourTurn).toBe(0);
+    expect(presentation).toMatchObject({ turn: 'settled', statusLabel: 'Expired', acceptsLateAnswer: true });
+    expect(presentation.secondaryLine).not.toMatch(/^Expires /);
+  });
+
+  it('counts an expired agent-held question as neither with-agent nor your turn but keeps it late-answerable', () => {
+    // risk: data accuracy — an agent hold ends at expiry; the human may still answer, so it must not sit in the With-agent count.
+    const expiredHeld = record({ id: 'expired-held', status: 'expired', attention: 'active', expiresAt: now - 1 });
+    const liveHeld = record({ id: 'live-held' });
+    expect(presenter.counts([expiredHeld, liveHeld])).toEqual({ yourTurn: 0, withAgent: 1 });
+    expect(presenter.present(expiredHeld)).toMatchObject({ turn: 'settled', acceptsLateAnswer: true });
+    expect(presenter.present(liveHeld)).toMatchObject({ turn: 'with-agent', acceptsLateAnswer: false });
   });
 
   it('punctuates an automatic timeout as a completed escalation note', () => {

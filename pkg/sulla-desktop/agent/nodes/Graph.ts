@@ -282,6 +282,16 @@ export class Graph<TState = BaseThreadState> {
     return this.playbookController.hasUnconfirmedWorkers();
   }
 
+  /** True when this thread's running workflow execution is paused on exactly this human decision. */
+  waitsOnWorkflowDecision(state: TState, executionId: string, decisionId: string): boolean {
+    return this.playbookController.waitsOnHumanDecision(state, executionId, decisionId);
+  }
+
+  /** Re-enter this thread's workflow from an answered human decision, without a chat message. */
+  resumeWorkflowFromDecision(state: TState, executionId: string, decisionId: string): boolean {
+    return this.playbookController.resumeFromHumanDecision(state, executionId, decisionId);
+  }
+
   /**
    * Add a node to the graph.
    * @param node - Node instance implementing GraphNode<TState>

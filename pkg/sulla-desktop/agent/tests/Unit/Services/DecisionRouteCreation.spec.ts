@@ -39,7 +39,7 @@ describe('decision route creation', () => {
       start: vi.fn(async() => undefined), reconcile: vi.fn(async() => undefined), answerAsAgent: vi.fn(),
       authorize: vi.fn(async() => true), passFromResolveAs: vi.fn(async() => true), historyForAction: vi.fn(() => []),
     };
-    const parentFyiNotifier = { notify: vi.fn(async() => undefined) };
+    const parentFyiNotifier = { notify: vi.fn(async(_record: DecisionRecord) => undefined) };
     const service = new DecisionService(undefined, { pendingDecisions: pending as any, decisions: decisions as any, routeResolver: routeResolver as any, escalation: escalation as any, parentFyiNotifier: parentFyiNotifier as any });
     const approval = await service.request({ kind: 'approval', conversationId: 'asker-thread', channel: 'child-channel', title: 'Approve?' });
     const plain = await service.requestQuestion({

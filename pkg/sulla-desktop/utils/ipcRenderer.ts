@@ -39,6 +39,24 @@ interface IpcRenderer {
   ): Promise<ReturnType<IpcMainInvokeEvents[eventName]>>;
 }
 
+export type IpcRendererListener<eventName extends keyof IpcRendererEvents> =
+  (event: Electron.IpcRendererEvent, ...args: globalThis.Parameters<IpcRendererEvents[eventName]>) => void;
+
+/**
+ * The listener half of ipcRenderer for classes that receive it as a dependency.
+ * Unlike Pick<IpcRenderer, ...>, it drops the fluent `this` return so any
+ * EventEmitter-shaped port (including test doubles) satisfies it.
+ */
+export interface IpcRendererSubscriber {
+  on<eventName extends keyof IpcRendererEvents>(channel: eventName, listener: IpcRendererListener<eventName>): unknown;
+  removeListener<eventName extends keyof IpcRendererEvents>(channel: eventName, listener: IpcRendererListener<eventName>): unknown;
+}
+
+/** The fire-and-forget send half of ipcRenderer for classes that receive it as a dependency. */
+export interface IpcRendererSender {
+  send<eventName extends keyof IpcMainEvents>(channel: eventName, ...args: Parameters<IpcMainEvents[eventName]>): void;
+}
+
 export const ipcRenderer: IpcRenderer = ipcRendererImpl as unknown as IpcRenderer;
 
 export default ipcRenderer;

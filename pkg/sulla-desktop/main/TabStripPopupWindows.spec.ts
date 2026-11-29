@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { TAB_GROUP_COLOR_TOKENS } from '@pkg/shared/TabGroupColor';
 import type { TabContextMenuRequest, TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
 
 const electron = vi.hoisted(() => ({
@@ -189,7 +190,7 @@ describe('native tab strip popups', () => {
     const request: TabGroupPopoverRequest = {
       requestId: 'group-edit', groupId: 'group-1', name: 'x'.repeat(60), colorToken: 'blue', focus: 'name',
       anchor: { x: 20, y: 45, aboveY: 5 }, palette: {},
-      swatches: ['grey', 'blue', 'cyan', 'green', 'gold', 'orange', 'pink', 'purple'].map(token => ({ token, label: token, color: '#123456' })),
+      swatches: TAB_GROUP_COLOR_TOKENS.map(token => ({ token, label: token, color: '#123456' })),
     };
 
     emit('tab-group-popover:show', owner, request);

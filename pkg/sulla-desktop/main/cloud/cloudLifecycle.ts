@@ -66,9 +66,9 @@ const conversationServersA2aCloudClient = new ConversationServersCloudClient();
 const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
   registrarFactory: new ConversationServersA2aRegistrarFactory({
     cloud: conversationServersA2aCloudClient,
-    ensurePostgres: async() => {
-      const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
-      await postgresClient.query('SELECT 1');
+    ensureDatabaseReady: async() => {
+      const { getDatabaseManager } = await import('@pkg/agent/database/DatabaseManager');
+      await getDatabaseManager().initialize();
     },
     loadAgentDefinitions: async() => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService,
     logger: console,

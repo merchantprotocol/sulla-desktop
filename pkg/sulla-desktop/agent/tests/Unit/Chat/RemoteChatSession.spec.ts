@@ -33,7 +33,7 @@ describe('Remote Desktop chat', () => {
     const transport = new FixtureTransport();
     const local: string[] = [];
     const cleared: string[] = [];
-    const chat = new ChatController({ sendHandler: text => local.push(text) });
+    const chat = new ChatController({ sendHandler: text => { local.push(text); } });
     const viewer = new RemoteChatSession(chat, transport, text => cleared.push(text), () => true);
     viewer.mount();
     try {
@@ -69,6 +69,9 @@ describe('Remote Desktop chat', () => {
       transport.emit(ack);
       expect(cleared).toEqual(['hello']);
       expect(viewer.running.value).toBe(true);
+      // risk: missing live feedback — the transcript's typing bubble reads the same remote running source.
+      expect(chat.remoteRunning.value).toBe(true);
+      expect(chat.isRunning.value).toBe(false);
       chat.stop();
       expect(transport.sent.at(-1)).toMatchObject({ type: 'cancel', clientRunId: sent.userMessageId, targetDeviceId: 'mac' });
       expect(local).toEqual([]);
@@ -109,7 +112,7 @@ describe('Remote Desktop chat', () => {
   // risk: local chat availability; Cloud is not a dependency when using This device.
   it('preserves the original local send path without an enrolled remote viewer', () => {
     const local: string[] = [];
-    const chat = new ChatController({ sendHandler: text => local.push(text) });
+    const chat = new ChatController({ sendHandler: text => { local.push(text); } });
     const viewer = new RemoteChatSession(chat, new FixtureTransport(), () => {}, () => true);
     viewer.mount();
     try {

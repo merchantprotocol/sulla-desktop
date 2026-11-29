@@ -46,10 +46,23 @@ describe('HumanDecisionRepository', () => {
   });
 
   // risk: data accuracy — the inserted row carries the session and the full record JSON.
-  it('inserts the record under the current session', async() => {
+  it('inserts the record under the current session together with its chat card in one statement', async() => {
+    // risk: data accuracy — a Decide row must never exist without the chat-card outbox entry that shows it in chat.
     const client = new FakeQueryClient();
-    await new HumanDecisionRepository(client).insert(record, 'session-a');
-    expect(client.calls[0].params).toEqual(['d-1', 'session-a', 'pending', JSON.stringify(record)]);
+    const card = { decisionId: 'd-1', channel: 'c', threadId: 't-1', kind: 'tool_approval' as const, card: { toolApproval: { approvalId: 'd-1' } } };
+    await new HumanDecisionRepository(client).insert(record, 'session-a', card);
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0].sql).toMatch(/INSERT INTO human_decisions[\s\S]*INSERT INTO decision_chat_cards/);
+    expect(client.calls[0].params).toEqual(['d-1', 'session-a', 'pending', JSON.stringify(record), 'c', 't-1', 'tool_approval', JSON.stringify(card.card)]);
+  });
+
+  it('refuses to save a decision with another decision\'s card or none', async() => {
+    // risk: data accuracy — the card and the row must share one id so answering either settles both.
+    const client = new FakeQueryClient();
+    const repository = new HumanDecisionRepository(client);
+    await expect(repository.insert(record, 'session-a', { decisionId: 'other', channel: 'c', threadId: 't-1', kind: 'tool_approval', card: {} })).rejects.toThrow(/its own chat card/);
+    await expect(repository.insert(record, 'session-a', undefined as any)).rejects.toThrow(/its own chat card/);
+    expect(client.calls).toHaveLength(0);
   });
 
   // risk: fail closed — rows from another process or past their deadline are expired before listing.

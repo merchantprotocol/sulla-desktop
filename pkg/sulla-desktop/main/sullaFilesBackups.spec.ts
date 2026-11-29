@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -6,7 +7,7 @@ vi.mock('./sullaFilesClient', () => ({ getSullaFilesClient: vi.fn() }));
 vi.mock('./vaultTls', () => ({ VAULT_HTTPS_ORIGIN: 'https://127.0.0.1:30123' }));
 vi.mock('@pkg/vault-broker/desktopTransport', () => ({ desktopVaultFetch: vi.fn(), loadDesktopApprovalIdentity: vi.fn() }));
 
-import { SullaFilesBackups, type BackupVaultCredentials } from './sullaFilesBackups.ts';
+import { SullaFilesBackups, type BackupVaultCredentials } from './sullaFilesBackups';
 
 import type { VMExecutor } from '@pkg/backend/backend';
 

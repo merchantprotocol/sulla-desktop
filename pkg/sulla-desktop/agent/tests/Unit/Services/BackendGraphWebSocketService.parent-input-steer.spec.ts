@@ -24,7 +24,8 @@ const entry = { jobId: 'child-job', taskIndex: 0, results: [{ label: 'worker', s
 async function activeService() {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
-  const state = { messages: [] as any[], metadata: { runId: 'existing-run' } };
+  const metadata: { runId: string; delegatedRunActive?: boolean } = { runId: 'existing-run' };
+  const state = { messages: [] as any[], metadata };
   const getGraph = vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph: {} as any, state: state as any } as any);
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const key = 'sulla-desktop|parent-thread';
@@ -57,7 +58,7 @@ describe('busy parent input handoff', () => {
     expect(state.messages[0].metadata.completionEntries).toEqual([entry]);
     const followups = takePendingSteers(state as any);
     expect(followups).toHaveLength(1);
-    expect(followups[0].metadata.completionEntries).toEqual([entry]);
+    expect(followups[0].metadata?.completionEntries).toEqual([entry]);
     const released: any[] = [];
     service.activeCompletionConsumptions.get('sulla-desktop|parent-thread').handoff([entry]);
     await service.activeCompletionConsumptions.get('sulla-desktop|parent-thread').releaseOnAbort((completion: any) => { released.push(completion) });

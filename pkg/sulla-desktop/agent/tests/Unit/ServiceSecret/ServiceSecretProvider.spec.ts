@@ -103,8 +103,9 @@ describe('ServiceSecretProvider', () => {
 
     stores.file = {};
 
-    const error = await provider.get().catch((caught: unknown) => caught as Error);
+    const error = await provider.get().then(() => undefined, (caught: unknown) => caught);
 
+    if (!(error instanceof Error)) throw new Error('expected get() to reject with an Error');
     expect(error.message).toMatch(/created before this setting existed used the legacy development password/);
     expect(error.message).not.toContain(DEV_PASSWORD);
   });

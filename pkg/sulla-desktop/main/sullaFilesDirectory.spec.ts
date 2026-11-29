@@ -1,9 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { SullaFilesDirectoryService } from './sullaFilesDirectory.ts';
+import { SullaFilesDirectoryService } from './sullaFilesDirectory';
 
 describe('Files directory service', () => {
 it('creates a nested folder beneath the Files root', async () => {

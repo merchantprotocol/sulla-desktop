@@ -19,7 +19,6 @@ describe('legacy PDF.js runtime', () => {
     GlobalWorkerOptions.workerSrc = pathToFileURL(require.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs')).href;
     const loadingTask = getDocument({
       data: fixture.slice(),
-      isEvalSupported: false,
       disableAutoFetch: true,
       disableStream: true,
       useWorkerFetch: false,

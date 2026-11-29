@@ -10,7 +10,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
 import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
-import type { Message } from '../../models/Message';
+import type { Message, ToolMessage } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 import { BriefReplySelector } from './BriefReplySelector';
 
@@ -45,18 +45,18 @@ const cards: Record<CardMessage['kind'], Classification> = {
   inline_file_reference: { label: 'File', level: 'info', essential: true },
 };
 
-const toolStatuses = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);
-// Standard view retains the established friendly labels; Detailed view uses
-// recorded tool names and full payloads instead of this presentation map.
-const toolLabels = new Map([
-  ['Agents', 'Agents'], ['Bash', 'Shell'], ['Bridge', 'Bridge'], ['Browser', 'Browser'],
-  ['Calendar', 'Calendar'], ['Database', 'Database'], ['Docker', 'Docker'], ['Extensions', 'Extensions'],
-  ['File', 'File'], ['Git', 'Git'], ['GitHub', 'GitHub'], ['Host', 'Host'], ['Memory', 'Memory'],
-  ['Integrations', 'Integrations'], ['Redis', 'Redis'], ['Search', 'Search'], ['Skills', 'Skills'],
-  ['Slack', 'Slack'], ['Vault', 'Vault'], ['Workflow', 'Workflow'], ['Workspace', 'Workspace'],
-]);
-
 export class TranscriptReporting {
+  private static readonly toolStatuses: ReadonlyMap<string, string> = new Map([['running', 'Running'], ['ok', 'Completed'], ['error', 'Failed']]);
+  // Standard view retains the established friendly labels; Detailed view uses
+  // recorded tool names and full payloads instead of this presentation map.
+  private static readonly toolLabels: ReadonlyMap<string, string> = new Map([
+    ['Agents', 'Agents'], ['Bash', 'Shell'], ['Bridge', 'Bridge'], ['Browser', 'Browser'],
+    ['Calendar', 'Calendar'], ['Database', 'Database'], ['Docker', 'Docker'], ['Extensions', 'Extensions'],
+    ['File', 'File'], ['Git', 'Git'], ['GitHub', 'GitHub'], ['Host', 'Host'], ['Memory', 'Memory'],
+    ['Integrations', 'Integrations'], ['Redis', 'Redis'], ['Search', 'Search'], ['Skills', 'Skills'],
+    ['Slack', 'Slack'], ['Vault', 'Vault'], ['Workflow', 'Workflow'], ['Workspace', 'Workspace'],
+  ]);
+
   constructor(
     private readonly agentMessages = new A2aCardMarkup(),
     private readonly briefReplySelector = new BriefReplySelector(),
@@ -95,11 +95,16 @@ export class TranscriptReporting {
     if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
     // Brief delegates only assistant reply bubbles to the selector; other
     // actionable cards keep their existing level/essential rules.
-    if (level === 'fatal' && entry.kind === 'card' && legacyFinalReplyIds &&
+    if (!this.showsStreamingText(level) && entry.kind === 'card' && legacyFinalReplyIds &&
       this.briefReplySelector.isNormalReply(entry.message)) {
       if (!this.briefReplySelector.isVisible(entry.message, legacyFinalReplyIds)) return false;
     }
     return !!entry.essential || rank[entry.level] <= rank[level];
+  }
+
+  /** Brief shows only the turn-ending reply; Standard and Detailed show text as it streams. */
+  showsStreamingText(level: ReportingLevel): boolean {
+    return level !== 'fatal';
   }
 
   /** Hide questions while an agent holds them, and after an agent has answered. */
@@ -230,8 +235,8 @@ export class TranscriptReporting {
     // known formatter label are shown, with their established friendly label.
     if (!/^\d+_tool_[\w.-]+$/.test(message.id)) return undefined;
     const isMemory = ChatToolReporting.isMemoryTool(message.recordedToolName);
-    const label = isMemory ? 'Memory' : toolLabels.get(message.tool);
-    const status = toolStatuses.get(message.status);
+    const label = isMemory ? 'Memory' : TranscriptReporting.toolLabels.get(message.tool);
+    const status = TranscriptReporting.toolStatuses.get(message.status);
     return label && status ? `${ label } · ${ status }` : undefined;
   }
 }
