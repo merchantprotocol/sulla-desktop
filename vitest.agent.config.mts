@@ -73,6 +73,9 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationInviteTokenParser.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryGateway.spec.ts',
+    'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/MemberRailGrouper.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationA2aInfoViewBuilder.spec.ts',
   ];
 }
 
