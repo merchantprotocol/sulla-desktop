@@ -10,20 +10,20 @@ export class ConversationServerRailModel {
 
   tiles(activeDestinationId: string): ConversationRailServerTileViewModel[] {
     return this.servers.map(server => {
-      const unread = (server.unreadCount ?? 0) > 0 || (server.mentionCount ?? 0) > 0;
       const mentionCount = server.mentionCount ?? 0;
       const unreadCount = server.unreadCount ?? 0;
+      const unread = unreadCount > 0 && mentionCount === 0;
       return {
         ...server,
         initials: this.initials(server.name),
         selected: activeDestinationId === server.id,
         unread,
-        badgeCount: mentionCount > 0 ? mentionCount : unreadCount > 0 ? unreadCount : null,
+        badgeCount: mentionCount > 0 ? mentionCount : null,
       };
     });
   }
 
   private initials(name: string): string {
-    return name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0] ?? '').join('').toUpperCase();
+    return name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => Array.from(part)[0] ?? '').join('').toUpperCase();
   }
 }

@@ -11,6 +11,8 @@ export interface ConversationRailServerViewModel {
 
 export interface ConversationServerRailProps {
   activeDestinationId: string;
+  /** DM mention/unread count supplied by the real inbox; null omits the badge. */
+  homeBadgeCount?: number | null;
   publicServers: readonly ConversationRailServerViewModel[];
   organizationServers: readonly ConversationRailServerViewModel[];
 }

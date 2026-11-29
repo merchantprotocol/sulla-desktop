@@ -21,6 +21,7 @@ const emit = defineEmits<{
     <button class="srv home" :class="{ on: activeDestinationId === 'home' }" data-tip="Direct messages" aria-label="Direct messages" :aria-pressed="activeDestinationId === 'home'" @click="emit('select-home')">
       <span class="ind" />
       <svg class="i" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" /></svg>
+      <span v-if="homeBadgeCount !== undefined && homeBadgeCount !== null && homeBadgeCount > 0" class="bdg">{{ homeBadgeCount }}</span>
     </button>
     <div class="rsep" />
     <span class="lbl">Public</span>
@@ -75,6 +76,7 @@ const emit = defineEmits<{
 .srv:hover{border-radius:11px}
 .srv.on{border-radius:11px;box-shadow:0 0 0 2px var(--paper),0 0 0 4px var(--accent)}
 .srv svg{width:22px;height:22px}
+.srv .i{width:16px;height:16px}
 .srv .i{stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .srv .ind{position:absolute;left:-14px;top:50%;width:4px;height:8px;margin-top:-4px;border-radius:0 4px 4px 0;background:var(--text);transition:height .15s,margin .15s}
 .srv.on .ind{height:32px;margin-top:-16px;background:var(--accent)}

@@ -11,11 +11,13 @@ describe('ConversationServerRailModel', () => {
     const tiles = new ConversationServerRailModel([
       { id: 'public-1', name: 'Sulla Community', unreadCount: 8, mentionCount: 2 },
       { id: 'org-1', name: '  Northwind   Labs ', unreadCount: 1, mentionCount: 0 },
+      { id: 'emoji-1', name: '😀 Club', unreadCount: 0, mentionCount: 0 },
     ]).tiles('org-1');
 
     expect(tiles.map(tile => [tile.initials, tile.selected, tile.unread, tile.badgeCount])).toEqual([
-      ['SC', false, true, 2],
-      ['NL', true, true, 1],
+      ['SC', false, false, 2],
+      ['NL', true, true, null],
+      ['😀C', false, false, null],
     ]);
   });
 
