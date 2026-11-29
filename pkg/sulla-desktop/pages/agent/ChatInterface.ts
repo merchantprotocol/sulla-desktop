@@ -46,7 +46,6 @@ export class ChatInterface {
   private readonly stopHumanSendReceipt: () => void;
   private readonly messageWindow = new MessageWindow();
   private queueDrainSuspended = false;
-  private pendingSteerDispatch: Promise<void> = Promise.resolve();
 
   readonly query = ref('');
   readonly transcriptEl = ref<HTMLElement | null>(null);
@@ -112,7 +111,6 @@ export class ChatInterface {
 
     // Watch graphRunning to process next queued message when current one completes
     watch(() => this.persona.graphRunning.value, (isRunning) => {
-      if (isRunning) this.resumePendingSteer();
       if (!this.queueDrainSuspended && !isRunning && this.messageQueue.hasPendingMessages.value) {
         console.log('[ChatInterface] Graph finished, processing next queued message');
         this.processNextQueuedMessage();
@@ -121,7 +119,6 @@ export class ChatInterface {
 
     // Also watch loading state - when model finishes initializing, process queue
     watch(() => this.loading.value, (isLoading) => {
-      if (!isLoading && this.persona.graphRunning.value) this.resumePendingSteer();
       if (!this.queueDrainSuspended && !isLoading && !this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) {
         console.log('[ChatInterface] Model ready, processing next queued message');
         this.processNextQueuedMessage();
@@ -129,7 +126,6 @@ export class ChatInterface {
     });
 
     this.messages.value = this.persona.messages;
-    if (this.persona.graphRunning.value) this.resumePendingSteer();
   }
 
   private trimMessages(): void {
@@ -331,19 +327,18 @@ export class ChatInterface {
   }
 
   /**
-   * Send a message. Running graphs accept ordinary input through the existing steer path.
-   * A visible legacy queue row remains until the backend receipt confirms acceptance.
+   * Human sends wait in the visible queue while a graph is running. Explicit
+   * queue-row "Send now" actions still use injectMessage() as a separate path.
    */
   async send(metadata?: Record<string, unknown>, attachments?: { mediaType: string; base64: string }[], humanSend?: HumanSendDispatch): Promise<HumanSendPath | undefined> {
     if (!this.query.value.trim() && !attachments?.length && !(Array.isArray(metadata?.fileReferences) && metadata.fileReferences.length)) return undefined;
 
     const text = this.query.value;
     const running = this.persona.graphRunning.value;
-    // CLI live-steer transports accept text only. Keep any binary attachment
-    // in the visible fresh-turn queue so it reaches a provider that can read it.
-    const routeChanging = !!(metadata?.agentId || metadata?.workflowId || metadata?.useCaseIntent || metadata?.inputSource === 'voice' || (attachments?.length ?? 0) > 0);
-    const route: HumanSendRoute = running ? routeChanging ? 'new_turn' : 'steer' : 'idle';
-    const path: HumanSendPath = running ? routeChanging ? 'queued' : 'injected' : 'sent_fresh';
+    // Preserve route-changing content if an idle renderer races an already-live backend turn.
+    const routeChanging = !!(metadata?.agentId || metadata?.workflowId || metadata?.useCaseIntent || metadata?.inputSource === 'voice' || (attachments?.length ?? 0) > 0 || (Array.isArray(metadata?.fileReferences) && metadata.fileReferences.length > 0));
+    const route: HumanSendRoute = running ? 'new_turn' : 'idle';
+    const path: HumanSendPath = running ? 'queued' : 'sent_fresh';
     const delivery: HumanSendDispatch = {
       sendId: humanSend?.sendId ?? newHumanSendId(),
       ...(humanSend?.coalescedSendIds?.length ? { coalescedSendIds: [...humanSend.coalescedSendIds] } : {}),
@@ -358,40 +353,24 @@ export class ChatInterface {
     // flag lagged the backend and the backend asks us to wait for its active
     // run. It stays hidden while delivery is in flight, then becomes a visible
     // waiting row only if the backend rejects it as queued.
-    if (routeChanging && path === 'sent_fresh') {
+    if (!humanSend && routeChanging && path === 'sent_fresh') {
       this.messageQueue.enqueue(text, attachments?.map((attachment, index) => ({
         name: `Attachment ${ index + 1 }`, mediaType: attachment.mediaType, base64: attachment.base64, preview: '',
       })), { ...metadata, ...delivery, deliveryStatus: 'delivering', cancelledByStop: false });
     }
 
     if (path === 'queued') {
-      this.messageQueue.enqueue(text, attachments?.map((attachment, index) => ({
-        name: `Attachment ${ index + 1 }`, mediaType: attachment.mediaType, base64: attachment.base64, preview: '',
-      })), {
-        ...metadata, ...delivery, deliveryStatus: 'pending', cancelledByStop: false,
-      });
+      // The standard chat controller owns its own durable queue. Only the
+      // legacy chat surface needs a ChatMessageQueue row here.
+      if (!humanSend) {
+        this.messageQueue.enqueue(text, attachments?.map((attachment, index) => ({
+          name: `Attachment ${ index + 1 }`, mediaType: attachment.mediaType, base64: attachment.base64, preview: '',
+        })), {
+          ...metadata, ...delivery, deliveryStatus: 'pending', cancelledByStop: false,
+        });
+      }
       if (!humanSend) this.recordSendHop(path);
       return path;
-    }
-
-    if (path === 'injected') {
-      this.messageQueue.enqueue(text, attachments?.map((attachment, index) => ({
-        name: `Attachment ${ index + 1 }`, mediaType: attachment.mediaType, base64: attachment.base64, preview: '',
-      })), {
-        ...metadata, ...delivery, deliveryStatus: 'delivering', cancelledByStop: false,
-      });
-      let actualPath: HumanSendPath = 'injected';
-      this.pendingSteerDispatch = this.pendingSteerDispatch.catch(() => undefined).then(async() => {
-        actualPath = await this.injectMessage(text, attachments, metadata, delivery, false);
-      });
-      try {
-        await this.pendingSteerDispatch;
-      } catch (error) {
-        this.updateLegacyQueuedSend(delivery.sendId, { deliveryStatus: 'pending' });
-        throw error;
-      }
-      if (!humanSend) this.recordSendHop(actualPath);
-      return actualPath;
     }
 
     try {
@@ -609,17 +588,6 @@ export class ChatInterface {
 
   private updateLegacyQueuedSend(sendId: string, patch: Record<string, unknown>): void {
     this.messageQueue.updateMetadataBySendId(sendId, patch);
-  }
-
-  /** A refreshed renderer retries an unacknowledged plain-text steer against the same backend id. */
-  private resumePendingSteer(): void {
-    if (this.queueDrainSuspended || !this.persona.graphRunning.value) return;
-    const queued = this.messageQueue.peek();
-    if (!queued || queued.metadata?.deliveryStatus === 'delivering' || queued.metadata?.cancelledByStop === true) return;
-    const metadata = queued.metadata ?? {};
-    const routeChanging = !!(metadata.agentId || metadata.workflowId || metadata.useCaseIntent || metadata.inputSource === 'voice' || queued.attachments.length);
-    if (routeChanging || metadata.route === 'new_turn') return;
-    void this.injectQueuedMessage(queued.id).catch(error => console.warn('[ChatInterface] recovered steer could not be retried:', error));
   }
 
   /**
