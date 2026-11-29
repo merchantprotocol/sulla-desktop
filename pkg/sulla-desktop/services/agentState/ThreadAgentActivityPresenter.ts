@@ -130,7 +130,10 @@ export class ThreadAgentActivityPresenter {
     const count = Number.isFinite(row.actionCount) ? row.actionCount ?? 0 : 0;
     const previous = this.actionCounts.get(row.key);
     this.actionCounts.set(row.key, count);
-    const delta = previous !== undefined && count >= previous ? count - previous : 0;
+    // Snapshot rows may arrive after actions already happened. Their exact
+    // per-action timestamps are not in this contract, so place that known
+    // cumulative count in the first-observed bucket rather than dropping it.
+    const delta = previous === undefined ? count : count >= previous ? count - previous : 0;
     if (delta > 0) {
       const history = this.activity.get(row.key) ?? [];
       history.push({ at: now, count: delta });

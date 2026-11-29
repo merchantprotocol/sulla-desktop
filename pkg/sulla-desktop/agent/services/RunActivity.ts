@@ -12,6 +12,7 @@
  */
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { runActivityClock, runTools, type ToolInFlight } from './RunToolTracker';
+import { ActivityDiagnosticLogger, type ActivityDiagnosticPort } from './ActivityDiagnosticLogger';
 
 export type RunActivityAction = 'request_start' | 'tool_start' | 'tool_end';
 export interface RunActionSnapshot { kind: 'model' | 'tool'; label: string; at: string }
@@ -44,6 +45,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
     clock?: () => number,
     toWallTime?: (logicalTime: number) => number,
     private readonly settledHistoryLimit = 500,
+    readonly diagnostics: ActivityDiagnosticPort = new ActivityDiagnosticLogger(),
   ) {
     this.clock = clock ?? (() => runActivityClock.now());
     this.toWallTime = toWallTime ?? (clock ? logicalTime => logicalTime : logicalTime => runActivityClock.toWallTime(logicalTime));
@@ -102,8 +104,11 @@ export class RunActivityTracker implements RunActivityChangeSource {
     const at = this.clock();
     this.settledKeys.delete(taskKey);
     this.lastActivity.set(taskKey, at);
-    this.actionCounts.set(taskKey, (this.actionCounts.get(taskKey) ?? 0) + 1);
+    const countsAction = action !== 'tool_end';
+    const cumulativeCount = (this.actionCounts.get(taskKey) ?? 0) + (countsAction ? 1 : 0);
+    this.actionCounts.set(taskKey, cumulativeCount);
     this.lastActions.set(taskKey, { kind, label: resolvedLabel, at: new Date(at).toISOString() });
+    this.diagnostics.runAction(taskKey, action, cumulativeCount);
     this.emit([taskKey]);
   }
 
@@ -237,6 +242,7 @@ export class RunActivityTracker implements RunActivityChangeSource {
     }
     this.activeRuns.delete(key);
     this.lastActivity.delete(key);
+    this.diagnostics.clearTaskKey(key);
     this.toolSteps.delete(key);
     this.completedToolSteps.delete(key);
     this.providerTurns.delete(key);

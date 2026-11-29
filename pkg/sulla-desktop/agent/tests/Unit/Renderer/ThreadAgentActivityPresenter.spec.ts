@@ -224,6 +224,38 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBe('gpt-6.2-sol');
   });
 
+  it('shows a first-observed cumulative count in one chart bucket without blipping old actions', () => {
+    // risk: known work performed before the popup opens must not disappear or create stale avatar bursts
+    vi.useFakeTimers();
+    try {
+      const row = new RowFactory().create('late:0', 'root');
+      row.actionCount = 6;
+      row.lastActivityAt = new Date(at - ThreadAgentActivityPresenter.activityWindowMs - 1_000).toISOString();
+      const initial = snapshot(1, [row]);
+      const presenter = new ThreadAgentActivityPresenter();
+      const mapper = new ThreadAgentActivityMapper({} as any);
+      const buckets = new WorkerChartActivityBuckets();
+      const projection = presenter.project(initial, 'root', at);
+      const chart = mapper.chartRoot(projection, 'root')!;
+      const values = buckets.values(chart.children?.[0].activity, at);
+      const blips: string[] = [];
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+        publish: () => undefined,
+        actionBlips: agentKeys => blips.push(...agentKeys),
+      });
+
+      scheduler.observe(initial, 'root');
+      vi.advanceTimersByTime(1_000);
+
+      expect(values.reduce((total, value) => total + value, 0)).toBe(6);
+      expect(values[43]).toBe(6);
+      expect(blips).toEqual([]);
+      scheduler.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('uses the live snapshot count and exact last-action label, then goes quiet when idle', () => {
     // risk: chat status must show the actual run count and safe current-action label
     const row = new RowFactory().create('status:0', 'root');

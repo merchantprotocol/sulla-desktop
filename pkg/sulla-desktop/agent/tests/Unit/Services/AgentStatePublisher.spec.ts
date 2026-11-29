@@ -187,7 +187,7 @@ describe('AgentStatePublisher', () => {
     expect(send).toHaveBeenCalledTimes(1);
     const firstRow = send.mock.calls[0][1].rows.find((row: any) => row.jobId === jobId);
     expect(firstRow).toMatchObject({
-      actionCount: 6,
+      actionCount: 4,
       lastAction: firstLastAction,
     });
     expect(JSON.stringify(firstRow.lastAction)).not.toContain('SYNTHETIC_SECRET');
@@ -201,7 +201,7 @@ describe('AgentStatePublisher', () => {
 
     expect(send).toHaveBeenCalledTimes(2);
     const secondRow = send.mock.calls[1][1].rows.find((row: any) => row.jobId === jobId);
-    expect(secondRow.actionCount).toBe(9);
+    expect(secondRow.actionCount).toBe(6);
     expect(secondRow.lastAction.label).toBe('bash');
     publisher.dispose();
     activity.end(`${ jobId }#0`);
