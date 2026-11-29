@@ -30,7 +30,7 @@ class InlineApprovalFlowHarness {
     expirePending: vi.fn(async(id: string) => {
       const previous = this.records.get(id);
       if (!previous || !['pending', 'deferred'].includes(previous.status)) return undefined;
-      const expired = { ...previous, status: 'expired' };
+      const expired: DecisionRecord = { ...previous, status: 'expired' };
       this.records.set(id, expired);
       return expired;
     }),

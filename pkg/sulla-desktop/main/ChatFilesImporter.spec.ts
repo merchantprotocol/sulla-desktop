@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ dialog: { showOpenDialog: vi.fn() } }));
 
-import { ChatFilesImporter, type ChatFilesClientPort, type ChatFilesDialogPort } from './ChatFilesImporter.ts';
-import { ChatFilesSourceGuard } from './ChatFilesSourceGuard.ts';
+import { ChatFilesImporter, type ChatFilesClientPort, type ChatFilesDialogPort } from './ChatFilesImporter';
+import { ChatFilesSourceGuard } from './ChatFilesSourceGuard';
 
 interface Upload { path: string; bytes: Buffer; headers: Record<string, string> }
 type Responder = (upload:Upload, index:number) => Response;

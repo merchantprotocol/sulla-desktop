@@ -55,6 +55,7 @@ test('a Postgres "+00" createdAt is normalised to ISO 8601 UTC', () => {
 test('a naive createdAt is read as UTC', () => {
   const v = new DeltaValidator();
   const verdict = v.check(validItem({ createdAt: '2026-11-18 17:00:00' }));
+  assert.equal(verdict.ok, true);
   assert.equal(verdict.item.createdAt, '2026-11-18T17:00:00.000Z');
 });
 
@@ -73,8 +74,8 @@ test('an invalid message id is skipped and reported', () => {
 
 test('a non-integer or zero cursor is skipped', () => {
   const v = new DeltaValidator();
-  assert.equal(v.check(validItem({ cursor: 0 })).reason, 'invalid_cursor');
-  assert.equal(v.check(validItem({ cursor: 1.5 })).reason, 'invalid_cursor');
+  assert.deepEqual(v.check(validItem({ cursor: 0 })), { ok: false, reason: 'invalid_cursor' });
+  assert.deepEqual(v.check(validItem({ cursor: 1.5 })), { ok: false, reason: 'invalid_cursor' });
 });
 
 test('metadata-only items (no body) pass through unchanged', () => {
