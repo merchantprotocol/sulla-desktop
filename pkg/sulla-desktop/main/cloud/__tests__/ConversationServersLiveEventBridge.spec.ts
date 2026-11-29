@@ -38,10 +38,7 @@ describe('ConversationServersLiveEventBridge', () => {
 
     bridge.dispatch({ type: 'changed', topic: 'conversations', orgId: 'org-1' });
     bridge.notifyServersChanged();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(changed).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(2));
   });
 
   it('coalesces a burst to one in-flight and at most one pending server refresh', async() => { // risk: Cloud/Postgres request storm; ordinary traffic cannot enqueue unbounded registrar syncs
@@ -58,12 +55,9 @@ describe('ConversationServersLiveEventBridge', () => {
 
     expect(changed).toHaveBeenCalledTimes(1);
     releases[0]();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(changed).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(2));
     releases[1]();
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(changed).toHaveBeenCalledTimes(2);
   });
 });

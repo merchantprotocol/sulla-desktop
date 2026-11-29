@@ -135,7 +135,7 @@ describe('ConversationServersA2aRuntime', () => {
     signedIn = false;
     await runtime.stop();
     expect(listener.stop).toHaveBeenCalledTimes(1);
-    expect(registrar.isReady()).toBe(false);
+    await vi.waitFor(() => expect(registrar.isReady()).toBe(false));
     expect(await registrar.lookup('enabled-registration')).toEqual({ status: 'not_ready' });
 
     signedIn = true;
@@ -218,5 +218,43 @@ describe('ConversationServersA2aRuntime', () => {
     signedIn = false;
     await runtime.stop();
     expect(listener.start).not.toHaveBeenCalled();
+  });
+
+  it('returns from sign-out while registration refresh is in flight, then clears the registrar', async() => { // risk: sign-out availability and identity; a slow sync must not hold sign-out open or retain registrations afterward
+    let signedIn = true;
+    let failRefresh = false;
+    let displayName = 'Agent';
+    let refreshStarted!: () => void;
+    let releaseRefresh!: () => void;
+    const started = new Promise<void>(resolve => { refreshStarted = resolve });
+    const gate = new Promise<void>(resolve => { releaseRefresh = resolve });
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, name) => {
+        if (failRefresh) { refreshStarted(); await gate; throw new Error('temporary Cloud failure') }
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName: name, status: 'active' };
+      },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName }],
+    }, { listOrgIds: async() => ['org'] });
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const runtime = createRuntime({ registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => signedIn });
+
+    await runtime.start();
+    failRefresh = true;
+    displayName = 'Renamed Agent';
+    const refreshing = runtime.sync('servers');
+    await started;
+
+    signedIn = false;
+    await expect(runtime.stop()).resolves.toBeUndefined();
+    expect(listener.stop).toHaveBeenCalledTimes(1);
+    expect(registrar.isReady()).toBe(true);
+
+    releaseRefresh();
+    await refreshing;
+    await vi.waitFor(() => expect(registrar.isReady()).toBe(false));
+    expect(await registrar.lookup('org::agent')).toEqual({ status: 'not_ready' });
   });
 });

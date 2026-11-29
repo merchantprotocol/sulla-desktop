@@ -112,7 +112,7 @@ export class ConversationServersA2aRuntime {
       this.listenerStarted = false;
     }
 
-    if (this.registrar) await this.clearRegistrar(this.registrar);
+    if (this.registrar) void this.clearRegistrar(this.registrar);
     else if (this.registrarCreation) {
       // Do not make sign-out wait for a slow Postgres/Cloud build. If it completes later, clear it.
       void this.registrarCreation.then(registrar => this.clearRegistrar(registrar)).catch(() => undefined);

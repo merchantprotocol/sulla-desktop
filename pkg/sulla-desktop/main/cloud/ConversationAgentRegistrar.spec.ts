@@ -8,10 +8,11 @@ import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
 
 describe('ConversationAgentRegistrar', () => {
-  it('isolates refused org registrations, logs the failed pair, and summarizes later successful pairs', async() => {
+  it('isolates refused org registrations and logs definitive refusals at debug level', async() => {
     // risk: org separation; a disabled org flag must not prevent other organization registrations from completing
     const calls: Array<{ method: string; path: string }> = [];
     const warnings: string[] = [];
+    const debug: string[] = [];
     const client = new ConversationServersCloudClient(async(method, path, init) => {
       calls.push({ method, path });
       const body = JSON.parse(String(init?.body)) as Record<string, string>;
@@ -23,14 +24,19 @@ describe('ConversationAgentRegistrar', () => {
     }, async() => 'device-1', async() => undefined);
     const registrar = new ConversationAgentRegistrar(client, {
       listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-1', displayName: 'Agent One' }],
-    }, { listOrgIds: async() => ['org-disabled', 'org-enabled'] }, { warn: message => warnings.push(message) });
+    }, { listOrgIds: async() => ['org-disabled', 'org-enabled'] }, {
+      warn: message => warnings.push(message),
+      debug: message => debug.push(message),
+    });
 
     const results = await registrar.syncAll();
     expect(results).toEqual([
       { orgId: 'org-disabled', localAgentId: 'agent-1', status: 'failed', error: 'not_found' },
       { orgId: 'org-enabled', localAgentId: 'agent-1', status: 'registered' },
     ]);
-    expect(warnings).toHaveLength(1);
+    expect(warnings).toHaveLength(0);
+    expect(debug).toHaveLength(1);
+    expect(debug[0]).toContain('org-disabled');
     expect(registrar.registrationFor('org-disabled', 'agent-1')).toBeNull();
     expect(registrar.registrationFor('org-enabled', 'agent-1')?.registrationId).toBe('org-enabled::agent-1');
     expect(registrar.isReady()).toBe(true);
@@ -151,35 +157,47 @@ describe('ConversationAgentRegistrar', () => {
   });
 
   it('resolves a definitive 403 registration refusal as not registered', async() => { // risk: org isolation; a forbidden pair must not stall recipients in another authorized scope
+    const warnings: string[] = [];
+    const debug: string[] = [];
     const registrar = new ConversationAgentRegistrar({
       registerAgent: async() => { throw new A2aCloudError('agent_not_owned', 403) },
       archiveAgent: async() => undefined,
-    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }] }, { listOrgIds: async() => ['org'] });
+    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }] }, { listOrgIds: async() => ['org'] }, {
+      warn: message => warnings.push(message),
+      debug: message => debug.push(message),
+    });
 
     await registrar.syncAll();
 
+    expect(warnings).toHaveLength(0);
+    expect(debug).toEqual([expect.stringContaining('status=403')]);
     expect(registrar.isReady()).toBe(true);
     expect(await registrar.lookup('not-known')).toEqual({ status: 'not_mine' });
   });
 
   it('keeps the last good local-registration snapshot readable during a failed refresh', async() => { // risk: authorization and delivery; transient Cloud outages must not turn a valid local recipient into an indeterminate identity
     let fail = false;
+    let displayName = 'Agent';
+    let registerCalls = 0;
     let refreshStarted!: () => void;
     let releaseRefresh!: () => void;
     const started = new Promise<void>(resolve => { refreshStarted = resolve });
     const gate = new Promise<void>(resolve => { releaseRefresh = resolve });
     const registrar = new ConversationAgentRegistrar({
       registerAgent: async(orgId, localAgentId, displayName) => {
+        registerCalls++;
         if (fail) { refreshStarted(); await gate; throw new Error('temporary Cloud failure') }
         return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active' };
       },
       archiveAgent: async() => undefined,
-    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName: 'Agent' }] }, { listOrgIds: async() => ['org'] });
+    }, { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName }] }, { listOrgIds: async() => ['org'] });
 
     await registrar.syncAll();
     fail = true;
+    displayName = 'Renamed Agent';
     const refreshing = registrar.syncAll();
     await started;
+    expect(registerCalls).toBe(2);
     expect(registrar.isReady()).toBe(true);
     expect(await registrar.lookup('org::agent')).toEqual({ status: 'mine', localAgentId: 'agent' });
     releaseRefresh();

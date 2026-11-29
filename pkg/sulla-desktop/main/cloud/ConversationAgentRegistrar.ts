@@ -46,7 +46,7 @@ export class ConversationAgentRegistrar {
     private readonly cloud: ConversationAgentRegistrarCloud,
     private readonly agents: EnabledRoutableLocalAgentSource,
     private readonly organizations: ConversationOrgIdSource,
-    private readonly logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>> = console,
+    private readonly logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'debug' | 'log'>> = console,
   ) {}
 
   async syncAll(): Promise<ConversationAgentRegistrarSyncPairResult[]> {
@@ -87,14 +87,18 @@ export class ConversationAgentRegistrar {
         } catch (error) {
           failedPairs.add(pairKey);
           const message = this.errorMessage(error);
-          this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message }`);
-          if (this.isDefinitiveRefusal(error)) {
+          const refusalStatus = this.definitiveRefusalStatus(error);
+          if (refusalStatus !== null) {
+            this.logger.debug?.(`[ConversationAgentRegistrar] Registration refused for org=${ orgId }, agent=${ agent.localAgentId }, status=${ refusalStatus }: ${ message }`);
             // Flag-disabled and forbidden organizations are resolved as not registered. They must
             // not make otherwise-valid organizations unreadable to the inbound listener.
-          } else if (cached?.status === 'active') {
-            nextByPair.set(pairKey, cached);
-            nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
-          } else unresolvedPairs.add(pairKey);
+          } else {
+            this.logger.warn(`[ConversationAgentRegistrar] Registration failed for org=${ orgId }, agent=${ agent.localAgentId }: ${ message }`);
+            if (cached?.status === 'active') {
+              nextByPair.set(pairKey, cached);
+              nextByRegistration.set(cached.registrationId, { orgId, localAgentId: agent.localAgentId });
+            } else unresolvedPairs.add(pairKey);
+          }
           results.push({ orgId, localAgentId: agent.localAgentId, status: 'failed', error: message });
         }
       }
@@ -202,7 +206,8 @@ export class ConversationAgentRegistrar {
     return error instanceof Error ? error.message : String(error);
   }
 
-  private isDefinitiveRefusal(error: unknown): boolean {
-    return error instanceof A2aCloudError && (error.httpStatus === 403 || error.httpStatus === 404);
+  private definitiveRefusalStatus(error: unknown): 403 | 404 | null {
+    if (!(error instanceof A2aCloudError)) return null;
+    return error.httpStatus === 403 || error.httpStatus === 404 ? error.httpStatus : null;
   }
 }
