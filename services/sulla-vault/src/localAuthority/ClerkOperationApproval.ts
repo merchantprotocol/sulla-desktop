@@ -126,8 +126,10 @@ export class ClerkOperationApproval {
     }
     if (typeof value === 'string') {
       if (this.redactCredentialText(value, secrets) !== value) return this.quoteDisplayText('[redacted]', secrets);
-      if (metadata || [...value].length > 80 || !this.safePreviewFieldNames.has(normalizedFieldName)) return '"[set]"';
-      return this.quoteDisplayText(value, secrets);
+      if (metadata || !this.safePreviewFieldNames.has(normalizedFieldName)) return '"[set]"';
+      const preview = this.quoteDisplayText(value, secrets);
+      if ([...preview.slice(1, -1)].length > 80) return '"[set]"';
+      return preview;
     }
     if (typeof value === 'number' || typeof value === 'boolean') {
       if (metadata || !this.safePreviewFieldNames.has(normalizedFieldName)) return this.quoteDisplayText(`[${ typeof value }]`, secrets);

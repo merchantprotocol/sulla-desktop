@@ -459,6 +459,25 @@ describe('Clerk guarded egress', () => {
     expect(title).not.toContain('never-show');
   });
 
+  it('E-A3: long escaped organization names fall back to [set] while short names stay verbatim', async() => {
+    const f = fixture();
+    const longName = `${ 'org '.repeat(19) }&,`;
+
+    const longPending = await f.client.named('create_organization', {
+      environment: 'production',
+      body: { name: longName },
+    }, f.caller) as { status: string };
+    expect(longPending.status).toBe('approval_pending');
+    expect([...f.decisionRecords.values()][0].title).toContain('name: "[set]"');
+
+    const shortPending = await f.client.named('create_organization', {
+      environment: 'production',
+      body: { name: 'Safe Org' },
+    }, f.caller) as { status: string };
+    expect(shortPending.status).toBe('approval_pending');
+    expect([...f.decisionRecords.values()][1].title).toContain('name: "Safe Org"');
+  });
+
   it('E-A3/E-G2: the persisted approval safely previews values and escapes untrusted labels and values', async() => {
     const f = fixture();
     const heldCredential = testKey;
