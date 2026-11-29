@@ -2,6 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+/** Visibility values returned for conversation servers. */
+export type ConversationServerVisibility = 'organization' | 'public';
+
 /** A stored, owner-attributed agent card returned with an agent-authored channel message. */
 export type ConversationChannelAgentCard = {
   agentId: string;
@@ -87,6 +90,22 @@ export type ConversationChannelScope = {
   serverId: string;
   channelId: string;
 };
+
+export type ConversationChannelMessagePageScope = {
+  orgId: string;
+  serverId: string;
+  channelId: string;
+};
+
+/** Full channel message history plus the caller's immutable organization scope. */
+export type ConversationChannelMessagesPage = ConversationChannelMessagePageScope & {
+  messages: ConversationChannelMessage[];
+  hasMore: boolean;
+  nextBefore?: number | null;
+  latestSeq?: number;
+};
+
+export type ConversationChannelMessagesRequest = ConversationChannelMessagePageScope & ConversationChannelPageCursor;
 
 export type ConversationChannelThreadRequest = ConversationChannelScope & {
   rootId: string;
