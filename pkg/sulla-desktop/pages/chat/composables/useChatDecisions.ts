@@ -180,7 +180,9 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
     const current = inlineRecords.value.get(record.id) ?? record;
     const answerable = action === 'answered'
       ? DecisionAttention.acceptsHumanAnswer(current, now.value)
-      : DecisionAttention.humanActionable(current, now.value);
+      : action === 'dismiss'
+        ? DecisionAttention.canDismiss(current, now.value)
+        : DecisionAttention.humanActionable(current, now.value);
     if (inFlight.has(record.id) || unverified.has(record.id) || !answerable) throw new Error('This request is no longer available or is already being saved.');
     const token = Symbol();
     const version = generation;
@@ -212,7 +214,8 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
         checking.delete(record.id);
       }
       if (!more) firstPageLoaded.value = true;
-      const past = records.filter(record => !DecisionAttention.active(record, now.value)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      // Mirror the server's unpaginated `active` split; expiry-only liveness would move retained rows into the cursor.
+      const past = records.filter(record => !DecisionAttention.retained(record, now.value)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
       hasMore.value = past.length >= 100;
       cursor = past.length ? { at: past[0].createdAt, id: past[0].id } : undefined;
       if (!more && revalidate) await readTranscript(true, new Set(records.map(record => record.id)));

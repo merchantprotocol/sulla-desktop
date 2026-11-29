@@ -131,8 +131,8 @@ export class DecisionRoutePresenter {
     };
   }
 
-  /** The second argument remains for the existing page callsite; counts now derive entirely from records and this predicate. */
-  counts(records: readonly DecisionRecord[], _legacyYourTurnCount = 0): { yourTurn: number; withAgent: number } {
+  /** Counts derive entirely from records and the shared actionability predicate; route-less live requests count as your turn. */
+  counts(records: readonly DecisionRecord[]): { yourTurn: number; withAgent: number } {
     const groups = this.group(records);
     const now = this.clock.now();
     const legacyYourTurnCount = records.filter(record => !record.route && this.actionability.isHumanActionable(record, now)).length;

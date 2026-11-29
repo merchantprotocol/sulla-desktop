@@ -147,7 +147,7 @@ describe('DecisionRoutePresenter', () => {
     expect(groups.yourTurn.map(item => item.record.id)).toEqual(['human-turn']);
     expect(groups.withAgent.map(item => item.record.id)).toEqual(['agent-turn']);
     expect(groups.settled.map(item => item.record.id)).toEqual(['settled']);
-    expect(presenter.counts([yours, withAgent, settled, legacy], 99)).toEqual({ yourTurn: 2, withAgent: 1 });
+    expect(presenter.counts([yours, withAgent, settled, legacy])).toEqual({ yourTurn: 2, withAgent: 1 });
   });
 
   it('groups expired approvals as settled, keeps inbox questions counted without expiry labels, and matches the rail count', () => {
@@ -175,7 +175,7 @@ describe('DecisionRoutePresenter', () => {
     expect(presenter.present(inboxQuestion)).toMatchObject({ turn: 'yours', statusLabel: 'Your turn', secondaryLine: undefined, statusTimeLabel: '' });
     expect(presenter.present(inboxQuestion).trail.at(-1)?.actionLabel).toBe('Your turn');
     expect(railItems).toHaveLength(groups.yourTurn.length);
-    expect(presenter.counts(records, 0).yourTurn).toBe(railItems.length);
+    expect(presenter.counts(records).yourTurn).toBe(railItems.length);
   });
 
   it('counts an expired active question as settled while exposing its late-answer capability', () => {
@@ -195,6 +195,15 @@ describe('DecisionRoutePresenter', () => {
     expect(presenter.counts([expiredQuestion]).yourTurn).toBe(0);
     expect(presentation).toMatchObject({ turn: 'settled', statusLabel: 'Expired', acceptsLateAnswer: true });
     expect(presentation.secondaryLine).not.toMatch(/^Expires /);
+  });
+
+  it('counts an expired agent-held question as neither with-agent nor your turn but keeps it late-answerable', () => {
+    // risk: data accuracy — an agent hold ends at expiry; the human may still answer, so it must not sit in the With-agent count.
+    const expiredHeld = record({ id: 'expired-held', status: 'expired', attention: 'active', expiresAt: now - 1 });
+    const liveHeld = record({ id: 'live-held' });
+    expect(presenter.counts([expiredHeld, liveHeld])).toEqual({ yourTurn: 0, withAgent: 1 });
+    expect(presenter.present(expiredHeld)).toMatchObject({ turn: 'settled', acceptsLateAnswer: true });
+    expect(presenter.present(liveHeld)).toMatchObject({ turn: 'with-agent', acceptsLateAnswer: false });
   });
 
   it('punctuates an automatic timeout as a completed escalation note', () => {

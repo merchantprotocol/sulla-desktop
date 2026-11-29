@@ -4,9 +4,10 @@
     <header class="fy-head"><h2>For You</h2><button type="button" :disabled="store.loading.value" @click="store.refresh">Refresh</button></header>
     <p v-if="store.error.value" role="alert">{{ store.error.value }} <button type="button" @click="store.refresh">Retry</button></p>
     <p v-if="store.loading.value && !store.decisions.value.length" role="status">Loading your requests…</p>
-    <div v-else-if="!active.length && !store.error.value" class="fy-empty"><h3>You’re all caught up</h3><p>No active requests in this chat.</p></div>
-    <p v-else-if="active.length" class="fy-muted">Active · {{ active.length }}</p>
-    <article v-for="record in active" :key="record.id" :data-decision-id="record.id" class="fy-request">
+    <div v-else-if="!active.length && !late.length && !store.error.value" class="fy-empty"><h3>You’re all caught up</h3><p>No active requests in this chat.</p></div>
+    <template v-for="group in requestGroups" :key="group.key">
+    <p v-if="group.records.length" class="fy-muted" :data-group="group.key">{{ group.label }} · {{ group.records.length }}</p>
+    <article v-for="record in group.records" :key="record.id" :data-decision-id="record.id" class="fy-request">
       <div class="fy-meta"><span>{{ record.conversationId === owner ? 'Sulla' : 'Linked agent' }} · {{ LineTimes.shortTime(record.createdAt) }}</span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
       <p v-if="record.title !== record.questions?.[0]?.question">{{ record.title }}</p>
       <p v-if="record.answerDelivery === 'interrupted'" role="status">Your answer is saved, but Sulla could not confirm it finished handling it. Check the original chat before submitting the saved answer again.</p>
@@ -25,6 +26,7 @@
       <button type="button" class="fy-dismiss" :disabled="store.busy(record.id)" @click="dismiss(record)">Dismiss</button>
       <p class="fy-hint">Dismiss removes this request from your active list. It does not grant approval or change running work.</p>
     </article>
+    </template>
     <details class="fy-past" :open="pastOpen" @toggle="pastOpen = ($event.target as HTMLDetailsElement).open">
       <summary>Past · {{ past.length }}{{ store.hasMore.value ? '+' : '' }}</summary>
       <article v-for="record in past" :key="record.id" :data-decision-id="record.id" class="fy-past-item">
@@ -67,14 +69,20 @@ const controller = useChatController();
 const context = inject<{ backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 const owner = context.backendThreadId;
 const active = computed(() => actionability.filterHumanActionable(store.decisions.value));
-const past = computed(() => store.decisions.value.filter(record => !actionability.isHumanActionable(record, store.now.value)));
+// Expired questions the main process still accepts stay answerable and dismissible, but never inflate the Active count.
+const late = computed(() => actionability.filterLateAnswerable(store.decisions.value));
+const requestGroups = computed(() => [
+  { key: 'active', label: 'Active', records: active.value },
+  { key: 'late', label: 'Late answer accepted', records: late.value },
+]);
+const past = computed(() => store.decisions.value.filter(record => !actionability.canDismiss(record, store.now.value)));
 const pastOpen = ref(false);
 watch(owner, () => { pastOpen.value = false; });
 let focusedVersion = -1;
 watch(() => [store.openVersion.value, store.decisions.value] as const, async() => {
   const id = store.selectedId.value; if (!id || focusedVersion === store.openVersion.value) return;
   const record = store.decisions.value.find(record => record.id === id); if (!record) return;
-  if (!actionability.isHumanActionable(record, store.now.value)) pastOpen.value = true;
+  if (!actionability.canDismiss(record, store.now.value)) pastOpen.value = true;
   await nextTick();
   const card = [...(root.value?.querySelectorAll<HTMLElement>('[data-decision-id]') ?? [])].find(element => element.dataset.decisionId === id);
   if (card) { focusedVersion = store.openVersion.value; card.scrollIntoView?.({ block: 'nearest' }); card.querySelector<HTMLElement>('button,input,summary')?.focus({ preventScroll: true }); }

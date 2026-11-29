@@ -31,26 +31,51 @@ export class DecisionActionability {
     return this.isLive(record, now);
   }
 
+  /** Mirrors PendingDecisionRepository.listForConversation's SQL `active` column, which drives history paging. */
+  isRetainedActive(record: DecisionRecord, now = this.clock.now()): boolean {
+    if (['answered', 'approved', 'denied'].includes(record.status) || ['dismissed', 'answered'].includes(record.attention ?? '')) return false;
+    if (record.kind === 'question') return record.attention === 'active' || ['pending', 'deferred'].includes(record.status);
+    return record.kind === 'approval' && ['pending', 'deferred'].includes(record.status) && record.expiresAt > now;
+  }
+
+  /** The route names an agent as the current holder of an any-authority question, regardless of expiry. */
+  private routedToAgent(record: DecisionRecord): boolean {
+    return record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
+  }
+
   isHeldByAgent(record: DecisionRecord, now = this.clock.now()): boolean {
-    return this.isLive(record, now) && record.route?.authority === 'any' &&
-      record.route.chain[record.route.holderIndex]?.kind === 'agent';
+    return this.isLive(record, now) && this.routedToAgent(record);
   }
 
   isHumanActionable(record: DecisionRecord, now = this.clock.now()): boolean {
     return this.isLive(record, now) && !this.isHeldByAgent(record, now);
   }
 
-  /** Only questions the main process can route to its durable late-answer handler remain answerable after expiry. */
+  /**
+   * Expired questions the main process still settles for a human:
+   * an agent-held one through answerAsHuman (any status once its deadline passed),
+   * any other one only after the main process has durably marked it expired. A pending row
+   * past its deadline without that mark may have lost its waiter, which the main process refuses.
+   */
   acceptsLateAnswer(record: DecisionRecord, now = this.clock.now()): boolean {
     if (record.kind !== 'question' || !this.isExpired(record, now) || record.attention !== 'active' || record.answers?.length) return false;
     if (record.supersededBy || ['answered', 'approved', 'denied'].includes(record.status) ||
-      ['dismissed', 'answered'].includes(record.attention) || String(record.payload?.lateAnswerDelivered) === 'true') return false;
-    return true;
+      String(record.payload?.lateAnswerDelivered) === 'true') return false;
+    return record.status === 'expired' || this.routedToAgent(record);
   }
 
   /** Live human actions plus the narrow set of expired questions accepted by the main-process late-answer path. */
   acceptsHumanAnswer(record: DecisionRecord, now = this.clock.now()): boolean {
     return this.isHumanActionable(record, now) || this.acceptsLateAnswer(record, now);
+  }
+
+  /** The human may clear anything they could still act on, including a late-answerable question nobody waits for. */
+  canDismiss(record: DecisionRecord, now = this.clock.now()): boolean {
+    return this.isHumanActionable(record, now) || this.acceptsLateAnswer(record, now);
+  }
+
+  filterLateAnswerable(records: readonly DecisionRecord[], now = this.clock.now()): DecisionRecord[] {
+    return records.filter(record => this.acceptsLateAnswer(record, now));
   }
 
   shouldShowExpiryLabel(record: DecisionRecord, now = this.clock.now()): boolean {
