@@ -717,6 +717,9 @@ export class SpawnAgentWorker extends BaseTool {
       const cancelScheduledWait = () => {
         if (activityJobId) void agentWaitProvider.cancel(activityJobId, index).catch(() => {});
       };
+      // Set only once this runner registered with sleep prevention, so a runner that throws
+      // earlier never decrements another live runner's count in the finally below.
+      let runnerRegistered = false;
       try {
         const { graph, state: subState } = await GraphRegistry.getOrCreateAgentGraph(
           agentConfigChannel,
@@ -784,7 +787,10 @@ export class SpawnAgentWorker extends BaseTool {
         subState.metadata.isSubAgent = true;
         subState.metadata.runtimeRunnerActive = true;
         // Only a runner actually driving the graph keeps the Mac awake (not the durable row).
-        if (activityJobId) agentJobProvider.workSleepPrevention.taskRunnerStarted(activityJobId, index);
+        if (activityJobId) {
+          agentJobProvider.workSleepPrevention.taskRunnerStarted(activityJobId, index);
+          runnerRegistered = true;
+        }
         subState.metadata.modelSlot = 'primary';
         subState.metadata.subAgentDepth = parentDepth + 1;
         subState.metadata.workflowParentChannel = parentChannel;
@@ -1067,7 +1073,7 @@ export class SpawnAgentWorker extends BaseTool {
             subStateRef.metadata.runtimeRunnerActive = false;
           }
           if (activityJobId) {
-            agentJobProvider.workSleepPrevention.taskRunnerEnded(activityJobId, index);
+            if (runnerRegistered) agentJobProvider.workSleepPrevention.taskRunnerEnded(activityJobId, index);
             // Nothing this runner started is still running; drop its live clock and in-flight tools.
             RunActivity.settle(`${ activityJobId }#${ index }`);
           }

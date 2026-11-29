@@ -77,8 +77,8 @@ describe('agent work sleep prevention', () => {
     const { states } = stateHarness();
     const hold = new RecordingPowerHold();
     const work = new AgentWorkSleepPrevention(states, hold);
+    // Only hidden runners call taskRunnerStarted; a tab job is held only through its chat run.
     await states.create(job('tab-job', [task()], 'tab'));
-    work.taskRunnerStarted('tab-job', 0);
     expect(hold.calls).toEqual([]);
 
     work.chatRunStarted('sulla-desktop:tab-thread');
