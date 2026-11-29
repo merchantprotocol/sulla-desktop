@@ -21,7 +21,7 @@
 <template>
   <div
     class="chat-root"
-    :class="{ 'history-open': historyOpen }"
+    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen }"
   >
     <Canvas />
 
@@ -84,6 +84,17 @@
           </template>
         </ChatArtifactPane>
       </main>
+
+      <!--
+        This chat's Files drawer (left rail → File Explorer): every unique file
+        mentioned in the chat. It docks to the right edge at 300px; .main (and the
+        artifact pane inside it) shrinks to make room, so neither is covered.
+      -->
+      <ChatFilesDrawer
+        :open="chatFilesOpen"
+        @close="chatFiles.close()"
+        @open-files="openFiles"
+      />
     </div>
     <QuickSwitcher
       v-if="switcherOpen"
@@ -107,6 +118,7 @@
 import { computed, inject, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
 
 import ChatArtifactPane   from './components/artifact/pane/ChatArtifactPane.vue';
+import ChatFilesDrawer    from './components/files/ChatFilesDrawer.vue';
 import Canvas             from './components/chrome/Canvas.vue';
 import ChatHeader         from './components/chrome/ChatHeader.vue';
 import DropOverlay        from './components/chrome/DropOverlay.vue';
@@ -155,6 +167,7 @@ import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
 
 import type { ReportingLevel } from './models/ReportingLevel';
 import { TraceDisclosureController } from './components/transcript/traceDisclosure';
+import { ChatFilesDrawerState, TOGGLE_CHAT_FILES_EVENT } from './services/ChatFilesDrawerState';
 import type { Thread }   from './models/Thread';
 import { asThreadId, type ThreadId } from './types/chat';
 
@@ -859,11 +872,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('sulla:toggle-chat-history', onToggleChatHistory);
 });
 
-// The left rail's File Explorer button: the chat's files drawer is gone, so it opens
-// the Files tab (its own app destination). Only the visible chat answers.
+// The left rail's File Explorer button toggles this chat's Files drawer. Only the
+// visible chat answers, and it tells the rail its state so the button shows pressed.
+const chatFiles = new ChatFilesDrawerState(window, () => props.isActive !== false);
+const chatFilesOpen = chatFiles.open;
 function onToggleChatFiles():void {
-  if (props.isActive === false) return;
-  openFiles();
+  chatFiles.toggleFromRail();
 }
 
 function openFiles():void {
@@ -899,6 +913,9 @@ watch(
   },
   { immediate: true },
 );
+watch(() => props.isActive, (active) => {
+  if (active) chatFiles.announce();
+});
 
 // A tab opened by /resume carries a one-time handoff: start on the shelved
 // note with the same persona, then mark the note resumed.
@@ -925,12 +942,12 @@ onMounted(() => {
   startShelfResume();
   window.addEventListener('chat:new-chat',          onNewChatEvent);
   window.addEventListener('chat:fork',              onForkEvent);
-  window.addEventListener('sulla:toggle-chat-files', onToggleChatFiles);
+  window.addEventListener(TOGGLE_CHAT_FILES_EVENT, onToggleChatFiles);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('chat:new-chat',          onNewChatEvent);
   window.removeEventListener('chat:fork',              onForkEvent);
-  window.removeEventListener('sulla:toggle-chat-files', onToggleChatFiles);
+  window.removeEventListener(TOGGLE_CHAT_FILES_EVENT, onToggleChatFiles);
 });
 </script>
 
@@ -1016,6 +1033,13 @@ onBeforeUnmount(() => {
 }
 
 .chat-root.history-open   .main { left: 260px; }
+/* The Files drawer takes the right 300px; the chat and its artifact pane share what is left. */
+.chat-root.chat-files-open .main { right: 300px; }
+
+@media (max-width: 1000px) {
+  .shell :deep(.chat-files-drawer) { display: none; }
+  .chat-root.chat-files-open .main { right: 0; }
+}
 
 /* The history rail floats over the left edge at a fixed width. */
 .shell :deep(.history) {
