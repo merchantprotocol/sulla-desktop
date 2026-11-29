@@ -136,16 +136,16 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
   transition-delay: 0s, 0s;
 }
 
-/* Older reply controls keep their tab order without leaving an empty row.
-   Hover or keyboard focus restores their own action row. */
+/* Older reply controls live in the turn's net-zero bottom inset. Keeping the
+   row absolutely positioned lets hover and keyboard focus reveal it without
+   changing the transcript's measured height. */
 .tact-sulla {
   flex-wrap: wrap; justify-content: flex-start; margin: 6px 0 0 -8px;
   visibility: inherit; transition-property: opacity;
 }
-.tact-sulla:not(.tact-latest) { min-height: 0; height: 0; margin-top: -10px; overflow: visible; }
-:global(.chat-turn:hover > .tact-sulla:not(.tact-latest)),
-:global(.chat-turn:focus-within > .tact-sulla:not(.tact-latest)) {
-  min-height: 30px; height: auto; margin-top: 6px;
+.tact-sulla:not(.tact-latest) {
+  position: absolute; inset-inline-start: -8px; bottom: 0; z-index: 2;
+  max-width: 100%; min-height: 30px; height: 30px; margin: 0; overflow: visible;
 }
 .tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
 :global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }

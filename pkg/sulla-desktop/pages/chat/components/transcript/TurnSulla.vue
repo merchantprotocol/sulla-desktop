@@ -190,7 +190,8 @@ function onNewChat(): void {
 
 <style scoped>
 /* Keep the contextual reply inside the transcript, including beside a narrow dock. */
-.chat-turn.sulla { position: relative; }
+/* Older reply actions overlay this 30px inset; the negative margin keeps following turns in place. */
+.chat-turn.sulla { position: relative; padding-bottom: 30px; margin-bottom: -30px; }
 .chat-turn.sulla .chat-body { padding-inline-end: 36px; }
 .block-reply {
   position: absolute; right: 0; z-index: 3;

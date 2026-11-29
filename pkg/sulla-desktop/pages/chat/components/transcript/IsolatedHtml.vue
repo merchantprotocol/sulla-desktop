@@ -39,10 +39,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
+import { ShortCellMarker } from './ShortCellMarker';
 
 const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
+const shortCellMarker = new ShortCellMarker();
 let shadow: ShadowRoot | null = null;
 // Last markup written to the shadow root. Rewriting innerHTML tears down
 // every node, which wipes interactive state (checked tabs, open details,
@@ -58,9 +60,9 @@ let lastMarkup = '';
 const BASE_STYLES = `
   :host {
     display: block;
-    font-family: inherit;
-    font-size: inherit;
-    line-height: inherit;
+    font-family: var(--font-body);
+    font-size: var(--fs-body, 14px);
+    line-height: 1.55;
     --bg: var(--bg-page);
     --surface-1: var(--bg-surface);
     --surface-2: var(--bg-surface-alt);
@@ -84,10 +86,9 @@ const BASE_STYLES = `
   ul { list-style-type: disc; padding-inline-start: 1.5em; }
   li { display: list-item; }
   table { max-width: 100%; border-collapse: collapse; table-layout: auto; }
-  :is(th, td) { min-width: 0; vertical-align: top; overflow-wrap: anywhere; }
-  tr > :first-child { min-width: 9ch; }
-  tr > :last-child { min-width: 6ch; }
-  :is(th[align="right"], td[align="right"]) { min-width: 5ch; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+  :is(th, td) { min-width: 0; vertical-align: top; word-break: normal; overflow-wrap: break-word; }
+  .short-value-cell { white-space: nowrap; }
+  :is(th[align="right"], td[align="right"]) { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
 `;
 
 // Collected once per session — adopting the main document's sheets
@@ -156,6 +157,7 @@ function render(html: string): void {
   if (markup === lastMarkup) return;
   lastMarkup = markup;
   shadow.innerHTML = markup;
+  shortCellMarker.mark(shadow);
 }
 
 onMounted(() => {
