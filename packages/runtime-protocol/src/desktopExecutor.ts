@@ -13,8 +13,15 @@ export interface ToolResult {
   error?:  { code: string; message: string; details?: unknown };
 }
 
+export interface DesktopExecuteOptions {
+  deadlineMs:      number;
+  operationTypes?: readonly string[];
+  /** The caller stopped or disconnected: end the call (and any approval wait) now. */
+  signal?:         AbortSignal;
+}
+
 export interface DesktopExecutor {
-  execute(ctx: ToolExecutionContext, category: string, tool: string, args: unknown, opts: { deadlineMs: number; operationTypes?: readonly string[] }): Promise<ToolResult>;
+  execute(ctx: ToolExecutionContext, category: string, tool: string, args: unknown, opts: DesktopExecuteOptions): Promise<ToolResult>;
 }
 
 export function toolRequestRejectionStatus(code: string | undefined): 400 | 409 | undefined {
@@ -38,7 +45,7 @@ export class HttpDesktopExecutor implements DesktopExecutor {
     this.humanWaitIdleLimitMs = options.humanWaitIdleLimitMs ?? HUMAN_WAIT_IDLE_LIMIT_MS;
   }
 
-  async execute(ctx: ToolExecutionContext, category: string, tool: string, args: unknown, opts: { deadlineMs: number; operationTypes?: readonly string[] }): Promise<ToolResult> {
+  async execute(ctx: ToolExecutionContext, category: string, tool: string, args: unknown, opts: DesktopExecuteOptions): Promise<ToolResult> {
     // The Desktop owns the tool's own deadline and pauses it while a human decides;
     // once it reports that wait, this side only gives up when its heartbeat stops.
     const deadline = new HumanWaitAwareRequestDeadline(opts.deadlineMs, this.humanWaitIdleLimitMs);
@@ -52,7 +59,8 @@ export class HttpDesktopExecutor implements DesktopExecutor {
           'X-Sulla-Request-Id': ctx.request_id,
         },
         body:   JSON.stringify({ ctx, args, deadlineMs: opts.deadlineMs }),
-        signal: deadline.signal,
+        // Closing this request is how the Desktop learns its caller went away (it ends the approval wait).
+        signal: opts.signal ? AbortSignal.any([deadline.signal, opts.signal]) : deadline.signal,
       });
       deadline.headers(response.headers);
       const text = await deadline.readBody(response);
@@ -65,6 +73,9 @@ export class HttpDesktopExecutor implements DesktopExecutor {
       if (!response.ok && body?.success !== false) return { success: false, error: { code: 'desktop_unavailable', message: `Desktop executor returned HTTP ${ response.status }` } };
       return body as ToolResult;
     } catch (error) {
+      if (opts.signal?.aborted && !deadline.signal.aborted) {
+        return { success: false, error: { code: 'caller_gone', message: 'The caller went away before the Desktop tool call finished' } };
+      }
       const timeoutHit = deadline.signal.aborted;
       const silentDuringHumanWait = timeoutHit && deadline.humanWaitReported;
       return {

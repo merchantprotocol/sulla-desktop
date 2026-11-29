@@ -40,8 +40,7 @@ import { ApiChatRunFactory, OwnerIdentityUnavailableError } from './ApiChatRunFa
 import { getCurrentUserId } from './sullaCloudAuth';
 import { getBackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
 import { RemovedObservationCommand } from './RemovedObservationCommand';
-import { HumanWaitAwareDeadline } from '@pkg/agent/services/HumanWaitAwareDeadline';
-import { DesktopExecutorResponse } from './DesktopExecutorResponse';
+import { DesktopExecutorRoute } from './DesktopExecutorRoute';
 
 const CHAT_COMPLETIONS_PORT = parseInt('3000', 10);
 /** Tried in order when another Mac app already listens on the chat API port. */
@@ -154,6 +153,7 @@ export class ChatCompletionsServer {
     },
   );
   private readonly toolDeadlinePolicy = new ToolDeadlinePolicy();
+  private readonly desktopExecutorRoute = new DesktopExecutorRoute();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   /** Grace for in-flight responses before open sockets are cut on stop. */
   static readonly CONNECTION_DRAIN_MS = 1_000;
@@ -512,9 +512,9 @@ export class ChatCompletionsServer {
       const startedAt = Date.now();
       let toolName = `${ category }/${ requested }`;
       let operationTypes: readonly string[] = [];
-      let deadline: HumanWaitAwareDeadline | undefined;
       // Tells the caller when the call starts waiting on a human, so its transport deadline does not cut the wait off.
-      const reply = new DesktopExecutorResponse(res);
+      const call = this.desktopExecutorRoute.open(res);
+      const reply = call.reply;
       try {
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
         const worker = await toolRegistry.createToolForCategory(category, requested);
@@ -533,16 +533,7 @@ export class ChatCompletionsServer {
         }
         // The deadline covers the tool's own work. A human approval wait pauses it and
         // ends only on the decision, its expiry, or the caller going away.
-        deadline = new HumanWaitAwareDeadline(deadlineMs, Date.now, undefined, reply);
-        const callerGone = new AbortController();
-        res.once('close', () => { if (!res.writableEnded) callerGone.abort() });
-        worker.approvalSignal = AbortSignal.any([callerGone.signal, deadline.signal]);
-        worker.humanWaitScope = deadline;
-        const deadlineSignal = deadline.signal;
-        const result = await Promise.race([
-          worker.call(args),
-          new Promise<never>((_resolve, reject) => deadlineSignal.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
-        ]);
+        const result = await call.run(worker, args, deadlineMs);
         if (sendToolRejection(reply, result)) return;
         return reply.send(200, { success: true, result });
       } catch (error) {
@@ -561,8 +552,7 @@ export class ChatCompletionsServer {
           },
         });
       } finally {
-        reply.stop();
-        deadline?.dispose();
+        call.dispose();
       }
     });
 

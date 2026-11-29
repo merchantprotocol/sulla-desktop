@@ -6,11 +6,15 @@
  * C7 for relayed tool calls: a write that needs the human's approval waits in
  * decisions.request(..., signal). The desktop executor's transport deadline
  * used to be that signal, so the human's approval was aborted after 120 s.
- * These specs wire a real BaseTool exactly as /internal/desktop-executor does
- * (HumanWaitAwareDeadline + caller-gone signal) and check that only the tool's
- * own work is charged to the deadline.
+ * These specs drive a real BaseTool through the real DesktopExecutorRoute that
+ * /internal/desktop-executor uses (human-wait-aware deadline + caller-gone
+ * signal) and check that only the tool's own work is charged to the deadline.
  */
+import { EventEmitter } from 'node:events';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { DesktopExecutorRoute, type DesktopExecutorCall } from '../../../../main/DesktopExecutorRoute';
 
 import { HumanWaitAwareDeadline } from '../../../services/HumanWaitAwareDeadline';
 import { BaseTool, type ToolResponse } from '../../../tools/base';
@@ -47,14 +51,26 @@ class RelayedWriteTool extends BaseTool {
   }
 }
 
-/** The executor wiring from chatCompletionsServer's /internal/desktop-executor route. */
-class DesktopExecutorCall {
-  readonly deadline = new HumanWaitAwareDeadline(WRITER_DEADLINE_MS);
-  readonly callerGone = new AbortController();
-  constructor(readonly tool: RelayedWriteTool) {
-    tool.approvalSignal = AbortSignal.any([this.callerGone.signal, this.deadline.signal]);
-    tool.humanWaitScope = this.deadline;
-  }
+/** An HTTP response that records what the route writes; close() is the caller going away. */
+class RecordedResponse extends EventEmitter {
+  headersSent = false;
+  writableEnded = false;
+  status?: number;
+  readonly headers: Record<string, string> = {};
+  readonly chunks: string[] = [];
+  writeHead(status: number, headers: Record<string, string>): this { this.status = status; Object.assign(this.headers, headers); this.headersSent = true; return this }
+  write(chunk: string): boolean { this.chunks.push(chunk); return true }
+  end(chunk?: string): this { if (chunk) this.chunks.push(chunk); this.writableEnded = true; this.emit('close'); return this }
+  close(): void { this.emit('close') }
+}
+
+/** One /internal/desktop-executor request through the real DesktopExecutorRoute. */
+class DesktopExecutorRequest {
+  readonly response = new RecordedResponse();
+  readonly call: DesktopExecutorCall = new DesktopExecutorRoute().open(this.response);
+  constructor(readonly tool: RelayedWriteTool) {}
+  run(): Promise<unknown> { return this.call.run(this.tool, {}, WRITER_DEADLINE_MS) }
+  get deadlineAborted(): boolean { return this.call.deadlineSignal?.aborted === true }
 }
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0) });
@@ -64,38 +80,43 @@ describe('relayed approval wait is not bound by the transport deadline', () => {
   it('runs a relayed write the human approves after ten minutes, well past the 120 s deadline', async() => {
     // risk: orchestration liveness — a worker's write is aborted and reported retryable while the human is deciding
     toolDecisionPort.register(new HumanDecisionPort(10 * MINUTE));
-    const call = new DesktopExecutorCall(new RelayedWriteTool());
-    const outcome = call.tool.call({});
+    const request = new DesktopExecutorRequest(new RelayedWriteTool());
+    const outcome = request.run();
     await vi.advanceTimersByTimeAsync(10 * MINUTE + 1_000);
     await expect(outcome).resolves.toMatchObject({ success: true, result: 'Write completed.\nApproved by your human.' });
-    expect(call.deadline.signal.aborted).toBe(false);
-    expect(call.tool.executions).toEqual([10 * MINUTE]);
-    call.deadline.dispose();
+    expect(request.deadlineAborted).toBe(false);
+    expect(request.tool.executions).toEqual([10 * MINUTE]);
+    // The caller was told the call waits on a human, so its own deadline stands down.
+    expect(request.response.headers['x-sulla-human-wait']).toBe('1');
+    request.call.dispose();
   });
 
   it('still charges the tool\'s own execution after approval to the deadline', async() => {
     // risk: removing the approval bound must not let a hung write run past its deadline
     toolDecisionPort.register(new HumanDecisionPort(10 * MINUTE));
-    const call = new DesktopExecutorCall(new RelayedWriteTool(10 * MINUTE));
-    void call.tool.call({});
+    const request = new DesktopExecutorRequest(new RelayedWriteTool(10 * MINUTE));
+    const outcome = request.run().catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(10 * MINUTE + WRITER_DEADLINE_MS - 1_000);
-    expect(call.deadline.signal.aborted).toBe(false);
+    expect(request.deadlineAborted).toBe(false);
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(call.deadline.signal.aborted).toBe(true);
-    call.deadline.dispose();
+    expect(request.deadlineAborted).toBe(true);
+    await expect(outcome).resolves.toMatchObject({ message: 'Desktop executor deadline exceeded' });
+    request.call.dispose();
   });
 
   it('ends the approval wait when the caller goes away, without executing', async() => {
     // risk: a write runs after its worker stopped listening, so the side effect is never reported
     toolDecisionPort.register(new HumanDecisionPort(60 * MINUTE));
-    const call = new DesktopExecutorCall(new RelayedWriteTool());
-    const outcome = call.tool.call({});
+    const request = new DesktopExecutorRequest(new RelayedWriteTool());
+    const outcome = request.run();
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
-    call.callerGone.abort();
+    request.response.close();
     await vi.advanceTimersByTimeAsync(0);
     await expect(outcome).resolves.toMatchObject({ success: false });
-    expect(call.tool.executions).toEqual([]);
-    call.deadline.dispose();
+    expect(request.call.callerSignal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(request.tool.executions).toEqual([]);
+    request.call.dispose();
   });
 
   it('keeps the work used before the wait on the budget', async() => {

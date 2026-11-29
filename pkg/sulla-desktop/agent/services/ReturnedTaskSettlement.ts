@@ -8,7 +8,8 @@ export interface ReturnedTaskSettlementPorts {
   getJob(jobId: string): Promise<AgentJob | undefined>;
   liveJobs(): Promise<AgentJob[]>;
   resultFor(task: AgentJobTask, label: string, threadId: string): AgentJobResult;
-  recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobResult): Promise<void>;
+  /** Compare-and-set: records the completion only if none is recorded yet; true when this call recorded it. */
+  recordTaskCompletionOnce(jobId: string, taskIndex: number, result: AgentJobResult): Promise<boolean>;
   deliver(job: AgentJob, results: AgentJobResult[], taskIndex: number, failureReason?: string): Promise<boolean>;
   completeJob(jobId: string, results: AgentJobResult[]): Promise<void>;
   /** True while a spawn_agent runner in this process still owns the thread and will settle it itself. */
@@ -25,6 +26,9 @@ const OPEN_TASK_STATUSES: readonly AgentJobTask['status'][] = ['queued', 'runnin
  * sit on a task that is re-parked forever and never reaches the parent.
  */
 export class ReturnedTaskSettlement {
+  /** One settle per jobId#taskIndex at a time: the reconciler, a wake turn's end and the startup sweep can race. */
+  private readonly inFlight = new Map<string, Promise<boolean>>();
+
   constructor(private readonly ports: ReturnedTaskSettlementPorts) {}
 
   /** True when the task returned but no completion was ever recorded for it. */
@@ -32,8 +36,18 @@ export class ReturnedTaskSettlement {
     return Boolean(task?.returnedAt) && !task?.completion && (task?.status === 'running' || task?.status === 'parked');
   }
 
-  /** Settle one task if it returned and nobody else will; returns true when it settled. */
-  async settle(jobId: string, taskIndex: number): Promise<boolean> {
+  /** Settle one task if it returned and nobody else will; returns true when this call settled it. */
+  settle(jobId: string, taskIndex: number): Promise<boolean> {
+    const key = `${ jobId }#${ taskIndex }`;
+    const running = this.inFlight.get(key);
+    // A concurrent caller joins the settle in progress but never reports a second settlement.
+    if (running) return running.then(() => false, () => false);
+    const settling = this.settleOnce(jobId, taskIndex).finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, settling);
+    return settling;
+  }
+
+  private async settleOnce(jobId: string, taskIndex: number): Promise<boolean> {
     const job = await this.ports.getJob(jobId);
     const task = job?.tasks[taskIndex];
     if (!job || !task || job.visibility === 'tab' || !ReturnedTaskSettlement.isUnsettledReturn(task)) return false;
@@ -41,7 +55,8 @@ export class ReturnedTaskSettlement {
 
     const threadId = task.threadId ?? '';
     const result = this.ports.resultFor(task, task.label || task.agentId || `task-${ taskIndex }`, threadId);
-    await this.ports.recordTaskCompletion(jobId, taskIndex, result);
+    // Another settler (another process, or a runner that came back) recorded it first: it delivers, not us.
+    if (!await this.ports.recordTaskCompletionOnce(jobId, taskIndex, result)) return false;
     const settled = await this.ports.getJob(jobId);
     if (!settled) return true;
     await this.ports.deliver(settled, [result], taskIndex, result.status === 'error' ? result.output : undefined);

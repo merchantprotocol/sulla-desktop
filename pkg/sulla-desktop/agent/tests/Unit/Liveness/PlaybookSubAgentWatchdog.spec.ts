@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
 import { PlaybookController } from '../../../controllers/PlaybookController';
 import { LONG_TOOL_CEILING_MS } from '../../../services/RunLivenessClock';
+import { HUMAN_WAIT_HOLD_LIMIT_MS, SubAgentToolHold } from '../../../services/SubAgentToolHold';
 import { TurnToolActivity } from '../../../services/TurnToolActivity';
 
 const MINUTE = 60_000;
@@ -88,5 +89,33 @@ describe('PlaybookController sub-agent watchdog liveness floor', () => {
     await vi.advanceTimersByTimeAsync(0);
     const { error } = await agent.outcome;
     expect(error?.message).toBe('"idle worker" ignored 3 activity bumps — truly stalled');
+  });
+
+  it('bounds a tool whose name only looks like a human wait: held up to the injected limit, then hung', () => {
+    // risk: orchestration liveness — a hung tool named like an approval would hold a Playbook sub-agent forever
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const metadata = {};
+    new TurnToolActivity(metadata).started('approval-1', 'request_approval');
+    const hold = new SubAgentToolHold(metadata, 0, LONG_TOOL_CEILING_MS, 10 * MINUTE);
+    expect(hold.tick(10 * MINUTE - 1)).toBe(true);
+    expect(hold.tick(10 * MINUTE)).toBe(false);
+    expect(hold.hungDescription(10 * MINUTE)).toBe('tool still running for 10m: request_approval');
+  });
+
+  it('keeps a sub-agent waiting on an approval alive until the decision can have expired, then fails it as hung', async() => {
+    // risk: orchestration liveness — an approval wait must not kill the sub-agent early, and must not hold it forever
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const agent = new ScriptedSubAgent(new PlaybookController({} as any), 'approver', self => self.tool().started('approval-1', 'request_approval'));
+    let settled = false;
+    void agent.outcome.then(() => { settled = true });
+    await vi.advanceTimersByTimeAsync(HUMAN_WAIT_HOLD_LIMIT_MS - MINUTE);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(20 * MINUTE);
+    agent.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    const { error } = await agent.outcome;
+    expect(error?.message).toMatch(/^"approver" tool still running for \d+m: request_approval, with no other activity$/);
   });
 });

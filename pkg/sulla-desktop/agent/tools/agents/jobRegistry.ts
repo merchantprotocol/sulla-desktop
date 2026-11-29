@@ -207,6 +207,7 @@ export const parkJobTask = (...args: Parameters<typeof agentJobProvider.service.
 export const resumeParkedJob = (...args: Parameters<typeof agentJobProvider.service.resumeParkedJob>) => agentJobProvider.service.resumeParkedJob(...args);
 export const completeJob = (...args: Parameters<typeof agentJobProvider.service.completeJob>) => agentJobProvider.service.completeJob(...args);
 export const recordTaskCompletion = (...args: Parameters<typeof agentJobProvider.service.recordTaskCompletion>) => agentJobProvider.service.recordTaskCompletion(...args);
+export const recordTaskCompletionOnce = (...args: Parameters<typeof agentJobProvider.service.recordTaskCompletionOnce>) => agentJobProvider.service.recordTaskCompletionOnce(...args);
 export const markTaskCompletionDelivered = (...args: Parameters<typeof agentJobProvider.service.markTaskCompletionDelivered>) => agentJobProvider.service.markTaskCompletionDelivered(...args);
 export const markCompletionDelivered = (...args: Parameters<typeof agentJobProvider.service.markCompletionDelivered>) => agentJobProvider.service.markCompletionDelivered(...args);
 export const getPendingCompletions = (...args: Parameters<typeof agentJobProvider.service.getPendingCompletions>) => agentJobProvider.service.getPendingCompletions(...args);

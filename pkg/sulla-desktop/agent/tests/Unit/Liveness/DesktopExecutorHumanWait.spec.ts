@@ -6,9 +6,9 @@
  * C7, direct executor hop: sulla-tools' HttpDesktopExecutor used to abort its
  * HTTP request at deadlineMs, so even with the Desktop pausing the tool's
  * deadline during a human approval, the caller cut the approval off. These
- * specs run the real HttpDesktopExecutor against a real local HTTP server wired
- * like /internal/desktop-executor (DesktopExecutorResponse + HumanWaitAwareDeadline
- * + a real BaseTool that needs approval). Timings are scaled down; the protocol
+ * specs run the real HttpDesktopExecutor against a real local HTTP server that
+ * serves the real DesktopExecutorRoute (what chatCompletionsServer's
+ * /internal/desktop-executor uses) with a real BaseTool that needs approval. Timings are scaled down; the protocol
  * is the same. Agent specs replace global fetch with a network guard, so the
  * executor gets a loopback-only fetch built on node:http with a streamed body.
  */
@@ -16,12 +16,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HttpDesktopExecutor } from '../../../../../../packages/runtime-protocol/src/desktopExecutor';
 import { HUMAN_WAIT_HEADER } from '../../../../../../packages/runtime-protocol/src/humanWaitHeartbeat';
-import { DesktopExecutorResponse } from '../../../../main/DesktopExecutorResponse';
-import { HumanWaitAwareDeadline } from '../../../services/HumanWaitAwareDeadline';
+import { DesktopExecutorRoute } from '../../../../main/DesktopExecutorRoute';
 import { BaseTool, type ToolResponse } from '../../../tools/base';
 import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionHandle, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
 
@@ -30,9 +29,11 @@ const HEARTBEAT_MS = 30;
 const IDLE_LIMIT_MS = 250;
 
 class DelayedHumanDecisionPort implements ToolDecisionPort {
+  readonly signals: Array<AbortSignal | undefined> = [];
   constructor(private readonly answerAfterMs: number) {}
   async requiresApproval(): Promise<boolean> { return true }
   async request(_input: unknown, _timeoutMs?: number, signal?: AbortSignal): Promise<ToolDecisionHandle> {
+    this.signals.push(signal);
     const result = new Promise<any>(resolve => {
       const timer = setTimeout(() => resolve({ status: 'approved', answers: [], answeredBy: { kind: 'human' } }), this.answerAfterMs);
       signal?.addEventListener('abort', () => { clearTimeout(timer); resolve({ status: 'expired', answers: [] }) }, { once: true });
@@ -96,24 +97,18 @@ class LoopbackFetch {
   }
 }
 
-/** The /internal/desktop-executor wiring from chatCompletionsServer. */
+/** chatCompletionsServer's /internal/desktop-executor handler body around the real DesktopExecutorRoute. */
 function desktopExecutorRoute(tool: ApprovedWriteTool): Handler {
+  const route = new DesktopExecutorRoute(HEARTBEAT_MS);
   return async(_req, res) => {
-    const reply = new DesktopExecutorResponse(res, undefined, HEARTBEAT_MS);
-    const deadline = new HumanWaitAwareDeadline(DEADLINE_MS, Date.now, undefined, reply);
-    tool.approvalSignal = deadline.signal;
-    tool.humanWaitScope = deadline;
+    const call = route.open(res);
     try {
-      const result = await Promise.race([
-        tool.call({}),
-        new Promise<never>((_resolve, reject) => deadline.signal.addEventListener('abort', () => reject(new Error('Desktop executor deadline exceeded')), { once: true })),
-      ]);
-      reply.send(200, { success: true, result });
+      const result = await call.run(tool, {}, DEADLINE_MS);
+      call.reply.send(200, { success: true, result });
     } catch (error) {
-      reply.send(504, { success: false, error: { code: 'deadline_exceeded', message: (error as Error).message } });
+      call.reply.send(504, { success: false, error: { code: 'deadline_exceeded', message: (error as Error).message } });
     } finally {
-      reply.stop();
-      deadline.dispose();
+      call.dispose();
     }
   };
 }
@@ -181,5 +176,24 @@ describe('direct Desktop executor hop does not cap a human approval wait', () =>
 
     expect(result).toMatchObject({ success: false, error: { code: 'deadline_exceeded' } });
     expect(result.error?.message).toMatch(/stopped responding while the call waited on a human/);
+  });
+
+  it('ends the approval wait without executing when the worker\'s caller stops mid-wait', async() => {
+    // risk: irreversible side effect — a stopped worker's write still runs if the human approves it later
+    const port = new DelayedHumanDecisionPort(DEADLINE_MS * 6);
+    toolDecisionPort.register(port);
+    const tool = new ApprovedWriteTool(5);
+    const endpoint = await desktop.start(desktopExecutorRoute(tool));
+    const executor = new HttpDesktopExecutor(endpoint, 'token', { humanWaitIdleLimitMs: IDLE_LIMIT_MS, fetchImpl: loopback.fetch });
+    const caller = new AbortController();
+    setTimeout(() => caller.abort(), DEADLINE_MS * 2);
+
+    const result = await executor.execute(ctx, 'test', 'approved_write', {}, { deadlineMs: DEADLINE_MS, operationTypes: ['execute'], signal: caller.signal });
+
+    expect(result).toMatchObject({ success: false, error: { code: 'caller_gone' } });
+    await vi.waitFor(() => expect(port.signals[0]?.aborted).toBe(true));
+    // Past the time the human would have approved: the write never ran.
+    await new Promise(resolve => setTimeout(resolve, DEADLINE_MS * 5));
+    expect(tool.executions).toBe(0);
   });
 });

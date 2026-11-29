@@ -29,7 +29,7 @@ import { CliStallRecoveryPolicy } from '../../../languagemodels/CliStallRecovery
 import { RunActivityTracker } from '../../../services/RunActivity';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock } from '../../../services/RunLivenessClock';
 import { RunToolTracker } from '../../../services/RunToolTracker';
-import { ReturnedTaskSettlement } from '../../../services/ReturnedTaskSettlement';
+import { ReturnedTaskSettlement, type ReturnedTaskSettlementPorts } from '../../../services/ReturnedTaskSettlement';
 import { TurnToolActivity } from '../../../services/TurnToolActivity';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
 
@@ -89,6 +89,33 @@ const job = (jobId: string, tasks: AgentJobTask[]): AgentJob => ({
 });
 /** Stricter than production (2 h): only live activity can keep a task off the lost list. */
 const STRICT_SWEEP = { quietAfterMs: 5 * MINUTE, lostAfterMs: 30 * MINUTE };
+
+/**
+ * One returned job with an atomic compare-and-set completion, like
+ * AgentJobService.recordTaskCompletionOnce inside the per-job mutation queue.
+ * Every read and write yields, so racing settlers really interleave.
+ */
+class ReturnedJobRows {
+  readonly delivered: AgentJobResult[][] = [];
+  readonly row = job('returned', [task({ returnedAt: 3 * MINUTE, threadId: 'worker-thread' })]);
+
+  ports(): ReturnedTaskSettlementPorts {
+    return {
+      getJob:                   async() => { await Promise.resolve(); return structuredClone(this.row) },
+      liveJobs:                 async() => [structuredClone(this.row)],
+      resultFor:                (_task, label, threadId) => ({ label, status: 'completed', output: 'returned output', threadId }),
+      recordTaskCompletionOnce: async(_jobId, taskIndex, result) => {
+        if (this.row.tasks[taskIndex].completion) return false;
+        this.row.tasks[taskIndex] = { ...this.row.tasks[taskIndex], status: 'completed', completion: result };
+        await Promise.resolve();
+        return true;
+      },
+      deliver:                  async(_job, results) => { await Promise.resolve(); this.delivered.push(results); return true },
+      completeJob:              async() => { this.row.status = 'completed' },
+      hasLiveRunner:            () => false,
+    };
+  }
+}
 
 describe('worker liveness guards after the dead-run watcher removal', () => {
   it('C1: does not end a fresh spawn with no check-in when the sweep is configured for one minute', async() => {
@@ -275,10 +302,12 @@ describe('worker liveness guards after the dead-run watcher removal', () => {
       getJob:               async jobId => fleet.store.job(jobId),
       liveJobs:             async() => fleet.store.allJobs(),
       resultFor:            (_task, label, threadId) => ({ label, status: 'completed', output: 'returned output', threadId }),
-      recordTaskCompletion: async(jobId, taskIndex, result) => {
+      recordTaskCompletionOnce: async(jobId, taskIndex, result) => {
         const current = (await fleet.store.job(jobId))!;
+        if (current.tasks[taskIndex].completion) return false;
         current.tasks[taskIndex] = { ...current.tasks[taskIndex], status: 'completed', completion: result, finishedAt: fleet.now };
         await fleet.store.replaceState({ ...current, status: 'completed' });
+        return true;
       },
       deliver:              async(_job, results) => { delivered.push(results); return true },
       completeJob:          async() => {},
@@ -291,5 +320,29 @@ describe('worker liveness guards after the dead-run watcher removal', () => {
     // Settled once: a later sweep finds nothing open.
     expect(await fleet.at(5 * MINUTE).sweep()).toBe(0);
     expect(delivered).toHaveLength(1);
+  });
+
+  it('delivers a returned task once when the reconciler, a wake turn\'s end and the startup sweep settle it at the same time', async() => {
+    // risk: lifecycle — the parent receives the same worker result twice and acts on it twice
+    const rows = new ReturnedJobRows();
+    const settlement = new ReturnedTaskSettlement(rows.ports());
+
+    const outcomes = await Promise.all([settlement.settle('returned', 0), settlement.settle('returned', 0), settlement.settleStranded()]);
+
+    expect(rows.delivered).toHaveLength(1);
+    expect(outcomes).toEqual([true, false, 0]);
+    expect(rows.row.status).toBe('completed');
+  });
+
+  it('does not deliver when another settler already recorded the completion (compare-and-set)', async() => {
+    // risk: lifecycle — two settlers that both saw the return unsettled each deliver it
+    const rows = new ReturnedJobRows();
+    const first = new ReturnedTaskSettlement(rows.ports());
+    const second = new ReturnedTaskSettlement(rows.ports());
+
+    const outcomes = await Promise.all([first.settle('returned', 0), second.settle('returned', 0)]);
+
+    expect(rows.delivered).toHaveLength(1);
+    expect(outcomes.filter(Boolean)).toHaveLength(1);
   });
 });
