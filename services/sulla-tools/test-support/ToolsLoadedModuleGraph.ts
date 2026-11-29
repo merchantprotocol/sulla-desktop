@@ -163,6 +163,7 @@ export class ToolsLoadedModuleGraph {
       plugins:       [this.plugin()],
     };
     const result = await esbuild.build(options);
+    if (!result.metafile) throw new Error('esbuild returned no metafile for the loaded-module graph');
     this.metafile = result.metafile;
     return result.metafile;
   }

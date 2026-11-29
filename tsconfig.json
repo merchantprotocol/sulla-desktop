@@ -25,6 +25,12 @@
       "@sulla/vault-crypto": [
         "packages/vault-crypto/src/index.ts"
       ],
+      "@sulla/vault-profiles": [
+        "packages/vault-profiles/src/index.d.ts"
+      ],
+      "@electric-sql/pglite/contrib/*": [
+        "node_modules/@electric-sql/pglite/dist/contrib/*.d.ts"
+      ],
       "@sulla/foundation/postgres": [
         "node_modules/@sulla/foundation/dist/drivers/postgres/index.d.ts"
       ],

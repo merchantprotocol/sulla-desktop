@@ -78,7 +78,6 @@ export class LocalFilesManager {
   private lastError?:     string;
   private syncTimer?:     NodeJS.Timeout;
   readonly mutations: FilesMutationCoordinator;
-  private readonly rootCollections = new Map<string, string>();
   private readonly rootMutations = new Map<string, FilesMutationCoordinator>();
   private readonly roots:FileRootConfig[];
   private readonly nativeSources:NativeSourceOperations;
@@ -141,8 +140,11 @@ export class LocalFilesManager {
     return this.serial(() => this.custody.originalRevealTarget(file));
   }
 
-  /** store: the process-wide chunk store, so reads of evicted chunks hydrate through the chunk cache. */
-  constructor(private readonly db:pg.Pool, private readonly config:Config, private readonly indexer?:IndexingQueue, mutations?:FilesMutationCoordinator, store?:Store, publicationLifecyclePolicy?:PublicationLifecyclePolicy, collectionPolicyRepository?:CollectionPolicyRepository) {
+  /**
+   * store: the process-wide chunk store, so reads of evicted chunks hydrate through the chunk cache.
+   * rootCollections: root id → home collection id, shared with every root collaborator; starts empty unless a caller binds roots up front.
+   */
+  constructor(private readonly db:pg.Pool, private readonly config:Config, private readonly indexer?:IndexingQueue, mutations?:FilesMutationCoordinator, store?:Store, publicationLifecyclePolicy?:PublicationLifecyclePolicy, collectionPolicyRepository?:CollectionPolicyRepository, private readonly rootCollections:Map<string, string> = new Map()) {
     this.store = store ?? new Store(config.chunkRoot);
     this.publicationLifecyclePolicy = publicationLifecyclePolicy ?? new PublicationLifecyclePolicy();
     this.collectionPolicyRepository = collectionPolicyRepository ?? new CollectionPolicyRepository(); this.paused = config.paused;

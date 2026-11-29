@@ -58,8 +58,8 @@ export class FilesRoutesFixture {
       await this.pool.query(`INSERT INTO collections(id,owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,retention_policy,published,legacy_source,explorer_path)
         VALUES($1,$2,'Files','knowledge','desktop-only','{}','{}','{}',$3,FALSE,$4)`, [id, this.userId, published, `spec-${ id }`]);
     }
-    const manager = new LocalFilesManager(this.pool, config);
-    manager.rootCollections.set('default', this.collectionId);
+    const rootCollections = new Map<string, string>([['default', this.collectionId]]);
+    const manager = new LocalFilesManager(this.pool, config, undefined, undefined, undefined, undefined, undefined, rootCollections);
     this.store = new Store(chunkRoot);
     this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store));
     await new Promise<void>(done => this.server!.listen(0, '127.0.0.1', done));

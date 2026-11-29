@@ -18,7 +18,7 @@ import { Store } from '../src/store.js';
 import { VaultPrincipalAdoption } from '../src/vaultPrincipal.js';
 import { databaseUrl, FilesRoutesFixture } from './FilesAppFixture.js';
 
-import type { PullRepository } from '../src/cloudSync/pull.js';
+import type { CloudPullStore } from '../src/cloudSync/CloudSyncRepositories.js';
 
 vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class {}, GetObjectCommand:class {}, HeadObjectCommand:class {}, DeleteObjectCommand:class {}, ListObjectsV2Command:class {} }));
 
@@ -27,7 +27,7 @@ const SENTINEL = 'desktop-user';
 
 describe.skipIf(!databaseUrl)('Cloud sync after Vault principal adoption (real service, real Postgres)', () => {
   const fixture = new FilesRoutesFixture(SENTINEL);
-  let pull:PullRepository;
+  let pull:CloudPullStore;
 
   beforeAll(async() => {
     await fixture.start();
@@ -35,7 +35,7 @@ describe.skipIf(!databaseUrl)('Cloud sync after Vault principal adoption (real s
     const broker = { execute: async() => { throw new Error('no Cloud in this spec') } };
     const service = new CloudSyncService(fixture.pool, fixture.config, fixture.config.keyring, new Store(fixture.config.chunkRoot), broker);
     // The puller's own store, as the service composed it (no network: the spec feeds it one remote folder).
-    pull = (service as unknown as { repositories:{ pull:PullRepository } }).repositories.pull;
+    pull = (service as unknown as { repositories:{ pull:CloudPullStore } }).repositories.pull;
     // Vault unlock: the real adoption re-owns the collections and moves config.userId.
     await new VaultPrincipalAdoption(fixture.pool).adopt(fixture.config, PRINCIPAL);
     expect(fixture.config.userId).toBe(PRINCIPAL);

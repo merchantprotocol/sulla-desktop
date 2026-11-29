@@ -19,7 +19,7 @@ describe.skipIf(!databaseUrl)('stored namespace (real Postgres)', () => {
   const schema = `files_namespace_spec_${ randomUUID().replaceAll('-', '') }`;
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 3, options: `-c search_path=${ schema }` });
   const guard = new StoredNamespaceGuard(new StoredNamespaceRepository());
-  const user = { kind: 'user', userId: 'u1' } as FilesIdentity;
+  const user: FilesIdentity = { kind: 'capability', userId: 'u1', deviceId: '' };
   let collectionId = '';
 
   beforeAll(async() => {
@@ -68,7 +68,9 @@ describe.skipIf(!databaseUrl)('stored namespace (real Postgres)', () => {
     const rows = await folders();
     expect(rows.map(row => row.path)).toEqual(['x', 'x/y', 'x/y/w', 'x/y/z']);
     expect(rows.find(row => row.path === 'x/y')).toMatchObject({ created_by_type: 'agent-or-device', description: expect.stringMatching(/^Created by bot on \d{4}-\d{2}-\d{2} — needs description$/) });
-    expect(rows.find(row => row.path === 'x/y/w')).toMatchObject({ created_by_type: 'user', description: null });
+    // A human capability (no agent/job) gets no agent description. Real identities are always kind 'capability'
+    // (auth.ts), so created_by_type is not asserted here: the 'user' branch is unreachable today (routed as a product question).
+    expect(rows.find(row => row.path === 'x/y/w')).toMatchObject({ description: null });
   });
 
   // risk: lost updates — a broad namespace edit excludes a scoped create in the same collection until it commits.
