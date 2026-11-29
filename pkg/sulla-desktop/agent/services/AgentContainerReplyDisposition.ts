@@ -18,6 +18,14 @@ export class AgentContainerReplyDisposition {
     this.emitDisposition(replyStreamId, 'interim');
   }
 
+  streamMetadata(replyStreamId: string, replyDisposition?: AgentContainerReplyDispositionValue) {
+    return {
+      replyStreamId,
+      replySegment: 0,
+      ...(replyDisposition ? { replyDisposition } : {}),
+    };
+  }
+
   finish(successful: boolean): void {
     const lastClosedReplyStreamId = this.lastClosedReplyStreamId;
     this.lastClosedReplyStreamId = undefined;

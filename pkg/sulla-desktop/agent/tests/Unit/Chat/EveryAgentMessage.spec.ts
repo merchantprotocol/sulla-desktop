@@ -507,11 +507,14 @@ it('does not promote another interim segment when a closure names a missing segm
 it('marks container closures interim and promotes only the last stream after successful exit', () => {
   const success = new TranscriptFixture();
   const successDisposition = new AgentContainerReplyDisposition((replyStreamId, replyDisposition) => {
-    success.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment: 0, replyDisposition });
+    success.emit({ content: '', role: 'assistant', kind: 'streaming_complete',
+      ...successDisposition.streamMetadata(replyStreamId, replyDisposition) });
   });
-  success.emit({ content: 'Container narration.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-1', replySegment: 0 });
+  success.emit({ content: 'Container narration.', role: 'assistant', kind: 'streaming',
+    ...successDisposition.streamMetadata('container-1') });
   successDisposition.closeStreamingSegment('container-1');
-  success.emit({ content: 'Container final answer.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-2', replySegment: 0 });
+  success.emit({ content: 'Container final answer.', role: 'assistant', kind: 'streaming',
+    ...successDisposition.streamMetadata('container-2') });
   successDisposition.closeStreamingSegment('container-2');
   successDisposition.finish(true);
 
@@ -524,9 +527,11 @@ it('marks container closures interim and promotes only the last stream after suc
 
   const stopped = new TranscriptFixture();
   const stoppedDisposition = new AgentContainerReplyDisposition((replyStreamId, replyDisposition) => {
-    stopped.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment: 0, replyDisposition });
+    stopped.emit({ content: '', role: 'assistant', kind: 'streaming_complete',
+      ...stoppedDisposition.streamMetadata(replyStreamId, replyDisposition) });
   });
-  stopped.emit({ content: 'Stopped container output.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-stopped', replySegment: 0 });
+  stopped.emit({ content: 'Stopped container output.', role: 'assistant', kind: 'streaming',
+    ...stoppedDisposition.streamMetadata('container-stopped') });
   stoppedDisposition.closeStreamingSegment('container-stopped');
   stoppedDisposition.finish(false);
   const stoppedReply = stopped.chat.messages.value.find((message): message is Extract<Message, { kind: 'sulla' }> =>

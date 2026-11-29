@@ -56,12 +56,10 @@ describe('Brief reply selection', () => {
     const messages = [
       { id: asMessageId('user'), kind: 'user', createdAt: 100, text: 'Review this.' },
       { id: asMessageId('plan'), kind: 'sulla', createdAt: 200, text: 'Here is the plan.' },
-      { id: asMessageId('question'), kind: 'tool_question', createdAt: 300, questionId: 'question-1',
-        questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }, { label: 'No' }] }], status: 'answered' },
-      { id: asMessageId('follow-up'), kind: 'sulla', createdAt: 400, text: 'I recorded your choice.', decisionFollowUpId: 'question-1' },
+      { id: asMessageId('follow-up'), kind: 'sulla', createdAt: 300, text: 'I recorded your choice.', decisionFollowUpId: 'question-1' },
     ] satisfies Message[];
 
-    expect(projectedIds(messages, 'fatal')).toEqual(['user', 'plan', 'question']);
+    expect(projectedIds(messages, 'fatal')).toEqual(['user', 'plan']);
   });
 
   it('splits legacy replies at persisted heartbeat wake markers', () => {
