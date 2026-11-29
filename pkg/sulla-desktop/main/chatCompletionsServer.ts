@@ -540,8 +540,10 @@ export class ChatCompletionsServer {
           // Clerk keeps one absolute budget from request arrival (capped by its session and
           // approval expiry) that a human wait does not extend; the caller going away still ends it.
           const executionDeadlineAt = startedAt + Math.min(requestedDeadlineMs, CLERK_DEADLINE_MS);
-          if (executionDeadlineAt <= Date.now()) throw new Error('Desktop executor deadline exceeded before Clerk dispatch');
-          deadlineMs = executionDeadlineAt - Date.now();
+          // One clock read: the checked remainder is the one handed to the timer (never <= 0).
+          const remainingMs = executionDeadlineAt - Date.now();
+          if (remainingMs <= 0) throw new Error('Desktop executor deadline exceeded before Clerk dispatch');
+          deadlineMs = remainingMs;
           worker.deadlineAt = executionDeadlineAt;
           const deadline = AbortSignal.timeout(deadlineMs);
           let verifiedState: Awaited<ReturnType<ClerkToolSessionResolver['bindForwarded']>>;
