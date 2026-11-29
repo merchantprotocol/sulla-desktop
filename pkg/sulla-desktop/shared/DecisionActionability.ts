@@ -58,7 +58,9 @@ export class DecisionActionability {
    * past its deadline without that mark may have lost its waiter, which the main process refuses.
    */
   acceptsLateAnswer(record: DecisionRecord, now = this.clock.now()): boolean {
-    if (record.kind !== 'question' || !this.isExpired(record, now) || record.attention !== 'active' || record.answers?.length) return false;
+    if (record.kind !== 'question' || !this.isExpired(record, now) || record.attention !== 'active') return false;
+    // An interrupted delivery reopens attention and keeps the saved answers as an editable draft; the main process accepts a resubmit.
+    if (record.answers?.length && record.answerDelivery !== 'interrupted') return false;
     if (record.supersededBy || ['answered', 'approved', 'denied'].includes(record.status) ||
       String(record.payload?.lateAnswerDelivered) === 'true') return false;
     return record.status === 'expired' || this.routedToAgent(record);
