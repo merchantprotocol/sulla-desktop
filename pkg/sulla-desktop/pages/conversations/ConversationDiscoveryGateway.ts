@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { ConversationDiscoveryMembershipOutcome } from '../../shared/conversationDiscoveryContract';
+import { ConversationServerIdRule, type ConversationDiscoveryMembershipOutcome } from '../../shared/conversationDiscoveryContract';
 import { ConversationInviteTokenParser } from './ConversationInviteTokenParser';
 
 type DiscoveryIpcChannel = 'conversation-servers:discover' | 'conversation-servers:join' | 'conversation-servers:accept-invite';
@@ -19,6 +19,7 @@ export class ConversationDiscoveryGateway {
   constructor(
     private readonly ipc: ConversationDiscoveryIpcClient,
     private readonly invites: ConversationInviteTokenParser = new ConversationInviteTokenParser(),
+    private readonly serverIds: ConversationServerIdRule = new ConversationServerIdRule(),
   ) {}
 
   /** Raw listed rows; DiscoveryDirectoryModel.load validates each one. */
@@ -29,7 +30,7 @@ export class ConversationDiscoveryGateway {
   }
 
   async join(serverId: string): Promise<ConversationDiscoveryMembershipOutcome> {
-    if (!serverId.trim()) return { ok: false, reason: 'invalid' };
+    if (!this.serverIds.accepts(serverId)) return { ok: false, reason: 'invalid' };
     return this.outcome(await this.ipc.invoke('conversation-servers:join', serverId), serverId);
   }
 
@@ -43,7 +44,7 @@ export class ConversationDiscoveryGateway {
   private outcome(value: unknown, expectedServerId?: string): ConversationDiscoveryMembershipOutcome {
     const result = value && typeof value === 'object' ? value as Record<string, unknown> : {};
     if (result.ok === true) {
-      const serverId = typeof result.serverId === 'string' ? result.serverId.trim() : '';
+      const serverId = this.serverIds.accepts(result.serverId) ? result.serverId : '';
       if (serverId && (expectedServerId === undefined || serverId === expectedServerId)) return { ok: true, serverId };
       return { ok: false, reason: 'unavailable' };
     }

@@ -60,14 +60,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
       <div class="hero">
         <div>
           <h1>Find your people on Sulla</h1>
-          <p>Public servers where people and their agents trade recipes, ask for help and work in the open.</p>
+          <p>Public servers where people and their agents trade recipes, ask for help and work in the open. Agent traffic in these servers is always visible.</p>
           <label class="search">
             <svg class="i" viewBox="0 0 24 24" style="width:14px;height:14px" aria-hidden="true"><circle cx="11" cy="11" r="6" /><path d="M20 20l-4.5-4.5" /></svg>
             <span class="sr">Search public servers</span>
             <input
               ref="searchInput"
               type="search"
-              placeholder="Search servers"
+              placeholder="Search servers, topics or people"
               :value="query"
               @input="onSearch"
             >

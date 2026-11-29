@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { cloudRequest } from './cloud/cloudFetch';
+import { ConversationServerIdRule } from '../shared/conversationDiscoveryContract';
 import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
 import type {
   A2aErrorCode,
@@ -75,6 +76,7 @@ export class A2aCloudError extends Error {
 export class ConversationServersCloudClient {
   /** Same shape Cloud enforces on POST /conversation-servers/invites/accept. */
   private static readonly INVITE_TOKEN = /^[0-9a-f-]{72}$/;
+  private static readonly SERVER_IDS = new ConversationServerIdRule();
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
@@ -114,7 +116,7 @@ export class ConversationServersCloudClient {
 
   /** Self-join a listed public server. Cloud answers 404 for anything the caller may not join. */
   async join(serverId: string): Promise<ConversationServerMembershipResult> {
-    if (!serverId.trim()) throw new ConversationServerMembershipError();
+    if (!ConversationServersCloudClient.SERVER_IDS.accepts(serverId)) throw new ConversationServerMembershipError(400);
     return this.membershipRequest(`/conversation-servers/${encodeURIComponent(serverId)}/join`, {}, serverId);
   }
 
@@ -134,7 +136,7 @@ export class ConversationServersCloudClient {
     }
     if (!response.ok) throw new ConversationServerMembershipError(response.status);
     const result = await this.readObject(response);
-    const serverId = typeof result.serverId === 'string' ? result.serverId.trim() : '';
+    const serverId = ConversationServersCloudClient.SERVER_IDS.accepts(result.serverId) ? result.serverId : '';
     if (result.joined !== true || !serverId || (expectedServerId !== undefined && serverId !== expectedServerId)) {
       throw new ConversationServerMembershipError(response.status);
     }

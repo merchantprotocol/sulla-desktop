@@ -7,7 +7,8 @@ import {
   ConversationServersCloudClient,
   type ConversationServerMembershipResult,
 } from './ConversationServersCloudClient';
-import type { ConversationDiscoveryMembershipOutcome } from '../shared/conversationDiscoveryContract';
+import { ConversationMembershipSingleFlight } from './ConversationMembershipSingleFlight';
+import { ConversationServerIdRule, type ConversationDiscoveryMembershipOutcome } from '../shared/conversationDiscoveryContract';
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 
 type DiscoveryServers = Pick<ConversationServersCloudClient, 'discover' | 'join' | 'acceptInvite'>;
@@ -23,16 +24,24 @@ export class ConversationDiscoveryIpcController implements IpcController {
         .then(({ conversationServersLiveEventBridge }) => conversationServersLiveEventBridge.notifyServersChanged())
         .catch(() => undefined);
     },
+    private readonly singleFlight = new ConversationMembershipSingleFlight<ConversationDiscoveryMembershipOutcome>(),
+    private readonly serverIds = new ConversationServerIdRule(),
   ) {}
 
   register(): void {
     this.ipc.handle('conversation-servers:discover', () => this.servers.discover());
-    this.ipc.handle('conversation-servers:join', (_event, serverId: unknown) => this.membership(
-      typeof serverId === 'string' && serverId.trim() ? () => this.servers.join(serverId) : null,
-    ));
-    this.ipc.handle('conversation-servers:accept-invite', (_event, token: unknown) => this.membership(
-      typeof token === 'string' ? () => this.servers.acceptInvite(token) : null,
-    ));
+    this.ipc.handle('conversation-servers:join', (_event, serverId: unknown) => {
+      if (!this.serverIds.accepts(serverId)) return this.membership(null);
+      const id: string = serverId;
+
+      return this.singleFlight.run(`join:${ id }`, () => this.membership(() => this.servers.join(id)));
+    });
+    this.ipc.handle('conversation-servers:accept-invite', (_event, token: unknown) => {
+      if (typeof token !== 'string') return this.membership(null);
+      const code: string = token;
+
+      return this.singleFlight.run(`invite:${ code }`, () => this.membership(() => this.servers.acceptInvite(code)));
+    });
   }
 
   private async membership(request: (() => Promise<ConversationServerMembershipResult>) | null): Promise<ConversationDiscoveryMembershipOutcome> {

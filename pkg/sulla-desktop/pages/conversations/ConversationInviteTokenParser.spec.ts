@@ -4,8 +4,8 @@
 
 import { describe, expect, it } from 'vitest';
 import { ConversationInviteTokenParser } from './ConversationInviteTokenParser';
+import { VALID_INVITE_TOKEN as TOKEN } from './ConversationDiscoverySpecFixtures';
 
-const TOKEN = `${'0123456789abcdef'.repeat(2)}-${'fedcba9876543210'.repeat(2)}-0123456`;
 
 describe('ConversationInviteTokenParser', () => {
   it('accepts a bare code and trusted https invite links', () => {
