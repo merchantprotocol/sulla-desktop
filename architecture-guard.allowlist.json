@@ -64,12 +64,6 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
-    "pkg/sulla-desktop/agent/builtinAgents/index.ts": {
-      "rules": {
-        "procedural-module": 7
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/builtinAgents/seedBuiltinAgents.ts": {
       "rules": {
         "raw-sql": 2,
@@ -234,8 +228,7 @@
     },
     "pkg/sulla-desktop/agent/files/containerClient.ts": {
       "rules": {
-        "mutable-state": 1,
-        "procedural-module": 2
+        "mutable-state": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -530,12 +523,6 @@
     "pkg/sulla-desktop/agent/languagemodels/claudeModelCatalog.ts": {
       "rules": {
         "procedural-module": 2
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/agent/languagemodels/codexAgentInstructions.ts": {
-      "rules": {
-        "procedural-module": 1
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -839,13 +826,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/services/ConversationTitleService.ts": {
-      "rules": {
-        "mutable-state": 1,
-        "procedural-module": 3
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/services/ExtensionService.ts": {
       "rules": {
         "long-file": 423,
@@ -869,7 +849,7 @@
     "pkg/sulla-desktop/agent/services/GraphRegistry.ts": {
       "rules": {
         "long-file": 2080,
-        "mutable-state": 3,
+        "mutable-state": 2,
         "procedural-module": 4
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
@@ -940,13 +920,6 @@
         "mutable-state": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
-    "pkg/sulla-desktop/agent/services/RunActivity.ts": {
-      "rules": {
-        "mutable-state": 1,
-        "procedural-module": 2
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/agent/services/SchedulerService.ts": {
       "rules": {
@@ -1115,12 +1088,6 @@
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/tools/meta/askUserQuestionShared.ts": {
-      "rules": {
-        "procedural-module": 4
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
     "pkg/sulla-desktop/agent/tools/meta/search_conversation_logs.ts": {
       "rules": {
         "mutable-state": 1
@@ -1254,8 +1221,7 @@
     "pkg/sulla-desktop/backend/bundledImages.ts": {
       "rules": {
         "long-file": 474,
-        "mutable-state": 4,
-        "procedural-module": 18
+        "mutable-state": 4
       },
       "reason": "pre-existing file over the line limit; split into classes; pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -1474,12 +1440,6 @@
     "pkg/sulla-desktop/composables/useMarketplace.ts": {
       "rules": {
         "procedural-module": 1
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/composables/useOAuthConnection.ts": {
-      "rules": {
-        "procedural-module": 3
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
@@ -2450,7 +2410,7 @@
     },
     "pkg/sulla-desktop/main/trayPanel/afterCapture.js": {
       "rules": {
-        "mutable-state": 7
+        "mutable-state": 5
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },

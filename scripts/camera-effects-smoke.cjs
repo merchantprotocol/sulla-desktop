@@ -157,8 +157,9 @@ class CameraEffectsSmoke {
       fs.writeFileSync(path.join(this.directory, 'ipcRenderer.js'), 'exports.ipcRenderer = require(\'electron\').ipcRenderer;');
       // Only filesystem location is substituted: real recorder, native writer, real encoded WebM.
       fs.writeFileSync(path.join(this.directory, 'paths.js'), 'exports.default = { sullaHome: ' + JSON.stringify(this.directory) + ' };');
-      // Same app:// scheme + public HTML (no CSP) as the real Capture Studio.
-      const html = fs.readFileSync(path.resolve('pkg/sulla-desktop/public/capture-studio.html'), 'utf8');
+      // Same app:// scheme + public HTML (no CSP) as the real Capture Studio, which now
+      // renders as a tab inside the agent window (AgentRouter -> CaptureStudioTab).
+      const html = fs.readFileSync(path.resolve('pkg/sulla-desktop/public/agent.html'), 'utf8');
       fs.writeFileSync(path.join(this.directory, 'index.html'), html.replace('</body>', '<script src="renderer.js"></script></body>'));
       fs.copyFileSync(path.resolve('scripts/camera-effects-smoke-renderer.cjs'), path.join(this.directory, 'renderer.cjs'));
       fs.copyFileSync(path.resolve('scripts/camera-effects-smoke-menu.cjs'), path.join(this.directory, 'menu-smoke.js'));
