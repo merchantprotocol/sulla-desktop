@@ -214,8 +214,8 @@ it('keeps container-style streaming segments separate when reply IDs rotate at m
   expect(fixture.replyTexts()).toEqual(['Container message one.', 'Container message two.']);
 });
 
-// risk: reporting accuracy — DONE/BLOCKED keeps all segments visible but classifies only the last.
-it('classifies only the last DONE segment while keeping every reply visible in all views', async() => {
+// risk: brief accuracy — show only the DONE outcome in Brief, while preserving every segment in Standard/Detailed.
+it('classifies only the last DONE segment and keeps all segments in Standard and Detailed', async() => {
   const fixture = new TranscriptFixture();
   const first = 'The handoff is complete.';
   const last = 'Everything is ready.';
@@ -242,7 +242,7 @@ it('classifies only the last DONE segment while keeping every reply visible in a
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
   const detailed = fixture.reporting.entries(fixture.chat.messages.value, 'debug')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.message.text);
-  expect(brief).toEqual([first, last]);
+  expect(brief).toEqual([last]);
   expect(standard).toEqual([first, last]);
   expect(detailed).toEqual([first, last]);
 });
@@ -485,32 +485,33 @@ it('keeps native tool-call narration interim until a later provider call ends th
 // risk: a stale final sentinel must not turn a different narration segment into the turn-ending answer.
 it('does not promote another interim segment when a closure names a missing segment', () => {
   const fixture = new TranscriptFixture();
-  fixture.emit({ content: 'Check this.', role: 'user', kind: 'user' });
   fixture.emit({ content: 'First interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'same-stream', replySegment: 0 });
   fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 0, replyDisposition: 'interim' });
   fixture.emit({ content: 'Second interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'same-stream', replySegment: 1 });
   fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 1, replyDisposition: 'interim' });
   fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 9, replyDisposition: 'final' });
+  fixture.emit({ content: 'Unindexed interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'unindexed-stream' });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'unindexed-stream', replyDisposition: 'interim' });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'unindexed-stream', replyDisposition: 'final' });
   fixture.emit({ content: 'Still working.', role: 'assistant', kind: 'streaming', replyStreamId: 'current-stream' });
 
   const replies = fixture.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
-  expect(replies.map(message => message.replyDisposition)).toEqual(['interim', 'interim']);
+  expect(replies.map(message => message.replyDisposition)).toEqual(['interim', 'interim', 'interim']);
   const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
     .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
-  expect(brief).toEqual(['Check this.']);
+  expect(brief).toEqual([]);
 });
 
 // risk: container sub-agent tabs need the same final-only Brief result and stopped-output recovery as CLI agents.
 it('marks container closures interim and promotes only the last stream after successful exit', () => {
   const success = new TranscriptFixture();
-  success.emit({ content: 'Delegated task.', role: 'user', kind: 'user' });
   const successDisposition = new AgentContainerReplyDisposition((replyStreamId, replyDisposition) => {
-    success.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replyDisposition });
+    success.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment: 0, replyDisposition });
   });
-  success.emit({ content: 'Container narration.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-1' });
+  success.emit({ content: 'Container narration.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-1', replySegment: 0 });
   successDisposition.closeStreamingSegment('container-1');
-  success.emit({ content: 'Container final answer.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-2' });
+  success.emit({ content: 'Container final answer.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-2', replySegment: 0 });
   successDisposition.closeStreamingSegment('container-2');
   successDisposition.finish(true);
 
@@ -519,14 +520,13 @@ it('marks container closures interim and promotes only the last stream after suc
   const successfulBrief = success.reporting.entries(success.chat.messages.value, 'fatal')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
     .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
-  expect(successfulBrief).toEqual(['Delegated task.', 'Container final answer.']);
+  expect(successfulBrief).toEqual(['Container final answer.']);
 
   const stopped = new TranscriptFixture();
-  stopped.emit({ content: 'Delegated task.', role: 'user', kind: 'user' });
   const stoppedDisposition = new AgentContainerReplyDisposition((replyStreamId, replyDisposition) => {
-    stopped.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replyDisposition });
+    stopped.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment: 0, replyDisposition });
   });
-  stopped.emit({ content: 'Stopped container output.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-stopped' });
+  stopped.emit({ content: 'Stopped container output.', role: 'assistant', kind: 'streaming', replyStreamId: 'container-stopped', replySegment: 0 });
   stoppedDisposition.closeStreamingSegment('container-stopped');
   stoppedDisposition.finish(false);
   const stoppedReply = stopped.chat.messages.value.find((message): message is Extract<Message, { kind: 'sulla' }> =>
@@ -535,7 +535,7 @@ it('marks container closures interim and promotes only the last stream after suc
   const stoppedBrief = stopped.reporting.entries(stopped.chat.messages.value, 'fatal')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
     .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
-  expect(stoppedBrief).toEqual(['Delegated task.', 'Stopped container output.']);
+  expect(stoppedBrief).toEqual(['Stopped container output.']);
 });
 
 // risk: data accuracy — long Claude text_delta Markdown before/after tool_use must survive the real stream dispatcher and remain complete in Standard/Detailed.

@@ -2050,7 +2050,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           type: 'assistant_message',
           data: {
             content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now(),
-            ...(kind === 'streaming' || kind === 'streaming_complete' ? { replyStreamId: streamId } : {}),
+            // Each container replyStreamId identifies exactly one segment.
+            ...(kind === 'streaming' || kind === 'streaming_complete' ? { replyStreamId: streamId, replySegment: 0 } : {}),
             ...(kind === 'streaming_complete' && disposition ? { replyDisposition: disposition } : {}),
           },
         }).catch(() => {});

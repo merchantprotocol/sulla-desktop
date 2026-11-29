@@ -268,8 +268,8 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
   live.emit('assistant_message', { kind: 'streaming_complete', decisionFollowUpId: 'question-1', replyStreamId: 'reply-decision' });
   live.emit('assistant_message', { kind: 'text', content: 'Decision follow-up', decisionFollowUpId: 'question-1' });
   live.emit('assistant_message', { kind: 'text', content: 'Separate neighboring reply' });
-  live.ctx.graphRunning.value = false;
   live.emit('assistant_message', { kind: 'text', content: 'Later ordinary reply' });
+  live.ctx.graphRunning.value = false;
 
   const texts = (fx: ReportingFixture, level: ReportingLevel) => fx.entries(level).flatMap(row =>
     row.kind === 'card' && (row.message.kind === 'sulla' || row.message.kind === 'streaming') ? [row.message.text] : []);
@@ -285,6 +285,7 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
   const separate = new ReportingFixture(new ChatController());
   separate.chat.thread.value = { ...separate.chat.thread.value, id: asThreadId('separate-chat') };
   separate.emit('assistant_message', { kind: 'text', content: 'Decision follow-up' });
+  separate.ctx.graphRunning.value = false;
   expect(texts(separate, 'fatal')).toEqual(['Decision follow-up']);
   expect(texts(reopened, 'fatal')).toEqual(brief);
   expect(texts(reopened, 'debug')).toEqual(texts(live, 'info'));

@@ -132,6 +132,13 @@ describe('Brief reply selection', () => {
     expect(projectedIds([user, stopped, live], 'fatal')).toEqual(['user']);
     expect(projectedIds([user, stopped], 'fatal', true)).toEqual(['user']);
     expect(projectedIds([user, stopped], 'fatal')).toEqual(['user', 'stopped']);
+
+    const failed = { id: asMessageId('failed'), kind: 'sulla', createdAt: 400,
+      text: 'Partial output before the provider failed.', replyDisposition: 'interim' } as const;
+    expect(projectedIds([user, failed], 'fatal')).toEqual(['user', 'failed']);
+
+    const nextTurn = { id: asMessageId('next-user'), kind: 'user', createdAt: 500, text: 'Try again.' } as const;
+    expect(projectedIds([user, stopped, nextTurn, live], 'fatal', true)).toEqual(['user', 'stopped', 'next-user']);
   });
 
   it('uses the last normal reply in each legacy turn without blanking old chats', () => {

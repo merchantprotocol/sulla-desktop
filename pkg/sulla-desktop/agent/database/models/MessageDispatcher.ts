@@ -407,10 +407,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       // Final turn intent may arrive after the provider already closed this
       // segment; apply it by ID to the completed bubble as well as the live one.
       const targetSegment = Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+      const lastReply = replyMessages.at(-1);
       const closing = (agentReporting || replyDisposition) ? (targetSegment === undefined
-        ? replyMessages.at(-1)
+        ? (replyDisposition === 'final' && lastReply?.replyDisposition === 'interim' ? undefined : lastReply)
         : replyMessages.findLast(message => message.replySegment === targetSegment) ??
-          (replyDisposition === 'final' ? undefined : replyMessages.at(-1))) : undefined;
+          (replyDisposition === 'final' ? undefined : lastReply)) : undefined;
       if (closing && agentReporting) closing.agentReporting = agentReporting;
       if (closing && replyDisposition) closing.replyDisposition = replyDisposition;
       for (const message of ctx.messages) {
