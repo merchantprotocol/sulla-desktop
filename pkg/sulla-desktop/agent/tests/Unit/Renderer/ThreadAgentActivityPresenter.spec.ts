@@ -5,6 +5,7 @@ import { ThreadAgentActivityPresenter } from '@pkg/services/agentState/ThreadAge
 import { ThreadAgentActivityMapper } from '@pkg/pages/chat/composables/ThreadAgentActivityMapper';
 import { ThreadAgentActivitySnapshotScheduler } from '@pkg/pages/chat/composables/ThreadAgentActivitySnapshotScheduler';
 import { WorkerChartActivityBuckets } from '@pkg/pages/chat/components/workerChart/workerChartModel';
+import { RunActivityTracker } from '@pkg/agent/services/RunActivity';
 import type { AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 class RowFactory {
@@ -166,6 +167,60 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(buckets.scale(5, 503)).toBeLessThan(1);
     expect(buckets.scale(503, 503)).toBe(1);
     expect(buckets.scale(0, 503)).toBe(0.04);
+  });
+
+  it('preserves recorded model and tool boundaries as exact activity-window counts', () => {
+    // risk: activity accuracy — every recorded model request and tool boundary must reach the rolling chart bins
+    let now = at;
+    const taskKey = 'recorded-actions#0';
+    const metadata = { activityKeys: [taskKey] };
+    const tracker = new RunActivityTracker(
+      { acquire: () => undefined, release: () => undefined },
+      { inFlight: () => undefined, clearKey: () => undefined },
+      () => now,
+    );
+    tracker.begin(taskKey);
+    const row = new RowFactory().create('recorded-actions:0', 'root');
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const buckets = new WorkerChartActivityBuckets();
+    let version = 1;
+    let projection = presenter.project(snapshot(version, [row]), 'root', now);
+    const actions = [
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_start', 'shell', 'tool-1'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_end', 'shell', 'tool-1'),
+      () => tracker.recordActionForMetadata(metadata, 'request_start'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_start', 'sulla github/get_pr', 'tool-2'),
+      () => tracker.recordActionForMetadata(metadata, 'tool_end', 'sulla github/get_pr', 'tool-2'),
+    ];
+
+    for (const record of actions) {
+      now += 1_000;
+      record();
+      row.actionCount = tracker.actionCount(taskKey);
+      projection = presenter.project(snapshot(++version, [row]), 'root', now);
+    }
+
+    const chart = mapper.chartRoot(projection, 'root')!;
+    const values = buckets.values(chart.children?.[0].activity, now);
+    expect(values.reduce((total, value) => total + value, 0)).toBe(actions.length);
+    tracker.end(taskKey);
+  });
+
+  it('uses only a resolved model on the chart node, including a provider-reported model over a request', () => {
+    // risk: model accuracy — an agent definition or launch request is not proof of the model that actually ran
+    const row = new RowFactory().create('provider-model:0', 'root');
+    row.modelStatus = { model: 'gpt-6-luna', provider: 'codex', effort: 'max', source: 'requested' };
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    let projection = presenter.project(snapshot(1, [row]), 'root', at);
+    expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBeNull();
+
+    row.modelStatus = { model: 'gpt-6.2-sol', provider: 'codex', effort: 'high', source: 'resolved', modelEvidence: 'provider' };
+    projection = presenter.project(snapshot(2, [row]), 'root', at + 1_000);
+    expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBe('gpt-6.2-sol');
   });
 
   it('uses the live snapshot count and exact last-action label, then goes quiet when idle', () => {

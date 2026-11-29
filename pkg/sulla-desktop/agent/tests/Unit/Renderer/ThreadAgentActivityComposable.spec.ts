@@ -58,6 +58,28 @@ const useActivityWithConsumer = (sources: Parameters<typeof useThreadAgentActivi
 describe('useThreadAgentActivity', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
+  it('shows the chat root as Working during its turn and Idle otherwise, independent of parked child jobs', async() => {
+    // risk: truthful chat state — the chat root must not inherit a child job's parked state
+    vi.useFakeTimers();
+    const manager = new RowFactory().create('manager:0', 'thread-a', 'thread-a');
+    manager.state = 'parked';
+    const snapshot = ref<AgentStateSnapshot>({
+      version: 1,
+      generatedAt: '2026-11-23T17:02:00.000Z',
+      rows: [manager],
+    });
+    const threadId = ref<string | undefined>('thread-a');
+    const activity = useActivityWithConsumer({ snapshot, threadId, now: () => Date.parse('2026-11-23T17:02:00.000Z') });
+
+    activity.setRunActive(false);
+    expect(activity.chartRoot.value?.state).toBe('idle');
+    activity.setRunActive(true);
+    expect(activity.chartRoot.value?.state).toBe('working');
+
+    activity.setRunActive(false);
+    expect(activity.chartRoot.value?.state).toBe('idle');
+  });
+
   it('keeps chart, status items, and root fallback inside the active thread', async() => {
     // risk: cross-thread agent/check-in disclosure
     vi.useFakeTimers();
