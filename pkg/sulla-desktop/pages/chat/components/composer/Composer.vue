@@ -45,7 +45,6 @@
               :active="isRunActive"
               :run-epoch="threadActivity?.runEpoch.value ?? 0"
               :check-ins="statusCheckIns"
-              :root-fallback="statusRootFallback"
               @consumer-attached="threadActivity?.attachConsumer()"
               @consumer-detached="threadActivity?.detachConsumer()"
               @consumed="threadActivity.consumeCheckIns()"
@@ -305,7 +304,6 @@ const activityContext = inject<{ tabId?: string; backendThreadId?: Ref<string | 
 const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 const statusThreadId = computed(() => activityContext.backendThreadId?.value);
 const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
-const statusRootFallback = computed(() => threadActivity?.rootFallback.value ?? null);
 const remoteTransport: RemoteChatTransport = {
   connect: bound => ipcRenderer.invoke('remote-chat:connect', bound),
   send: frame => ipcRenderer.invoke('remote-chat:send', frame),

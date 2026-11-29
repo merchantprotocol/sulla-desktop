@@ -101,8 +101,6 @@ const props = defineProps<{
   runEpoch: number;
   /** Check-ins already scoped by the presenter to this root and its descendants. */
   checkIns: readonly StatusRollupItem[];
-  /** Retained for composer compatibility; persisted last-check-in state is intentionally never rendered. */
-  rootFallback?: StatusRollupItem | null;
 }>();
 
 const emit = defineEmits<{

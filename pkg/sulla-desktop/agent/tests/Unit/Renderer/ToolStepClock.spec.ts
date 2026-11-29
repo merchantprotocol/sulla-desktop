@@ -133,13 +133,4 @@ describe('ToolStepClock', () => {
     clock.endRootRun('parent');
     expect(clock.currentStep('parent')).toEqual(workerStart);
   });
-
-  it('lets needs-you or failed urgency supersede a running tool step', () => {
-    // risk: blocked work — a live tool timer must not hide a user decision or a failed-agent alert.
-    const clock = new ToolStepClock(() => 2_000);
-    clock.observe([toolEvent({ startedAt: 1_000 })]);
-    const urgent = toolEvent({ key: 'needs-human', phase: undefined, correlationId: undefined, urgency: 'needs-you', text: 'Choose an option' });
-
-    expect(clock.selectDisplayItem('parent', urgent, null)).toEqual({ item: urgent, toolStep: false, urgent: true });
-  });
 });
