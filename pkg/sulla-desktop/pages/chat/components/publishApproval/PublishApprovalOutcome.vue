@@ -34,18 +34,17 @@
     <template v-else>
       <span><b>Not published</b><template v-if="settledLabel"> · {{ settledLabel }}</template></span>
       <span class="pa-when">{{ copy.fromLabel ? copy.fromLabel + ' stays live' : 'Nothing is live' }}</span>
-      <span v-if="error" class="pa-quote">{{ error }}</span>
+      <span class="pa-quote">{{ error || 'Files did not confirm the publish.' }}</span>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import type { PublishApprovalStatus } from '@pkg/shared/publishApproval';
-
+import type { PublishCardStatus } from '../../services/publishApproval/PublishApprovalCardController';
 import type { PublishApprovalCopy } from '../../services/publishApproval/PublishApprovalPresenter';
 
 defineProps<{
-  status: Exclude<PublishApprovalStatus, 'pending'>;
+  status: Exclude<PublishCardStatus, 'pending' | 'publishing'>;
   copy: PublishApprovalCopy;
   settledLabel: string;
   askedLabel: string;

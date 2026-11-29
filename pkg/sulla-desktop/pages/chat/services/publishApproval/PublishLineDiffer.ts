@@ -43,7 +43,8 @@ export class PublishLineDiffer {
 
     const rows: PublishDiffRow[] = [];
     for (let i = 0; i < start; i++) rows.push({ mark: ' ', oldNumber: i + 1, newNumber: i + 1, text: a[i] });
-    rows.push(...this.middle(a, b, start, endA, endB));
+    // Appended one by one: spreading a huge array into push() exceeds the engine's argument limit.
+    for (const row of this.middle(a, b, start, endA, endB)) rows.push(row);
     for (let i = endA, j = endB; i < a.length; i++, j++) rows.push({ mark: ' ', oldNumber: i + 1, newNumber: j + 1, text: a[i] });
 
     let added = 0;
@@ -118,5 +119,19 @@ export class PublishDiffFolder {
       else segments.push({ type: 'gap', rows: hidden });
     }
     return segments;
+  }
+
+  /** Keeps the first `maxRows` rendered rows (a folded gap counts as one) and counts what was left out. */
+  cap(segments: readonly PublishDiffSegment[], maxRows: number): { segments: PublishDiffSegment[]; moreRows: number; moreChanges: number } {
+    if (segments.length <= maxRows) return { segments: [...segments], moreRows: 0, moreChanges: 0 };
+    let moreRows = 0;
+    let moreChanges = 0;
+    for (let index = maxRows; index < segments.length; index++) {
+      const segment = segments[index];
+      if (segment.type === 'gap') { moreRows += segment.rows.length; continue; }
+      moreRows++;
+      if (segment.row.mark !== ' ') moreChanges++;
+    }
+    return { segments: segments.slice(0, maxRows), moreRows, moreChanges };
   }
 }

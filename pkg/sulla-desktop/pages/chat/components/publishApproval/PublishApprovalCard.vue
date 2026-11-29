@@ -25,7 +25,7 @@
       </span>
       <span class="pa-id">
         <span class="pa-name" :title="copy.itemName">{{ copy.itemName }}</span>
-        <span v-if="copy.fileName" class="pa-file" :title="view.path">{{ copy.fileName }}</span>
+        <span v-if="copy.fileName" class="pa-file" :title="path">{{ copy.fileName }}</span>
       </span>
       <span class="pa-meta">
         <span class="pa-type">{{ copy.kindLabel }}</span>
@@ -37,7 +37,7 @@
           <button type="button" :aria-pressed="mode === 'full'" title="The whole draft" @click="setMode('full')">Full draft</button>
         </div>
         <span v-else-if="!view.publishedVersionId" class="pa-first">First version</span>
-        <button v-if="content.state.draft?.state !== 'unavailable'" type="button" class="pa-ibtn" title="Open full size" :aria-label="`Open ${ copy.itemName } full size`" @click="openFull">
+        <button v-if="content.state.draft && content.state.draft.state !== 'unavailable'" type="button" class="pa-ibtn" title="Open full size" :aria-label="`Open ${ copy.itemName } full size`" @click="openFull">
           <svg class="pa-i" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" /></svg><span class="pa-lbl">Open full size</span>
         </button>
       </span>
@@ -53,10 +53,13 @@
           :draft="content.state.draft"
           :diff="content.state.diff"
           :segments="content.state.segments"
+          :more-changes="content.state.moreChanges"
+          :more-rows="content.state.moreRows"
+          :diff-notice="content.state.diffNotice"
           :mode="mode"
           :cap="viewerCap ?? 360"
           :file-id="view.fileId"
-          :path="view.path"
+          :path="path"
           :name="copy.fileName || copy.itemName"
           :from-label="copy.fromLabel"
           :to-label="copy.toLabel"
@@ -101,12 +104,12 @@
 import { computed, ref, watch } from 'vue';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
-import { PublishApprovalViewBuilder, type PublishApprovalStatus } from '@pkg/shared/publishApproval';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 
 import PublishApprovalAsk from './PublishApprovalAsk.vue';
 import PublishApprovalOutcome from './PublishApprovalOutcome.vue';
 import PublishApprovalViewer from './PublishApprovalViewer.vue';
-import { PublishApprovalCardController, type PublishApprovalSettler } from '../../services/publishApproval/PublishApprovalCardController';
+import { PublishApprovalCardController, type PublishApprovalSettler, type PublishCardStatus } from '../../services/publishApproval/PublishApprovalCardController';
 import { PublishApprovalContentController, type PublishViewMode } from '../../services/publishApproval/PublishApprovalContentController';
 import type { PublishApprovalFullSizeOpener } from '../../services/publishApproval/PublishApprovalFullSizeOpener';
 import { PublishApprovalPresenter } from '../../services/publishApproval/PublishApprovalPresenter';
@@ -131,12 +134,17 @@ const card = new PublishApprovalCardController(props.settler, () => props.now ??
 const content = new PublishApprovalContentController(props.loader);
 
 const view = computed(() => PublishApprovalViewBuilder.fromRecord(props.record));
-const copy = computed(() => presenter.copy(view.value, props.record));
+// The path Files returned for the exact version wins over whatever the request claimed.
+const path = computed(() => {
+  const draft = content.state.draft;
+  return draft && draft.state !== 'unavailable' ? draft.path : view.value.path;
+});
+const copy = computed(() => presenter.copy({ ...view.value, path: path.value }, props.record));
 const clock = computed(() => props.now ?? Date.now());
 const display = computed(() => card.display(view.value, clock.value));
 const status = computed(() => card.status(view.value, clock.value));
-const settled = computed(() => status.value !== 'pending');
-const settledStatus = computed(() => status.value as Exclude<PublishApprovalStatus, 'pending'>);
+const settled = computed(() => card.settled(view.value, clock.value));
+const settledStatus = computed(() => status.value as Exclude<PublishCardStatus, 'pending' | 'publishing'>);
 const draftReady = computed(() => content.draftReady());
 const canApprove = computed(() => card.canAct(view.value, draftReady.value, clock.value));
 const isCode = computed(() => content.state.draft?.state === 'ready' && content.state.draft.kind === 'code');
@@ -150,8 +158,11 @@ const cardState = computed(() => {
   }
 });
 const blockedReason = computed(() => {
+  if (status.value !== 'pending' || display.value !== 'pending') return '';
   const draft = content.state.draft;
   if (draft?.state === 'unavailable') return draft.reason === 'missing' ? 'Can\'t publish: the draft is missing.' : 'Approve unlocks once the draft loads.';
+  if (draft?.state === 'unsupported' && draft.reason === 'outside-use-cases') return 'Can\'t publish from here: only files in Use Cases can be checked and published in this card.';
+  if (!draft) return 'Approve unlocks once the draft loads.';
   return '';
 });
 
@@ -162,7 +173,7 @@ const everOpened = ref(!settled.value);
 const wantContent = computed(() => !settled.value || everOpened.value);
 let modeChosen = false;
 
-watch(() => [view.value.fileId, view.value.versionId, view.value.publishedVersionId, view.value.path, wantContent.value], () => {
+watch(() => [view.value.fileId, view.value.versionId, view.value.publishedVersionId, wantContent.value], () => {
   if (!wantContent.value) return;
   void content.load(view.value).then(() => { if (!modeChosen) mode.value = content.defaultMode(); });
 }, { immediate: true });
@@ -192,7 +203,7 @@ async function decline(): Promise<void> {
 }
 
 function openFull(): void {
-  const target = { fileId: view.value.fileId, versionId: view.value.versionId, path: view.value.path, title: copy.value.itemName };
+  const target = { fileId: view.value.fileId, versionId: view.value.versionId, path: path.value, title: copy.value.itemName };
   void props.opener.open(target).catch(() => { card.state.error = 'The draft could not be opened full size.'; });
 }
 

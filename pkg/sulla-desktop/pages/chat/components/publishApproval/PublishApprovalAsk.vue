@@ -8,7 +8,7 @@
 <template>
   <div class="pa-ask" :data-declining="state.declineOpen ? '' : undefined">
     <div class="pa-st">
-      <span class="pa-who"><span class="pa-dot" />Waiting for you to publish</span>
+      <span class="pa-who"><span class="pa-dot" />{{ publishing ? 'Publishing…' : 'Waiting for you to publish' }}</span>
       <span class="pa-when">Asked {{ askedLabel }}<template v-if="expiresLabel"><br><span class="pa-exp">Expires {{ expiresLabel }}</span></template></span>
     </div>
     <div class="pa-from">

@@ -84,6 +84,22 @@ describe('PublishApprovalCardController', () => {
     expect(expired.controller.display(expired.view)).toBe('expired');
   });
 
+  it('shows an approved record without a publish outcome as Publishing, with no actions and never Published', async() => {
+    // risk: data accuracy — approved is not published until Files confirms; the card must not claim it early.
+    const { store, controller, view } = setup();
+    const approvedNotYetPublished = { ...view, status: 'publishing' as const };
+    expect(controller.display(approvedNotYetPublished)).toBe('publishing');
+    expect(controller.settled(approvedNotYetPublished)).toBe(false);
+    expect(controller.canAct(approvedNotYetPublished, true)).toBe(false);
+    controller.state.note = 'too late';
+    expect(await controller.approve(approvedNotYetPublished, true)).toBe(false);
+    expect(await controller.decline(approvedNotYetPublished)).toBe(false);
+    expect(store.calls).toEqual([]);
+    const failed = { ...view, status: 'failed' as const, error: 'Files refused the publish.' };
+    expect(controller.display(failed)).toBe('failed');
+    expect(controller.settled(failed)).toBe(true);
+  });
+
   it('cannot approve a draft that failed to load but can still decline it', async() => {
     // risk: consent — no blind approval of a draft that was deleted or moved.
     const { store, controller, view } = setup();

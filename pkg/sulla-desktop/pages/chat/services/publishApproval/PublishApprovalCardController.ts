@@ -14,8 +14,14 @@ export interface PublishApprovalSettler {
   settle(action: PublishSettleAction, note?: string): Promise<void>;
 }
 
-/** What the card shows. `publishing`/`declining` are local while the one settle call is in flight. */
-export type PublishCardDisplayState = PublishApprovalStatus | 'publishing' | 'declining';
+/**
+ * Durable status as the card reads it. `publishing` is the record approved with no publish outcome yet:
+ * the human said yes, Files hasn't confirmed, so the card must never show Published (or green) for it.
+ */
+export type PublishCardStatus = PublishApprovalStatus | 'publishing';
+
+/** What the card shows. `publishing`/`declining` also cover the local window while the one settle call is in flight. */
+export type PublishCardDisplayState = PublishCardStatus | 'declining';
 
 export interface PublishCardState {
   /** The one settle call this card made, if any. Never cleared after success. */
@@ -37,10 +43,17 @@ export class PublishApprovalCardController {
   constructor(private readonly settler: PublishApprovalSettler, private readonly clock: () => number = () => Date.now()) {}
 
   /** Durable status. A pending record that names a newer draft, or is past its deadline, can't be settled. */
-  status(view: PublishApprovalView, now = this.clock()): PublishApprovalStatus {
-    if (view.status === 'pending' && view.supersededBy) return 'superseded';
-    if (view.status === 'pending' && view.expiresAt !== null && view.expiresAt <= now) return 'expired';
-    return view.status;
+  status(view: PublishApprovalView, now = this.clock()): PublishCardStatus {
+    const status: PublishCardStatus = view.status;
+    if (status === 'pending' && view.supersededBy) return 'superseded';
+    if (status === 'pending' && view.expiresAt !== null && view.expiresAt <= now) return 'expired';
+    return status;
+  }
+
+  /** Settled means the outcome is final: neither waiting for the human nor waiting for Files. */
+  settled(view: PublishApprovalView, now = this.clock()): boolean {
+    const status = this.status(view, now);
+    return status !== 'pending' && status !== 'publishing';
   }
 
   display(view: PublishApprovalView, now = this.clock()): PublishCardDisplayState {

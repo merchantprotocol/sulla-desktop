@@ -22,6 +22,7 @@
       </button>
     </div>
     <template v-else-if="draft?.state === 'ready'">
+      <p v-if="diffNotice" class="pa-msg" role="status">{{ diffNotice }}</p>
       <div v-if="mode === 'changes' && diff" class="pa-sum">
         <span>Changes since published <b>{{ fromLabel }}</b></span>
         <span class="pa-add">+{{ diff.added }}</span><span class="pa-del">−{{ diff.removed }}</span>
@@ -29,7 +30,13 @@
         <span>{{ lineCount }} lines in {{ toLabel }}</span>
       </div>
       <div ref="viewport" class="pa-view" :style="{ '--pa-cap': cap + 'px' }" tabindex="0" @scroll="measure">
-        <PublishApprovalDiff v-if="mode === 'changes' && diff" :segments="segments" :language="language" @expand="expand" />
+        <template v-if="mode === 'changes' && diff">
+          <PublishApprovalDiff :segments="segments" :language="language" @expand="expand" />
+          <div v-if="moreRows" class="pa-more">
+            <span>{{ moreLabel }}</span>
+            <button type="button" class="pa-ibtn" @click="$emit('open-full')">Open full size</button>
+          </div>
+        </template>
         <template v-else-if="draft.kind === 'markdown'">
           <div class="pa-md">
             <dl v-if="frontMatter.fields.length" class="pa-fm">
@@ -83,6 +90,11 @@ const props = defineProps<{
   draft: PublishDraftDocument | null;
   diff: PublishLineDiff | null;
   segments: PublishDiffSegment[];
+  /** Diff rows past the render cap, and how many of them are changes. */
+  moreRows?: number;
+  moreChanges?: number;
+  /** Why the changes view isn't offered (e.g. the diff was too large); the full draft shows instead. */
+  diffNotice?: string;
   mode: PublishViewMode;
   cap: number;
   fileId: string;
@@ -111,6 +123,11 @@ const shownLabel = computed(() => {
   if (!lineView.value) return lineCount.value ? `${ lineCount.value } lines · scroll for the rest` : 'Scroll for the rest';
   const total = props.mode === 'changes' && props.diff ? props.segments.reduce((sum, segment) => sum + (segment.type === 'row' ? 1 : 0), 0) : lineCount.value;
   return `Showing about ${ Math.min(visibleLines.value, total) } of ${ total } lines · scroll for more`;
+});
+const moreLabel = computed(() => {
+  const changes = props.moreChanges ?? 0;
+  if (changes) return `${ changes.toLocaleString() } more ${ changes === 1 ? 'change' : 'changes' } not shown`;
+  return `${ (props.moreRows ?? 0).toLocaleString() } more lines not shown`;
 });
 const unsupportedLabel = computed(() => {
   if (props.draft?.state !== 'unsupported') return '';
@@ -174,6 +191,7 @@ defineExpose({ measure });
 .pa-viewwrap[data-end]::after { opacity: 0; }
 .pa-msg { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 0; padding: 12px 14px; border-top: 1px solid var(--border-default); color: var(--text-secondary); font-size: 13px; }
 .pa-msg-error { color: var(--text-error); background: var(--bg-error); }
+.pa-more { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px 6px 14px; border-top: 1px solid var(--border-subtle); background: var(--bg-surface); font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .pa-chip { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 8px 8px 14px; border-top: 1px solid var(--border-default); background: var(--bg-surface); font-size: 12.5px; color: var(--text-secondary); }
 .pa-chip-text { min-width: 0; }
 .pa-ibtn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: none; font: inherit; font-size: 12px; color: var(--text-secondary); cursor: pointer; transition: background 120ms cubic-bezier(.22,1,.36,1), color 120ms cubic-bezier(.22,1,.36,1), transform 120ms cubic-bezier(.22,1,.36,1); }
