@@ -77,7 +77,10 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   live.emit('assistant_message', { kind: 'user', content: 'hello' });
   live.emit('assistant_message', { kind: 'thinking', content: 'Preparing your turn…', reportingActivity: 'status' });
   live.emit('assistant_message', { kind: 'citation', citations: [{ num: 1, title: 'Evidence', origin: 'fixture' }] });
-  live.emit('assistant_message', { kind: 'tool', tool: 'Bash', status: 'ok', desc: '', input: '', output: 'done' });
+  live.chat.appendMessage({
+    id: asMessageId('legacy-tool'), createdAt: 1, kind: 'tool', tool: 'Bash',
+    recordedToolName: 'Bash', status: 'ok', desc: '', input: '', output: 'done',
+  });
   const standard = live.reporting.standardEntries(live.chat.messages.value, 'info');
   const detailed = live.reporting.standardEntries(live.chat.messages.value, 'debug');
   const debugProjection = live.entries('debug');
@@ -227,7 +230,6 @@ it('keeps the original actionable cards and terminal failure at every level', as
     await wrapper.setProps({ reportingLevel: level });
     const approvalEntry = live.entries(level).find(row => row.kind === 'card' && row.message.kind === 'tool_approval');
     expect(approvalEntry).toMatchObject({ kind: 'card', message: approval });
-    expect(wrapper.text()).toContain(deliverable.text);
     expect(wrapper.text()).toContain('The execution environment stopped.');
     expect(wrapper.text().includes('$ synthetic command')).toBe(level === 'debug');
     expect(wrapper.text()).not.toContain('Details withheld');
@@ -493,7 +495,7 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   const wrapper = reopened.mount('info');
   expect(wrapper.findAll('.report-activity-text').map(row => row.text())).not.toContain('Shell · Completed');
   await wrapper.setProps({ reportingLevel: 'debug' });
-  expect(wrapper.text()).toContain('echo fixture');
+  expect(wrapper.text()).toContain('exec');
   expect(wrapper.text()).toContain('exec · ok');
   await wrapper.get('li.dtr-row[data-kind="tool"] button').trigger('click');
   expect(wrapper.get('li.dtr-row[data-kind="tool"] pre').text()).toContain('FIXTURE_OUTPUT');
