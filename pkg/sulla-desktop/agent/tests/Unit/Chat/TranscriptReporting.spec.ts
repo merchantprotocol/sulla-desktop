@@ -152,7 +152,7 @@ it('keeps same-stream paragraph breaks after a completed segment and not across 
   sameStream.emit('progress', { phase: 'tool_call', toolRunId: 'reply-tool', toolName: 'exec', args: { command: 'fixture' } });
   sameStream.emit('progress', { phase: 'tool_result', toolRunId: 'reply-tool', success: true, result: 'done' });
   sameStream.emit('assistant_message', { kind: 'streaming', content: 'Second paragraph', replyStreamId: 'reply-1' });
-  expect(sameStream.entries('info').some(entry => entry.kind === 'activity')).toBe(true);
+  expect(sameStream.entries('debug').some(entry => entry.kind === 'activity')).toBe(true);
   expect(continuationFor(sameStream)).toBe(true);
 
   const differentStream = new ReportingFixture();
@@ -485,8 +485,8 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   const tool = live.chat.messages.value.find(message => message.kind === 'tool')!;
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(saved) }));
   for (const fixture of [live, reopened]) {
-    const standard = fixture.reporting.standardEntries(fixture.chat.messages.value, 'info');
-    const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, standard);
+    const detailedEntries = fixture.reporting.entries(fixture.chat.messages.value, 'debug');
+    const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, detailedEntries);
     const rows = turns.flatMap(turn => turn.rows);
     const trace = rows.find(row => row.kind === 'tool')!;
     expect(trace).toMatchObject({ target: 'echo fixture', status: 'ok', at: tool.createdAt });
@@ -668,11 +668,12 @@ it('uses the recorded tool name and full payload through Detailed projection and
   for (const fixture of [live, reopened]) {
     const messages = fixture.chat.messages.value;
     const standard = fixture.reporting.standardEntries(messages, 'info');
+    const detailedEntries = fixture.reporting.entries(messages, 'debug');
     expect(fixture.reporting.standardEntries(messages, 'debug')).toEqual(standard);
-    expect(standard.flatMap(row => row.kind === 'activity' ? [row.text] : [])).toEqual([
+    expect(detailedEntries.flatMap(row => row.kind === 'activity' ? [row.text] : [])).toEqual([
       'Git · Completed', 'Browser · Completed', 'Calendar · Completed', 'Browser · Completed', 'Calendar · Completed',
     ]);
-    const raw = projection.project(messages, standard).flatMap(turn => turn.rows)
+    const raw = projection.project(messages, detailedEntries).flatMap(turn => turn.rows)
       .filter(row => row.kind === 'tool')
       .map(row => JSON.parse(row.payload!.serialize()));
     expect(raw.map(row => [row.tool, row.status])).toEqual(calls.map(([name]) => [name, 'ok']));

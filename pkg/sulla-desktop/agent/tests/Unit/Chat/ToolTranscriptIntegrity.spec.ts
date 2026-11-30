@@ -112,7 +112,7 @@ it('adds every full tool payload to Detailed without a withheld placeholder in e
   const reporting = new TranscriptReporting();
   const standard = reporting.standardEntries(messages, 'info');
   const detailedEntries = reporting.entries(messages, 'debug');
-  const rows = new DetailedTraceProjection().project(messages, standard).flatMap(turn => turn.rows).filter(row => row.kind === 'tool');
+  const rows = new DetailedTraceProjection().project(messages, detailedEntries).flatMap(turn => turn.rows).filter(row => row.kind === 'tool');
   expect(standard.filter(entry => entry.kind === 'activity')).toEqual([]);
   expect(detailedEntries.map(entry => entry.kind === 'activity' ? entry.text : '')).toEqual([
     'exec · ok', 'vendor/custom_action · error', 'legacy/untyped_action · error',
