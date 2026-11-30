@@ -22,7 +22,7 @@ import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsMode
 import { containerRuntimeForExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { GraphRegistry, nextThreadId, nextMessageId } from '@pkg/agent/services/GraphRegistry';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
-import { ToolInputValidationError } from '@pkg/agent/tools/base';
+import { ToolInputValidationError, type BaseTool } from '@pkg/agent/tools/base';
 import { githubRepositoryFromArgs, scopeToolExecutionContext, scopeToolExecutionContextToAccount, scopeItemExecutionContext } from '@pkg/agent/tools/credentialScope';
 import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelector';
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
@@ -517,7 +517,8 @@ export class ChatCompletionsServer {
       const reply = call.reply;
       try {
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
-        const worker = await toolRegistry.createToolForCategory(category, requested);
+        // The registry returns `any`; typing the BaseTool it builds lets run() infer ToolResult.
+        const worker: BaseTool = await toolRegistry.createToolForCategory(category, requested);
         const registeredName = toolRegistry.resolveRegisteredName(category, requested);
         if (registeredName) {
           toolName = registeredName;
