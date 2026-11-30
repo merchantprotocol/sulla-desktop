@@ -9,7 +9,7 @@ import { TestDatabase } from '../Support/TestDatabase';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 const dbDescribe = TestDatabase.available() ? describe : describe.skip;
-dbDescribe('For You durable records and exact-target answer delivery', () => {
+dbDescribe('Human request durable records and exact-target answer delivery', () => {
   const db = new TestDatabase();
   const decisions = new PendingDecisionRepository({ query: (sql, params) => db.query(sql, params) as any });
   const inbox = new PostgresAgentInboxRepository({ select: (sql: string, params: any[]) => db.query(sql, params), run: (sql: string, params: any[]) => db.query(sql, params) } as any);

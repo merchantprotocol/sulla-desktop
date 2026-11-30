@@ -143,7 +143,7 @@ class TranscriptFixture {
   lastStateMessages: ChatMessage[] = [];
   lastRunContextMessages: ChatMessage[] = [];
   /** Real stream extractor to run tokens through; identity when unset. */
-  extractor: { processChunk(token: string, ctx: any): string } | undefined;
+  extractor: { processChunk(token: string, ctx: any): string; flushStream?(): string } | undefined;
   /** Deliver provider tool cards (ToolExecutor's bus messages) to this chat, as the app's message bus does. */
   routeToolCards = false;
   private readonly dispatcher = createMessageDispatcher();
@@ -174,6 +174,22 @@ class TranscriptFixture {
     const reply = await node.callLLMStreaming(state, [], {}, {}, provider);
     this.lastStateMessages = state.messages;
     return { reply, state, node };
+  }
+
+  async replayProviderCalls(
+    providers: readonly { getModel(): string; chatStream(messages: ChatMessage[], callbacks: any): Promise<any> }[],
+    prototype: object = BaseNode.prototype,
+  ): Promise<any[]> {
+    const node = this.createNode(prototype, 'text');
+    const state = { metadata: { threadId: 'fixture-thread', wsChannel: 'fixture-agent' }, messages: [] } as any;
+    const replies: any[] = [];
+    for (const provider of providers) {
+      const reply = await node.callLLMStreaming(state, state.messages, {}, {}, provider);
+      if (reply) node.appendResponse(state, reply.content, reply.metadata.rawProviderContent);
+      replies.push(reply);
+    }
+    this.lastStateMessages = state.messages;
+    return replies;
   }
 
   async replayAgentProvider(
@@ -212,6 +228,7 @@ class TranscriptFixture {
     node.getChatController = () => ({
       getMode: () => mode, buildContext: () => ({}), reset() {},
       processChunk: (token: string) => fixture.extractor ? fixture.extractor.processChunk(token, {}) : token, processComplete() {},
+      flushStream: () => fixture.extractor?.flushStream?.() ?? '',
     });
     node.voiceLog = () => {};
     node.recordedReplyAttribution = () => ({ model: 'fixture-model' });
@@ -363,7 +380,8 @@ it('completes a partial container bubble once on stop and creates none for tool-
 });
 
 // risk: data accuracy — a failed or stopped container run has no answer: its partial text stays
-// interim (never 'final'), so Brief never shows it as the answer; a completed run's last bubble is final.
+// interim (never 'final'); a completed run's last bubble is final. Once the run has ended, Brief's
+// closed-turn fallback (BriefReplySelector) shows the stopped turn's last reply so the turn is never blank.
 it('marks a container run’s last bubble final only when the run completed, interim when it failed or stopped', () => {
   const dispositions = (events: unknown[], outcome: ContainerRunOutcome) => {
     const fixture = new TranscriptFixture();
@@ -382,8 +400,8 @@ it('marks a container run’s last bubble final only when the run completed, int
 
   expect(dispositions(textOnly, 'completed')).toEqual({ bubbles: [['Partial answer.', 'final']], closures: ['final'], brief: ['Partial answer.'] });
   for (const outcome of ['failed', 'stopped'] as const) {
-    expect(dispositions(textOnly, outcome)).toEqual({ bubbles: [['Partial answer.', 'interim']], closures: ['interim'], brief: [] });
-    expect(dispositions(afterToolSplit, outcome)).toEqual({ bubbles: [['Checking the logs.', 'interim']], closures: ['interim'], brief: [] });
+    expect(dispositions(textOnly, outcome)).toEqual({ bubbles: [['Partial answer.', 'interim']], closures: ['interim'], brief: ['Partial answer.'] });
+    expect(dispositions(afterToolSplit, outcome)).toEqual({ bubbles: [['Checking the logs.', 'interim']], closures: ['interim'], brief: ['Checking the logs.'] });
   }
 });
 
@@ -529,7 +547,7 @@ it('applies the final reported model to every segment of a split provider call',
 });
 
 // risk: reporting accuracy — DONE/BLOCKED keeps all segments visible but classifies only the last.
-it('classifies only the last DONE segment while keeping every reply visible in all views', async() => {
+it('classifies only the last DONE segment: Brief shows only it, Standard and Detailed keep every reply', async() => {
   const fixture = new TranscriptFixture();
   const first = 'The handoff is complete.';
   const last = 'Everything is ready.';
@@ -556,7 +574,7 @@ it('classifies only the last DONE segment while keeping every reply visible in a
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
   const detailed = fixture.reporting.entries(fixture.chat.messages.value, 'debug')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
-  expect(brief).toEqual([first, last]);
+  expect(brief).toEqual([last]);
   expect(standard).toEqual([first, last]);
   expect(detailed).toEqual([first, last]);
 });
@@ -782,7 +800,8 @@ it('completes a partial streamed bubble exactly once when the provider errors mi
 });
 
 // risk: data accuracy — a stopped, aborted or failed call has no answer: its partial text stays
-// interim (with or without a tool split), so Brief never shows it as the answer.
+// interim (with or without a tool split), never 'final'. After the run ends, Brief shows it only
+// as the closed turn's fallback reply, so a stopped turn is not blank.
 it('leaves partial text interim when the provider stops or errors, with or without a tool split', async() => {
   const run = async(splitByTool: boolean) => {
     const fixture = new TranscriptFixture();
@@ -809,7 +828,7 @@ it('leaves partial text interim when the provider stops or errors, with or witho
     expect(await run(splitByTool)).toEqual({
       bubbles: [['I will check the logs.', 'interim', true]],
       closures: ['interim'],
-      brief: [],
+      brief: ['I will check the logs.'],
       replies: ['I will check the logs.'],
     });
   }
@@ -901,6 +920,113 @@ it('does not repeat Claude text when a stream resumes after tool activity and re
     .toEqual([claudeSegments[claudeSegments.length - 1].replyStreamId]);
 });
 
+// risk: data accuracy — native API tool loops must not label a tool-call narration segment as final.
+it('keeps native tool-call narration interim until a later provider call ends the turn', async() => {
+  const fixture = new TranscriptFixture();
+  const narration = 'I am inspecting the code before the tool call.';
+  const summary = 'The check is complete.';
+  const calls = await fixture.replayProviderCalls([{
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken(narration);
+      return { content: narration, metadata: { model: 'fixture-model', tool_calls: [{ id: 'read-1', name: 'Read', args: { path: 'fixture.ts' } }] } };
+    },
+  }, {
+    getModel: () => 'fixture-model',
+    async chatStream(messages, callbacks) {
+      expect(messages.some(message => message.role === 'assistant')).toBe(true);
+      callbacks.onToken(summary);
+      return { content: summary, metadata: { model: 'fixture-model' } };
+    },
+  }]);
+
+  const replies = fixture.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
+  expect(calls[0].metadata.tool_calls).toHaveLength(1);
+  expect(replies.map(message => [message.text, message.replyDisposition])).toEqual([
+    [narration, 'interim'], [summary, 'final'],
+  ]);
+  const standard = fixture.reporting.entries(fixture.chat.messages.value, 'info')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(standard).toEqual([narration, summary]);
+  expect(brief).toEqual([summary]);
+});
+
+// risk: data accuracy — native API providers return DONE/BLOCKED with the closing tool call; that summary ends the turn.
+it('marks a DONE or BLOCKED reply that arrives with tool calls final, and plain narration with tool calls interim', async() => {
+  const fixture = new TranscriptFixture();
+  const narration = 'I am checking the job before returning.';
+  const done = 'The sub-PR is ready.\n\n<AGENT_DONE>\nThe sub-PR is ready.\nNeeds user input: no\n</AGENT_DONE>';
+  const blocked = 'I need the deploy token.\n\n<AGENT_BLOCKED>\n<BLOCKER_REASON>Missing token</BLOCKER_REASON>\n<UNBLOCK_REQUIREMENTS>Set the token</UNBLOCK_REQUIREMENTS>\n</AGENT_BLOCKED>';
+  const toolCall = (name: string) => ({ id: `${ name }-1`, name, args: {} });
+  const call = (text: string, name: string) => ({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages: ChatMessage[], callbacks: any) {
+      callbacks.onToken(text);
+      return { content: text, metadata: { model: 'fixture-model', tool_calls: [toolCall(name)] } };
+    },
+  });
+  await fixture.replayProviderCalls([
+    call(narration, 'check_agent_jobs'), call(done, 'return_result'), call(blocked, 'ask_user_question'),
+  ], AgentNode.prototype);
+
+  const closures = fixture.emitted.filter(message => message.kind === 'streaming_complete');
+  expect(closures.map(message => [message.replyDisposition, message.agentReporting])).toEqual([
+    ['interim', undefined], ['final', 'brief'], ['final', 'brief'],
+  ]);
+  const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla');
+  expect(brief).toHaveLength(2);
+  expect(brief.some(entry => entry.kind === 'card' && entry.message.kind === 'sulla' && entry.message.text.includes(narration))).toBe(false);
+});
+
+// risk: a stale final sentinel must not turn a different narration segment into the turn-ending answer.
+it('does not promote another interim segment when a closure names a missing segment', () => {
+  const fixture = new TranscriptFixture();
+  fixture.emit({ content: 'First interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'same-stream', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 0, replyDisposition: 'interim' });
+  fixture.emit({ content: 'Second interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'same-stream', replySegment: 1 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 1, replyDisposition: 'interim' });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'same-stream', replySegment: 9, replyDisposition: 'final' });
+  fixture.emit({ content: 'Unindexed interim segment.', role: 'assistant', kind: 'streaming', replyStreamId: 'unindexed-stream' });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'unindexed-stream', replyDisposition: 'interim' });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'unindexed-stream', replyDisposition: 'final' });
+  fixture.emit({ content: 'Still working.', role: 'assistant', kind: 'streaming', replyStreamId: 'current-stream' });
+
+  const replies = fixture.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
+  expect(replies.map(message => message.replyDisposition)).toEqual(['interim', 'interim', 'interim']);
+  const brief = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  expect(brief).toEqual([]);
+});
+
+// risk: container sub-agent tabs need the same final-only Brief result and stopped-output recovery as CLI agents.
+it('marks container narration interim and only the answer final after a successful run; a stopped run keeps its output interim', () => {
+  const briefOf = (fixture: TranscriptFixture) => fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
+    .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+  const success = new TranscriptFixture();
+  new ContainerReplayFixture(success).replay([
+    codexMessage('Container narration.'), codexCommand('cmd-1'), codexMessage('Container final answer.'),
+  ]);
+  const completed = success.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla');
+  expect(completed.map(message => [message.text, message.replyDisposition]))
+    .toEqual([['Container narration.', 'interim'], ['Container final answer.', 'final']]);
+  expect(briefOf(success)).toEqual(['Container final answer.']);
+
+  const stopped = new TranscriptFixture();
+  new ContainerReplayFixture(stopped).replay([codexMessage('Stopped container output.')], 'stopped');
+  const stoppedReply = stopped.chat.messages.value.find((message): message is Extract<Message, { kind: 'sulla' }> =>
+    message.kind === 'sulla' && message.text === 'Stopped container output.');
+  expect(stoppedReply?.replyDisposition).toBe('interim');
+  // A closed turn with no final answer keeps its last reply in Brief (legacy fallback), never blank.
+  expect(briefOf(stopped)).toEqual(['Stopped container output.']);
+});
+
 // risk: data accuracy — long Claude text_delta Markdown before/after tool_use must survive the real stream dispatcher and remain complete in Standard/Detailed.
 it('keeps long Claude Markdown text_delta segments around tool_use in Standard and Detailed, with only the final segment in Brief', async() => {
   const fixture = new TranscriptFixture();
@@ -943,8 +1069,8 @@ it('keeps long Claude Markdown text_delta segments around tool_use in Standard a
     .toEqual(['interim', 'final']);
 });
 
-// risk: data accuracy — text left open by Stop/abort must not be presented as the final answer in Brief.
-it('keeps a stopped reply segment visible in Standard and Detailed but out of Brief', async() => {
+// risk: data accuracy — a stopped graph must not leave Brief blank; interim output is fallback only after closure.
+it('shows a stopped interim reply in Brief only after the graph closes', async() => {
   const fixture = new TranscriptFixture();
   const partial = 'Half of an answer before the user pressed Stop';
   const abort = Object.assign(new Error('Chat operation aborted'), { name: 'AbortError' });
@@ -956,13 +1082,14 @@ it('keeps a stopped reply segment visible in Standard and Detailed but out of Br
     },
   })).rejects.toBe(abort);
 
+  fixture.context.graphRunning.value = false;
   fixture.expectVisibleReplies([partial]);
   const segments = fixture.context.messages.filter(message => message.kind === 'streaming');
   expect(segments.every(message => (message as any)._completed)).toBe(true);
   expect(segments.map(message => message.replyDisposition)).toEqual(['interim']);
   const briefReplies = fixture.reporting.entries(fixture.chat.messages.value, 'fatal')
     .filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla');
-  expect(briefReplies).toEqual([]);
+  expect(briefReplies.map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual([partial]);
 });
 
 // risk: data accuracy — native Claude thinking longer than the per-record bound must remain complete in Detailed.

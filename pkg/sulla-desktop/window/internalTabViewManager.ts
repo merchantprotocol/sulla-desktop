@@ -273,6 +273,12 @@ export class InternalTabViewManager {
     return true;
   }
 
+  /** Live chat tab renderers for the chat pane router. Read-only: never attaches, shows or focuses. */
+  chatTabHosts(): { tabId: string; contents: Electron.WebContents; descriptor: unknown }[] {
+    return [...this.tabs].filter(([, tab]) => !tab.crashed && !tab.transferring && !tab.owner.isDestroyed() && !tab.view.webContents.isDestroyed() && this.isChatTabDescriptor(tab.descriptor))
+      .map(([tabId, tab]) => ({ tabId, contents: tab.view.webContents, descriptor: tab.descriptor }));
+  }
+
   /** Find the live host window for a tab descriptor matching the predicate. */
   ownerForDescriptor(predicate: (descriptor: unknown) => boolean): Electron.BrowserWindow | null {
     for (const tab of this.tabs.values()) {

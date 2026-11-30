@@ -29,12 +29,34 @@ const WEB_PREFERENCES = {
   devTools: false,
 } as const;
 const WEB_PREFERENCES_ATTRIBUTE = 'nodeIntegration=no,contextIsolation=yes,sandbox=yes,webSecurity=yes,disableDialogs=yes,disablePopups=yes,experimentalFeatures=no,plugins=no,enableBlinkFeatures=,navigateOnDragDrop=no,nodeIntegrationInSubFrames=no,nodeIntegrationInWorker=no';
+const PUBLIC_WEB_PREFERENCES = { ...WEB_PREFERENCES, disablePopups: false } as const;
+const PUBLIC_WEB_PREFERENCES_ATTRIBUTE = WEB_PREFERENCES_ATTRIBUTE.replace('disablePopups=yes', 'disablePopups=no');
 const LINK_WINDOW_MS = 60_000;
 const LINK_LIMIT_PER_WINDOW = 5;
 const USER_GESTURE_WINDOW_MS = 1_000;
 
-/** Main-process security policy for the dedicated chat HTML guest session. */
+/**
+ * What one partition's guests are for. One policy instance guards one partition.
+ * - `html-preview`: chat HTML previews (data: documents and Files capability URLs);
+ *   the guest never leaves its document, and preview-looking guests in any other
+ *   partition are refused.
+ * - `public-web`: the chat pane's browser; top-level public http(s) pages. Popups
+ *   are never new windows: a popup right after the user's click/key opens as an
+ *   in-app tab, every other popup is denied.
+ */
+export interface GuestSessionPolicyOptions {
+  /** Prefix for log lines. */
+  readonly label:   string;
+  readonly content: 'html-preview' | 'public-web';
+}
+
+/** Main-process security policy for one dedicated, in-memory chat guest session. */
 export class InlineHtmlPreviewSessionPolicy {
+  /** The inline chat HTML preview partition (the default; unchanged behavior). */
+  static readonly HTML_PREVIEW: GuestSessionPolicyOptions = { label: 'InlineHtmlPreview', content: 'html-preview' };
+  /** The chat pane's web browser partition. */
+  static readonly PUBLIC_WEB: GuestSessionPolicyOptions = { label: 'ChatPaneWeb', content: 'public-web' };
+
   private readonly blockedNetworks = new BlockList();
   private readonly recentLinkOpens: number[] = [];
   private readonly initialDataUrls = new Map<string, { count: number; expiresAt: number }>();
@@ -49,6 +71,7 @@ export class InlineHtmlPreviewSessionPolicy {
     private readonly partition: string,
     private readonly logger: InlineHtmlPreviewSessionPolicyLogger,
     private readonly now: () => number = () => Date.now(),
+    private readonly options: GuestSessionPolicyOptions = InlineHtmlPreviewSessionPolicy.HTML_PREVIEW,
   ) {
     this.blockedNetworks.addSubnet('0.0.0.0', 8, 'ipv4');
     this.blockedNetworks.addSubnet('10.0.0.0', 8, 'ipv4');
@@ -93,14 +116,14 @@ export class InlineHtmlPreviewSessionPolicy {
     this.application.on('web-contents-created', (_event: ElectronEvent, contents: WebContents) => {
       contents.on('will-attach-webview', (event, webPreferences, params) => this.onWillAttachWebview(event, webPreferences, params));
       if (contents.session === this.session) this.protectPreviewContents(contents);
-      else if (contents.getType() === 'webview') this.protectOtherWebviewNavigation(contents);
+      else if (contents.getType() === 'webview' && !this.isPublicWeb) this.protectOtherWebviewNavigation(contents);
     });
   }
 
   private onWillAttachWebview(event: ElectronEvent, preferences: WebPreferences, params: Record<string, string>): void {
     const requestedPartition = params.partition || preferences.partition;
     const source = params.src || '';
-    const isPreviewGuest = requestedPartition === this.partition || this.isPreviewIntentSource(source);
+    const isPreviewGuest = requestedPartition === this.partition || (!this.isPublicWeb && this.isPreviewIntentSource(source));
     // webviewTag is also enabled for other trusted app surfaces. Only take
     // ownership of the dedicated HTML-preview guest (and obvious attempts to
     // load one outside its partition); unrelated app webviews keep their own
@@ -122,28 +145,37 @@ export class InlineHtmlPreviewSessionPolicy {
     if (preferences.webviewTag === true) failedChecks.push('webviewTag');
     if (preferences.devTools === true) failedChecks.push('devTools');
     if (Boolean(preferences.preload || params.preload)) failedChecks.push('preload');
-    if (disablePopups !== true) failedChecks.push('disablePopups');
-    if (allowPopups === true || allowPopups === 'true' || allowPopups === '') failedChecks.push('allowpopups');
+    // Public-web guests may request popups: every one still goes through the
+    // window-open handler, which never creates a window (see protectPreviewContents).
+    if (!this.isPublicWeb) {
+      if (disablePopups !== true) failedChecks.push('disablePopups');
+      if (allowPopups === true || allowPopups === 'true' || allowPopups === '') failedChecks.push('allowpopups');
+    }
     if (!this.isAllowedInitialSource(source)) failedChecks.push('source');
 
     if (failedChecks.length > 0) {
       event.preventDefault();
-      this.logger.warn(`[InlineHtmlPreview] rejected webview attachment; failed checks=${JSON.stringify(failedChecks)}`);
+      this.logger.warn(`[${ this.options.label }] rejected webview attachment; failed checks=${JSON.stringify(failedChecks)}`);
     }
 
     // Do not rely on renderer-supplied attributes even when rejecting this
     // attachment: every accepted guest is pinned to these exact preferences.
-    Object.assign(preferences, WEB_PREFERENCES, { partition: this.partition });
+    Object.assign(preferences, this.isPublicWeb ? PUBLIC_WEB_PREFERENCES : WEB_PREFERENCES, { partition: this.partition });
     delete preferences.preload;
     params.partition = this.partition;
-    params.webpreferences = WEB_PREFERENCES_ATTRIBUTE;
+    params.webpreferences = this.isPublicWeb ? PUBLIC_WEB_PREFERENCES_ATTRIBUTE : WEB_PREFERENCES_ATTRIBUTE;
     delete params.allowpopups;
     delete params.preload;
 
     if (this.isPreviewDataUrl(source)) this.addInitialDataUrl(source);
   }
 
+  private get isPublicWeb(): boolean {
+    return this.options.content === 'public-web';
+  }
+
   private isAllowedInitialSource(source: string): boolean {
+    if (this.isPublicWeb) return source === 'about:blank' || this.isPublicWebUrl(source);
     if (this.isPreviewDataUrl(source)) return true;
     return this.isAllowedPreviewUrl(source);
   }
@@ -166,11 +198,38 @@ export class InlineHtmlPreviewSessionPolicy {
       if (this.consumeRecentUserInput(contents)) void this.routeExternalLink(details.url).catch(() => undefined);
       return { action: 'deny' };
     });
+    if (this.isPublicWeb) {
+      this.protectPublicWebNavigation(contents);
+      return;
+    }
     contents.on('will-navigate', (event, url) => {
       if (this.isAllowedPreviewUrl(url) || this.consumeInitialDataUrl(url)) return;
       event.preventDefault();
       if (this.consumeRecentUserInput(contents)) void this.routeExternalLink(url).catch(() => undefined);
     });
+  }
+
+  /**
+   * The pane browser navigates its top-level page itself, but only to http(s)
+   * (private hosts are refused per request, including redirects). Anything else
+   * (app:, file:, data:, custom schemes) is cancelled before it commits.
+   */
+  private protectPublicWebNavigation(contents: WebContents): void {
+    contents.on('will-navigate', (event, url) => {
+      if (!this.isPublicWebUrl(url)) event.preventDefault();
+    });
+    contents.on('did-start-navigation', (_event, url, _isInPlace, isMainFrame) => {
+      if (isMainFrame && url !== 'about:blank' && !this.isPublicWebUrl(url)) contents.stop();
+    });
+  }
+
+  private isPublicWebUrl(candidate: string): boolean {
+    try {
+      const url = new URL(candidate);
+      return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
+    } catch {
+      return false;
+    }
   }
 
   private protectOtherWebviewNavigation(contents: WebContents): void {
@@ -233,7 +292,7 @@ export class InlineHtmlPreviewSessionPolicy {
     try { url = new URL(candidate) } catch { return true }
 
     if (url.protocol === 'app:' || url.protocol === 'file:') return true;
-    if (url.protocol === 'sulla-files-preview:') return !this.isAllowedCapabilityOrigin(url);
+    if (url.protocol === 'sulla-files-preview:') return this.isPublicWeb || !this.isAllowedCapabilityOrigin(url);
     if (url.protocol === 'data:' || url.protocol === 'blob:') return false;
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) return true;
     return this.isPrivateNetworkHost(url.hostname);

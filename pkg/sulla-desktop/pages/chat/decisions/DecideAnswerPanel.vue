@@ -6,6 +6,19 @@
 -->
 <template>
   <div
+    v-if="isPublishApproval"
+    :id="`decision-panel-${record.id}`"
+    class="decision-route-panel"
+    :data-decision-panel="record.id"
+  >
+    <header class="decision-route-panel-heading">
+      <h3>Publish approval</h3>
+      <button type="button" @click="panel.close(record)">Close</button>
+    </header>
+    <ChatPublishApprovalCard :record="record" :viewer-cap="520" />
+  </div>
+  <div
+    v-else
     :id="`decision-panel-${record.id}`"
     class="decision-route-panel"
     :data-decision-panel="record.id"
@@ -98,15 +111,19 @@
 </template>
 <script setup lang="ts">
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 
+import ChatPublishApprovalCard from '../components/publishApproval/ChatPublishApprovalCard.vue';
 import type { DecideAnswerPanelController } from './DecideAnswerPanelController';
 import type { DecisionConversationOpener } from './DecisionConversationOpener';
 
-defineProps<{
+const props = defineProps<{
   record: DecisionRecord;
   panel: DecideAnswerPanelController;
   opener: DecisionConversationOpener;
 }>();
+
+const isPublishApproval = PublishApprovalViewBuilder.isPublishApproval(props.record);
 </script>
 <style scoped>
 .decision-route-panel { grid-column: 1 / -1; min-width: 0; padding: 16px 18px; margin: 4px 0 10px 36px; border: 1px solid var(--border-default); border-radius: 12px; background: var(--bg-surface); color: var(--text-secondary); }

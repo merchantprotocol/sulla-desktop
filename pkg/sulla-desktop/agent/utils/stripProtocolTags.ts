@@ -133,7 +133,11 @@ const PARTIAL_WRAPPER_START_RE = /<(AGENT_DONE|AGENT_BLOCKED|AGENT_CONTINUE|ABOR
  */
 export function stripProtocolTagsStreaming(text: string | null | undefined): string {
   if (!text) return '';
-  const cleaned = stripProtocolTags(unwrapFormattedDoneReply(text, true) ?? text);
+  // Keep durable A2A markers intact for the renderer. Converting them to
+  // readable model-history text here leaks their private body into Standard
+  // and Brief; the renderer uses the marker to hide the bubble and build a
+  // Detailed agent-message row instead.
+  const cleaned = stripProtocolTagsForUi(unwrapFormattedDoneReply(text, true) ?? text);
   const match = cleaned.match(PARTIAL_WRAPPER_START_RE);
   if (match) return cleaned.slice(0, match.index).trim();
   return holdBackPartialOpener(cleaned);

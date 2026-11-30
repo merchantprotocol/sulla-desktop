@@ -13,6 +13,7 @@
     chat:tab:<tabId>        → ThreadId (last active thread per tab)
 */
 
+import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import type { ThreadPersister } from '../controller/ChatController';
 import type { ThreadState }     from '../models/Thread';
@@ -55,7 +56,8 @@ function linkHistoryThreads(links: { id: string; threadId: string }[]): void {
 }
 
 export class LocalStoragePersister implements ThreadPersister {
-  constructor() {
+  /** Chips read back from the cache or the DB are re-validated before the transcript sees them. */
+  constructor(private readonly chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator()) {
     try {
       this.gcOnce();
     } catch (e) { console.warn('[LocalStoragePersister] startup GC failed:', e); }
@@ -119,7 +121,7 @@ export class LocalStoragePersister implements ThreadPersister {
   load(id: ThreadId): ThreadState | null {
     try {
       const raw = localStorage.getItem(KEY(id));
-      if (raw) return JSON.parse(raw) as ThreadState;
+      if (raw) return this.chips.threadState(JSON.parse(raw) as ThreadState);
 
       // localStorage miss — try to load from database (sync version unavailable)
       // The async fallback is handled in ChatPage.vue's onActivate()
@@ -142,7 +144,7 @@ export class LocalStoragePersister implements ThreadPersister {
     try {
       // Try localStorage first, unless the caller needs the full DB thread behind a tail-only cache.
       const raw = opts.preferDatabase ? null : localStorage.getItem(KEY(id));
-      if (raw) return JSON.parse(raw) as ThreadState;
+      if (raw) return this.chips.threadState(JSON.parse(raw) as ThreadState);
 
       // localStorage miss — load from database. An IPC/DB failure is NOT
       // "not found": throw so callers keep their tab→thread pointer instead
@@ -151,15 +153,16 @@ export class LocalStoragePersister implements ThreadPersister {
       if (!result?.success) throw new Error(result?.error || 'chat-messages:load failed');
       if (result.data) {
         // The capped cache copy stays as it is; never write a full oversized thread into it.
-        if (opts.preferDatabase) return result.data as ThreadState;
+        const loaded = this.chips.threadState(result.data as ThreadState);
+        if (opts.preferDatabase) return loaded;
         // Restore to localStorage for next time
         try {
-          localStorage.setItem(KEY(id), JSON.stringify(result.data));
+          localStorage.setItem(KEY(id), JSON.stringify(loaded));
         } catch (e) {
           // localStorage might be full, but we still have DB data
           console.warn('[LocalStoragePersister] Could not restore to localStorage:', e);
         }
-        return result.data as ThreadState;
+        return loaded;
       }
       return null;
     } catch (err) {

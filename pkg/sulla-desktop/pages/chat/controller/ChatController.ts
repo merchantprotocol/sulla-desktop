@@ -114,6 +114,16 @@ export type InjectHandler = (
   opts?: SendOptions,
 ) => void | Promise<void>;
 
+/**
+ * One explicit open of a chat artifact. `sequence` grows on every openArtifact call,
+ * so a repeat open of the artifact that is already active is still observable
+ * (activeId alone does not change then).
+ */
+export interface ArtifactOpenRequest {
+  artifactId: ArtifactId;
+  sequence:   number;
+}
+
 export interface ThreadPersister {
   save(state: ThreadState): void | Promise<void>;
   load(id: ThreadId): ThreadState | null | Promise<ThreadState | null>;
@@ -134,6 +144,8 @@ export class ChatController {
   readonly staged:     Ref<Attachment[]>;
   readonly voice:      Ref<VoiceState>;
   readonly artifacts:  Ref<{ list: Artifact[]; activeId: ArtifactId | null }>;
+  /** The latest openArtifact call; changes on every call, even for the already-active artifact. */
+  readonly artifactOpens: Ref<ArtifactOpenRequest | null>;
   readonly popover:    Ref<PopoverState>;
   readonly modals:     Ref<ModalState>;
   readonly sidebar:    Ref<SidebarState>;
@@ -169,6 +181,7 @@ export class ChatController {
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
   private timers = new Set<ReturnType<typeof setInterval>>();
+  private artifactOpenSequence = 0;
 
   constructor(opts: ChatControllerOptions = {}) {
     this.persister = opts.persister;
@@ -190,6 +203,7 @@ export class ChatController {
     this.staged = ref([...initial.staged]);
     this.voice = ref(initial.voice);
     this.artifacts = ref(this.restoreArtifacts(initial));
+    this.artifactOpens = ref(null);
     this.popover = ref(initial.popover);
     this.modals = ref(initial.modals);
     this.sidebar = ref(initial.sidebar);
@@ -903,6 +917,7 @@ export class ChatController {
     );
     if (existing) {
       this.artifacts.value = { list: this.artifacts.value.list, activeId: existing.id };
+      this.recordArtifactOpen(existing.id);
       return existing.id;
     }
     const artifact: Artifact = {
@@ -918,8 +933,14 @@ export class ChatController {
       list:     [...this.artifacts.value.list, artifact],
       activeId: artifact.id,
     };
+    this.recordArtifactOpen(artifact.id);
     this.bus.emit({ kind: 'artifactOpened', threadId: this.thread.value.id, artifactId: artifact.id });
     return artifact.id;
+  }
+
+  private recordArtifactOpen(artifactId: ArtifactId): void {
+    this.artifactOpenSequence += 1;
+    this.artifactOpens.value = { artifactId, sequence: this.artifactOpenSequence };
   }
 
   switchArtifact(id: ArtifactId): void {
