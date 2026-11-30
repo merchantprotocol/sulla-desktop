@@ -25,6 +25,7 @@ Sulla's v7 memory is a subject-scoped PostgreSQL store in the `subject_memory` s
 - DO: Treat seeded Sulla facts as product reference, then verify volatile state and exact tool parameters live.
 - DO: Treat inferred conclusions and old episodes as fallible context; confirm before consequential action.
 - DO: Keep a durable fact that needs a document as a file under `Memory/`; rules the human states are recorded automatically.
+- DO: When the human asks to drop or change a remembered rule or skill, find its id with `memory/search_items` and soft-retire it with `memory/retire_item` (add `replacement_text` to correct it). Never edit or delete memory rows directly.
 - DON'T: Use memory for temporary task status. Use the project's `TASKS.md`.
 - DON'T: Assume absence from recall means absence from memory. Search explicitly when history matters.
 

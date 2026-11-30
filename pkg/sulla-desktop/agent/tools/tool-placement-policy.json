@@ -216,6 +216,7 @@
       "memory/pack_install",
       "memory/pack_sync",
       "memory/recall_index_store",
+      "memory/retire_item",
       "meta/exec",
       "meta/exechost",
       "meta/execute_workflow",
