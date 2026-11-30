@@ -12,7 +12,7 @@ import '../../Support/TestHomeEnv';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { send } = vi.hoisted(() => ({ send: vi.fn(async() => true) }));
+const { send } = vi.hoisted(() => ({ send: vi.fn(async(_channel: string, _message: unknown) => true) }));
 vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send }) }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test' } }, app: { getVersion: () => 'test', getPath: () => '/tmp', isPackaged: false } }));
 

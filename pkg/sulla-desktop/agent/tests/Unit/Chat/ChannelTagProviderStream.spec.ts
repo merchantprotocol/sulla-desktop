@@ -24,7 +24,7 @@ vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'te
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
-const { channelSend } = vi.hoisted(() => ({ channelSend: vi.fn(async() => true) }));
+const { channelSend } = vi.hoisted(() => ({ channelSend: vi.fn(async(_channel: string, _message: any) => true) }));
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({
   getWebSocketClientService: () => ({ send: channelSend }),
 }));
@@ -89,7 +89,7 @@ class ProviderStreamHarness {
 }
 
 function cliProvider(providerId: 'claude-code' | 'codex', script: (callbacks: any) => Promise<string>): any {
-  const provider: any = providerId === 'claude-code' ? new ClaudeCodeService() : new CodexService('gpt-5.5', 'medium');
+  const provider: any = providerId === 'claude-code' ? new ClaudeCodeService() : new CodexService();
   provider.getModel = () => `fixture-${ providerId }`;
   provider.getAccountId = async() => undefined;
   provider.recordMeterableTokens = async() => {};
@@ -158,8 +158,8 @@ it.each(['claude-code', 'codex'] as const)('filters and routes channel blocks th
   // Exactly once each, across the live stream and the final processComplete pass.
   expect(channelSend).toHaveBeenCalledTimes(3);
   expect(channelSend.mock.calls.map(call => call[0])).toEqual(['account-manager', 'heartbeat', 'coding-manager']);
-  expect(channelSend.mock.calls[0][1].data.envelope).toMatchObject({ targetId, body: longBody });
-  expect(channelSend.mock.calls[2][1].data.envelope).toMatchObject({ targetId: 'job-7', body: legacyBody });
+  expect(channelSend.mock.calls[0]![1].data.envelope).toMatchObject({ targetId, body: longBody });
+  expect(channelSend.mock.calls[2]![1].data.envelope).toMatchObject({ targetId: 'job-7', body: legacyBody });
 
   const persistedText = stripProtocolTagsForUi(reply.content);
   const storedReply = { id: asMessageId(`provider-${ providerId }`), kind: 'sulla', createdAt: 10, text: persistedText } satisfies Message;
