@@ -56,6 +56,7 @@ export class VaultBrokerServiceProvider {
         (input, init) => import('./desktopTransport').then(runtime => runtime.desktopVaultFetch(input, init)),
         (input, init) => import('./desktopTransport').then(runtime => runtime.desktopVaultTransport.fetchStream(input, init)),
         () => this.invalidatePrincipalCache(),
+        async() => (await import('./desktopTransport')).loadDesktopApprovalIdentity(),
       );
     } else this.configuredBroker = null;
     return this.configuredBroker;

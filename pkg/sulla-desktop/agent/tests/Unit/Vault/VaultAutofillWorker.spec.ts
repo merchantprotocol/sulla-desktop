@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { runInNewContext } from 'node:vm';
+import { webcrypto } from 'node:crypto';
+import { TextDecoder } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -15,6 +17,7 @@ import type { IntegrationAccount, IntegrationValue } from '../../../services/Int
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
+import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 
 interface LoginFixture {
   accountId: string;
@@ -48,10 +51,6 @@ class InMemoryWebsiteLoginService {
     return value === undefined ? null : this.value(property, value);
   }
 
-  async getFormValues(_integrationId: string, _accountId?: string): Promise<IntegrationValue[]> {
-    return Object.entries(this.values).map(([property, value]) => this.value(property, value));
-  }
-
   private value(property: string, value: string): IntegrationValue {
     return {
       value_id: -1,
@@ -70,8 +69,24 @@ class FakeTabViewManager {
   readonly scripts: Array<{ tabId: string; script: string }> = [];
   readonly filledFields = { username: '', password: '' };
   executeResult: unknown;
+  private executionCount = 0;
+  private readonly pageWindow: Record<string, any>;
 
-  constructor(public targetUrl = 'https://login.example.test/sign-in', private readonly availableAssetId = 'tab-one') {}
+  constructor(public targetUrl = 'https://login.example.test/sign-in', private readonly availableAssetId = 'tab-one') {
+    this.pageWindow = {
+      crypto: webcrypto,
+      atob: globalThis.atob,
+      location: { origin: new URL(targetUrl).origin },
+      sullaBridge: {
+        detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
+        setValue: (handle: string, value: string) => {
+          if (handle === 'username') this.filledFields.username = value;
+          if (handle === 'password') this.filledFields.password = value;
+          return true;
+        },
+      },
+    };
+  }
 
   getWebContents(tabId: string): { getURL: () => string } | null {
     return tabId === this.availableAssetId ? { getURL: () => this.targetUrl } : null;
@@ -79,19 +94,24 @@ class FakeTabViewManager {
 
   async executeJavaScript(tabId: string, script: string): Promise<unknown> {
     this.scripts.push({ tabId, script });
-    if (this.executeResult !== undefined) return this.executeResult;
-    return runInNewContext(script, {
-      window: {
-        sullaBridge: {
-          detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
-          setValue: (handle: string, value: string) => {
-            if (handle === 'username') this.filledFields.username = value;
-            if (handle === 'password') this.filledFields.password = value;
-            return true;
-          },
-        },
-      },
-    });
+    this.executionCount++;
+    if (this.executeResult !== undefined && this.executionCount === 2) return this.executeResult;
+    const result = await runInNewContext(script, { window: this.pageWindow, TextDecoder });
+    return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
+  }
+}
+
+class InMemoryWebsiteLoginFillBroker {
+  readonly requests: Array<{ accountId: string; displayNameCandidate?: string }> = [];
+  private readonly cipher = new WebsiteLoginFillEnvelopeCipher();
+
+  async prepareWebsiteLoginFill(accountId: string, publicKey: unknown, displayNameCandidate?: string) {
+    this.requests.push({ accountId, displayNameCandidate });
+    if (accountId !== 'account-17') throw new Error('Website login unavailable');
+    const encrypted = this.cipher.prepare(publicKey, username, password);
+    const label = displayNameCandidate?.trim() ?? '';
+    const accountNameSafe = Boolean(label && label.toLowerCase() !== accountId.toLowerCase() && !label.toLowerCase().includes(username.toLowerCase()));
+    return { ...encrypted, accountNameSafe };
   }
 }
 
@@ -128,15 +148,17 @@ function createWorker(options: {
   const tabs = new FakeTabViewManager(options.targetUrl);
   if (options.executeResult !== undefined) tabs.executeResult = options.executeResult;
   const access = new AgentCredentialAccess();
+  const broker = new InMemoryWebsiteLoginFillBroker();
   const handlerFactory = (websiteService: any, credentialAccess: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
     () => websiteService,
     tabs as any,
     () => options.unlocked ?? true,
     credentialAccess,
+    () => broker,
   );
   const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, access);
 
-  return { worker, service, tabs };
+  return { worker, service, tabs, broker };
 }
 
 describe('VaultAutofillWorker', () => {
@@ -148,7 +170,7 @@ describe('VaultAutofillWorker', () => {
 
   // risk: sign-in and credential egress
   it('fills with autofill access and returns only filled, safe account name, and origin', async() => {
-    const { worker, tabs } = createWorker();
+    const { worker, tabs, broker } = createWorker();
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test/' });
 
@@ -157,12 +179,18 @@ describe('VaultAutofillWorker', () => {
     expect(result.responseString).toContain('filled=true');
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
-    expect(tabs.scripts).toHaveLength(1);
+    const logOutput = JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
+    expect(logOutput).not.toContain(username);
+    expect(logOutput).not.toContain(password);
+    expect(tabs.scripts).toHaveLength(2);
     expect(tabs.filledFields).toEqual({ username, password });
-    expect(tabs.scripts[0].script).toContain(JSON.stringify(username));
-    expect(tabs.scripts[0].script).toContain(JSON.stringify(password));
-    expect(tabs.scripts[0].script).not.toContain('.usernameField.value');
-    expect(tabs.scripts[0].script).not.toContain('.passwordField.value');
+    expect(broker.requests).toHaveLength(1);
+    expect(tabs.scripts.map(call => call.script).join('\n')).not.toContain(username);
+    expect(tabs.scripts.map(call => call.script).join('\n')).not.toContain(password);
+    expect(tabs.scripts[0].script).toContain('exportKey');
+    expect(tabs.scripts[1].script).toContain('RSA-OAEP');
+    expect(tabs.scripts[1].script).not.toContain('.usernameField.value');
+    expect(tabs.scripts[1].script).not.toContain('.passwordField.value');
   });
 
   // risk: sign-in and credential egress
@@ -172,7 +200,7 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
 
     expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
-    expect(tabs.scripts).toHaveLength(1);
+    expect(tabs.scripts).toHaveLength(2);
     expect(tabs.filledFields).toEqual({ username, password });
   });
 
@@ -237,6 +265,25 @@ describe('VaultAutofillWorker', () => {
     expect(tabs.scripts).toHaveLength(0);
   });
 
+  // risk: sign-in with a missing, empty, or unknown account
+  it('fails cleanly for missing, empty, and unknown account ids at the handler boundary', async() => {
+    const { service, tabs, broker } = createWorker();
+    const handler = new WebsiteLoginAutofillHandler(
+      () => service as any,
+      tabs as any,
+      () => true,
+      new AgentCredentialAccess(),
+      () => broker,
+    );
+
+    for (const accountId of [undefined, '   ', 'missing-account']) {
+      const result = await handler.handle({ accountId, tabId: 'tab-one', origin: 'https://login.example.test' });
+      expect(result.filled).toBe(false);
+    }
+    expect(tabs.scripts).toHaveLength(2);
+    expect(broker.requests).toEqual([{ accountId: 'missing-account', displayNameCandidate: undefined }]);
+  });
+
   // risk: duplicate sign-in and credential egress
   it('fills again on a second call and never returns the secret values', async() => {
     const { worker, tabs } = createWorker();
@@ -244,7 +291,7 @@ describe('VaultAutofillWorker', () => {
     const first = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
     const second = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
-    expect(tabs.scripts).toHaveLength(2);
+    expect(tabs.scripts).toHaveLength(4);
     for (const result of [first, second]) {
       expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
       expect(JSON.stringify(result)).not.toContain(username);
@@ -264,12 +311,13 @@ describe('VaultAutofillWorker', () => {
 
   // risk: credential egress through the page execution result
   it('returns only booleans from the main-process handler even if executeJavaScript returns secrets', async() => {
-    const { tabs, service } = createWorker({ executeResult: { username, password } });
+    const { tabs, service, broker } = createWorker({ executeResult: { username, password } });
     const handler = new WebsiteLoginAutofillHandler(
       () => service as any,
       tabs as any,
       () => true,
       new AgentCredentialAccess(),
+      () => broker,
     );
 
     const result = await handler.handle({
@@ -282,6 +330,8 @@ describe('VaultAutofillWorker', () => {
 
     expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'allowed', 'filled']);
     expect(Object.values(result).every(value => typeof value === 'boolean')).toBe(true);
+    expect(result).not.toHaveProperty('username');
+    expect(result).not.toHaveProperty('password');
     expect(result).toEqual({ allowed: true, filled: false, accountNameSafe: true });
     expect(JSON.stringify(result)).not.toContain(username);
     expect(JSON.stringify(result)).not.toContain(password);
@@ -292,7 +342,7 @@ describe('VaultAutofillWorker', () => {
     const { worker, tabs } = createWorker({ unlocked: false });
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
-    const logOutput = JSON.stringify(loggingMock.log.mock.calls);
+    const logOutput = JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
 
     expect(result.successBoolean).toBe(false);
     expect(tabs.scripts).toHaveLength(0);
@@ -310,7 +360,7 @@ describe('VaultAutofillWorker', () => {
       const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
       expect(result.successBoolean).toBe(true);
-      expect(tabs.scripts).toHaveLength(1);
+      expect(tabs.scripts).toHaveLength(2);
     } finally {
       if (oldMode === undefined) delete process.env.SULLA_VAULT_MODE;
       else process.env.SULLA_VAULT_MODE = oldMode;

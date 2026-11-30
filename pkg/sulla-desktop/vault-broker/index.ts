@@ -30,6 +30,7 @@ import type {
   AccountPasswordRewrapResponse,
   VaultDeviceApprovalWrapRequest, VaultEnrollmentWrapRequest, VaultEnrollmentAdoptRequest,
   RecoveryKeyRotateResponse,
+  BrokerWebsiteLoginFillAction,
 } from '../../../services/sulla-vault/src/contracts';
 
 export type {
@@ -48,6 +49,7 @@ export type {
   BrokerRelayCreateRequest,
   BrokerRelayCreateResponse,
   BrokerRelaySendRequest,
+  BrokerWebsiteLoginFillAction,
   LocalVaultErrorResponse,
   SullaCloudSessionAdoptRequest,
   SullaCloudSessionResponse,
@@ -150,6 +152,7 @@ export class LocalVaultBrokerClient {
     private readonly transport: VaultBrokerFetch = (input, init) => fetch(input, init),
     private readonly streamTransport: VaultBrokerFetch = transport,
     private readonly invalidatePrincipal: () => void = () => {},
+    private readonly desktopApprovalIdentity?: VaultBrokerIdentityProvider,
   ) {
     this.endpoint = assertEndpoint(endpoint);
     if (typeof identity !== 'function' && (!identity.serviceId || !identity.serviceToken)) {
@@ -218,6 +221,29 @@ export class LocalVaultBrokerClient {
     }
     const response = await this.request(`/v1/broker/integrations/${ encodeURIComponent(integrationId) }/active-account`, 'PUT', { accountId }, signal);
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
+  }
+
+  /** Fetches a renderer-encrypted website login action; credential plaintext never enters this client. */
+  async prepareWebsiteLoginFill(
+    accountId: string,
+    publicKey: unknown,
+    displayNameCandidate?: string,
+    signal?: AbortSignal,
+  ): Promise<BrokerWebsiteLoginFillAction> {
+    if (!this.desktopApprovalIdentity) {
+      throw new VaultBrokerError('vault_unavailable', 'Desktop website-login fill identity is not configured', 503);
+    }
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId) ||
+        !publicKey || typeof publicKey !== 'object' || Array.isArray(publicKey) ||
+        (displayNameCandidate !== undefined && typeof displayNameCandidate !== 'string')) {
+      throw new VaultBrokerError('invalid_operation', 'Website login fill request is invalid', 400);
+    }
+    const response = await this.request('/v1/broker/website-login/fill-action', 'POST', {
+      accountId,
+      publicKey,
+      displayNameCandidate,
+    }, signal, this.transport, this.desktopApprovalIdentity);
+    return response.json() as Promise<BrokerWebsiteLoginFillAction>;
   }
 
   async executeStream(request: BrokerExecuteRequest, signal?: AbortSignal): Promise<Response> {
@@ -305,11 +331,12 @@ export class LocalVaultBrokerClient {
     body?: unknown,
     signal?: AbortSignal,
     transport = this.transport,
+    identityProvider: VaultBrokerServiceIdentity | VaultBrokerIdentityProvider = this.identity,
   ): Promise<Response> {
     try {
       const response = await transport(`${ this.endpoint }${ path }`, {
         method,
-        headers: await this.serviceHeaders(body !== undefined),
+        headers: await this.serviceHeaders(body !== undefined, identityProvider),
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal,
       });
@@ -353,8 +380,11 @@ export class LocalVaultBrokerClient {
     }
   }
 
-  private async serviceHeaders(json: boolean): Promise<Record<string, string>> {
-    const identity = typeof this.identity === 'function' ? await this.identity() : this.identity;
+  private async serviceHeaders(
+    json: boolean,
+    identityProvider: VaultBrokerServiceIdentity | VaultBrokerIdentityProvider = this.identity,
+  ): Promise<Record<string, string>> {
+    const identity = typeof identityProvider === 'function' ? await identityProvider() : identityProvider;
     if (!identity.serviceId || !identity.serviceToken) {
       throw new VaultBrokerError('vault_unavailable', 'Vault broker service identity is not configured', 503);
     }
