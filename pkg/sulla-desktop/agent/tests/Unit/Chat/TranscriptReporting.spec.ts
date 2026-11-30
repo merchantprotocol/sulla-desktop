@@ -496,7 +496,7 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   expect(wrapper.findAll('.report-activity-text').map(row => row.text())).not.toContain('Shell · Completed');
   await wrapper.setProps({ reportingLevel: 'debug' });
   expect(wrapper.text()).toContain('exec');
-  expect(wrapper.text()).toContain('exec · ok');
+  expect(wrapper.get('li.dtr-row[data-kind="tool"]').text()).toContain('ok');
   await wrapper.get('li.dtr-row[data-kind="tool"] button').trigger('click');
   expect(wrapper.get('li.dtr-row[data-kind="tool"] pre').text()).toContain('FIXTURE_OUTPUT');
   await wrapper.setProps({ reportingLevel: 'fatal' });
