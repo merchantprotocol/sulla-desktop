@@ -22,6 +22,7 @@ class VueSfcTestPlugin implements Plugin {
     const { descriptor, errors } = parse(source, { filename: id });
 
     if (errors.length) throw errors[0];
+    if (!descriptor.script && !descriptor.scriptSetup) return null;
     const compiled = compileScript(descriptor, {
       id:       `data-v-${ Buffer.from(id).toString('hex').slice(-8) }`,
       inlineTemplate: true,

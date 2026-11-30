@@ -22,7 +22,8 @@ export interface ReconcileServiceOptions {
  * A failed registry refresh is never fatal: compose then starts the service
  * from the image already present in the VM (`--pull never`). If `up` itself
  * fails (for example a container left over from an older definition that can
- * no longer start), the service is recreated once from the current definition.
+ * no longer start), other services are recreated once from the current definition.
+ * Vault is different: a health-related start failure must never force-replace its container.
  */
 export async function reconcileComposeService(options: ReconcileServiceOptions): Promise<void> {
   const {
@@ -46,6 +47,10 @@ export async function reconcileComposeService(options: ReconcileServiceOptions):
     await run(...up, service);
   } catch (error) {
     checkpoint();
+    if (service === 'sulla_vault') {
+      log.warn('[Sulla] Could not start sulla_vault with normal compose up; will not force-recreate the vault.');
+      throw error;
+    }
     log.warn(`[Sulla] Could not start ${ service } as-is; recreating it from the current definition:`, error);
     await run(...up, '--force-recreate', service);
   }

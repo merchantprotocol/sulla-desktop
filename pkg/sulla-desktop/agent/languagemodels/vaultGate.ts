@@ -4,44 +4,62 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Lets CLI recovery tell a vault outage apart from a provider fault, and wait
- * for the vault to come back instead of spending retries that cannot succeed.
+ * Lets provider recovery distinguish a locked vault from an unreachable one
+ * without holding the caller for minutes while waiting for an unlock/restart.
  */
 
 import { vaultHealthMonitor, type VaultFailureKind, type VaultHealthMonitor } from '@pkg/vault-broker/vaultHealth';
-import { VaultUnreachable } from './failures';
+import { VaultLocked, VaultUnreachable } from './failures';
 
 export interface VaultGate {
   /** Vault cause recorded by the provider bridge at or after `since` (ms epoch). */
   failureSince(since: number): VaultFailureKind | undefined;
-  /** Resolves true once the vault answers and is unlocked; false on timeout or abort. */
+  /** Returns true when available, false only when aborted; rejects with a typed vault error otherwise. */
   waitUntilAvailable(signal?: AbortSignal): Promise<boolean>;
 }
 
-/** How long a run waits for the vault before reporting it, e.g. while the user unlocks. */
-export const VAULT_WAIT_TIMEOUT_MS = 15 * 60_000;
-const VAULT_POLL_MS = 3_000;
+export const VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS = 5_000;
+export const VAULT_RETRY_INITIAL_BACKOFF_MS = 100;
+const VAULT_RETRY_MAX_BACKOFF_MS = 500;
 
-/** Resolves true when the vault answers and is unlocked. */
-export type VaultAvailabilityProbe = () => Promise<boolean>;
+export type VaultAvailability = 'unlocked' | 'locked' | 'unreachable';
+export type VaultAvailabilityProbe = (signal: AbortSignal) => Promise<VaultAvailability>;
+
+/** Short, clear locked-vault failure while preserving existing VaultLocked classification. */
+export class VaultLockedError extends VaultLocked {
+  constructor(cause?: unknown) {
+    super('vault', { status: 423, cause });
+    this.name = 'VaultLockedError';
+    this.message = 'vault is locked';
+  }
+}
+
+/** Bounded unavailable-vault failure while preserving existing VaultUnreachable classification. */
+export class VaultUnavailableError extends VaultUnreachable {
+  constructor(cause?: unknown) {
+    super('vault', { status: 503, cause });
+    this.name = 'VaultUnavailableError';
+    this.message = 'vault is unavailable';
+  }
+}
 
 export class VaultAvailabilityGate implements VaultGate {
   constructor(
     private readonly health: VaultHealthMonitor = vaultHealthMonitor,
-    private readonly timeoutMs = VAULT_WAIT_TIMEOUT_MS,
-    private readonly pollMs = VAULT_POLL_MS,
-    private readonly probe: VaultAvailabilityProbe = VaultAvailabilityGate.brokerUnlocked,
+    private readonly timeoutMs = VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS,
+    private readonly initialBackoffMs = VAULT_RETRY_INITIAL_BACKOFF_MS,
+    private readonly probe: VaultAvailabilityProbe = VaultAvailabilityGate.brokerAvailability,
   ) {}
 
-  /** Default probe: asks the configured credential broker whether the vault is unlocked. */
-  static async brokerUnlocked(): Promise<boolean> {
+  /** Default probe: status distinguishes a locked response from a transport outage. */
+  static async brokerAvailability(signal: AbortSignal): Promise<VaultAvailability> {
     try {
       const { configuredVaultBrokerProvider } = await import('@pkg/vault-broker');
-      const status = await configuredVaultBrokerProvider.requireConfiguredCredentialBroker().status(AbortSignal.timeout(5_000));
+      const status = await configuredVaultBrokerProvider.requireConfiguredCredentialBroker().status(signal);
 
-      return status.unlocked === true;
-    } catch {
-      return false;
+      return status.unlocked === true ? 'unlocked' : 'locked';
+    } catch (error) {
+      return VaultAvailabilityGate.isLockedFailure(error) ? 'locked' : 'unreachable';
     }
   }
 
@@ -50,19 +68,94 @@ export class VaultAvailabilityGate implements VaultGate {
   }
 
   async waitUntilAvailable(signal?: AbortSignal): Promise<boolean> {
-    const deadline = Date.now() + this.timeoutMs;
+    const deadline = Date.now() + Math.max(0, this.timeoutMs);
+    let backoffMs = Math.max(1, this.initialBackoffMs);
 
     while (!signal?.aborted) {
-      if (await this.probe()) {
+      const remainingMs = deadline - Date.now();
+
+      if (remainingMs <= 0) throw new VaultUnavailableError();
+      const availability = await this.probeWithin(remainingMs, signal);
+
+      if (availability === 'aborted' || signal?.aborted) return false;
+      if (availability === 'locked') throw new VaultLockedError();
+      if (availability === 'unlocked') {
         this.health.recordSuccess();
 
         return true;
       }
-      if (Date.now() >= deadline) return false;
-      await new Promise(resolve => setTimeout(resolve, this.pollMs).unref?.());
+      if (availability === 'timed-out' || Date.now() >= deadline) throw new VaultUnavailableError();
+      if (!await this.waitBeforeRetry(Math.min(backoffMs, deadline - Date.now()), signal)) return false;
+      backoffMs = Math.min(backoffMs * 2, VAULT_RETRY_MAX_BACKOFF_MS);
     }
 
     return false;
+  }
+
+  private probeWithin(timeoutMs: number, signal?: AbortSignal): Promise<VaultAvailability | 'timed-out' | 'aborted'> {
+    if (signal?.aborted) return Promise.resolve('aborted');
+
+    const controller = new AbortController();
+
+    return new Promise(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (availability: VaultAvailability | 'timed-out' | 'aborted'): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(availability);
+      };
+      const onAbort = (): void => {
+        controller.abort();
+        finish('aborted');
+      };
+
+      timer = setTimeout(() => {
+        controller.abort();
+        finish('timed-out');
+      }, timeoutMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+
+        return;
+      }
+
+      void Promise.resolve().then(() => this.probe(controller.signal)).then(
+        availability => finish(availability),
+        error => finish(VaultAvailabilityGate.isLockedFailure(error) ? 'locked' : 'unreachable'),
+      );
+    });
+  }
+
+  private waitBeforeRetry(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false);
+
+    return new Promise(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (shouldContinue: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(shouldContinue);
+      };
+      const onAbort = (): void => finish(false);
+
+      timer = setTimeout(() => finish(true), delayMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
+  }
+
+  private static isLockedFailure(error: unknown, depth = 0): boolean {
+    if (!error || typeof error !== 'object' || depth >= 8) return false;
+    const failure = error as { status?: unknown; code?: unknown; cause?: unknown };
+
+    return failure.status === 423 || failure.code === 'vault_locked' || VaultAvailabilityGate.isLockedFailure(failure.cause, depth + 1);
   }
 }
 
@@ -72,7 +165,10 @@ export class VaultUnreachableRecovery {
 
   async replayPrimary<T>(failure: VaultUnreachable, replay: () => Promise<T>, signal?: AbortSignal, unsafeToReplay = false): Promise<T> {
     if (unsafeToReplay) throw failure;
-    if (!await this.gate.waitUntilAvailable(signal)) throw failure;
+    if (!await this.gate.waitUntilAvailable(signal)) {
+      if (signal?.aborted) throw signal.reason ?? new Error('Operation aborted');
+      throw new VaultUnavailableError(failure);
+    }
     if (signal?.aborted) throw signal.reason ?? new Error('Operation aborted');
 
     return replay();
@@ -80,5 +176,6 @@ export class VaultUnreachableRecovery {
 }
 
 /** @deprecated use new VaultAvailabilityGate(); removed in the final OOP cleanup PR. */
-export const createVaultGate = (timeoutMs = VAULT_WAIT_TIMEOUT_MS, pollMs = VAULT_POLL_MS): VaultGate =>
-  new VaultAvailabilityGate(vaultHealthMonitor, timeoutMs, pollMs);
+export const createVaultGate = (
+  timeoutMs = VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS, initialBackoffMs = VAULT_RETRY_INITIAL_BACKOFF_MS,
+): VaultGate => new VaultAvailabilityGate(vaultHealthMonitor, timeoutMs, initialBackoffMs);

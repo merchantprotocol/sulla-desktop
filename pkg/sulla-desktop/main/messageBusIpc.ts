@@ -8,12 +8,10 @@
 // through the main-process IpcMessageBus.
 
 import type { IpcController, IpcMainRegistrar } from './ipc/IpcController';
+import type { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
 
 /** The IpcMessageBus surface this controller uses. */
-export interface MessageBusPort {
-  dispatch(channelId: string, message: unknown): unknown;
-  send(connectionId: string, message: unknown): Promise<boolean>;
-}
+export type MessageBusPort = Pick<IpcMessageBus, 'dispatch' | 'setOutboundListener'>;
 
 export interface MessageBusIpcDependencies {
   bus(): MessageBusPort;
@@ -76,17 +74,7 @@ export class MessageBusIpcController implements IpcController {
       return true;
     });
 
-    // Monkey-patch bus.send() so main-process messages also reach renderer windows
-    const originalSend = bus.send.bind(bus);
-    bus.send = async(connectionId: string, message: unknown): Promise<boolean> => {
-      const result = await originalSend(connectionId, message);
-      // After dispatching in main, also broadcast to all subscribed renderers
-      // Normalize the message for broadcast
-      const msg = typeof message === 'object' && message && 'type' in message ? message : { type: 'message', data: message };
-      this.broadcastToRenderers(connectionId, msg);
-
-      return result;
-    };
+    bus.setOutboundListener((channelId, message) => this.broadcastToRenderers(channelId, message));
 
     this.deps.log('[MessageBusIpc] IPC bridge initialized');
   }

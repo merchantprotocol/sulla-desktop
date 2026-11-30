@@ -5,6 +5,7 @@
 
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import https from 'node:https';
+import { performance } from 'node:perf_hooks';
 
 import type { BrokerExecuteResponse } from '../contracts.js';
 import { pinnedAddressesLookup, pinnedLookup, type PinnedAddress } from '../pinnedLookup.js';
@@ -19,7 +20,19 @@ import { MAX_RESPONSE_BYTES } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
+import { CredentialBufferedResponseHandler } from './CredentialBufferedResponseHandler.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
+import type { CallTimeline } from '../observability/CallTimeline.js';
+
+export interface UpstreamHttpRequestFactory {
+  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest;
+}
+
+class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
+  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest {
+    return https.request(options, callback);
+  }
+}
 
 /**
  * Pinned, SSRF-checked HTTPS to broker upstreams: cached initial DNS validation, fresh DNS on
@@ -32,15 +45,20 @@ export class UpstreamHttpClient {
     private readonly upstreamResolver = new ValidatedUpstreamResolver(),
     /** Only explicit code compositions may add a private CA; production defaults to system trust. */
     private readonly trustAnchor?: string | Buffer,
+    private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsRequestFactory(),
+    private readonly bufferedResponseHandler = new CredentialBufferedResponseHandler(),
   ) {}
 
-  async validateTarget(raw: string): Promise<URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses: PinnedAddress[] }> {
+  async validateTarget(
+    raw: string,
+    timeline?: CallTimeline,
+  ): Promise<URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses: PinnedAddress[] }> {
     let url: URL;
     try { url = new URL(raw); } catch { throw new LocalVaultError('invalid_destination', 400, 'Destination URL is invalid'); }
     if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
       throw new LocalVaultError('invalid_destination', 403, 'Destination must be HTTPS without credentials or fragments');
     }
-    const pinnedAddresses = await this.resolvePinnedAddresses(url.hostname);
+    const pinnedAddresses = await this.resolvePinnedAddresses(url.hostname, {}, 1, timeline);
     return Object.assign(url, {
       pinnedAddress: pinnedAddresses[0].address,
       pinnedFamily: pinnedAddresses[0].family,
@@ -49,20 +67,23 @@ export class UpstreamHttpClient {
   }
 
   /** Resolve validated public pins, optionally bypassing the cache for connect retries. */
-  protected async resolvePinnedAddresses(hostname: string, options: { fresh?: boolean } = {}, attempt = 1): Promise<PinnedAddress[]> {
+  protected async resolvePinnedAddresses(
+    hostname: string, options: { fresh?: boolean } = {}, attempt = 1, timeline?: CallTimeline,
+  ): Promise<PinnedAddress[]> {
     try {
-      return await this.upstreamResolver.resolve(hostname, options);
+      const resolve = () => this.upstreamResolver.resolve(hostname, options);
+      return timeline ? await timeline.measureAsync('dnsMs', resolve) : await resolve();
     } catch (error) {
       if (error instanceof LocalVaultError) throw error;
       const detail = describeUpstreamError(error);
       const willRetry = detail.code === 'EAI_AGAIN' && attempt < UPSTREAM_MAX_ATTEMPTS;
       console.warn(formatUpstreamFailureLog({
         operation: 'dns.lookup', hostname, attempt, maxAttempts: UPSTREAM_MAX_ATTEMPTS, phase: 'dns', detail,
-        families: 'none', reusedSocket: false, willRetry,
+        families: 'none', reusedSocket: false, willRetry, callId: timeline?.callId,
       }));
       if (willRetry) {
         await new Promise(resolve => setTimeout(resolve, UPSTREAM_RETRY_DELAYS_MS[attempt - 1]));
-        return this.resolvePinnedAddresses(hostname, options, attempt + 1);
+        return this.resolvePinnedAddresses(hostname, options, attempt + 1, timeline);
       }
       throw new LocalVaultError('upstream_failed', 502, 'Broker upstream DNS lookup failed', upstreamFailureReason('dns', detail.code));
     }
@@ -88,6 +109,7 @@ export class UpstreamHttpClient {
       generation: number;
       failureMessage: string;
       timeoutError: () => LocalVaultError;
+      timeline?: CallTimeline;
     },
     hooks: {
       onRequest(request: ClientRequest): void;
@@ -100,8 +122,28 @@ export class UpstreamHttpClient {
     const start = (addresses: PinnedAddress[], attempt: number) => {
       let connected = false;
       let reusedSocket = false;
+      let connectStartedAt: number | undefined;
+      let connectMeasured = false;
+      let socketAssignmentMeasured = false;
+      let socketAssignmentStartedAt: number | undefined;
+      let socketAssignedAt: number | undefined;
+      let requestFinishedAt: number | undefined;
+      const requestStartedAt = performance.now();
+      let requestCreatedAt = performance.now();
+      const recordSocketAssignment = (outcome: 'assigned' | 'failed_before_assignment') => {
+        if (socketAssignmentMeasured) return;
+        socketAssignmentMeasured = true;
+        options.timeline?.recordUpstreamSocketAssignment(
+          performance.now() - (socketAssignmentStartedAt ?? requestCreatedAt), outcome, attempt,
+        );
+      };
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       const clearConnectTimer = () => { if (connectTimer) clearTimeout(connectTimer); connectTimer = undefined };
+      const recordConnectTime = () => {
+        if (connectMeasured || connectStartedAt === undefined) return;
+        connectMeasured = true;
+        options.timeline?.recordDuration('connectTlsMs', performance.now() - connectStartedAt);
+      };
       this.host.requireGeneration(options.generation);
       // Family-autoselection fields are honoured by net.connect but missing from http's option types.
       const requestOptions: https.RequestOptions & { autoSelectFamily?: boolean; autoSelectFamilyAttemptTimeout?: number } = {
@@ -118,24 +160,49 @@ export class UpstreamHttpClient {
         lookup: addresses.length ? pinnedAddressesLookup(addresses) : pinnedLookup(target.pinnedAddress, target.pinnedFamily),
         ...(this.trustAnchor ? { ca: this.trustAnchor } : {}),
       };
-      const request = https.request(requestOptions, response => hooks.onResponse(request, response));
+      requestCreatedAt = performance.now();
+      socketAssignmentStartedAt = performance.now();
+      const request = this.requestFactory.request(requestOptions, response => {
+        const headersAt = performance.now();
+        options.timeline?.recordDuration(
+          'upstreamHeadersMs', headersAt - Math.max(requestFinishedAt ?? requestStartedAt, socketAssignedAt ?? requestStartedAt),
+        );
+        options.timeline?.setStatus(response.statusCode ?? 502);
+        let firstByteAt: number | undefined;
+        response.once('data', () => {
+          firstByteAt = performance.now();
+          options.timeline?.recordDuration('firstByteMs', firstByteAt - headersAt);
+        });
+        response.once('end', () => {
+          if (firstByteAt !== undefined) options.timeline?.recordDuration('lastByteMs', performance.now() - firstByteAt);
+        });
+        hooks.onResponse(request, response);
+      });
       this.host.inFlight.add(request);
       hooks.onRequest(request);
+      request.once('finish', () => { requestFinishedAt = performance.now(); });
       request.on('socket', socket => {
+        recordSocketAssignment('assigned');
+        socketAssignedAt = performance.now();
         if (request.reusedSocket) {
           connected = true;
           reusedSocket = true;
+          options.timeline?.recordDuration('connectTlsMs', 0);
+          connectMeasured = true;
           return;
         }
+        connectStartedAt = performance.now();
         connectTimer = setTimeout(() => {
           request.destroy(Object.assign(new Error('Upstream connect timed out'), { code: 'UPSTREAM_CONNECT_TIMEOUT', syscall: 'connect' }));
         }, UPSTREAM_CONNECT_TIMEOUT_MS);
         connectTimer.unref?.();
-        socket.once('secureConnect', () => { connected = true; clearConnectTimer() });
+        socket.once('secureConnect', () => { connected = true; recordConnectTime(); clearConnectTimer() });
         socket.once('close', clearConnectTimer);
       });
       request.on('timeout', () => request.destroy(options.timeoutError()));
       request.on('error', error => {
+        recordSocketAssignment('failed_before_assignment');
+        recordConnectTime();
         clearConnectTimer();
         this.host.inFlight.delete(request);
         if (error instanceof LocalVaultError) {
@@ -148,7 +215,7 @@ export class UpstreamHttpClient {
         const willRetry = attempt < maxAttempts && isReconnectableUpstreamError(error, connected) && (hooks.canRetry?.() ?? true);
         console.warn(formatUpstreamFailureLog({
           operation: options.operation, hostname: target.hostname, attempt, maxAttempts, phase, detail,
-          families: familySummary(addresses), reusedSocket, willRetry,
+          families: familySummary(addresses), reusedSocket, willRetry, callId: options.timeline?.callId,
         }));
         const failure = new LocalVaultError('upstream_failed', 502, options.failureMessage, reason);
         if (!willRetry) {
@@ -156,7 +223,7 @@ export class UpstreamHttpClient {
           return;
         }
         // Initial validation may use the cache; after a connect failure, bypass it so a network change is observed immediately.
-        this.resolvePinnedAddresses(target.hostname, { fresh: true }).then(fresh => {
+        this.resolvePinnedAddresses(target.hostname, { fresh: true }, 1, options.timeline).then(fresh => {
           if (!(hooks.canRetry?.() ?? true)) {
             hooks.onError(request, failure);
             return;
@@ -196,7 +263,15 @@ export class UpstreamHttpClient {
     maxResponseBytes = MAX_RESPONSE_BYTES,
     operation = 'broker.request',
     integrationId?: string,
+    timeline?: CallTimeline,
   ): Promise<BrokerExecuteResponse> {
+    if (redactResponseBody && secrets.length) {
+      try { BrokerCredentialFields.responseCredentialVariants(secrets); }
+      catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound'); }
+      if (responseType === 'base64') {
+        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely');
+      }
+    }
     const method = methodInput.toUpperCase();
     if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
       throw new LocalVaultError('method_denied', 403, 'HTTP method is not allowed');
@@ -227,6 +302,7 @@ export class UpstreamHttpClient {
         generation,
         failureMessage: 'Broker upstream request failed',
         timeoutError: () => new LocalVaultError('upstream_timeout', 504, 'Broker request timed out'),
+        timeline,
       }, {
         onRequest: () => undefined,
         onError: (_request, error) => reject(error),
@@ -242,6 +318,12 @@ export class UpstreamHttpClient {
               status: response.statusCode, location,
             })) {
               response.resume();
+              if (redactResponseBody && secrets.length > 0 &&
+                  (BrokerCredentialFields.redact(location, secrets) !== location || BrokerCredentialFields.hasUnsupportedTextEncoding(location))) {
+                this.host.inFlight.delete(request);
+                reject(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely'));
+                return;
+              }
               this.host.inFlight.delete(request);
               resolve({ status: 302, headers: { location }, body: '' });
               return;
@@ -264,40 +346,17 @@ export class UpstreamHttpClient {
             else chunks.push(chunk);
           });
           response.on('end', () => {
-            try { this.host.requireGeneration(generation); } catch (error) { reject(error); return; }
-            if (responseType === 'base64') {
-              // Binary bodies cannot be redacted in place, so one that echoes a credential is refused outright.
-              const bytes = Buffer.concat(chunks);
-              if (secrets.some(secret => secret && bytes.includes(Buffer.from(secret)))) {
-                reject(new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential'));
-                return;
-              }
-              const binaryHeaders: Record<string, string> = {};
-              for (const name of ['content-type', 'content-length', 'x-content-sha256']) {
-                const value = response.headers[name];
-                if (typeof value === 'string') binaryHeaders[name] = value;
-              }
+            try {
+              this.host.requireGeneration(generation);
+              const result = this.bufferedResponseHandler.process(
+                Buffer.concat(chunks), response, responseType, secrets, redactResponseBody, maxResponseBytes,
+              );
               this.host.inFlight.delete(request);
-              resolve({ status: response.statusCode ?? 502, headers: binaryHeaders, body: bytes.toString('base64') });
-              return;
+              resolve({ status: response.statusCode ?? 502, ...result });
+            } catch (error) {
+              this.host.inFlight.delete(request);
+              reject(error);
             }
-            const upstream = Buffer.concat(chunks).toString('utf8');
-            const raw = redactResponseBody ? BrokerCredentialFields.redact(upstream, secrets) : upstream;
-            const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
-            const outputHeaders: Record<string, string> = {};
-            for (const [name, value] of Object.entries(response.headers)) {
-              if (!blockedResponseHeaders.test(name) && typeof value === 'string') outputHeaders[name] = BrokerCredentialFields.redact(value, secrets);
-            }
-            let body: unknown = raw;
-            if (responseType === 'json' && raw) {
-              // Error responses are often plain text; keep them so the caller sees the real HTTP status.
-              const ok = (response.statusCode ?? 502) >= 200 && (response.statusCode ?? 502) < 300;
-              try { body = JSON.parse(raw); } catch {
-                if (ok) { reject(new LocalVaultError('invalid_upstream_response', 502, 'Expected a JSON response')); return; }
-              }
-            }
-            this.host.inFlight.delete(request);
-            resolve({ status: response.statusCode ?? 502, headers: outputHeaders, body });
           });
         },
       });

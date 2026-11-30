@@ -27,6 +27,7 @@ function generateUUID(): string {
 export class IpcMessageBus {
   private static instance: IpcMessageBus | null = null;
   private channels = new Map<string, Set<WebSocketMessageHandler>>();
+  private outboundListener?: (channelId: string, message: WebSocketMessage) => void;
 
   /** Ring buffer of recent messages for debug tap */
   private messageLog: { connectionId: string; direction: 'in' | 'out'; message: WebSocketMessage; ts: number }[] = [];
@@ -75,7 +76,13 @@ export class IpcMessageBus {
 
     this.logMessage(connectionId, 'out', fullMsg);
     this.dispatch(connectionId, fullMsg);
+    this.outboundListener?.(connectionId, fullMsg);
     return true;
+  }
+
+  /** Give the IPC bridge the same envelope that main-process subscribers received. */
+  setOutboundListener(listener: (channelId: string, message: WebSocketMessage) => void): void {
+    this.outboundListener = listener;
   }
 
   /**

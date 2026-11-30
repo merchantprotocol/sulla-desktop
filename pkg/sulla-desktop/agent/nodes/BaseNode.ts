@@ -980,13 +980,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    */
   protected injectSubconsciousAssistantContext(state: BaseThreadState): void {
     this.stripInjectedContextBlocks(state);
+    state.messages = state.messages.filter(message => message.metadata?.source !== 'subconscious_context');
 
     const metadata = state.metadata as any;
     let brain = typeof metadata.brainMemoryContext === 'string' ? metadata.brainMemoryContext : '';
-    let latestUserIndex = -1;
-    for (let i = state.messages.length - 1; i >= 0; i--) {
-      if (state.messages[i]?.role === 'user') { latestUserIndex = i; break; }
-    }
+    // Native tool results use the user role for transport. Inserting recall
+    // before one would split the assistant tool call from its result.
+    const latestUserIndex = state.messages.findLastIndex(message => message.role === 'user' &&
+      !(Array.isArray(message.content) && message.content.some(block => block?.type === 'tool_result')));
     const turnMarker = String(metadata.turnId || metadata.requestId || `${ latestUserIndex }:${ state.messages.length }`);
     const measured = measureInjectedMemoryBlocks(brain);
     if (measured > MEMORY_CHAR_BUDGET) {
@@ -1034,15 +1035,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     });
     if (blocks.length === 0) return;
 
-    state.messages = state.messages.filter((message: any) =>
-      message?.metadata?.source !== 'subconscious_context');
-    let insertIdx = state.messages.length;
-    for (let i = state.messages.length - 1; i >= 0; i--) {
-      if (state.messages[i].role === 'user') {
-        insertIdx = i;
-        break;
-      }
-    }
+    const firstConversationMessage = state.messages.findIndex(message => message.role !== 'system');
+    const insertIdx = latestUserIndex >= 0 ? latestUserIndex
+      : firstConversationMessage >= 0 ? firstConversationMessage : state.messages.length;
     state.messages.splice(insertIdx, 0, {
       role:     'assistant',
       content:  blocks.join('\n\n'),

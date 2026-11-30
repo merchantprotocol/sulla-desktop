@@ -121,8 +121,7 @@ export async function createGuestClaudeAuth(input: {
     logTiming:      input.logTiming ?? (message => Logging.perf.log(message)),
     advertisedHost: new URL(getMCPServerHost().getVmReachableUrl()).hostname,
     // Lifecycle is owned by the claude process (see bindLeaseToProcess); the
-    // lease is revoked when it exits, so each request just renews its claims.
-    authorize:      renewed,
+    // lease is revoked when it exits.
   });
   const env = lease.config.environment;
   return {
