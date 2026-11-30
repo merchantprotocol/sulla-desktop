@@ -84,6 +84,7 @@ export function initSullaEvents(): void {
   ipcControllers.integrationGrant.register();
   ipcControllers.supportSession.register();
   ipcControllers.agentTabContract.register();
+  ipcControllers.agentTaskTranscript.register();
   ipcControllers.tabs.register();
   initAgentsIpc();
   ipcControllers.modelRouting.register();
