@@ -18,6 +18,24 @@ export type ContainerReplyEmit = (
 ) => void;
 
 /**
+ * Filters a container's reply text before it is shown. The channel-tag router
+ * holds whole `<channel:…>` blocks across chunks and bubbles, delivers each
+ * once, and returns only what may be shown (prose and A2A markers).
+ */
+export interface ContainerReplyTextRouter {
+  /** Visible part of `text`; a partial block is held until it closes. */
+  route(text: string): string;
+  /** End of the run: release anything still held, literally. */
+  release(): string;
+}
+
+/** Default router: every chunk is shown as-is. */
+class PassThroughReplyText implements ContainerReplyTextRouter {
+  route(text: string): string { return text; }
+  release(): string { return ''; }
+}
+
+/**
  * Forwards a containerised agent's provider events (Claude stream-json or
  * Codex JSON) to the parent chat as reply bubbles and activity rows, using
  * the same segment rules as the in-process BaseNode stream. Text closed by
@@ -43,6 +61,7 @@ export class ContainerReplyStream {
     private readonly emit: ContainerReplyEmit,
     private readonly segments: StreamSegmentPolicy,
     private readonly now: () => number = () => Date.now(),
+    private readonly router: ContainerReplyTextRouter = new PassThroughReplyText(),
   ) {}
 
   /** Map one parsed provider event to transcript output. */
@@ -90,6 +109,7 @@ export class ContainerReplyStream {
    * a failed or stopped run completes its open bubble as interim.
    */
   close(outcome: ContainerRunOutcome): void {
+    this.appendVisible(this.router.release());
     if (outcome !== 'completed') {
       this.closeForToolWork();
       return;
@@ -116,6 +136,10 @@ export class ContainerReplyStream {
   }
 
   private append(text: string): void {
+    if (text) this.appendVisible(this.router.route(text));
+  }
+
+  private appendVisible(text: string): void {
     if (text) this.text += this.segments.prefixFor(text, this.text) + text;
   }
 
