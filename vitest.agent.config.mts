@@ -2,10 +2,12 @@
 // Vitest config for the agent-runtime test suite (OOP rebuild plan §4/§11).
 // Tests live under pkg/sulla-desktop/agent/tests/** and run in GitHub CI
 // (.github/workflows/agent-tests.yml) against a real Postgres service.
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { compileScript, parse, registerTS, type SFCScriptCompileOptions } from '@vue/compiler-sfc';
 import { transformWithEsbuild, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 
@@ -16,6 +18,18 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 class VueSfcTestPlugin implements Plugin {
   readonly name = 'sulla-vue-sfc-tests';
   readonly enforce = 'pre' as const;
+  // Vitest loads compiler-sfc's ESM build, which has no default file system, so
+  // `defineProps<ImportedType>()` can't resolve the type without these (as @vitejs/plugin-vue passes).
+  private readonly fileSystem: NonNullable<SFCScriptCompileOptions['fs']> = {
+    fileExists: file => fs.existsSync(file),
+    readFile:   file => fs.readFileSync(file, 'utf8'),
+    realpath:   file => fs.realpathSync(file),
+  };
+
+  constructor() {
+    // Non-relative type imports (e.g. `@pkg/...`) resolve through TypeScript, as in @vitejs/plugin-vue.
+    registerTS(() => createRequire(import.meta.url)('typescript'));
+  }
 
   async transform(source: string, id: string) {
     if (!id.endsWith('.vue')) return null;
@@ -26,6 +40,7 @@ class VueSfcTestPlugin implements Plugin {
     const compiled = compileScript(descriptor, {
       id:       `data-v-${ Buffer.from(id).toString('hex').slice(-8) }`,
       inlineTemplate: true,
+      fs:             this.fileSystem,
     });
 
     return transformWithEsbuild(compiled.content, id, { loader: compiled.lang === 'ts' ? 'ts' : 'js' });
