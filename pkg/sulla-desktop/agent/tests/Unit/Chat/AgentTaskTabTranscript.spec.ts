@@ -461,3 +461,32 @@ describe('sub-agent tab follows the run to its end', () => {
     expect(fixture.ticks).toHaveLength(0);
   });
 });
+
+describe('sub-agent tab identity from the tab binding', () => {
+  it('completes the agentChat binding with the tab contract and thread, so steering and the log reach the right task', () => {
+    // risk: data accuracy — the opener binds only job, index, read-only and note; the thread comes from the tab.
+    const bound = AgentTaskTabContext.fromTab({ jobId: 'job-4', taskIndex: 1, threadId: undefined, readOnly: false, finishNote: null }, 'job-4#1', 'thread-4');
+    expect(AgentTaskTabContext.parse(bound)).toEqual({ jobId: 'job-4', taskIndex: 1, threadId: 'thread-4' });
+    // A lead agent's own tab (no task binding) stays an ordinary chat; unknown stays unknown.
+    expect(AgentTaskTabContext.parse(AgentTaskTabContext.fromTab(null, 'job-lead', 'thread-lead'))).toBeNull();
+    expect(AgentTaskTabContext.fromTab(undefined, 'job-4#1', 'thread-4')).toBeUndefined();
+  });
+
+  it('reads an archived thread: tab from the agent log by thread, read-only, without the spawn-tab snapshot', async() => {
+    // risk: data accuracy — a pruned job's tab must show its history, not an empty snapshot, and accept no steering.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('b', 'brief', 1, { text: 'Old work' })], null, {
+      task: { ...fixture.page([]).task, jobId: null, taskIndex: null, threadId: 'thread-old', status: 'lost', live: false },
+    });
+    const tab = fixture.tab(() => AgentTaskTabContext.fromTab({ readOnly: true, finishNote: null }, 'thread:thread-old', 'thread-old'));
+    await tab.open('thread:thread-old', 'thread-old');
+
+    expect(tab.context.identity.value).toEqual({ threadId: 'thread-old' });
+    expect(tab.context.readOnly.value).toBe(true);
+    expect(fixture.calls.map(call => call.channel)).toEqual(['agents:task-transcript']);
+    expect(fixture.calls[0].args[0]).toMatchObject({ threadId: 'thread-old' });
+    expect(fixture.ids()).toEqual(['agent-task:b']);
+    expect(await tab.composer.steer('hello')).toMatchObject({ ok: false });
+    expect(fixture.steers()).toEqual([]);
+  });
+});

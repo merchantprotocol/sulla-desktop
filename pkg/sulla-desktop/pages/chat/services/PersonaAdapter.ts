@@ -133,9 +133,10 @@ export class PersonaAdapter {
     this.supportOptions = { ...opts };
     this.optimisticSendFeedback = new OptimisticSendFeedback(this.controller);
     // Only a tab opened for an agent can be a sub-agent task; its identity comes in with the tab's props.
-    const agentChat = opts.agentTabContractId || opts.agentTabThreadId ? opts.agentChat : undefined;
+    const agentTab = !!(opts.agentTabContractId || opts.agentTabThreadId);
     this.agentTask = opts.agentTask ?? new AgentTaskTab(
-      new AgentTaskTabContext(agentChat ? opts.tabId : undefined, () => agentChat?.()),
+      new AgentTaskTabContext(agentTab ? opts.tabId : undefined, () =>
+        AgentTaskTabContext.fromTab(opts.agentChat ? opts.agentChat() : null, opts.agentTabContractId, opts.agentTabThreadId)),
       this.controller,
       (channel, ...args) => (ipcRenderer.invoke as unknown as (...values: unknown[]) => Promise<unknown>)(channel, ...args),
     );

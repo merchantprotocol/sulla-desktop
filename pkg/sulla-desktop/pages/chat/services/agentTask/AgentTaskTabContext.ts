@@ -72,11 +72,31 @@ export class AgentTaskTabContext {
     return !!identity?.jobId && Number.isInteger(identity.taskIndex) && (identity.taskIndex as number) >= 0;
   }
 
+  /** Contract id of a tab opened on an archived task whose job record is gone: `thread:<threadId>`. */
+  static readonly threadContractPrefix = 'thread:';
+
+  /**
+   * One tab's metadata from what its host passes in: the `agentChat` binding (job task, read-only,
+   * finish note) completed by the tab's contract and thread ids. `undefined` stays "not known yet".
+   */
+  static fromTab(agentChat: AgentTaskTabMetadata | null | undefined, contractId?: string, threadId?: string): AgentTaskTabMetadata | null | undefined {
+    if (agentChat === undefined) return undefined;
+    const merged: AgentTaskTabMetadata = { ...(contractId ? { contractId } : {}), ...(threadId ? { threadId } : {}) };
+    for (const [field, value] of Object.entries(agentChat ?? {})) {
+      if (value !== undefined) (merged as Record<string, unknown>)[field] = value;
+    }
+    return Object.keys(merged).length ? merged : null;
+  }
+
   static parse(metadata: AgentTaskTabMetadata | null | undefined): AgentTaskIdentity | null {
     if (!metadata) return null;
     let jobId = typeof metadata.jobId === 'string' && metadata.jobId.trim() ? metadata.jobId.trim() : undefined;
     let taskIndex = typeof metadata.taskIndex === 'number' && Number.isInteger(metadata.taskIndex) && metadata.taskIndex >= 0 ? metadata.taskIndex : undefined;
-    const threadId = typeof metadata.threadId === 'string' && metadata.threadId.trim() ? metadata.threadId.trim() : undefined;
+    const contract = typeof metadata.contractId === 'string' ? metadata.contractId.trim() : '';
+    const archived = contract.startsWith(AgentTaskTabContext.threadContractPrefix) && contract.length > AgentTaskTabContext.threadContractPrefix.length;
+    const threadId = typeof metadata.threadId === 'string' && metadata.threadId.trim()
+      ? metadata.threadId.trim()
+      : archived ? contract.slice(AgentTaskTabContext.threadContractPrefix.length) : undefined;
     // Tabs opened before the explicit fields existed carry the task only in their contract id (`job#index`).
     if (!jobId && typeof metadata.contractId === 'string' && /^[^#]+#\d+$/.test(metadata.contractId)) {
       const [contractJob, contractIndex] = metadata.contractId.split('#');
@@ -86,8 +106,8 @@ export class AgentTaskTabContext {
     if (jobId && taskIndex === undefined) jobId = undefined;
     if (!jobId && !threadId) return null;
     // Only tabs explicitly opened on a job task (jobId/taskIndex or a job#index contract) or a thread-only
-    // view (readOnly) are agent-task tabs; a plain agent-owned chat (threadId + contract) is not.
-    if (!jobId && metadata.readOnly !== true) return null;
+    // view (an archived `thread:` contract, or read-only) are agent-task tabs; a lead agent's chat is not.
+    if (!jobId && !archived && metadata.readOnly !== true) return null;
     return { ...(jobId ? { jobId, taskIndex } : {}), ...(threadId ? { threadId } : {}) };
   }
 

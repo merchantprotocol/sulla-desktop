@@ -46,7 +46,8 @@ export class AgentTaskTab {
     await this.context.ready;
     const identity = this.context.identity.value;
     if (!identity) return null;
-    if (contractId && threadId) {
+    // Archived (`thread:`) tabs have no spawn contract to acknowledge; they read only the log.
+    if (contractId && threadId && !contractId.startsWith(AgentTaskTabContext.threadContractPrefix)) {
       await this.invoke('agent-tab:ready', { contractId, threadId }).catch(error =>
         console.warn('[AgentTaskTab] readiness acknowledgement failed:', error));
     }
