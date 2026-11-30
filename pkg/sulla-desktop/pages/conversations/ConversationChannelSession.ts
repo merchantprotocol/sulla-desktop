@@ -19,7 +19,7 @@ export interface ConversationChannelSessionState {
   sending: boolean;
   sendError: string | null;
   threadDraft: string;
-  /** The open public channel refused the read because the viewer hasn't joined the server. */
+  /** The open public channel refused the read and the viewer isn't known to be a member of the server. */
   joinRequired: boolean;
 }
 
@@ -39,6 +39,7 @@ export class ConversationChannelSession {
   private sending = false;
   private sendError: string | null = null;
   private threadDraft = '';
+  private viewerJoined = false;
   private current: ConversationChannelSessionState;
   private readonly unsubscribe: () => void;
 
@@ -91,6 +92,16 @@ export class ConversationChannelSession {
       });
     }
     this.controller.updateSelectionNames({ channelName: channel?.name ?? '', serverName: server?.name ?? '' });
+    this.publish(this.controller.state);
+  }
+
+  /**
+   * What the page knows about the viewer's membership of the open server (owner, listed member, or Cloud's
+   * `joined: true`). A known member is never shown the Join prompt, even if a history read was refused.
+   */
+  setViewerJoined(joined: boolean): void {
+    if (this.viewerJoined === joined) return;
+    this.viewerJoined = joined;
     this.publish(this.controller.state);
   }
 
@@ -202,7 +213,8 @@ export class ConversationChannelSession {
       sending: this.sending,
       sendError: this.sendError,
       threadDraft: this.threadDraft,
-      joinRequired: !!target && !view.loading && view.messages.length === 0 && this.membership.requiresMembership(target.serverId, target.channelId),
+      // Only a refused read (never empty history alone) of a server the viewer isn't known to belong to asks them to join.
+      joinRequired: !!target && !this.viewerJoined && !view.loading && view.messages.length === 0 && this.membership.requiresMembership(target.serverId, target.channelId),
     };
   }
 }

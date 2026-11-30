@@ -20,6 +20,7 @@ export class ConversationDiscoveryController {
   constructor(
     private readonly gateway: Pick<ConversationDiscoveryGateway, 'discover' | 'join' | 'redeemInvite'>,
     private readonly directory: DiscoveryDirectoryModel = new DiscoveryDirectoryModel(),
+    private readonly knownJoined: () => readonly string[] = () => [],
   ) {}
 
   props(): ConversationServerDiscoveryProps {
@@ -44,6 +45,7 @@ export class ConversationDiscoveryController {
       const rows = await this.gateway.discover();
       if (request !== this.latestLoad) return;
       this.directory.load(rows);
+      this.applyKnownMemberships(this.knownJoined());
       this.state.loadState = 'ready';
       this.state.version += 1;
     } catch {
@@ -52,6 +54,16 @@ export class ConversationDiscoveryController {
   }
 
   setQuery(query: string): void { this.state.query = query; }
+
+  /**
+   * Servers the viewer already belongs to (owner, or Cloud's `joined: true` on the rail) show Joined/Open
+   * even when the Discover row says otherwise, so an owner is never offered Join on their own server.
+   */
+  applyKnownMemberships(serverIds: readonly string[]): void {
+    let changed = false;
+    for (const serverId of serverIds) changed = this.directory.markJoined(serverId) || changed;
+    if (changed) this.state.version += 1;
+  }
 
   /** Joins a public server. Returns its id when Cloud confirmed the membership, otherwise null. */
   async join(serverId: string): Promise<string | null> {

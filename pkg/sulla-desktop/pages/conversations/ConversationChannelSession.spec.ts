@@ -115,6 +115,31 @@ describe('ConversationChannelSession', () => {
     expect(session.state.view.historyError).toBe('Could not load channel messages.');
   });
 
+  it('never locks the composer for a known member, even when Cloud refuses the read of an empty channel', async () => {
+    // risk: access control/UX; the server owner saw "Join Sulla Community" on their own server
+    const gateway = new FakeGateway();
+    gateway.messagesHandler = async () => { throw new Error('Request failed (403)'); };
+    const { session } = open(gateway, publicServer);
+    session.setViewerJoined(true);
+    await settle();
+    expect(session.state.view.messages).toHaveLength(0);
+    expect(session.state.joinRequired).toBe(false);
+
+    // The same refusal for a viewer who isn't a member still offers Join.
+    session.setViewerJoined(false);
+    expect(session.state.joinRequired).toBe(true);
+  });
+
+  it('does not treat an empty channel history as "not joined"', async () => {
+    // risk: access control/UX; a brand-new channel with no messages must stay postable
+    const gateway = new FakeGateway();
+    gateway.messagesHandler = async () => ({ messages: [], hasMore: false });
+    const { session } = open(gateway, publicServer);
+    await settle();
+    expect(session.state.view.messages).toHaveLength(0);
+    expect(session.state.joinRequired).toBe(false);
+  });
+
   it('never asks an organization server to join on a refused read', async () => {
     // risk: access control; org membership is not self-service, so a 404 there is a plain error
     const gateway = new FakeGateway();

@@ -9,6 +9,7 @@ import type { RelayState } from './ConversationScreenStore';
 import type { ConversationChannel, ConversationServer, NotificationLevel } from './ConversationServersData';
 import type { ConversationServersState } from './ConversationServersController';
 import { MemberRailGrouper } from './MemberRailGrouper';
+import { ConversationRoleNormalizer } from './ConversationRoleNormalizer';
 import type { ConversationA2aInfoView } from './components/ConversationA2aInfoPanel.types';
 import type { ConversationChannelSidebarChannelViewModel, ConversationChannelSidebarProps, ConversationSidebarIdentity } from './components/ConversationChannelSidebar.types';
 import type { ConversationMentionCandidate } from './components/ConversationComposer.types';
@@ -27,6 +28,8 @@ export type ConversationSideView = { kind: 'members'; view: ConversationMemberRa
  * member rail and create-channel props. Nothing is invented: absent counts and statuses stay absent.
  */
 export class ConversationServerViewBuilder {
+  private readonly roles = new ConversationRoleNormalizer();
+
   constructor(
     private readonly grouper: MemberRailGrouper = new MemberRailGrouper(),
     private readonly a2aInfo: ConversationA2aInfoViewBuilder = new ConversationA2aInfoViewBuilder(new MemberRailGrouper()),
@@ -169,8 +172,9 @@ export class ConversationServerViewBuilder {
 
   private roleOf(state: ConversationServersState, server: ConversationServer, userId: string): string {
     if (!userId) return '';
-    const role = server.ownerUserId === userId ? 'owner'
+    const raw = server.ownerUserId === userId ? 'owner'
       : state.people.find(person => person.userId === userId)?.role ?? state.members.find(member => member.userId === userId)?.role ?? '';
+    const role = this.roles.normalize(raw) ?? raw.trim();
     return role ? role[0].toUpperCase() + role.slice(1) : '';
   }
 }

@@ -248,4 +248,20 @@ describe('ConversationServersController', () => {
     await first;
     expect(controller.state.agents.map(item => item.displayName)).toEqual(['Helper']);
   });
+
+  it('lets an owner or admin manage the server even when Cloud sends the role in upper case', async () => {
+    // risk: permissions; an 'OWNER'/'ADMIN' role from Cloud hid the cog, bells and Create channel
+    for (const role of ['OWNER', 'ADMIN']) {
+      const ipc = new FakeServersIpc();
+      ipc.members.mockResolvedValue([{ userId: 'viewer', role }, { userId: 'other', role: 'MEMBER' }]);
+      const controller = new ConversationServersController(ipc, creator());
+      controller.setInboxContext('org-id', []);
+      await settle();
+      controller.selectServer('public');
+      await settle();
+      expect(controller.canManage('viewer')).toBe(true);
+      expect(controller.canManage('other')).toBe(false);
+    }
+  });
 });
+

@@ -10,6 +10,7 @@ import type { ConversationNamedPerson } from './ConversationMemberNames';
 import { ConversationServersData, type ConversationChannel, type ConversationServer, type ConversationServerMember, type NotificationLevel } from './ConversationServersData';
 import type { ConversationOrganization, ConversationServersIpc, ConversationUnreadRow } from './ConversationServersIpc';
 import type { CreateConversationServerRequest } from './components/CreateConversationServerDialog.types';
+import { ConversationRoleNormalizer } from './ConversationRoleNormalizer';
 
 export interface ConversationChannelCreator { createChannel(input: ConversationChannelCreateInput): Promise<ConversationChannelCreated> }
 
@@ -53,6 +54,7 @@ export class ConversationServersController {
   private inboxOrgId = '';
   private started = false;
   private inboxPeople: readonly ConversationNamedPerson[] = [];
+  private readonly roles = new ConversationRoleNormalizer();
 
   constructor(private readonly ipc: ConversationServersIpc, private readonly channelCreator: ConversationChannelCreator) {}
 
@@ -63,8 +65,8 @@ export class ConversationServersController {
     const server = this.server;
     if (!currentUserId || !server) return false;
     return server.ownerUserId === currentUserId
-      || this.state.members.some(member => member.userId === currentUserId && ['owner', 'admin'].includes(member.role))
-      || this.state.people.some(person => person.userId === currentUserId && ['owner', 'admin'].includes(person.role ?? ''));
+      || this.state.members.some(member => member.userId === currentUserId && this.roles.canManage(member.role))
+      || this.state.people.some(person => person.userId === currentUserId && this.roles.canManage(person.role));
   }
 
   /** The inbox org and its people. A switch clears every server/channel/member value before the next render. */
