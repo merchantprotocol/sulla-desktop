@@ -40,6 +40,8 @@ export interface VaultApplicationOptions {
   profileSession?: VaultProfileSession;
   callInstrumentation?: VaultCallInstrumentation;
   buildCommitSha?: string;
+  /** Direct provider-shaped routes are only enabled by the isolated synthetic load harness. */
+  testOnlyEnableProviderCliRoutes?: boolean;
 }
 
 /**
@@ -79,9 +81,11 @@ export class VaultApplication {
     const requests = new VaultRequestInput(config);
 
     callInstrumentation.register(app);
-    // Check provider capabilities and apply the provider-specific raw-body limit
-    // before the app-wide JSON parser consumes a request body.
-    new ProviderCliRoutes(localAuthority.providerCliCapabilities, localAuthority, requests, callInstrumentation).register(app);
+    // Keep direct provider-shaped ingress out of normal production composition. Only the isolated
+    // synthetic harness opts in; when enabled, routes must precede the app-wide JSON parser.
+    if (this.options.testOnlyEnableProviderCliRoutes === true) {
+      new ProviderCliRoutes(localAuthority.providerCliCapabilities, localAuthority, requests, callInstrumentation).register(app);
+    }
     new VaultRequestPipeline(config, callInstrumentation).register(app);
     new DesktopControlRoutes(
       config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests,
