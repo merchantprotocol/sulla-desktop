@@ -190,10 +190,10 @@ class InlineApprovalFlowHarness {
 
 /** A bare decision feed for applier-only checks, backed by the same records it announces. */
 class AnnouncedDecisions {
-  private listener?: (record: DecisionRecord) => void;
+  private readonly listeners = new Set<(record: DecisionRecord) => void>();
   readonly records = new Map<string, DecisionRecord>();
-  subscribe(next: (record: DecisionRecord) => void) { this.listener = next; return () => { this.listener = undefined } }
-  announce(record: DecisionRecord): void { this.records.set(record.id, record); this.listener?.(record) }
+  subscribe(next: (record: DecisionRecord) => void) { this.listeners.add(next); return () => { this.listeners.delete(next) } }
+  announce(record: DecisionRecord): void { this.records.set(record.id, record); for (const listener of this.listeners) listener(record) }
   async find(id: string) { return this.records.get(id) }
   async publishApprovalsToApply() { return [] as DecisionRecord[] }
   async newerPublishApproval() { return undefined }
