@@ -1023,6 +1023,12 @@
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },
+    "pkg/sulla-desktop/agent/services/oauth/custody/promote.ts": {
+      "rules": {
+        "procedural-module": 1
+      },
+      "reason": "pre-existing procedural module; convert to a Service/Repository class"
+    },
     "pkg/sulla-desktop/agent/tools/agents/spawn_agent.ts": {
       "rules": {
         "long-file": 791
