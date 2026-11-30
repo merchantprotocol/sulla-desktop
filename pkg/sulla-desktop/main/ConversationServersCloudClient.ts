@@ -8,10 +8,15 @@ import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
 import type {
   ConversationA2aPostResult,
+  ConversationA2aUnknownStateResult,
   ConversationChannelDto,
+  ConversationChannelMessage,
   ConversationDiscoverServer,
   ConversationServerDto,
   ConversationServerMemberDto,
+  ConversationServerMembershipResult,
+  ConversationServerNotificationLevel,
+  CreateConversationServerInput,
 } from './ConversationServersCloudTypes';
 import type {
   A2aPostRequest,
