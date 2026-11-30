@@ -27,5 +27,4 @@ scope: [sulla-vault, tool-vault, sulla-tools]
 - `vault/list_accounts` shows metadata, not a usable API command; discover the integration or MCP tool before calling it.
 - `vault/request` requires an item id/name from `vault/list_api_keys` and an allowed HTTPS host; it is not a way to send arbitrary requests.
 - Never print, log, copy, or store raw keys, OAuth codes, passwords, or bearer tokens.
-- Authentication is not consent to upload or mutate data. Do not send, post, pay, or delete without the human's explicit go-ahead.
 - If no integration or account exists, say so and route to the human's provider setup; Sulla cannot create a third-party account for them.
