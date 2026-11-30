@@ -2062,9 +2062,9 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       const codexMessageLogger = stepProvider === 'codex' ? new CodexConversationMessageLogger(
         typeof metadata.conversationId === 'string' ? metadata.conversationId : undefined,
         {
-          logMessage: (conversationId, role, content) => {
+          logMessage: (conversationId, role, content, kind) => {
             const { getConversationLogger } = require('./ConversationLogger') as typeof import('./ConversationLogger');
-            getConversationLogger().logMessage(conversationId, role, content);
+            getConversationLogger().logMessage(conversationId, role, content, kind);
           },
         },
       ) : undefined;

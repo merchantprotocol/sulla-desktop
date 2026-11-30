@@ -111,7 +111,7 @@ export class CodexToolEventEmitter {
 }
 
 export interface CodexConversationMessageSink {
-  logMessage(conversationId: string, role: 'assistant', content: string): void;
+  logMessage(conversationId: string, role: 'assistant', content: string, kind?: 'reasoning'): void;
 }
 
 /** Persists only completed Codex prose using the conversation logger's normal assistant-message path. */
@@ -153,7 +153,8 @@ export class CodexConversationMessageLogger {
     const key = typeof itemId === 'string' && itemId ? `${ kind }:${ itemId }` : undefined;
     if (key && this.loggedItemIds.has(key)) return false;
     try {
-      this.sink.logMessage(this.conversationId, 'assistant', content);
+      if (kind === 'reasoning') this.sink.logMessage(this.conversationId, 'assistant', content, 'reasoning');
+      else this.sink.logMessage(this.conversationId, 'assistant', content);
       if (key) this.loggedItemIds.add(key);
       return true;
     } catch {
