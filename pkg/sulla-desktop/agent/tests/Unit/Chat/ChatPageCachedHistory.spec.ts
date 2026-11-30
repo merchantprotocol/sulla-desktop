@@ -12,6 +12,11 @@ const f = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({ webUtils: { getPathForFile: () => '' }, ipcRenderer: { invoke: vi.fn(), on: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
+vi.mock('@pkg/pages/chat/composables/useChatDrawerSetting', async() => {
+  const { ref } = await import('vue');
+  return { useChatDrawerSetting: () => ref(false) };
+});
+vi.mock('@pkg/pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {
   invoke: vi.fn((channel: string) => {
     if (f.hold.has(channel)) return new Promise((resolve, reject) => { f.pending.set(channel, [...(f.pending.get(channel) ?? []), { resolve, reject }]) });
