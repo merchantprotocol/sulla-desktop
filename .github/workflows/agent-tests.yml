@@ -283,8 +283,7 @@ jobs:
       - name: Per-PR agent runtime specs (hard 60-second test budget)
         env:
           TEST_PR_BASE_REF: origin/${{ github.base_ref }}
-        # TEMPORARY: expose the first failing spec/test name in this diagnostic run.
-        run: yarn test:pr --reporter=default --reporter=verbose --reporter=github-actions
+        run: yarn test:pr --reporter=default --reporter=github-actions
 
   # Full run on push to main (and manual dispatch): yarn test:agent runs the
   # whole agent-runtime suite, plus the same guaranteed cache-miss install and
