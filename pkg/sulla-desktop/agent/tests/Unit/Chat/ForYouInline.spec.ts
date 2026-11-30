@@ -101,7 +101,7 @@ function fixture(main = true, includeLegacy = false) {
   return { controller, wrapper, transcript: wrapper.getComponent(TranscriptHarness) };
 }
 
-describe('For You from the original transcript', () => {
+describe('Human request cards from the original transcript', () => {
   it.each(['Done', 'Preview is good'])('saves task %s and restores the original result after reload', async(reply) => {
     // risk: losing a recorded task acknowledgement or bypassing the durable route
     const { wrapper, transcript, controller } = fixture();

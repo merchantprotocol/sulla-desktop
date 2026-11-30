@@ -5,7 +5,7 @@
 
 /**
  * ask_user_question — save one or more persistent decision questions. The
- * chat transcript renders an interactive card in For You. Plain questions
+ * question shows as an answerable card in this chat and in Decide. Plain questions
  * from delegated agents route to their parent first; the tool returns a
  * receipt immediately and the answer arrives later through the durable inbox.
  *
@@ -25,7 +25,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions in For You and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
+  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
 
   schemaDef: InputSchemaDef = {
     questions: {

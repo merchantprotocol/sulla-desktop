@@ -24,7 +24,7 @@
   />
   <div v-else class="decision-reference">
     <span>{{ label }}</span>
-    <button type="button" @click="store.show(decisionId)">Open For You</button>
+    <button type="button" @click="openDecide">Open in Decide</button>
   </div>
 </template>
 
@@ -52,7 +52,7 @@ const heldByAgent = computed(() => !!routedRecord.value && DecisionAttention.hel
 const routeBusy = computed(() => !!routedRecord.value && store.busy(routedRecord.value.id));
 const label = computed(() => {
   const record = store.decisions.value.find(item => item.id === decisionId.value);
-  return record ? `${DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value)} · For You` : 'Request saved in For You';
+  return record ? `${DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value)} · Decide` : 'Request saved in Decide';
 });
 const approvalMessage = computed(() => {
   if (props.msg.kind !== 'tool_approval') return undefined;
@@ -89,6 +89,11 @@ function answerQuestion(answers: ToolQuestionAnswerItem[]): Promise<void> {
   return record
     ? store.resolve(record, 'answered', answers.map(answer => ({ question: answer.question, selected: [...answer.selected] })))
     : Promise.reject(new Error('Request unavailable.'));
+}
+
+function openDecide(): void {
+  store.show(decisionId.value);
+  window.dispatchEvent(new CustomEvent('sulla:mode-rail-select', { detail: { mode: 'decide' } }));
 }
 
 async function decide(action: 'approved' | 'denied'): Promise<void> {
