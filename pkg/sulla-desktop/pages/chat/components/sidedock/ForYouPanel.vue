@@ -1,4 +1,9 @@
-<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!--
+  Sulla Desktop · https://sulladesktop.com
+  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  SPDX-License-Identifier: GPL-2.0-or-later
+  "Sulla" is a trademark. See TRADEMARK.md.
+-->
 <template>
   <section ref="root" class="fy" aria-label="For You">
     <header class="fy-head"><h2>For You</h2><button type="button" :disabled="store.loading.value" @click="store.refresh">Refresh</button></header>

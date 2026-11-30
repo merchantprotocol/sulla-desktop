@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Sulla Desktop · https://sulladesktop.com
+ * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * "Sulla" is a trademark. See TRADEMARK.md.
+ */
 import { describe, expect, it } from 'vitest';
 import { ref } from 'vue';
 
@@ -25,6 +30,27 @@ describe('ChatDrawerState opt-in gate', () => {
     enabled.value = false;
     expect(drawer.open.value).toBe(false);
     expect(drawer.visible.value).toBe(false);
+    drawer.dispose();
+  });
+
+  it('keeps the preferred width across temporary constraints and closes when the chat cannot stay usable', () => {
+    // risk: resizing must never cover the chat, and temporary window widths must not erase a chosen size.
+    const enabled = ref(true);
+    const drawer = new ChatDrawerState(enabled);
+    drawer.openAt('sulla');
+
+    expect(drawer.resize(900, 1400)).toBe(true);
+    expect(drawer.width.value).toBe(640);
+    expect(drawer.preferredWidth.value).toBe(640);
+
+    expect(drawer.fitAvailableWidth(900)).toBe(true);
+    expect(drawer.width.value).toBe(380);
+    expect(drawer.preferredWidth.value).toBe(640);
+
+    expect(drawer.fitAvailableWidth(650)).toBe(false);
+    expect(drawer.open.value).toBe(false);
+    expect(drawer.fitAvailableWidth(1400)).toBe(true);
+    expect(drawer.width.value).toBe(640);
     drawer.dispose();
   });
 });

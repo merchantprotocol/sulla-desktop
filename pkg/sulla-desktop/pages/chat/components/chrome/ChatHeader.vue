@@ -69,9 +69,9 @@
       v-if="drawerEnabled"
       class="ch-drawer-toggle"
       type="button"
-      :aria-label="drawerOpen ? 'Close chat drawer' : 'Toggle chat drawer'"
+      :aria-label="drawerOpen ? 'Close chat drawer' : 'Open chat drawer'"
       :aria-pressed="drawerOpen"
-      title="Toggle chat drawer"
+      :title="drawerOpen ? 'Close chat drawer' : 'Open chat drawer'"
       @click="emit('toggle-drawer')"
     >
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M14.5 5v14" /></svg>

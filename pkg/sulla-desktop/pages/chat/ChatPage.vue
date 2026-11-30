@@ -28,7 +28,6 @@
     <div
       ref="shellRef"
       class="shell"
-      :class="{ 'chat-drawer-open': drawerState.visible.value }"
       :style="{ '--chat-drawer-width': `${drawerState.width.value}px` }"
     >
       <HistoryRail
@@ -576,7 +575,7 @@ function availableDrawerWidth(): number {
   return Math.max(0, (shellRef.value?.clientWidth ?? window.innerWidth) - (historyOpen.value ? 260 : 0));
 }
 function fitDrawerWidth(): void {
-  drawerState.resize(drawerState.width.value, availableDrawerWidth());
+  if (!drawerState.fitAvailableWidth(availableDrawerWidth())) closeDrawer();
 }
 watch(() => [drawerState.visible.value, historyOpen.value] as const, ([visible]) => {
   drawerWidthObserver?.disconnect();
@@ -962,7 +961,7 @@ function selectDrawerTab(tab: ChatDrawerTab): void {
 }
 
 function resizeDrawer(width: number): void {
-  drawerState.resize(width, availableDrawerWidth());
+  if (!drawerState.resize(width, availableDrawerWidth())) closeDrawer();
 }
 
 function openArtifactInPane(artifact: Artifact): void {
@@ -1146,7 +1145,7 @@ onBeforeUnmount(() => {
 .chat-root.chat-drawer-open .main { right: var(--chat-drawer-width, 420px); }
 
 @media (max-width: 1000px) {
-  .shell :deep(.chat-files-drawer) { display: none; }
+  .shell :deep(.chat-files-drawer:not(.chat-files-drawer--embedded)) { display: none; }
   .chat-root.chat-files-open .main { right: 0; }
 }
 

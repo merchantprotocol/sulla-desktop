@@ -1,0 +1,204 @@
+/*
+ * Sulla Desktop · https://sulladesktop.com
+ * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * "Sulla" is a trademark. See TRADEMARK.md.
+ */
+// @vitest-environment jsdom
+import { flushPromises, mount } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, h, nextTick, ref } from 'vue';
+
+import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
+import WaitingOnYou from '@pkg/pages/chat/components/sidedock/WaitingOnYou.vue';
+import { ChatDecisions, type ChatDecisionStore } from '@pkg/pages/chat/composables/useChatDecisions';
+import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+
+const f = vi.hoisted(() => ({ records: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: any[]) => f.invoke(...args), on: (name: string, fn: any) => f.listeners.set(name, fn), removeListener: (name: string) => f.listeners.delete(name) } }));
+
+const question = (id = 'q', extra: any = {}): any => ({
+  id,
+  conversationId: 'a',
+  channel: 'channel',
+  title: 'Choose an environment',
+  kind: 'question',
+  status: 'expired',
+  attention: 'active',
+  createdAt: 10,
+  expiresAt: 1,
+  questions: [{ header: 'Environment', question: 'Which environment?', options: [{ label: 'Staging' }, { label: 'Production' }] }],
+  ...extra,
+});
+const mounted: any[] = [];
+
+beforeEach(() => {
+  f.records = [question()];
+  f.listeners.clear();
+  f.invoke.mockReset();
+  f.invoke.mockImplementation(async(name: string, ...args: any[]) => {
+    await Promise.resolve();
+    if (name === 'decisions:conversation') return structuredClone(f.records.filter(record => record.conversationId === args[0]));
+    if (name === 'decisions:resolve') {
+      const response = args[0];
+      f.records = f.records.map(record => record.id === response.id ? { ...record, attention: response.action, answers: response.answers, answerDelivery: 'queued' } : record);
+      return { settled: true, late: true };
+    }
+    if (name === 'decisions:dismiss') {
+      f.records = f.records.map(record => record.id === args[0] ? { ...record, attention: 'dismissed' } : record);
+      return { settled: true };
+    }
+    return [];
+  });
+});
+afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers(); });
+
+async function fixture(initialMessages: any[] = []) {
+  const owner = ref<string | undefined>('a');
+  const visible = ref(true);
+  const messages = ref(initialMessages);
+  let store!: ChatDecisionStore;
+  const controller = { thread: ref({ id: 'ui-a' }), messages, isRunning: ref(false) };
+  const component = defineComponent({
+    setup() {
+      store = ChatDecisions.provide(owner);
+      return () => visible.value ? h(ForYouPanel) : h('div');
+    },
+  });
+  const wrapper = mount(component, { global: { provide: { [ChatControllerKey as symbol]: controller, 'chat:activity-context': { backendThreadId: owner } } } });
+  mounted.push(wrapper);
+  await flushPromises();
+  return { wrapper, store, owner, visible, messages };
+}
+
+describe('For You decision behavior', () => {
+  it('does not settle an older duplicate after the newer copy is answered', async() => {
+    f.records = [question('old'), question('new', { createdAt: 20 })];
+    const view = await fixture();
+    const newer = view.store.decisions.value.find(record => record.id === 'new')!;
+    const answers = [{ question: 'Which environment?', selected: ['Staging'] }];
+
+    await view.store.resolve(newer, 'answered', answers);
+    await flushPromises();
+
+    expect(view.store.openCount.value).toBe(0);
+    expect(view.store.decisions.value.find(record => record.id === 'new')).toMatchObject({ attention: 'answered', answers });
+    expect(f.records.find(record => record.id === 'old')).toMatchObject({ attention: 'active' });
+    expect(f.records.find(record => record.id === 'old').answers).toBeUndefined();
+    expect(f.invoke.mock.calls.filter(call => call[0] === 'decisions:resolve')).toHaveLength(1);
+  });
+
+  it('preserves late-answer drafts across tab mounts and persists the confirmed answer', async() => {
+    const view = await fixture();
+    expect(view.store.openCount.value).toBe(0);
+    const record = view.store.decisions.value[0];
+
+    await view.wrapper.findAll('[role=radio]')[0].trigger('click');
+    view.visible.value = false;
+    await nextTick();
+    view.visible.value = true;
+    await nextTick();
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+
+    await view.wrapper.find('.qc-submit').trigger('click');
+    await flushPromises();
+    expect(f.records[0]).toMatchObject({ attention: 'answered', answers: [{ question: 'Which environment?', selected: ['Staging'] }] });
+    expect(view.store.decisions.value[0].answerDelivery).toBe('queued');
+  });
+
+  it('retains the draft and actionable request after persistence rejects an answer or dismissal', async() => {
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
+    await view.wrapper.find('[role=radio]').trigger('click');
+    f.invoke.mockImplementation(async(name: string) => {
+      await Promise.resolve();
+      if (name === 'decisions:resolve') return { settled: false, reason: 'Unavailable' };
+      if (name === 'decisions:dismiss') return { settled: false };
+      return f.records;
+    });
+
+    await view.wrapper.find('.qc-submit').trigger('click');
+    await flushPromises();
+    expect(view.store.actionError(record.id)).toBeTruthy();
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+    expect(view.store.decisions.value[0].attention).toBe('active');
+
+    await view.store.dismiss(record).catch(() => undefined);
+    expect(f.invoke).toHaveBeenCalledWith('decisions:dismiss', 'q', 'a');
+    expect(view.store.decisions.value[0].attention).toBe('active');
+  });
+
+  it('never inserts the previous chat after switching during an answer save', async() => {
+    const view = await fixture();
+    let finish!: (value: any) => void;
+    f.invoke.mockImplementation((name: string) => name === 'decisions:resolve' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve([]));
+
+    const saving = view.store.resolve(view.store.decisions.value[0], 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]);
+    view.owner.value = 'b';
+    await flushPromises();
+    finish({ settled: true, late: true });
+    await saving;
+    expect(view.store.decisions.value).toEqual([]);
+  });
+
+  it('opens the requested historical record without changing its durable state', async() => {
+    f.records = [question('past', { status: 'answered', attention: 'answered', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })];
+    const view = await fixture();
+
+    view.store.show('past');
+    await flushPromises();
+    expect(view.store.open.value).toBe(true);
+    expect(view.store.selectedId.value).toBe('past');
+    expect(view.store.decisions.value[0].attention).toBe('answered');
+  });
+
+  it('restores the saved selection after interrupted delivery without resubmitting', async() => {
+    f.records = [question('interrupted', { answerDelivery: 'interrupted', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })];
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
+
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+    expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
+  });
+
+  it('routes task Done through the shared durable decision service', async() => {
+    const answers = [{ question: 'Finish signing in', selected: ['Done'] }];
+    f.records = [question('task', { questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] })];
+    const view = await fixture();
+
+    await view.wrapper.find('.tk-pri').trigger('click');
+    await flushPromises();
+    expect(f.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ id: 'task', answers }));
+    expect(f.records[0]).toMatchObject({ attention: 'answered', answers });
+  });
+
+  it('keeps an agent-held task out of human answer actions', async() => {
+    f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, chain: [
+      { threadId: 'agent-thread', channel: 'channel', agentId: 'worker', kind: 'agent' },
+      { threadId: 'a', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+    ] } })];
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
+
+    expect(view.store.openCount.value).toBe(0);
+    await expect(view.store.resolve(record, 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]))
+      .rejects.toThrow(/no longer available|already being saved/i);
+    expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
+  });
+
+  it('makes Waiting on you a jump-only path, not a second decision resolver', async() => {
+    const message = { id: 'task-card', kind: 'tool_question', questionId: 'task', status: 'pending', createdAt: 10, questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] };
+    f.records = [question('task', { questions: message.questions })];
+    const view = await fixture([message]);
+    const jumped = vi.fn();
+    window.addEventListener('chat:jump-to-message', jumped);
+
+    try {
+      await view.wrapper.findComponent(WaitingOnYou).find('button').trigger('click');
+      expect(jumped).toHaveBeenCalledWith(expect.objectContaining({ detail: { messageId: 'task-card' } }));
+      expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
+    } finally {
+      window.removeEventListener('chat:jump-to-message', jumped);
+    }
+  });
+});

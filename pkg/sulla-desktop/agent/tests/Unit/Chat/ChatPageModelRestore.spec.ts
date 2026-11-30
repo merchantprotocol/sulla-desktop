@@ -19,6 +19,11 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {
   }),
   on: vi.fn(), removeListener: vi.fn(), removeAllListeners: vi.fn(), send: vi.fn(), sendSync: vi.fn(),
 } }));
+vi.mock('@pkg/pages/chat/composables/useChatDrawerSetting', async() => {
+  const { ref } = await import('vue');
+  return { useChatDrawerSetting: () => ref(false) };
+});
+vi.mock('@pkg/pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
 
 // Transport boundary: the renderer message bus is inert here (no backend run state in these tests).
 vi.mock('@pkg/agent/services/WebSocketClientService', () => {

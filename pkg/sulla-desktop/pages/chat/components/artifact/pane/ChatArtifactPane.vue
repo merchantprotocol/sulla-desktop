@@ -235,7 +235,7 @@ defineExpose({ show, controller });
 @container cpane (max-width: 1040px) {
   .cpane--open:not(.cpane--drawer-open) .cpane-chat { display: none; }
   .cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-chat { display: flex; }
-  .cpane-body > :deep(.cpane-grip) { display: none; }
+  .cpane--open:not(.cpane--drawer-open) .cpane-body > :deep(.cpane-grip) { display: none; }
 }
 @container cpane (max-width: 520px) {
   .cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-chat { flex-basis: 320px; }

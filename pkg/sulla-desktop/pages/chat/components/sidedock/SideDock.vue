@@ -60,7 +60,7 @@
       </button>
     </div>
     <div class="sdk-panel" role="tabpanel" :aria-label="selectedTabLabel">
-      <AgentLanes v-if="selectedTab === 'sulla'" />
+      <AgentLanes v-if="selectedTab === 'sulla'" @show-for-you="emit('update:tab', 'for-you')" />
       <ResultsPanel
         v-else-if="selectedTab === 'results'"
         @show-activity="emit('update:tab', 'sulla')"
