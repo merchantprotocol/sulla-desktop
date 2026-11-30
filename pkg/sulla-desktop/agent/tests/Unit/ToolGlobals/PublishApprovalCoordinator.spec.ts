@@ -28,8 +28,10 @@ const EXPIRED = `[Human decision] The request to publish "Activate agent 'coding
 
 class DecisionFeed {
   private listener?: (record: DecisionRecord) => void;
+  readonly marked: { id: string; state: string }[] = [];
   subscribe(next: (record: DecisionRecord) => void): () => void { this.listener = next; return () => { this.listener = undefined } }
   announce(record: DecisionRecord): void { this.listener?.(record) }
+  async markPublishOutcomeDelivered(id: string, state: string): Promise<boolean> { this.marked.push({ id, state }); return true }
 }
 
 describe('PublishApprovalCoordinator', () => {
@@ -112,5 +114,38 @@ describe('PublishApprovalCoordinator', () => {
     subject.dispose();
     feed.announce(decision('denied'));
     expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('remembers on the record which outcome was told, so a restarted coordinator never repeats it', async() => {
+    // risk: agent continuity — a restart must not resend days-old decisions to their askers.
+    const feed = new DecisionFeed();
+    const deliver = vi.fn(async() => true);
+    const first = new PublishApprovalCoordinator(feed, { deliver }, wording);
+    first.start();
+    feed.announce(decision('denied', 'told-once'));
+    await vi.waitFor(() => expect(feed.marked).toEqual([{ id: 'told-once', state: 'declined' }]));
+    first.dispose();
+
+    const restarted = new PublishApprovalCoordinator(feed, { deliver }, wording);
+    restarted.start();
+    feed.announce({ ...decision('denied', 'told-once'), payload: { filesPublishRequestId: 'files-request-1', outcomeDelivered: { state: 'declined', at: 1 } } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(deliver).toHaveBeenCalledTimes(1);
+    restarted.dispose();
+  });
+
+  it('waits for the Files result before telling the asker about an approval', async() => {
+    // risk: data accuracy — "approved" must never be reported while Files has not confirmed publication.
+    const feed = new DecisionFeed();
+    const deliver = vi.fn(async() => true);
+    const subject = new PublishApprovalCoordinator(feed, { deliver }, wording);
+    subject.start();
+    feed.announce({ ...decision('approved', 'awaiting'), payload: { filesPublishRequestId: 'files-request-1', publishApprovalStatus: 'pending' } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(deliver).not.toHaveBeenCalled();
+    feed.announce({ ...decision('approved', 'awaiting'), payload: { filesPublishRequestId: 'files-request-1', publishApprovalStatus: 'published' } });
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+    expect(deliver.mock.calls[0][1]).toMatch(/approved and published/);
+    subject.dispose();
   });
 });

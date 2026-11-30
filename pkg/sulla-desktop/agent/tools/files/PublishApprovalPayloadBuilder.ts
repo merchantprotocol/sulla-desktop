@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { UseCaseKind } from '@pkg/shared/publishApproval';
+import { PublishApprovalLabels } from './PublishApprovalLabels';
 
 export interface PublishApprovalPayloadInput {
   requestId: string;
@@ -35,13 +36,17 @@ export class PublishApprovalPayloadBuilder {
     agents: 'agent', skills: 'skill', workflows: 'workflow', functions: 'function', recipes: 'recipe',
   };
 
+  constructor(private readonly labels: PublishApprovalLabels = new PublishApprovalLabels()) {}
+
   async build(input: PublishApprovalPayloadInput): Promise<PublishApprovalPayload> {
     const useCase = /^(?:Sulla\/)?Use Cases\/(agents|skills|workflows|functions|recipes)\/([^/]+)/.exec(input.path);
     const filename = input.path.split('/').filter(Boolean).at(-1) ?? input.path;
-    const itemName = useCase?.[2] ?? (filename.replace(/\.[^.]+$/, '') || `file ${ input.fileId }`);
-    const draftVersionLabel = await this.versionLabel(input.path, input.draftContentBase64) ?? 'draft';
+    const itemName = this.labels.itemName(useCase?.[2] ?? (filename.replace(/\.[^.]+$/, '') || `file ${ input.fileId }`))
+      || `file ${ input.fileId }`;
+    // Manifest versions are agent-written: only a plain version token reaches the title.
+    const draftVersionLabel = this.labels.draftVersion(await this.versionLabel(input.path, input.draftContentBase64));
     const publishedVersionLabel = input.publishedVersionId
-      ? await this.versionLabel(input.path, input.publishedContentBase64)
+      ? this.labels.version(await this.versionLabel(input.path, input.publishedContentBase64))
       : null;
 
     return {

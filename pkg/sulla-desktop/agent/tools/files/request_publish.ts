@@ -87,7 +87,8 @@ export class FilesRequestPublishWorker extends FilesTool {
       payload,
       requestedBy,
       approvalPresentation: {
-        reason: reason ?? 'Publishing this draft will make it available to agents.',
+        // Fixed system text: what approving does. The agent's own reason stays in payload.reason.
+        reason: 'Publishing this draft will make it available to agents.',
         command: 'Files draft publication',
         origin: { kind: 'files_publish' },
       },

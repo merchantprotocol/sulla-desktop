@@ -35,8 +35,15 @@ export interface DecisionPayload extends Record<string, unknown> {
   publishedVersionLabel?: string | null;
   reason?: string | null;
   publishApprovalStatus?: 'pending' | 'published' | 'declined' | 'superseded' | 'expired' | 'failed';
-  publishOutcome?: { state: 'published' | 'failed'; at: number; error?: string };
+  /** retryable: Files gave no definitive answer, so a later start may try again. */
+  publishOutcome?: { state: 'published' | 'failed'; at: number; error?: string; retryable?: boolean };
+  /** decisionId is '' when another version was published in Files without a newer decision. */
   supersededBy?: { decisionId: string; versionId: string; versionLabel: string };
+  supersededAt?: number;
+  /** The outcome the requesting agent was already told, so a restart never repeats it. */
+  outcomeDelivered?: { state: string; at?: number };
+  /** When Files acknowledged rejecting this declined, superseded or expired request. */
+  filesRejectedAt?: number;
   answerRoute?: string;
   decisionAuthority?: string;
   askerJobId?: string;
