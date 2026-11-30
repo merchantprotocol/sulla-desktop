@@ -75,6 +75,10 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .mprev .pl.gap{margin-top:6px}
 .preview-note{font-size:11px;line-height:1.4;color:var(--muted);margin:0}
 .soon{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;background:var(--idle-soft);color:var(--muted);font-size:9.5px;font-weight:600;letter-spacing:.02em;vertical-align:1px;white-space:nowrap}
+.mini .ch.later{color:var(--dim)}
+.mini .ch.later .soon{flex:none}
+.rules .later{color:var(--dim)}
+.rules .later svg.i{color:var(--dim)}
 .mini{border:1px solid var(--line);border-radius:12px;background:var(--card-solid);padding:10px;display:grid;gap:4px;box-shadow:var(--shadow-sm)}
 .mini .mt{display:flex;gap:8px;align-items:center}
 .mini .mt .srv{width:32px;height:32px;border-radius:10px;font-size:11px;display:grid;place-items:center;font-weight:700;letter-spacing:.02em;color:#3d4b59;background:var(--paper-2);flex:none}

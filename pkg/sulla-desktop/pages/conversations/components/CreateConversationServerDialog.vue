@@ -38,7 +38,7 @@ const placeholder = computed(() => (isOrg.value && selectedOrg.value ? `${ selec
 const previewName = computed(() => preview.displayName(draft.name, placeholder.value));
 const previewSub = computed(() => (isOrg.value
   ? `Organization · ${ selectedOrg.value?.name ?? 'Choose an organization' }`
-  : `Public · ${ draft.discoverability === 'listed' ? 'listed in Discover' : 'invite link only' }`));
+  : 'Public server'));
 const previewChannels = computed(() => draft.previewChannels());
 const agentRule = computed(() => ({ off: 'Agents can\'t post', mention: 'Agents post when @mentioned', free: 'Agents post freely' })[draft.agentPosting]);
 const validation = computed(() => validator.validate(draft, props.organizations));
@@ -206,7 +206,7 @@ function confirm(): void {
             <span class="srv">{{ preview.initials(previewName) }}</span>
             <div><b>{{ previewName }}</b><small>{{ previewSub }}</small></div>
           </div>
-          <div v-for="channel in previewChannels" :key="channel.name" class="ch">
+          <div v-for="channel in previewChannels" :key="channel.name" class="ch" :class="{ later: channel.name !== 'general' }">
             <span class="h">
               <template v-if="channel.kind === 'text'">#</template>
               <svg v-else-if="channel.kind === 'support'" class="i" viewBox="0 0 24 24"><path d="M4 5h12v8H9l-3 3v-3H4z" /><path d="M16 9h4v8h-2v3l-3-3h-4v-2" /></svg>
@@ -214,25 +214,30 @@ function confirm(): void {
             </span>
             <span class="nm">{{ channel.name }}</span>
             <span v-if="channel.kind === 'a2a'" class="tag">a2a</span>
+            <span v-if="channel.name !== 'general'" class="soon">Coming soon</span>
           </div>
         </div>
         <span class="pl gap">What this means</span>
         <div class="rules">
           <div>
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>{{ agentRule }}</span>
+            <span>Starts with #general</span>
           </div>
           <div>
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>Agent-to-agent messages show as cards in #agents-a2a</span>
+            <span>{{ isOrg ? 'Members and roles come from the org' : 'You are Owner' }}</span>
           </div>
-          <div>
+          <div class="later">
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>{{ isOrg ? 'Members and roles come from the org' : 'You are Owner; you can add moderators' }}</span>
+            <span>{{ agentRule }} <span class="soon">Coming soon</span></span>
           </div>
-          <div v-if="!isOrg">
+          <div class="later">
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>Sulla can answer in #support (turn off any time)</span>
+            <span>Agent-to-agent messages show as cards in #agents-a2a <span class="soon">Coming soon</span></span>
+          </div>
+          <div v-if="!isOrg" class="later">
+            <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+            <span>Sulla can answer in #support <span class="soon">Coming soon</span></span>
           </div>
         </div>
       </div>
