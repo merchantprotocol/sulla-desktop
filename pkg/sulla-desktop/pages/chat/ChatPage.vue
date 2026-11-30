@@ -135,6 +135,7 @@ import EmptyState        from './components/empty/EmptyState.vue';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
 import { ChatDecisions } from './composables/useChatDecisions';
+import { ChatDecisionScope } from './decisions/ChatDecisionScope';
 import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
 import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
@@ -460,13 +461,13 @@ const subAgentTarget = ref<SubAgentConversationTarget | null>(null);
 const subAgentParentThreadId = computed(() => adapter.backendThreadId);
 // The composer's activity line reads this thread's agents and reports its state to the tab strip.
 provide('chat:activity-context', { tabId: props.tabId, backendThreadId: subAgentParentThreadId });
-const mainDecisionTranscript = computed(() => !props.agentTabContractId && !props.agentTabThreadId &&
-  !props.initialAgentId && !props.supportSessionId && !controller.thread.value.agentId);
-const transcriptDecisionIds = computed(() => controller.messages.value.flatMap(message => {
-  const id = message.kind === 'tool_approval' ? message.approvalId :
-    mainDecisionTranscript.value && message.kind === 'tool_question' ? message.questionId : undefined;
-  return id ? [id] : [];
+// Every chat the human sees answers the decision cards placed in it: the root chat,
+// a chat opened with a chosen agent, and a visible agent tab (DecisionCardTargetResolver).
+const decisionScope = new ChatDecisionScope();
+const mainDecisionTranscript = computed(() => decisionScope.answersInline({
+  agentTabThreadId: props.agentTabThreadId, initialAgentId: props.initialAgentId, supportSessionId: props.supportSessionId,
 }));
+const transcriptDecisionIds = computed(() => decisionScope.transcriptDecisionIds(controller.messages.value, mainDecisionTranscript.value));
 provide('chat:main-decision-transcript', mainDecisionTranscript);
 const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds, mainDecisionTranscript);
 const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);

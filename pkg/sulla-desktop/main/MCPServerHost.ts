@@ -401,10 +401,11 @@ export class MCPServerHost {
             multiSelect: z.boolean().optional().describe('Set true to let the user pick multiple options. Default false.'),
             task:        z.boolean().optional().describe('Set true when you need the user to DO something you cannot (run a command on their Mac, set a secret, sign in, approve something outside Sulla). Renders a task card with a Done button; options default to Done.'),
             command:     z.string().optional().describe('For a task: the exact shell command for the user to run, shown with a Copy button. Never include secret values.'),
+            freeText:    z.boolean().optional().describe('Set true for an open-text question the user answers in their own words. Options become optional suggestions.'),
             options:     z.array(z.object({
               label:       z.string().describe('The option text the user selects.'),
               description: z.string().optional().describe('Optional one-line explanation of this option.'),
-            })).optional().describe('2–4 distinct options the user can choose from. Optional for a task (defaults to Done).'),
+            })).optional().describe('2–4 distinct options the user can choose from. Optional for a task (defaults to Done) and for a freeText question.'),
           })).describe('1–4 questions to save as decision cards. Plain delegated questions route to the parent first; tasks require the human.'),
           timeoutMs: z.number().optional().describe('Legacy compatibility field. Questions no longer expire while waiting for the user.'),
         },

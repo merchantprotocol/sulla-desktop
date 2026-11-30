@@ -85,12 +85,18 @@ export function normalizeQuestions(input: any): { questions: UserQuestion[]; err
     const task = q?.task === true;
     const command = task && typeof q?.command === 'string' && q.command.trim() ? q.command.trim().slice(0, 4000) : undefined;
     if (task && !options.some(o => /^done$/i.test(o.label))) options.unshift({ label: 'Done' });
-    if (options.length === 0) continue;
-    questions.push({ question, header, multiSelect: task ? false : multiSelect, options, ...(task ? { task, ...(command ? { command } : {}) } : {}) });
+    // An open-text question is answered in the human's own words; its options (if any) are suggestions.
+    const freeText = !task && q?.freeText === true;
+    if (options.length === 0 && !freeText) continue;
+    questions.push({
+      question, header, multiSelect: task ? false : multiSelect, options,
+      ...(task ? { task, ...(command ? { command } : {}) } : {}),
+      ...(freeText ? { freeText } : {}),
+    });
   }
 
   if (questions.length === 0) {
-    return { questions: [], error: 'ask_user_question: every question needs `question` text and at least one option.' };
+    return { questions: [], error: 'ask_user_question: every question needs `question` text and at least one option, or `freeText: true` for an open-text answer.' };
   }
 
   return { questions };

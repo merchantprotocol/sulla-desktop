@@ -51,6 +51,8 @@ export interface DecisionRecord {
   supersededBy?:           string;
   /** Exact durable ancestry; kept after completed worker jobs are pruned. */
   relatedConversationIds?: string[];
+  /** The human-visible chat that shows this decision's one card (nearest visible chat above the asker). Omitted by legacy records. */
+  cardConversationId?:     string;
   /** Durable identity of an agent that requested an approval from a delegated thread. */
   requestedBy?: { agentId?: string; label?: string; jobId?: string; taskIndex?: number };
   /** Trusted card copy persisted with the decision, never recovered from transcript text. */

@@ -39,6 +39,7 @@ export class AskUserQuestionWorker extends BaseTool {
           multiSelect: { type: 'boolean', description: 'Set true to let the user pick multiple options. Default false (single choice).' },
           task:        { type: 'boolean', description: 'Set true when you need the user to DO something you cannot (run a command on their Mac, set a secret, sign in, approve something outside Sulla). Renders a task card with a Done button; options default to Done.' },
           command:     { type: 'string', description: 'For a task: the exact shell command for the user to run, shown with a Copy button. Never include secret values.' },
+          freeText:    { type: 'boolean', optional: true, description: 'Set true for an open-text question the user answers in their own words. Options become optional suggestions.' },
           options:     {
             type:        'array',
             description: '2–4 distinct options the user can choose from.',

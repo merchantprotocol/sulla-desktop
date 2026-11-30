@@ -130,9 +130,15 @@ export class DecisionService {
     return pending;
   }
 
-  /** The one chat card for a new decision, placed in its nearest human-visible conversation. */
+  /**
+   * The one chat card for a new decision, placed in its nearest human-visible
+   * conversation. The record keeps that chat's id, so every chat (and Decide)
+   * agrees on where the card lives and no other chat rebuilds a second copy.
+   */
   private async cardFor(record: DecisionRecord): Promise<DecisionChatCard> {
-    return this.cardComposer.compose(record, await this.cardTargets.resolve(record));
+    const card = this.cardComposer.compose(record, await this.cardTargets.resolve(record));
+    record.cardConversationId = card.threadId;
+    return card;
   }
 
   /**
