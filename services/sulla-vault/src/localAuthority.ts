@@ -51,6 +51,7 @@ import { BrokerAddressPolicy } from './localAuthority/BrokerAddressPolicy.js';
 import { BrokerCredentialFields } from './localAuthority/BrokerCredentialFields.js';
 import { BrokerHttpBody } from './localAuthority/BrokerHttpBody.js';
 import { LocalAuthorityCrypto } from './localAuthority/LocalAuthorityCrypto.js';
+import { StreamingRedactor } from './localAuthority/StreamingRedactor.js';
 import type { UnlockedKeys } from './localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultError } from './localAuthority/LocalVaultError.js';
 import { SullaCloudDesktopRoutePolicy } from './localAuthority/SullaCloudDesktopRoutePolicy.js';
@@ -70,6 +71,7 @@ export const localAuthorityTestHooks = {
   allowsSullaCloudDesktopRequest:         SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest,
   credentialField:                        BrokerCredentialFields.credentialField,
   operationDigest:                        LocalAuthorityCrypto.operationDigest,
+  StreamingRedactor,
   privateAddress:                         BrokerAddressPolicy.privateAddress,
   streamResponseIsBodyless:               BrokerHttpBody.streamResponseIsBodyless,
   deriveChatgptAccountRoutingForRequest:  BrokerCredentialFields.deriveChatgptAccountRoutingForRequest,
