@@ -105,7 +105,7 @@ describe('ManagedContainerHealthWatcher', () => {
 
     execCommand.mockImplementation(async(_options: unknown, ...command: string[]) => {
       if (command[1] === 'ps') return 'sulla_vault\tsulla\tsulla_vault\n';
-      if (command[1] === 'inspect') return `running unhealthy ${ startedAt } ${ JSON.stringify([{ Start: healthStartedAt, End: healthEndedAt, ExitCode: 1 }]) }`;
+      if (command[1] === 'inspect') return `running unhealthy ${ startedAt } ${ JSON.stringify(healthStartedAt) } ${ JSON.stringify(healthEndedAt) }`;
 
       return '';
     });
@@ -130,7 +130,7 @@ describe('ManagedContainerHealthWatcher', () => {
 
     execCommand.mockImplementation(async(_options: unknown, ...command: string[]) => {
       if (command[1] === 'ps') return 'sulla_vault\tsulla\tsulla_vault\n';
-      if (command[1] === 'inspect') return `running healthy ${ startedAt } ${ JSON.stringify([{ Start: checkStartedAt, End: checkEndedAt, ExitCode: 0 }]) }`;
+      if (command[1] === 'inspect') return `running healthy ${ startedAt } ${ JSON.stringify(checkStartedAt) } ${ JSON.stringify(checkEndedAt) }`;
 
       return '';
     });

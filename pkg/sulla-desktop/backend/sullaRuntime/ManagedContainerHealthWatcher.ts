@@ -63,8 +63,8 @@ export class ManagedContainerHealthWatcher {
         if (!managedBy) continue;
         const measureVaultHealth = container === 'sulla_vault' || service === 'sulla_vault';
         const stateFormat = measureVaultHealth
-          // JSON keeps Docker's health timestamps unambiguous for normal parsing.
-          ? '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}} {{if .State.Health}}{{json .State.Health.Log}}{{else}}[]{{end}}'
+          // Emit only the latest timestamps. Health.Log.Output may contain sensitive response text.
+          ? '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}} {{ $lastStart := "" }}{{ $lastEnd := "" }}{{if .State.Health}}{{range .State.Health.Log}}{{ $lastStart = json .Start }}{{ $lastEnd = json .End }}{{end}}{{end}}{{$lastStart}} {{$lastEnd}}'
           : '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}';
         const state = (await this.guest.execCommand(
           { capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format', stateFormat, container,
@@ -75,7 +75,7 @@ export class ManagedContainerHealthWatcher {
         if (!containerState || !health || !startedAt) continue;
         rows.push({
           container, service: managedBy === 'compose' ? service : container, managedBy,
-          state: containerState, health, runningForMs: Date.now() - Date.parse(startedAt), ...this.latestHealthCheck(state[3]),
+          state: containerState, health, runningForMs: Date.now() - Date.parse(startedAt), ...this.latestHealthCheck(state[3], state[4]),
         });
       }
       for (const row of rows) this.reportVaultHealth(row);
@@ -150,18 +150,10 @@ export class ManagedContainerHealthWatcher {
     await this.guest.execCommand({ root: true }, ...composeCommand, 'up', '-d', '--no-deps', '--force-recreate', action.service);
   }
 
-  private latestHealthCheck(historyJson?: string): Pick<ManagedContainerRow, 'healthCheckLatencyMs' | 'healthCheckEndedAt'> {
-    let history: unknown;
-    try {
-      history = JSON.parse(historyJson ?? '[]');
-    } catch {
-      return {};
-    }
-    if (!Array.isArray(history) || !history.length) return {};
-    const latest = history.at(-1);
-    if (!latest || typeof latest !== 'object') return {};
-    const { Start: startedAtText, End: endedAtText } = latest as { Start?: unknown; End?: unknown };
-    if (typeof startedAtText !== 'string' || typeof endedAtText !== 'string') return {};
+  private latestHealthCheck(startedAtJson?: string, endedAtJson?: string): Pick<ManagedContainerRow, 'healthCheckLatencyMs' | 'healthCheckEndedAt'> {
+    const startedAtText = this.parseHealthTimestamp(startedAtJson);
+    const endedAtText = this.parseHealthTimestamp(endedAtJson);
+    if (!startedAtText || !endedAtText) return {};
 
     const startedAt = Date.parse(startedAtText);
     const endedAt = Date.parse(endedAtText);
@@ -169,6 +161,17 @@ export class ManagedContainerHealthWatcher {
     if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt) || endedAt < startedAt || endedAt <= 0) return {};
 
     return { healthCheckLatencyMs: endedAt - startedAt, healthCheckEndedAt: endedAtText };
+  }
+
+  private parseHealthTimestamp(value?: string): string | undefined {
+    if (!value) return undefined;
+    try {
+      const timestamp: unknown = JSON.parse(value);
+
+      return typeof timestamp === 'string' ? timestamp : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private reportVaultHealth(row: ManagedContainerRow): void {
