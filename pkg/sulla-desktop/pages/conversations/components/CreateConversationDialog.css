@@ -50,6 +50,8 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .opts.three{grid-template-columns:repeat(3,1fr)}
 .opt{display:flex;gap:9px;align-items:flex-start;text-align:left;padding:10px 11px;border:1px solid var(--line-2);border-radius:10px;background:var(--card-solid)}
 .opt:hover{border-color:var(--accent-line)}
+.opt:disabled{opacity:.5;cursor:not-allowed}
+.opt:disabled:hover{border-color:var(--line-2)}
 .opt.on{border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent) inset}
 .opt .oi{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--paper-2);color:var(--muted);flex:none}
 .opt.on .oi{background:var(--accent);color:#fff}
@@ -71,6 +73,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .mprev{background:var(--paper);border-left:1px solid var(--line);padding:20px 16px;display:grid;gap:10px;align-content:start;border-radius:0 16px 16px 0}
 .mprev .pl{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
 .mprev .pl.gap{margin-top:6px}
+.preview-note{font-size:11px;line-height:1.4;color:var(--muted);margin:0}
 .mini{border:1px solid var(--line);border-radius:12px;background:var(--card-solid);padding:10px;display:grid;gap:4px;box-shadow:var(--shadow-sm)}
 .mini .mt{display:flex;gap:8px;align-items:center}
 .mini .mt .srv{width:32px;height:32px;border-radius:10px;font-size:11px;display:grid;place-items:center;font-weight:700;letter-spacing:.02em;color:#3d4b59;background:var(--paper-2);flex:none}

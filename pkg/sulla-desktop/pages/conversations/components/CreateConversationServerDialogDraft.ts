@@ -18,40 +18,42 @@ export class CreateConversationServerDialogDraft {
   name = '';
   visibility: ConversationServerVisibility = 'public';
   orgId = '';
-  discoverability: ConversationServerDiscoverability = 'listed';
-  agentPosting: ConversationServerAgentPosting = 'mention';
-  a2aChannel = true;
+
+  /**
+   * These choices are mockup-only until the server-create contract supports
+   * them. Keep them fixed in the preview so they cannot enter form state.
+   */
+  get discoverability(): ConversationServerDiscoverability {
+    return 'listed';
+  }
+
+  get agentPosting(): ConversationServerAgentPosting {
+    return 'mention';
+  }
+
+  /** A2A is always shown on in the preview and is not persisted. */
+  get a2aChannel(): boolean {
+    return true;
+  }
 
   reset(defaultOrganizationId = ''): void {
     this.name = '';
     this.visibility = 'public';
     this.orgId = defaultOrganizationId;
-    this.discoverability = 'listed';
-    this.agentPosting = 'mention';
-    this.a2aChannel = true;
   }
 
   setVisibility(visibility: ConversationServerVisibility): void {
     this.visibility = visibility;
-    if (visibility === 'organization') this.a2aChannel = true;
-  }
-
-  setDiscoverability(discoverability: ConversationServerDiscoverability): void {
-    this.discoverability = discoverability;
-  }
-
-  setAgentPosting(agentPosting: ConversationServerAgentPosting): void {
-    this.agentPosting = agentPosting;
   }
 
   toggleA2aChannel(): void {
-    if (this.visibility === 'public') this.a2aChannel = !this.a2aChannel;
+    // Intentionally locked on: the current create contract cannot save this option.
   }
 
   previewChannels(): ConversationServerPreviewChannel[] {
     const channels: ConversationServerPreviewChannel[] = [{ name: 'general', kind: 'text' }];
     if (this.visibility === 'public') channels.push({ name: 'support', kind: 'support' });
-    if (this.a2aChannel || this.visibility === 'organization') channels.push({ name: 'agents-a2a', kind: 'a2a' });
+    channels.push({ name: 'agents-a2a', kind: 'a2a' });
     return channels;
   }
 }

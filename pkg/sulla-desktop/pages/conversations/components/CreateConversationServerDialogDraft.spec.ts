@@ -7,21 +7,19 @@ import { CreateConversationServerValidator } from './CreateConversationServerVal
 import { CreateConversationServerDialogDraft } from './CreateConversationServerDialogDraft';
 
 describe('CreateConversationServerDialogDraft', () => {
-  it('previews the approved public channels and updates that preview when A2A is toggled', () => {
-    // risk: data accuracy; the preview must match the selected channel configuration without inventing channels
+  it('keeps the proposed public channel preview and A2A on when toggled', () => {
+    // risk: data accuracy; unsupported channel choices must not change preview state
     const draft = new CreateConversationServerDialogDraft();
 
     expect(draft.previewChannels().map(channel => channel.name)).toEqual(['general', 'support', 'agents-a2a']);
     draft.toggleA2aChannel();
-    expect(draft.previewChannels().map(channel => channel.name)).toEqual(['general', 'support']);
-    draft.toggleA2aChannel();
     expect(draft.previewChannels().map(channel => channel.name)).toEqual(['general', 'support', 'agents-a2a']);
+    expect(draft.a2aChannel).toBe(true);
   });
 
   it('keeps the organization A2A preview enabled and excludes the public support channel', () => {
-    // risk: data accuracy; organization defaults must not claim the public-only support channel or disable org A2A
+    // risk: data accuracy; A2A stays locked on in every preview and support is public-only
     const draft = new CreateConversationServerDialogDraft();
-    draft.toggleA2aChannel();
     draft.setVisibility('organization');
     draft.toggleA2aChannel();
 
@@ -29,20 +27,41 @@ describe('CreateConversationServerDialogDraft', () => {
     expect(draft.a2aChannel).toBe(true);
   });
 
-  it('keeps unsupported discoverability and agent policy out of the existing create request', () => {
-    // risk: data accuracy; never send fields the server-create endpoint does not support
+  it('rejects unsupported findability and posting mutations and keeps the public create payload unchanged', () => {
+    // risk: data accuracy; unsupported options must not enter draft state or the server-create payload
     const draft = new CreateConversationServerDialogDraft();
     draft.name = 'Sulla Recipes Club';
-    draft.setDiscoverability('invite_only');
-    draft.setAgentPosting('off');
+    expect(Reflect.set(draft, 'discoverability', 'invite_only')).toBe(false);
+    expect(Reflect.set(draft, 'agentPosting', 'off')).toBe(false);
+    expect(Reflect.set(draft, 'agentPosting', 'free')).toBe(false);
+    expect(Reflect.set(draft, 'a2aChannel', false)).toBe(false);
+    expect(draft.discoverability).toBe('listed');
+    expect(draft.agentPosting).toBe('mention');
+    expect(draft.a2aChannel).toBe(true);
     draft.toggleA2aChannel();
     const requests: unknown[] = [];
 
-    expect(draft.discoverability).toBe('invite_only');
-    expect(draft.agentPosting).toBe('off');
     const result = new CreateConversationServerValidator().submit(draft, [], request => requests.push(request));
 
     expect(result.valid).toBe(true);
     expect(requests).toEqual([{ name: 'Sulla Recipes Club', visibility: 'public' }]);
+  });
+
+  it('keeps unsupported choices out of the existing organization create payload', () => {
+    // risk: data accuracy; organization creation may send only the established org visibility and id
+    const draft = new CreateConversationServerDialogDraft();
+    draft.name = 'Team Recipes';
+    draft.setVisibility('organization');
+    draft.orgId = 'org-1';
+    const requests: unknown[] = [];
+
+    const result = new CreateConversationServerValidator().submit(
+      draft,
+      [{ orgId: 'org-1', name: 'Recipes' }],
+      request => requests.push(request),
+    );
+
+    expect(result.valid).toBe(true);
+    expect(requests).toEqual([{ name: 'Team Recipes', visibility: 'organization', orgId: 'org-1' }]);
   });
 });

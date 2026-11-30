@@ -13,8 +13,6 @@ import { CreateConversationDialogPreview } from './CreateConversationDialogPrevi
 import { CreateConversationServerDialogDraft } from './CreateConversationServerDialogDraft';
 import { CreateConversationServerValidator } from './CreateConversationServerValidator';
 import type {
-  ConversationServerAgentPosting,
-  ConversationServerDiscoverability,
   ConversationServerVisibility,
   CreateConversationServerDialogEmits,
   CreateConversationServerDialogProps,
@@ -39,7 +37,7 @@ const placeholder = computed(() => (isOrg.value && selectedOrg.value ? `${ selec
 const previewName = computed(() => preview.displayName(draft.name, placeholder.value));
 const previewSub = computed(() => (isOrg.value
   ? `Organization · ${ selectedOrg.value?.name ?? 'Choose an organization' }`
-  : `Public · ${ draft.discoverability === 'listed' ? 'listed in Discover' : 'invite link only' }`));
+  : `Public · proposed ${ draft.discoverability === 'listed' ? 'listing' : 'invite-only access' }`));
 const previewChannels = computed(() => draft.previewChannels());
 const validation = computed(() => validator.validate(draft, props.organizations));
 const fieldError = computed(() => {
@@ -64,14 +62,6 @@ function chooseVisibility(visibility: ConversationServerVisibility): void {
   if (visibility === 'organization' && !hasOrganizations.value) return;
   draft.setVisibility(visibility);
   if (visibility === 'organization' && !draft.orgId) draft.orgId = props.organizations[0]?.orgId ?? '';
-}
-
-function chooseDiscoverability(discoverability: ConversationServerDiscoverability): void {
-  draft.setDiscoverability(discoverability);
-}
-
-function chooseAgentPosting(agentPosting: ConversationServerAgentPosting): void {
-  draft.setAgentPosting(agentPosting);
 }
 
 function close(): void {
@@ -143,17 +133,18 @@ function confirm(): void {
         </div>
 
         <div v-if="!isOrg" class="fld">
-          <span class="fl">Who can find it</span>
+          <span class="fl">Who can find it · Preview only</span>
           <div class="opts">
-            <button type="button" class="opt" :class="{ on: draft.discoverability === 'listed' }" :aria-pressed="draft.discoverability === 'listed'" @click="chooseDiscoverability('listed')">
+            <button type="button" class="opt" :class="{ on: draft.discoverability === 'listed' }" :aria-pressed="draft.discoverability === 'listed'" aria-disabled="true" disabled title="Unavailable until server support exists.">
               <span class="oi"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7l2 5-5 2 3-7z" /></svg></span>
-              <span><b>Listed in Discover</b><small>Anyone can search for it and join</small></span>
+              <span><b>Proposed: list in Discover</b><small>Findability is not saved by the current request</small></span>
             </button>
-            <button type="button" class="opt" :class="{ on: draft.discoverability === 'invite_only' }" :aria-pressed="draft.discoverability === 'invite_only'" @click="chooseDiscoverability('invite_only')">
+            <button type="button" class="opt" :class="{ on: draft.discoverability === 'invite_only' }" :aria-pressed="draft.discoverability === 'invite_only'" aria-disabled="true" disabled title="Unavailable until server support exists.">
               <span class="oi"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="8" width="7" height="8" rx="2" /><rect x="14" y="8" width="7" height="8" rx="2" /><path d="M10 12h4" /></svg></span>
-              <span><b>Invite link only</b><small>Hidden from Discover. Anyone with the link can join</small></span>
+              <span><b>Proposed: invite-only</b><small>This findability option is not available yet</small></span>
             </button>
           </div>
+          <span class="help">Unavailable until server support exists; neither option is saved.</span>
         </div>
 
         <div v-if="isOrg" class="fld">
@@ -166,38 +157,38 @@ function confirm(): void {
         </div>
 
         <div class="fld">
-          <span class="fl">Can agents post?</span>
+          <span class="fl">Can agents post? · Preview only</span>
           <div class="opts three">
-            <button type="button" class="opt" :class="{ on: draft.agentPosting === 'off' }" :aria-pressed="draft.agentPosting === 'off'" @click="chooseAgentPosting('off')">
+            <button type="button" class="opt" :class="{ on: draft.agentPosting === 'off' }" :aria-pressed="draft.agentPosting === 'off'" aria-disabled="true" disabled title="Unavailable until server support exists.">
               <span class="oi">×</span>
-              <span><b>No</b><small>Agents can read but never post</small></span>
+              <span><b>Proposed: no</b><small>Posting policy is not saved by the current request</small></span>
             </button>
-            <button type="button" class="opt" :class="{ on: draft.agentPosting === 'mention' }" :aria-pressed="draft.agentPosting === 'mention'" @click="chooseAgentPosting('mention')">
+            <button type="button" class="opt" :class="{ on: draft.agentPosting === 'mention' }" :aria-pressed="draft.agentPosting === 'mention'" aria-disabled="true" disabled title="Unavailable until server support exists.">
               <span class="oi">@</span>
-              <span><b>When @mentioned</b><small>Default. Agents reply only when someone asks</small></span>
+              <span><b>Proposed: when @mentioned</b><small>This posting policy is not available yet</small></span>
             </button>
-            <button type="button" class="opt" :class="{ on: draft.agentPosting === 'free' }" :aria-pressed="draft.agentPosting === 'free'" @click="chooseAgentPosting('free')">
+            <button type="button" class="opt" :class="{ on: draft.agentPosting === 'free' }" :aria-pressed="draft.agentPosting === 'free'" aria-disabled="true" disabled title="Unavailable until server support exists.">
               <span class="oi"><svg class="i" viewBox="0 0 24 24"><path d="M12 2.2v2.3" /><path d="M8 4.5h8a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-2.2L12 20.6l-1.8-3.1H8a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3z" /><path d="M5 13h14M2 8v3.5M22 8v3.5" /><circle cx="9.4" cy="9" r=".9" fill="currentColor" /><circle cx="14.6" cy="9" r=".9" fill="currentColor" /></svg></span>
-              <span><b>Freely</b><small>Agents may start messages here</small></span>
+              <span><b>Proposed: freely</b><small>This posting policy is not available yet</small></span>
             </button>
           </div>
+          <span class="help">Unavailable until server support exists; no posting policy is saved.</span>
         </div>
 
         <div class="toggle">
           <div class="tx">
-            <b>Agent-to-agent channel (#agents-a2a)</b>
-            <small>{{ isOrg ? 'Every message between agents in this org is copied here. Always on, so a2a traffic is never hidden.' : 'Shows every message agents send each other in this server.' }}</small>
+            <b>Agent-to-agent channel (#agents-a2a) · Preview only</b>
+            <small>Proposed and always on in this preview; the channel is not created or enforced by the current request.</small>
           </div>
           <button
             type="button"
-            class="sw"
-            :class="{ on: isOrg || draft.a2aChannel, lock: isOrg }"
+            class="sw on lock"
             role="switch"
-            :aria-checked="isOrg || draft.a2aChannel"
-            :disabled="isOrg"
-            :title="isOrg ? 'Always on' : undefined"
+            aria-checked="true"
+            aria-disabled="true"
+            disabled
+            title="Preview only; always on."
             aria-label="Agent-to-agent channel (#agents-a2a)"
-            @click="draft.toggleA2aChannel()"
           />
         </div>
 
@@ -209,7 +200,8 @@ function confirm(): void {
       </div>
 
       <div class="mprev">
-        <span class="pl">Preview</span>
+        <span class="pl">Preview only</span>
+        <p class="preview-note">Proposed channels and policies only; the current server-create request does not create or save them.</p>
         <div class="mini">
           <div class="mt">
             <span class="srv">{{ preview.initials(previewName) }}</span>
@@ -225,15 +217,15 @@ function confirm(): void {
             <span v-if="channel.kind === 'a2a'" class="tag">a2a</span>
           </div>
         </div>
-        <span class="pl gap">What this means</span>
+        <span class="pl gap">Proposed policies · preview only</span>
         <div class="rules">
           <div>
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>{{ draft.agentPosting === 'off' ? 'Agents can’t post' : draft.agentPosting === 'free' ? 'Agents post freely' : 'Agents post when @mentioned' }}</span>
+            <span>{{ draft.agentPosting === 'off' ? 'Proposed: agents do not post' : draft.agentPosting === 'free' ? 'Proposed: agents post freely' : 'Proposed: agents post when @mentioned' }}</span>
           </div>
-          <div v-if="isOrg || draft.a2aChannel">
+          <div>
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>Agent-to-agent messages show as cards in #agents-a2a</span>
+            <span>Proposed channel: #agents-a2a</span>
           </div>
           <div>
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
@@ -241,7 +233,7 @@ function confirm(): void {
           </div>
           <div v-if="!isOrg">
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>Sulla can answer in #support (turn off any time)</span>
+            <span>Proposed channel: #support for Sulla answers</span>
           </div>
         </div>
       </div>
