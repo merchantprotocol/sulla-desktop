@@ -2,7 +2,12 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { AgentDmScope, type AgentDmMessage, type AgentDmMessagePage, type AgentDmSummary } from '../../shared/conversationAgentDm';
+import {
+  A2A_DM_LEDGER_SERVER_ID,
+  type AgentDmMessagesPage,
+  type AgentDmSummary,
+  type ConversationA2aMessage,
+} from '../../shared/conversationServerA2a';
 import type {
   ConversationServersA2aChannelSource,
   ConversationServersA2aMessage,
@@ -10,9 +15,10 @@ import type {
   ConversationServersA2aMessageSource,
 } from './ConversationServersA2aListener';
 
+/** The read half of ConversationAgentDmsCloudClient (contract routes 3 and 4). */
 export interface ConversationAgentDmReader {
   listDms(): Promise<AgentDmSummary[]>;
-  listMessagesAfter(dmId: string, after: number, limit: number): Promise<AgentDmMessagePage>;
+  dmMessages(dmId: string, options?: { after?: number; limit?: number }): Promise<AgentDmMessagesPage>;
 }
 
 export interface ConversationAgentDmBaseline {
@@ -21,8 +27,9 @@ export interface ConversationAgentDmBaseline {
 
 /**
  * Presents the caller's agent DMs to the v1 listener as one virtual `agent-dm` server whose
- * channels are DMs. The Cloud list call happens in `list()` so a failed listing propagates to the
- * listener's discovery retry instead of being swallowed as an empty per-server channel list.
+ * channels are DMs (the same scope the thread ledger uses). The Cloud list call happens in `list()`
+ * so a failed listing reaches the listener's discovery retry instead of being swallowed as an
+ * empty per-server channel list.
  */
 export class ConversationAgentDmChannelSource implements ConversationServersA2aChannelSource {
   private listed: AgentDmSummary[] = [];
@@ -36,18 +43,18 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
     const dms = await this.reader.listDms();
     await this.baseline.primeBaseline(dms);
     this.listed = dms;
-    return [{ id: AgentDmScope.SERVER_ID, visibility: 'organization' }];
+    return [{ id: A2A_DM_LEDGER_SERVER_ID, visibility: 'organization' }];
   }
 
   async channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>> {
-    if (!AgentDmScope.isDm(serverId)) return [];
+    if (serverId !== A2A_DM_LEDGER_SERVER_ID) return [];
     return this.listed.map(dm => ({ id: dm.dmId, kind: 'a2a', private: true }));
   }
 }
 
 /** Pages one DM (route 4) and addresses its rows to the `agent-dm` scope the listener keys state by. */
 export class ConversationAgentDmMessageSource implements ConversationServersA2aMessageSource {
-  constructor(private readonly reader: Pick<ConversationAgentDmReader, 'listMessagesAfter'>) {}
+  constructor(private readonly reader: Pick<ConversationAgentDmReader, 'dmMessages'>) {}
 
   async listAfter(
     serverId: string,
@@ -55,8 +62,8 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
     after: number,
     options: { includeReplies: true; limit: 100 },
   ): Promise<ConversationServersA2aMessagePage> {
-    if (!AgentDmScope.isDm(serverId)) throw new Error('Agent DM messages are only read for the agent DM scope');
-    const page = await this.reader.listMessagesAfter(dmId, after, options.limit);
+    if (serverId !== A2A_DM_LEDGER_SERVER_ID) throw new Error('Agent DM messages are only read for the agent DM scope');
+    const page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
     return {
       // A row that names another DM is never delivered under this DM's thread ledger or cursor.
       messages: page.messages
@@ -67,16 +74,22 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
     };
   }
 
-  private toListenerMessage(message: AgentDmMessage, dmId: string): ConversationServersA2aMessage {
+  private toListenerMessage(message: ConversationA2aMessage, dmId: string): ConversationServersA2aMessage {
     return {
       ...message,
-      serverId: AgentDmScope.SERVER_ID,
+      serverId: A2A_DM_LEDGER_SERVER_ID,
       channelId: dmId,
+      authorAgentId: message.authorAgentId ?? null,
       mentions: message.mentions ?? [],
       editedAt: message.editedAt ?? null,
+      threadRootId: message.threadRootId ?? null,
       replyCount: message.replyCount ?? 0,
       reactions: message.reactions ?? [],
       pinnedAt: message.pinnedAt ?? null,
+      agentCard: message.agentCard ?? null,
+      systemKind: message.systemKind ?? null,
+      maxHops: message.maxHops ?? null,
+      recipient: message.recipient ?? null,
     };
   }
 }

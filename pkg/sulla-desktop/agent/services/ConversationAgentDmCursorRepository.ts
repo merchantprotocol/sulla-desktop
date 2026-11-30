@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-import { AgentDmScope } from '../../shared/conversationAgentDm';
+import { A2A_DM_LEDGER_SERVER_ID } from '../../shared/conversationServerA2a';
 import { ConversationServerA2aCursorRepository, type ConversationServerA2aCursorSettings } from './ConversationServerA2aCursorRepository';
 
 const BASELINE_KEY = 'conversationAgentDmCursorBaseline';
@@ -26,7 +26,7 @@ export class ConversationAgentDmCursorRepository {
   /** Records the baseline once; idempotent and safe to call on every listing. */
   async primeBaseline(dms: ReadonlyArray<{ dmId: string; latestSeq: number }>): Promise<void> {
     if (await this.hasBaseline()) return;
-    for (const dm of dms) await this.cursors.initialize(AgentDmScope.SERVER_ID, dm.dmId, dm.latestSeq);
+    for (const dm of dms) await this.cursors.initialize(A2A_DM_LEDGER_SERVER_ID, dm.dmId, dm.latestSeq);
     await this.settings.set(BASELINE_KEY, true, 'boolean');
   }
 
@@ -55,6 +55,6 @@ export class ConversationAgentDmCursorRepository {
   }
 
   private assertScope(serverId: string): void {
-    if (!AgentDmScope.isDm(serverId)) throw new Error('Agent DM cursors only accept the agent DM scope');
+    if (serverId !== A2A_DM_LEDGER_SERVER_ID) throw new Error('Agent DM cursors only accept the agent DM scope');
   }
 }

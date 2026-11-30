@@ -15,7 +15,7 @@ import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
 import { AgentDefinitionRoutableAgentSource, CloudOrgMembershipOrgIdSource } from './ConversationAgentRegistrarSources';
 import { ConversationServersA2aCloudMessageSource } from './ConversationServersA2aCloudMessageSource';
 import { ConversationAgentDmCursorRepository } from '../../agent/services/ConversationAgentDmCursorRepository';
-import { ConversationAgentDmCloudClient } from './ConversationAgentDmCloudClient';
+import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClient';
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
 import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
 import {
@@ -88,7 +88,7 @@ export class ConversationServersA2aListenerFactory {
       cursors: new ConversationServerA2aCursorRepository(),
       scheduler: new TimeoutConversationServersA2aScheduler(),
     });
-    const dmCloud = this.dependencies.dmCloud ?? new ConversationAgentDmCloudClient();
+    const dmCloud = this.dependencies.dmCloud ?? new ConversationAgentDmsCloudClient();
     const dmCursors = new ConversationAgentDmCursorRepository();
     const dms = new ConversationServersA2aListener({
       ...shared,

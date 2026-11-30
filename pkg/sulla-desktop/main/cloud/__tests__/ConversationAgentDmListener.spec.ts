@@ -20,7 +20,13 @@ import {
 import { AgentInbox, type AgentInboxClaim, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget } from '../../../agent/services/AgentInbox';
 import { BackendGraphWebSocketService } from '../../../agent/services/BackendGraphWebSocketService';
 import { ReceiverRunGuard } from '../../../agent/services/ReceiverRunGuard';
-import type { AgentDmMessage, AgentDmMessagePage, AgentDmSummary } from '../../../shared/conversationAgentDm';
+import type { AgentDmMessagesPage, AgentDmSummary, ConversationA2aMessage } from '../../../shared/conversationServerA2a';
+
+/** Cloud DM row (route 4 DTO): system rows carry nulls where a2a rows carry values. */
+type AgentDmMessage = Omit<ConversationA2aMessage, 'recipientAgentId' | 'originDeviceId' | 'clientMessageId' | 'a2aHopCount' | 'agentCard' | 'recipient'> & {
+  recipientAgentId: string | null; originDeviceId: string | null; clientMessageId: string | null; a2aHopCount: number | null;
+  agentCard: ConversationA2aMessage['agentCard'] | null; recipient: ConversationA2aMessage['recipient'] | null;
+};
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
@@ -43,7 +49,7 @@ class FakeDmCloud implements ConversationAgentDmReader {
   post(dmId: string, id: string, overrides: Partial<AgentDmMessage> = {}): AgentDmMessage {
     const messages = this.dms.get(dmId) ?? [];
     const message: AgentDmMessage = {
-      id, dmId, orgId: 'org-1', serverId: null, channelId: null, seq: messages.length + 1,
+      id, dmId, orgId: 'org-1', seq: messages.length + 1,
       authorUserId: 'remote-user', authorAgentId: remoteCard.registrationId, kind: 'a2a', body: `hello ${ id }`,
       createdAt: '2026-11-30T23:00:00.000Z', threadRootId: null, agentCard: remoteCard,
       recipientAgentId: 'local-registration', originDeviceId: remoteCard.deviceId, clientMessageId: `client-${ id }`,
@@ -59,10 +65,11 @@ class FakeDmCloud implements ConversationAgentDmReader {
     return [...this.dms.entries()].map(([dmId, messages]) => ({ dmId, orgId: 'org-1', agents: [], latestSeq: messages.length }));
   }
 
-  async listMessagesAfter(dmId: string, after: number, limit: number): Promise<AgentDmMessagePage> {
+  async dmMessages(dmId: string, options: { after?: number; limit?: number } = {}): Promise<AgentDmMessagesPage> {
     const all = this.dms.get(dmId) ?? [];
-    const newer = all.filter(message => message.seq > after);
-    return { messages: newer.slice(0, limit), hasMore: newer.length > limit, latestSeq: all.length };
+    const limit = options.limit ?? 50;
+    const newer = all.filter(message => message.seq > (options.after ?? 0));
+    return { messages: newer.slice(0, limit) as ConversationA2aMessage[], hasMore: newer.length > limit, latestSeq: all.length };
   }
 }
 

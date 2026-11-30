@@ -4,8 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
-import type { A2aInboundEnvelope, RemoteA2aSkipNotice, RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
-import { AgentDmScope } from '../../shared/conversationAgentDm';
+import { A2A_DM_LEDGER_SERVER_ID, type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
@@ -236,7 +235,7 @@ export class AgentInbox {
   private remoteReplyCoordinates(envelope: A2aInboundEnvelope, senderRegistrationId: string): string[] {
     const recipient = '  recipientAgentId (sender registrationId): ' + this.escapeRemoteSingleLine(senderRegistrationId);
     const threadRoot = '  threadRootId: ' + this.escapeRemoteSingleLine(envelope.threadRootId);
-    if (AgentDmScope.isDm(envelope.serverId)) {
+    if (envelope.serverId === A2A_DM_LEDGER_SERVER_ID) {
       return [
         'Direct message reply coordinates for conversation_servers/send_agent_message (omit serverId and channelId):',
         '  dmId: ' + this.escapeRemoteSingleLine(envelope.channelId),
@@ -254,7 +253,7 @@ export class AgentInbox {
   }
 
   private remoteThreadCoordinates(value: { serverId: string; channelId: string; threadRootId: string }): string {
-    if (AgentDmScope.isDm(value.serverId)) {
+    if (value.serverId === A2A_DM_LEDGER_SERVER_ID) {
       return 'Reply coordinates: dmId=' + this.escapeRemoteSingleLine(value.channelId)
         + ', threadRootId=' + this.escapeRemoteSingleLine(value.threadRootId);
     }
