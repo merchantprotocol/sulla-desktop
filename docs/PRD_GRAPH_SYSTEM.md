@@ -292,7 +292,6 @@ Current implementation (Graph.execute):
 - Generic `Graph<TState>` class parameterized by state type
 - Fluent builder API: `addNode()`, `addEdge()`, `addConditionalEdge()`, `setEntryPoint()`, `setEndPoints()`
 - Main loop: iterates nodes, resolves next via `resolveNext()` (handles static edges, conditional edge functions, decision types: end/goto/continue/next/revise)
-- Loop safety: `MAX_CONSECUTIVE_LOOP = 40` — forces end or critic review after 40 same-node iterations
 - Abort checking: `throwIfAborted()` after every node execution
 - Event loop yielding: `await new Promise(r => setTimeout(r, 0))` between iterations
 - Completion signal: `transfer_data` with `graph_execution_complete` dispatched via WebSocket on exit
