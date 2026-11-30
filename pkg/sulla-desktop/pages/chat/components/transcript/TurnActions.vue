@@ -162,10 +162,20 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
 }
 .tact-icon { width: 28px; padding: 0; justify-content: center; }
 .tact-btn svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+/* Size the label column to "Copied" in both states without adding a visible row. */
+.tact-btn:is([aria-label="Copy"], .tact-done) {
+  display: inline-grid; grid-template-columns: 15px max-content;
+  grid-template-rows: 1fr 0; row-gap: 0;
+}
+.tact-btn:is([aria-label="Copy"], .tact-done) svg { grid-area: 1 / 1; }
+.tact-btn:is([aria-label="Copy"], .tact-done)::after {
+  content: "Copied"; grid-area: 2 / 2; visibility: hidden;
+}
 .tact-btn:hover { background: color-mix(in srgb, var(--text-primary) 9%, transparent); color: var(--text-primary); }
 .tact-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tact-btn.tact-done { color: var(--status-success); }
 .tact-btn.tact-on { color: var(--primary-color-text-override, var(--accent)); }
+.tact-btn.tact-on svg { fill: currentColor; }
 /* Keep feedback colors as accents, not low-contrast foregrounds. */
 .tact-sulla:not(.tact-latest) .tact-btn:is(.tact-done, .tact-on) { color: var(--tact-ink); }
 .tact-sulla:not(.tact-latest) .tact-btn.tact-done { box-shadow: inset 0 -2px var(--status-success); }
