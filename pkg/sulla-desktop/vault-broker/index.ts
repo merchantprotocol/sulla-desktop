@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
+import { ProviderCallCorrelation } from './ProviderCallCorrelation';
 import { VaultBrokerError } from './VaultBrokerError';
 export { VaultBrokerError } from './VaultBrokerError';
 
@@ -68,7 +69,6 @@ export {
 
 // Sulla Cloud relay events carry a <=1 MiB frame as an escaped JSON string.
 const MAX_RELAY_EVENT_LINE_BYTES = 4 * 1024 * 1024;
-const CALL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface VaultRelayEvent {
   sequence: number;
@@ -221,14 +221,10 @@ export class LocalVaultBrokerClient {
   }
 
   async executeStream(
-    request: BrokerExecuteRequest,
-    signal?: AbortSignal,
-    callId?: string,
+    request: BrokerExecuteRequest, signal?: AbortSignal, callId?: string,
     onRequestSent?: () => void,
   ): Promise<Response> {
-    if (callId !== undefined && !CALL_ID_PATTERN.test(callId)) {
-      throw new VaultBrokerError('invalid_operation', 'Vault correlation id is invalid', 400);
-    }
+    ProviderCallCorrelation.assertValid(callId);
     const streamRequest = { ...request, responseType: request.responseType ?? 'stream' } as BrokerExecuteRequest;
     const response = await this.send('/v1/broker/execute-stream', streamRequest, signal, this.streamTransport, callId, onRequestSent);
     // Upstream provider errors are legitimate streamed responses. The vault
@@ -331,12 +327,8 @@ export class LocalVaultBrokerClient {
   }
 
   private async send(
-    path: string,
-    request: BrokerExecuteRequest,
-    signal?: AbortSignal,
-    transport = this.transport,
-    callId?: string,
-    onRequestSent?: () => void,
+    path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
+    transport = this.transport, callId?: string, onRequestSent?: () => void,
   ): Promise<Response> {
     if (!request.claims?.sub || !request.claims.agent_id || !request.claims.pod_id) {
       const error = new VaultBrokerError('invalid_caller_identity', 'Vault broker request has incomplete caller claims', 401);
@@ -344,10 +336,7 @@ export class LocalVaultBrokerClient {
       throw error;
     }
     try {
-      const headers = {
-        ...await this.serviceHeaders(true),
-        ...(callId ? { 'x-sulla-call-id': callId } : {}),
-      };
+      const headers = ProviderCallCorrelation.headersWithCallId(await this.serviceHeaders(true), callId);
       onRequestSent?.();
       const response = await transport(`${ this.endpoint }${ path }`, {
         method:  'POST',
