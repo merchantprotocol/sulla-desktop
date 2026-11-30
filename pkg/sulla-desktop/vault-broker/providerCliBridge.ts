@@ -128,7 +128,7 @@ export interface ProviderCliBridgeOptions extends ProviderCliBridgeIdentity {
   logTiming?(message: string): void;
   /** Abort owned by the job/process lifecycle. Aborting it revokes the lease and active stream. */
   signal?:           AbortSignal;
-  broker?:           Pick<LocalVaultBrokerClient, 'executeStream' | 'requestFor'>;
+  broker?:           Pick<LocalVaultBrokerClient, 'executeProviderStream' | 'requestFor'>;
   listenHost?:       string;
   /** Optional service hostname visible from the provider container. */
   advertisedHost?:   string;
