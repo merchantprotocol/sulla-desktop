@@ -52,8 +52,6 @@ export interface AgentStateRow extends ResultTracking {
  label: string;
  visibility: 'hidden' | 'tab';
  state: AgentRowState;
- /** Durable task status, distinct from the renderer's derived state. */
- taskStatus?: AgentTaskTabStatus;
  /** Human-readable reason for failed / lost / blocked / quiet / stopped, and 'scheduled wake-up' for a timer-parked task. */
  stateReason: string | null;
  /** For a task parked on a timer: why it is waiting, in the agent's words ("CI full-tests running on 391bf1f"). */

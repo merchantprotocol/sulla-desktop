@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
-import type { AgentStateRow, AgentTaskTabStatus } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { AgentTaskTabStatus } from '@pkg/shared/agentState/AgentStateSnapshot';
 import { AgentTaskTabMetadataProjector } from '@pkg/agent/services/AgentTaskTabMetadataProjector';
 
 export interface AgentChatTabCommand {
@@ -36,7 +36,6 @@ export interface AgentChatTabOpenPorts {
 /** Deduplicates concurrent opens, then reuses/focuses the one tab for a task contract. */
 export class AgentChatTabOpenRouter {
   private readonly opening = new Map<string, Promise<BrowserTab | null>>();
-  private latestStateVersion = -1;
 
   constructor(private readonly ports: AgentChatTabOpenPorts,
     private readonly metadata: AgentTaskTabMetadataProjector = new AgentTaskTabMetadataProjector()) {}
@@ -52,29 +51,6 @@ export class AgentChatTabOpenRouter {
       if (this.opening.get(command.contractId) === pending) this.opening.delete(command.contractId);
     }).catch(() => undefined);
     return pending;
-  }
-
-  updateTaskStates(rows: readonly AgentStateRow[], version?: number): void {
-    if (typeof version === 'number') {
-      if (version < this.latestStateVersion) return;
-      this.latestStateVersion = version;
-    }
-    for (const tab of this.ports.tabs()) {
-      const current = tab.agentChat;
-      if (!current?.jobId || current.taskIndex === undefined) continue;
-      const row = rows.find(candidate => candidate.jobId === current.jobId && candidate.taskIndex === current.taskIndex);
-      if (!row?.taskStatus) continue;
-      const projected = this.metadata.project({
-        jobId: row.jobId,
-        taskIndex: row.taskIndex,
-        status: row.taskStatus,
-        finishedAt: row.endedAt,
-        live: row.canMessage,
-      });
-      if (current.status === projected.status && current.finishedAt === projected.finishedAt
-        && current.readOnly === projected.readOnly && current.finishNote === projected.finishNote) continue;
-      this.ports.updateTab(tab.id, { agentChat: { ...current, ...projected } });
-    }
   }
 
   private openOrFocus(command: AgentChatTabCommand): BrowserTab {

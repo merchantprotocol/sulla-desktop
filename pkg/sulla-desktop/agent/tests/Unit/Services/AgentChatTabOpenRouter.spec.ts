@@ -5,7 +5,6 @@
 import { describe, expect, it } from 'vitest';
 
 import type { BrowserTab } from '@pkg/composables/useBrowserTabs';
-import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 import { AgentTaskTabMetadataProjector } from '../../../services/AgentTaskTabMetadataProjector';
 import { AgentChatTabOpenRouter, type AgentChatTabOpenPorts } from '@pkg/pages/AgentChatTabOpenRouter';
 
@@ -69,25 +68,6 @@ describe('AgentChatTabOpenRouter', () => {
     expect(ports.created).toHaveLength(1);
     expect(ports.focused).toEqual(['tab-1', 'tab-1']);
     expect(ports.updated).toHaveLength(1);
-  });
-
-  it('keeps a task tab read-only with the finish note when live state becomes terminal', async() => {
-    // risk: a task that finishes while open must immediately stop accepting sends.
-    const ports = new AgentChatTabOpenHarness();
-    const router = new AgentChatTabOpenRouter(ports, new AgentTaskTabMetadataProjector(() => 'Nov 30 at 4 PM'));
-    await router.open(command);
-
-    router.updateTaskStates([{
-      jobId: 'job-1', taskIndex: 2, taskStatus: 'completed', endedAt: new Date(500).toISOString(), canMessage: false,
-    } as AgentStateRow], 2);
-    router.updateTaskStates([{
-      jobId: 'job-1', taskIndex: 2, taskStatus: 'running', endedAt: null, canMessage: true,
-    } as AgentStateRow], 1);
-
-    expect(ports.tabsList[0].agentChat).toMatchObject({
-      status: 'completed', finishedAt: new Date(500).toISOString(), readOnly: true,
-      finishNote: 'This agent finished completed at Nov 30 at 4 PM',
-    });
   });
 
   it('opens an expired-job thread as a read-only tab without inventing job metadata', async() => {

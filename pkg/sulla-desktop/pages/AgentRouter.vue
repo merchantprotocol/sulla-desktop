@@ -144,7 +144,6 @@ import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore'
 import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { AgentChatTabOpenRouter } from './AgentChatTabOpenRouter';
-import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
 const { isDark, toggleTheme } = useTheme();
@@ -742,10 +741,6 @@ function onAgentCommand(_event: any, args: any) {
   }
 }
 
-function onAgentStateChanged(_event: unknown, snapshot: AgentStateSnapshot): void {
-  if (Array.isArray(snapshot?.rows)) agentChatTabOpenRouter.updateTaskStates(snapshot.rows, snapshot.version);
-}
-
 // ── Conversation history IPC handlers ──
 
 function onHistoryShowAll() {
@@ -836,10 +831,6 @@ onMounted(async() => {
 
   ipcRenderer.on('route' as any, onRoute);
   ipcRenderer.on('agent-command' as any, onAgentCommand);
-  ipcRenderer.on(AGENT_STATE_CHANGED_EVENT as any, onAgentStateChanged as any);
-  void ipcRenderer.invoke(AGENT_STATE_SNAPSHOT_CHANNEL as any)
-    .then(snapshot => onAgentStateChanged(undefined, snapshot as AgentStateSnapshot))
-    .catch(() => undefined);
   ipcRenderer.on('internal-tab-view:open-workspace-tab', onWorkspaceTabRequested);
   ipcRenderer.on('conversation-history:show-all' as any, onHistoryShowAll);
   ipcRenderer.on('conversation-history:restore-last-closed' as any, onHistoryRestoreLastClosed);
@@ -869,7 +860,6 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onBookmarksShortcut);
   ipcRenderer.removeListener('route' as any, onRoute);
   ipcRenderer.removeListener('agent-command' as any, onAgentCommand);
-  ipcRenderer.removeListener(AGENT_STATE_CHANGED_EVENT as any, onAgentStateChanged as any);
   ipcRenderer.removeListener('internal-tab-view:open-workspace-tab', onWorkspaceTabRequested);
   ipcRenderer.removeListener('conversation-history:show-all' as any, onHistoryShowAll);
   ipcRenderer.removeListener('conversation-history:restore-last-closed' as any, onHistoryRestoreLastClosed);
