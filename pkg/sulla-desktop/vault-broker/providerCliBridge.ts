@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
+import { ProviderCallCorrelation } from './ProviderCallCorrelation';
 import { ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
 import type { BrokerInjection, ToolExecutionContext } from './index';
 import type { LocalVaultBrokerClient } from './index';
@@ -17,7 +18,6 @@ import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming
 const console = globalThis.console;
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
-const CALL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SAFE_REQUEST_HEADERS = Object.freeze([
   'accept',
   'anthropic-beta',
@@ -173,8 +173,7 @@ export class ProviderCliBridgeTools {
 }
 
 static validCallId(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string' || !CALL_ID_PATTERN.test(value)) return undefined;
-  return value.toLowerCase();
+  return ProviderCallCorrelation.fromHeader(value);
 }
 
 static safeEqual(actual: string | undefined, expected: string): boolean {
