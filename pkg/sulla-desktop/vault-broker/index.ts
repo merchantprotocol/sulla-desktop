@@ -5,6 +5,7 @@
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import { ProviderCallCorrelation } from './ProviderCallCorrelation';
+import { BrokerStreamResponseHandler } from './BrokerStreamResponseHandler';
 import { VaultBrokerError } from './VaultBrokerError';
 export { VaultBrokerError } from './VaultBrokerError';
 
@@ -143,6 +144,7 @@ async function errorBody(response: Response): Promise<LocalVaultErrorResponse> {
 
 export class LocalVaultBrokerClient {
   private readonly endpoint: string;
+  private readonly streamResponseHandler: BrokerStreamResponseHandler;
 
   constructor(
     endpoint: string,
@@ -155,6 +157,10 @@ export class LocalVaultBrokerClient {
     if (typeof identity !== 'function' && (!identity.serviceId || !identity.serviceToken)) {
       throw new Error('Vault broker service identity is not configured');
     }
+    this.streamResponseHandler = new BrokerStreamResponseHandler(
+      (request, signal, bridgeCallId, onRequestSent) => this.send('/v1/broker/execute-stream', request, signal, this.streamTransport, bridgeCallId, onRequestSent),
+      (response, request) => this.throwResponse(response, request),
+    );
   }
 
   requestFor(ctx: ToolExecutionContext, request: Omit<BrokerExecuteRequest, 'claims'>): BrokerExecuteRequest {
@@ -220,10 +226,8 @@ export class LocalVaultBrokerClient {
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
-  async executeStream(
-    request: BrokerExecuteRequest, signal?: AbortSignal,
-  ): Promise<Response> {
-    return this.executeStreamResponse(request, signal);
+  async executeStream(request: BrokerExecuteRequest, signal?: AbortSignal): Promise<Response> {
+    return this.streamResponseHandler.execute(request, signal);
   }
 
   /** Provider bridge calls only: propagate its locally minted id through a dedicated header. */
@@ -232,22 +236,7 @@ export class LocalVaultBrokerClient {
     onRequestSent?: () => void,
   ): Promise<Response> {
     ProviderCallCorrelation.assertValid(callId);
-    return this.executeStreamResponse(request, signal, callId, onRequestSent);
-  }
-
-  private async executeStreamResponse(
-    request: BrokerExecuteRequest, signal?: AbortSignal, bridgeCallId?: string,
-    onRequestSent?: () => void,
-  ): Promise<Response> {
-    const streamRequest = { ...request, responseType: request.responseType ?? 'stream' } as BrokerExecuteRequest;
-    const response = await this.send('/v1/broker/execute-stream', streamRequest, signal, this.streamTransport, bridgeCallId, onRequestSent);
-    // Upstream provider errors are legitimate streamed responses. The vault
-    // marks its own pre-header denials so callers can distinguish them without
-    // consuming or buffering a provider response body.
-    if (!response.ok && response.headers.get('x-sulla-vault-error')) {
-      await this.throwResponse(response, streamRequest);
-    }
-    return response;
+    return this.streamResponseHandler.execute(request, signal, callId, onRequestSent);
   }
 
   async createRelay(
