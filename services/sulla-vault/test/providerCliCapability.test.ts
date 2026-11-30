@@ -12,7 +12,7 @@ import express from 'express';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { VaultConfig } from '../src/config.js';
-import { ProviderCliRoutes, type ProviderCliExecutionInput, type ProviderCliExecutionPort } from '../src/http/ProviderCliRoutes.js';
+import { ProviderCliRoutes } from '../src/http/ProviderCliRoutes.js';
 import { VaultRequestInput } from '../src/http/VaultRequestInput.js';
 import { VaultRequestPipeline } from '../src/http/VaultRequestPipeline.js';
 import {
@@ -20,6 +20,8 @@ import {
   type ProviderCliCapabilityAuthority, type ProviderCliCapabilityClock,
   type ProviderCliCapabilityTokens as ProviderCliTokenPort, type ProviderCliLeaseInput,
 } from '../src/localAuthority/ProviderCliCapabilityService.js';
+import type { ProviderCliExecutionInput, ProviderCliExecutionPort } from '../src/localAuthority/ProviderCliExecution.js';
+import { VaultCallInstrumentation } from '../src/observability/VaultCallInstrumentation.js';
 import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
 import { PostgresProviderCliLeaseRepository } from '../src/repositories/PostgresProviderCliLeaseRepository.js';
 
@@ -122,6 +124,8 @@ class ProviderCliTestHarness {
   readonly authority = new TestCapabilityAuthority();
   readonly clock = new TestCapabilityClock();
   readonly executor = new SyntheticProviderExecutor();
+  readonly callLines: string[] = [];
+  readonly calls = new VaultCallInstrumentation(line => this.callLines.push(line));
   readonly queryable = new PgliteQueryable(this.database);
   readonly service = new ProviderCliCapabilityService(
     new PostgresProviderCliLeaseRepository(this.queryable as never),
@@ -135,13 +139,15 @@ class ProviderCliTestHarness {
   async start(): Promise<void> {
     await this.database.exec(await readFile(new URL('../migrations/022_provider_cli_capabilities.sql', import.meta.url), 'utf8'));
     const app = express();
-    new ProviderCliRoutes(this.service, this.executor, new VaultRequestInput(vaultConfig)).register(app);
+    this.calls.register(app);
+    new ProviderCliRoutes(this.service, this.executor, new VaultRequestInput(vaultConfig), this.calls).register(app);
     new VaultRequestPipeline(vaultConfig).register(app);
     app.use((error: unknown, _request: express.Request, response: express.Response, _next: express.NextFunction) => {
       if (error instanceof LocalVaultError) response.status(error.status).json({ error: error.code, message: error.message });
       else response.status(500).json({ error: 'internal_error' });
     });
     this.server = createServer(app);
+    this.calls.attach(this.server);
     await new Promise<void>(resolve => this.server!.listen(0, '127.0.0.1', resolve));
     const address = this.server.address();
     if (!address || typeof address === 'string') throw new Error('Test server did not bind');
@@ -164,6 +170,7 @@ class ProviderCliTestHarness {
     this.authority.reset();
     this.clock.reset();
     this.executor.calls.length = 0;
+    this.callLines.length = 0;
   }
 
   async mint(input: Partial<ProviderCliLeaseInput> = {}): Promise<{ leaseId: string; capability: string; expiresAt: string }> {
@@ -337,6 +344,19 @@ describe('provider CLI capability lease routes', () => {
     expect(harness.executor.calls[1].operation).toBe('anthropic.messages');
     expect(harness.executor.calls[1].headers).not.toHaveProperty('x-api-key');
     expect(harness.executor.calls[1].headers).not.toHaveProperty('authorization');
+  });
+
+  it('reuses the vault call timeline and response correlation id on direct provider routes', async() => {
+    // risk: observability — direct CLI traffic must use the same per-call timing record as broker calls.
+    const harness = activeHarness;
+    const minted = await harness.mint();
+    const response = await harness.providerCall('/v1/provider-cli/openai/v1/responses', minted.capability);
+    await response.text();
+    expect(response.headers.get('x-sulla-call-id')).toBe('123e4567-e89b-42d3-a456-426614174000');
+    expect(harness.callLines).toHaveLength(1);
+    expect(harness.callLines[0]).toContain('123e4567-e89b-42d3-a456-426614174000');
+    expect(harness.callLines[0]).toContain('"status":200');
+    expect(harness.calls.metrics.snapshot()).toEqual({ inFlightCalls: 0, inFlightStreams: 0 });
   });
 
   it('fails fast with 503 when the hashed lease repository is unavailable', async() => {

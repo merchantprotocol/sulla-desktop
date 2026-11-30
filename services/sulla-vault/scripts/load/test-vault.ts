@@ -84,7 +84,7 @@ class TestVaultProcess {
     const app = express();
     let serverMaxConnections: number | 'unlimited' = 'unlimited';
     app.use((request, _response, next) => {
-      const requestId = request.header('x-sulla-load-id');
+      const requestId = request.header('x-sulla-call-id') ?? request.header('x-sulla-load-id');
       if (requestId) requestTimings.recordRequestReceived(requestId);
       next();
     });

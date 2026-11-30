@@ -90,7 +90,7 @@ export class SyntheticUpstream {
   }
 
   private handle(request: IncomingMessage, response: ServerResponse): void {
-    const requestId = request.headers['x-sulla-load-id'];
+    const requestId = request.headers['x-sulla-call-id'] ?? request.headers['x-sulla-load-id'];
     if (typeof requestId === 'string') {
       this.requestAtNs.set(requestId, process.hrtime.bigint().toString());
       if (this.requestAtNs.size > 10_000) {
@@ -104,9 +104,13 @@ export class SyntheticUpstream {
 
     const mode = request.headers['x-synthetic-load-mode'] === 'short' ? 'short' : 'stream';
     const rawHold = request.headers['x-synthetic-hold-seconds'];
-    const holdSeconds = Math.min(300, Math.max(1, Number(rawHold) || 30));
+    let bodyTail = '';
     let requestBytes = 0;
-    request.on('data', chunk => { requestBytes += Buffer.byteLength(chunk); });
+    request.on('data', chunk => {
+      const bytes = Buffer.from(chunk);
+      requestBytes += bytes.byteLength;
+      bodyTail = (bodyTail + bytes.toString('utf8')).slice(-512);
+    });
     request.once('end', () => {
       this.totalBodyBytes += requestBytes;
       this.maxBodyBytes = Math.max(this.maxBodyBytes, requestBytes);
@@ -117,6 +121,8 @@ export class SyntheticUpstream {
         response.end('{"ok":true}');
         return;
       }
+      const bodyHold = /"sullaSyntheticHoldSeconds"\s*:\s*(\d{1,3})/.exec(bodyTail)?.[1];
+      const holdSeconds = Math.min(300, Math.max(1, Number(rawHold ?? bodyHold) || 30));
       this.openStream(response, holdSeconds);
     });
     request.once('error', () => response.destroy());

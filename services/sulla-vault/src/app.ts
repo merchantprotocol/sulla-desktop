@@ -17,6 +17,7 @@ import { DomainVaultSyncCodecProvider } from './browserEnvelope/DomainVaultSyncC
 import { FilesCloudEscrowService, registerFilesCloudEscrowRoute } from './filesCloudEscrow.js';
 import { PostgresVaultHealthRepository } from './repositories/PostgresVaultHealthRepository.js';
 import { BrokerExecutionRoutes } from './http/BrokerExecutionRoutes.js';
+import { ProviderCliRoutes } from './http/ProviderCliRoutes.js';
 import { BrokerItemRoutes } from './http/BrokerItemRoutes.js';
 import { DesktopControlRoutes } from './http/DesktopControlRoutes.js';
 import { AuditMetadataSanitizer, HumanActivityRoutes } from './http/HumanActivityRoutes.js';
@@ -78,6 +79,9 @@ export class VaultApplication {
     const requests = new VaultRequestInput(config);
 
     callInstrumentation.register(app);
+    // Check provider capabilities and apply the provider-specific raw-body limit
+    // before the app-wide JSON parser consumes a request body.
+    new ProviderCliRoutes(localAuthority.providerCliCapabilities, localAuthority, requests, callInstrumentation).register(app);
     new VaultRequestPipeline(config, callInstrumentation).register(app);
     new DesktopControlRoutes(
       config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests,

@@ -26,6 +26,9 @@ import { UnlockedKeyLender } from './UnlockedKeyLender.js';
 import { CacheUpdateStager } from './CacheUpdateStager.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { VaultKeyActivation } from './VaultKeyActivation.js';
+import { ProviderCliCapabilityService } from './ProviderCliCapabilityService.js';
+import { LocalProviderCliCapabilityAuthority } from './ProviderCliCapabilityAuthority.js';
+import { PostgresProviderCliLeaseRepository } from '../repositories/PostgresProviderCliLeaseRepository.js';
 
 export type UpstreamHttpClientFactory = (host: LocalAuthorityHost) => UpstreamHttpClient;
 
@@ -53,6 +56,7 @@ export class LocalAuthorityCollaborators {
   readonly brokerExecution: BrokerExecutionService;
   readonly oauthTokens: OAuthTokenStore;
   readonly brokerAudit: BrokerAuditRecorder;
+  readonly providerCliCapabilities: ProviderCliCapabilityService;
   readonly identities: ServiceIdentityGuard;
   readonly keyLender: UnlockedKeyLender;
   readonly cacheStager: CacheUpdateStager;
@@ -80,6 +84,10 @@ export class LocalAuthorityCollaborators {
     this.brokerExecution = new BrokerExecutionService(host);
     this.oauthTokens = new OAuthTokenStore(host);
     this.brokerAudit = new BrokerAuditRecorder(host);
+    this.providerCliCapabilities = new ProviderCliCapabilityService(
+      new PostgresProviderCliLeaseRepository(host.db),
+      new LocalProviderCliCapabilityAuthority(host),
+    );
     this.identities = new ServiceIdentityGuard(host);
     this.keyLender = new UnlockedKeyLender(host);
     this.cacheStager = new CacheUpdateStager(host);
