@@ -14,6 +14,10 @@ import type { ConversationServerA2aThreadLedgerProvider } from './ConversationSe
 import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
 import { AgentDefinitionRoutableAgentSource, CloudOrgMembershipOrgIdSource } from './ConversationAgentRegistrarSources';
 import { ConversationServersA2aCloudMessageSource } from './ConversationServersA2aCloudMessageSource';
+import { ConversationAgentDmCursorRepository } from '../../agent/services/ConversationAgentDmCursorRepository';
+import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClient';
+import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
+import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
 import {
   ConversationServersA2aListener,
   TimeoutConversationServersA2aScheduler,
@@ -43,39 +47,57 @@ export class ConversationServersA2aRegistrarFactory {
   }
 }
 
-/** Builds the listener once and resolves backend websocket services lazily for every durable delivery. */
+/**
+ * Builds the a2a-channel and agent-DM listeners once and resolves backend websocket services lazily
+ * for every durable delivery. Both share the device id, registrar, dedupe/skip ledgers, the one
+ * main-process thread ledger and the AgentInbox sinks; DM state is keyed under the `agent-dm` scope.
+ */
 export class ConversationServersA2aListenerFactory {
   private threads: ConversationServerA2aThreadLedgerRepository | null = null;
 
   constructor(private readonly dependencies: {
     cloud: ConversationServersCloudClient;
+    dmCloud?: ConversationAgentDmReader;
     deviceId(): Promise<string>;
     createThreadLedger(): ConversationServerA2aThreadLedgerRepository;
     threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'set'>;
     loadBackend(): Promise<ConversationServersA2aInboundSink & ConversationServersA2aSkipNoticeSink>;
   }) {}
 
-  async create(registrar: ConversationAgentRegistrar): Promise<ConversationServersA2aListener> {
+  async create(registrar: ConversationAgentRegistrar): Promise<ConversationServersA2aCompositeListener> {
     const deviceId = await this.dependencies.deviceId();
     const threads = this.getThreadLedger();
     this.dependencies.threadLedgerProvider.set(threads);
-    return new ConversationServersA2aListener({
-      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud),
-      channelSource: this.dependencies.cloud,
+    const shared = {
       localRegistrations: registrar,
       deviceId,
-      cursors: new ConversationServerA2aCursorRepository(),
       dedupe: new ConversationServerA2aDedupeRepository(),
       threads,
       skips: new ConversationServerA2aSkipLedgerRepository(),
       inboundSink: {
-        receiveRemoteA2a: async envelope => (await this.dependencies.loadBackend()).receiveRemoteA2a(envelope),
+        receiveRemoteA2a: async(envelope: Parameters<ConversationServersA2aInboundSink['receiveRemoteA2a']>[0]) => (await this.dependencies.loadBackend()).receiveRemoteA2a(envelope),
       },
       skipNoticeSink: {
-        surfaceRemoteA2aSkipNotice: async notice => (await this.dependencies.loadBackend()).surfaceRemoteA2aSkipNotice(notice),
+        surfaceRemoteA2aSkipNotice: async(notice: Parameters<ConversationServersA2aSkipNoticeSink['surfaceRemoteA2aSkipNotice']>[0]) => (await this.dependencies.loadBackend()).surfaceRemoteA2aSkipNotice(notice),
       },
+    };
+    const channels = new ConversationServersA2aListener({
+      ...shared,
+      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud),
+      channelSource: this.dependencies.cloud,
+      cursors: new ConversationServerA2aCursorRepository(),
       scheduler: new TimeoutConversationServersA2aScheduler(),
     });
+    const dmCloud = this.dependencies.dmCloud ?? new ConversationAgentDmsCloudClient();
+    const dmCursors = new ConversationAgentDmCursorRepository();
+    const dms = new ConversationServersA2aListener({
+      ...shared,
+      messageSource: new ConversationAgentDmMessageSource(dmCloud),
+      channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors),
+      cursors: dmCursors,
+      scheduler: new TimeoutConversationServersA2aScheduler(),
+    });
+    return new ConversationServersA2aCompositeListener(channels, dms);
   }
 
   private getThreadLedger(): ConversationServerA2aThreadLedgerRepository {
