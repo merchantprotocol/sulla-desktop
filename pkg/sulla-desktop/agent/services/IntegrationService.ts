@@ -72,6 +72,7 @@ const LOCAL_METADATA_PROPERTIES = new Set([
   'token_type',
   'scope',
 ]);
+const WEBSITE_LOGIN_METADATA_PROPERTIES = new Set(['website_url', 'agents']);
 
 type IntegrationValueCallback = (value: IntegrationValue, action: 'created' | 'updated' | 'deleted') => void;
 
@@ -621,7 +622,8 @@ export class IntegrationService {
   /** Get a value from the active account (backward-compat) */
   async getIntegrationValue(integrationId: string, property: string, accountId?: string): Promise<IntegrationValue | null> {
     if (usesContainerVaultAuthority()) {
-      if (!LOCAL_METADATA_PROPERTIES.has(property)) {
+      const isWebsiteLoginMetadata = integrationId === 'website' && WEBSITE_LOGIN_METADATA_PROPERTIES.has(property);
+      if (!LOCAL_METADATA_PROPERTIES.has(property) && !isWebsiteLoginMetadata) {
         throw new Error('unsupported_secret_egress: use an authenticated outbound vault broker operation');
       }
       const metadata = await this.getMetadataValues(integrationId, accountId);
