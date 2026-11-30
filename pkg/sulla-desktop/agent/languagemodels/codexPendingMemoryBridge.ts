@@ -30,12 +30,10 @@ export interface PendingCodexTokens {
 }
 
 /**
- * Legacy first-run Codex execution path, retained only while the application
- * runs without container-vault authority. Vault-authority launches must first
- * promote pending credentials into the vault and use its account lease; they
- * never call this bridge. The ChatGPT session is read from the encrypted
- * runtime-Postgres pending store (see FirstRunMemoryCustody /
- * main/firstRun/pendingCredentials.ts). This hands the guest Codex
+ * First-run-only Codex execution path. The ChatGPT session that just signed
+ * in is read from the encrypted runtime-Postgres pending store (see
+ * FirstRunMemoryCustody / main/firstRun/pendingCredentials.ts). The vault is
+ * deliberately not in this write/read path. This hands the guest Codex
  * CLI the exact opaque-capability shape vault-broker/providerCliBridge.ts
  * gives container runs (a random bridge token and a scoped relay path), but
  * resolves the upstream ChatGPT call directly against the in-memory tokens

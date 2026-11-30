@@ -13,24 +13,68 @@ class SyntheticThroughputClient implements ThroughputClient {
   peak = 0;
   opened = 0;
 
-  open(): { done: Promise<StreamCallOutcome> } {
+  open(_options: { holdSeconds: number; body: Record<string, unknown> }): { done: Promise<StreamCallOutcome>; abort(): void } {
     this.opened++;
     this.active++;
     this.peak = Math.max(this.peak, this.active);
     const id = `synthetic-${this.opened}`;
     const failed = this.opened % 4 === 0;
+    let finish!: (outcome: StreamCallOutcome) => void;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const done = new Promise<StreamCallOutcome>(resolve => {
-      setTimeout(() => {
+      finish = outcome => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
         this.active--;
-        resolve({ id, elapsedMs: 20, status: failed ? 503 : 200, canceled: false, failed, receivedBytes: 32 });
-      }, 20);
+        resolve(outcome);
+      };
+      timer = setTimeout(() => finish({ id, elapsedMs: 20, status: failed ? 503 : 200, canceled: false, failed, receivedBytes: 32 }), 20);
     });
-    return { done };
+    return {
+      done,
+      abort: () => finish({ id, elapsedMs: null, status: null, canceled: true, failed: false, receivedBytes: 0 }),
+    };
   }
 }
 
 class SyntheticThroughputUpstream implements ThroughputUpstream {
   constructor(private readonly client: SyntheticThroughputClient) {}
+
+  reset(): void {
+    if (this.client.active !== 0) throw new Error('Cannot reset while synthetic requests are in flight');
+    this.client.peak = 0;
+  }
+
+  snapshot(): { maxConcurrentStreams: number } { return { maxConcurrentStreams: this.client.peak }; }
+}
+
+class StalledThroughputClient implements ThroughputClient {
+  active = 0;
+  opened = 0;
+  aborts = 0;
+  peak = 0;
+
+  open(_options: { holdSeconds: number; body: Record<string, unknown> }): { done: Promise<StreamCallOutcome>; abort(): void } {
+    this.opened++;
+    this.active++;
+    this.peak = Math.max(this.peak, this.active);
+    let settle!: (outcome: StreamCallOutcome) => void;
+    const done = new Promise<StreamCallOutcome>(resolve => { settle = resolve; });
+    return {
+      done,
+      abort: () => {
+        this.aborts++;
+        this.active--;
+        settle({ id: `stalled-${this.opened}`, elapsedMs: null, status: null, canceled: true, failed: false, receivedBytes: 0 });
+      },
+    };
+  }
+}
+
+class StalledThroughputUpstream implements ThroughputUpstream {
+  constructor(private readonly client: StalledThroughputClient) {}
 
   reset(): void {
     if (this.client.active !== 0) throw new Error('Cannot reset while synthetic requests are in flight');
@@ -61,4 +105,22 @@ describe('SustainedThroughputRunner', () => {
     expect(client.active).toBe(0);
     expect(client.opened).toBeGreaterThanOrEqual(result.completedWithinWindow);
   }, 5_000);
+
+  it('aborts stalled streams at the window deadline and waits for them to settle before snapshotting', async() => {
+    // risk: resource cleanup — a stalled stream must not keep the sustained run or its upstream active past the deadline.
+    const client = new StalledThroughputClient();
+    const upstream = new StalledThroughputUpstream(client);
+    const runner = new SustainedThroughputRunner(
+      client,
+      upstream,
+      { throughputConcurrency: 2, throughputWindowSeconds: 0.05 },
+    );
+
+    const result = await runner.run({ model: 'synthetic-model' });
+
+    expect(client.opened).toBe(2);
+    expect(client.aborts).toBe(2);
+    expect(client.active).toBe(0);
+    expect(result.peakConcurrentInFlightRequests).toBe(2);
+  }, 1_000);
 });

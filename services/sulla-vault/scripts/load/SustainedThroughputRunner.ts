@@ -9,7 +9,12 @@ import { LoadReport } from './Report.js';
 import type { StreamCallOutcome } from './ProviderCliStreamClient.js';
 
 export interface ThroughputClient {
-  open(options: { holdSeconds: number; body: Record<string, unknown> }): { done: Promise<StreamCallOutcome> };
+  open(options: { holdSeconds: number; body: Record<string, unknown> }): ThroughputCall;
+}
+
+export interface ThroughputCall {
+  done: Promise<StreamCallOutcome>;
+  abort(): void;
 }
 
 export interface ThroughputUpstream {
@@ -34,6 +39,8 @@ export interface SustainedThroughputSummary {
 
 /** Measures a fixed-worker request rate separately from the long-stream concurrency wave. */
 export class SustainedThroughputRunner {
+  private static readonly CANCELLATION_SETTLE_TIMEOUT_MS = 5_000;
+
   constructor(
     private readonly client: ThroughputClient,
     private readonly upstream: ThroughputUpstream,
@@ -44,22 +51,57 @@ export class SustainedThroughputRunner {
   async run(body: Record<string, unknown>): Promise<SustainedThroughputSummary> {
     this.upstream.reset();
     const startedAt = this.now();
-    const deadline = startedAt + this.options.throughputWindowSeconds * 1_000;
+    const windowMs = this.options.throughputWindowSeconds * 1_000;
+    const deadline = startedAt + windowMs;
     let completedWithinWindow = 0;
     let failedWithinWindow = 0;
     const headerLatencies: number[] = [];
+    const activeCalls = new Set<ThroughputCall>();
+    let stopped = false;
+    let cleanupPromise: Promise<void> | undefined;
+    const cancelAndDrain = (): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise;
+      stopped = true;
+      const calls = Array.from(activeCalls);
+      for (const call of calls) {
+        try { call.abort(); } catch { /* Continue aborting peers; the owner closes the client on failure. */ }
+      }
+      cleanupPromise = this.waitForCallsToSettle(calls);
+      return cleanupPromise;
+    };
     const worker = async(): Promise<void> => {
-      while (this.now() < deadline) {
+      while (!stopped && this.now() < deadline) {
         const call = this.client.open({ holdSeconds: 1, body });
-        const outcome = await call.done;
-        const completedAt = this.now();
-        if (completedAt > deadline) continue;
-        if (outcome.status === 200 && !outcome.failed && !outcome.canceled) completedWithinWindow++;
-        else failedWithinWindow++;
-        if (outcome.elapsedMs !== null) headerLatencies.push(outcome.elapsedMs);
+        activeCalls.add(call);
+        try {
+          const outcome = await call.done;
+          const completedAt = this.now();
+          if (completedAt > deadline) continue;
+          if (outcome.status === 200 && !outcome.failed && !outcome.canceled) completedWithinWindow++;
+          else failedWithinWindow++;
+          if (outcome.elapsedMs !== null) headerLatencies.push(outcome.elapsedMs);
+        } finally {
+          activeCalls.delete(call);
+        }
       }
     };
-    await Promise.all(Array.from({ length: this.options.throughputConcurrency }, () => worker()));
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadlineReached = new Promise<void>((resolveDeadline, rejectDeadline) => {
+      deadlineTimer = setTimeout(() => {
+        void cancelAndDrain().then(resolveDeadline, rejectDeadline);
+      }, windowMs);
+    });
+    const workers = Promise.all(Array.from({ length: this.options.throughputConcurrency }, () => worker()));
+    try {
+      const finish = await Promise.race([
+        workers.then(() => 'workers' as const),
+        deadlineReached.then(() => 'deadline' as const),
+      ]);
+      if (finish === 'deadline') await workers;
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      await cancelAndDrain();
+    }
     const metrics = this.upstream.snapshot();
     return {
       fixedConcurrency: this.options.throughputConcurrency,
@@ -70,5 +112,19 @@ export class SustainedThroughputRunner {
       requestsPerSecond: LoadReport.round(completedWithinWindow / this.options.throughputWindowSeconds),
       responseHeaders: LoadReport.latency(headerLatencies),
     };
+  }
+
+  private async waitForCallsToSettle(calls: readonly ThroughputCall[]): Promise<void> {
+    if (calls.length === 0) return;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const settled = Promise.allSettled(calls.map(call => call.done)).then(() => undefined);
+    const cleanupDeadline = new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error('Sustained throughput streams did not settle after cancellation')), SustainedThroughputRunner.CANCELLATION_SETTLE_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([settled, cleanupDeadline]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
   }
 }

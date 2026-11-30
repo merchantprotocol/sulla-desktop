@@ -80,6 +80,7 @@ class TestVaultProcess {
     const routes = new VaultApplication(database as unknown as Database, config, {
       localAuthority: authority,
       callInstrumentation,
+      testOnlyEnableProviderCliRoutes: true,
     }).build();
     const app = express();
     let serverMaxConnections: number | 'unlimited' = 'unlimited';

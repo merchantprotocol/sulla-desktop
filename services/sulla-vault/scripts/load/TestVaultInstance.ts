@@ -30,6 +30,16 @@ export interface TestVaultOptions {
   identities: SyntheticServiceIdentities;
 }
 
+export interface SyntheticCredentialProvisioner {
+  createUserAndCredential(identities: SyntheticServiceIdentities): Promise<{ principalId: string; capability: string }>;
+  close(): Promise<void>;
+}
+
+export type SyntheticCredentialProvisionerFactory = (
+  origin: string,
+  vaultCertificatePem: Buffer,
+) => SyntheticCredentialProvisioner;
+
 export interface TestVaultProcessStatus {
   pid: number | null;
   exitCode: number | null;
@@ -56,7 +66,10 @@ export class TestVaultInstance {
   private readonly repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
   private readonly scriptDir = dirname(fileURLToPath(import.meta.url));
 
-  constructor(private readonly options: TestVaultOptions) {
+  constructor(
+    private readonly options: TestVaultOptions,
+    private readonly provisionerFactory: SyntheticCredentialProvisionerFactory = (origin, certificate) => new TestVaultSetupApi(origin, certificate),
+  ) {
     this.identities = options.identities;
     this.adminAgent = new Agent({ connect: { ca: options.vaultCertificatePem } });
   }
@@ -96,10 +109,9 @@ export class TestVaultInstance {
   }
 
   async provisionSyntheticCredential(): Promise<{ principalId: string; capability: string }> {
-    const api = new TestVaultSetupApi(this.origin, this.options.vaultCertificatePem);
+    const api = this.provisionerFactory(this.origin, this.options.vaultCertificatePem);
     try {
-      const principalId = await api.createUserAndCredential(this.identities);
-      return { principalId };
+      return await api.createUserAndCredential(this.identities);
     } finally {
       await api.close();
     }
@@ -209,7 +221,7 @@ export class TestVaultInstance {
 }
 
 /** Creates/unlocks the empty test vault and adds its only provider item through the public API. */
-class TestVaultSetupApi {
+class TestVaultSetupApi implements SyntheticCredentialProvisioner {
   private readonly agent: Agent;
 
   constructor(private readonly origin: string, vaultCertificate: Buffer) {

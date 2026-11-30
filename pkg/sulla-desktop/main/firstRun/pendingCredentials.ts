@@ -269,30 +269,6 @@ export async function clearPendingCredential(integrationId: string): Promise<voi
 }
 
 /**
- * Clear one first-run account after a successful custody transfer. The expected
- * entry guard prevents a slow vault write from erasing a newer re-authentication
- * staged for the same account while that write was in flight.
- */
-export async function clearPendingCredentialAccount(
-  integrationId: string,
-  accountId: string,
-  expectedEntry?: PendingCredential,
-): Promise<void> {
-  const key = keyFor({ integrationId, accountId });
-  const current = pending.get(key);
-  if (expectedEntry && current !== expectedEntry) return;
-  if (current) {
-    pending.delete(key);
-    wipeEntry(current);
-  }
-  const staged = unsyncedWrites.get(key);
-  if (staged && staged !== current && (!expectedEntry || staged === expectedEntry)) wipeEntry(staged);
-  if (!expectedEntry || staged === expectedEntry || current === expectedEntry) unsyncedWrites.delete(key);
-  unsyncedDeletes.add(deleteKey(integrationId, accountId));
-  scheduleDurableSync();
-}
-
-/**
  * Sign-out (and any path that ends the Cloud session): every first-run hold goes, whatever integration it
  * belongs to. Secret bytes are overwritten, the scheduled flush retry is stopped, and the encrypted staging
  * table is emptied on the next durable sync.
