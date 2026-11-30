@@ -22,10 +22,13 @@ const inviteInput = ref('');
 const plural = (count: number) => `${ count } ${ count === 1 ? 'server' : 'servers' }`;
 const searching = computed(() => props.query.trim().length > 0);
 const groups = computed(() => [
+  // Keep the approved sections visible when the live directory has no trusted
+  // metadata for them. Never infer official status or popularity.
   { key: 'official', title: 'Official', note: 'Run by the Sulla team', cards: props.sections.official },
-  { key: 'popular', title: 'Popular this week', note: plural(props.sections.popular.length), cards: props.sections.popular },
-  { key: 'others', title: 'All public servers', note: plural(props.sections.others.length), cards: props.sections.others },
-].filter(group => group.cards.length > 0));
+  { key: 'popular', title: 'Popular this week', note: props.sections.popular.length ? plural(props.sections.popular.length) : '', cards: props.sections.popular },
+  // Preserve listed servers that have not received staff or popularity metadata.
+  ...(props.sections.others.length ? [{ key: 'others', title: 'All public servers', note: plural(props.sections.others.length), cards: props.sections.others }] : []),
+]);
 const joinLocked = computed(() => props.pendingServerId !== null || props.inviteBusy);
 
 function onSearch(event: Event): void {

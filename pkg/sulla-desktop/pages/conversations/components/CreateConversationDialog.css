@@ -38,6 +38,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .modal .mh .btn{margin-left:auto}
 .mtabs{display:flex;border:1px solid var(--line-2);border-radius:9px;padding:2px;gap:2px;width:max-content}
 .mtabs button{border:0;background:transparent;padding:5px 14px;border-radius:7px;font-size:12.5px;font-weight:500;color:var(--muted)}
+.mtabs button:disabled{opacity:.5;cursor:not-allowed}
 .mtabs button.on{background:var(--accent-soft);color:var(--accent-2);font-weight:600}
 .fld{display:grid;gap:5px}
 .fld>label,.fld>.fl{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
@@ -64,6 +65,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .sw::after{content:"";position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:var(--shadow-sm);transition:left .15s}
 .sw.on{background:var(--accent)}
 .sw.on::after{left:16px}
+.sw:disabled{opacity:.65;cursor:not-allowed}
 .mfoot{display:flex;gap:8px;justify-content:flex-end;align-items:center;padding-top:4px}
 .mfoot .err{margin-right:auto;font-size:11.5px}
 .mprev{background:var(--paper);border-left:1px solid var(--line);padding:20px 16px;display:grid;gap:10px;align-content:start;border-radius:0 16px 16px 0}
