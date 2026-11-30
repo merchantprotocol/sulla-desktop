@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
+import { ProviderCallCorrelation } from './ProviderCallCorrelation';
 import { VaultBrokerError } from './VaultBrokerError';
 export { VaultBrokerError } from './VaultBrokerError';
 
@@ -56,7 +57,6 @@ export type {
 export type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 export {
   ProviderCliBridgeService,
-  ProviderBridgeAuthorizeUnavailableError,
   ProviderBridgeRevokedError,
   type ProviderCliAuthMode,
   type ProviderCliBridgeIdentity,
@@ -220,9 +220,13 @@ export class LocalVaultBrokerClient {
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
-  async executeStream(request: BrokerExecuteRequest, signal?: AbortSignal): Promise<Response> {
+  async executeStream(
+    request: BrokerExecuteRequest, signal?: AbortSignal, callId?: string,
+    onRequestSent?: () => void,
+  ): Promise<Response> {
+    ProviderCallCorrelation.assertValid(callId);
     const streamRequest = { ...request, responseType: request.responseType ?? 'stream' } as BrokerExecuteRequest;
-    const response = await this.send('/v1/broker/execute-stream', streamRequest, signal, this.streamTransport);
+    const response = await this.send('/v1/broker/execute-stream', streamRequest, signal, this.streamTransport, callId, onRequestSent);
     // Upstream provider errors are legitimate streamed responses. The vault
     // marks its own pre-header denials so callers can distinguish them without
     // consuming or buffering a provider response body.
@@ -322,16 +326,21 @@ export class LocalVaultBrokerClient {
     }
   }
 
-  private async send(path: string, request: BrokerExecuteRequest, signal?: AbortSignal, transport = this.transport): Promise<Response> {
+  private async send(
+    path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
+    transport = this.transport, callId?: string, onRequestSent?: () => void,
+  ): Promise<Response> {
     if (!request.claims?.sub || !request.claims.agent_id || !request.claims.pod_id) {
       const error = new VaultBrokerError('invalid_caller_identity', 'Vault broker request has incomplete caller claims', 401);
       this.observeError(error);
       throw error;
     }
     try {
+      const headers = ProviderCallCorrelation.headersWithCallId(await this.serviceHeaders(true), callId);
+      onRequestSent?.();
       const response = await transport(`${ this.endpoint }${ path }`, {
         method:  'POST',
-        headers: await this.serviceHeaders(true),
+        headers,
         body:    JSON.stringify(request),
         signal,
       });
