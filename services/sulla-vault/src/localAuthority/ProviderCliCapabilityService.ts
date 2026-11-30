@@ -6,6 +6,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 import { LocalVaultError } from './LocalVaultError.js';
+import { ProviderCliLeasePolicy } from './ProviderCliLeasePolicy.js';
 
 export type ProviderCliProvider = 'anthropic' | 'openai';
 export type ProviderCliIntegration = 'anthropic' | 'claude-code' | 'openai' | 'codex';
@@ -23,6 +24,18 @@ export interface ProviderCliLeaseInput {
   operations: ProviderCliOperation[];
 }
 
+/** Workload claims signed by Desktop; Vault owner/generation are optional at mint and required later. */
+export interface ProviderCliWorkloadAssertionClaims extends ProviderCliLeaseInput {
+  subjectId?: string;
+  generation?: number;
+}
+
+/** Full Vault-derived owner and generation binding returned after mint for future lifecycle assertions. */
+export interface ProviderCliWorkloadContext extends ProviderCliLeaseInput {
+  subjectId: string;
+  generation: number;
+}
+
 /** No raw capability or decrypted credential is represented in a lease record. */
 export interface ProviderCliLeaseRecord extends ProviderCliLeaseInput {
   leaseId: string;
@@ -36,15 +49,19 @@ export interface ProviderCliLeaseRecord extends ProviderCliLeaseInput {
 
 export type ProviderCliLeaseGrant = Omit<ProviderCliLeaseRecord, 'tokenHash' | 'revokedAt'>;
 
+export type ProviderCliLeaseBinding = Pick<ProviderCliLeaseRecord,
+  'leaseId' | 'subjectId' | 'generation' | 'agentId' | 'jobId' | 'containerId' | 'provider' | 'integrationId' | 'accountId' | 'authMode'>;
+
 export interface ProviderCliLeaseRepository {
   create(record: ProviderCliLeaseRecord): Promise<void>;
   findByTokenHash(tokenHash: string): Promise<ProviderCliLeaseRecord | null>;
-  renew(leaseId: string, subjectId: string, generation: number, renewedAt: number, expiresAt: number): Promise<ProviderCliLeaseRecord | null>;
-  revoke(leaseId: string, revokedAt: number): Promise<void>;
+  renew(binding: ProviderCliLeaseBinding, renewedAt: number, expiresAt: number): Promise<ProviderCliLeaseRecord | null>;
+  revoke(binding: ProviderCliLeaseBinding, revokedAt: number): Promise<boolean>;
 }
 
 export interface ProviderCliCapabilityAuthority {
   requireDesktopIdentity(serviceId: string, token: string | undefined): void;
+  verifyDesktopWorkload(assertion: string | undefined): ProviderCliWorkloadAssertionClaims;
   currentVaultIdentity(): { subjectId: string; generation: number };
   requireGeneration(generation: number): void;
   assertProviderAccountBinding(binding: {
@@ -76,8 +93,10 @@ export class SystemProviderCliCapabilityClock implements ProviderCliCapabilityCl
 /**
  * Issues, validates, renews and revokes provider CLI capabilities. Cache entries contain the
  * hash-backed grant only; raw capabilities exist only in the mint return value and in the
- * client's request header. One vault process owns the cache, while Postgres remains authoritative
- * across restarts.
+ * client's request header. The cache and active-stream registry are process-local: deploy exactly
+ * one service instance per lease database unless a cross-process revocation/invalidation channel
+ * is added. Postgres is durable authority across restarts, but a cache hit on another instance
+ * would not observe revocation immediately.
  */
 export class ProviderCliCapabilityService {
   static readonly LEASE_TTL_MS = 15 * 60_000;
@@ -92,6 +111,7 @@ export class ProviderCliCapabilityService {
     private readonly authority: ProviderCliCapabilityAuthority,
     private readonly tokens: ProviderCliCapabilityTokens = new NodeProviderCliCapabilityTokens(),
     private readonly clock: ProviderCliCapabilityClock = new SystemProviderCliCapabilityClock(),
+    private readonly leasePolicy: ProviderCliLeasePolicy = new ProviderCliLeasePolicy(),
   ) {}
 
   assertDesktopIdentity(serviceId: string, token: string | undefined): void {
@@ -102,10 +122,14 @@ export class ProviderCliCapabilityService {
     rawInput: unknown,
     serviceId: string,
     serviceToken: string | undefined,
-  ): Promise<{ leaseId: string; capability: string; expiresAt: number }> {
+    workloadAssertion: string | undefined,
+  ): Promise<{ leaseId: string; capability: string; expiresAt: number; subjectId: string; generation: number }> {
     this.assertDesktopIdentity(serviceId, serviceToken);
-    const input = this.parseInput(rawInput);
+    const workload = this.verifiedWorkload(workloadAssertion);
+    const input = this.leasePolicy.parseInput(workload);
+    this.leasePolicy.assertInputMatches(input, this.leasePolicy.parseInput(rawInput));
     const identity = this.currentIdentity();
+    this.assertWorkloadVaultIdentity(workload, identity, false);
     await this.authority.assertProviderAccountBinding({
       subjectId: identity.subjectId,
       provider: input.provider,
@@ -135,46 +159,67 @@ export class ProviderCliCapabilityService {
     try {
       this.authority.requireGeneration(identity.generation);
     } catch (error) {
-      await this.withStorage(() => this.repository.revoke(record.leaseId, this.clock.now()));
+      await this.withStorage(() => this.repository.revoke(this.leasePolicy.bindingForRecord(record), this.clock.now()));
       throw error;
     }
     this.cacheRecord(record);
     // This is the sole return of the raw capability. Never attach it to a record or cache entry.
-    return { leaseId: record.leaseId, capability, expiresAt: record.expiresAt };
+    return {
+      leaseId: record.leaseId, capability, expiresAt: record.expiresAt,
+      subjectId: record.subjectId, generation: record.generation,
+    };
   }
 
   async renew(
     leaseId: string,
     serviceId: string,
     serviceToken: string | undefined,
+    workloadAssertion: string | undefined,
   ): Promise<{ leaseId: string; expiresAt: number }> {
     this.assertDesktopIdentity(serviceId, serviceToken);
     if (!this.isLeaseId(leaseId)) throw this.invalidRequest();
+    const workload = this.verifiedWorkload(workloadAssertion);
     const identity = this.currentIdentity();
+    this.assertWorkloadVaultIdentity(workload, identity, true);
+    const input = this.leasePolicy.parseInput(workload);
+    const binding = this.leasePolicy.bindingForWorkload(leaseId, workload);
+    await this.authority.assertProviderAccountBinding({
+      subjectId: binding.subjectId,
+      provider: input.provider,
+      integrationId: input.integrationId,
+      accountId: input.accountId,
+      authMode: input.authMode,
+    });
+    this.authority.requireGeneration(binding.generation);
     const now = this.clock.now();
     const record = await this.withStorage(() => this.repository.renew(
-      leaseId,
-      identity.subjectId,
-      identity.generation,
+      binding,
       now,
       now + ProviderCliCapabilityService.LEASE_TTL_MS,
     ));
     if (!record) throw this.denied();
     try {
-      this.authority.requireGeneration(identity.generation);
+      this.authority.requireGeneration(binding.generation);
     } catch (error) {
-      await this.withStorage(() => this.repository.revoke(leaseId, this.clock.now()));
+      await this.withStorage(() => this.repository.revoke(binding, this.clock.now()));
       throw error;
     }
     this.cacheRecord(record);
     return { leaseId, expiresAt: record.expiresAt };
   }
 
-  async revoke(leaseId: string, serviceId: string, serviceToken: string | undefined): Promise<void> {
+  async revoke(
+    leaseId: string,
+    serviceId: string,
+    serviceToken: string | undefined,
+    workloadAssertion: string | undefined,
+  ): Promise<void> {
     this.assertDesktopIdentity(serviceId, serviceToken);
     if (!this.isLeaseId(leaseId)) throw this.invalidRequest();
+    const workload = this.verifiedWorkload(workloadAssertion);
+    const binding = this.leasePolicy.bindingForWorkload(leaseId, workload);
     // Commit durable revocation before returning; this endpoint intentionally works while locked.
-    await this.withStorage(() => this.repository.revoke(leaseId, this.clock.now()));
+    if (!await this.withStorage(() => this.repository.revoke(binding, this.clock.now()))) throw this.denied();
     const tokenHash = this.tokenHashByLeaseId.get(leaseId);
     if (tokenHash) {
       const cached = this.leaseCache.get(tokenHash);
@@ -245,49 +290,23 @@ export class ProviderCliCapabilityService {
     if (streams.size === 0) this.activeStreams.delete(leaseId);
   }
 
-  private parseInput(value: unknown): ProviderCliLeaseInput {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw this.invalidRequest();
-    const body = value as Record<string, unknown>;
-    const agentId = this.requiredIdentifier(body.agentId, /^[A-Za-z0-9._-]{1,128}$/);
-    const jobId = this.requiredIdentifier(body.jobId, /^[A-Za-z0-9._:-]{1,256}$/);
-    const containerId = this.requiredIdentifier(body.containerId, /^[A-Za-z0-9._:-]{1,256}$/);
-    const integrationId = body.integrationId;
-    const accountId = this.requiredIdentifier(body.accountId, /^[A-Za-z0-9._-]{1,128}$/);
-    const provider = body.provider;
-    const authMode = body.authMode;
-    if (!['anthropic', 'openai'].includes(String(provider)) ||
-      !['anthropic', 'claude-code', 'openai', 'codex'].includes(String(integrationId)) ||
-      !['api_key', 'chatgpt_oauth'].includes(String(authMode))) throw this.invalidRequest();
-
-    const typedProvider = provider as ProviderCliProvider;
-    const typedIntegration = integrationId as ProviderCliIntegration;
-    const typedAuthMode = authMode as ProviderCliAuthMode;
-    if (!this.validLane(typedProvider, typedIntegration, typedAuthMode)) throw this.denied();
-
-    const allowedOperations = this.allowedOperations(typedProvider, typedIntegration);
-    if (!Array.isArray(body.operations) || body.operations.length === 0 || body.operations.length > allowedOperations.length ||
-      body.operations.some(operation => typeof operation !== 'string' || !allowedOperations.includes(operation as ProviderCliOperation)) ||
-      new Set(body.operations).size !== body.operations.length) throw this.denied();
-
-    return {
-      agentId, jobId, containerId,
-      provider: typedProvider,
-      integrationId: typedIntegration,
-      accountId,
-      authMode: typedAuthMode,
-      operations: [...body.operations] as ProviderCliOperation[],
-    };
+  private verifiedWorkload(assertion: string | undefined): ProviderCliWorkloadAssertionClaims {
+    const context = this.authority.verifyDesktopWorkload(assertion);
+    return this.leasePolicy.parseWorkload(context);
   }
 
-  private validLane(provider: ProviderCliProvider, integrationId: ProviderCliIntegration, authMode: ProviderCliAuthMode): boolean {
-    return provider === 'anthropic'
-      ? (integrationId === 'anthropic' || integrationId === 'claude-code') && authMode === 'api_key'
-      : integrationId === 'openai' && authMode === 'api_key' || integrationId === 'codex' && authMode === 'chatgpt_oauth';
-  }
-
-  private allowedOperations(provider: ProviderCliProvider, integrationId: ProviderCliIntegration): ProviderCliOperation[] {
-    if (provider === 'anthropic') return ['anthropic.messages'];
-    return integrationId === 'codex' ? ['openai.responses'] : ['openai.responses', 'openai.chat_completions'];
+  private assertWorkloadVaultIdentity(
+    workload: ProviderCliWorkloadAssertionClaims,
+    identity: { subjectId: string; generation: number },
+    requireCompleteBinding: boolean,
+  ): void {
+    const hasSubject = workload.subjectId !== undefined;
+    const hasGeneration = workload.generation !== undefined;
+    if (hasSubject !== hasGeneration || (requireCompleteBinding && !hasSubject)) throw this.denied();
+    if (!hasSubject || workload.generation === undefined) return;
+    if (workload.subjectId !== identity.subjectId) throw this.denied();
+    this.authority.requireGeneration(workload.generation);
+    if (workload.generation !== identity.generation) throw this.denied();
   }
 
   private assertGrant(
@@ -305,8 +324,8 @@ export class ProviderCliCapabilityService {
     if (record.generation !== identity.generation) {
       throw new LocalVaultError('vault_locked', 423, 'Provider CLI lease belongs to an earlier vault generation');
     }
-    if (!this.validLane(record.provider, record.integrationId, record.authMode) ||
-      !this.allowedOperations(record.provider, record.integrationId).includes(operation)) throw this.denied();
+    if (!this.leasePolicy.validLane(record.provider, record.integrationId, record.authMode) ||
+      !this.leasePolicy.allowedOperations(record.provider, record.integrationId).includes(operation)) throw this.denied();
   }
 
   private currentIdentity(): { subjectId: string; generation: number } {
@@ -343,11 +362,6 @@ export class ProviderCliCapabilityService {
   private toGrant(record: ProviderCliLeaseRecord): ProviderCliLeaseGrant {
     const { tokenHash: _tokenHash, revokedAt: _revokedAt, ...grant } = record;
     return { ...grant, operations: [...grant.operations] };
-  }
-
-  private requiredIdentifier(value: unknown, pattern: RegExp): string {
-    if (typeof value !== 'string' || !pattern.test(value)) throw this.invalidRequest();
-    return value;
   }
 
   private isLeaseId(value: string): boolean { return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value); }

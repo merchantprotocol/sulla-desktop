@@ -5,19 +5,32 @@
 
 import type {
   ProviderCliCapabilityAuthority,
+  ProviderCliWorkloadAssertionClaims,
   ProviderCliProvider,
   ProviderCliIntegration,
   ProviderCliAuthMode,
 } from './ProviderCliCapabilityService.js';
+import { ProviderCliWorkloadAssertionVerifier } from './ProviderCliWorkloadAssertion.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { LocalVaultError } from './LocalVaultError.js';
 
 /** Binds capability issuance to the unlocked owner and a connected account in that owner's vault. */
 export class LocalProviderCliCapabilityAuthority implements ProviderCliCapabilityAuthority {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  private readonly workloadAssertions: ProviderCliWorkloadAssertionVerifier;
+
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    workloadAssertions?: ProviderCliWorkloadAssertionVerifier,
+  ) {
+    this.workloadAssertions = workloadAssertions ?? new ProviderCliWorkloadAssertionVerifier(host.config.approvalServiceToken);
+  }
 
   requireDesktopIdentity(serviceId: string, token: string | undefined): void {
     this.host.requireDesktopIdentity(serviceId, token);
+  }
+
+  verifyDesktopWorkload(assertion: string | undefined): ProviderCliWorkloadAssertionClaims {
+    return this.workloadAssertions.verify(assertion);
   }
 
   currentVaultIdentity(): { subjectId: string; generation: number } {
