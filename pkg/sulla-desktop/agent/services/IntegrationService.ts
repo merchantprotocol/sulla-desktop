@@ -289,7 +289,14 @@ export class IntegrationService {
       const metadata = options.strict
         ? await this.getLocalMetadata(integrationId)
         : await this.getLocalMetadataForSettings(integrationId);
-      if (!metadata) return [];
+      if (!metadata) {
+        if (options.strict) throw new Error('Local vault metadata response is unavailable');
+        return [];
+      }
+      if (!Array.isArray(metadata.accounts)) {
+        if (options.strict) throw new Error('Local vault metadata response is invalid');
+        return [];
+      }
       return metadata.accounts.map(account => ({
         integration_id: integrationId,
         account_id:     account.accountId,
@@ -542,12 +549,12 @@ export class IntegrationService {
   // ─── Form values (account-aware) ─────────────────────────────────
 
   /** Get form values for the active account (or a specific account) */
-  async getFormValues(integrationId: string, accountId?: string): Promise<IntegrationValue[]> {
+  async getFormValues(integrationId: string, accountId?: string, options: { strict?: boolean } = {}): Promise<IntegrationValue[]> {
     if (usesContainerVaultAuthority()) {
       // Compatibility callers may still ask for "form" values while building
       // provider clients. Return only routing-safe metadata; credential fields
       // are injected at the final outbound broker hop.
-      return this.getMetadataValues(integrationId, accountId);
+      return this.getMetadataValues(integrationId, accountId, options);
     }
     const acctId = accountId || await this.getActiveAccountId(integrationId);
 
@@ -566,22 +573,47 @@ export class IntegrationService {
       const metadata = options.strict
         ? await this.getLocalMetadata(integrationId, accountId)
         : await this.getLocalMetadataForSettings(integrationId, accountId);
-      if (!metadata) return [];
+      if (!metadata) {
+        if (options.strict) throw new Error('Local vault metadata response is unavailable');
+        return [];
+      }
+      if (!Array.isArray(metadata.accounts)) {
+        if (options.strict) throw new Error('Local vault metadata response is invalid');
+        return [];
+      }
       const acctId = accountId || metadata.activeAccountId || metadata.accounts[0]?.accountId;
-      if (!acctId) return [];
+      if (typeof acctId !== 'string' || !acctId) {
+        if (options.strict) throw new Error('Local vault metadata account is unavailable');
+        return [];
+      }
       const account = metadata.accounts.find(candidate => candidate.accountId === acctId);
-      if (!account) return [];
+      if (!account) {
+        if (options.strict) throw new Error('Local vault metadata account is unavailable');
+        return [];
+      }
+      const properties = account.properties as unknown;
+      if (!properties || typeof properties !== 'object' || Array.isArray(properties)) {
+        if (options.strict) throw new Error('Local vault metadata properties are invalid');
+        return [];
+      }
+      const entries = Object.entries(properties as Record<string, unknown>);
+      if (options.strict && entries.some(([, value]) => typeof value !== 'string')) {
+        throw new Error('Local vault metadata properties are invalid');
+      }
+      const websiteLoginMetadataAllowed = integrationId === 'website' && options.strict === true;
       const updatedAt = new Date(0);
-      return Object.entries(account.properties).map(([property, value], index) => ({
-        value_id:       -(index + 1),
-        integration_id: integrationId,
-        account_id:     account.accountId,
-        property,
-        value,
-        is_default:     account.active,
-        created_at:     updatedAt,
-        updated_at:     updatedAt,
-      }));
+      return entries
+        .filter(([property]) => websiteLoginMetadataAllowed || !WEBSITE_LOGIN_METADATA_PROPERTIES.has(property))
+        .map(([property, value], index) => ({
+          value_id:       -(index + 1),
+          integration_id: integrationId,
+          account_id:     account.accountId,
+          property,
+          value:          value as string,
+          is_default:     account.active,
+          created_at:     updatedAt,
+          updated_at:     updatedAt,
+        }));
     }
     const acctId = accountId || await this.getActiveAccountId(integrationId);
     const models = await IntegrationValueModel.findMetadataByAccount(integrationId, acctId);
@@ -620,13 +652,18 @@ export class IntegrationService {
   // ─── Raw value access (account-aware) ─────────────────────────────
 
   /** Get a value from the active account (backward-compat) */
-  async getIntegrationValue(integrationId: string, property: string, accountId?: string): Promise<IntegrationValue | null> {
+  async getIntegrationValue(
+    integrationId: string,
+    property: string,
+    accountId?: string,
+    options: { strict?: boolean } = {},
+  ): Promise<IntegrationValue | null> {
     if (usesContainerVaultAuthority()) {
-      const isWebsiteLoginMetadata = integrationId === 'website' && WEBSITE_LOGIN_METADATA_PROPERTIES.has(property);
+      const isWebsiteLoginMetadata = integrationId === 'website' && options.strict === true && WEBSITE_LOGIN_METADATA_PROPERTIES.has(property);
       if (!LOCAL_METADATA_PROPERTIES.has(property) && !isWebsiteLoginMetadata) {
         throw new Error('unsupported_secret_egress: use an authenticated outbound vault broker operation');
       }
-      const metadata = await this.getMetadataValues(integrationId, accountId);
+      const metadata = await this.getMetadataValues(integrationId, accountId, options);
       return metadata.find(value => value.property === property) ?? null;
     }
     const acctId = accountId || await this.getActiveAccountId(integrationId);

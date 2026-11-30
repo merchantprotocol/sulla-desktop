@@ -48,8 +48,15 @@ export class BrokerCredentialFields {
       .map(([, value]) => value as string);
     const output: Record<string, string> = {};
     for (const [name, value] of Object.entries(source)) {
-      if (!BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name) || typeof value !== 'string') continue;
+      if (!BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name)) continue;
       if ((name === 'website_url' || name === 'agents') && integrationId !== 'website') continue;
+      if (name === 'agents' && typeof value !== 'string') {
+        // Preserve malformed-present as a value the Desktop policy parser rejects;
+        // omitting it would be indistinguishable from a legacy absent allow-list.
+        output[name] = 'null';
+        continue;
+      }
+      if (typeof value !== 'string') continue;
       if (name === 'website_url') {
         try {
           const parsed = new URL(value);

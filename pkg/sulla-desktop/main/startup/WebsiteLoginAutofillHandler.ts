@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import Logging from '@pkg/utils/logging';
 
-import type { IntegrationService } from '@pkg/agent/services/IntegrationService';
+import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
@@ -57,17 +57,29 @@ export class WebsiteLoginAutofillHandler {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId);
+      let websiteUrl: IntegrationValue | null;
+      try {
+        websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { strict: true });
+      } catch {
+        return this.finish(accountId, false, false);
+      }
       const savedOrigin = this.originFrom(websiteUrl?.value);
-      if (!savedOrigin) return this.finish(accountId, true, false);
+      if (!savedOrigin) return this.finish(accountId, false, false);
 
       if (input.origin !== undefined) {
         const requestedOrigin = this.originFrom(input.origin);
-        if (!requestedOrigin || requestedOrigin !== savedOrigin) return this.finish(accountId, true, false);
+        if (!requestedOrigin || requestedOrigin !== savedOrigin) return this.finish(accountId, false, false);
       }
 
-      const accessValue = await service.getIntegrationValue('website', 'llm_access', accountId);
-      const agentsValue = await service.getIntegrationValue('website', 'agents', accountId);
+      let accessValue: IntegrationValue | null;
+      let agentsValue: IntegrationValue | null;
+      try {
+        accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
+        agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
+      } catch {
+        // A metadata read failure must not be confused with a legacy absent allow-list.
+        return this.finish(accountId, false, false);
+      }
       const agents = this.agentAllowListFrom(agentsValue?.value);
       const level = this.credentialAccess.levelFor({
         storedLevel: agents === null ? 'none' : accessValue?.value,
@@ -82,7 +94,7 @@ export class WebsiteLoginAutofillHandler {
       if (!webContents) return this.finish(accountId, true, false);
 
       const targetOrigin = this.originFrom(webContents.getURL());
-      if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, true, false);
+      if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, false, false);
 
       // The renderer creates the private half and only returns its public JWK.
       // The vault encrypts the credential for that key; the main process relays
@@ -102,7 +114,7 @@ export class WebsiteLoginAutofillHandler {
 
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
-        if (this.originFrom(webContents.getURL()) !== savedOrigin) return this.finish(accountId, true, false);
+        if (this.originFrom(webContents.getURL()) !== savedOrigin) return this.finish(accountId, false, false);
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,

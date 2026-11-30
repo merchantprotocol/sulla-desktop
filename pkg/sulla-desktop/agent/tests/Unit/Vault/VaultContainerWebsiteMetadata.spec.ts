@@ -72,6 +72,39 @@ class SyntheticWebsiteMetadataFixture {
       };
     });
   }
+
+  failOnRead(readNumber: number): void {
+    const read = broker.integrationMetadata.getMockImplementation();
+    if (!read) throw new Error('Synthetic metadata reader is not configured');
+    let calls = 0;
+    broker.integrationMetadata.mockImplementation(async(integrationId: string) => {
+      calls += 1;
+      if (calls === readNumber) throw new Error('synthetic metadata timeout');
+      return read(integrationId);
+    });
+  }
+
+  omitAccountOnRead(readNumber: number): void {
+    const read = broker.integrationMetadata.getMockImplementation();
+    if (!read) throw new Error('Synthetic metadata reader is not configured');
+    let calls = 0;
+    broker.integrationMetadata.mockImplementation(async(integrationId: string) => {
+      calls += 1;
+      const metadata = await read(integrationId);
+      return calls === readNumber ? { ...metadata, accounts: [] } : metadata;
+    });
+  }
+
+  omitMetadataOnRead(readNumber: number): void {
+    const read = broker.integrationMetadata.getMockImplementation();
+    if (!read) throw new Error('Synthetic metadata reader is not configured');
+    let calls = 0;
+    broker.integrationMetadata.mockImplementation(async(integrationId: string) => {
+      calls += 1;
+      if (calls === readNumber) return null;
+      return read(integrationId);
+    });
+  }
 }
 
 class SyntheticTabViewManager {
@@ -157,23 +190,31 @@ describe('container-authority website login metadata routing', () => {
     expect(JSON.stringify(website)).not.toContain(PASSWORD);
     expect(JSON.stringify(website)).not.toContain(SECRET_QUERY);
     expect(otherIntegration).toEqual({});
+    expect(BrokerCredentialFields.safeIntegrationMetadata({ agents: ['qa-agent'] }, 'website'))
+      .toEqual({ agents: 'null' });
   });
 
   // risk: credential egress — only website login routing properties may use this metadata getter.
   it('reads website_url and agents through the real container metadata path but rejects credential fields and cross-integration access', async() => {
-    const websiteUrl = await fixture.service.getIntegrationValue('website', 'website_url', ACCOUNT_ID);
-    const agents = await fixture.service.getIntegrationValue('website', 'agents', ACCOUNT_ID);
+    const ordinaryMetadata = await fixture.service.getMetadataValues('website', ACCOUNT_ID);
+    expect(ordinaryMetadata.map(value => value.property)).not.toContain('website_url');
+    expect(ordinaryMetadata.map(value => value.property)).not.toContain('agents');
+    await expect(fixture.service.getIntegrationValue('website', 'website_url', ACCOUNT_ID))
+      .rejects.toThrow('unsupported_secret_egress');
+
+    const websiteUrl = await fixture.service.getIntegrationValue('website', 'website_url', ACCOUNT_ID, { strict: true });
+    const agents = await fixture.service.getIntegrationValue('website', 'agents', ACCOUNT_ID, { strict: true });
 
     expect(websiteUrl?.value).toBe('https://login.example.test');
     expect(agents?.value).toBe('["qa-agent"]');
-    expect(broker.integrationMetadata).toHaveBeenCalledTimes(2);
+    expect(broker.integrationMetadata).toHaveBeenCalledTimes(3);
     await expect(fixture.service.getIntegrationValue('website', 'password', ACCOUNT_ID))
       .rejects.toThrow('unsupported_secret_egress');
     await expect(fixture.service.getIntegrationValue('website', 'username', ACCOUNT_ID))
       .rejects.toThrow('unsupported_secret_egress');
     await expect(fixture.service.getIntegrationValue('github', 'website_url', ACCOUNT_ID))
       .rejects.toThrow('unsupported_secret_egress');
-    expect(broker.integrationMetadata).toHaveBeenCalledTimes(2);
+    expect(broker.integrationMetadata).toHaveBeenCalledTimes(3);
   });
 
   // risk: privacy — vault/list must use container metadata but reveal only the safe account name and origin.
@@ -187,9 +228,27 @@ describe('container-authority website login metadata routing', () => {
     }
   });
 
+  // risk: permissions/RBAC — a live metadata record with an absent/empty legacy allow-list keeps established semantics.
+  it('preserves legacy empty and absent agents-list behavior only when the account record is present', async() => {
+    fixture.reset({ agents: '' });
+    const emptyListResult = await new TestVaultAutofillWorker(
+      fixture.service,
+      new SyntheticTabViewManager(),
+      new SyntheticWebsiteLoginFillBroker(),
+    ).fill();
+    expect(emptyListResult.successBoolean).toBe(true);
+
+    fixture.reset();
+    delete fixture.rawProperties.agents;
+    const absentListResult = await new TestVaultListWorker(fixture.service).list();
+    expect(absentListResult.responseString).toContain('Synthetic staging login: https://login.example.test');
+  });
+
   // risk: permissions/RBAC — malformed or nonmatching metadata authorization must not expose a listing.
   it.each([
     ['malformed agent allow-list', '{"agent":"qa-agent"}'],
+    ['non-array agent allow-list', '"qa-agent"'],
+    ['allow-list with a non-string agent', '["qa-agent", 7]'],
     ['agent outside allow-list', '["different-agent"]'],
   ])('omits a listing for %s', async(_name, agents) => {
     fixture.reset({ agents });
@@ -220,6 +279,8 @@ describe('container-authority website login metadata routing', () => {
   // risk: permissions/RBAC — malformed authorization remains denied before any page or vault fill operation.
   it.each([
     ['malformed agent allow-list', { agents: '{"agent":"qa-agent"}' }],
+    ['non-array agent allow-list', { agents: '"qa-agent"' }],
+    ['non-string agent metadata', { agents: ['qa-agent'] }],
     ['agent outside allow-list', { agents: '["different-agent"]' }],
   ])('refuses %s through container metadata', async(_name, overrides) => {
     fixture.reset(overrides);
@@ -237,6 +298,7 @@ describe('container-authority website login metadata routing', () => {
   it.each([
     ['missing website URL', { website_url: undefined }],
     ['unsupported website URL scheme', { website_url: 'javascript:alert(1)' }],
+    ['non-string website URL', { website_url: ['https://login.example.test'] }],
   ])('fails closed for %s', async(_name, overrides) => {
     fixture.reset(overrides);
     const tabs = new SyntheticTabViewManager();
@@ -244,6 +306,69 @@ describe('container-authority website login metadata routing', () => {
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
 
     expect(result.successBoolean).toBe(false);
+    expect(tabs.scripts).toHaveLength(0);
+    expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+  });
+
+  // risk: privacy — vault/list must not disclose an account whose origin metadata is missing or invalid.
+  it.each([
+    ['missing website URL', { website_url: undefined }],
+    ['unsupported website URL scheme', { website_url: 'mailto:login@example.test' }],
+    ['non-string website URL', { website_url: ['https://login.example.test'] }],
+  ])('omits listings with a %s', async(_name, overrides) => {
+    fixture.reset(overrides);
+
+    const result = await new TestVaultListWorker(fixture.service).list();
+
+    expect(result.responseString).toBe('No saved website credentials found in the vault.');
+    expect(result.responseString).not.toContain('Synthetic staging login');
+    expect(result.responseString).not.toContain('unknown');
+  });
+
+  // risk: sign-in and permissions/RBAC — missing records and failed metadata reads cannot become a legacy absent allow-list.
+  it.each([
+    ['failed authorization metadata read', 'timeout'],
+    ['missing authorization account record', 'missing'],
+    ['missing authorization metadata response', 'no-response'],
+  ])('denies autofill on a %s without using page or vault operations', async(_name, failure) => {
+    if (failure === 'timeout') fixture.failOnRead(5);
+    else if (failure === 'missing') fixture.omitAccountOnRead(5);
+    else fixture.omitMetadataOnRead(5);
+    const tabs = new SyntheticTabViewManager();
+    const fillBroker = new SyntheticWebsiteLoginFillBroker();
+    const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.result).toMatchObject({ filled: false });
+    expect(tabs.scripts).toHaveLength(0);
+    expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+  });
+
+  // risk: permissions/RBAC — list metadata read failures and vanished account records fail closed.
+  it.each([
+    ['failed list metadata read', 'timeout'],
+    ['missing list account record', 'missing'],
+    ['missing list metadata response', 'no-response'],
+  ])('returns no listing on a %s', async(_name, failure) => {
+    if (failure === 'timeout') fixture.failOnRead(2);
+    else if (failure === 'missing') fixture.omitAccountOnRead(2);
+    else fixture.omitMetadataOnRead(2);
+
+    const result = await new TestVaultListWorker(fixture.service).list();
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.responseString).toBe('Unable to list website credentials.');
+    expect(result.responseString).not.toContain('login.example.test');
+  });
+
+  // risk: sign-in to another origin — container metadata does not weaken exact-origin tab validation.
+  it('refuses an exact-origin mismatch using the container metadata path', async() => {
+    const tabs = new SyntheticTabViewManager('https://sub.login.example.test/sign-in');
+    const fillBroker = new SyntheticWebsiteLoginFillBroker();
+    const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.responseString).toContain('not allowed');
     expect(tabs.scripts).toHaveLength(0);
     expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
   });

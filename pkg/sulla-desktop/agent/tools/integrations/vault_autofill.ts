@@ -85,11 +85,11 @@ export class VaultAutofillWorker extends BaseTool {
       : undefined;
     if (typeof input?.origin === 'string' && input.origin.trim() && !requestedOrigin) return null;
 
-    const accounts = await service.getAccounts('website');
+    const accounts = await service.getAccounts('website', { strict: true });
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
-      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id);
+      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true });
       const origin = this.originFrom(urlValue?.value);
       if (!origin || (requestedOrigin && origin !== requestedOrigin)) continue;
 

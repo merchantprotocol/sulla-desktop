@@ -30,18 +30,21 @@ export class VaultListWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const accounts = await service.getAccounts('website');
+      const accounts = await service.getAccounts('website', { strict: true });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
       const visibleAccounts: Array<{ name: string; origin: string }> = [];
 
       for (const acct of accounts) {
-        const formValues = await service.getFormValues('website', acct.account_id);
+        const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
           storedValues[fv.property] = fv.value;
         }
 
         const agents = this.agentAllowListFrom(storedValues['agents']);
+        const origin = this.originFrom(storedValues['website_url']);
+        if (!origin) continue;
+
         const llmAccess = this.credentialAccess.levelFor({
           storedLevel: agents === null ? 'none' : storedValues['llm_access'],
           agentId,
@@ -54,7 +57,7 @@ export class VaultListWorker extends BaseTool {
 
         visibleAccounts.push({
           name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
-          origin: this.originFrom(storedValues['website_url']),
+          origin,
         });
       }
 
@@ -94,14 +97,14 @@ export class VaultListWorker extends BaseTool {
   }
 
   /** Expose only a web origin, never URL userinfo, path, query, or fragment. */
-  private originFrom(value: string | undefined): string {
-    if (!value) return 'unknown';
+  private originFrom(value: string | undefined): string | null {
+    if (!value) return null;
 
     try {
       const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : 'unknown';
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
     } catch {
-      return 'unknown';
+      return null;
     }
   }
 
