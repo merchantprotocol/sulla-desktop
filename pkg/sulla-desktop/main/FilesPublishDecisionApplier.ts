@@ -6,6 +6,7 @@
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 type SupersededBy = { decisionId: string; versionId: string; versionLabel: string };
+type OvertakenState = { versionId: string | null };
 type OutcomeReport = { state: 'published' } | { state: 'failed'; error: string; retryable: boolean };
 
 /** The DecisionService surface the applier needs; every write goes through it. */
@@ -37,7 +38,7 @@ export class FilesPublishRetryPolicy {
 
 /** What the file looks like in Files right now, for deciding whether an approved draft may still publish. */
 type DraftState =
-  | { kind: 'present'; publishedVersionId: string | null | undefined }
+  | { kind: 'present'; publishedVersionId: string | null }
   | { kind: 'gone'; message: string }
   | { kind: 'uncertain'; message: string };
 
@@ -47,6 +48,7 @@ type AttemptResult = { done: true } | { done: false; message: string };
 const DRAFT_GONE = 'The requested draft was deleted or moved before approval; nothing was published.';
 const DRAFT_TRASHED = 'The requested draft was moved to the trash before approval; nothing was published.';
 const DRAFT_MOVED = 'The requested draft was moved after this approval was created; nothing was published.';
+const DRAFT_UNVERIFIABLE = 'Files could not verify the requested draft; nothing was published.';
 const UNREACHABLE = 'Files was unreachable while publishing this draft; publication was not confirmed.';
 
 /**
@@ -140,8 +142,10 @@ export class FilesPublishDecisionApplier {
       return { done: true };
     }
     const overtaken = this.overtakenBy(record, draft.publishedVersionId);
-    // No newer decision here (published elsewhere): an empty decisionId says so.
-    if (overtaken) return this.supersede(client, record, { decisionId: '', versionId: overtaken, versionLabel: 'draft' });
+    // No newer decision here (Files changed its published state elsewhere): an empty decisionId says so.
+    if (overtaken) return this.supersede(client, record, {
+      decisionId: '', versionId: overtaken.versionId ?? '', versionLabel: 'draft',
+    });
     const response = await this.post(client, record, 'approve');
     if (response.ok || await this.alreadyPublished(response)) {
       if (await this.saveOutcome(record.id, { state: 'published' })) this.handled.add(record.id);
@@ -183,12 +187,14 @@ export class FilesPublishDecisionApplier {
     return superseded && superseded.status !== 'approved' ? this.reject(client, superseded) : { done: true };
   }
 
-  /** Files published another version after this request was made: publishing now would overwrite it. */
-  private overtakenBy(record: DecisionRecord, current: string | null | undefined): string | null {
+  /** Files changed the published state after this request was made: applying now could overwrite newer work. */
+  private overtakenBy(record: DecisionRecord, current: string | null): OvertakenState | null {
     const payload = record.payload ?? {};
-    if (current === undefined || !current || !('publishedVersionId' in payload)) return null;
+    if (!('publishedVersionId' in payload)) return null;
     const baseline = typeof payload.publishedVersionId === 'string' ? payload.publishedVersionId : null;
-    return current !== baseline && current !== payload.versionId ? current : null;
+    // A non-null baseline becoming null is also a change: the approved version no longer has its original base.
+    if (baseline !== null && current === null) return { versionId: null };
+    return current !== baseline && current !== payload.versionId ? { versionId: current } : null;
   }
 
   /** Records announced by DecisionService that still owe Files an approve or a reject. */
@@ -212,7 +218,7 @@ export class FilesPublishDecisionApplier {
 
   private async draftState(client: FilesPublishClient, record: DecisionRecord): Promise<DraftState> {
     const fileId = record.payload?.fileId;
-    if (typeof fileId !== 'string' || !fileId) return { kind: 'present', publishedVersionId: undefined };
+    if (typeof fileId !== 'string' || !fileId) return { kind: 'uncertain', message: DRAFT_UNVERIFIABLE };
     let response: FilesResponse;
     try {
       response = await client.request(`/v1/files/${ encodeURIComponent(fileId) }`, { method: 'GET', headers: { accept: 'application/json' } });
@@ -229,7 +235,7 @@ export class FilesPublishDecisionApplier {
     } catch {
       return { kind: 'uncertain', message: 'Files returned an unreadable draft description; nothing was published yet.' };
     }
-    if (!details || typeof details !== 'object') return { kind: 'present', publishedVersionId: undefined };
+    if (!details || typeof details !== 'object') return { kind: 'uncertain', message: DRAFT_UNVERIFIABLE };
     const file = details as Record<string, unknown>;
     // Files still describes trashed files (200 with deleted_at): a trashed draft is gone.
     if (file.deleted_at !== undefined && file.deleted_at !== null) return { kind: 'gone', message: DRAFT_TRASHED };
@@ -239,7 +245,8 @@ export class FilesPublishDecisionApplier {
       return { kind: 'gone', message: DRAFT_MOVED };
     }
     const published = file.published_version_id;
-    return { kind: 'present', publishedVersionId: typeof published === 'string' ? published : published === null ? null : undefined };
+    if (typeof published === 'string' || published === null) return { kind: 'present', publishedVersionId: published };
+    return { kind: 'uncertain', message: DRAFT_UNVERIFIABLE };
   }
 
   private async post(client: FilesPublishClient, record: DecisionRecord, action: 'approve' | 'reject'): Promise<FilesResponse> {
