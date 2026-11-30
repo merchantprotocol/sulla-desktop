@@ -23,11 +23,14 @@ export class WorkerImageCliVersionError extends Error {
 
 /**
  * Reads the CLI version baked into the worker image, never the VM helper.
- * A verified version is remembered per image reference for the life of the
- * process (bundled refs are immutable `sha-` tags), so routing does not start
- * a container on every turn. Failures are never cached and carry their reason.
+ * A verified version is remembered only for immutable image references
+ * (`@sha256:` digests and `:sha-<commit>` tags, which is what bundled builds
+ * run), so routing does not start a container on every turn. Mutable refs
+ * such as `sulla-agent:local` or `:latest` can be rebuilt under the same name
+ * and are re-checked every time. Failures are never cached and carry their reason.
  */
 export class WorkerImageCliVersionProbe {
+  private static readonly IMMUTABLE_REF = /(?:@sha256:[0-9a-f]{64}|:sha-[0-9a-f]{7,40})$/;
   private readonly verified = new Map<string, string>();
 
   constructor(private readonly deps: WorkerImageCliVersionProbeDependencies) {}
@@ -45,7 +48,7 @@ export class WorkerImageCliVersionProbe {
     }
     const version = this.deps.normalize(output);
     if (!version) throw new WorkerImageCliVersionError(provider, 'no version in its output');
-    this.verified.set(key, version);
+    if (WorkerImageCliVersionProbe.IMMUTABLE_REF.test(image)) this.verified.set(key, version);
     return version;
   }
 }

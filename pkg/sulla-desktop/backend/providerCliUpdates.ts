@@ -180,6 +180,7 @@ async function workerImageVersion(provider: string, prefix?: string): Promise<st
   return (result.stdout || result.stderr).trim() || undefined;
 }
 
+// Lives for the whole main process so verified immutable-image versions survive across turns.
 const workerImageCliVersionProbe = new WorkerImageCliVersionProbe({
   supports:  workerImageProvider,
   imageRef:  workerImageRef,

@@ -53,6 +53,7 @@ vi.mock('@pkg/agent/tools/models/shared', () => ({
 import { ModelCompatibilityService, ProviderClientStatus } from '@pkg/agent/languagemodels/ModelCompatibilityService';
 import { withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { getWorkerImageCliVersion } from '@pkg/backend/providerCliUpdates';
+import { WorkerImageCliVersionProbe } from '@pkg/backend/WorkerImageCliVersionProbe';
 
 const opus = { id: 'claude-opus-5-5', minimumClientVersion: '2.1.280' };
 const binding = { podId: 'sulla-agent-fixture', subject: 'agent', jobId: 'job-fixture', deviceId: 'device-fixture', workspacePath: '/workspace' };
@@ -88,5 +89,34 @@ describe('Claude-Code-only install resolving a version-gated model', () => {
     f.image = 'ghcr.io/merchantprotocol/sulla-agent:sha-fixture-old';
     f.vmResult = { code: 0, stdout: '2.1.100 (Claude Code)\n', stderr: '' };
     await expect(compatibility().assertClient('claude-code', opus)).rejects.toThrow('requires client 2.1.280 or newer (installed 2.1.100)');
+  });
+});
+
+describe('worker image CLI version memory', () => {
+  const probe = (image: string, outputs: string[]) => {
+    const runs: string[] = [];
+    const instance = new WorkerImageCliVersionProbe({
+      supports:  provider => provider === 'claude-code',
+      imageRef:  async() => image,
+      run:       async(_provider, ref) => { runs.push(ref); return { exitCode: 0, stdout: outputs[Math.min(runs.length - 1, outputs.length - 1)], stderr: '' } },
+      normalize: output => output.match(/\d+\.\d+\.\d+/)?.[0],
+    });
+    return { instance, runs };
+  };
+
+  it('re-reads a mutable image ref so a rebuilt image is never judged by its old CLI', async() => {
+    // risk: a rebuilt sulla-agent:local downgrade passes the version gate on a stale version
+    const { instance, runs } = probe('sulla-agent:local', ['2.1.327 (Claude Code)', '2.1.100 (Claude Code)']);
+    await expect(instance.read('claude-code')).resolves.toBe('2.1.327');
+    await expect(instance.read('claude-code')).resolves.toBe('2.1.100');
+    expect(runs).toHaveLength(2);
+  });
+
+  it('remembers a verified version for an immutable bundled ref', async() => {
+    // risk: a container start on every agent turn
+    const { instance, runs } = probe('ghcr.io/merchantprotocol/sulla-agent:sha-287460a5367c7676c76328490b9600a3159c4340', ['2.1.327 (Claude Code)', '9.9.9']);
+    await expect(instance.read('claude-code')).resolves.toBe('2.1.327');
+    await expect(instance.read('claude-code')).resolves.toBe('2.1.327');
+    expect(runs).toHaveLength(1);
   });
 });
