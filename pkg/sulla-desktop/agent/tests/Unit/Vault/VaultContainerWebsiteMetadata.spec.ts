@@ -183,9 +183,12 @@ describe('container-authority website login metadata routing', () => {
     };
 
     const website = BrokerCredentialFields.safeIntegrationMetadata(source, 'website');
+    const agentAuthoredWebsite = BrokerCredentialFields.safeIntegrationMetadata(source, 'website', { agentAuthored: true });
     const otherIntegration = BrokerCredentialFields.safeIntegrationMetadata(source, 'github');
 
     expect(website).toEqual({ website_url: 'https://login.example.test', agents: '["qa-agent"]' });
+    expect(agentAuthoredWebsite).not.toHaveProperty('website_url');
+    expect(agentAuthoredWebsite).not.toHaveProperty('agents');
     expect(JSON.stringify(website)).not.toContain(USERNAME);
     expect(JSON.stringify(website)).not.toContain(PASSWORD);
     expect(JSON.stringify(website)).not.toContain(SECRET_QUERY);
@@ -270,7 +273,7 @@ describe('container-authority website login metadata routing', () => {
     expect(result.result).toEqual({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
     expect(JSON.stringify(result)).not.toContain(USERNAME);
     expect(JSON.stringify(result)).not.toContain(PASSWORD);
-    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Object), 'Synthetic staging login');
+    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Object), 'Synthetic staging login', undefined, 'qa-agent');
     expect(tabs.scripts).toHaveLength(2);
     expect(tabs.scripts.map(({ script }) => script).join('\n')).not.toContain(USERNAME);
     expect(tabs.scripts.map(({ script }) => script).join('\n')).not.toContain(PASSWORD);
@@ -298,6 +301,8 @@ describe('container-authority website login metadata routing', () => {
   it.each([
     ['missing website URL', { website_url: undefined }],
     ['unsupported website URL scheme', { website_url: 'javascript:alert(1)' }],
+    ['data URL', { website_url: 'data:text/html,synthetic-login' }],
+    ['file URL', { website_url: 'file:///synthetic/login.html' }],
     ['non-string website URL', { website_url: ['https://login.example.test'] }],
   ])('fails closed for %s', async(_name, overrides) => {
     fixture.reset(overrides);
@@ -368,8 +373,54 @@ describe('container-authority website login metadata routing', () => {
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
 
     expect(result.successBoolean).toBe(false);
-    expect(result.responseString).toContain('not allowed');
+    expect(result.responseString).not.toContain('not allowed');
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
     expect(tabs.scripts).toHaveLength(0);
     expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+  });
+
+  // risk: sign-in — scheme is part of the exact web origin, in both directions.
+  it.each([
+    ['HTTPS credential on HTTP page', 'https://login.example.test/sign-in', 'http://login.example.test/sign-in'],
+    ['HTTP credential on HTTPS page', 'http://login.example.test/sign-in', 'https://login.example.test/sign-in'],
+  ])('refuses %s before preparing a credential', async(_scenario, storedUrl, pageUrl) => {
+    fixture.reset({ website_url: storedUrl });
+    const tabs = new SyntheticTabViewManager(pageUrl);
+    const fillBroker = new SyntheticWebsiteLoginFillBroker();
+
+    const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.responseString).not.toContain('not allowed');
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(tabs.scripts).toHaveLength(0);
+    expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+  });
+
+  // risk: sign-in to a lookalike host — a trusted hostname must not prefix-match another domain.
+  it('refuses a lookalike host that appends an attacker-controlled suffix', async() => {
+    const tabs = new SyntheticTabViewManager('https://login.example.test.evil.example/sign-in');
+    const fillBroker = new SyntheticWebsiteLoginFillBroker();
+
+    const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.responseString).not.toContain('not allowed');
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(tabs.scripts).toHaveLength(0);
+    expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+  });
+
+  // risk: sign-in — case normalization and an explicit default port must preserve the canonical origin.
+  it('fills an uppercase saved host with an explicit default HTTPS port on its canonical tab', async() => {
+    fixture.reset({ website_url: 'HTTPS://LOGIN.EXAMPLE.TEST:443/sign-in' });
+    const tabs = new SyntheticTabViewManager('https://login.example.test/sign-in');
+    const fillBroker = new SyntheticWebsiteLoginFillBroker();
+
+    const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
+
+    expect(result.successBoolean).toBe(true);
+    expect(result.result).toEqual({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
+    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 });

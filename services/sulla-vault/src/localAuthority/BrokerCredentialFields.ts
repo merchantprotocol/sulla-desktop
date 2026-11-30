@@ -6,7 +6,7 @@
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerExecuteRequest } from '../contracts.js';
-import { CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
+import { BROKER_IDENTIFIER_PATTERN, CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
 
 /**
  * Reads credential values out of a decrypted vault item, derives routing metadata from
@@ -42,6 +42,7 @@ export class BrokerCredentialFields {
   static safeIntegrationMetadata(
     source: Record<string, unknown>,
     integrationId = '',
+    options: { agentAuthored?: boolean } = {},
   ): Record<string, string> {
     const secrets = Object.entries(source)
       .filter(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0)
@@ -50,10 +51,26 @@ export class BrokerCredentialFields {
     for (const [name, value] of Object.entries(source)) {
       if (!BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name)) continue;
       if ((name === 'website_url' || name === 'agents') && integrationId !== 'website') continue;
-      if (name === 'agents' && typeof value !== 'string') {
-        // Preserve malformed-present as a value the Desktop policy parser rejects;
-        // omitting it would be indistinguishable from a legacy absent allow-list.
-        output[name] = 'null';
+      if (options.agentAuthored && (name === 'website_url' || name === 'agents')) continue;
+      if (name === 'agents') {
+        if (typeof value !== 'string') {
+          // Preserve malformed-present as a value the Desktop policy parser rejects.
+          output[name] = 'null';
+          continue;
+        }
+        if (value.trim() === '') {
+          output[name] = '';
+          continue;
+        }
+        try {
+          const parsed: unknown = JSON.parse(value);
+          const validList = Array.isArray(parsed) && parsed.every(agentId =>
+            typeof agentId === 'string' && BROKER_IDENTIFIER_PATTERN.test(agentId) && !secrets.includes(agentId),
+          );
+          output[name] = validList ? JSON.stringify(parsed) : 'null';
+        } catch {
+          output[name] = 'null';
+        }
         continue;
       }
       if (typeof value !== 'string') continue;

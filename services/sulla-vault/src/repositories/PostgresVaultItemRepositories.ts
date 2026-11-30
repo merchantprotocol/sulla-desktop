@@ -88,7 +88,8 @@ export class PostgresVaultItemRepository {
   }
 
   listIntegrationMetadata<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
-    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,integration_ref
+    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,integration_ref,
+              EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created') AS created_by_agent
          FROM items
         WHERE owner_user_id=$1 AND collection_id IS NULL AND deleted_at IS NULL
           AND split_part(integration_ref,'/',1)=$2

@@ -9,6 +9,7 @@ import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc'
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
 import { getVaultKeyService } from '../../services/VaultKeyService';
+import { WebsiteLoginMetadata } from '../../services/WebsiteLoginMetadata';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
@@ -22,6 +23,11 @@ interface WebsiteLoginTarget {
   displayNameCandidate: string;
 }
 
+interface WebsiteLoginTargetLookup {
+  target: WebsiteLoginTarget | null;
+  reason?: 'missing_url' | 'origin_mismatch' | 'not_found';
+}
+
 /**
  * Vault Autofill Tool. It selects a website login from metadata, then calls
  * the same main-process handler registered for vault:autofill. The vault
@@ -33,14 +39,17 @@ export class VaultAutofillWorker extends BaseTool {
 
   private readonly serviceProvider: () => WebsiteLoginService;
   private readonly handlerFactory: AutofillHandlerFactory;
+  private readonly websiteLoginMetadata: WebsiteLoginMetadata;
 
   constructor(
     serviceProvider: () => WebsiteLoginService = getIntegrationService,
     handlerFactory?: AutofillHandlerFactory,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {
     super();
     this.serviceProvider = serviceProvider;
+    this.websiteLoginMetadata = websiteLoginMetadata;
     this.handlerFactory = handlerFactory ?? ((service, access) => new WebsiteLoginAutofillHandler(
       () => service,
       BrowserTabViewManager.getInstance(),
@@ -51,14 +60,14 @@ export class VaultAutofillWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const assetId = typeof input?.assetId === 'string' ? input.assetId.trim() : '';
-    if (!assetId) return this.response(false, 'Website login', this.originFrom(input?.origin) ?? 'unknown');
+    if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');
 
     try {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const target = await this.findTarget(service, input);
-      if (!target) return this.response(false, 'Website login', this.originFrom(input?.origin) ?? 'unknown');
+      const { target, reason } = await this.findTarget(service, input);
+      if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
@@ -70,50 +79,51 @@ export class VaultAutofillWorker extends BaseTool {
       });
 
       const accountName = result.accountNameSafe ? target.accountName : 'Website login';
-      return this.response(result.filled, accountName, target.origin, !result.allowed);
+      const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
+      return this.response(result.filled, accountName, target.origin, fillReason);
     } catch {
-      return this.response(false, 'Website login', this.originFrom(input?.origin) ?? 'unknown');
+      return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'unavailable');
     }
   }
 
-  private async findTarget(service: WebsiteLoginService, input: any): Promise<WebsiteLoginTarget | null> {
+  private async findTarget(service: WebsiteLoginService, input: any): Promise<WebsiteLoginTargetLookup> {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
     const requestedOrigin = typeof input?.origin === 'string' && input.origin.trim()
-      ? this.originFrom(input.origin)
+      ? this.websiteLoginMetadata.originFrom(input.origin)
       : undefined;
-    if (typeof input?.origin === 'string' && input.origin.trim() && !requestedOrigin) return null;
+    if (typeof input?.origin === 'string' && input.origin.trim() && !requestedOrigin) return { target: null, reason: 'origin_mismatch' };
 
     const accounts = await service.getAccounts('website', { strict: true });
+    let missingUrl = false;
+    let originMismatch = false;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
       const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true });
-      const origin = this.originFrom(urlValue?.value);
-      if (!origin || (requestedOrigin && origin !== requestedOrigin)) continue;
+      const origin = this.websiteLoginMetadata.originFrom(urlValue?.value);
+      if (!origin) {
+        missingUrl = true;
+        continue;
+      }
+      if (requestedOrigin && origin !== requestedOrigin) {
+        originMismatch = true;
+        continue;
+      }
 
       const candidate = typeof account.label === 'string' ? account.label.trim() : '';
       return {
-        accountId:            account.account_id,
-        accountName:          this.displayNameFrom(candidate),
-        origin,
-        displayNameCandidate: candidate,
+        target: {
+          accountId:            account.account_id,
+          accountName:          this.displayNameFrom(candidate),
+          origin,
+          displayNameCandidate: candidate,
+        },
       };
     }
 
-    return null;
-  }
-
-  /** Return only a canonical HTTP(S) origin; paths and URL userinfo never leave the main process. */
-  private originFrom(value: unknown): string | null {
-    if (typeof value !== 'string' || !value) return null;
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-    } catch {
-      return null;
-    }
+    return { target: null, reason: originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
   }
 
   private displayNameFrom(candidate: string): string {
@@ -121,13 +131,18 @@ export class VaultAutofillWorker extends BaseTool {
     return safe && !safe.includes('@') ? safe : 'Website login';
   }
 
-  private response(filled: boolean, accountName: string, origin: string, notAllowed = false): ToolResponse {
+  private response(
+    filled: boolean,
+    accountName: string,
+    origin: string,
+    reason?: string,
+  ): ToolResponse {
     const result = { filled, accountName, origin };
-    const prefix = notAllowed ? 'not allowed; ' : '';
+    const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }`,
-      result,
+      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }`,
+      result: reason ? { ...result, reason } : result,
     };
   }
 }

@@ -57,7 +57,7 @@ export class IntegrationAccountService {
     }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
-    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string }>([keys.userId, integrationId, accountFilter ?? null]);
+    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string; created_by_agent?: boolean }>([keys.userId, integrationId, accountFilter ?? null]);
     this.host.requireGeneration(generation);
     const active = await this.host.localStore.findActiveAccount<{ active_account_id: string | null }>(keys.userId, integrationId);
     this.host.requireGeneration(generation);
@@ -74,7 +74,10 @@ export class IntegrationAccountService {
       )) as VaultItemPlaintext;
       this.host.requireGeneration(generation);
       const sourceProperties = plaintext.integration?.properties ?? {};
-      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
+      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId, {
+        // A missing marker is unsafe too: production SQL always returns the audit-backed boolean.
+        agentAuthored: item.created_by_agent !== false,
+      });
       const accountId = item.integration_ref.slice(integrationId.length + 1);
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)

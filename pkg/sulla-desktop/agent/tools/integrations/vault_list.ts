@@ -5,6 +5,7 @@
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
+import { WebsiteLoginMetadata } from '../../services/WebsiteLoginMetadata';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
@@ -21,6 +22,7 @@ export class VaultListWorker extends BaseTool {
   constructor(
     private readonly serviceProvider: () => VaultListIntegrationService = getIntegrationService,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {
     super();
   }
@@ -41,8 +43,8 @@ export class VaultListWorker extends BaseTool {
           storedValues[fv.property] = fv.value;
         }
 
-        const agents = this.agentAllowListFrom(storedValues['agents']);
-        const origin = this.originFrom(storedValues['website_url']);
+        const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
+        const origin = this.websiteLoginMetadata.originFrom(storedValues['website_url']);
         if (!origin) continue;
 
         const llmAccess = this.credentialAccess.levelFor({
@@ -79,32 +81,6 @@ export class VaultListWorker extends BaseTool {
         successBoolean: false,
         responseString: 'Unable to list website credentials.',
       };
-    }
-  }
-
-  /** A missing allow-list keeps legacy accounts available; malformed lists fail closed. */
-  private agentAllowListFrom(value: string | undefined): readonly string[] | null | undefined {
-    if (value === undefined || value.trim() === '') return undefined;
-
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return Array.isArray(parsed) && parsed.every(agentId => typeof agentId === 'string')
-        ? parsed
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Expose only a web origin, never URL userinfo, path, query, or fragment. */
-  private originFrom(value: string | undefined): string | null {
-    if (!value) return null;
-
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-    } catch {
-      return null;
     }
   }
 

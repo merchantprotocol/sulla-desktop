@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import Logging from '@pkg/utils/logging';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
+import { WebsiteLoginMetadata } from '@pkg/agent/services/WebsiteLoginMetadata';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
@@ -28,6 +29,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'invalid_request' | 'unavailable';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -46,12 +48,13 @@ export class WebsiteLoginAutofillHandler {
     private readonly vaultIsUnlocked: () => boolean,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly brokerProvider: () => WebsiteLoginFillBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
     const accountId = typeof input?.accountId === 'string' ? input.accountId.trim() : '';
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
-    if (!accountId || !tabId) return this.finish(accountId, true, false);
+    if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
     try {
       const service = this.serviceProvider();
@@ -61,14 +64,14 @@ export class WebsiteLoginAutofillHandler {
       try {
         websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { strict: true });
       } catch {
-        return this.finish(accountId, false, false);
+        return this.finish(accountId, false, false, false, 'metadata_unavailable');
       }
-      const savedOrigin = this.originFrom(websiteUrl?.value);
-      if (!savedOrigin) return this.finish(accountId, false, false);
+      const savedOrigin = this.websiteLoginMetadata.originFrom(websiteUrl?.value);
+      if (!savedOrigin) return this.finish(accountId, false, false, false, 'missing_url');
 
       if (input.origin !== undefined) {
-        const requestedOrigin = this.originFrom(input.origin);
-        if (!requestedOrigin || requestedOrigin !== savedOrigin) return this.finish(accountId, false, false);
+        const requestedOrigin = this.websiteLoginMetadata.originFrom(input.origin);
+        if (!requestedOrigin || requestedOrigin !== savedOrigin) return this.finish(accountId, false, false, false, 'origin_mismatch');
       }
 
       let accessValue: IntegrationValue | null;
@@ -78,23 +81,23 @@ export class WebsiteLoginAutofillHandler {
         agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
       } catch {
         // A metadata read failure must not be confused with a legacy absent allow-list.
-        return this.finish(accountId, false, false);
+        return this.finish(accountId, false, false, false, 'metadata_unavailable');
       }
-      const agents = this.agentAllowListFrom(agentsValue?.value);
+      const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
       const level = this.credentialAccess.levelFor({
         storedLevel: agents === null ? 'none' : accessValue?.value,
         agentId:     input.agentId?.trim() || 'sulla',
         agents:      agents === null ? undefined : agents,
       });
-      if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false);
-      if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false);
+      if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false, false, 'policy_denied');
+      if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false, false, 'vault_locked');
 
       // The supplied assetId must identify an existing tab exactly. No active-tab or fuzzy fallback.
       const webContents = this.tabViewManager.getWebContents(tabId);
-      if (!webContents) return this.finish(accountId, true, false);
+      if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
 
-      const targetOrigin = this.originFrom(webContents.getURL());
-      if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, false, false);
+      const targetOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
+      if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, false, false, false, 'origin_mismatch');
 
       // The renderer creates the private half and only returns its public JWK.
       // The vault encrypts the credential for that key; the main process relays
@@ -103,18 +106,22 @@ export class WebsiteLoginAutofillHandler {
       let keyConsumed = false;
       try {
         const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedOrigin));
-        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false);
+        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
+
+        const agentId = Object.hasOwn(input, 'agentId') ? input.agentId?.trim() || 'sulla' : undefined;
 
         const action = await this.brokerProvider().prepareWebsiteLoginFill(
           accountId,
           publicKey,
           input.displayNameCandidate,
+          undefined,
+          agentId,
         );
-        if (!this.isPreparedAction(action)) return this.finish(accountId, true, false);
+        if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
-        if (this.originFrom(webContents.getURL()) !== savedOrigin) return this.finish(accountId, false, false);
+        if (this.websiteLoginMetadata.originFrom(webContents.getURL()) !== savedOrigin) return this.finish(accountId, false, false, false, 'origin_mismatch');
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
@@ -122,45 +129,31 @@ export class WebsiteLoginAutofillHandler {
         );
         keyConsumed = true;
 
-        return this.finish(accountId, true, executionResult === true, action.accountNameSafe);
+        const filled = executionResult === true;
+        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
       } finally {
         if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
       }
     } catch {
       // Neither exception messages nor the raw page result are safe to log or return.
-      return this.finish(accountId, true, false);
+      return this.finish(accountId, true, false, false, 'unavailable');
     }
   }
 
-  private finish(accountId: string, allowed: boolean, filled: boolean, accountNameSafe = false): WebsiteLoginAutofillResult {
+  private finish(
+    accountId: string,
+    allowed: boolean,
+    filled: boolean,
+    accountNameSafe = false,
+    reason?: WebsiteLoginAutofillResult['reason'],
+  ): WebsiteLoginAutofillResult {
     if (accountId) {
       // Legacy account IDs can encode usernames; keep the audit reference opaque.
       const accountRef = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
       console.log(`[Vault] Autofill ${ filled ? 'succeeded' : 'failed' } for account ${ accountRef }`);
     }
 
-    return { allowed, filled, accountNameSafe };
-  }
-
-  /** Parse only; AgentCredentialAccess remains the single allow-list policy gate. */
-  private agentAllowListFrom(value: string | undefined): readonly string[] | null | undefined {
-    if (value === undefined || value.trim() === '') return undefined;
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return Array.isArray(parsed) && parsed.every(agentId => typeof agentId === 'string') ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private originFrom(value: string | undefined): string | null {
-    if (!value) return null;
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-    } catch {
-      return null;
-    }
+    return { allowed, filled, accountNameSafe, ...(reason ? { reason } : {}) };
   }
 
   private isPublicKey(value: unknown): boolean {

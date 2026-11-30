@@ -6,6 +6,7 @@
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerWebsiteLoginFillAction } from '../contracts.js';
+import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
@@ -17,6 +18,7 @@ export interface WebsiteLoginFillPreparationInput {
   accountId: string;
   publicKey: unknown;
   displayNameCandidate?: string;
+  agentId?: string;
 }
 
 /** Opens a website login only long enough to encrypt it for the target renderer. */
@@ -24,6 +26,7 @@ export class WebsiteLoginFillService {
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
+    private readonly agentPolicyGate: AgentPolicyGate = new AgentPolicyGate(),
   ) {}
 
   async prepare(
@@ -68,6 +71,19 @@ export class WebsiteLoginFillService {
           throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
         }
 
+        if (input.agentId !== undefined) {
+          const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
+          const policy = row.agent_policy ?? item.agentPolicy;
+          const decision = agentId
+            ? this.agentPolicyGate.allows(policy, {
+              agentId,
+              level: 'autofill',
+              host: this.websiteHostFrom(item.integration.properties?.website_url),
+            })
+            : { allowed: false };
+          if (!decision.allowed) throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+        }
+
         username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
         password = BrokerCredentialFields.credentialField(item, 'password') ?? '';
         if (!username || !password || Buffer.byteLength(username) + Buffer.byteLength(password) > MAX_CREDENTIAL_BYTES) {
@@ -97,6 +113,16 @@ export class WebsiteLoginFillService {
     const name = typeof candidate === 'string' ? candidate.trim() : '';
     if (!name || name.toLowerCase() === accountId.toLowerCase()) return false;
     return !username.trim() || !name.toLowerCase().includes(username.trim().toLowerCase());
+  }
+
+  private websiteHostFrom(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.hostname.toLowerCase() : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private clearItemCredentials(item: VaultItemPlaintext | undefined): void {
