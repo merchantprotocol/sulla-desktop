@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { EventEmitter } from 'node:events';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const electron = vi.hoisted(() => ({
+  screen: {
+    getCursorScreenPoint: vi.fn(),
+    getDisplayNearestPoint: vi.fn(),
+  },
+}));
+const popups: FakeWindow[] = [];
+let nextId = 1;
+
+class FakeContents extends EventEmitter {
+  send = vi.fn();
+  getZoomFactor = () => this.owner.zoom;
+  isDestroyed = () => this.owner.destroyed;
+
+  constructor(readonly owner: FakeWindow) {
+    super();
+  }
+}
+
+class FakeWindow extends EventEmitter {
+  readonly id = nextId++;
+  readonly webContents = new FakeContents(this);
+  visible = false;
+  focused = true;
+  destroyed = false;
+  zoom = 2;
+  bounds = { x: 100, y: 200 };
+  shownBounds?: { x: number; y: number; width: number; height: number };
+  setBounds = vi.fn((bounds: { x: number; y: number; width: number; height: number }) => { this.shownBounds = bounds });
+  setIgnoreMouseEvents = vi.fn();
+  loadFile = vi.fn(async() => {});
+  isVisible = () => this.visible;
+  isDestroyed = () => this.destroyed;
+  isFocused = () => this.focused;
+  getContentBounds = () => this.bounds;
+  showInactive = () => {
+    this.visible = true;
+    this.emit('show');
+  };
+  hide = () => {
+    this.visible = false;
+    this.emit('hide');
+  };
+
+  constructor(popup = false) {
+    super();
+    if (popup) popups.push(this);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.visible = false;
+    this.emit('closed');
+  }
+}
+
+vi.mock('electron', () => ({
+  BrowserWindow: class extends FakeWindow { constructor() { super(true) } },
+  app: { getAppPath: () => '/app', isPackaged: false },
+  screen: electron.screen,
+}));
+
+function request(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'hover',
+    anchor: { x: 10, y: 55, aboveY: 14 },
+    tabRect: { x: 10, y: 20, width: 40, height: 30 },
+    palette: {},
+    title: 'Tab',
+    status: 'Idle',
+    detail: '',
+    ...overrides,
+  };
+}
+
+function opener(): FakeWindow {
+  const owner = new FakeWindow();
+
+  owner.showInactive();
+  return owner;
+}
+
+describe('TabHoverWindow', () => {
+  let TabHoverWindow: typeof import('./tabHoverWindow').TabHoverWindow;
+
+  beforeEach(async() => {
+    vi.useFakeTimers();
+    nextId = 1;
+    electron.screen.getCursorScreenPoint.mockReset().mockReturnValue({ x: 180, y: 270 });
+    electron.screen.getDisplayNearestPoint.mockReset().mockReturnValue({ workArea: { x: 0, y: 0, width: 800, height: 600 } });
+    ({ TabHoverWindow } = await import('./tabHoverWindow'));
+  });
+
+  afterEach(() => {
+    for (const popup of popups.splice(0)) if (!popup.destroyed) popup.destroy();
+    vi.useRealTimers();
+  });
+
+  it('polls the converted tab rect and hides after the cursor leaves it', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    expect(vi.getTimerCount()).toBe(0);
+    await hover.show(owner as never, request() as never);
+    const popup = popups[0];
+
+    expect(popup.visible).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 203, y: 270 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('hides when the owner loses focus even without a renderer hide event', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    const popup = popups[0];
+    owner.focused = false;
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('fails closed when the tab rect is missing or invalid', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request({ tabRect: undefined }) as never);
+    await hover.show(owner as never, request({ tabRect: { x: 0, y: 0, width: Infinity, height: 20 } }) as never);
+    expect(popups).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops polling when the active request is explicitly hidden', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    expect(vi.getTimerCount()).toBe(1);
+    hover.hide(owner as never, 'hover');
+    expect(popups[0].visible).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops polling when the popup closes', async() => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    expect(vi.getTimerCount()).toBe(1);
+    popups[0].destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

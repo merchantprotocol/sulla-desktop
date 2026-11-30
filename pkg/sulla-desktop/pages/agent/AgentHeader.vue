@@ -665,6 +665,7 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     const position = popupAnchor.locate(anchor, getScrollEl() ?? undefined);
 
     if (!current || !position) return undefined;
+    const bounds = anchor.getBoundingClientRect();
     const state = groupDotState(current) ?? 'idle';
     const status = state === 'idle' && current.loading ? 'Loading' : ACTIVITY_LABEL[state];
     const detail = current.statusLine === status ? '' : current.statusLine;
@@ -672,6 +673,7 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     return {
       ...position,
       id:     crypto.randomUUID(),
+      tabRect: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
       title:  current.label,
       status: current.preview ? `Preview · ${ status }` : status,
       detail,
