@@ -11,6 +11,9 @@ import ToolTask from '@pkg/pages/chat/components/tool/ToolTask.vue';
 import { ChatDecisions } from '@pkg/pages/chat/composables/useChatDecisions';
 import type { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { ChatDecisionScope, type ChatDecisionScopeInput } from '@pkg/pages/chat/decisions/ChatDecisionScope';
+import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
+import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import type { ToolApprovalMessage, ToolQuestionMessage } from '@pkg/pages/chat/models/Message';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
@@ -74,7 +77,10 @@ beforeEach(() => {
 });
 afterEach(() => { for (const wrapper of mounted) wrapper.unmount(); mounted.clear(); ipc.listeners.clear(); });
 
-function fixture(main = true, includeLegacy = false) {
+/** A chat tab as ChatPage builds it; `tab` holds the ChatPage props the decision scope reads. */
+function fixture(tab: ChatDecisionScopeInput = {}, includeLegacy = false) {
+  const scope = new ChatDecisionScope();
+  const main = scope.answersInline(tab);
   const thread = ref<string | undefined>(owner);
   const messages: (ToolQuestionMessage | ToolApprovalMessage)[] = [
     ...[question, task].map(record => ({
@@ -90,7 +96,7 @@ function fixture(main = true, includeLegacy = false) {
   });
   const wrapper = mount(defineComponent({
     setup() {
-      ChatDecisions.provide(thread, main ? ref(messages.flatMap(message => message.kind === 'tool_question' ? [message.questionId!] : [message.approvalId!])) : undefined);
+      ChatDecisions.provide(thread, ref(scope.transcriptDecisionIds(messages, main)), ref(main));
       provide(ChatControllerKey, controller as unknown as ChatController);
       provide('chat:main-decision-transcript', ref(main));
       provide('chat:activity-context', { backendThreadId: thread });
@@ -98,10 +104,10 @@ function fixture(main = true, includeLegacy = false) {
     },
   }));
   mounted.add(wrapper);
-  return { controller, wrapper, transcript: wrapper.getComponent(TranscriptHarness) };
+  return { controller, wrapper, messages, transcript: wrapper.getComponent(TranscriptHarness) };
 }
 
-describe('For You from the original transcript', () => {
+describe('requests answered from their chat cards', () => {
   it.each(['Done', 'Preview is good'])('saves task %s and restores the original result after reload', async(reply) => {
     // risk: losing a recorded task acknowledgement or bypassing the durable route
     const { wrapper, transcript, controller } = fixture();
@@ -142,17 +148,19 @@ describe('For You from the original transcript', () => {
     expect(submissions()).toEqual([['decisions:resolve', { id: approval.id, conversationId: owner, action }]]);
     release();
     await flushPromises();
-    expect(card.props('msg')).toMatchObject({ decision: action, command: 'preview --publish' });
+    // The card shows the saved Decide row, not the transcript's copy.
+    expect(card.props('msg')).toMatchObject({ decision: action, command: approval.title });
     expect(controller.approveTool).not.toHaveBeenCalled();
     expect(controller.denyTool).not.toHaveBeenCalled();
     wrapper.unmount();
     mounted.delete(wrapper);
     historyOnly.add(approval.id);
     const reloaded = fixture();
-    expect(reloaded.transcript.getComponent(ToolApproval).findAll('button').every(button => button.attributes('disabled') !== undefined)).toBe(true);
+    // While the saved outcome loads, nothing on the restored card can approve it a second time.
+    expect(reloaded.transcript.findAll('button.approve, button.deny').filter(button => button.attributes('disabled') === undefined)).toHaveLength(0);
     await flushPromises();
     expect(reloaded.transcript.getComponent(ToolApproval).props('msg').decision).toBe(action);
-    expect(reloaded.transcript.getComponent(ToolApproval).findAll('button')).toHaveLength(0);
+    expect(reloaded.transcript.getComponent(ToolApproval).findAll('button.approve, button.deny')).toHaveLength(0);
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:transcript', owner, [approval.id]);
     expect(submissions()).toHaveLength(1);
   });
@@ -236,19 +244,47 @@ describe('For You from the original transcript', () => {
     expect(submissions()).toHaveLength(0);
   });
 
-  it('keeps unresolved legacy and explicitly non-main flows on their existing routes', async() => {
-    // risk: routing unrelated or linked-agent replies to the wrong conversation
-    const primary = fixture(true, true);
+  it.each([
+    ['a visible agent tab', { agentTabThreadId: 'tab-thread' }],
+    ['a chat opened with a chosen agent', { initialAgentId: 'delivery-lead' }],
+  ] as const)('answers questions and tasks inline in %s, through the request\'s own conversation', async(_name, tab) => {
+    // risk: data accuracy — a request placed in an agent tab must be answerable there and settle its own Decide row, not the tab agent's chat.
+    const { transcript, controller } = fixture(tab);
+    await flushPromises();
+    const choice = transcript.getComponent(ToolQuestion);
+    await choice.get('[role=radio]').trigger('click');
+    await choice.get('.qc-submit').trigger('click');
+    await transcript.getComponent(ToolTask).get('.tk-pri').trigger('click');
+    await flushPromises();
+    expect(submissions()).toEqual([
+      ['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }] }],
+      ['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: ['Done'] }] }],
+    ]);
+    expect(controller.answerQuestion).not.toHaveBeenCalled();
+    expect(controller.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps a legacy card without a saved request, and a support session\'s questions, on their existing routes', async() => {
+    // risk: routing a reply to the wrong conversation — only a saved request may settle through Decide.
+    const primary = fixture({}, true);
     await flushPromises();
     const legacy = primary.transcript.findAllComponents(ToolQuestion).at(-1)!;
     await legacy.get('[role=radio]').trigger('click');
     await legacy.get('.qc-submit').trigger('click');
     expect(primary.controller.answerQuestion).toHaveBeenCalledWith('legacy', [{ question: 'Where?', selected: ['Staging'] }]);
-    const linked = fixture(false);
+    const support = fixture({ supportSessionId: 'support-1' });
     await flushPromises();
-    expect(linked.transcript.findComponent(ToolQuestion).exists()).toBe(false);
-    expect(linked.transcript.findComponent(ToolTask).exists()).toBe(false);
-    expect(linked.transcript.findComponent(ToolApproval).exists()).toBe(false);
+    expect(support.transcript.findComponent(ToolQuestion).exists()).toBe(false);
+    expect(support.transcript.findComponent(ToolTask).exists()).toBe(false);
     expect(submissions()).toHaveLength(0);
+  });
+
+  it.each([['Brief', 'fatal'], ['Standard', 'info'], ['Detailed', 'debug']] as const)('keeps every open request card in %s', async(_view, level: ReportingLevel) => {
+    // risk: data accuracy — a request waiting on the human must not be filtered out of any reporting view.
+    records = records.map(record => ({ ...record, status: 'pending', expiresAt: Date.now() + 60_000 }));
+    const { messages } = fixture();
+    await flushPromises();
+    const entries = new TranscriptReporting().standardEntries(messages, level, undefined, records);
+    expect(entries.flatMap(entry => entry.kind === 'card' ? [entry.message.id] : [])).toEqual(messages.map(message => message.id));
   });
 });
