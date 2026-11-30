@@ -136,16 +136,17 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
   transition-delay: 0s, 0s;
 }
 
-/* Older reply controls live in the turn's net-zero bottom inset. Keeping the
-   row absolutely positioned lets hover and keyboard focus reveal it without
-   changing the transcript's measured height. */
+/* Keep the row (including wrapped lines) in flow even while hidden.
+   Opacity keeps the older controls keyboard-focusable without shifting turns. */
 .tact-sulla {
   flex-wrap: wrap; justify-content: flex-start; margin: 6px 0 0 -8px;
   visibility: inherit; transition-property: opacity;
 }
 .tact-sulla:not(.tact-latest) {
-  position: absolute; inset-inline-start: -8px; bottom: 0; z-index: 2;
-  max-width: 100%; min-height: 30px; height: 30px; margin: 0; overflow: visible;
+  --tact-ink: var(--text-primary);
+  align-self: flex-start; max-width: 100%;
+  /* Give the controls and attribution one readable surface over the dark canvas. */
+  background: var(--bg-surface); border-radius: 7px;
 }
 .tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
 :global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }
@@ -165,6 +166,10 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
 .tact-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tact-btn.tact-done { color: var(--status-success); }
 .tact-btn.tact-on { color: var(--primary-color-text-override, var(--accent)); }
+/* Keep feedback colors as accents, not low-contrast foregrounds. */
+.tact-sulla:not(.tact-latest) .tact-btn:is(.tact-done, .tact-on) { color: var(--tact-ink); }
+.tact-sulla:not(.tact-latest) .tact-btn.tact-done { box-shadow: inset 0 -2px var(--status-success); }
+.tact-sulla:not(.tact-latest) .tact-btn.tact-on { box-shadow: inset 0 -2px var(--accent); }
 /* The newest reply's row is always there, so it stays quiet until hovered. */
 .chat-turn:not(:hover) > .tact-latest:not(:focus-within) .tact-btn:not(.tact-done):not(.tact-on) { color: var(--tact-ink-quiet); }
 @media (prefers-reduced-motion: reduce) { .tact, .tact-btn { transition: none; } }

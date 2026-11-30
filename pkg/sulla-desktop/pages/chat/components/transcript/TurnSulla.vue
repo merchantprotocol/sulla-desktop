@@ -190,8 +190,7 @@ function onNewChat(): void {
 
 <style scoped>
 /* Keep the contextual reply inside the transcript, including beside a narrow dock. */
-/* Older reply actions overlay this 30px inset; the negative margin keeps following turns in place. */
-.chat-turn.sulla { position: relative; padding-bottom: 30px; margin-bottom: -30px; }
+.chat-turn.sulla { position: relative; }
 .chat-turn.sulla .chat-body { padding-inline-end: 36px; }
 .block-reply {
   position: absolute; right: 0; z-index: 3;
@@ -206,11 +205,8 @@ function onNewChat(): void {
 .block-reply svg { width: 13px; height: 13px; fill: currentColor; }
 .reply-metadata {
   display: flex; flex-wrap: wrap; gap: 2px 8px; min-width: 0;
-  margin-inline-start: 8px; color: var(--text-muted);
+  margin-inline-start: 8px; color: var(--tact-ink);
   overflow-wrap: anywhere;
 }
 .reply-metadata > :not(:first-child)::before { content: '· '; }
-.reply-metadata-standard { opacity: 0; visibility: hidden; transition: opacity .15s ease; }
-.chat-turn.sulla:hover .reply-metadata-standard,
-.chat-turn.sulla:focus-within .reply-metadata-standard { opacity: 1; visibility: visible; }
 </style>
