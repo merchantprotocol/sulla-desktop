@@ -55,14 +55,19 @@ jobs:
   # The mac app embeds the native runtime (macOS VM). It is rebuilt from this
   # commit on every release.
   runtime:
+    # DIAG: skipped; runtime bundle comes from run 46330361950.
+    if: false
     needs: freeze-gate
     uses: ./.github/workflows/sulla-runtime.yml
     with:
       skip_publish: true
 
   package:
-    needs: [freeze-gate, runtime]
+    needs: [freeze-gate]
     if: ${{ !cancelled() && needs.freeze-gate.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
       # One leg's intermittent electron-extract failure must not cancel
       # the other — each architecture stands on its own.
@@ -86,6 +91,7 @@ jobs:
     # electron-builder bakes it into the app. Tag pushes get a clean
     # semver; non-tag builds get `<last-tag>-dev.<short-sha>`.
     - name: Stamp version
+      id: stamp
       run: |
         if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
           VERSION="${GITHUB_REF_NAME#v}"
@@ -105,16 +111,20 @@ jobs:
     # reject it). Caps a silent "Building fresh packages…" hang so we
     # fail fast instead of burning the full 30-minute job default.
     - uses: ./.github/actions/yarn-install
+      id: yarninstall
       timeout-minutes: 20
     - name: Test bundled-image safety detector
       if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_channel != 'artifacts-only' }}
       run: yarn vitest run scripts/lib/bundled-image-safety.spec.ts
-    - run: yarn build
+    - name: yarn build
+      id: build
+      run: '"${RUNNER_TEMP}/run-annotated.sh" "yarn build" yarn build'
     # electron-builder silently skips macOS signing if the certificate is
     # missing. Fail before packaging so no unsigned ZIP can be uploaded or
     # attached to a release. These credentials are required for both tag and
     # manual package builds.
     - name: Require macOS signing and notarization credentials
+      id: require_creds
       if: matrix.platform == 'mac'
       env:
         CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -136,18 +146,25 @@ jobs:
           exit 1
         fi
     - name: Download the Sulla runtime bundle
+      id: runtime_download
       if: matrix.platform == 'mac'
       uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
       with:
+        run-id: 46330361950
+        github-token: ${{ github.token }}
         name: sulla-runtime-bundle-${{ matrix.arch == 'aarch64' && 'arm64' || 'x86_64' }}
         path: ${{ runner.temp }}/sulla-runtime
     # Service container images and whisper go inside the app so it downloads
     # nothing after install (yarn package checks they are there). The BlackHole
     # installer is only embedded with SULLA_BUNDLE_BLACKHOLE=1 (license pending).
     - name: Embed bundled assets
+      id: embed
       if: matrix.platform == 'mac'
-      run: node scripts/ts-wrapper.js scripts/fetch-bundled-assets.ts ${{ matrix.arch == 'aarch64' && 'arm64' || 'x86_64' }}
-    - run: yarn package
+      run: |
+        "${RUNNER_TEMP}/run-annotated.sh" "Embed bundled assets" node scripts/ts-wrapper.js scripts/fetch-bundled-assets.ts ${{ matrix.arch == 'aarch64' && 'arm64' || 'x86_64' }}
+    - name: yarn package
+      id: package
+      run: '"${RUNNER_TEMP}/run-annotated.sh" "yarn package" yarn package'
       env:
         SULLA_RUNTIME_ARTIFACTS_DIR: ${{ matrix.platform == 'mac' && format('{0}/sulla-runtime', runner.temp) || '' }}
         CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -156,11 +173,13 @@ jobs:
         APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     - name: Verify macOS signature and notarization
+      id: verify
       if: matrix.platform == 'mac'
       env:
         APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       run: |
         set -euo pipefail
+        trap 'echo "::error title=verify failed::line $LINENO: $BASH_COMMAND"' ERR
         shopt -s nullglob
         archives=(dist/Sulla-Desktop-*-mac.zip)
         if (( ${#archives[@]} == 0 )); then
@@ -177,8 +196,14 @@ jobs:
           fi
           codesign --verify --deep --strict --verbose=2 "$app"
           details="$(codesign --display --verbose=4 "$app" 2>&1)"
-          grep -Fq 'Identifier=io.sulla.desktop' <<<"$details"
-          grep -Fq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details"
+          if ! grep -Fq 'Identifier=io.sulla.desktop' <<<"$details"; then
+            echo "::error title=verify failed::codesign details missing the expected Identifier match"
+            exit 1
+          fi
+          if ! grep -Fq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details"; then
+            echo "::error title=verify failed::codesign details missing the expected TeamIdentifier match"
+            exit 1
+          fi
           # stapler and spctl look the ticket up on Apple's CloudKit; a dropped
           # connection there (error 68) is not a signing failure, so retry it.
           for attempt in 1 2 3 4 5; do
@@ -200,6 +225,7 @@ jobs:
     # The .blockmap next to each zip lets electron-updater download only the
     # changed blocks of the next update.
     - name: Upload mac zip
+      id: upload
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
       if: matrix.platform == 'mac'
       with:
@@ -208,6 +234,10 @@ jobs:
           dist/Sulla-Desktop*.zip
           dist/Sulla-Desktop*.zip.blockmap
         if-no-files-found: error
+    - name: DIAG step outcomes
+      if: always()
+      run: |
+        echo "::notice title=DIAG outcomes ${{ matrix.arch }}::stamp=${{ steps.stamp.outcome }} yarninstall=${{ steps.yarninstall.outcome }} build=${{ steps.build.outcome }} require_creds=${{ steps.require_creds.outcome }} runtime_download=${{ steps.runtime_download.outcome }} embed=${{ steps.embed.outcome }} package=${{ steps.package.outcome }} verify=${{ steps.verify.outcome }} upload=${{ steps.upload.outcome }}"
 
   # The zips (~2.9 GB each) are over GitHub's 2 GiB release-asset limit, so they
   # go to the releases R2 bucket through the uploader Worker
