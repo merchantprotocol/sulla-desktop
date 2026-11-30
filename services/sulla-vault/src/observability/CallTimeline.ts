@@ -16,7 +16,7 @@ export const CALL_TIMING_STAGES = [
   'decryptMs',
   'policyMs',
   'dnsMs',
-  'upstreamAgentSocketWaitMs',
+  'upstreamSocketAssignmentMs',
   'connectTlsMs',
   'upstreamHeadersMs',
   'firstByteMs',
@@ -63,7 +63,7 @@ export class CallTimeline {
     decryptMs: null,
     policyMs: null,
     dnsMs: null,
-    upstreamAgentSocketWaitMs: null,
+    upstreamSocketAssignmentMs: null,
     connectTlsMs: null,
     upstreamHeadersMs: null,
     firstByteMs: null,
@@ -71,6 +71,10 @@ export class CallTimeline {
   };
   private requestBytes = 0;
   private responseBytes = 0;
+  private readonly upstreamSocketAssignmentOutcomes: Array<{
+    attempt: number;
+    outcome: 'assigned' | 'failed_before_assignment';
+  }> = [];
   private responseStatus: number | null = null;
   private sentStatus: number | null = null;
   private endReason: CallEndReason | null = null;
@@ -132,6 +136,12 @@ export class CallTimeline {
     if (Number.isFinite(bytes)) this.responseBytes += Math.max(0, Math.floor(bytes));
   }
 
+  recordUpstreamSocketAssignment(elapsedMs: number, outcome: 'assigned' | 'failed_before_assignment', attempt: number): void {
+    if (this.finished) return;
+    this.recordDuration('upstreamSocketAssignmentMs', elapsedMs);
+    this.upstreamSocketAssignmentOutcomes.push({ attempt, outcome });
+  }
+
   setStatus(status: number): void {
     if (Number.isInteger(status) && status >= 100 && status <= 599) this.responseStatus = status;
   }
@@ -184,10 +194,11 @@ export class CallTimeline {
       callId: this.callId,
       ...this.stages,
       totalMs,
+      upstreamSocketAssignmentOutcomes: this.upstreamSocketAssignmentOutcomes,
       preDispatchQueueMs: null,
       eventLoopLagProxy: 'VaultVitals.windowed_p50_p99_max',
       bytesIn: this.requestBytes,
-      bytesOut: this.responseBytes,
+      appResponseWriteBytes: this.responseBytes,
       status: this.responseStatus,
       sentStatus: this.sentStatus,
       endReason: this.endReason,

@@ -75,12 +75,17 @@ class SyntheticClientRequest extends EventEmitter {
 class SyntheticRequestFactory implements UpstreamHttpRequestFactory {
   readonly clientRequest = new SyntheticClientRequest();
 
-  constructor(private readonly response: IncomingMessage, private readonly socketWaitMs: number) {}
+  constructor(
+    private readonly response: IncomingMessage,
+    private readonly socketWaitMs: number,
+    private readonly chunks: readonly Buffer[] = [],
+  ) {}
 
   request(_options: HttpsRequestOptions, callback: (response: IncomingMessage) => void): ClientRequest {
     setTimeout(() => {
       this.clientRequest.emit('socket', new EventEmitter());
       callback(this.response);
+      for (const chunk of this.chunks) this.response.emit('data', chunk);
       this.response.emit('end');
     }, this.socketWaitMs);
     return this.clientRequest as unknown as ClientRequest;
@@ -205,8 +210,8 @@ describe('vault call observability', () => {
     expect(payload.totalMs).toBe(35);
   });
 
-  it('reports per-call HTTP agent socket wait separately from upstream header wait', async() => {
-    // risk: latency diagnosis — requests queued for an Agent socket must not be mislabeled as provider response time.
+  it('reports the request-to-socket-assignment interval separately from upstream header wait', async() => {
+    // risk: latency diagnosis — do not imply socket assignment is exclusively Agent queue time.
     const response = Object.assign(new EventEmitter() as IncomingMessage, { statusCode: 200, headers: {} });
     const factory = new SyntheticRequestFactory(response, 15);
     const host = {
@@ -233,9 +238,87 @@ describe('vault call observability', () => {
     await completed;
     timeline.finish(200);
 
-    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as Record<string, number>;
-    expect(payload.upstreamAgentSocketWaitMs).toBeGreaterThanOrEqual(10);
-    expect(payload.upstreamHeadersMs).toBeLessThan(payload.upstreamAgentSocketWaitMs);
+    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as Record<string, unknown>;
+    expect(payload.upstreamSocketAssignmentMs).toBeGreaterThanOrEqual(10);
+    expect(payload.upstreamSocketAssignmentOutcomes).toEqual([{ attempt: 1, outcome: 'assigned' }]);
+    expect(payload.upstreamHeadersMs).toBeLessThan(payload.upstreamSocketAssignmentMs);
+  });
+
+  it('keeps socket-assignment outcomes distinct across retried requests', () => {
+    // risk: latency diagnosis — a successful retry must not be represented by the first attempt's failed outcome.
+    const lines: string[] = [];
+    const timeline = new CallTimeline('synthetic-retry', false, undefined, new VaultCallMetrics(), line => lines.push(line));
+    timeline.recordUpstreamSocketAssignment(12, 'failed_before_assignment', 1);
+    timeline.recordUpstreamSocketAssignment(4, 'assigned', 2);
+    timeline.finish(200);
+
+    const payload = JSON.parse(lines[0].slice('[VaultCallTiming] '.length)) as Record<string, unknown>;
+    expect(payload.upstreamSocketAssignmentMs).toBe(16);
+    expect(payload.upstreamSocketAssignmentOutcomes).toEqual([
+      { attempt: 1, outcome: 'failed_before_assignment' },
+      { attempt: 2, outcome: 'assigned' },
+    ]);
+  });
+
+  it.each([200, 401])('scrubs decoded credential values from buffered JSON responses with status %s', async(status) => {
+    // risk: credential custody — JSON Unicode escapes must be normalized before a successful or failed body is returned.
+    const marker = 'SYNTHETIC_BUFFERED_JSON_CREDENTIAL_82e1';
+    const escaped = [...marker].map(character => `\\u${ character.charCodeAt(0).toString(16).padStart(4, '0') }`).join('');
+    const body = Buffer.from(`{"nested":{"credential":"${ escaped }"}}`);
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: status,
+      headers: { 'content-type': 'application/json', 'content-length': String(body.byteLength) },
+      pause: () => undefined,
+      resume: () => undefined,
+      destroy: () => undefined,
+    }) as unknown as IncomingMessage;
+    const host = {
+      generation: 1,
+      inFlight: new Set<ClientRequest>(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const target = Object.assign(new URL('https://synthetic.example/v1'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const factory = new SyntheticRequestFactory(response, 0, [body.subarray(0, 29), body.subarray(29)]);
+    const result = await new UpstreamHttpClient(host, undefined, undefined, factory).send(
+      target, 'GET', {}, undefined, 'json', [marker], 1,
+    );
+
+    expect(result.status).toBe(status);
+    expect(result.body).toEqual({ nested: { credential: '[REDACTED]' } });
+    expect(JSON.stringify(result.body)).not.toContain(marker);
+    expect(result.headers['content-length']).toBe(String(Buffer.byteLength(JSON.stringify(result.body))));
+  });
+
+  it('fails closed on a nested URL-escaped credential in buffered JSON', async() => {
+    // risk: credential custody — decoded JSON values with unsupported nested escape layers must not be returned raw.
+    const marker = 'SYNTHETIC_NESTED_URL_CREDENTIAL_82e1/+==';
+    const nestedEncoding = encodeURIComponent(encodeURIComponent(encodeURIComponent(marker)));
+    const body = Buffer.from(JSON.stringify({ token: nestedEncoding }));
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headers: { 'content-type': 'application/json', 'content-length': String(body.byteLength) },
+      pause: () => undefined,
+      resume: () => undefined,
+      destroy: () => undefined,
+    }) as unknown as IncomingMessage;
+    const host = {
+      generation: 1,
+      inFlight: new Set<ClientRequest>(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const target = Object.assign(new URL('https://synthetic.example/v1'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const factory = new SyntheticRequestFactory(response, 0, [body]);
+    const request = new UpstreamHttpClient(host, undefined, undefined, factory).send(
+      target, 'GET', {}, undefined, 'json', [marker], 1,
+    );
+
+    await expect(request).rejects.toMatchObject({ code: 'invalid_upstream_response', status: 502 });
   });
 
   it('passes a gzip stream and its structural headers through byte-for-byte', async() => {
@@ -316,7 +399,10 @@ describe('vault call observability', () => {
   ])('does not forward a reflected credential in a $label', async({ status, contentType }) => {
     // risk: credential custody — successful and error payloads can reflect injected upstream credentials across chunk boundaries.
     const marker = 'SYNTHETIC_STREAM_CREDENTIAL_MARKER_82e1';
-    const reflected = Buffer.from(`safe prefix Bearer ${ marker } safe suffix`);
+    const responseText = contentType.includes('json')
+      ? `{"message":"safe prefix Bearer ${ marker } safe suffix"}`
+      : `safe prefix Bearer ${ marker } safe suffix`;
+    const reflected = Buffer.from(responseText);
     const harness = new SyntheticStreamHarness(status, { 'content-type': contentType }, [
       reflected.subarray(0, 18), reflected.subarray(18, 33), reflected.subarray(33),
     ]);
@@ -326,7 +412,10 @@ describe('vault call observability', () => {
     expect(result.upstreamRequestHeaders?.['accept-encoding']).toBe('identity');
     expect(result.output.toString('utf8')).not.toContain(marker);
     expect(result.output.toString('utf8')).not.toContain(`Bearer ${ marker }`);
-    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+    if (contentType.includes('json')) {
+      expect(result.output.toString('utf8')).toContain('[REDACTED]');
+      expect(result.destroyError).toBeUndefined();
+    } else expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
   });
 
   it('fails closed on compressed responses whenever injected credentials need inspection', async() => {
@@ -343,6 +432,63 @@ describe('vault call observability', () => {
     expect(result.responseHeaders).toBeUndefined();
     expect(result.output).toHaveLength(0);
     expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+  });
+
+  it('scrubs decoded JSON frames in credential-bearing event streams', async() => {
+    // risk: credential custody — parsed SSE JSON values may encode a reflected credential with Unicode escapes.
+    const marker = 'SYNTHETIC_EVENT_JSON_CREDENTIAL_82e1';
+    const escaped = [...marker].map(character => `\\u${ character.charCodeAt(0).toString(16).padStart(4, '0') }`).join('');
+    const reflected = Buffer.from(`event: message\ndata: {"token":"${ escaped }"}\n\n`);
+    const harness = new SyntheticStreamHarness(200, { 'content-type': 'text/event-stream; charset=utf-8' }, [
+      reflected.subarray(0, 37), reflected.subarray(37, 69), reflected.subarray(69),
+    ]);
+    const result = await harness.send([marker]);
+
+    expect(result.output.toString('utf8')).toContain('data: {"token":"[REDACTED]"}');
+    expect(result.output.toString('utf8')).not.toContain(marker);
+    expect(result.destroyError).toBeUndefined();
+  });
+
+  it('fails closed on nested URL escapes in streamed JSON frames', async() => {
+    // risk: credential custody — streaming JSON must share the bounded decoded-value policy used by buffered responses.
+    const marker = 'SYNTHETIC_NESTED_STREAM_CREDENTIAL_82e1/+==';
+    const nestedEncoding = encodeURIComponent(encodeURIComponent(encodeURIComponent(marker)));
+    const reflected = Buffer.from(`{"token":${ JSON.stringify(nestedEncoding) }}`);
+    const harness = new SyntheticStreamHarness(200, { 'content-type': 'application/json; charset=utf-8' }, [
+      reflected.subarray(0, 15), reflected.subarray(15),
+    ]);
+    const result = await harness.send([marker]);
+
+    expect(result.output).toHaveLength(0);
+    expect(result.output.toString('utf8')).not.toContain(marker);
+    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+  });
+
+  it('fails closed on escaped credentials in a text representation instead of trusting its MIME label', async() => {
+    // risk: credential custody — non-JSON text that uses a JSON-style escape is unsupported, not raw-forwarded.
+    const marker = 'SYNTHETIC_ESCAPED_TEXT_CREDENTIAL_82e1';
+    const escaped = [...marker].map(character => `\\u${ character.charCodeAt(0).toString(16).padStart(4, '0') }`).join('');
+    const harness = new SyntheticStreamHarness(200, { 'content-type': 'text/plain; charset=utf-8' }, [
+      Buffer.from(`safe prefix \\u0053`), Buffer.from(`${ escaped.slice(6) } safe suffix`),
+    ]);
+    const result = await harness.send([marker]);
+
+    expect(result.output.toString('utf8')).not.toContain(marker);
+    expect(result.output.toString('utf8')).not.toContain('\\u0053');
+    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+  });
+
+  it('fails closed before output for credential-bearing binary or unknown stream representations', async() => {
+    // risk: credential custody — unsupported response encodings cannot bypass body inspection.
+    const marker = 'SYNTHETIC_UNSUPPORTED_CREDENTIAL_82e1';
+    const binary = await new SyntheticStreamHarness(200, { 'content-type': 'application/octet-stream' }, [Buffer.from(marker)]).send([marker]);
+    const opaque = await new SyntheticStreamHarness(200, { 'content-type': 'application/octet-stream' }, [Buffer.from(marker)]).send([marker], 'binary-stream');
+
+    for (const result of [binary, opaque]) {
+      expect(result.output).toHaveLength(0);
+      expect(result.responseHeaders).toBeUndefined();
+      expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+    }
   });
 
   it('measures connection-pool wait separately from the query while saturated', async() => {

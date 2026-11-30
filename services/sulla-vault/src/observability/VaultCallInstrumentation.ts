@@ -35,7 +35,7 @@ export class VaultCallInstrumentation {
       if (!this.isBrokerCall(request)) { next(); return; }
       // An ingress id is always local until a broker route verifies the service identity.
       const callId = randomUUID();
-      const stream = this.pathFor(request) === '/v1/broker/execute-stream';
+      const stream = this.brokerPathFor(request) === '/v1/broker/execute-stream';
       const timeline = new CallTimeline(callId, stream, this.dispatches.get(request), this.metrics, this.writeLog);
       this.timelines.set(request, timeline);
       new ResponseWriteByteCounter(timeline).attach(response);
@@ -73,9 +73,14 @@ export class VaultCallInstrumentation {
     return request.url?.split('?', 1)[0] ?? '';
   }
 
+  private brokerPathFor(request: Pick<IncomingMessage, 'url'>): string {
+    // Express defaults to case-insensitive, non-strict route matching.
+    return this.pathFor(request).toLowerCase().replace(/\/$/, '');
+  }
+
   private isBrokerCall(request: Pick<IncomingMessage, 'method' | 'url'>): boolean {
     if (request.method !== 'POST') return false;
-    const path = this.pathFor(request);
+    const path = this.brokerPathFor(request);
     return path === '/v1/broker/execute' || path === '/v1/broker/execute-stream';
   }
 }

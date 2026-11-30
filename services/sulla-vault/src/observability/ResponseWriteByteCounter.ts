@@ -7,7 +7,7 @@ import type { ServerResponse } from 'node:http';
 
 import type { CallTimeline } from './CallTimeline.js';
 
-/** Counts body bytes only where the HTTP response is actually committed. */
+/** Counts bytes submitted through ServerResponse.write/end, not bytes delivered on the wire. */
 export class ResponseWriteByteCounter {
   private ending = false;
 

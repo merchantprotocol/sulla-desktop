@@ -8,65 +8,12 @@ import type { ClientRequest } from 'node:http';
 import type { BrokerExecuteRequest } from '../contracts.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES } from './LocalAuthorityLimits.js';
+import { MAX_CREDENTIAL_RESPONSE_FRAME_BYTES, MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES } from './LocalAuthorityLimits.js';
 import type { BrokerStreamSink, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
-
-interface CredentialGuardResult {
-  chunk: Buffer;
-  reflectedCredential: boolean;
-}
-
-/** Scans all raw response bytes, independent of MIME type, while withholding boundary-spanning secrets. */
-class CredentialEchoGuard {
-  private readonly needles: Buffer[];
-  private readonly lookBehindBytes: number;
-  private pending = Buffer.alloc(0);
-
-  constructor(secrets: readonly string[]) {
-    this.needles = BrokerCredentialFields.responseCredentialVariants(secrets).map(value => Buffer.from(value));
-    this.lookBehindBytes = Math.max(0, ...this.needles.map(value => value.byteLength - 1));
-  }
-
-  push(chunk: Buffer): CredentialGuardResult {
-    const combined = this.pending.byteLength ? Buffer.concat([this.pending, chunk]) : chunk;
-    const match = this.firstMatch(combined);
-    if (match) {
-      this.pending = Buffer.alloc(0);
-      return { chunk: combined.subarray(0, match.offset), reflectedCredential: true };
-    }
-    const safeLength = Math.max(0, combined.byteLength - this.lookBehindBytes);
-    const safeChunk = combined.subarray(0, safeLength);
-    this.pending = Buffer.from(combined.subarray(safeLength));
-    return { chunk: safeChunk, reflectedCredential: false };
-  }
-
-  finish(): CredentialGuardResult {
-    const match = this.firstMatch(this.pending);
-    if (match) {
-      const chunk = this.pending.subarray(0, match.offset);
-      this.pending = Buffer.alloc(0);
-      return { chunk, reflectedCredential: true };
-    }
-    const chunk = this.pending;
-    this.pending = Buffer.alloc(0);
-    return { chunk, reflectedCredential: false };
-  }
-
-  private firstMatch(input: Buffer): { offset: number; length: number } | undefined {
-    let result: { offset: number; length: number } | undefined;
-    for (const needle of this.needles) {
-      const offset = input.indexOf(needle);
-      if (offset < 0) continue;
-      if (!result || offset < result.offset || (offset === result.offset && needle.byteLength > result.length)) {
-        result = { offset, length: needle.byteLength };
-      }
-    }
-    return result;
-  }
-}
+import { CredentialStreamResponseGuard, type CredentialStreamFormat } from './CredentialStreamResponseGuard.js';
 
 /** Streams prepared responses with size limits and credential echo protection across chunk boundaries. */
 export class BrokerStreamSender {
@@ -78,6 +25,13 @@ export class BrokerStreamSender {
     sink: BrokerStreamSink,
     timeline?: CallTimeline,
   ): Promise<void> {
+    if (prepared.secrets.length) {
+      try { BrokerCredentialFields.responseCredentialVariants(prepared.secrets); }
+      catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound'); }
+      if (input.responseType === 'binary-stream') {
+        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely');
+      }
+    }
     const method = input.method.toUpperCase();
     const blockedRequestHeaders = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'cookie', 'x-sulla-git-request-id']);
     const headers = Object.fromEntries(Object.entries(prepared.headers).filter(([name]) =>
@@ -92,11 +46,11 @@ export class BrokerStreamSender {
       headers['content-length'] = String(payload.byteLength);
     }
     const binary = input.responseType === 'binary-stream';
-    const credentialGuard = prepared.secrets.length > 0 ? new CredentialEchoGuard(prepared.secrets) : undefined;
     let received = 0;
 
     await new Promise<void>((resolve, reject) => {
       let started = false;
+      let outputStarted = false;
       let aborted = false;
       let current: ClientRequest | undefined;
       sink.onAbort(() => {
@@ -122,7 +76,7 @@ export class BrokerStreamSender {
         },
         onError: (_request, safe) => {
           timeline?.fail(safe);
-          if (started) {
+          if (outputStarted) {
             sink.destroy(safe);
             resolve();
           } else {
@@ -134,12 +88,18 @@ export class BrokerStreamSender {
             response.destroy(new LocalVaultError('vault_locked', 423, 'Vault locked during request'));
             return;
           }
+          const hasCredentials = prepared.secrets.length > 0;
           if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400) {
             const location = response.headers.location;
             if (typeof location === 'string' && this.host.brokerRedirectPolicy.allowsGitHubLogRedirect({
               operation: input.operation, integrationId: input.ref.integrationId, requestUrl: prepared.target,
               status: response.statusCode, location,
             })) {
+              if (hasCredentials && (BrokerCredentialFields.redact(location, prepared.secrets) !== location || BrokerCredentialFields.hasUnsupportedTextEncoding(location))) {
+                response.resume();
+                request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely'));
+                return;
+              }
               response.resume();
               started = true;
               timeline?.setStatus(302);
@@ -154,13 +114,29 @@ export class BrokerStreamSender {
             return;
           }
           const contentEncoding = String(response.headers['content-encoding'] ?? 'identity').toLowerCase();
-          if (credentialGuard && contentEncoding && contentEncoding !== 'identity') {
+          if (hasCredentials && contentEncoding && contentEncoding !== 'identity') {
             response.resume();
             request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Compressed upstream stream cannot be inspected safely'));
             return;
           }
-          const contentType = String(response.headers['content-type'] ?? '').toLowerCase();
+          const rawContentType = String(response.headers['content-type'] ?? '');
+          const contentType = rawContentType.toLowerCase();
           const bodyless = BrokerHttpBody.streamResponseIsBodyless(method, response.statusCode ?? 0, response.headers['content-length']);
+          let credentialFormat: CredentialStreamFormat | undefined;
+          if (hasCredentials && !bodyless) {
+            const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"']+)/i.exec(rawContentType)?.[1]?.trim().toLowerCase();
+            if (binary || charset && !['utf-8', 'utf8'].includes(charset)) {
+              response.resume();
+              request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation cannot be inspected safely'));
+              return;
+            }
+            credentialFormat = this.credentialStreamFormat(contentType);
+            if (!credentialFormat) {
+              response.resume();
+              request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation is unsupported'));
+              return;
+            }
+          }
           if (!binary && !bodyless && contentType && !contentType.startsWith('text/') && !contentType.includes('json') && !contentType.includes('event-stream') && !contentType.includes('ndjson')) {
             response.resume();
             request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Streaming adapter requires a textual upstream response'));
@@ -169,24 +145,32 @@ export class BrokerStreamSender {
           const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
           const outputHeaders: Record<string, string> = {};
           for (const [name, value] of Object.entries(response.headers)) {
-            if (blockedResponseHeaders.test(name) || typeof value !== 'string') continue;
+            if (blockedResponseHeaders.test(name) || typeof value !== 'string' || BrokerCredentialFields.redact(name, prepared.secrets) !== name) continue;
             const structural = name.toLowerCase() === 'content-encoding' || name.toLowerCase() === 'content-length';
+            if (hasCredentials && structural) continue;
+            if (hasCredentials && BrokerCredentialFields.hasUnsupportedTextEncoding(value)) continue;
             outputHeaders[name] = structural ? value : BrokerCredentialFields.redact(value, prepared.secrets);
           }
           started = true;
           timeline?.setStatus(response.statusCode ?? 502);
-          sink.start(response.statusCode ?? 502, outputHeaders);
+          const credentialGuard = credentialFormat
+            ? new CredentialStreamResponseGuard(
+              prepared.secrets, credentialFormat,
+              credentialFormat === 'json' ? MAX_CREDENTIAL_RESPONSE_FRAME_BYTES : streamLimit,
+              MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
+            )
+            : undefined;
+          const bufferJsonUntilInspected = credentialFormat === 'json';
+          if (!bufferJsonUntilInspected) {
+            outputStarted = true;
+            sink.start(response.statusCode ?? 502, outputHeaders);
+          }
           let responseTerminating = false;
           const writeSafeChunk = (safeChunk: Buffer) => {
             if (safeChunk.byteLength && !sink.write(safeChunk)) {
               response.pause();
               sink.onceDrain(() => response.resume());
             }
-          };
-          const failOnCredentialEcho = (safeChunk: Buffer) => {
-            writeSafeChunk(safeChunk);
-            responseTerminating = true;
-            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential'));
           };
           response.on('data', (chunk: Buffer) => {
             if (responseTerminating) return;
@@ -196,19 +180,35 @@ export class BrokerStreamSender {
               request.destroy(new LocalVaultError('response_too_large', 502, 'Broker stream exceeded the size limit'));
               return;
             }
-            const guarded = credentialGuard?.push(chunk) ?? { chunk, reflectedCredential: false };
-            if (guarded.reflectedCredential) { failOnCredentialEcho(guarded.chunk); return; }
-            writeSafeChunk(guarded.chunk);
+            try {
+              for (const safeChunk of credentialGuard ? credentialGuard.push(chunk) : [chunk]) writeSafeChunk(safeChunk);
+            } catch (error) {
+              responseTerminating = true;
+              request.destroy(error as Error);
+            }
           });
           response.on('end', () => {
             if (responseTerminating) return;
-            const guarded = credentialGuard?.finish();
-            if (guarded?.reflectedCredential) { failOnCredentialEcho(guarded.chunk); return; }
-            if (guarded) writeSafeChunk(guarded.chunk);
+            let safeChunks: Buffer[];
+            try { safeChunks = credentialGuard?.finish() ?? []; }
+            catch (error) { responseTerminating = true; request.destroy(error as Error); return; }
             try { this.host.requireGeneration(prepared.generation); }
             catch (error) { timeline?.fail(error); responseTerminating = true; request.destroy(error as Error); return; }
             this.host.inFlight.delete(request);
             responseTerminating = true;
+            if (bufferJsonUntilInspected) {
+              const safeBody = Buffer.concat(safeChunks);
+              if (safeBody.byteLength > MAX_CREDENTIAL_RESPONSE_FRAME_BYTES) {
+                request.destroy(new LocalVaultError('response_too_large', 502, 'Credential-bearing JSON response exceeded the inspection limit'));
+                return;
+              }
+              outputHeaders['content-length'] = String(safeBody.byteLength);
+              outputStarted = true;
+              sink.start(response.statusCode ?? 502, outputHeaders);
+              writeSafeChunk(safeBody);
+            } else {
+              for (const safeChunk of safeChunks) writeSafeChunk(safeChunk);
+            }
             sink.end();
             resolve();
           });
@@ -221,5 +221,14 @@ export class BrokerStreamSender {
         },
       });
     });
+  }
+
+  private credentialStreamFormat(contentType: string): CredentialStreamFormat | undefined {
+    const mediaType = contentType.split(';', 1)[0].trim();
+    if (/^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/.test(mediaType)) return 'json';
+    if (mediaType === 'text/event-stream') return 'event-stream';
+    if (mediaType === 'application/x-ndjson' || mediaType === 'application/ndjson') return 'ndjson';
+    if (mediaType === 'text/plain') return 'text';
+    return undefined;
   }
 }

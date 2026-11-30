@@ -149,7 +149,7 @@ describe('broker call instrumentation', () => {
     const payload = timingPayload(lines[0]);
     expect(payload.callId).toBe(callId);
     expect(payload.endReason).toBe('ok');
-    expect(payload.bytesOut).toBe(Buffer.byteLength(responseBody));
+    expect(payload.appResponseWriteBytes).toBe(Buffer.byteLength(responseBody));
     expectAllStageKeys(payload);
     expect(payload.totalMs).toBeGreaterThanOrEqual(payload.nodeRequestDispatchMs as number);
     expect(payload.preDispatchQueueMs).toBeNull();
@@ -182,7 +182,7 @@ describe('broker call instrumentation', () => {
     expect(response.headers.get('x-sulla-call-id')).toBe(streamCallId);
     expect(response.headers.get('x-sulla-bridge-call-id')).toBeNull();
     expect(timingPayload(lines[0]).callId).toBe(streamCallId);
-    expect(timingPayload(lines[0]).bytesOut).toBe(Buffer.byteLength('synthetic response'));
+    expect(timingPayload(lines[0]).appResponseWriteBytes).toBe(Buffer.byteLength('synthetic response'));
     expectAllStageKeys(timingPayload(lines[0]));
   });
 
@@ -216,8 +216,23 @@ describe('broker call instrumentation', () => {
     expect(lines).toHaveLength(1);
     const payload = timingPayload(lines[0]);
     expect(payload.endReason).toBe('upstream_error');
-    expect(payload.bytesOut).toBe(Buffer.byteLength(responseBody));
+    expect(payload.appResponseWriteBytes).toBe(Buffer.byteLength(responseBody));
     expectAllStageKeys(payload);
+  });
+
+  it('matches instrumentation to Express case-insensitive and optional-trailing-slash routes', async() => {
+    // risk: latency diagnosis — accepted Express spellings must not silently lose their joined timing line.
+    const fixture = new BrokerRouteFixture();
+    fixtures.push(fixture);
+    await fixture.start();
+    const response = await fixture.post('/V1/BROKER/EXECUTE/?synthetic=1', { operation: 'synthetic' });
+    await response.text();
+    const lines = await fixture.waitForTimingLine();
+
+    expect(response.status).toBe(200);
+    expect(lines).toHaveLength(1);
+    expect(timingPayload(lines[0]).nodeRequestDispatchMs).not.toBeNull();
+    expectAllStageKeys(timingPayload(lines[0]));
   });
 
   it('generates trusted ids for absent, malformed, and repeated external ids; denies bad service tokens; and preserves abort status', async() => {
@@ -244,7 +259,7 @@ describe('broker call instrumentation', () => {
     expect(aborted.endReason).toBe('client_abort');
     expect(aborted.status).toBe(200);
     expect(aborted.sentStatus).toBe(200);
-    expect(aborted.bytesOut).toBe(64 * 1024);
+    expect(aborted.appResponseWriteBytes).toBe(64 * 1024);
     expectAllStageKeys(aborted);
 
     const malformed = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, {
@@ -280,7 +295,7 @@ describe('broker call instrumentation', () => {
     expect(deniedPayload.status).toBe(401);
     expect(deniedPayload.sentStatus).toBe(401);
     expect(deniedPayload.callerIdentityMs).not.toBeNull();
-    expect(deniedPayload.bytesOut).toBe(Buffer.byteLength(deniedBody));
+    expect(deniedPayload.appResponseWriteBytes).toBe(Buffer.byteLength(deniedBody));
 
     const repeatedExternalToken = 'SYNTHETIC_REPEATED_EXTERNAL_BEARER_TOKEN_DO_NOT_LOG';
     const repeatedDenied = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, {
@@ -300,7 +315,7 @@ describe('broker call instrumentation', () => {
     expect(repeatedDeniedCallId).not.toBe(externalCallId);
     expect(repeatedDeniedCallId).not.toBe(firstDeniedCallId);
     expect(repeatedDeniedLines).toHaveLength(4);
-    expect(timingPayload(repeatedDeniedLines[3]).bytesOut).toBe(Buffer.byteLength(repeatedDeniedBody));
+    expect(timingPayload(repeatedDeniedLines[3]).appResponseWriteBytes).toBe(Buffer.byteLength(repeatedDeniedBody));
   });
 
   it('keeps a sent stream status when a later upstream failure ends the body', async() => {
@@ -325,6 +340,6 @@ describe('broker call instrumentation', () => {
     expect(payload.status).toBe(206);
     expect(payload.sentStatus).toBe(206);
     expect(payload.endReason).toBe('upstream_error');
-    expect(payload.bytesOut).toBe(Buffer.byteLength('partial'));
+    expect(payload.appResponseWriteBytes).toBe(Buffer.byteLength('partial'));
   });
 });
