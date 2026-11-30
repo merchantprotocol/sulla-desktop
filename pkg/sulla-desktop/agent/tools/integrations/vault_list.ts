@@ -4,33 +4,35 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { getIntegrationService } from '../../services/IntegrationService';
+import type { IntegrationService } from '../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
+type VaultListIntegrationService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getFormValues'>;
+
 /**
- * Vault List Tool — lists saved website credentials, respecting LLM access levels.
- * Passwords are NEVER returned. Only origin, username, and access level.
+ * Vault List Tool — lists website logins the caller may know about by name and origin.
+ * Credential values and identifying account IDs are NEVER returned.
  */
 export class VaultListWorker extends BaseTool {
   name = '';
   description = '';
-  private readonly credentialAccess = new AgentCredentialAccess();
+
+  constructor(
+    private readonly serviceProvider: () => VaultListIntegrationService = getIntegrationService,
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+  ) {
+    super();
+  }
+
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
     try {
-      const service = getIntegrationService();
+      const service = this.serviceProvider();
       await service.initialize();
 
       const accounts = await service.getAccounts('website');
-
-      if (accounts.length === 0) {
-        return {
-          successBoolean: true,
-          responseString: 'No saved website credentials found in the vault.',
-        };
-      }
-
-      let responseString = `Saved website credentials: ${ accounts.length }\n\n`;
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
+      const visibleAccounts: Array<{ name: string; origin: string }> = [];
 
       for (const acct of accounts) {
         const formValues = await service.getFormValues('website', acct.account_id);
@@ -39,29 +41,81 @@ export class VaultListWorker extends BaseTool {
           storedValues[fv.property] = fv.value;
         }
 
-        const llmAccess = this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId });
+        const agents = this.agentAllowListFrom(storedValues['agents']);
+        const llmAccess = this.credentialAccess.levelFor({
+          storedLevel: agents === null ? 'none' : storedValues['llm_access'],
+          agentId,
+          agents,
+        });
 
-        if (llmAccess === 'none') {
-          responseString += `- ${ acct.label } (${ acct.account_id }): [VAULT PROTECTED]\n`;
+        if (llmAccess !== 'autofill' && llmAccess !== 'full') {
           continue;
         }
 
-        const url = storedValues['website_url'] || 'unknown';
-        const username = storedValues['username'] || 'unknown';
-        responseString += `- ${ acct.label } (${ acct.account_id }): ${ url } — ${ username } [AI access: ${ llmAccess }]\n`;
+        visibleAccounts.push({
+          name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
+          origin: this.originFrom(storedValues['website_url']),
+        });
       }
 
-      responseString += `\nUse vault/autofill to fill login forms on websites where AI access is "autofill" or "full".`;
+      if (visibleAccounts.length === 0) {
+        return {
+          successBoolean: true,
+          responseString: 'No saved website credentials found in the vault.',
+        };
+      }
+
+      const lines = visibleAccounts.map(({ name, origin }) => `- ${ name }: ${ origin }`);
 
       return {
         successBoolean: true,
-        responseString,
+        responseString: `Saved website credentials:\n\n${ lines.join('\n') }`,
       };
-    } catch (error) {
+    } catch {
       return {
         successBoolean: false,
-        responseString: `Error listing vault credentials: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        responseString: 'Unable to list website credentials.',
       };
     }
+  }
+
+  /** A missing allow-list keeps legacy accounts available; malformed lists fail closed. */
+  private agentAllowListFrom(value: string | undefined): readonly string[] | null | undefined {
+    if (value === undefined || value.trim() === '') return undefined;
+
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) && parsed.every(agentId => typeof agentId === 'string')
+        ? parsed
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Expose only a web origin, never URL userinfo, path, query, or fragment. */
+  private originFrom(value: string | undefined): string {
+    if (!value) return 'unknown';
+
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /** Account metadata can fall back to an ID; never echo an ID or username as the name. */
+  private accountNameFrom(label: string, accountId: string, username: string | undefined): string {
+    const name = label.trim();
+    const normalizedName = name.toLowerCase();
+    const normalizedAccountId = accountId.toLowerCase();
+    const normalizedUsername = username?.trim().toLowerCase();
+
+    if (!name || normalizedName === normalizedAccountId || (normalizedUsername && normalizedName.includes(normalizedUsername))) {
+      return 'Website login';
+    }
+
+    return name;
   }
 }
