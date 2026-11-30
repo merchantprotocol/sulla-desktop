@@ -25,7 +25,10 @@ export class PublishApprovalLabels {
   }
 
   itemName(value: string): string {
-    return this.line(value, PublishApprovalLabels.ITEM_NAME_MAX);
+    const safeText = String(value ?? '')
+      .replace(/<\/?[A-Za-z][^>]*>/g, ' ')
+      .replace(/([?&])(?:access[_-]?token|token|api[_-]?key|secret|authorization|auth|signature)(?:=|%3D)[^&#\s]*/gi, '');
+    return this.line(safeText, PublishApprovalLabels.ITEM_NAME_MAX);
   }
 
   title(value: string): string {

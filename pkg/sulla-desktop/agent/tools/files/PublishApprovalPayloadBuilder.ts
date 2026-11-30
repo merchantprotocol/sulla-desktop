@@ -35,14 +35,15 @@ export class PublishApprovalPayloadBuilder {
   private static readonly USE_CASES: Record<string, UseCaseKind> = {
     agents: 'agent', skills: 'skill', workflows: 'workflow', functions: 'function', recipes: 'recipe',
   };
+  private static readonly UNTITLED_FILE = 'Untitled file';
 
   constructor(private readonly labels: PublishApprovalLabels = new PublishApprovalLabels()) {}
 
   async build(input: PublishApprovalPayloadInput): Promise<PublishApprovalPayload> {
     const useCase = /^(?:Sulla\/)?Use Cases\/(agents|skills|workflows|functions|recipes)\/([^/]+)/.exec(input.path);
     const filename = input.path.split('/').filter(Boolean).at(-1) ?? input.path;
-    const itemName = this.labels.itemName(useCase?.[2] ?? (filename.replace(/\.[^.]+$/, '') || `file ${ input.fileId }`))
-      || `file ${ input.fileId }`;
+    const rawItemName = useCase?.[2] ?? (filename.replace(/\.[^.]+$/, '') || `file ${ input.fileId }`);
+    const itemName = this.labels.itemName(rawItemName) || PublishApprovalPayloadBuilder.UNTITLED_FILE;
     // Manifest versions are agent-written: only a plain version token reaches the title.
     const draftVersionLabel = this.labels.draftVersion(await this.versionLabel(input.path, input.draftContentBase64));
     const publishedVersionLabel = input.publishedVersionId
