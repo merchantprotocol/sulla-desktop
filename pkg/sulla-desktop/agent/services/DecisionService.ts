@@ -25,6 +25,7 @@ import { DecisionCardTargetResolver } from './DecisionCardTargetResolver';
 import { DecisionChatCardWriter } from './DecisionChatCardWriter';
 import { DecisionCardBackfill, type DecisionCardBackfillStore } from './DecisionCardBackfill';
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
+import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type PublishOutcomeReport } from './PublishApprovalSettlement';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
 
@@ -60,6 +61,7 @@ export class DecisionService {
   private readonly cardWriter: DecisionChatCardWriter;
   private readonly cardBackfill: DecisionCardBackfill;
   private readonly cardComposer = new DecisionChatCardComposer();
+  private readonly publishApprovals: PublishApprovalSettlement;
   private readonly escalation: Pick<DecisionEscalationService, 'start' | 'reconcile' | 'answerAsAgent' | 'answerAsHuman' | 'authorize' | 'passFromResolveAs' | 'historyForAction'>;
 
   constructor(
@@ -104,6 +106,12 @@ export class DecisionService {
       settleAs: (id, index, actor, status, patch, history) => this.pendingDecisions.settleAs(id, index, actor, status, patch, history),
     }, this.routeResolver, this.authorityPolicy, repositories.holderNotifier ?? new DecisionHolderNotifier(),
     (actor, response) => this.resolveAs(actor, response), record => this.changed(record));
+    this.publishApprovals = new PublishApprovalSettlement(this.decisions, this.pendingDecisions, {
+      create:           (input, timeoutMs, signal) => this.createRequest(input, timeoutMs, signal),
+      changed:          record => this.changed(record),
+      release:          record => this.releasePublishApprovalWaiter(record),
+      reconcileExpired: () => this.reconcileExpired(),
+    });
   }
   private readonly session = randomUUID();
   private readonly listeners = new Set<(record: DecisionRecord) => void>();
@@ -295,6 +303,13 @@ export class DecisionService {
   }
 
   async request(input: Omit<DecisionRecord, 'id' | 'status' | 'createdAt' | 'expiresAt'>, timeoutMs = 30 * 60_000, signal?: AbortSignal) {
+    if (input.kind === 'approval' && typeof input.payload?.filesPublishRequestId === 'string' && input.payload.filesPublishRequestId.length > 0) {
+      return this.requestPublishApproval(input, timeoutMs, signal);
+    }
+    return this.createRequest(input, timeoutMs, signal);
+  }
+
+  private async createRequest(input: Omit<DecisionRecord, 'id' | 'status' | 'createdAt' | 'expiresAt'>, timeoutMs: number, signal?: AbortSignal) {
     if (signal?.aborted) throw new Error('Request cancelled');
     if (!input.conversationId || !input.channel) throw new Error('Approval requires the original conversation. No action was executed.');
     const now = Date.now();
@@ -400,6 +415,51 @@ export class DecisionService {
     return this.pendingDecisions.findApproval(this.session, key, value, Date.now());
   }
 
+  /** Create a durable publish approval and supersede older unpublished drafts for that file. */
+  async requestPublishApproval(input: Omit<DecisionRecord, 'id' | 'status' | 'createdAt' | 'expiresAt'>, timeoutMs = 7 * 24 * 60 * 60_000, signal?: AbortSignal) {
+    return this.publishApprovals.request(input, timeoutMs, signal);
+  }
+
+  /** Called only by FilesPublishDecisionApplier after the Files action result is known. */
+  async recordPublishOutcome(id: string, report: PublishOutcomeReport): Promise<boolean> {
+    return this.publishApprovals.recordOutcome(id, report);
+  }
+
+  /** Called only by FilesPublishDecisionApplier: a newer draft overtook this approval before Files applied it. */
+  async supersedeStalePublishApproval(id: string, supersededBy: PublishApprovalSupersededBy): Promise<boolean> {
+    return this.publishApprovals.supersedeApproved(id, supersededBy);
+  }
+
+  /** Called only by FilesPublishDecisionApplier once Files acknowledged rejecting a closed request. */
+  async markPublishRejectedInFiles(id: string): Promise<boolean> {
+    return this.publishApprovals.markRejectedInFiles(id);
+  }
+
+  /** Called only by PublishApprovalCoordinator once the requesting agent was told this outcome. */
+  async markPublishOutcomeDelivered(id: string, state: string): Promise<boolean> {
+    return this.publishApprovals.markOutcomeDelivered(id, state);
+  }
+
+  /** Publish decisions whose Files action is still owed (new-schema records only), oldest first. */
+  async publishApprovalsToApply(limit = 100): Promise<DecisionRecord[]> {
+    return this.publishApprovals.toApply(limit);
+  }
+
+  /** The newest publish request for the same file made after this one. */
+  async newerPublishApproval(record: DecisionRecord): Promise<DecisionRecord | undefined> {
+    return this.publishApprovals.newerThan(record);
+  }
+
+  private releasePublishApprovalWaiter(record: DecisionRecord): void {
+    const entry = this.waiting.get(record.id);
+    if (!entry) return;
+    entry.record = record;
+    entry.cleanup();
+    clearTimeout(entry.timer);
+    this.waiting.delete(record.id);
+    entry.settle({ status: record.status, answers: [], answeredBy: record.answeredBy, ...(record.note ? { note: record.note } : {}) });
+  }
+
   async list(): Promise<DecisionRecord[]> {
     await this.reconcileExpired();
     return this.decisions.listRecent();
@@ -422,6 +482,9 @@ export class DecisionService {
       : entry.record;
     if (!record || record.conversationId !== response.conversationId) return { settled: false, reason: 'Request is no longer waiting.' };
     if (entry) entry.record = record;
+    if (this.publishApprovals.isPublishApproval(record) && actor.kind !== 'human') {
+      return { settled: false, reason: 'Only a human can settle a Files publish approval.' };
+    }
     const agentHolder = record.kind === 'question' && record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
     if (record.kind === 'question' && record.attention === 'answered') return { settled: false, reason: 'This question was already answered.' };
     const agentAction: DecisionAgentAction | undefined = response.action === 'answered' ? 'answer' : response.action === 'passed' ? 'pass' : undefined;
@@ -441,6 +504,7 @@ export class DecisionService {
         return { settled: true, conversationId: record.conversationId };
       } finally { if (entry) entry.busy = false }
     }
+    if (this.publishApprovals.isPublishApproval(record)) return this.publishApprovals.resolve(record, response, actor);
     if (!entry) {
       // Generic approvals authorize one live operation. A durable row without its waiter is history, not authority.
       // Files publish approvals are intentionally durable and remain decidable without an in-memory waiter.
@@ -457,24 +521,6 @@ export class DecisionService {
         const updated = await this.pendingDecisions.findById(record.id);
         if (updated) this.changed(updated);
         return receipt;
-      }
-      // A Files publish approval has no blocked tool waiting on it, so it stays decidable after an app restart.
-      if (record.kind === 'approval' && actor.kind === 'human' && record.payload?.filesPublishRequestId && ['pending', 'deferred'].includes(record.status)) {
-        if (!['approved', 'denied', 'deferred'].includes(response.action)) throw new Error('Choose approve or deny');
-        const now = Date.now();
-        if (now >= record.expiresAt) {
-          await this.reconcileExpired();
-          return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
-        }
-        const next: DecisionRecord = {
-          ...record,
-          status: response.action,
-          answeredBy: actor,
-          ...(response.action !== 'deferred' ? { attention: 'answered' } : {}),
-        };
-        if (!await this.decisions.settleDurablePublish(response.id, response.action, next, now)) return { settled: false, reason: 'Request is no longer pending.' };
-        this.changed(next);
-        return { settled: true, conversationId: next.conversationId };
       }
       return { settled: false, reason: 'Request is no longer waiting.' };
     }

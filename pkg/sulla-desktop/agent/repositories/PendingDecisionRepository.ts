@@ -94,6 +94,44 @@ export class PendingDecisionRepository {
     return rows[0]?.record;
   }
 
+  /**
+   * Files publish decisions for one file that a newer request replaces: open ones, and approved
+   * ones whose publish failed (their Files request is still pending and must never apply later).
+   */
+  async openPublishApprovalsForFile(fileId: string): Promise<DecisionRecord[]> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE (status IN ('pending', 'deferred') OR (status = 'approved' AND record#>>'{payload,publishApprovalStatus}' = 'failed'))
+        AND record->>'kind'='approval'
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,fileId}'=$1
+      ORDER BY (record->>'createdAt')::bigint ASC,id ASC`, [fileId]);
+    return rows.map(row => row.record);
+  }
+
+  /**
+   * Publish decisions whose Files action is still owed after a restart. Only records written by
+   * the publish-approval flow qualify (they carry publishApprovalStatus); older history is left alone.
+   */
+  async publishApprovalsToApply(limit: number): Promise<DecisionRecord[]> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,publishApprovalStatus}' IS NOT NULL
+        AND ((status = 'approved' AND (record#>>'{payload,publishApprovalStatus}' = 'pending'
+              OR (record#>>'{payload,publishApprovalStatus}' = 'failed' AND record#>>'{payload,publishOutcome,retryable}' = 'true')))
+          OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL))
+      ORDER BY (record->>'createdAt')::bigint ASC, id ASC LIMIT $1`, [limit]);
+    return rows.map(row => row.record);
+  }
+
+  /** The newest publish request for the same file created after this one, if any. */
+  async newerPublishApprovalForFile(fileId: string, createdAt: number, excludeId: string): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,fileId}'=$1 AND id <> $3 AND (record->>'createdAt')::bigint > $2
+      ORDER BY (record->>'createdAt')::bigint DESC, id DESC LIMIT 1`, [fileId, createdAt, excludeId]);
+    return rows[0]?.record;
+  }
+
   async openRoutedQuestions(): Promise<DecisionRecord[]> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
       WHERE record->>'kind'='question' AND record#>>'{route,authority}'='any'

@@ -281,6 +281,10 @@ class DecisionStore {
     findOpenQuestion: vi.fn(async() => undefined),
     findById: vi.fn(async(id: string) => this.rows.get(id)),
     findApproval: vi.fn(async() => undefined),
+    openPublishApprovalsForFile: vi.fn(async(fileId: string) => [...this.rows.values()]
+      .filter(row => ['pending', 'deferred'].includes(row.status) && row.kind === 'approval'
+        && !!row.payload?.filesPublishRequestId && row.payload?.fileId === fileId)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))),
     latestBlockerForTask: vi.fn(async() => undefined),
     findConversation: vi.fn(async(id: string) => ({ id })),
     queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
