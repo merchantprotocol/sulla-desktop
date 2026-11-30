@@ -2,13 +2,158 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { createHash } from 'node:crypto';
+
 import Logging from '@pkg/utils/logging';
+
+import type { IntegrationService } from '@pkg/agent/services/IntegrationService';
+import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
+import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
 import { VaultIpcInputPolicy } from './VaultIpcInputPolicy';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 
 const console = Logging.sulla;
+
+export interface WebsiteLoginAutofillInput {
+  accountId?:             string;
+  tabId?:                 string;
+  agentId?:               string;
+  origin?:                string;
+  displayNameCandidate?:  string;
+}
+
+/** The main-process handler exposes only decisions, never a page result or credential. */
+export interface WebsiteLoginAutofillResult {
+  allowed:         boolean;
+  filled:          boolean;
+  accountNameSafe: boolean;
+}
+
+type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue' | 'getFormValues'>;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'executeJavaScript'>;
+
+/**
+ * Shared implementation for the existing vault:autofill IPC handler and the
+ * in-process agent tool. Credential lookup, policy, origin validation, and
+ * page injection all stay on the main-process side of the boundary.
+ */
+export class WebsiteLoginAutofillHandler {
+  constructor(
+    private readonly serviceProvider: () => WebsiteLoginService,
+    private readonly tabViewManager: AutofillTabViewManager,
+    private readonly vaultIsUnlocked: () => boolean,
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+  ) {}
+
+  async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
+    const accountId = typeof input?.accountId === 'string' ? input.accountId.trim() : '';
+    const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
+    if (!accountId || !tabId) return this.finish(accountId, true, false);
+
+    try {
+      const service = this.serviceProvider();
+      await service.initialize();
+
+      const websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId);
+      const savedOrigin = this.originFrom(websiteUrl?.value);
+      if (!savedOrigin) return this.finish(accountId, true, false);
+
+      if (input.origin !== undefined) {
+        const requestedOrigin = this.originFrom(input.origin);
+        if (!requestedOrigin || requestedOrigin !== savedOrigin) return this.finish(accountId, true, false);
+      }
+
+      const accessValue = await service.getIntegrationValue('website', 'llm_access', accountId);
+      const agentsValue = await service.getIntegrationValue('website', 'agents', accountId);
+      const agents = this.agentAllowListFrom(agentsValue?.value);
+      const level = this.credentialAccess.levelFor({
+        storedLevel: agents === null ? 'none' : accessValue?.value,
+        agentId:     input.agentId?.trim() || 'sulla',
+        agents:      agents === null ? undefined : agents,
+      });
+      if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false);
+      if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false);
+
+      // The supplied assetId must identify an existing tab exactly. No active-tab or fuzzy fallback.
+      const webContents = this.tabViewManager.getWebContents(tabId);
+      if (!webContents) return this.finish(accountId, true, false);
+
+      const targetOrigin = this.originFrom(webContents.getURL());
+      if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, true, false);
+
+      // Keep the legacy main-process form read used by the existing vault:autofill
+      // handler; do not resolve credentials through the agent vault client.
+      const formValues = await service.getFormValues('website', accountId);
+      const values: Record<string, string> = {};
+      for (const value of formValues) values[value.property] = value.value;
+      const username = values['username'] || '';
+      const password = values['password'] || '';
+      if (!username || !password) return this.finish(accountId, true, false);
+
+      const accountNameSafe = this.isSafeAccountName(input.displayNameCandidate, accountId, username);
+      const executionResult = await this.tabViewManager.executeJavaScript(tabId, this.buildFillScript(username, password));
+
+      return this.finish(accountId, true, executionResult === true, accountNameSafe);
+    } catch {
+      // Neither exception messages nor the raw page result are safe to log or return.
+      return this.finish(accountId, true, false);
+    }
+  }
+
+  private finish(accountId: string, allowed: boolean, filled: boolean, accountNameSafe = false): WebsiteLoginAutofillResult {
+    if (accountId) {
+      // Legacy account IDs can encode usernames; keep the audit reference opaque.
+      const accountRef = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
+      console.log(`[Vault] Autofill ${ filled ? 'succeeded' : 'failed' } for account ${ accountRef }`);
+    }
+
+    return { allowed, filled, accountNameSafe };
+  }
+
+  /** Parse only; AgentCredentialAccess remains the single allow-list policy gate. */
+  private agentAllowListFrom(value: string | undefined): readonly string[] | null | undefined {
+    if (value === undefined || value.trim() === '') return undefined;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) && parsed.every(agentId => typeof agentId === 'string') ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private originFrom(value: string | undefined): string | null {
+    if (!value) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isSafeAccountName(candidate: string | undefined, accountId: string, username: string): boolean {
+    const name = candidate?.trim();
+    if (!name || name.toLowerCase() === accountId.toLowerCase()) return false;
+    return !username.trim() || !name.toLowerCase().includes(username.trim().toLowerCase());
+  }
+
+  /** The page returns a boolean only; secret-bearing field values are never read back. */
+  private buildFillScript(username: string, password: string): string {
+    return `
+      (function() {
+        var bridge = window.sullaBridge;
+        if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
+        var form = bridge.detectLoginForm();
+        if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
+        var usernameOk = bridge.setValue(form.usernameHandle, ${ JSON.stringify(username) });
+        var passwordOk = bridge.setValue(form.passwordHandle, ${ JSON.stringify(password) });
+        return Boolean(usernameOk && passwordOk);
+      })();
+    `;
+  }
+}
 
 /** Vault export, website credential save and autofill (legacy channels stay closed by policy). */
 export class VaultTransferIpc implements MainProcessIpcStep {
@@ -95,6 +240,12 @@ export class VaultTransferIpc implements MainProcessIpcStep {
     // ── Vault: credential save & autofill IPC handlers ────────────────────────
     const { getIntegrationService: getIS } = await import('@pkg/agent/services/IntegrationService');
 
+    const websiteLoginAutofill = new WebsiteLoginAutofillHandler(
+      getIS,
+      tabViewManager,
+      () => vaultKey.isUnlocked(),
+    );
+
     ipc.handle('vault:save-credential', async(_event: Electron.IpcMainInvokeEvent, data: { origin: string; username: string; password: string }) => {
       policy.denyLegacyVaultIpc();
       try {
@@ -131,67 +282,7 @@ export class VaultTransferIpc implements MainProcessIpcStep {
 
     ipc.handle('vault:autofill', async(_event: Electron.IpcMainInvokeEvent, data: { tabId?: string; accountId: string }) => {
       policy.denyLegacyVaultIpc();
-      try {
-        const service = getIS();
-        await service.initialize();
-
-        // Get the saved credentials for this account
-        const formValues = await service.getFormValues('website', data.accountId);
-        const storedValues: Record<string, string> = {};
-        for (const fv of formValues) {
-          storedValues[fv.property] = fv.value;
-        }
-
-        const username = storedValues['username'] || '';
-        const password = storedValues['password'] || '';
-
-        if (!username || !password) {
-          console.warn('[Vault] Autofill: missing username or password for account', data.accountId);
-          return { success: false, error: 'Missing credentials' };
-        }
-
-        // Find the active tab to autofill — if tabId provided use it,
-        // otherwise find the first visible browser tab with a matching origin
-        const targetTabId = data.tabId;
-
-        if (!targetTabId) {
-          // Try to find the tab from the main window's rendered browser tabs
-          // For now, we'll need the tabId passed from the renderer
-          console.warn('[Vault] Autofill: no tabId provided');
-          return { success: false, error: 'No target tab specified' };
-        }
-
-        // Execute autofill in the target tab — password goes directly to the
-        // browser tab via executeJavaScript, never enters the LLM context
-        const fillScript = `
-          (function() {
-            var bridge = window.sullaBridge;
-            if (!bridge) return { success: false, error: 'Bridge not available' };
-
-            var loginForm = bridge.detectLoginForm();
-            if (!loginForm || !loginForm.hasLoginForm) return { success: false, error: 'No login form found' };
-
-            var usernameOk = false;
-            var passwordOk = false;
-
-            if (loginForm.usernameHandle) {
-              usernameOk = bridge.setValue(loginForm.usernameHandle, ${ JSON.stringify(username) });
-            }
-            if (loginForm.passwordHandle) {
-              passwordOk = bridge.setValue(loginForm.passwordHandle, ${ JSON.stringify(password) });
-            }
-
-            return { success: usernameOk || passwordOk, usernameOk: usernameOk, passwordOk: passwordOk };
-          })();
-        `;
-
-        const result = await tabViewManager.executeJavaScript(targetTabId, fillScript);
-        console.log(`[Vault] Autofill result for ${ data.accountId }:`, result);
-        return { success: true, ...(result as any) };
-      } catch (err: any) {
-        console.error('[Vault] Autofill failed:', err);
-        return { success: false, error: err.message };
-      }
+      return websiteLoginAutofill.handle({ accountId: data.accountId, tabId: data.tabId });
     });
   }
 }
