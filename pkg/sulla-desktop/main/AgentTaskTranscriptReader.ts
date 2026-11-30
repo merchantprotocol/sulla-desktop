@@ -6,14 +6,17 @@
 import type { AgentTraceHistory, AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import type { AgentJob, AgentJobTask } from '@pkg/agent/tools/agents/jobRegistry';
 
+import { createHash } from 'node:crypto';
+
 import { AgentTaskTranscriptLogReader } from './AgentTaskTranscriptLogReader';
-import { AgentTaskTranscriptPageWindow } from './AgentTaskTranscriptPageWindow';
-import { LogSecretScrubber } from './LogSecretScrubber';
+import { AgentTaskTranscriptTimelineMerger, type AgentTaskTranscriptMergePosition } from './AgentTaskTranscriptTimelineMerger';
+import { LogSecretScrubber } from '@pkg/agent/services/LogSecretScrubber';
 import type {
+  AgentTaskTranscriptEntry,
   AgentTaskTranscriptNotice,
   AgentTaskTranscriptPage,
   AgentTaskTranscriptPageRequest,
-  AgentTaskTranscriptSortKey,
+  AgentTaskTranscriptPayloadRequest,
   AgentTaskTranscriptStatus,
   AgentTaskTranscriptTask,
 } from './AgentTaskTranscriptTypes';
@@ -46,23 +49,19 @@ export class AgentTaskTranscriptReader {
     this.logReader = logReader ?? new AgentTaskTranscriptLogReader(dependencies.logsDir, undefined, secrets);
   }
 
-  async page(request: AgentTaskTranscriptPageRequest): Promise<AgentTaskTranscriptPage>;
-  async page(jobId: string, taskIndex: number, before?: string, requestedLimit?: number): Promise<AgentTaskTranscriptPage>;
-  async page(jobIdOrRequest: string | AgentTaskTranscriptPageRequest, taskIndex?: number, before?: string, requestedLimit?: number): Promise<AgentTaskTranscriptPage> {
-    const request = this.normalizePageRequest(jobIdOrRequest, taskIndex, before, requestedLimit);
+  async page(request: AgentTaskTranscriptPageRequest): Promise<AgentTaskTranscriptPage> {
     const identity = this.resolveIdentity(request);
-    const job = identity.jobId ? await this.dependencies.jobs.job(identity.jobId) : undefined;
-    const task = job?.tasks[identity.taskIndex];
-    if (identity.jobId && (!job || !task)) throw new Error('Sub-agent task not found.');
+    const notices: AgentTaskTranscriptNotice[] = [];
+    const lookup = await this.lookupTask(identity);
+    const { job, task } = lookup;
+    if (lookup.failed) this.addNotice(notices, { kind: 'partial-log', text: 'The job record could not be read; showing the retained conversation log.' });
     const threadId = task?.threadId || identity.threadId;
     const transcriptTask = job && task
       ? this.taskMetadata(job, task, identity.jobId, identity.taskIndex)
-      : this.expiredTaskMetadata(threadId);
+      : this.expiredTaskMetadata(threadId, identity.jobId, identity.taskIndex);
 
-    const notices: AgentTaskTranscriptNotice[] = [];
     const limit = this.normalizeLimit(request.limit, notices);
-    const beforeKey = request.before ? this.decodeCursor(request.before, identity.jobId, identity.taskIndex, notices, identity.threadId) : undefined;
-    const window = new AgentTaskTranscriptPageWindow(limit, beforeKey);
+    const position = request.before ? this.decodeCursor(request.before, identity, notices) : { logOffset: null, record: null };
 
     const [traceHistory, conversation] = await Promise.all([
       job?.parentThreadId
@@ -71,73 +70,80 @@ export class AgentTaskTranscriptReader {
       threadId ? this.dependencies.conversations.getByThread(threadId).catch(() => null) : Promise.resolve(null),
     ]);
 
-    if (!job) this.addNotice(notices, { kind: 'partial-log', text: 'Job record expired: check-ins and result are not available.' });
+    if (!job || !task) this.addNotice(notices, { kind: 'partial-log', text: 'Job record expired: check-ins and result are not available.' });
     if (job?.parentThreadId && !traceHistory) {
       this.addNotice(notices, { kind: 'partial-log', text: 'Some task check-ins or steering messages could not be read.' });
     }
-    if (job) {
-      this.addHistoryEntries(window, traceHistory, identity.jobId, identity.taskIndex);
-      if (task) this.addResultEntry(window, task, job, identity.jobId, identity.taskIndex);
+    const records: AgentTaskTranscriptEntry[] = [];
+    if (job && task) {
+      records.push(...this.historyEntries(traceHistory, identity.jobId, identity.taskIndex));
+      const result = this.resultEntry(task, job, identity.jobId, identity.taskIndex);
+      if (result) records.push(result);
     }
 
     const logPath = conversation?.log_file;
-    if (!logPath || !threadId) {
-      this.addNotice(notices, { kind: 'missing-log', text: 'The conversation log is not available; showing the task history that was saved.' });
-    } else {
-      const log = await this.logReader.read(logPath, threadId, window, transcriptTask.live);
-      log.notices.forEach(notice => this.addNotice(notices, notice));
-      if (log.missing) this.addNotice(notices, { kind: 'missing-log', text: 'The conversation log is missing or unavailable; showing the task history that was saved.' });
+    const opened = logPath && threadId ? await this.logReader.open(logPath, threadId, transcriptTask.live, position.logOffset) : null;
+    if (!opened || opened.missing) {
+      this.addNotice(notices, opened
+        ? { kind: 'missing-log', text: 'The conversation log is missing or unavailable; showing the task history that was saved.' }
+        : { kind: 'missing-log', text: 'The conversation log is not available; showing the task history that was saved.' });
+    }
+    opened?.notices.forEach(notice => this.addNotice(notices, notice));
+
+    let merged: Awaited<ReturnType<AgentTaskTranscriptTimelineMerger['page']>>;
+    try {
+      merged = await new AgentTaskTranscriptTimelineMerger(limit).page(records, position, opened?.source ?? null);
+    } finally {
+      (await opened?.close() ?? []).forEach(notice => this.addNotice(notices, notice));
     }
 
-    const entries = window.visibleEntries;
-    if (entries.some(entry => entry.tool?.hasMore)) {
+    if (merged.entries.some(entry => entry.tool?.hasMore)) {
       this.addNotice(notices, { kind: 'truncated', text: 'Tool previews are shortened. Open a tool step to read its full redacted payload.' });
     }
-    const oldestVisibleKey = window.oldestVisibleKey;
     return {
       task: transcriptTask,
-      entries,
-      olderCursor: oldestVisibleKey ? this.encodeCursor(identity.jobId, identity.taskIndex, oldestVisibleKey, identity.threadId) : null,
+      entries: merged.entries,
+      olderCursor: merged.older ? this.encodeCursor(identity, merged.older) : null,
       notices,
     };
   }
 
-  async payload(request: AgentTaskTranscriptPayloadRequest): Promise<{ args: string; result: string }>;
-  async payload(jobId: string, taskIndex: number, entryId: string): Promise<{ args: string; result: string }>;
-  async payload(jobIdOrRequest: string | AgentTaskTranscriptPayloadRequest, taskIndex?: number, entryId?: string): Promise<{ args: string; result: string }> {
-    const request: AgentTaskTranscriptPayloadRequest = typeof jobIdOrRequest === 'string'
-      ? { jobId: jobIdOrRequest, taskIndex, entryId: entryId ?? '' }
-      : jobIdOrRequest;
+  async payload(request: AgentTaskTranscriptPayloadRequest): Promise<{ args: string; result: string }> {
     const identity = this.resolveIdentity(request);
-    const task = identity.jobId
-      ? (await this.dependencies.jobs.job(identity.jobId).catch(() => undefined))?.tasks[identity.taskIndex]
-      : undefined;
+    const { task } = await this.lookupTask(identity);
     const threadId = task?.threadId || identity.threadId;
     if (!threadId) return { args: '', result: '' };
     const conversation = await this.dependencies.conversations.getByThread(threadId).catch(() => null);
     return conversation?.log_file ? this.logReader.payload(conversation.log_file, request.entryId) : { args: '', result: '' };
   }
 
-  private normalizePageRequest(jobIdOrRequest: string | AgentTaskTranscriptPageRequest, taskIndex?: number, before?: string, requestedLimit?: number): AgentTaskTranscriptPageRequest {
-    return typeof jobIdOrRequest === 'string'
-      ? { jobId: jobIdOrRequest, taskIndex, before, limit: requestedLimit }
-      : jobIdOrRequest;
+  /** Never throws: a pruned job or a repository failure falls back to the threadId path. */
+  private async lookupTask(identity: { jobId: string; taskIndex: number }): Promise<{ job?: AgentJob; task?: AgentJobTask; failed: boolean }> {
+    if (!identity.jobId) return { failed: false };
+    try {
+      const job = await this.dependencies.jobs.job(identity.jobId);
+      return { job, task: job?.tasks?.[identity.taskIndex], failed: false };
+    } catch {
+      return { failed: true };
+    }
   }
 
   private resolveIdentity(request: AgentTaskTranscriptPageRequest | AgentTaskTranscriptPayloadRequest): { jobId: string; taskIndex: number; threadId: string } {
+    const threadId = typeof request?.threadId === 'string' && request.threadId.trim() && request.threadId.length <= 512 ? request.threadId : '';
+    if (request?.threadId !== undefined && !threadId) throw new Error('Invalid sub-agent task identity.');
     if (typeof request?.jobId === 'string' && request.jobId.trim() && Number.isSafeInteger(request.taskIndex) && (request.taskIndex as number) >= 0) {
       if (request.jobId.length > 512) throw new Error('Invalid sub-agent task identity.');
-      return { jobId: request.jobId, taskIndex: request.taskIndex as number, threadId: '' };
+      return { jobId: request.jobId, taskIndex: request.taskIndex as number, threadId };
     }
-    if (typeof request?.threadId === 'string' && request.threadId.trim() && request.threadId.length <= 512 && request.jobId === undefined && request.taskIndex === undefined) {
-      return { jobId: '', taskIndex: -1, threadId: request.threadId };
+    if (threadId && request.jobId === undefined && request.taskIndex === undefined) {
+      return { jobId: '', taskIndex: -1, threadId };
     }
     throw new Error('Invalid sub-agent task identity.');
   }
 
-  private expiredTaskMetadata(threadId: string): AgentTaskTranscriptTask {
+  private expiredTaskMetadata(threadId: string, jobId: string, taskIndex: number): AgentTaskTranscriptTask {
     return {
-      jobId: '', taskIndex: -1, threadId: this.secrets.scrub(threadId), agentId: '', label: '',
+      jobId, taskIndex, threadId: this.secrets.scrub(threadId), agentId: '', label: '',
       status: 'unknown', live: false, finishedAt: null, parentJobId: null, parentTaskIndex: null,
     };
   }
@@ -175,10 +181,11 @@ export class AgentTaskTranscriptReader {
     return requested;
   }
 
-  private addHistoryEntries(window: AgentTaskTranscriptPageWindow, history: AgentTraceHistoryData | null,
-    jobId: string, taskIndex: number): void {
-    if (!history) return;
-    history.checkins.forEach((checkin, index) => {
+  private historyEntries(history: AgentTraceHistoryData | null, jobId: string, taskIndex: number): AgentTaskTranscriptEntry[] {
+    if (!history) return [];
+    const ids = new AgentTaskTranscriptRecordIds();
+    const entries: AgentTaskTranscriptEntry[] = [];
+    for (const checkin of history.checkins ?? []) {
       const createdAt = Number(checkin.createdAt);
       const ts = this.isoTimestamp(createdAt) ?? new Date(0).toISOString();
       const text = [
@@ -188,40 +195,46 @@ export class AgentTaskTranscriptReader {
         checkin.blockers?.length ? `Blockers: ${ checkin.blockers.join('; ') }` : '',
         typeof checkin.percent === 'number' ? `Progress: ${ checkin.percent }%` : '',
       ].filter(Boolean).join('\n');
-      window.add({ id: `checkin:${ jobId }:${ taskIndex }:${ String(createdAt).padStart(16, '0') }:${ String(index).padStart(12, '0') }`, ts, kind: 'checkin', text: this.secrets.scrub(text) });
-    });
-    history.messages.forEach((message, index) => {
+      entries.push({ id: ids.next('checkin', jobId, taskIndex, createdAt, (checkin as unknown as { id?: unknown }).id, text), ts, kind: 'checkin', text: this.secrets.scrub(text) });
+    }
+    for (const message of history.messages ?? []) {
       const createdAt = Number(message.createdAt);
       const ts = this.isoTimestamp(createdAt) ?? new Date(0).toISOString();
-      const id = `steer:${ jobId }:${ taskIndex }:${ String(createdAt).padStart(16, '0') }:${ String(index).padStart(12, '0') }`;
-      window.add({ id, ts, kind: 'steer', text: this.secrets.scrub(message.message) });
-    });
+      entries.push({ id: ids.next('steer', jobId, taskIndex, createdAt, message.id, message.message), ts, kind: 'steer', text: this.secrets.scrub(message.message) });
+    }
+    return entries;
   }
 
-  private addResultEntry(window: AgentTaskTranscriptPageWindow, task: AgentJobTask, job: AgentJob, jobId: string, taskIndex: number): void {
+  private resultEntry(task: AgentJobTask, job: AgentJob, jobId: string, taskIndex: number): AgentTaskTranscriptEntry | null {
     const text = typeof task.completion?.output === 'string'
       ? task.completion.output
       : typeof task.summary === 'string' && task.summary
         ? task.summary
-        : task.result === undefined ? '' : this.stringifyValue(task.result);
-    if (!text) return;
+        : task.result === undefined ? '' : this.secrets.stringify(task.result, 2);
+    if (!text) return null;
     const ts = this.isoTimestamp(task.returnedAt ?? task.finishedAt ?? job.finishedAt ?? job.createdAt) ?? new Date(0).toISOString();
-    window.add({ id: `result:${ jobId }:${ taskIndex }`, ts, kind: 'result', text: this.secrets.scrub(text) });
+    return { id: `result:${ jobId }:${ taskIndex }`, ts, kind: 'result', text: this.secrets.scrub(text) };
   }
 
-  private encodeCursor(jobId: string, taskIndex: number, key: AgentTaskTranscriptSortKey, threadId: string): string {
-    return Buffer.from(JSON.stringify({ v: 1, j: jobId, i: taskIndex, h: threadId, t: key.timestamp, id: key.id })).toString('base64url');
+  private encodeCursor(identity: { jobId: string; taskIndex: number; threadId: string }, position: AgentTaskTranscriptMergePosition): string {
+    return Buffer.from(JSON.stringify({
+      v: 2, j: identity.jobId, i: identity.taskIndex, h: identity.threadId,
+      o: position.logOffset, t: position.record?.timestamp ?? null, id: position.record?.id ?? null,
+    })).toString('base64url');
   }
 
-  private decodeCursor(cursor: string, jobId: string, taskIndex: number, notices: AgentTaskTranscriptNotice[], threadId: string): AgentTaskTranscriptSortKey | undefined {
+  private decodeCursor(cursor: string, identity: { jobId: string; taskIndex: number; threadId: string }, notices: AgentTaskTranscriptNotice[]): AgentTaskTranscriptMergePosition {
     try {
-      if (cursor.length > 2048) throw new Error('cursor too long');
+      if (typeof cursor !== 'string' || cursor.length > 2048) throw new Error('cursor too long');
       const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-      if (decoded?.v !== 1 || decoded.j !== jobId || decoded.i !== taskIndex || (decoded.h ?? '') !== threadId || !Number.isFinite(decoded.t) || typeof decoded.id !== 'string') throw new Error('invalid cursor');
-      return { timestamp: decoded.t, id: decoded.id };
+      if (decoded?.v !== 2 || decoded.j !== identity.jobId || decoded.i !== identity.taskIndex || (decoded.h ?? '') !== identity.threadId) throw new Error('invalid cursor');
+      const logOffset = decoded.o === null ? null : Number.isSafeInteger(decoded.o) && decoded.o >= 0 ? decoded.o : undefined;
+      const hasRecord = decoded.t !== null || decoded.id !== null;
+      if (logOffset === undefined || (hasRecord && (!Number.isFinite(decoded.t) || typeof decoded.id !== 'string'))) throw new Error('invalid cursor');
+      return { logOffset, record: hasRecord ? { timestamp: decoded.t, id: decoded.id } : null };
     } catch {
       this.addNotice(notices, { kind: 'truncated', text: 'The transcript page cursor was invalid; showing the newest page again.' });
-      return undefined;
+      return { logOffset: null, record: null };
     }
   }
 
@@ -231,13 +244,23 @@ export class AgentTaskTranscriptReader {
     try { return new Date(value).toISOString() } catch { return null }
   }
 
-  private stringifyValue(value: unknown): string {
-    if (value === undefined || value === null) return '';
-    if (typeof value === 'string') return value;
-    try { return JSON.stringify(value, null, 2) ?? '' } catch { return String(value) }
-  }
-
   private addNotice(notices: AgentTaskTranscriptNotice[], notice: AgentTaskTranscriptNotice): void {
     if (!notices.some(existing => existing.kind === notice.kind && existing.text === notice.text)) notices.push(notice);
+  }
+}
+
+/** Stable record ids: the row id when present, else time + content hash, with an ordinal only for exact duplicates. */
+class AgentTaskTranscriptRecordIds {
+  private readonly seen = new Map<string, number>();
+
+  next(kind: 'checkin' | 'steer', jobId: string, taskIndex: number, createdAt: number, rowId: unknown, content: string): string {
+    const time = String(Number.isFinite(createdAt) ? createdAt : 0).padStart(16, '0');
+    const identity = (typeof rowId === 'string' && rowId) || typeof rowId === 'number'
+      ? `row-${ createHash('sha256').update(String(rowId)).digest('hex').slice(0, 16) }`
+      : createHash('sha256').update(content ?? '').digest('hex').slice(0, 16);
+    const base = `${ kind }:${ jobId }:${ taskIndex }:${ time }:${ identity }`;
+    const ordinal = this.seen.get(base) ?? 0;
+    this.seen.set(base, ordinal + 1);
+    return ordinal ? `${ base }:${ ordinal }` : base;
   }
 }

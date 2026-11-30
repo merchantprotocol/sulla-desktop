@@ -3,16 +3,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AgentTaskTranscriptLogReader } from '@pkg/main/AgentTaskTranscriptLogReader';
 import { AgentTaskTranscriptReader } from '@pkg/main/AgentTaskTranscriptReader';
 import { AgentTaskTranscriptIpcController } from '@pkg/main/agentTaskTranscriptIpc';
 
 const BASE = Date.UTC(2026, 0, 1);
+
+/** Wraps fs so a test can see how many log bytes one page request actually read. */
+class CountingFileSystem {
+  bytesRead = 0;
+
+  open = async(file: string, flags: string) => {
+    const handle = await fs.open(file, flags);
+    const counter = this;
+    return {
+      stat: () => handle.stat(),
+      close: () => handle.close(),
+      async read(buffer: Buffer, offset: number, length: number, position: number) {
+        const result = await handle.read(buffer, offset, length, position);
+        counter.bytesRead += result.bytesRead;
+        return result;
+      },
+    };
+  };
+
+  realpath = (file: string) => fs.realpath(file);
+}
 
 class TranscriptFixture {
   readonly directory: string;
@@ -103,7 +125,7 @@ describe('AgentTaskTranscriptReader', () => {
     const pages = [];
     let cursor: string | undefined;
     do {
-      const page = await fixture.reader.page('job-transcript-1', 0, cursor, 200);
+      const page = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0, before: cursor, limit: 200 });
       pages.push(page);
       cursor = page.olderCursor ?? undefined;
       expect(pages.length).toBeLessThan(10);
@@ -133,13 +155,13 @@ describe('AgentTaskTranscriptReader', () => {
       result: 'Saved',
     }]);
 
-    const page = await fixture.reader.page('job-transcript-1', 0);
+    const page = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
     const tool = page.entries.find(entry => entry.kind === 'tool');
     expect(tool?.tool?.argsPreview).toContain('[REDACTED]');
     expect(tool?.tool?.hasMore).toBe(true);
     expect(page.notices.some(notice => notice.kind === 'truncated')).toBe(true);
     expect(JSON.stringify(page)).not.toContain('UNREDACTED_TASK_PROMPT_SHOULD_NOT_BE_READ');
-    const payload = await fixture.reader.payload('job-transcript-1', 0, tool!.id);
+    const payload = await fixture.reader.payload({ jobId: 'job-transcript-1', taskIndex: 0, entryId: tool!.id });
     expect(payload?.args).toContain('[REDACTED]');
     expect(payload?.args.length).toBeGreaterThan(150_000);
     expect(payload?.args).not.toContain('UNREDACTED');
@@ -165,19 +187,17 @@ describe('AgentTaskTranscriptReader', () => {
       messages: [{ message: `Bearer ${ anthropicToken }`, createdAt: BASE + 1600 }],
     });
 
-    const page = await fixture.reader.page('job-transcript-1', 0);
+    const page = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
     const tool = page.entries.find(entry => entry.kind === 'tool')!;
-    expect(tool.tool?.argsPreview).toContain('[REDACTED TOKEN]');
-    expect(tool.tool?.argsPreview).toContain('[REDACTED]');
-    expect(tool.tool?.resultPreview).toContain('Authorization: [REDACTED]');
+    expect(tool.tool?.argsPreview).toContain('GITHUB_TOKEN=[REDACTED]');
+    expect(tool.tool?.resultPreview).toContain('Authorization: Bearer [REDACTED]');
     expect(page.entries.find(entry => entry.kind === 'assistant')?.text).toContain('token=[REDACTED]');
     expect(page.entries.find(entry => entry.kind === 'checkin')?.text).toContain('password=[REDACTED]');
     expect(page.entries.find(entry => entry.kind === 'steer')?.text).toContain('Bearer [REDACTED]');
 
-    const payload = await fixture.reader.payload('job-transcript-1', 0, tool.id);
-    expect(payload.args).toContain('[REDACTED TOKEN]');
-    expect(payload.args).toContain('[REDACTED]');
-    expect(payload.result).toContain('Authorization: [REDACTED]');
+    const payload = await fixture.reader.payload({ jobId: 'job-transcript-1', taskIndex: 0, entryId: tool.id });
+    expect(payload.args).toContain('GITHUB_TOKEN=[REDACTED]');
+    expect(payload.result).toContain('Authorization: Bearer [REDACTED]');
     expect(JSON.stringify({ page, payload })).not.toContain(githubToken);
     expect(JSON.stringify({ page, payload })).not.toContain(anthropicToken);
   });
@@ -220,7 +240,7 @@ describe('AgentTaskTranscriptReader', () => {
       { type: 'tool_call', ts: new Date(BASE + 7000).toISOString(), toolCallId: 'explicit-duration', toolName: 'Bash', args: {}, durationMs: 123, result: 'done' },
     ]);
 
-    const livePage = await fixture.reader.page('job-transcript-1', 0);
+    const livePage = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
     const liveTools = new Map(livePage.entries.filter(entry => entry.kind === 'tool').map(entry => [entry.tool?.callId, entry.tool]));
     expect(liveTools.get('pending')).toMatchObject({ status: 'running', durationMs: null });
     expect(liveTools.get('failed')).toMatchObject({ status: 'error', durationMs: null });
@@ -229,7 +249,7 @@ describe('AgentTaskTranscriptReader', () => {
 
     fixture.job.status = 'completed';
     fixture.job.tasks[0].status = 'completed';
-    const finishedPage = await fixture.reader.page('job-transcript-1', 0);
+    const finishedPage = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
     expect(finishedPage.entries.find(entry => entry.tool?.callId === 'pending')?.tool?.status).toBe('ok');
   });
 
@@ -240,14 +260,14 @@ describe('AgentTaskTranscriptReader', () => {
       checkins: [{ step: 'Saved', summary: 'One check-in survived', filesTouched: [], blockers: [], createdAt: BASE }],
       messages: [{ message: 'Steering survived', createdAt: BASE + 10 }],
     });
-    const missing = await fixture.reader.page('job-transcript-1', 0);
+    const missing = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
     expect(missing.notices.some(notice => notice.kind === 'missing-log')).toBe(true);
     expect(missing.entries.map(entry => entry.kind)).toContain('checkin');
     expect(missing.entries.map(entry => entry.kind)).toContain('steer');
 
     await (await import('node:fs/promises')).mkdir(fixture.logsDirectory, { recursive: true });
     await writeFile(fixture.logFile, `${ JSON.stringify({ type: 'message', role: 'assistant', ts: new Date(BASE).toISOString(), content: 'complete' }) }\n{"type":"message","role":"assistant"`);
-    const partial = await fixture.reader.page('job-transcript-1', 0);
+    const partial = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
     expect(partial.entries.some(entry => entry.text === 'complete')).toBe(true);
     expect(partial.notices.some(notice => notice.kind === 'partial-log')).toBe(true);
   });
@@ -258,11 +278,109 @@ describe('AgentTaskTranscriptReader', () => {
     await fixture.writeLines([]);
     const before = structuredClone(fixture.job);
 
-    const page = await fixture.reader.page('job-transcript-1', 0);
+    const page = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
 
     expect(page.task).toMatchObject({ status: 'completed', live: false, threadId: 'worker-thread' });
     expect(fixture.job).toEqual(before);
     expect(fixture.jobs.job).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a bounded number of bytes per page from a large log, tail and older pages alike', async() => {
+    // risk: data accuracy / availability — a page must not rescan a multi-megabyte log in the main process.
+    fixture = await TranscriptFixture.create();
+    const lines = Array.from({ length: 4000 }, (_value, index) => ({
+      type: 'message', role: index === 0 ? 'user' : 'assistant',
+      ts: new Date(BASE + index * 1000).toISOString(),
+      content: `step-${ index } ${ 'y'.repeat(2000) }`,
+    }));
+    fixture.job.tasks[0].returnedAt = BASE + 5_000_000;
+    await fixture.writeLines(lines);
+    const size = (await fs.stat(fixture.logFile)).size;
+    expect(size).toBeGreaterThan(8_000_000);
+    const counting = new CountingFileSystem();
+    const reader = new AgentTaskTranscriptReader({
+      jobs: fixture.jobs, traceHistory: fixture.history as any, conversations: fixture.conversations, logsDir: () => fixture!.logsDirectory,
+    }, new AgentTaskTranscriptLogReader(() => fixture!.logsDirectory, counting));
+
+    const newest = await reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 50 });
+    expect(counting.bytesRead).toBeLessThan(400_000);
+    expect(newest.entries.at(-1)?.kind).toBe('result');
+    expect(newest.entries.slice(0, -1).map(entry => entry.text?.split(' ')[0])).toEqual(
+      Array.from({ length: 49 }, (_value, index) => `step-${ 3951 + index }`));
+
+    counting.bytesRead = 0;
+    const older = await reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 50, before: newest.olderCursor! });
+    expect(counting.bytesRead).toBeLessThan(400_000);
+    expect(older.entries.map(entry => entry.text?.split(' ')[0])).toEqual(
+      Array.from({ length: 50 }, (_value, index) => `step-${ 3901 + index }`));
+    expect(older.entries.map(entry => entry.id).filter(id => newest.entries.some(entry => entry.id === id))).toEqual([]);
+  });
+
+  it('falls back to the retained log by threadId when the job row is pruned or unreadable, without throwing', async() => {
+    // risk: data accuracy — a card that still holds jobId must open the retained log, not an IPC error.
+    fixture = await TranscriptFixture.create();
+    await fixture.writeLines([
+      { type: 'message', role: 'user', ts: new Date(BASE).toISOString(), content: 'Brief kept on disk' },
+      { type: 'message', role: 'assistant', ts: new Date(BASE + 10).toISOString(), content: 'Work kept on disk' },
+    ]);
+    fixture.jobs.job.mockResolvedValue(undefined);
+    const pruned = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0, threadId: 'worker-thread' });
+    expect(pruned.entries.map(entry => entry.text)).toEqual(['Brief kept on disk', 'Work kept on disk']);
+    expect(pruned.notices).toContainEqual({ kind: 'partial-log', text: 'Job record expired: check-ins and result are not available.' });
+    expect(fixture.history.get).not.toHaveBeenCalled();
+
+    fixture.jobs.job.mockRejectedValue(new Error('database unavailable'));
+    const failing = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0, threadId: 'worker-thread' });
+    expect(failing.entries.map(entry => entry.text)).toEqual(['Brief kept on disk', 'Work kept on disk']);
+    expect(failing.notices.some(notice => notice.text.includes('could not be read'))).toBe(true);
+
+    const noThread = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
+    expect(noThread.entries).toEqual([]);
+    expect(noThread.notices.some(notice => notice.kind === 'missing-log')).toBe(true);
+  });
+
+  it('keeps check-in and steer ids stable when rows share a timestamp and come back in a different order', async() => {
+    // risk: no duplicates — ids must not depend on array position, or cursors skip/duplicate entries.
+    fixture = await TranscriptFixture.create();
+    await fixture.writeLines([]);
+    const first = { step: 'A', summary: 'first', filesTouched: [], blockers: [], createdAt: BASE + 100 };
+    const second = { step: 'B', summary: 'second', filesTouched: [], blockers: [], createdAt: BASE + 100 };
+    const steerA = { id: 'msg-1', message: 'go left', createdAt: BASE + 200 };
+    const steerB = { id: 'msg-2', message: 'go right', createdAt: BASE + 200 };
+    fixture.history.get.mockResolvedValueOnce({ checkins: [first, second], messages: [steerA, steerB] });
+    const before = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
+    fixture.history.get.mockResolvedValueOnce({ checkins: [second, first], messages: [steerB, steerA] });
+    const after = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
+    const idsByText = (page: typeof before) => Object.fromEntries(page.entries.map(entry => [entry.text, entry.id]));
+    expect(idsByText(after)).toEqual(idsByText(before));
+    expect(after.entries.map(entry => entry.id)).toEqual(before.entries.map(entry => entry.id));
+    expect(new Set(before.entries.map(entry => entry.id)).size).toBe(before.entries.length);
+
+    fixture.history.get.mockResolvedValue({ checkins: [first, second], messages: [steerA, steerB] });
+    const pageOne = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 2 });
+    fixture.history.get.mockResolvedValue({ checkins: [second, first], messages: [steerB, steerA] });
+    const pageTwo = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 2, before: pageOne.olderCursor! });
+    const pageThree = pageTwo.olderCursor ? await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 2, before: pageTwo.olderCursor }) : { entries: [] };
+    const all = [...pageThree.entries, ...pageTwo.entries, ...pageOne.entries].map(entry => entry.id);
+    expect(all).toEqual(before.entries.map(entry => entry.id));
+  });
+
+  it('only returns a ts that parses as a date, and treats success:false and is_error as failed steps', async() => {
+    // risk: privacy / data accuracy — the ts field skips the scrubber, and failed CLI steps must not show as ok.
+    fixture = await TranscriptFixture.create();
+    await fixture.writeLines([
+      { type: 'message', role: 'assistant', ts: 'password=Qz7wLm2RtY9pXv4K', content: 'hostile ts' },
+      { type: 'tool_call', ts: new Date(BASE + 1).toISOString(), toolCallId: 'soft-fail', toolName: 'Bash', args: {}, result: { success: false, output: 'exit 1' } },
+      { type: 'tool_call', ts: new Date(BASE + 2).toISOString(), toolCallId: 'claude-error', toolName: 'Bash', args: {}, result: { is_error: true, content: 'denied' } },
+      { type: 'tool_call', ts: BASE + 3, toolCallId: 'fine', toolName: 'Bash', args: {}, result: { success: true } },
+    ]);
+    const page = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
+    expect(JSON.stringify(page)).not.toContain('Qz7wLm2RtY9pXv4K');
+    expect(page.entries.find(entry => entry.text === 'hostile ts')?.ts).toBe('');
+    const tools = new Map(page.entries.filter(entry => entry.tool).map(entry => [entry.tool!.callId, entry]));
+    expect(tools.get('soft-fail')?.tool?.status).toBe('error');
+    expect(tools.get('claude-error')?.tool?.status).toBe('error');
+    expect(tools.get('fine')).toMatchObject({ ts: new Date(BASE + 3).toISOString(), tool: { status: 'ok' } });
   });
 
   it('registers the shared page and payload invoke channels and delegates them read-only', async() => {
@@ -277,12 +395,14 @@ describe('AgentTaskTranscriptReader', () => {
     await handlers.get('agents:task-transcript')!(event, { jobId: 'job', taskIndex: 3, before: 'cursor', limit: 12 });
     await handlers.get('agents:task-transcript-payload')!(event, { jobId: 'job', taskIndex: 3, entryId: 'log:00000000000000000001' });
     await handlers.get('agents:task-transcript')!(event, { threadId: 'old-thread', limit: 20 });
+    await handlers.get('agents:task-transcript')!(event, { jobId: 'pruned', taskIndex: 0, threadId: 'old-thread' });
     await handlers.get('agents:task-transcript-payload')!(event, { threadId: 'old-thread', entryId: 'log:00000000000000000001' });
 
     expect([...handlers.keys()]).toEqual(['agents:task-transcript', 'agents:task-transcript-payload']);
-    expect(reader.page).toHaveBeenCalledWith('job', 3, 'cursor', 12);
-    expect(reader.payload).toHaveBeenCalledWith('job', 3, 'log:00000000000000000001');
-    expect(reader.page).toHaveBeenCalledWith({ threadId: 'old-thread', limit: 20 });
+    expect(reader.page).toHaveBeenCalledWith({ jobId: 'job', taskIndex: 3, before: 'cursor', limit: 12 });
+    expect(reader.payload).toHaveBeenCalledWith({ jobId: 'job', taskIndex: 3, entryId: 'log:00000000000000000001' });
+    expect(reader.page).toHaveBeenCalledWith({ threadId: 'old-thread', before: undefined, limit: 20 });
+    expect(reader.page).toHaveBeenCalledWith({ jobId: 'pruned', taskIndex: 0, threadId: 'old-thread', before: undefined, limit: undefined });
     expect(reader.payload).toHaveBeenCalledWith({ threadId: 'old-thread', entryId: 'log:00000000000000000001' });
     await expect(handlers.get('agents:task-transcript')!({ ...event, senderFrame: { url: 'https://evil.example' } }, { jobId: 'job', taskIndex: 0 }) as Promise<unknown>).rejects.toThrow('Only the Desktop application');
   });

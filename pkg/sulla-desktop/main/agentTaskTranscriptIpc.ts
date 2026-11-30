@@ -9,9 +9,7 @@ import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 
 export interface AgentTaskTranscriptReaderPort {
   page(request: AgentTaskTranscriptPageRequest): Promise<AgentTaskTranscriptPage>;
-  page(jobId: string, taskIndex: number, before?: string, limit?: number): Promise<AgentTaskTranscriptPage>;
   payload(request: AgentTaskTranscriptPayloadRequest): Promise<{ args: string; result: string }>;
-  payload(jobId: string, taskIndex: number, entryId: string): Promise<{ args: string; result: string }>;
 }
 
 export interface AgentTaskTranscriptAccess {
@@ -25,23 +23,27 @@ export class AgentTaskTranscriptIpcController implements IpcController {
   register(): void {
     this.ipc.handle('agents:task-transcript', async(event, input: AgentTaskTranscriptPageRequest) => {
       this.trusted(event);
-      const jobId = input?.jobId;
-      const taskIndex = input?.taskIndex;
-      if (typeof jobId === 'string' && typeof taskIndex === 'number') return this.reader.page(jobId, taskIndex, input.before, input.limit);
-      if (typeof input?.threadId === 'string' && jobId === undefined && taskIndex === undefined) return this.reader.page(input);
-      throw new Error('Invalid sub-agent task identity.');
+      const identity = this.identity(input, 'Invalid sub-agent task identity.');
+      return this.reader.page({ ...identity, before: typeof input.before === 'string' ? input.before : undefined, limit: typeof input.limit === 'number' ? input.limit : undefined });
     });
 
     this.ipc.handle('agents:task-transcript-payload', async(event, input: AgentTaskTranscriptPayloadRequest) => {
       this.trusted(event);
-      const jobId = input?.jobId;
-      const taskIndex = input?.taskIndex;
-      const entryId = input?.entryId;
-      if (typeof entryId !== 'string') throw new Error('Invalid sub-agent transcript payload identity.');
-      if (typeof jobId === 'string' && typeof taskIndex === 'number') return this.reader.payload(jobId, taskIndex, entryId);
-      if (typeof input?.threadId === 'string' && jobId === undefined && taskIndex === undefined) return this.reader.payload(input);
-      throw new Error('Invalid sub-agent transcript payload identity.');
+      if (typeof input?.entryId !== 'string') throw new Error('Invalid sub-agent transcript payload identity.');
+      const identity = this.identity(input, 'Invalid sub-agent transcript payload identity.');
+      return this.reader.payload({ ...identity, entryId: input.entryId });
     });
+  }
+
+  /** jobId + taskIndex (optionally with threadId as the pruned-job fallback), or threadId alone. */
+  private identity(input: { jobId?: unknown; taskIndex?: unknown; threadId?: unknown } | undefined, message: string): { jobId?: string; taskIndex?: number; threadId?: string } {
+    const threadId = typeof input?.threadId === 'string' ? input.threadId : undefined;
+    if (input?.threadId !== undefined && threadId === undefined) throw new Error(message);
+    if (typeof input?.jobId === 'string' && typeof input.taskIndex === 'number') {
+      return threadId === undefined ? { jobId: input.jobId, taskIndex: input.taskIndex } : { jobId: input.jobId, taskIndex: input.taskIndex, threadId };
+    }
+    if (threadId !== undefined && input?.jobId === undefined && input?.taskIndex === undefined) return { threadId };
+    throw new Error(message);
   }
 
   private trusted(event: Electron.IpcMainInvokeEvent): void {
