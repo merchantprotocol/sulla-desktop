@@ -3,293 +3,131 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { usesContainerVaultAuthority } from '../../../vault-broker';
-import { getDesktopVaultClient } from '../../services/DesktopVaultClient';
+import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
+
 import { getIntegrationService } from '../../services/IntegrationService';
+import type { IntegrationService } from '../../services/IntegrationService';
+import { getVaultKeyService } from '../../services/VaultKeyService';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
-import { isBridgeResolved, resolveBridge } from '../browser/resolve_bridge';
 
-interface AutofillResult {
-  success:      boolean;
-  runtimeReady: boolean;
-  usernameOk:   boolean;
-  passwordOk:   boolean;
-  error?:       string;
+type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getIntegrationValue' | 'getFormValues'>;
+type AutofillHandlerFactory = (service: WebsiteLoginService, access: AgentCredentialAccess) => WebsiteLoginAutofillHandler;
+
+interface WebsiteLoginTarget {
+  accountId: string;
+  accountName: string;
+  origin: string;
+  displayNameCandidate: string;
 }
 
 /**
- * Build the page-side autofill operation. Only booleans cross back into the
- * tool response; credential values remain inside the page execution call.
- */
-export function buildAutofillScript(username: string, password: string): string {
-  return `
-    (async function() {
-      var b = window.sullaBridge;
-      if (!b || typeof b.detectLoginForm !== 'function' || typeof b.setValue !== 'function') {
-        return {
-          success: false,
-          runtimeReady: false,
-          usernameOk: false,
-          passwordOk: false,
-          error: 'Browser runtime is not loaded',
-        };
-      }
-
-      var f = b.detectLoginForm();
-      if (!f || !f.hasLoginForm) {
-        return {
-          success: false,
-          runtimeReady: true,
-          usernameOk: false,
-          passwordOk: false,
-          error: 'No login form found',
-        };
-      }
-
-      var usernameExpected = ${ JSON.stringify(Boolean(username)) };
-      var passwordExpected = ${ JSON.stringify(Boolean(password)) };
-      var usernameSet = !usernameExpected;
-      var passwordSet = !passwordExpected;
-
-      if (usernameExpected && f.usernameHandle) {
-        usernameSet = b.setValue(f.usernameHandle, ${ JSON.stringify(username) });
-      }
-      if (passwordExpected && f.passwordHandle) {
-        passwordSet = b.setValue(f.passwordHandle, ${ JSON.stringify(password) });
-      }
-
-      // Give synchronous input/change handlers and one microtask a chance to
-      // reject or clear the assignment before claiming success.
-      await Promise.resolve();
-
-      var usernameOk = !usernameExpected || (
-        usernameSet && f.usernameField && String(f.usernameField.value || '').length > 0
-      );
-      var passwordOk = !passwordExpected || (
-        passwordSet && f.passwordField && String(f.passwordField.value || '').length > 0
-      );
-      var success = Boolean(usernameOk && passwordOk);
-
-      if (!success) {
-        var failed = [];
-        if (!usernameOk) failed.push('username');
-        if (!passwordOk) failed.push('password');
-        return {
-          success: false,
-          runtimeReady: true,
-          usernameOk: Boolean(usernameOk),
-          passwordOk: Boolean(passwordOk),
-          error: 'The page did not retain non-empty ' + failed.join(' and ') + ' field values',
-        };
-      }
-
-      // Preserve the existing autofill contract: submit only after both
-      // expected fields have been proven non-empty.
-      setTimeout(function() {
-        var pwEl = f.passwordField;
-        var form = pwEl && pwEl.closest ? pwEl.closest('form') : null;
-        if (form) {
-          if (typeof form.requestSubmit === 'function') { form.requestSubmit(); }
-          else { form.submit(); }
-        } else {
-          var container = pwEl ? pwEl.parentElement : document.body;
-          for (var d = 0; d < 5 && container; d++) {
-            var btn = container.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
-            if (btn) { btn.click(); break; }
-            container = container.parentElement;
-          }
-        }
-      }, 200);
-
-      return {
-        success: true,
-        runtimeReady: true,
-        usernameOk: Boolean(usernameOk),
-        passwordOk: Boolean(passwordOk),
-      };
-    })();
-  `;
-}
-
-/**
- * Vault Autofill Tool — fills a login form in the active browser tab, or in
- * an explicitly requested background tab. Passwords never enter the tool
- * response or LLM context.
+ * Vault Autofill Tool. It selects a website login from metadata, then calls
+ * the same main-process handler registered for vault:autofill. Credential
+ * values are read and injected only by that handler.
  */
 export class VaultAutofillWorker extends BaseTool {
   name = '';
   description = '';
-  private readonly credentialAccess = new AgentCredentialAccess();
+
+  private readonly serviceProvider: () => WebsiteLoginService;
+  private readonly handlerFactory: AutofillHandlerFactory;
+
+  constructor(
+    serviceProvider: () => WebsiteLoginService = getIntegrationService,
+    handlerFactory?: AutofillHandlerFactory,
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+  ) {
+    super();
+    this.serviceProvider = serviceProvider;
+    this.handlerFactory = handlerFactory ?? ((service, access) => new WebsiteLoginAutofillHandler(
+      () => service,
+      BrowserTabViewManager.getInstance(),
+      () => getVaultKeyService().isUnlocked(),
+      access,
+    ));
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    if (usesContainerVaultAuthority()) {
-      return {
-        successBoolean: false,
-        responseString: 'unsupported_secret_egress: agent browser autofill cannot receive container-vault credentials; use the isolated human vault UI.',
-      };
-    }
-    const { origin, assetId } = input;
+    const assetId = typeof input?.assetId === 'string' ? input.assetId.trim() : '';
+    if (!assetId) return this.response(false, 'Website login', this.originFrom(input?.origin) ?? 'unknown');
 
     try {
-      const service = getIntegrationService();
+      const service = this.serviceProvider();
       await service.initialize();
 
-      let targetAccountId = input['account_id'];
-      let credentialOrigin: string | undefined;
-
-      if (!targetAccountId && origin) {
-        const accounts = await service.getAccounts('website');
-        for (const acct of accounts) {
-          const savedAccountId = acct['account_id'];
-          const urlValue = await service.getIntegrationValue('website', 'website_url', savedAccountId);
-          if (!urlValue?.value) continue;
-          try {
-            const savedOrigin = new URL(urlValue.value).origin;
-            if (savedOrigin === origin) {
-              targetAccountId = savedAccountId;
-              credentialOrigin = savedOrigin;
-              break;
-            }
-          } catch { /* invalid saved URL */ }
-        }
-      }
-
-      if (!targetAccountId) {
-        return {
-          successBoolean: false,
-          responseString: `No saved credentials found for ${ origin || 'the specified account' }.`,
-        };
-      }
-
-      if (!credentialOrigin) {
-        const urlValue = await service.getIntegrationValue('website', 'website_url', targetAccountId);
-        if (urlValue?.value) {
-          try { credentialOrigin = new URL(urlValue.value).origin } catch { /* invalid saved URL */ }
-        }
-      }
-
-      if (origin && credentialOrigin && origin !== credentialOrigin) {
-        return {
-          successBoolean: false,
-          responseString: `Credential origin ${ credentialOrigin } does not match requested origin ${ origin }.`,
-        };
-      }
+      const target = await this.findTarget(service, input);
+      if (!target) return this.response(false, 'Website login', this.originFrom(input?.origin) ?? 'unknown');
 
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
-      const llmAccessValue = await service.getIntegrationValue('website', 'llm_access', targetAccountId);
-      const llmAccess = this.credentialAccess.levelFor({ storedLevel: llmAccessValue?.value, agentId });
+      const result = await this.handlerFactory(service, this.credentialAccess).handle({
+        accountId:            target.accountId,
+        tabId:                assetId,
+        agentId,
+        origin:               target.origin,
+        displayNameCandidate: target.displayNameCandidate,
+      });
 
-      if (!getDesktopVaultClient().isUnlocked() && (llmAccess === 'none' || llmAccess === 'metadata')) {
-        return {
-          successBoolean: false,
-          responseString: `Vault access denied. AI access for this credential is set to "${ llmAccess }". The user must grant "autofill" or "full" access to allow AI-initiated autofill.`,
-        };
-      }
+      const accountName = result.accountNameSafe ? target.accountName : 'Website login';
+      return this.response(result.filled, accountName, target.origin, !result.allowed);
+    } catch {
+      return this.response(false, 'Website login', this.originFrom(input?.origin) ?? 'unknown');
+    }
+  }
 
-      const resolution = await resolveBridge(assetId);
-      if (!isBridgeResolved(resolution)) return resolution;
+  private async findTarget(service: WebsiteLoginService, input: any): Promise<WebsiteLoginTarget | null> {
+    const requestedAccountId = typeof input?.account_id === 'string'
+      ? input.account_id.trim()
+      : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
+    const requestedOrigin = typeof input?.origin === 'string' && input.origin.trim()
+      ? this.originFrom(input.origin)
+      : undefined;
+    if (typeof input?.origin === 'string' && input.origin.trim() && !requestedOrigin) return null;
 
-      let targetUrl: string;
-      try {
-        targetUrl = await resolution.bridge.getPageUrl();
-      } catch (err) {
-        return {
-          successBoolean: false,
-          responseString: `[${ resolution.assetId }] Could not inspect the target tab URL: ${ err instanceof Error ? err.message : 'Unknown error' }`,
-        };
-      }
+    const accounts = await service.getAccounts('website');
+    for (const account of accounts) {
+      if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
-      let targetOrigin: string;
-      try {
-        targetOrigin = new URL(targetUrl).origin;
-      } catch {
-        return {
-          successBoolean: false,
-          responseString: `[${ resolution.assetId }] Target tab has an invalid URL (${ targetUrl || 'empty' }); credentials were not filled.`,
-        };
-      }
+      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id);
+      const origin = this.originFrom(urlValue?.value);
+      if (!origin || (requestedOrigin && origin !== requestedOrigin)) continue;
 
-      const expectedOrigin = origin || credentialOrigin;
-      if (expectedOrigin && targetOrigin !== expectedOrigin) {
-        return {
-          successBoolean: false,
-          responseString: `[${ resolution.assetId }] Target tab origin ${ targetOrigin } does not match credential origin ${ expectedOrigin }; credentials were not filled.`,
-        };
-      }
-
-      const targetHost = new URL(targetUrl).hostname;
-      let username = '';
-      let password = '';
-      const vault = getDesktopVaultClient();
-      if (vault.isUnlocked()) {
-        username = await vault.resolveCredential({
-          integrationId: 'website',
-          accountId:     targetAccountId,
-          property:      'username',
-          agentId,
-          level:         'autofill',
-          host:          targetHost,
-        }) ?? '';
-        password = await vault.resolveCredential({
-          integrationId: 'website',
-          accountId:     targetAccountId,
-          property:      'password',
-          agentId,
-          level:         'autofill',
-          host:          targetHost,
-        }) ?? '';
-      }
-      if (!username && !password) {
-        // Verified migration fallback. The legacy rows remain read-only and are
-        // used only when no corresponding v2 item/value exists.
-        const usernameValue = await service.getIntegrationValue('website', 'username', targetAccountId);
-        const passwordValue = await service.getIntegrationValue('website', 'password', targetAccountId);
-        username = usernameValue?.value || '';
-        password = passwordValue?.value || '';
-      }
-      if (!username && !password) {
-        return { successBoolean: false, responseString: 'Saved credentials are empty for this account.' };
-      }
-
-      let fillResult: AutofillResult;
-      try {
-        fillResult = await resolution.bridge.execInPageStrict(buildAutofillScript(username, password)) as AutofillResult;
-      } catch (err) {
-        return {
-          successBoolean: false,
-          responseString: `[${ resolution.assetId }] Autofill injection failed: ${ err instanceof Error ? err.message : 'Unknown error' }`,
-        };
-      }
-
-      if (!fillResult || typeof fillResult !== 'object') {
-        return {
-          successBoolean: false,
-          responseString: `[${ resolution.assetId }] Autofill returned no verification result; credentials were not confirmed in the target tab.`,
-        };
-      }
-
-      const verified = fillResult.success === true &&
-        fillResult.runtimeReady === true &&
-        (!username || fillResult.usernameOk === true) &&
-        (!password || fillResult.passwordOk === true);
-
-      if (!verified) {
-        const reason = fillResult.error || 'the page did not confirm the expected fields';
-        return {
-          successBoolean: false,
-          responseString: `[${ resolution.assetId }] Autofill failed for ${ targetOrigin }: ${ reason }.`,
-        };
-      }
-
+      const candidate = typeof account.label === 'string' ? account.label.trim() : '';
       return {
-        successBoolean: true,
-        responseString: `[${ resolution.assetId }] Autofill verified non-empty credential fields for ${ targetOrigin }. The password was not included in this response.`,
-      };
-    } catch (error) {
-      return {
-        successBoolean: false,
-        responseString: `Vault autofill error: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        accountId:            account.account_id,
+        accountName:          this.displayNameFrom(candidate),
+        origin,
+        displayNameCandidate: candidate,
       };
     }
+
+    return null;
+  }
+
+  /** Return only a canonical HTTP(S) origin; paths and URL userinfo never leave the main process. */
+  private originFrom(value: unknown): string | null {
+    if (typeof value !== 'string' || !value) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private displayNameFrom(candidate: string): string {
+    const safe = candidate.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return safe && !safe.includes('@') ? safe : 'Website login';
+  }
+
+  private response(filled: boolean, accountName: string, origin: string, notAllowed = false): ToolResponse {
+    const result = { filled, accountName, origin };
+    const prefix = notAllowed ? 'not allowed; ' : '';
+    return {
+      successBoolean: filled,
+      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }`,
+      result,
+    };
   }
 }
