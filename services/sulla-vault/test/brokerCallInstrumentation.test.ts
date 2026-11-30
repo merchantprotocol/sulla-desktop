@@ -148,6 +148,31 @@ describe('broker call instrumentation', () => {
     expect(fixture.logs.join('\n')).not.toContain(marker);
   });
 
+  it('keeps the caller call id when upstream stream headers use the reserved name', async() => {
+    // risk: traceability — an upstream header must not split the response correlation id from its timing record.
+    const fixture = new BrokerRouteFixture();
+    fixtures.push(fixture);
+    fixture.executeStream.mockImplementationOnce(async(_input: unknown, _serviceId: string, _token: string | undefined, sink: {
+      start(status: number, headers: Record<string, string>): void;
+      write(chunk: Buffer): boolean;
+      end(): void;
+    }) => {
+      sink.start(200, { 'X-Sulla-Call-Id': 'upstream-collision', 'content-type': 'text/plain' });
+      sink.write(Buffer.from('synthetic response'));
+      sink.end();
+    });
+    await fixture.start();
+    const response = await fixture.post('/v1/broker/execute-stream', { operation: 'synthetic-stream' }, {
+      'x-sulla-call-id': 'caller-stream-id',
+    });
+    await response.arrayBuffer();
+    const lines = await fixture.waitForTimingLine();
+    expect(lines).toHaveLength(1);
+    expect(response.headers.get('x-sulla-call-id')).toBe('caller-stream-id');
+    expect(timingPayload(lines[0]).callId).toBe('caller-stream-id');
+    expectAllStageKeys(timingPayload(lines[0]));
+  });
+
   it('writes one complete timing line for an upstream failure', async() => {
     // risk: availability — failed provider calls still need a joined stage record and end reason.
     const fixture = new BrokerRouteFixture();

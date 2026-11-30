@@ -44,7 +44,10 @@ export class BrokerExecutionRoutes {
           start: (status, headers) => {
             timeline?.setStatus(status);
             response.status(status);
-            for (const [name, value] of Object.entries(headers)) response.setHeader(name, value);
+            for (const [name, value] of Object.entries(headers)) {
+              if (name.toLowerCase() === 'x-sulla-call-id') continue;
+              response.setHeader(name, value);
+            }
             response.flushHeaders();
           },
           write: chunk => { timeline?.addResponseBytes(chunk.byteLength); return response.write(chunk); },
