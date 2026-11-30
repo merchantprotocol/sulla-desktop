@@ -113,7 +113,7 @@ export function formatQuestionResolution(
   timeoutMs:  number,
 ): string {
   if (resolution.status === 'timed_out') {
-    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains in For You. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
+    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains open as a card in this chat and in Decide. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
   }
 
   if (!resolution.answers.length) {
@@ -133,7 +133,7 @@ export function formatQuestionResolution(
 export function formatQuestionReceipt(id: string, answerSaved = false, parked = false, parentMayAnswer = false): string {
   const state = answerSaved
     ? `The answer is already saved and queued (request ${ id }).`
-    : `The question is saved in For You (request ${ id }); it remains open until answered or dismissed.`;
+    : `The question is saved as a card in this chat and in Decide (request ${ id }); it remains open until answered or dismissed.`;
   const answerer = answerSaved
     ? 'The answer identifies who answered.'
     : parentMayAnswer
