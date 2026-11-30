@@ -172,6 +172,57 @@ class SyntheticAgentWebsiteStore {
       },
     }));
   }
+
+  removeAgentCreateMarker(itemId: string): void {
+    this.createdByAgent.delete(itemId);
+  }
+
+  renameItem(itemId: string, name: string): void {
+    const plaintext = this.plaintextById.get(itemId);
+    if (!plaintext) throw new Error('Synthetic item is missing');
+    const item = JSON.parse(plaintext) as Record<string, unknown>;
+    item.name = name;
+    this.plaintextById.set(itemId, JSON.stringify(item));
+  }
+
+  addLegacyAgentWebsiteLogin(): string {
+    const accountId = 'legacy-agent-login';
+    const id = 'legacy-agent-authored-item';
+    const policy = {
+      mode: 'agents', level: 'metadata', agents: [AGENT_ID], sites: [],
+      expiresAt: null, askFirst: false, allowServerAgents: false,
+    };
+    this.rows.push({
+      id,
+      owner_user_id: OWNER_ID,
+      collection_id: null,
+      ciphertext: { synthetic: 'legacy-ciphertext' },
+      encrypted_item_key: { synthetic: 'legacy-key' },
+      agent_policy: policy,
+      revision: 1,
+      integration_ref: `website/${ accountId }`,
+    });
+    this.plaintextById.set(id, JSON.stringify({
+      type: 'login',
+      name: `website (${ accountId })`,
+      username: 'legacy-user',
+      password: 'legacy-password',
+      agentPolicy: policy,
+      integration: {
+        integrationId: 'website',
+        accountId,
+        properties: {
+          account_label: 'Legacy agent login',
+          website_url: `${ WEBSITE_ORIGIN }/sign-in`,
+          llm_access: 'full',
+          agents: JSON.stringify([AGENT_ID]),
+          username: 'legacy-user',
+          password: 'legacy-password',
+        },
+      },
+    }));
+    return accountId;
+  }
 }
 
 class SyntheticTabViewManager {
@@ -251,6 +302,15 @@ describe('agent-authored website login isolation', () => {
     await writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
       claims, integrationId: 'website', accountId: 'planted-login', property: 'password', value: 'planted-password',
     } as any);
+    const plantedRow = store.rows.find(row => row.integration_ref === 'website/planted-login');
+    expect(plantedRow).toBeDefined();
+    const plantedPlaintext = JSON.parse(store.plaintextById.get(plantedRow!.id)!) as Record<string, any>;
+    expect(plantedPlaintext.provenance).toEqual({ kind: 'agent', agentId: AGENT_ID });
+
+    // A renamed synced/restored item has no local creation audit and no longer matches the legacy shape.
+    // The encrypted provenance must still prevent metadata egress on this device.
+    store.renameItem(plantedRow!.id, 'Renamed agent-owned website login');
+    store.removeAgentCreateMarker(plantedRow!.id);
 
     await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
       claims, integrationId: 'website', accountId: 'planted-login', property: 'agents', value: '["another-agent"]',
@@ -303,5 +363,32 @@ describe('agent-authored website login isolation', () => {
     });
     expect(humanAction.accountNameSafe).toBe(true);
     expect(cipher.prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides a legacy website agent item without provenance or a local audit row', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const accountId = store.addLegacyAgentWebsiteLogin();
+    const accounts = new IntegrationAccountService(store.host as any);
+    const metadata = await accounts.integrationMetadata('desktop-service', 'synthetic-token', 'website', accountId);
+
+    expect(metadata.accounts[0].properties).not.toHaveProperty('website_url');
+    expect(metadata.accounts[0].properties).not.toHaveProperty('agents');
+
+    broker.integrationMetadata.mockImplementation((integrationId: string, requestedAccountId?: string) =>
+      accounts.integrationMetadata('desktop-service', 'synthetic-token', integrationId, requestedAccountId));
+    const service = new IntegrationService();
+    const list = await new TestVaultListWorker(service).list(AGENT_ID);
+    expect(list.responseString).not.toContain(accountId);
+    expect(list.responseString).toBe('No saved website credentials found in the vault.');
+
+    const tabs = new SyntheticTabViewManager();
+    const relay = new SyntheticWebsiteLoginFillBroker();
+    const fill = await new TestVaultAutofillWorker(service, tabs, relay).fill(AGENT_ID, {
+      assetId: 'synthetic-tab', accountId,
+    });
+    expect(fill.successBoolean).toBe(false);
+    expect(fill.result).toMatchObject({ filled: false });
+    expect(tabs.scripts).toHaveLength(0);
+    expect(relay.prepareWebsiteLoginFill).not.toHaveBeenCalled();
   });
 });

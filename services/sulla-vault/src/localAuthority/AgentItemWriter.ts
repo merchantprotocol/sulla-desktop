@@ -18,6 +18,7 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow, UnlockedKeys } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { WebsiteLoginItemProvenance } from './WebsiteLoginItemProvenance.js';
 
 /**
  * Broker-side writes by agents: create/update logins and integration credentials an agent owns,
@@ -25,7 +26,10 @@ import { LocalVaultError } from './LocalVaultError.js';
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class AgentItemWriter {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly websiteLoginProvenance: WebsiteLoginItemProvenance = new WebsiteLoginItemProvenance(),
+  ) {}
 
   private validateAgentWriteClaims(claims: BrokerClaims, callerId: string, token: string | undefined): UnlockedKeys {
     this.host.requireBrokerIdentity(callerId, token);
@@ -137,6 +141,7 @@ export class AgentItemWriter {
       const item = JSON.parse(await this.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey, { itemId: row.id, ownerId: keys.userId })) as VaultItemPlaintext;
       item.integration ??= { integrationId, accountId, properties: {} };
       item.integration.properties[property] = String(input.value);
+      if (integrationId === 'website') this.websiteLoginProvenance.markAgentCreated(item, input.claims.agent_id);
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const updated = await this.host.runTransaction(async client => {
         const result = await this.host.itemRepository.updateCiphertextIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, row.id, row.revision], client);
@@ -151,6 +156,7 @@ export class AgentItemWriter {
   private async createAgentIntegrationItem(keys: UnlockedKeys, input: BrokerIntegrationCredentialWriteRequest, integrationId: string, accountId: string, property: string): Promise<BrokerVaultItemWriteResponse> {
     const id = randomUUID();
     const item: VaultItemPlaintext = { type: 'login', name: `${ integrationId } (${ accountId })`, integration: { integrationId, accountId, properties: { [property]: String(input.value) } }, agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false } };
+    if (integrationId === 'website') this.websiteLoginProvenance.markAgentCreated(item, input.claims.agent_id);
     const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });
     const revision = await this.host.runTransaction(async client => {
       const created = await this.host.itemRepository.insertAgentIntegrationItem<{ revision: number }>([id, keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy, `${ integrationId }/${ accountId }`], client);

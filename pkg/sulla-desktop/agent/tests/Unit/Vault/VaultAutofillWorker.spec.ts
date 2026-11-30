@@ -212,7 +212,7 @@ describe('VaultAutofillWorker', () => {
 
     expect(result.successBoolean).toBe(false);
     expect(result.responseString).toContain('not allowed');
-    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test' });
+    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'policy_denied' });
     expect(tabs.scripts).toHaveLength(0);
   });
 
@@ -237,7 +237,7 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
     expect(result.successBoolean).toBe(false);
-    expect(result.result).toEqual({ filled: false, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'origin_mismatch' });
     expect(tabs.scripts).toHaveLength(0);
   });
 
@@ -277,7 +277,7 @@ describe('VaultAutofillWorker', () => {
     );
 
     for (const accountId of [undefined, '   ', 'missing-account']) {
-      const result = await handler.handle({ accountId, tabId: 'tab-one', origin: 'https://login.example.test' });
+      const result = await handler.handle({ accountId, tabId: 'tab-one', agentId: 'qa-agent', origin: 'https://login.example.test' });
       expect(result.filled).toBe(false);
     }
     expect(tabs.scripts).toHaveLength(2);
@@ -328,11 +328,11 @@ describe('VaultAutofillWorker', () => {
       displayNameCandidate: 'Personal mail',
     });
 
-    expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'allowed', 'filled']);
-    expect(Object.values(result).every(value => typeof value === 'boolean')).toBe(true);
+    expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'allowed', 'filled', 'reason']);
+    expect(Object.entries(result).every(([key, value]) => key === 'reason' ? value === 'fill_failed' : typeof value === 'boolean')).toBe(true);
     expect(result).not.toHaveProperty('username');
     expect(result).not.toHaveProperty('password');
-    expect(result).toEqual({ allowed: true, filled: false, accountNameSafe: true });
+    expect(result).toEqual({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });
     expect(JSON.stringify(result)).not.toContain(username);
     expect(JSON.stringify(result)).not.toContain(password);
   });

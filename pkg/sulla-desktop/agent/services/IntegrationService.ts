@@ -72,7 +72,7 @@ const LOCAL_METADATA_PROPERTIES = new Set([
   'token_type',
   'scope',
 ]);
-const WEBSITE_LOGIN_METADATA_PROPERTIES = new Set(['website_url', 'agents']);
+const WEBSITE_LOGIN_METADATA_PROPERTIES: readonly string[] = Object.freeze(['website_url', 'agents']);
 
 type IntegrationValueCallback = (value: IntegrationValue, action: 'created' | 'updated' | 'deleted') => void;
 
@@ -603,7 +603,7 @@ export class IntegrationService {
       const websiteLoginMetadataAllowed = integrationId === 'website' && options.strict === true;
       const updatedAt = new Date(0);
       return entries
-        .filter(([property]) => websiteLoginMetadataAllowed || !WEBSITE_LOGIN_METADATA_PROPERTIES.has(property))
+        .filter(([property]) => websiteLoginMetadataAllowed || !WEBSITE_LOGIN_METADATA_PROPERTIES.includes(property))
         .map(([property, value], index) => ({
           value_id:       -(index + 1),
           integration_id: integrationId,
@@ -659,7 +659,7 @@ export class IntegrationService {
     options: { strict?: boolean } = {},
   ): Promise<IntegrationValue | null> {
     if (usesContainerVaultAuthority()) {
-      const isWebsiteLoginMetadata = integrationId === 'website' && options.strict === true && WEBSITE_LOGIN_METADATA_PROPERTIES.has(property);
+      const isWebsiteLoginMetadata = integrationId === 'website' && options.strict === true && WEBSITE_LOGIN_METADATA_PROPERTIES.includes(property);
       if (!LOCAL_METADATA_PROPERTIES.has(property) && !isWebsiteLoginMetadata) {
         throw new Error('unsupported_secret_egress: use an authenticated outbound vault broker operation');
       }

@@ -15,6 +15,7 @@ import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
+import { WebsiteLoginItemProvenance } from './WebsiteLoginItemProvenance.js';
 
 /**
  * Integration accounts: safe metadata reads, the active-account choice, Desktop-imported and
@@ -22,7 +23,10 @@ import { BrokerCredentialFields } from './BrokerCredentialFields.js';
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class IntegrationAccountService {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly websiteLoginProvenance: WebsiteLoginItemProvenance = new WebsiteLoginItemProvenance(),
+  ) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
   async backupCredentials(itemId:string,kind:'s3'|'nas',target:string):Promise<Record<string,string>> {
@@ -73,12 +77,14 @@ export class IntegrationAccountService {
         { itemId: item.id, ownerId: keys.userId },
       )) as VaultItemPlaintext;
       this.host.requireGeneration(generation);
+      const accountId = item.integration_ref.slice(integrationId.length + 1);
       const sourceProperties = plaintext.integration?.properties ?? {};
+      const provenanceAuthored = integrationId === 'website' && this.websiteLoginProvenance.isAgentCreated(plaintext, accountId);
       const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId, {
         // A missing marker is unsafe too: production SQL always returns the audit-backed boolean.
-        agentAuthored: item.created_by_agent !== false,
+        // The encrypted provenance and exact legacy shape survive sync, restore, and held-record approval.
+        agentAuthored: item.created_by_agent !== false || provenanceAuthored,
       });
-      const accountId = item.integration_ref.slice(integrationId.length + 1);
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)
         .some(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0);

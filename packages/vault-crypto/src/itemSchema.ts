@@ -67,6 +67,8 @@ export interface VaultItemPlaintext {
     collectionIds?: string[]; reprompt?: number; createdAt?: string; revisedAt?: string;
     deletedAt?: string; attachments?: Array<Record<string, unknown>>;
   };
+  /** Creator provenance stays encrypted so agent-written website metadata remains hidden after sync or restore. */
+  provenance?: { kind: 'agent'; agentId: string };
   /** Optional Desktop migration link. Values remain inside the encrypted item. */
   integration?: {
     integrationId: string;
