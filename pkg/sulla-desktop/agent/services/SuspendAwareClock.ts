@@ -13,7 +13,7 @@ export interface ClockTimeSources {
 /** Production sources: Date.now and process.hrtime. */
 export class ProcessClockTimeSources implements ClockTimeSources {
   wallTime(): number { return Date.now() }
-  monotonicTime(): number { return Number(process.hrtime.bigint() / 1_000_000n) }
+  monotonicTime(): number { return Number(process.hrtime.bigint() / BigInt(1_000_000)) }
 }
 
 /** Creates one suspend-aware clock per run from injected time sources, so tests can control both. */
@@ -39,7 +39,7 @@ export class SuspendAwareClock {
 
   constructor(
     private readonly wallTime: () => number = () => Date.now(),
-    private readonly monotonicTime: () => number = () => Number(process.hrtime.bigint() / 1_000_000n),
+    private readonly monotonicTime: () => number = () => Number(process.hrtime.bigint() / BigInt(1_000_000)),
     private readonly clockSkewToleranceMs = 2_000,
   ) {
     this.logicalTime = this.previousWallTime = wallTime();
