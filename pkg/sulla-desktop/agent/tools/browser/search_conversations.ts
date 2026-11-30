@@ -18,6 +18,8 @@ const MESSAGES_DEFAULT_LIMIT = 40;
 const PER_MESSAGE_CHAR_CAP = 600;
 /** Overall transcript character budget (keeps the recall payload compact). */
 const TRANSCRIPT_CHAR_BUDGET = 8000;
+/** Keep each tool input/result compact in the agent-to-agent transcript. */
+const TOOL_STEP_SUMMARY_CHAR_CAP = 250;
 
 /**
  * Render a single stored message's content (string OR content-block array) to
@@ -68,55 +70,100 @@ type LogTranscript = {
   incompleteReason?: string;
 };
 
-/** Read a conversation_history.log_file without claiming a complete transcript
- * when the file is absent, truncated, or contains malformed JSONL. */
-async function readLogTranscript(logFile: string): Promise<LogTranscript> {
-  if (!fs.existsSync(logFile)) {
-    return { messages: [], complete: false, incompleteReason: `log file is missing (${ logFile })` };
-  }
+type TranscriptFileSystem = Pick<typeof fs, 'existsSync' | 'createReadStream'>;
+type TranscriptLineReader = Pick<typeof readline, 'createInterface'>;
 
-  const messages: Array<{ role?: string; content?: any }> = [];
-  let malformedLines = 0;
-  let sawCompletion = false;
-  const fileStream = fs.createReadStream(logFile, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
+/** Reads durable conversation events and keeps logged tool redaction markers intact. */
+class ConversationLogTranscriptReader {
+  constructor(
+    private readonly fileSystem: TranscriptFileSystem = fs,
+    private readonly lineReader: TranscriptLineReader = readline,
+  ) {}
 
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let event: any;
-      try {
-        event = JSON.parse(trimmed);
-      } catch {
-        malformedLines++;
-        continue;
-      }
-
-      if (event.type === 'message' && event.role && event.content != null) {
-        messages.push({ role: event.role, content: event.content });
-      } else if (event.type === 'tool_call') {
-        messages.push({
-          role: 'assistant',
-          content: `[tool_call: ${ event.toolName || 'tool' }]`,
-        });
-      } else if (event.type === 'graph_completed') {
-        sawCompletion = event.status === 'completed';
-      }
+  async readLogTranscript(logFile: string): Promise<LogTranscript> {
+    if (!this.fileSystem.existsSync(logFile)) {
+      return { messages: [], complete: false, incompleteReason: `log file is missing (${ logFile })` };
     }
-  } finally {
-    rl.close();
+
+    const messages: Array<{ role?: string; content?: any }> = [];
+    let malformedLines = 0;
+    let sawCompletion = false;
+    const fileStream = this.fileSystem.createReadStream(logFile, { encoding: 'utf-8' });
+    const rl = this.lineReader.createInterface({ input: fileStream, crlfDelay: Infinity });
+
+    try {
+      for await (const line of rl) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let event: any;
+        try {
+          event = JSON.parse(trimmed);
+        } catch {
+          malformedLines++;
+          continue;
+        }
+
+        if (event.type === 'message' && event.role && event.content != null) {
+          messages.push({ role: event.role, content: event.content });
+        } else if (event.type === 'tool_call') {
+          messages.push({ role: 'assistant', content: this.renderToolCall(event) });
+        } else if (event.type === 'graph_completed') {
+          sawCompletion = event.status === 'completed';
+        }
+      }
+    } finally {
+      rl.close();
+    }
+
+    const incompleteReason = malformedLines > 0
+      ? `${ malformedLines } malformed JSONL line(s)`
+      : (!sawCompletion ? 'no completed graph event' : undefined);
+
+    return {
+      messages,
+      complete: !incompleteReason,
+      ...(incompleteReason ? { incompleteReason } : {}),
+    };
   }
 
-  const incompleteReason = malformedLines > 0
-    ? `${ malformedLines } malformed JSONL line(s)`
-    : (!sawCompletion ? 'no completed graph event' : undefined);
+  private renderToolCall(event: any): string {
+    const toolName = typeof event.toolName === 'string' && event.toolName.trim() ? event.toolName : 'tool';
+    const args = event.args;
+    const command = args && typeof args === 'object' && typeof args.command === 'string' ? args.command : undefined;
+    const extraArgs = command !== undefined && args && typeof args === 'object'
+      ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'command'))
+      : undefined;
+    const extraInput = extraArgs && Object.keys(extraArgs).length > 0 ? ` · input: ${ this.stringify(extraArgs) }` : '';
+    const inputSummary = command !== undefined
+      ? `${ toolName === 'command_execution' ? 'Command' : `Command (${ toolName })` }: ${ command }${ extraInput }`
+      : `Tool: ${ toolName }${ args == null ? '' : ` · input: ${ this.stringify(args) }` }`;
+    const input = this.truncate(inputSummary);
+    const result = event.result == null ? '' : ` · result: ${ this.truncate(this.stringifyResult(event.result)) }`;
+    return `${ input }${ result }`;
+  }
 
-  return {
-    messages,
-    complete: !incompleteReason,
-    ...(incompleteReason ? { incompleteReason } : {}),
-  };
+  private stringifyResult(result: unknown): string {
+    if (typeof result === 'object' && result !== null && !Array.isArray(result)) {
+      const record = result as Record<string, unknown>;
+      const parts: string[] = [];
+      if (record.result != null) parts.push(this.stringify(record.result));
+      if (record.error != null) parts.push(`error: ${ this.stringify(record.error) }`);
+      if (parts.length > 0) return parts.join(' · ');
+    }
+    return this.stringify(result);
+  }
+
+  private stringify(value: unknown): string {
+    if (typeof value === 'string') return value;
+    try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
+  }
+
+  private truncate(value: string): string {
+    const summary = value.trim();
+    return summary.length > TOOL_STEP_SUMMARY_CHAR_CAP
+      ? `${ summary.slice(0, TOOL_STEP_SUMMARY_CHAR_CAP) }… [truncated]`
+      : summary;
+  }
 }
 
 /**
@@ -126,6 +173,7 @@ async function readLogTranscript(logFile: string): Promise<LogTranscript> {
 export class SearchConversationsWorker extends BaseTool {
   name = '';
   description = '';
+  private readonly logTranscriptReader = new ConversationLogTranscriptReader();
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
@@ -276,7 +324,7 @@ export class SearchConversationsWorker extends BaseTool {
         // of partial work, never a fabricated completed transcript.
         let logTranscript: LogTranscript | null = null;
         if (messages.length === 0 && record?.log_file) {
-          logTranscript = await readLogTranscript(record.log_file);
+          logTranscript = await this.logTranscriptReader.readLogTranscript(record.log_file);
           messages = logTranscript.messages;
         }
 
