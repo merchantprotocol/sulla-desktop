@@ -30,6 +30,7 @@ import WorkflowsSection from '@pkg/components/settings/sections/WorkflowsSection
 import { useEngineSettings } from '@pkg/composables/preferences/useEngineSettings';
 import { useConfigurationLoad } from '@pkg/composables/useConfigurationLoad';
 import { useTheme } from '@pkg/composables/useTheme';
+import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { PREFERENCES_NAV, PreferencesSectionId, resolvePreferencesSection } from '@pkg/utils/preferencesModel';
 
@@ -44,6 +45,7 @@ useTheme();
 
 const store = useStore();
 const engine = useEngineSettings();
+const buildIdentity = new BuildIdentityDisplay();
 
 const SECTIONS: Record<PreferencesSectionId, unknown> = {
   general:     GeneralSection,
@@ -128,6 +130,8 @@ function onUpdaterState(_event: unknown, state: { currentVersion: string, update
   updateAvailable.value = state.updateAvailable;
 }
 
+const displayVersion = computed(() => buildIdentity.withVersion(version.value));
+
 const { loading, error: loadError, start: load } = useConfigurationLoad(async() => {
   // These reads use the local command server, not the VM database.
   await store.dispatch('credentials/fetchCredentials');
@@ -209,7 +213,7 @@ onBeforeUnmount(() => {
               class="dot"
               :class="{ warn: updateAvailable }"
             />
-            <span>Sulla Desktop <b>{{ version }}</b></span>
+            <span :title="buildIdentity.fullShaTooltip">Sulla Desktop <b>{{ displayVersion }}</b></span>
             <span class="r">{{ updateAvailable ? 'Update ready' : 'Latest' }}</span>
           </div>
         </div>
