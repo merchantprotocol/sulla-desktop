@@ -9,6 +9,19 @@ export interface ConversationOrganizationOption {
 
 export type ConversationServerVisibility = 'public' | 'organization';
 
+/** Discover state shown in the server dialog preview; the current create IPC does not persist it. */
+export type ConversationServerDiscoverability = 'listed' | 'invite_only';
+
+/** Agent posting policy shown in the server dialog preview; the current create IPC does not persist it. */
+export type ConversationServerAgentPosting = 'off' | 'mention' | 'free';
+
+export type ConversationServerPreviewChannelKind = 'text' | 'support' | 'a2a';
+
+export interface ConversationServerPreviewChannel {
+  readonly name: string;
+  readonly kind: ConversationServerPreviewChannelKind;
+}
+
 export type CreateConversationServerRequest =
   | { name: string; visibility: 'public' }
   | { name: string; visibility: 'organization'; orgId: string };

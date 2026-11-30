@@ -24,6 +24,7 @@ export class DesktopControlRoutes {
     private readonly filesKeyBundleAuthority: VaultFilesKeyBundleAuthority,
     private readonly health: PostgresVaultHealthRepository,
     private readonly input: VaultRequestInput,
+    private readonly buildCommitSha = 'unknown',
   ) {}
 
   register(app: express.Express): void {
@@ -37,10 +38,10 @@ export class DesktopControlRoutes {
         // Report unhealthy while Postgres is down; keep the process (and logs) calm.
         if (!isTransientDbError(error)) throw error;
         warnDatabaseUnavailable(error);
-        response.status(503).json({ ok: false, error: 'database_unavailable' });
+        response.status(503).json({ ok: false, error: 'database_unavailable', commitSha: this.buildCommitSha });
         return;
       }
-      response.json({ ok: true, mode: config.mode });
+      response.json({ ok: true, mode: config.mode, commitSha: this.buildCommitSha });
     });
 
     app.use('/v1/desktop/files', createFilesKeyBundleRouter(filesKeyBundleAuthority!, {

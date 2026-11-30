@@ -22,6 +22,7 @@ class VueSfcTestPlugin implements Plugin {
     const { descriptor, errors } = parse(source, { filename: id });
 
     if (errors.length) throw errors[0];
+    if (!descriptor.script && !descriptor.scriptSetup) return null;
     const compiled = compileScript(descriptor, {
       id:       `data-v-${ Buffer.from(id).toString('hex').slice(-8) }`,
       inlineTemplate: true,
@@ -75,6 +76,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabGroupPopoverBridge.spec.ts',
     // Conversations Discover (S4)
     'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationInviteTokenParser.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryGateway.spec.ts',
     'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',

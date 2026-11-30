@@ -5,8 +5,20 @@
 import type { cloudRequest } from './cloud/cloudFetch';
 import { ConversationServerIdRule } from '../shared/conversationDiscoveryContract';
 import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
+import { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
 import type {
-  A2aErrorCode,
+  ConversationA2aPostResult,
+  ConversationA2aUnknownStateResult,
+  ConversationChannelDto,
+  ConversationChannelMessage,
+  ConversationDiscoverServer,
+  ConversationServerDto,
+  ConversationServerMemberDto,
+  ConversationServerMembershipResult,
+  ConversationServerNotificationLevel,
+  CreateConversationServerInput,
+} from './ConversationServersCloudTypes';
+import type {
   A2aPostRequest,
   A2aPostResult,
   AgentRegistration,
@@ -14,93 +26,24 @@ import type {
   ConversationA2aMessage,
 } from '../shared/conversationServerA2a';
 
-export type ConversationServerNotificationLevel = 'all' | 'mentions' | 'nothing';
+export { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
+export type {
+  ConversationA2aPostResult,
+  ConversationA2aUnknownStateResult,
+  ConversationChannelMessage,
+  ConversationChannelSummary,
+  ConversationDiscoverServer,
+  ConversationServerDiscoverMetadata,
+  ConversationServerDiscovery,
+  ConversationServerMembershipResult,
+  ConversationServerNotificationLevel,
+  ConversationServerSummary,
+  CreateConversationServerInput,
+} from './ConversationServersCloudTypes';
+
 type CloudRequester = typeof cloudRequest;
 type DeviceIdReader = () => Promise<string>;
 type Delay = (milliseconds: number) => Promise<void>;
-
-export type ConversationServerSummary = ConversationServerDto;
-export type CreateConversationServerInput = { name: string; visibility: 'public' } | { name: string; visibility: 'organization'; orgId: string };
-export type ConversationChannelSummary = ConversationChannelDto;
-export type ConversationServerDiscovery = 'listed' | 'unlisted' | 'invite_only';
-/** Staff-managed Discover facts Cloud attaches to listed public servers; absent when neither applies. */
-export type ConversationServerDiscoverMetadata = { official?: true; popularity?: { rank: number; expiresAt: number } };
-type ConversationServerDto = {
-  id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: ConversationServerNotificationLevel;
-  discovery?: ConversationServerDiscovery; joined?: boolean; createdAt?: string; discoverMetadata?: ConversationServerDiscoverMetadata;
-};
-/** Display-only Discover row: owner and notification fields never leave the main process. */
-export type ConversationDiscoverServer = Pick<ConversationServerDto, 'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata'> & { visibility: 'public' };
-/** Membership confirmation Cloud returns for both public join and invite redemption. */
-export type ConversationServerMembershipResult = { serverId: string; joined: true };
-
-/** Carries the Cloud HTTP status without echoing request input (invite tokens) into the message. */
-export class ConversationServerMembershipError extends Error {
-  constructor(public readonly status?: number) {
-    super('Conversation server membership request failed');
-    this.name = 'ConversationServerMembershipError';
-  }
-}
-type ConversationChannelDto = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[] };
-export type ConversationChannelMessage = {
-  id: string; seq: number; authorUserId: string; authorAgentId?: string | null; kind: string; body: string; createdAt: string;
-  serverId?: string; channelId?: string; mentions?: string[]; editedAt?: string | null; threadRootId?: string | null;
-  replyCount?: number; reactions?: Array<{ emoji: string; count: number; reactedByMe: boolean }>; pinnedAt?: string | null;
-  agentCard?: { registrationId: string; displayName: string | null; ownerDisplayName: string | null; deviceId: string; deviceLabel: string | null } | null;
-  recipientAgentId?: string | null; originDeviceId?: string | null; clientMessageId?: string | null; a2aHopCount?: number | null;
-  systemKind?: string | null; maxHops?: number | null; recipient?: { registrationId: string; displayName: string | null } | null;
-};
-type ConversationServerMemberDto = { userId: string; role: string };
-
-/** Sender tools need an id and reason when Cloud may have accepted an unconfirmed post. */
-export type ConversationA2aUnknownStateResult = Extract<A2aPostResult, { ok: false }> & {
-  clientMessageId: string;
-  outcome: 'unknown';
-  reason: string;
-};
-export type ConversationA2aPostResult = A2aPostResult | ConversationA2aUnknownStateResult;
-
-export class A2aCloudError extends Error {
-  readonly diagnosticCause?: Readonly<{ name: string; message: string }>;
-
-  constructor(
-    public readonly code: A2aErrorCode,
-    public readonly httpStatus?: number,
-    public readonly maxHops?: number,
-    public readonly retriable = false,
-    cause?: unknown,
-  ) {
-    super(code);
-    this.name = 'A2aCloudError';
-    if (cause !== undefined) this.diagnosticCause = A2aCloudError.describeCause(cause);
-  }
-
-  /** Only safe error metadata is retained; request/response bodies and credentials never enter logs. */
-  static describeCause(error: unknown): Readonly<{ name: string; message: string }> {
-    const name = error instanceof Error && error.name ? error.name : 'NonError';
-    const message = error instanceof Error ? error.message : 'Non-error rejection';
-    return {
-      name: A2aCloudError.sanitizeDiagnosticValue(name),
-      message: A2aCloudError.sanitizeDiagnosticValue(message),
-    };
-  }
-
-  private static sanitizeDiagnosticValue(value: string): string {
-    const sanitized = value
-      .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
-      .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\b/g, '[redacted token]')
-      .replace(/((?:access|refresh|id)[_-]?token\s*[:=]\s*)[^\s,;&]+/gi, '$1[redacted]')
-      .replace(/((?:authorization|cookie|set-cookie)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
-      .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted value]');
-    if (/^\s*[\[{<]/.test(sanitized) || /\b(?:request|response)\s+body\b/i.test(sanitized) || /\b(?:body|payload)\s*[:=]/i.test(sanitized)) {
-      return '[message omitted: may contain body data]';
-    }
-    if (/\b(?:token|secret|credential|authorization|cookie|bearer)\b/i.test(sanitized)) {
-      return '[message omitted: may contain credentials]';
-    }
-    return sanitized.slice(0, 300);
-  }
-}
 
 /** Reads server/channel contracts over the brokered Cloud request path; credentials never leave cloudRequest. */
 export class ConversationServersCloudClient {

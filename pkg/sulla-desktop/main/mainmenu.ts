@@ -20,6 +20,7 @@ import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { openProcessManager } from '@pkg/window/processManager';
 import { initSupportCenterIpc, openSupportCenter } from '@pkg/window/supportCenter';
 import { loopbackOrigin } from '@pkg/utils/instance';
+import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 
 const console = Logging.mainmenu;
 
@@ -407,7 +408,7 @@ function updateChannelLabel(): string {
     // The update manager may not be initialised yet; LTS is its default.
   }
 
-  return `Update channel: ${ channel } · v${ Electron.app.getVersion() }`;
+  return `Update channel: ${ channel } · v${ Electron.app.getVersion() } · ${ new BuildIdentityDisplay().shortSha }`;
 }
 
 function getSupportMenu(): MenuItem {
