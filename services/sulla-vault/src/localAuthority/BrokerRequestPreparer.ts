@@ -108,7 +108,7 @@ export class BrokerRequestPreparer {
       };
     }
     const item = await this.loadBrokerItem(input, input.operation.startsWith('oauth.') ? null : target.hostname, false, timeline);
-    const encryptedItem = { version: 1, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key };
+    const encryptedItem = { version: 1 as const, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key };
     const plaintextText = timeline
       ? await timeline.measureAsync('decryptMs', () => this.host.openItemText(
         encryptedItem, keys.userKey, { itemId: item.id, ownerId: item.collection_id ?? item.owner_user_id ?? keys.userId },
