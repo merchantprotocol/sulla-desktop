@@ -97,11 +97,11 @@ class ToolTranscriptMessages {
   }
 }
 
-// risk: Standard layout/content drift — the expected projection was captured by executing the base implementation.
+// risk: Standard must keep the user card while containing no tool activity.
 it('keeps Standard projection byte-identical to the base output for the same messages', () => {
   const reporting = new TranscriptReporting();
   const standard = reporting.entries(new ToolTranscriptMessages().standardProjection(), 'info');
-  const generatedBaseOutput = '[{"id":"projection-user","sourceId":"projection-user","createdAt":1,"label":"Message","level":"info","essential":true,"kind":"card","message":{"id":"projection-user","kind":"user","createdAt":1,"text":"hello"}},{"id":"123_tool_exec","sourceId":"123_tool_exec","createdAt":2,"kind":"activity","label":"Tool","level":"info","text":"Shell · Completed"}]';
+  const generatedBaseOutput = '[{"id":"projection-user","sourceId":"projection-user","createdAt":1,"label":"Message","level":"info","essential":true,"kind":"card","message":{"id":"projection-user","kind":"user","createdAt":1,"text":"hello"}}]';
   expect(JSON.stringify(standard)).toBe(generatedBaseOutput);
   expect(reporting.standardEntries(new ToolTranscriptMessages().standardProjection(), 'debug')).toEqual(standard);
 });
@@ -113,7 +113,7 @@ it('adds every full tool payload to Detailed without a withheld placeholder in e
   const standard = reporting.standardEntries(messages, 'info');
   const detailedEntries = reporting.entries(messages, 'debug');
   const rows = new DetailedTraceProjection().project(messages, standard).flatMap(turn => turn.rows).filter(row => row.kind === 'tool');
-  expect(standard.filter(entry => entry.kind === 'activity').map(entry => entry.text)).toEqual(['Shell · Completed']);
+  expect(standard.filter(entry => entry.kind === 'activity')).toEqual([]);
   expect(detailedEntries.map(entry => entry.kind === 'activity' ? entry.text : '')).toEqual([
     'exec · ok', 'vendor/custom_action · error', 'legacy/untyped_action · error',
     'episodic_search · error', 'background_browse · error', 'github/search · ok',
