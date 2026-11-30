@@ -616,16 +616,17 @@ class SullaLogger extends EventEmitter {
     this.jsonlPaths.delete(conversationId);
   }
 
-  logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string): void {
+  logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string, kind?: 'reasoning'): void {
     this.log(conversationId, {
       ts:   new Date().toISOString(),
       type: 'message',
       role,
       content,
+      ...(kind ? { kind } : {}),
     });
 
     // Accumulate messages for auto-title generation
-    if (role === 'user' || role === 'assistant') {
+    if ((role === 'user' || role === 'assistant') && kind !== 'reasoning') {
       const buffer = this.messageBuffer.append(conversationId, { role, content });
 
       // Trigger auto-title after threshold (fire-and-forget)
