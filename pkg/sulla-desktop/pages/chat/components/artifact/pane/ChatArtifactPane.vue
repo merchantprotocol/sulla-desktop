@@ -17,7 +17,7 @@
 <template>
   <div
     class="cpane"
-    :class="{ 'cpane--open': isOpen, 'cpane--full': isOpen && state.fullWidth }"
+    :class="{ 'cpane--open': isOpen, 'cpane--full': isOpen && state.fullWidth, 'cpane--drawer-open': drawerOpen }"
     :style="{ '--cpane-split': paneServices.split.cssBasis(state.ratio, lead) }"
   >
     <div ref="body" class="cpane-body">
@@ -95,7 +95,7 @@ import ChatPaneFileBody from './ChatPaneFileBody.vue';
 import ChatPaneHeader from './ChatPaneHeader.vue';
 import ChatPaneWebBody from './ChatPaneWebBody.vue';
 
-const props = defineProps<{ threadId: string; services?: ChatPaneServices }>();
+const props = defineProps<{ threadId: string; services?: ChatPaneServices; drawerOpen?: boolean }>();
 const emit = defineEmits<{
   /** The user closed the pane; restore focus to the chip for `item` (mockup behaviour). */
   closed: [item: ChatPaneItem | null];
@@ -229,9 +229,16 @@ defineExpose({ show, controller });
 .cpane--open .cpane-chat { flex: 0 0 var(--cpane-split, 30%); }
 .cpane--full .cpane-chat { display: none; }
 .cpane-main { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; overflow: auto; background: var(--bg-page); color: var(--text-primary); font: 15px/1.5 var(--font-body, var(--font-sans)); }
+.cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-chat { flex: 0 0 max(320px, var(--cpane-split, 30%)); min-width: 320px; }
+.cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-main { min-width: 200px; }
 .cpane-content { display: flex; flex: 1 0 auto; flex-direction: column; }
 @container cpane (max-width: 1040px) {
-  .cpane--open .cpane-chat { display: none; }
+  .cpane--open:not(.cpane--drawer-open) .cpane-chat { display: none; }
+  .cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-chat { display: flex; }
   .cpane-body > :deep(.cpane-grip) { display: none; }
+}
+@container cpane (max-width: 520px) {
+  .cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-chat { flex-basis: 320px; }
+  .cpane--open.cpane--drawer-open:not(.cpane--full) .cpane-main { flex-basis: 200px; }
 }
 </style>

@@ -65,6 +65,17 @@
         <span class="ch-reporting-short" aria-hidden="true">{{ mode.shortLabel }}</span>
       </button>
     </div>
+    <button
+      v-if="drawerEnabled"
+      class="ch-drawer-toggle"
+      type="button"
+      :aria-label="drawerOpen ? 'Close chat drawer' : 'Toggle chat drawer'"
+      :aria-pressed="drawerOpen"
+      title="Toggle chat drawer"
+      @click="emit('toggle-drawer')"
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M14.5 5v14" /></svg>
+    </button>
   </header>
 </template>
 
@@ -75,6 +86,8 @@ import { useChatController } from '../../controller/useChatController';
 
 import type { ReportingLevel } from '../../models/ReportingLevel';
 
+withDefaults(defineProps<{ drawerEnabled?: boolean; drawerOpen?: boolean }>(), { drawerEnabled: false, drawerOpen: false });
+const emit = defineEmits<{ 'toggle-drawer': [] }>();
 const reportingLevel = defineModel<ReportingLevel>('reportingLevel', { default: 'info' });
 const controller = useChatController();
 const reportingModes: Array<{ value: ReportingLevel; label: string; shortLabel: string }> = [
@@ -188,6 +201,13 @@ function cancelTitle(): void {
   background: var(--accent-dim); color: var(--text-primary);
 }
 .ch-reporting-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ch-drawer-toggle {
+  display: grid; flex: none; place-items: center; width: 32px; height: 32px; margin-left: 6px;
+  border: 1px solid var(--border-default); border-radius: 9px; background: var(--bg-surface); color: var(--text-secondary); cursor: pointer;
+}
+.ch-drawer-toggle:hover, .ch-drawer-toggle[aria-pressed="true"] { color: var(--text-primary); border-color: var(--accent); background: var(--accent-dim); }
+.ch-drawer-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ch-drawer-toggle svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .ch-reporting-short { display: none; }
 @container chat-header (max-width: 480px) {
   .ch-reporting-option { padding-inline: 6px; min-width: 24px; }
