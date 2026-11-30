@@ -28,6 +28,9 @@ export class BrokerExecutionRoutes {
         const identity = timeline
           ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
           : serviceIdentity(request);
+        if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
+        else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
+        this.calls.trustAuthenticatedCorrelation(request, response);
         response.json(await localAuthority.execute(request.body, identity.serviceId, identity.token, timeline));
       } catch (error) {
         timeline?.fail(error);
@@ -40,17 +43,20 @@ export class BrokerExecutionRoutes {
         const identity = timeline
           ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
           : serviceIdentity(request);
+        if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
+        else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
+        this.calls.trustAuthenticatedCorrelation(request, response);
         await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
           start: (status, headers) => {
             timeline?.setStatus(status);
             response.status(status);
             for (const [name, value] of Object.entries(headers)) {
-              if (name.toLowerCase() === 'x-sulla-call-id') continue;
+              if (['x-sulla-call-id', 'x-sulla-bridge-call-id'].includes(name.toLowerCase())) continue;
               response.setHeader(name, value);
             }
             response.flushHeaders();
           },
-          write: chunk => { timeline?.addResponseBytes(chunk.byteLength); return response.write(chunk); },
+          write: chunk => response.write(chunk),
           onceDrain: callback => response.once('drain', callback),
           end: () => response.end(),
           destroy: error => { timeline?.fail(error); response.destroy(error); },

@@ -12,17 +12,14 @@ export class ProviderCallCorrelation {
     return this.CALL_ID_PATTERN.test(callId);
   }
 
-  static fromHeader(value: string | string[] | undefined): string | undefined {
-    if (typeof value !== 'string' || !this.isValid(value)) return undefined;
-    return value.toLowerCase();
-  }
-
   static assertValid(callId: string | undefined): void {
     if (callId === undefined || this.isValid(callId)) return;
     throw new VaultBrokerError('invalid_operation', 'Vault correlation id is invalid', 400);
   }
 
-  static headersWithCallId(headers: Record<string, string>, callId?: string): Record<string, string> {
-    return callId ? { ...headers, 'x-sulla-call-id': callId } : headers;
+  static headersWithBridgeCallId(headers: Record<string, string>, callId?: string): Record<string, string> {
+    // This transport header is written only by the provider bridge's dedicated
+    // broker method. Generic broker request correlation remains untrusted.
+    return callId ? { ...headers, 'x-sulla-bridge-call-id': callId } : headers;
   }
 }
