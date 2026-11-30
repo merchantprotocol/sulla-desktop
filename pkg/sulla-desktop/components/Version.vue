@@ -2,6 +2,7 @@
 <script lang="ts">
 import { defineComponent } from 'vue';
 
+import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 export default defineComponent({
   name:  'version',
@@ -16,12 +17,15 @@ export default defineComponent({
     },
   },
   data() {
-    return { version: this.t('product.versionChecking') };
+    return { version: this.t('product.versionChecking'), buildIdentity: new BuildIdentityDisplay() };
   },
   computed: {
+    displayVersion(): string {
+      return this.buildIdentity.withVersion(this.version);
+    },
     getTooltip() {
       return {
-        content:     `<b>${ this.t('product.version') }</b>: ${ this.version }`,
+        content:     `<b>${ this.t('product.version') }</b>: ${ this.displayVersion}<br>${ this.buildIdentity.fullShaTooltip }`,
         html:        true,
         placement:   'top',
         popperClass: 'tooltip-footer',
@@ -40,6 +44,7 @@ export default defineComponent({
 <template>
   <span
     v-clean-tooltip="isStatusBarItem ? getTooltip : {}"
+    :title="buildIdentity.fullShaTooltip"
     class="versionInfo"
   >
     <i
@@ -55,7 +60,7 @@ export default defineComponent({
     <span
       class="item-value"
     >
-      {{ version }}
+      {{ displayVersion }}
     </span>
   </span>
 </template>
