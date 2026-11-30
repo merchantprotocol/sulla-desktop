@@ -1613,7 +1613,6 @@
     "pkg/sulla-desktop/main/agentsIpc.ts": {
       "rules": {
         "long-file": 658,
-        "mutable-state": 1,
         "raw-sql": 1,
         "procedural-module": 2
       },
@@ -2878,12 +2877,6 @@
         "mutable-state": 3
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
-    "pkg/sulla-desktop/pages/agents/AgentConversations.vue": {
-      "rules": {
-        "long-file": 567
-      },
-      "reason": "pre-existing file over the line limit; split into classes"
     },
     "pkg/sulla-desktop/pages/bookmarks/BookmarksPane.vue": {
       "rules": {
