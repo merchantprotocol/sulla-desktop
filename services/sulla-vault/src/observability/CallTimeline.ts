@@ -8,7 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { LocalVaultError } from '../localAuthority/LocalVaultError.js';
 
 export const CALL_TIMING_STAGES = [
-  'acceptedMs',
+  'nodeRequestDispatchMs',
   'callerIdentityMs',
   'credentialLookupMs',
   'credentialLookupPoolWaitMs',
@@ -16,6 +16,7 @@ export const CALL_TIMING_STAGES = [
   'decryptMs',
   'policyMs',
   'dnsMs',
+  'upstreamAgentSocketWaitMs',
   'connectTlsMs',
   'upstreamHeadersMs',
   'firstByteMs',
@@ -54,7 +55,7 @@ export class VaultCallMetrics {
 export class CallTimeline {
   private readonly totalStartedAt: number;
   private readonly stages: Record<CallTimingStage, number | null> = {
-    acceptedMs: null,
+    nodeRequestDispatchMs: null,
     callerIdentityMs: null,
     credentialLookupMs: null,
     credentialLookupPoolWaitMs: null,
@@ -62,6 +63,7 @@ export class CallTimeline {
     decryptMs: null,
     policyMs: null,
     dnsMs: null,
+    upstreamAgentSocketWaitMs: null,
     connectTlsMs: null,
     upstreamHeadersMs: null,
     firstByteMs: null,
@@ -70,22 +72,31 @@ export class CallTimeline {
   private requestBytes = 0;
   private responseBytes = 0;
   private responseStatus: number | null = null;
+  private sentStatus: number | null = null;
   private endReason: CallEndReason | null = null;
   private finished = false;
 
   constructor(
-    readonly callId: string,
+    initialCallId: string,
     private readonly isStream: boolean,
-    acceptedAt: number | undefined,
+    nodeRequestAt: number | undefined,
     private readonly metrics: VaultCallMetrics,
     private readonly writeLog: (line: string) => void = line => console.info(line),
     private readonly now: () => number = () => performance.now(),
   ) {
+    this.currentCallId = initialCallId;
     const observedAt = this.now();
-    this.totalStartedAt = acceptedAt ?? observedAt;
-    if (acceptedAt !== undefined) this.recordDuration('acceptedMs', observedAt - acceptedAt);
+    // This is only Node's request-event-to-instrumentation delay. Node has
+    // already dispatched the parsed request by this point; kernel accept and
+    // pre-dispatch JS queue time are not observable here.
+    this.totalStartedAt = nodeRequestAt ?? observedAt;
+    if (nodeRequestAt !== undefined) this.recordDuration('nodeRequestDispatchMs', observedAt - nodeRequestAt);
     this.metrics.start(isStream);
   }
+
+  private currentCallId: string;
+
+  get callId(): string { return this.currentCallId; }
 
   measureSync<T>(stage: CallTimingStage, operation: () => T): T {
     const startedAt = this.now();
@@ -125,6 +136,16 @@ export class CallTimeline {
     if (Number.isInteger(status) && status >= 100 && status <= 599) this.responseStatus = status;
   }
 
+  setSentStatus(status: number): void {
+    if (this.sentStatus === null && Number.isInteger(status) && status >= 100 && status <= 599) this.sentStatus = status;
+  }
+
+  adoptAuthenticatedCallId(callId: string): void {
+    if (!this.finished && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(callId)) {
+      this.currentCallId = callId.toLowerCase();
+    }
+  }
+
   setEndReason(reason: CallEndReason): void {
     if (!this.finished) this.endReason = reason;
   }
@@ -138,7 +159,7 @@ export class CallTimeline {
   fail(error: unknown): void {
     if (this.finished || this.endReason === 'client_abort') return;
     if (error instanceof LocalVaultError) {
-      this.setStatus(error.status);
+      if (this.responseStatus === null) this.setStatus(error.status);
       if (error.status === 499) this.endReason = 'client_abort';
       else if (/timeout/i.test(error.code)) this.endReason = 'timeout';
       else if (error.code.startsWith('upstream_') || error.code === 'invalid_upstream_response') this.endReason = 'upstream_error';
@@ -148,7 +169,7 @@ export class CallTimeline {
     }
     const status = typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number'
       ? error.status : 500;
-    this.setStatus(status);
+    if (this.responseStatus === null) this.setStatus(status);
     this.endReason = status >= 400 && status < 500 ? 'refused' : 'internal_error';
   }
 
@@ -163,9 +184,12 @@ export class CallTimeline {
       callId: this.callId,
       ...this.stages,
       totalMs,
+      preDispatchQueueMs: null,
+      eventLoopLagProxy: 'VaultVitals.windowed_p50_p99_max',
       bytesIn: this.requestBytes,
       bytesOut: this.responseBytes,
       status: this.responseStatus,
+      sentStatus: this.sentStatus,
       endReason: this.endReason,
     };
     try { this.writeLog(`[VaultCallTiming] ${ JSON.stringify(line) }`); }

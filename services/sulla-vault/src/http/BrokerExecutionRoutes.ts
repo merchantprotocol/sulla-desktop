@@ -28,6 +28,9 @@ export class BrokerExecutionRoutes {
         const identity = timeline
           ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
           : serviceIdentity(request);
+        if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
+        else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
+        this.calls.trustAuthenticatedCorrelation(request, response);
         response.json(await localAuthority.execute(request.body, identity.serviceId, identity.token, timeline));
       } catch (error) {
         timeline?.fail(error);
@@ -40,6 +43,9 @@ export class BrokerExecutionRoutes {
         const identity = timeline
           ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
           : serviceIdentity(request);
+        if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
+        else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
+        this.calls.trustAuthenticatedCorrelation(request, response);
         await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
           start: (status, headers) => {
             timeline?.setStatus(status);
@@ -50,7 +56,7 @@ export class BrokerExecutionRoutes {
             }
             response.flushHeaders();
           },
-          write: chunk => { timeline?.addResponseBytes(chunk.byteLength); return response.write(chunk); },
+          write: chunk => response.write(chunk),
           onceDrain: callback => response.once('drain', callback),
           end: () => response.end(),
           destroy: error => { timeline?.fail(error); response.destroy(error); },

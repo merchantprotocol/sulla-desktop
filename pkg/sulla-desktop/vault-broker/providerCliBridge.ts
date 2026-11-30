@@ -6,7 +6,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-import { ProviderCallCorrelation } from './ProviderCallCorrelation';
 import { ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
 import type { BrokerInjection, ToolExecutionContext } from './index';
 import type { LocalVaultBrokerClient } from './index';
@@ -170,10 +169,6 @@ export class ProviderCliBridgeTools {
     throw new ProviderBridgeIdentityError('Provider CLI bridge identity has expired', 'identity_expired');
   }
   return definition;
-}
-
-static validCallId(value: string | string[] | undefined): string | undefined {
-  return ProviderCallCorrelation.fromHeader(value);
 }
 
 static safeEqual(actual: string | undefined, expected: string): boolean {

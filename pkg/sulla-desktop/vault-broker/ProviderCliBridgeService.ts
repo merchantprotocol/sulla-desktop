@@ -152,7 +152,9 @@ export class ProviderCliBridgeService {
     try { requestTimingContext = options.getTimingContext?.() } catch { requestTimingContext = undefined }
     const requestRunId = requestTimingContext?.runId?.trim() || runId;
     const requestTurnTiming = options.getTimingContext ? requestTimingContext?.turnTiming : options.turnTiming;
-    const callId = ProviderCliBridgeTools.validCallId(request.headers['x-sulla-call-id']) ?? crypto.randomUUID();
+    // The CLI may supply an arbitrary correlation header before capability auth.
+    // Generate a fresh trusted id instead; it is forwarded only after this bridge authenticates it.
+    const callId = crypto.randomUUID();
     requestTurnTiming?.beginProviderRequest(callId);
     const textDetector = new ProviderResponseTextDetector();
     let bodyBytes = 0;
@@ -379,7 +381,7 @@ export class ProviderCliBridgeService {
       if (vaultRequestSentAt !== undefined && !vaultHeadersReceived) vaultHeadersMs = performance.now() - vaultRequestSentAt;
       requestTurnTiming?.endProviderRequest(callId, status, bodyBytes);
       const ms = (value: number) => value.toFixed(1);
-      options.logTiming?.(`[BridgeTiming] runId=${ requestRunId } callId=${ callId } provider=${ definition.cli }${ timingPath ? ` path=${ timingPath }` : '' } requestBodyReadMs=${ ms(requestBodyReadMs) } timeToVaultMs=${ ms(timeToVaultMs) } beforeUpstreamMs=${ ms(beforeUpstreamMs) } vaultHeadersMs=${ ms(vaultHeadersMs) } firstChunkMs=${ ms(firstChunkMs) } totalMs=${ ms(performance.now() - startedAt) } status=${ status } bodyBytes=${ bodyBytes }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }${ failureNote }`);
+      options.logTiming?.(`[BridgeTiming] runId=${ requestRunId } callId=${ callId } provider=${ definition.cli }${ timingPath ? ` path=${ timingPath }` : '' } requestBodyReadMs=${ ms(requestBodyReadMs) } timeToVaultMs=${ ms(timeToVaultMs) } beforeUpstreamMs=${ ms(beforeUpstreamMs) } vaultHeadersMs=${ ms(vaultHeadersMs) } firstChunkMs=${ ms(firstChunkMs) } callerWallMs=${ ms(performance.now() - startedAt) } status=${ status } bodyBytes=${ bodyBytes }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }${ failureNote }`);
     }
   });
   try {

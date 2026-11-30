@@ -23,6 +23,16 @@ import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 
+export interface UpstreamHttpRequestFactory {
+  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest;
+}
+
+class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
+  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest {
+    return https.request(options, callback);
+  }
+}
+
 /**
  * Pinned, SSRF-checked HTTPS to broker upstreams: cached initial DNS validation, fresh DNS on
  * connect-phase retries over a fresh socket, and the buffered request/response path with redaction and size limits.
@@ -34,6 +44,7 @@ export class UpstreamHttpClient {
     private readonly upstreamResolver = new ValidatedUpstreamResolver(),
     /** Only explicit code compositions may add a private CA; production defaults to system trust. */
     private readonly trustAnchor?: string | Buffer,
+    private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsRequestFactory(),
   ) {}
 
   async validateTarget(
@@ -111,8 +122,19 @@ export class UpstreamHttpClient {
       let reusedSocket = false;
       let connectStartedAt: number | undefined;
       let connectMeasured = false;
+      let agentSocketWaitMeasured = false;
+      let agentSocketWaitStartedAt: number | undefined;
+      let socketAssignedAt: number | undefined;
       let requestFinishedAt: number | undefined;
       const requestStartedAt = performance.now();
+      let requestCreatedAt = performance.now();
+      const recordAgentSocketWait = () => {
+        if (agentSocketWaitMeasured) return;
+        agentSocketWaitMeasured = true;
+        options.timeline?.recordDuration(
+          'upstreamAgentSocketWaitMs', performance.now() - (agentSocketWaitStartedAt ?? requestCreatedAt),
+        );
+      };
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       const clearConnectTimer = () => { if (connectTimer) clearTimeout(connectTimer); connectTimer = undefined };
       const recordConnectTime = () => {
@@ -136,9 +158,12 @@ export class UpstreamHttpClient {
         lookup: addresses.length ? pinnedAddressesLookup(addresses) : pinnedLookup(target.pinnedAddress, target.pinnedFamily),
         ...(this.trustAnchor ? { ca: this.trustAnchor } : {}),
       };
-      const request = https.request(requestOptions, response => {
+      requestCreatedAt = performance.now();
+      const request = this.requestFactory.request(requestOptions, response => {
         const headersAt = performance.now();
-        options.timeline?.recordDuration('upstreamHeadersMs', headersAt - (requestFinishedAt ?? requestStartedAt));
+        options.timeline?.recordDuration(
+          'upstreamHeadersMs', headersAt - Math.max(requestFinishedAt ?? requestStartedAt, socketAssignedAt ?? requestStartedAt),
+        );
         options.timeline?.setStatus(response.statusCode ?? 502);
         let firstByteAt: number | undefined;
         response.once('data', () => {
@@ -150,10 +175,13 @@ export class UpstreamHttpClient {
         });
         hooks.onResponse(request, response);
       });
+      agentSocketWaitStartedAt = performance.now();
       this.host.inFlight.add(request);
       hooks.onRequest(request);
       request.once('finish', () => { requestFinishedAt = performance.now(); });
       request.on('socket', socket => {
+        recordAgentSocketWait();
+        socketAssignedAt = performance.now();
         if (request.reusedSocket) {
           connected = true;
           reusedSocket = true;
@@ -171,6 +199,7 @@ export class UpstreamHttpClient {
       });
       request.on('timeout', () => request.destroy(options.timeoutError()));
       request.on('error', error => {
+        recordAgentSocketWait();
         recordConnectTime();
         clearConnectTimer();
         this.host.inFlight.delete(request);
@@ -315,14 +344,12 @@ export class UpstreamHttpClient {
                 const value = response.headers[name];
                 if (typeof value === 'string') binaryHeaders[name] = value;
               }
-              timeline?.addResponseBytes(bytes.byteLength);
               this.host.inFlight.delete(request);
               resolve({ status: response.statusCode ?? 502, headers: binaryHeaders, body: bytes.toString('base64') });
               return;
             }
             const upstream = Buffer.concat(chunks).toString('utf8');
             const raw = redactResponseBody ? BrokerCredentialFields.redact(upstream, secrets) : upstream;
-            timeline?.addResponseBytes(Buffer.byteLength(raw));
             const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
             const outputHeaders: Record<string, string> = {};
             for (const [name, value] of Object.entries(response.headers)) {

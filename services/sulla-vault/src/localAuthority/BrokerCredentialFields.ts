@@ -100,8 +100,7 @@ export class BrokerCredentialFields {
     if (accountId) properties.chatgpt_account_id = accountId;
   }
 
-  static redact(value: string, secrets: string[]): string {
-    let next = value;
+  static responseCredentialVariants(secrets: readonly string[]): string[] {
     const variants = new Set<string>();
     for (const secret of secrets.filter(Boolean)) {
       variants.add(secret);
@@ -109,8 +108,18 @@ export class BrokerCredentialFields {
       variants.add(`Bot ${ secret }`);
       variants.add(`Token ${ secret }`);
       variants.add(encodeURIComponent(secret));
+      variants.add(JSON.stringify(secret).slice(1, -1));
+      variants.add(new URLSearchParams({ value: secret }).toString().slice('value='.length));
+      const encoded = Buffer.from(secret);
+      variants.add(encoded.toString('base64'));
+      variants.add(encoded.toString('base64url'));
     }
-    for (const secret of [...variants].sort((a, b) => b.length - a.length)) {
+    return [...variants].filter(Boolean).sort((a, b) => b.length - a.length);
+  }
+
+  static redact(value: string, secrets: string[]): string {
+    let next = value;
+    for (const secret of BrokerCredentialFields.responseCredentialVariants(secrets)) {
       next = next.split(secret).join('[REDACTED]');
     }
     return next;

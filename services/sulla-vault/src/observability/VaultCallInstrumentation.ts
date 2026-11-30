@@ -4,60 +4,65 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
-import type { IncomingMessage, Server } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
 
 import type express from 'express';
 
-import { LocalVaultError } from '../localAuthority/LocalVaultError.js';
 import { CallTimeline, VaultCallMetrics } from './CallTimeline.js';
+import { ResponseWriteByteCounter } from './ResponseWriteByteCounter.js';
 
-const CALL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CALL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** Captures broker request arrival and owns the per-process call counters. */
+/** Captures Node request-event dispatch (not pre-dispatch queueing) and owns per-process counters. */
 export class VaultCallInstrumentation {
   readonly metrics = new VaultCallMetrics();
-  private readonly arrivals = new WeakMap<IncomingMessage, number>();
+  private readonly dispatches = new WeakMap<IncomingMessage, number>();
   private readonly timelines = new WeakMap<IncomingMessage, CallTimeline>();
 
   constructor(private readonly writeLog: (line: string) => void = line => console.info(line)) {}
 
   attach(server: Server): void {
-    server.prependListener('request', request => this.recordRequestArrival(request));
+    server.prependListener('request', request => this.recordNodeRequestDispatch(request));
   }
 
-  recordRequestArrival(request: IncomingMessage): void {
-    if (this.isBrokerCall(request)) this.arrivals.set(request, performance.now());
+  recordNodeRequestDispatch(request: IncomingMessage): void {
+    if (this.isBrokerCall(request)) this.dispatches.set(request, performance.now());
   }
 
   register(app: express.Express): void {
     app.use((request, response, next) => {
       if (!this.isBrokerCall(request)) { next(); return; }
-      const rawCallId = request.headers['x-sulla-call-id'];
-      const validCallId = rawCallId === undefined || (typeof rawCallId === 'string' && CALL_ID_PATTERN.test(rawCallId));
-      const callId = validCallId && typeof rawCallId === 'string' ? rawCallId : randomUUID();
+      // An ingress id is always local until a broker route verifies the service identity.
+      const callId = randomUUID();
       const stream = this.pathFor(request) === '/v1/broker/execute-stream';
-      const timeline = new CallTimeline(callId, stream, this.arrivals.get(request), this.metrics, this.writeLog);
+      const timeline = new CallTimeline(callId, stream, this.dispatches.get(request), this.metrics, this.writeLog);
       this.timelines.set(request, timeline);
-      response.setHeader('x-sulla-call-id', callId);
+      new ResponseWriteByteCounter(timeline).attach(response);
       response.once('finish', () => timeline.finish(response.statusCode));
       response.once('close', () => {
         if (response.writableFinished) return;
+        if (response.headersSent) timeline.setSentStatus(response.statusCode);
         timeline.markClientAbort();
         timeline.finish(response.statusCode);
       });
-      if (!validCallId) {
-        const error = new LocalVaultError('invalid_call_id', 400, 'Call id is invalid');
-        timeline.fail(error);
-        next(error);
-        return;
-      }
       next();
     });
   }
 
   timelineFor(request: IncomingMessage): CallTimeline | undefined {
     return this.timelines.get(request);
+  }
+
+  /** Called only after broker service authentication; untrusted ids never reach logs or headers. */
+  trustAuthenticatedCorrelation(request: IncomingMessage, response: ServerResponse): void {
+    const timeline = this.timelines.get(request);
+    if (!timeline) return;
+    const rawCallId = request.headers['x-sulla-call-id'];
+    if (typeof rawCallId === 'string' && CALL_ID_PATTERN.test(rawCallId)) {
+      timeline.adoptAuthenticatedCallId(rawCallId);
+    }
+    response.setHeader('x-sulla-call-id', timeline.callId);
   }
 
   recordRequestBytes(request: IncomingMessage, bytes: number): void {

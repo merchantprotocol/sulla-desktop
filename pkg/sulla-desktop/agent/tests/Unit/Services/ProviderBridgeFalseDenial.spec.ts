@@ -78,8 +78,8 @@ afterEach(async() => {
 });
 
 describe('provider bridge request correlation', () => {
-  it('skips liveness lookups and sends the timed call id to the vault', async() => {
-    // risk: liveness checks serialize every model request; mismatched call ids prevent joining bridge/vault timings.
+  it('skips liveness lookups and replaces caller-controlled ids before forwarding to the vault', async() => {
+    // risk: correlation and custody — externally supplied ids must never control pre-auth logs or split bridge/vault joins.
     const authorize = vi.fn(() => true);
     const timings: string[] = [];
     const vaultRequests: Array<{ input: string; init?: RequestInit }> = [];
@@ -116,9 +116,11 @@ describe('provider bridge request correlation', () => {
     expect(authorize).not.toHaveBeenCalled();
     const line = timings.at(-1)!;
     const timedCallId = line.match(/\bcallId=([0-9a-f-]+)/)?.[1];
-    expect(timedCallId).toBe(callId);
+    expect(timedCallId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    expect(timedCallId).not.toBe(callId);
     expect(line).toContain('timeToVaultMs=');
     expect(line).toContain('vaultHeadersMs=');
+    expect(line).toContain('callerWallMs=');
     expect(Number(line.match(/\btimeToVaultMs=([0-9.]+)/)?.[1])).toBeGreaterThan(0);
     expect(line).not.toContain('liveContextMs=');
     expect(vaultRequests).toHaveLength(1);
@@ -165,6 +167,65 @@ describe('provider bridge request correlation', () => {
     expect(timedCallId).not.toBe(invalidCallId);
     expect(new Headers(vaultRequests[0].init?.headers).get('x-sulla-call-id')).toBe(timedCallId);
     expect(line).not.toContain(invalidCallId);
+  });
+
+  it('generates distinct ids for repeated external values and does not log or echo a denied capability', async() => {
+    // risk: authentication and trace integrity — repeated caller IDs cannot collide, and denied requests cannot reflect their bearer token.
+    const timings: string[] = [];
+    const vaultRequests: Array<{ input: string; init?: RequestInit }> = [];
+    const transport = async(input: string, init?: RequestInit) => {
+      vaultRequests.push({ input, init });
+      return new Response('data: ok\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    const broker = new LocalVaultBrokerClient(
+      'https://127.0.0.1:30135',
+      { serviceId: 'sulla-tools', serviceToken: 'synthetic-vault-service-token' },
+      transport,
+      transport,
+    );
+    const lease = await new ProviderCliBridgeService(() => { throw new Error('no default broker in tests') }).create({
+      context,
+      provider: 'codex',
+      accountId: 'acct-1',
+      broker,
+      logTiming: message => timings.push(message),
+    });
+    leases.push(lease);
+
+    const repeatedId = '01e5a662-5b57-4c4e-8f32-bc40a9d73dfa';
+    for (let index = 0; index < 2; index++) {
+      const response = await loopback.post(
+        `${ lease.config.baseUrl }/responses`,
+        lease.config.environment.SULLA_PROVIDER_BRIDGE_TOKEN,
+        '{"model":"gpt-5"}',
+        { 'x-sulla-call-id': repeatedId },
+      );
+      await response.text();
+      expect(response.status).toBe(200);
+    }
+    const trustedIds = timings.slice(0, 2).map(line => line.match(/\bcallId=([0-9a-f-]+)/)?.[1]);
+    expect(trustedIds[0]).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(trustedIds[1]).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(trustedIds[0]).not.toBe(trustedIds[1]);
+    expect(trustedIds).not.toContain(repeatedId);
+    expect(vaultRequests.map(request => new Headers(request.init?.headers).get('x-sulla-call-id'))).toEqual(trustedIds);
+
+    const invalidCapability = 'SYNTHETIC_EXTERNAL_CAPABILITY_DO_NOT_LOG';
+    const denied = await loopback.post(
+      `${ lease.config.baseUrl }/responses`,
+      invalidCapability,
+      '{"model":"gpt-5"}',
+      { 'x-sulla-call-id': repeatedId },
+    );
+    const deniedBody = await denied.text();
+    const deniedLine = timings.at(-1)!;
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get('x-sulla-call-id')).toBeNull();
+    expect(deniedBody).not.toContain(invalidCapability);
+    expect(deniedBody).not.toContain(repeatedId);
+    expect(deniedLine).not.toContain(invalidCapability);
+    expect(deniedLine).not.toContain(repeatedId);
+    expect(vaultRequests).toHaveLength(2);
   });
 });
 
