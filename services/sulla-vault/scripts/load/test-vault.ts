@@ -80,11 +80,12 @@ class TestVaultProcess {
     const routes = new VaultApplication(database as unknown as Database, config, {
       localAuthority: authority,
       callInstrumentation,
+      testOnlyEnableProviderCliRoutes: true,
     }).build();
     const app = express();
     let serverMaxConnections: number | 'unlimited' = 'unlimited';
     app.use((request, _response, next) => {
-      const requestId = request.header('x-sulla-load-id');
+      const requestId = request.header('x-sulla-call-id') ?? request.header('x-sulla-load-id');
       if (requestId) requestTimings.recordRequestReceived(requestId);
       next();
     });

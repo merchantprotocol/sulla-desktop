@@ -42,6 +42,7 @@ import type { LegacyMigrationService } from './localAuthority/LegacyMigrationSer
 import type { SullaCloudService } from './localAuthority/SullaCloudService.js';
 import type { BrokerRelayService } from './localAuthority/BrokerRelayService.js';
 import type { BrokerExecutionService } from './localAuthority/BrokerExecutionService.js';
+import type { ProviderCliCapabilityService } from './localAuthority/ProviderCliCapabilityService.js';
 import type { ServiceIdentityGuard } from './localAuthority/ServiceIdentityGuard.js';
 import type { CacheUpdateStager } from './localAuthority/CacheUpdateStager.js';
 import { LocalAuthorityCollaborators, type UpstreamHttpClientFactory } from './localAuthority/LocalAuthorityCollaborators.js';
@@ -321,6 +322,8 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   execute(...args: Parameters<BrokerExecutionService['execute']>) { return this.parts.brokerExecution.execute(...args) }
   listBrokerItems(...args: Parameters<BrokerExecutionService['listBrokerItems']>) { return this.parts.brokerExecution.listBrokerItems(...args) }
   executeStream(...args: Parameters<BrokerExecutionService['executeStream']>) { return this.parts.brokerExecution.executeStream(...args) }
+  executeProviderCli(...args: Parameters<BrokerExecutionService['executeProviderCli']>) { return this.parts.brokerExecution.executeProviderCli(...args) }
+  get providerCliCapabilities(): ProviderCliCapabilityService { return this.parts.providerCliCapabilities }
   requireControlIdentity(...args: Parameters<ServiceIdentityGuard['requireControlIdentity']>) { return this.parts.identities.requireControlIdentity(...args) }
   requireApprovalIdentity(...args: Parameters<ServiceIdentityGuard['requireApprovalIdentity']>) { return this.parts.identities.requireApprovalIdentity(...args) }
   requireDesktopIdentity(...args: Parameters<ServiceIdentityGuard['requireDesktopIdentity']>) { return this.parts.identities.requireDesktopIdentity(...args) }

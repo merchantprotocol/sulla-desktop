@@ -36,7 +36,7 @@ export class VaultCallInstrumentation {
       const rawCallId = request.headers['x-sulla-call-id'];
       const validCallId = rawCallId === undefined || (typeof rawCallId === 'string' && CALL_ID_PATTERN.test(rawCallId));
       const callId = validCallId && typeof rawCallId === 'string' ? rawCallId : randomUUID();
-      const stream = this.pathFor(request) === '/v1/broker/execute-stream';
+      const stream = this.pathFor(request) !== '/v1/broker/execute';
       const timeline = new CallTimeline(callId, stream, this.arrivals.get(request), this.metrics, this.writeLog);
       this.timelines.set(request, timeline);
       response.setHeader('x-sulla-call-id', callId);
@@ -71,6 +71,9 @@ export class VaultCallInstrumentation {
   private isBrokerCall(request: Pick<IncomingMessage, 'method' | 'url'>): boolean {
     if (request.method !== 'POST') return false;
     const path = this.pathFor(request);
-    return path === '/v1/broker/execute' || path === '/v1/broker/execute-stream';
+    return path === '/v1/broker/execute' || path === '/v1/broker/execute-stream' ||
+      path === '/v1/provider-cli/anthropic/v1/messages' ||
+      path === '/v1/provider-cli/openai/v1/responses' ||
+      path === '/v1/provider-cli/openai/v1/chat/completions';
   }
 }

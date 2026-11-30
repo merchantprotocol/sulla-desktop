@@ -17,6 +17,7 @@ import { DomainVaultSyncCodecProvider } from './browserEnvelope/DomainVaultSyncC
 import { FilesCloudEscrowService, registerFilesCloudEscrowRoute } from './filesCloudEscrow.js';
 import { PostgresVaultHealthRepository } from './repositories/PostgresVaultHealthRepository.js';
 import { BrokerExecutionRoutes } from './http/BrokerExecutionRoutes.js';
+import { ProviderCliRoutes } from './http/ProviderCliRoutes.js';
 import { BrokerItemRoutes } from './http/BrokerItemRoutes.js';
 import { DesktopControlRoutes } from './http/DesktopControlRoutes.js';
 import { AuditMetadataSanitizer, HumanActivityRoutes } from './http/HumanActivityRoutes.js';
@@ -39,6 +40,8 @@ export interface VaultApplicationOptions {
   profileSession?: VaultProfileSession;
   callInstrumentation?: VaultCallInstrumentation;
   buildCommitSha?: string;
+  /** Direct provider-shaped routes are only enabled by the isolated synthetic load harness. */
+  testOnlyEnableProviderCliRoutes?: boolean;
 }
 
 /**
@@ -78,6 +81,11 @@ export class VaultApplication {
     const requests = new VaultRequestInput(config);
 
     callInstrumentation.register(app);
+    // Keep direct provider-shaped ingress out of normal production composition. Only the isolated
+    // synthetic harness opts in; when enabled, routes must precede the app-wide JSON parser.
+    if (this.options.testOnlyEnableProviderCliRoutes === true) {
+      new ProviderCliRoutes(localAuthority.providerCliCapabilities, localAuthority, requests, callInstrumentation).register(app);
+    }
     new VaultRequestPipeline(config, callInstrumentation).register(app);
     new DesktopControlRoutes(
       config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests,

@@ -13,8 +13,8 @@ import { UpstreamHttpClient } from '../../src/localAuthority/UpstreamHttpClient.
 
 /** Exact-origin loopback exception, constructed only by the test vault composition root. */
 export class TestOnlyUpstreamHttpClient extends UpstreamHttpClient {
-  private readonly allowedOrigin: string;
-  private readonly allowedHostname: string;
+  private readonly allowedPort: string;
+  private readonly allowedHostnames = new Set(['api.openai.com', 'api.anthropic.com']);
 
   constructor(
     host: LocalAuthorityHost,
@@ -26,8 +26,7 @@ export class TestOnlyUpstreamHttpClient extends UpstreamHttpClient {
     if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.openai.com' || !parsed.port) {
       throw new Error('Test upstream must be the harness-generated HTTPS endpoint');
     }
-    this.allowedOrigin = parsed.origin;
-    this.allowedHostname = parsed.hostname;
+    this.allowedPort = parsed.port;
   }
 
   override async validateTarget(
@@ -38,12 +37,12 @@ export class TestOnlyUpstreamHttpClient extends UpstreamHttpClient {
     try { target = new URL(raw); } catch {
       throw new LocalVaultError('invalid_destination', 400, 'Destination URL is invalid');
     }
-    if (target.origin !== this.allowedOrigin) {
+    if (target.protocol !== 'https:' || target.username || target.password || target.hash || !this.allowedHostnames.has(target.hostname)) {
       throw new LocalVaultError('destination_denied', 403, 'Test vault may reach only its generated synthetic upstream');
     }
-    if (target.protocol !== 'https:' || target.username || target.password || target.hash || target.hostname !== this.allowedHostname) {
-      throw new LocalVaultError('destination_denied', 403, 'Test vault may reach only its generated synthetic upstream');
-    }
+    // The production URL remains the provider's normal hostname; only this test-only transport
+    // redirects it to the ephemeral loopback listener and its generated certificate.
+    target.port = this.allowedPort;
     // Resolve only the OS localhost entry (never api.openai.com or another public hostname). This
     // exercises Node's DNS/libuv path under load while the returned pin remains loopback-only.
     const resolve = () => lookup('localhost', { all: true, family: 4, verbatim: true });
@@ -59,7 +58,7 @@ export class TestOnlyUpstreamHttpClient extends UpstreamHttpClient {
   }
 
   protected override async resolvePinnedAddresses(hostname: string): Promise<PinnedAddress[]> {
-    if (hostname !== this.allowedHostname) {
+    if (!this.allowedHostnames.has(hostname)) {
       throw new LocalVaultError('destination_denied', 403, 'Test vault may resolve only its generated synthetic upstream');
     }
     return [{ address: '127.0.0.1', family: 4 }];

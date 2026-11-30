@@ -30,6 +30,16 @@ export interface TestVaultOptions {
   identities: SyntheticServiceIdentities;
 }
 
+export interface SyntheticCredentialProvisioner {
+  createUserAndCredential(identities: SyntheticServiceIdentities): Promise<{ principalId: string; capability: string }>;
+  close(): Promise<void>;
+}
+
+export type SyntheticCredentialProvisionerFactory = (
+  origin: string,
+  vaultCertificatePem: Buffer,
+) => SyntheticCredentialProvisioner;
+
 export interface TestVaultProcessStatus {
   pid: number | null;
   exitCode: number | null;
@@ -56,7 +66,10 @@ export class TestVaultInstance {
   private readonly repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
   private readonly scriptDir = dirname(fileURLToPath(import.meta.url));
 
-  constructor(private readonly options: TestVaultOptions) {
+  constructor(
+    private readonly options: TestVaultOptions,
+    private readonly provisionerFactory: SyntheticCredentialProvisionerFactory = (origin, certificate) => new TestVaultSetupApi(origin, certificate),
+  ) {
     this.identities = options.identities;
     this.adminAgent = new Agent({ connect: { ca: options.vaultCertificatePem } });
   }
@@ -95,11 +108,10 @@ export class TestVaultInstance {
     await this.waitForReady(child);
   }
 
-  async provisionSyntheticCredential(): Promise<{ principalId: string }> {
-    const api = new TestVaultSetupApi(this.origin, this.options.vaultCertificatePem);
+  async provisionSyntheticCredential(): Promise<{ principalId: string; capability: string }> {
+    const api = this.provisionerFactory(this.origin, this.options.vaultCertificatePem);
     try {
-      const principalId = await api.createUserAndCredential(this.identities);
-      return { principalId };
+      return await api.createUserAndCredential(this.identities);
     } finally {
       await api.close();
     }
@@ -209,7 +221,7 @@ export class TestVaultInstance {
 }
 
 /** Creates/unlocks the empty test vault and adds its only provider item through the public API. */
-class TestVaultSetupApi {
+class TestVaultSetupApi implements SyntheticCredentialProvisioner {
   private readonly agent: Agent;
 
   constructor(private readonly origin: string, vaultCertificate: Buffer) {
@@ -218,7 +230,7 @@ class TestVaultSetupApi {
     this.agent = new Agent({ connect: { ca: vaultCertificate } });
   }
 
-  async createUserAndCredential(identities: SyntheticServiceIdentities): Promise<string> {
+  async createUserAndCredential(identities: SyntheticServiceIdentities): Promise<{ principalId: string; capability: string }> {
     const control = this.serviceHeaders('sulla-desktop-control', identities.control);
     const session = (await this.request('/v1/human/session', {
       method: 'POST', headers: control, body: '{}',
@@ -258,7 +270,17 @@ class TestVaultSetupApi {
       }),
     });
     await this.allowSyntheticAgentForCredential(cookie, csrfToken);
-    return principalId;
+    const lease = await this.request('/v1/desktop/provider-cli/leases', {
+      method: 'POST', headers: approval,
+      body: JSON.stringify({
+        agentId: 'load-harness-agent', jobId: 'load-harness-job', containerId: 'load-harness-container',
+        provider: 'openai', integrationId: 'openai', accountId: 'synthetic-load',
+        authMode: 'api_key', operations: ['openai.responses'],
+      }),
+    });
+    const capability = String(lease.body.capability ?? '');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(capability)) throw new Error('Synthetic provider CLI capability was not issued');
+    return { principalId, capability };
   }
 
   async close(): Promise<void> { await this.agent.close(); }

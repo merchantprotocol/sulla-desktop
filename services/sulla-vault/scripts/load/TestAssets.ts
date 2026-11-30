@@ -33,7 +33,10 @@ export class CertificateFactory {
     const upstreamCertificatePath = join(certificatesDir, 'synthetic-upstream.crt');
     const upstreamPrivateKeyPath = join(certificatesDir, 'synthetic-upstream.key');
     this.createCertificate(vaultCertificatePath, vaultPrivateKeyPath, '/CN=127.0.0.1', 'IP:127.0.0.1');
-    this.createCertificate(upstreamCertificatePath, upstreamPrivateKeyPath, '/CN=api.openai.com', 'DNS:api.openai.com');
+    this.createCertificate(
+      upstreamCertificatePath, upstreamPrivateKeyPath, '/CN=api.openai.com',
+      'DNS:api.openai.com,DNS:api.anthropic.com',
+    );
 
     const vaultCertificatePem = await readFile(vaultCertificatePath);
     const vaultFingerprint = new X509Certificate(vaultCertificatePem).fingerprint256.replaceAll(':', '').toLowerCase();

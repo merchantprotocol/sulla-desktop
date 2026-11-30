@@ -10,6 +10,9 @@ export interface LoadOptions {
   cancelCount: number;
   /** Non-zero enables the optional resource soak and holds streams this long (max five minutes). */
   durationSeconds: number;
+  /** Fixed in-flight request count for the independent sustained-throughput window. */
+  throughputConcurrency: number;
+  throughputWindowSeconds: number;
 }
 
 export class LoadOptionsParser {
@@ -20,6 +23,8 @@ export class LoadOptionsParser {
     bodyKb: 350,
     cancelCount: 100,
     durationSeconds: 0,
+    throughputConcurrency: 8,
+    throughputWindowSeconds: 60,
   };
 
   parse(argv: string[]): LoadOptions {
@@ -30,11 +35,13 @@ export class LoadOptionsParser {
       '--body-kb': 'bodyKb',
       '--cancel': 'cancelCount',
       '--duration': 'durationSeconds',
+      '--throughput-concurrency': 'throughputConcurrency',
+      '--throughput-seconds': 'throughputWindowSeconds',
     };
     for (let index = 0; index < argv.length; index++) {
       const [flag, inlineValue] = argv[index].split('=', 2);
       if (flag === '--help' || flag === '-h') {
-        throw new Error('Usage: tsx test-load.ts [--concurrency 300] [--hold-seconds 30] [--body-kb 350] [--duration 0|300] [--cancel 100]');
+        throw new Error('Usage: tsx test-load.ts [--concurrency 300] [--hold-seconds 30] [--body-kb 350] [--duration 0|300] [--cancel 100] [--throughput-concurrency 8] [--throughput-seconds 60]');
       }
       const key = values[flag];
       if (!key) throw new Error(`Unknown flag: ${ flag }`);
@@ -52,9 +59,11 @@ export class LoadOptionsParser {
       const ranges: Record<keyof LoadOptions, { min: number; max: number }> = {
         concurrency: { min: 1, max: 1_000 },
         holdSeconds: { min: 1, max: 300 },
-      bodyKb: { min: 1, max: 1_024 },
+        bodyKb: { min: 1, max: 1_024 },
         cancelCount: { min: 0, max: 1_000 },
         durationSeconds: { min: 0, max: 300 },
+        throughputConcurrency: { min: 1, max: 64 },
+        throughputWindowSeconds: { min: 1, max: 300 },
       };
       const range = ranges[key];
       if (value < range.min || value > range.max) throw new Error(`${ flag} must be between ${ range.min } and ${ range.max }`);
