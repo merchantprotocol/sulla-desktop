@@ -171,6 +171,11 @@ export class ModelRouter {
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly liveSnapshot = new LiveProviderSnapshot(() => this.loadLiveProviders());
   private providerListenerAttached = false;
+  private readonly clientCompatibility = new ModelCompatibilityService(provider => new ProviderClientStatus(
+    () => SullaSettingsModel.get('approvedProviderCliVersions', {}),
+    async provider => (await import('@pkg/backend/providerCliUpdates')).getWorkerImageCliVersion(provider),
+    getCliStatus,
+  ).get(provider));
 
   invalidateLiveProviders(): void { this.liveSnapshot.invalidate(); }
 
@@ -543,7 +548,7 @@ export class ModelRouter {
       if (!provider?.connected && !provider?.connectionUnknown) throw new Error(`Provider ${ pinned.provider } is not connected for the selected account`);
       const advertised = provider?.models.find(model => model.id === pinned.model);
       if (!advertised) throw new Error(`Model ${ pinned.provider }/${ pinned.model } is unavailable in the validated catalog; saved pin retained`);
-      await new ModelCompatibilityService(provider => new ProviderClientStatus(() => SullaSettingsModel.get('approvedProviderCliVersions', {}), async provider => (await import('@pkg/backend/providerCliUpdates')).getWorkerImageCliVersion(provider), getCliStatus).get(provider)).assertClient(pinned.provider, advertised);
+      await this.clientCompatibility.assertClient(pinned.provider, advertised);
       if (pinned.effort !== undefined) {
         const levels = live.get(pinned.provider)?.models.find(model => model.id === pinned.model)?.efforts;
         if (!levels?.some(level => level.id === pinned.effort)) {
@@ -564,14 +569,20 @@ export class ModelRouter {
     // Every connected provider stays in the result. Backed-off providers keep their relative order but move
     // behind the healthy ones, so they are still tried as a last resort instead of producing "no provider".
     if (!previewState) await this.loadHealth();
-    const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = [];
+    const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = []; const skipped: string[] = [];
     for (let item of source) {
       const provider = live.get(item.provider);
       // Discovery is advisory; unknown status still enters authenticated execution.
       if (!provider?.connected && !provider?.connectionUnknown) continue;
       const advertised = provider?.models.find(model => model.id === item.model);
       if (!advertised) continue;
-      await new ModelCompatibilityService(provider => new ProviderClientStatus(() => SullaSettingsModel.get('approvedProviderCliVersions', {}), async provider => (await import('@pkg/backend/providerCliUpdates')).getWorkerImageCliVersion(provider), getCliStatus).get(provider)).assertClient(item.provider, advertised);
+      // One provider's missing or outdated CLI must not sink the whole list: record why and try the next row.
+      const incompatible = await this.clientCompatibility.assertClient(item.provider, advertised).then(() => undefined, (error: unknown) => redactLLMFailureMessage(error));
+      if (incompatible) {
+        skipped.push(`${ item.provider }/${ item.model }: ${ incompatible }`);
+        console.warn(`[ModelRouter] skipped ${ item.provider }/${ item.model }: ${ incompatible }`);
+        continue;
+      }
       // A never-use pair is skipped whole: that model is never run at that effort.
       if (isPairBlocked(state.neverUse, item.provider, item.model, effectiveEffort(item, provider?.models ?? []))) continue;
       item = { provider: item.provider, model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
@@ -587,6 +598,8 @@ export class ModelRouter {
       return backedOff;
     }
     const configured = [...healthy, ...backedOff];
+    // Nothing runnable is a failure that names its causes, not a silent fallback.
+    if (!configured.length && skipped.length) throw new Error(`No configured model can run: ${ skipped.join('; ') }`);
     return configured;
   }
 

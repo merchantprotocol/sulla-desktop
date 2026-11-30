@@ -70,6 +70,12 @@ export class AgentContainerRuntimeRegistry {
   }
 
   withRuntime<T>(binding: AgentContainerRuntimeBinding, action: () => T): T { return this.activeRuntime.run(binding, action); }
+  /**
+   * Run Desktop-owned control-plane work (fixed arguments, no agent input) in the VM
+   * even when called from a container-bound graph turn. Agent tool execution must
+   * never use this; it stays confined to its container.
+   */
+  withoutRuntime<T>(action: () => T): T { return this.activeRuntime.exit(action); }
   has(jobId?: string, threadId?: string, origin?: AgentContainerRuntimeBinding['origin']): boolean {
     return Array.from(this.bindings.values()).some(binding => (!jobId || binding.jobId === jobId) &&
       (!threadId || binding.threadId === threadId) && (!origin || (binding.origin ?? 'desktop') === origin));
@@ -104,6 +110,7 @@ export const configureAgentContainerRuntimeSupervisor = (supervisor: AgentContai
 export const rehydrateAgentContainerRuntimes = () => agentContainerRuntimeRegistry.rehydrate();
 export const awaitAgentContainerRuntimeRehydration = () => agentContainerRuntimeRegistry.ready();
 export const withAgentContainerRuntime = <T>(binding: AgentContainerRuntimeBinding, action: () => T) => agentContainerRuntimeRegistry.withRuntime(binding, action);
+export const withoutAgentContainerRuntime = <T>(action: () => T) => agentContainerRuntimeRegistry.withoutRuntime(action);
 export const hasAgentContainerRuntime = (jobId?: string, threadId?: string) => agentContainerRuntimeRegistry.has(jobId, threadId);
 export const probeAgentContainerRuntime = (jobId?: string, threadId?: string, origin?: AgentContainerRuntimeBinding['origin']) => agentContainerRuntimeRegistry.probe(jobId, threadId, origin);
 export const snapshotAgentContainerRuntimes = () => agentContainerRuntimeRegistry.snapshot();
