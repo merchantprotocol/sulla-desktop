@@ -97,20 +97,20 @@ describe('vault exact-image T1 preflight', () => {
 
   it('risk: load bounds; accepts only the explicitly requested sequential ramp profiles', () => {
     const parser = new ImageLoadCommandParser();
-    const profile = (concurrency: number, cancelCount: number) => [
+    const profile = (concurrency: number, cancelCount: number, holdSeconds = concurrency === 300 ? 60 : 20) => [
       '--metadata', '/tmp/image.json', '--expected-commit', COMMIT, '--job-id', JOB_ID,
-      '--ramp-level', '--concurrency', String(concurrency), '--hold-seconds', '60',
+      '--ramp-level', '--concurrency', String(concurrency), '--hold-seconds', String(holdSeconds),
       '--body-kb', '350', '--cancel', String(cancelCount),
     ];
-    expect(parser.parse(profile(25, 0)).loadOptions).toMatchObject({ concurrency: 25, holdSeconds: 60, bodyKb: 350, cancelCount: 0 });
-    expect(parser.parse(profile(100, 0)).loadOptions).toMatchObject({ concurrency: 100, holdSeconds: 60, bodyKb: 350, cancelCount: 0 });
+    expect(parser.parse(profile(25, 0)).loadOptions).toMatchObject({ concurrency: 25, holdSeconds: 20, bodyKb: 350, cancelCount: 0 });
+    expect(parser.parse(profile(100, 0)).loadOptions).toMatchObject({ concurrency: 100, holdSeconds: 20, bodyKb: 350, cancelCount: 0 });
     expect(parser.parse(profile(300, 100)).loadOptions).toMatchObject({ concurrency: 300, holdSeconds: 60, bodyKb: 350, cancelCount: 100 });
     expect(() => parser.parse(profile(50, 0))).toThrow(/ramp/);
     expect(() => parser.parse(profile(25, 25))).toThrow(/ramp/);
     expect(() => parser.parse(profile(300, 0))).toThrow(/ramp/);
     expect(() => parser.parse([...profile(25, 0), '--ramp-level'])).toThrow(/only be specified once/);
     const shortHold = profile(25, 0);
-    shortHold[shortHold.indexOf('--hold-seconds') + 1] = '59';
+    shortHold[shortHold.indexOf('--hold-seconds') + 1] = '19';
     expect(() => parser.parse(shortHold)).toThrow(/ramp/);
     const smallerBody = profile(25, 0);
     smallerBody[smallerBody.indexOf('--body-kb') + 1] = '349';

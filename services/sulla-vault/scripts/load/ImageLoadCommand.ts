@@ -73,10 +73,14 @@ export class ImageLoadCommandParser {
     if (!jobId || !JOB_ID.test(jobId)) throw new Error('T1 requires the active agent-job ID for isolated resource names');
     const loadOptions = new LoadOptionsParser().parse(loadArgs);
     if (rampLevel) {
-      const expectedCancelCount = new Map([[25, 0], [100, 0], [300, 100]]).get(loadOptions.concurrency);
-      if (expectedCancelCount === undefined || loadOptions.holdSeconds !== 60 || loadOptions.cancelCount !== expectedCancelCount ||
+      const expectedProfile = new Map<number, { holdSeconds: number; cancelCount: number }>([
+        [25, { holdSeconds: 20, cancelCount: 0 }],
+        [100, { holdSeconds: 20, cancelCount: 0 }],
+        [300, { holdSeconds: 60, cancelCount: 100 }],
+      ]).get(loadOptions.concurrency);
+      if (!expectedProfile || loadOptions.holdSeconds !== expectedProfile.holdSeconds || loadOptions.cancelCount !== expectedProfile.cancelCount ||
         loadOptions.bodyKb !== 350 || loadOptions.durationSeconds !== 0) {
-        throw new Error('T1 ramp requires 25, 100, or 300 streams at a 60-second hold and 350 KB bodies; cancel only 100 at 300, with no extra soak');
+        throw new Error('T1 ramp requires 25/100 streams at 20s or 300 at 60s, 350 KB bodies, no cancellation below 300, 100 at 300, and no extra soak');
       }
     } else if (loadOptions.concurrency !== 300 || loadOptions.holdSeconds < 60 || loadOptions.cancelCount !== 100 ||
       loadOptions.bodyKb !== 350 || loadOptions.durationSeconds !== 0) {
