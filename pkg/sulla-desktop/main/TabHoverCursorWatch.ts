@@ -25,7 +25,6 @@ export class TabHoverCursorWatch {
     private readonly clock: TabHoverCursorClock,
     private readonly onLeave: () => void,
     private readonly intervalMs = 100,
-    private readonly tolerance = 2,
   ) {}
 
   start(rect: TabHoverRect, canRemainVisible: () => boolean): void {
@@ -54,8 +53,8 @@ export class TabHoverCursorWatch {
     const cursor = this.getCursor();
     const { x, y, width, height } = active.rect;
     const outside = !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y) ||
-      cursor.x < x - this.tolerance || cursor.x > x + width + this.tolerance ||
-      cursor.y < y - this.tolerance || cursor.y > y + height + this.tolerance;
+      cursor.x < x || cursor.x > x + width ||
+      cursor.y < y || cursor.y > y + height;
 
     if (outside) this.dismiss();
   }

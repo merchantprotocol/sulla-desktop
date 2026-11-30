@@ -4,19 +4,27 @@
 
 import path from 'path';
 
-import { app, BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, screen, type View, type WebContents } from 'electron';
 
 import { TabHoverCursorWatch, type TabHoverRect } from './TabHoverCursorWatch';
+
 import type { TabHoverRequest } from '@pkg/shared/TabStripPopup';
 
 interface HoverWindow {
   popup:       BrowserWindow;
   ready:       Promise<void>;
   cursorWatch: TabHoverCursorWatch;
+  childStops:  (() => void)[];
   requestId?:  string;
 }
 
 type CursorWatchFactory = (onLeave: () => void) => TabHoverCursorWatch;
+type ChildContentsLister = (owner: BrowserWindow) => readonly WebContents[];
+
+interface NavigationDetails {
+  isMainFrame?:    boolean;
+  isSameDocument?: boolean;
+}
 
 function defaultCursorWatch(onLeave: () => void): TabHoverCursorWatch {
   return new TabHoverCursorWatch(
@@ -27,6 +35,30 @@ function defaultCursorWatch(onLeave: () => void): TabHoverCursorWatch {
     },
     onLeave,
   );
+}
+
+function defaultListChildContents(owner: BrowserWindow): WebContents[] {
+  const contents = new Set<WebContents>();
+  const visit = (view: View): void => {
+    const viewContents = (view as View & { webContents?: WebContents }).webContents;
+
+    if (viewContents && !viewContents.isDestroyed()) contents.add(viewContents);
+    for (const child of view.children) visit(child);
+  };
+
+  for (const child of owner.contentView.children) visit(child);
+  return [...contents];
+}
+
+function isCrossDocumentMainFrameNavigation(
+  details: NavigationDetails | undefined,
+  isInPlace?: boolean,
+  legacyIsMainFrame?: boolean,
+): boolean {
+  const isMainFrame = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : legacyIsMainFrame;
+  const isSameDocument = typeof details?.isSameDocument === 'boolean' ? details.isSameDocument : isInPlace;
+
+  return isMainFrame !== false && isSameDocument !== true;
 }
 
 function isValidTabRect(rect: unknown): rect is TabHoverRect {
@@ -44,7 +76,10 @@ function isValidTabRect(rect: unknown): rect is TabHoverRect {
 export class TabHoverWindow {
   private readonly windows = new Map<number, HoverWindow>();
 
-  constructor(private readonly createCursorWatch: CursorWatchFactory = defaultCursorWatch) {}
+  constructor(
+    private readonly createCursorWatch: CursorWatchFactory = defaultCursorWatch,
+    private readonly listChildContents: ChildContentsLister = defaultListChildContents,
+  ) {}
 
   async show(owner: BrowserWindow, request: TabHoverRequest): Promise<void> {
     if (
@@ -57,11 +92,15 @@ export class TabHoverWindow {
     const point = { x: Math.round(x + (request.anchor.x * zoom)), y: Math.round(y + (request.anchor.y * zoom)) };
 
     const aboveY = Math.round(y + (request.anchor.aboveY * zoom));
+    const tabX = x + (request.tabRect.x * zoom);
+    const tabY = y + (request.tabRect.y * zoom);
+    const tabLeft = Math.floor(tabX);
+    const tabTop = Math.floor(tabY);
     const tabRect = {
-      x:      Math.round(x + (request.tabRect.x * zoom)),
-      y:      Math.round(y + (request.tabRect.y * zoom)),
-      width:  Math.round(request.tabRect.width * zoom),
-      height: Math.round(request.tabRect.height * zoom),
+      x:      tabLeft,
+      y:      tabTop,
+      width:  Math.ceil(tabX + (request.tabRect.width * zoom)) - tabLeft,
+      height: Math.ceil(tabY + (request.tabRect.height * zoom)) - tabTop,
     };
 
     if (
@@ -100,6 +139,7 @@ export class TabHoverWindow {
     });
     popup.webContents.send('tab-hover:data', { ...request, above });
     popup.showInactive();
+    this.watchChildContents(owner, hover);
     hover.cursorWatch.start(tabRect, () =>
       !owner.isDestroyed() && owner.isFocused() && owner.isVisible() &&
       !popup.isDestroyed() && popup.isVisible() && hover.requestId === request.id,
@@ -114,8 +154,36 @@ export class TabHoverWindow {
 
   private clear(hover: HoverWindow): void {
     hover.cursorWatch.stop();
+    this.unwatchChildContents(hover);
     hover.requestId = undefined;
     if (!hover.popup.isDestroyed() && hover.popup.isVisible()) hover.popup.hide();
+  }
+
+  private watchChildContents(owner: BrowserWindow, hover: HoverWindow): void {
+    this.unwatchChildContents(hover);
+    for (const contents of this.listChildContents(owner)) {
+      if (contents.isDestroyed()) continue;
+      const onNavigation = (
+        details: NavigationDetails | undefined,
+        _url?: string,
+        isInPlace?: boolean,
+        isMainFrame?: boolean,
+      ) => {
+        if (isCrossDocumentMainFrameNavigation(details, isInPlace, isMainFrame)) this.clear(hover);
+      };
+      const onRenderProcessGone = () => this.clear(hover);
+
+      contents.on('did-start-navigation', onNavigation);
+      contents.on('render-process-gone', onRenderProcessGone);
+      hover.childStops.push(() => {
+        contents.removeListener('did-start-navigation', onNavigation);
+        contents.removeListener('render-process-gone', onRenderProcessGone);
+      });
+    }
+  }
+
+  private unwatchChildContents(hover: HoverWindow): void {
+    for (const unsubscribe of hover.childStops.splice(0)) unsubscribe();
   }
 
   private create(owner: BrowserWindow): HoverWindow {
@@ -133,11 +201,11 @@ export class TabHoverWindow {
 
     popup.setIgnoreMouseEvents(true);
     const assets = app.isPackaged ? ['dist', 'app', 'assets'] : ['pkg', 'sulla-desktop', 'assets'];
-    let hover: HoverWindow;
-    hover = {
+    const hover: HoverWindow = {
       popup,
-      ready: popup.loadFile(path.join(app.getAppPath(), ...assets, 'tab-hover.html')),
+      ready:       popup.loadFile(path.join(app.getAppPath(), ...assets, 'tab-hover.html')),
       cursorWatch: this.createCursorWatch(() => this.clear(hover)),
+      childStops:  [],
     };
     const dismiss = () => this.clear(hover);
     const teardown = () => {
@@ -155,7 +223,7 @@ export class TabHoverWindow {
     owner.once('closed', teardown);
     popup.webContents.once('render-process-gone', teardown);
     popup.once('closed', () => {
-      hover.cursorWatch.stop();
+      this.clear(hover);
       if (this.windows.get(ownerId) === hover) this.windows.delete(ownerId);
       ownerContents.removeListener('did-start-navigation', dismiss);
       ownerContents.removeListener('render-process-gone', dismiss);

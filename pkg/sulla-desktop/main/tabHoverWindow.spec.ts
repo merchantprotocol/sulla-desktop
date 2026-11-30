@@ -23,9 +23,14 @@ class FakeContents extends EventEmitter {
   }
 }
 
+class FakeView {
+  constructor(readonly webContents?: FakeContents, readonly children: FakeView[] = []) {}
+}
+
 class FakeWindow extends EventEmitter {
   readonly id = nextId++;
   readonly webContents = new FakeContents(this);
+  readonly contentView = { children: [] as FakeView[] };
   visible = false;
   focused = true;
   destroyed = false;
@@ -43,6 +48,7 @@ class FakeWindow extends EventEmitter {
     this.visible = true;
     this.emit('show');
   };
+
   hide = () => {
     this.visible = false;
     this.emit('hide');
@@ -157,11 +163,86 @@ describe('TabHoverWindow', () => {
 
   it('stops polling when the popup closes', async() => {
     const owner = opener();
+    const child = new FakeContents(owner);
+    owner.contentView.children.push(new FakeView(child));
     const hover = new TabHoverWindow();
 
     await hover.show(owner as never, request() as never);
     expect(vi.getTimerCount()).toBe(1);
+    expect(child.listenerCount('did-start-navigation')).toBe(1);
+    expect(child.listenerCount('render-process-gone')).toBe(1);
     popups[0].destroy();
     expect(vi.getTimerCount()).toBe(0);
+    expect(child.listenerCount('did-start-navigation')).toBe(0);
+    expect(child.listenerCount('render-process-gone')).toBe(0);
+  });
+
+  it('dismisses for cross-document main-frame navigation in nested child contents but ignores same-document and subframe navigation', async() => {
+    const owner = opener();
+    const child = new FakeContents(owner);
+    owner.contentView.children.push(new FakeView(undefined, [new FakeView(child)]));
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    const popup = popups[0];
+
+    child.emit('did-start-navigation', { url: 'app://agent', isMainFrame: true, isSameDocument: true });
+    expect(popup.visible).toBe(true);
+    child.emit('did-start-navigation', { url: 'app://agent/child', isMainFrame: false, isSameDocument: false });
+    expect(popup.visible).toBe(true);
+    child.emit('did-start-navigation', { url: 'app://agent/reload', isMainFrame: true, isSameDocument: false });
+    expect(popup.visible).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('dismisses when a child renderer exits', async() => {
+    const owner = opener();
+    const child = new FakeContents(owner);
+    owner.contentView.children.push(new FakeView(child));
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    const popup = popups[0];
+
+    child.emit('render-process-gone', {}, child, { reason: 'crashed', exitCode: 1 });
+    expect(popup.visible).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rounds the zoomed tab rect outward for cursor hit testing', async() => {
+    const owner = opener();
+    owner.zoom = 1.25;
+    const start = vi.fn();
+    const hover = new TabHoverWindow(() => ({ start, stop: vi.fn() } as never));
+
+    await hover.show(owner as never, request() as never);
+
+    expect(start).toHaveBeenCalledWith({ x: 112, y: 225, width: 51, height: 38 }, expect.any(Function));
+  });
+
+  it('removes child-content listeners after hide and ignores later events', async() => {
+    const owner = opener();
+    const child = new FakeContents(owner);
+    const baseline = {
+      navigation: child.listenerCount('did-start-navigation'),
+      gone:       child.listenerCount('render-process-gone'),
+    };
+
+    owner.contentView.children.push(new FakeView(child));
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    const popup = popups[0];
+    const hide = vi.spyOn(popup, 'hide');
+
+    expect(child.listenerCount('did-start-navigation')).toBe(baseline.navigation + 1);
+    expect(child.listenerCount('render-process-gone')).toBe(baseline.gone + 1);
+    hover.hide(owner as never, 'hover');
+    expect(child.listenerCount('did-start-navigation')).toBe(baseline.navigation);
+    expect(child.listenerCount('render-process-gone')).toBe(baseline.gone);
+
+    child.emit('did-start-navigation', { url: 'app://agent/reload', isMainFrame: true, isSameDocument: false });
+    child.emit('render-process-gone');
+    expect(hide).toHaveBeenCalledOnce();
   });
 });
