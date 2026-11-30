@@ -574,6 +574,22 @@ describe('Files publish decision flow', () => {
       expect(restarted.files.calls).toEqual([]);
       expect(restarted.notifications).toEqual([]);
     } finally { restarted.dispose() }
+
+    // Even if the history is announced again (another window, an over-broad read), nothing old is applied or retold.
+    const feed = new AnnouncedDecisions();
+    const request = vi.fn(async() => ({ ok: true, status: 200 }));
+    const told: string[] = [];
+    const publisher = new FilesPublishDecisionApplier(feed, async() => ({ request }), () => undefined, new FilesPublishRetryPolicy([]));
+    const coordinator = new PublishApprovalCoordinator({ subscribe: listener => feed.subscribe(listener), markPublishOutcomeDelivered: async() => true },
+      { deliver: async(_record, message) => { told.push(message); return true } }, restarted.wording);
+    publisher.start();
+    coordinator.start();
+    try {
+      for (const record of history.filter(record => record.status === 'approved' || record.payload?.filesRejectedAt)) feed.announce(record);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(request).not.toHaveBeenCalled();
+      expect(told).toEqual([]);
+    } finally { publisher.dispose(); coordinator.dispose() }
   });
 
   it('sends one clear follow-up when a retried publish succeeds after its failure was already told', async() => {

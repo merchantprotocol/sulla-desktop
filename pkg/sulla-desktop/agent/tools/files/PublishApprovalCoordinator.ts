@@ -66,9 +66,8 @@ export class PublishApprovalCoordinator {
     if (record.status === 'expired') return 'expired';
     if (record.status === 'denied') return status === 'superseded' ? 'superseded' : 'declined';
     if (record.status !== 'approved') return null;
-    if (status === 'published' || status === 'failed') return status;
-    // 'pending' means Files has not confirmed yet; records from before the publish-approval flow have no status.
-    return status === undefined ? 'approved' : null;
+    // 'pending' means Files has not confirmed yet. Approvals from before this flow carry no status and were told long ago.
+    return status === 'published' || status === 'failed' ? status : null;
   }
 
   private rememberDelivered(key: string): void {

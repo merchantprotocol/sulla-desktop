@@ -15,14 +15,15 @@ import { PublishApprovalRouter } from '../../../tools/files/PublishApprovalRoute
 function decision(status: DecisionRecord['status'], id = 'decision-1'): DecisionRecord {
   return {
     id, conversationId: 'child-thread', channel: 'root-channel', title: "Activate agent 'coding-manager' v2?", kind: 'approval', status,
-    createdAt: 100, expiresAt: 200, payload: { filesPublishRequestId: 'files-request-1' },
+    createdAt: 100, expiresAt: 200,
+    payload: { filesPublishRequestId: 'files-request-1', ...(status === 'approved' ? { publishApprovalStatus: 'published' as const } : {}) },
     requestedBy: { agentId: 'codex-luna-worker', label: 'Publish the agent', jobId: 'job-1', taskIndex: 0 },
   };
 }
 
 const router = new PublishApprovalRouter({ taskForThread: async() => null });
 const wording = new PublishApprovalOutcomeMessage({ name: async() => 'Jonathon' });
-const APPROVED = `[Human decision] Jonathon approved publishing "Activate agent 'coding-manager' v2" (decision approved).`;
+const APPROVED = `[Human decision] Jonathon approved and published "Activate agent 'coding-manager' v2" (decision approved).`;
 const DENIED = `[Human decision] Jonathon declined publishing "Activate agent 'coding-manager' v2" (decision denied).`;
 const EXPIRED = `[Human decision] The request to publish "Activate agent 'coding-manager' v2" (decision expired) expired: request a fresh publish if still needed.`;
 
@@ -59,7 +60,7 @@ describe('PublishApprovalCoordinator', () => {
     const unreadable = new PublishApprovalOutcomeMessage({ name: async() => { throw new Error('settings unavailable') } });
 
     await expect(unnamed.for(decision('denied', 'd-9'))).resolves.toBe(`[Human decision] The human declined publishing "Activate agent 'coding-manager' v2" (decision d-9).`);
-    await expect(unreadable.for(decision('approved', 'd-9'))).resolves.toBe(`[Human decision] The human approved publishing "Activate agent 'coding-manager' v2" (decision d-9).`);
+    await expect(unreadable.for(decision('approved', 'd-9'))).resolves.toBe(`[Human decision] The human approved and published "Activate agent 'coding-manager' v2" (decision d-9).`);
   });
 
   it('routes persisted job requesters through the durable job-message path and direct chats through decision follow-up', async() => {
