@@ -5,9 +5,12 @@
 // Mounted read-only into a disposable container; imports release-image dist modules only.
 
 import { createRequire } from 'node:module';
-import { readFile, readlink } from 'node:fs/promises';
+import { readdir, readFile, readlink } from 'node:fs/promises';
+import dgram from 'node:dgram';
 import https from 'node:https';
+import net from 'node:net';
 import v8 from 'node:v8';
+import { TestOnlyEgressBoundary } from './TestOnlyEgressBoundary.mjs';
 import { TestOnlyUpstreamPolicy } from './TestOnlyUpstreamPolicy.mjs';
 import { VaultImagePreflight } from './VaultImagePreflight.mjs';
 import { VaultTelemetryCollector } from './VaultTelemetryCollector.mjs';
@@ -32,6 +35,7 @@ class ImageVaultProcess {
     const upstreamOrigin = VaultImagePreflight.validateSyntheticOrigin(this.required('SULLA_LOAD_UPSTREAM_ORIGIN'));
     const databaseUrl = this.required('SULLA_LOAD_DATABASE_URL');
     VaultImagePreflight.validateSyntheticDatabaseUrl(databaseUrl);
+    this.egressBoundary = new TestOnlyEgressBoundary(upstreamOrigin, databaseUrl, net.Socket.prototype, dgram.Socket.prototype).install();
     const identities = this.identities();
     VaultImagePreflight.validateSyntheticIdentities(identities);
     const cgroupMemoryLimitBytes = await VaultImagePreflight.readCgroupMemoryLimitBytes();
@@ -92,6 +96,7 @@ class ImageVaultProcess {
     app.get('/_load/metrics', async(_request, response) => {
       response.json({
         memory: process.memoryUsage(),
+        processHandles: await this.readProcessHandles(),
         nodeVersion: runtime.nodeVersion,
         nodeOptions: runtime.nodeOptions,
         nodeOptionsVerified: true,
@@ -100,6 +105,7 @@ class ImageVaultProcess {
         cgroupMemoryLimitBytes: runtime.cgroupMemoryLimitBytes,
         cgroupOomKillCount: await this.readCgroupOomKillCount(),
         networkNamespace,
+        egressPolicy: 'deny-by-default Node sockets: generated loopback upstream plus synthetic PostgreSQL TCP only; UDP disabled',
         imageRef: artifact.imageRef,
         registryDigest: artifact.imageRef.split('@')[1],
         bakedCommitSha,
@@ -135,6 +141,7 @@ class ImageVaultProcess {
       await new Promise(resolve => server.close(() => resolve()));
       await authority.outboundAuditSink.close();
       await database.end();
+      this.egressBoundary.close();
     };
     process.once('SIGTERM', () => { void close().then(() => process.exit(0), () => process.exit(1)); });
     process.once('SIGINT', () => { void close().then(() => process.exit(0), () => process.exit(1)); });
@@ -194,6 +201,15 @@ class ImageVaultProcess {
       const count = Number(/^oom_kill\s+(\d+)$/m.exec(events)?.[1] ?? NaN);
       return Number.isSafeInteger(count) ? count : null;
     } catch { return null; }
+  }
+
+  async readProcessHandles() {
+    const names = await readdir('/proc/self/fd');
+    const targets = await Promise.all(names.map(async name => {
+      try { return await readlink(`/proc/self/fd/${ name }`); }
+      catch { return ''; }
+    }));
+    return { fdCount: names.length, socketCount: targets.filter(target => target.startsWith('socket:[')).length };
   }
 }
 

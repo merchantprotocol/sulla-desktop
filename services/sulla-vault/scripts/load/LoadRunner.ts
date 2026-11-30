@@ -13,7 +13,7 @@ import { DesktopStreamClient, type StreamCall, type StreamCallOutcome } from './
 import { LoadOptionsParser, type LoadOptions } from './LoadOptions.js';
 import { LoadReport } from './Report.js';
 import { MetricsSampler, type ResourceSummary } from './MetricsSampler.js';
-import { CertificateFactory, MachineCapacityGuard, ProcessHandleReader, type MachineCapacity } from './TestAssets.js';
+import { CertificateFactory, MachineCapacityGuard, ProcessHandleReader, type MachineCapacity, type ProcessHandles } from './TestAssets.js';
 import { SyntheticUpstream, type SyntheticUpstreamSnapshot } from './SyntheticUpstream.js';
 import { TestVaultInstance, type LoadTestVaultInstance, type SyntheticServiceIdentities, type TestVaultOptions } from './TestVaultInstance.js';
 import type { VaultCallTimingRecord, VaultVitalsRecord } from './VaultTelemetryCollector.mjs';
@@ -125,7 +125,7 @@ export class VaultLoadRunner {
       }
       await new Promise(resolve => setTimeout(resolve, 150));
       const handlesAfter = await new ProcessHandleReader().read(process.pid);
-      const vaultHandlesAfter = processStatus.pid ? await new ProcessHandleReader().read(processStatus.pid) : { fdCount: null, socketCount: null };
+      const vaultHandlesAfter = await vault.readProcessHandles();
       await vault.stop();
       processStatus = await vault.status();
       const vaultProcessExited = processStatus.pid ? !this.pidExists(processStatus.pid) : true;
@@ -134,6 +134,8 @@ export class VaultLoadRunner {
       const recoveryMetrics = cancellation as {
         cancellation?: { requested?: number; activeStreamsAtAbort?: number };
         recovery?: { requested?: number; headersReceived?: number; maxConcurrentStreams?: number };
+        clientSocketCountReturnedAfterCancellation?: boolean | null;
+        vaultSocketCountReturnedAfterCancellation?: boolean | null;
         clientSocketCountReturned?: boolean | null;
         vaultSocketCountReturned?: boolean | null;
       };
@@ -162,7 +164,7 @@ export class VaultLoadRunner {
           softVaultRssLimitMiB: SOFT_VAULT_LIMIT_MIB,
           vaultNodeOptions: `--max-old-space-size=${ EXPECTED_VAULT_OLD_SPACE_MIB } --max-semi-space-size=${ VAULT_SEMI_SPACE_MIB }`,
           containerConfigNote: vaultRuntimeMetrics.imageRef
-            ? 'Immutable CI image digest and baked commit were checked; the test launcher verified Node 24 flags, UV_THREADPOOL_SIZE=16, and cgroup memory.max=805306368 bytes before connecting to synthetic PostgreSQL.'
+            ? 'Immutable CI image digest and baked commit were checked; the test launcher verified Node 24 flags, UV_THREADPOOL_SIZE=16, 768 MiB cgroup memory, and deny-by-default test-process egress before connecting only to synthetic loopback services.'
             : 'Desktop Compose sets mem_limit=768m and Node flags; this PGlite baseline mirrors flags but does not enforce a test cgroup limit.',
           upstream: 'synthetic HTTPS only, bound to 127.0.0.1, exact api.openai.com test origin, generated self-signed CA',
           database: String(vaultRuntimeMetrics.databaseAdapter ?? 'fresh PGlite data directory for this run; no Postgres/container or live vault used'),
@@ -228,8 +230,8 @@ export class VaultLoadRunner {
             (recoveryMetrics.cancellation?.activeStreamsAtAbort ?? 0) >= this.options.cancelCount,
           recoveryConcurrencyTargetReached: this.options.cancelCount === 0 ||
             (recoveryMetrics.recovery?.maxConcurrentStreams ?? 0) >= this.options.concurrency,
-          cancellationClientSocketsReturned: this.options.cancelCount === 0 || recoveryMetrics.clientSocketCountReturned === true,
-          cancellationVaultSocketsReturned: this.options.cancelCount === 0 || recoveryMetrics.vaultSocketCountReturned === true,
+          cancellationClientSocketsReturned: this.options.cancelCount === 0 || (recoveryMetrics.clientSocketCountReturnedAfterCancellation === true && recoveryMetrics.clientSocketCountReturned === true),
+          cancellationVaultSocketsReturned: this.options.cancelCount === 0 || (recoveryMetrics.vaultSocketCountReturnedAfterCancellation === true && recoveryMetrics.vaultSocketCountReturned === true),
           vaultRssWithin768MiB: resource.vaultRssPeakMiB === null ? null : resource.vaultRssPeakMiB < SOFT_VAULT_LIMIT_MIB,
           vaultHeapOom: processStatus.heapOom,
           vaultCgroupMemoryLimitVerified: Number(vaultRuntimeMetrics.cgroupMemoryLimitBytes) === 768 * 1024 * 1024,
@@ -374,8 +376,9 @@ export class VaultLoadRunner {
     cancelCount: number,
   ): Promise<Record<string, unknown>> {
     const beforeClient = await new ProcessHandleReader().read(process.pid);
-    const vaultPid = vault.pid;
-    const beforeVault = vaultPid ? await new ProcessHandleReader().read(vaultPid) : { fdCount: null, socketCount: null };
+    const beforeVault = await vault.readProcessHandles();
+    let clientHandlesAfterCancellation: ProcessHandles | null = null;
+    let vaultHandlesAfterCancellation: ProcessHandles | null = null;
     let cancellation: Record<string, unknown> = { requested: 0, skipped: true };
     if (cancelCount > 0) {
       upstream.reset();
@@ -387,6 +390,8 @@ export class VaultLoadRunner {
       const outcomes = await done;
       const returnedToIdle = await this.waitFor(() => upstream.snapshot().activeStreams === 0, 3_000);
       const metrics = upstream.snapshot();
+      clientHandlesAfterCancellation = await new ProcessHandleReader().read(process.pid);
+      vaultHandlesAfterCancellation = await vault.readProcessHandles();
       cancellation = {
         requested: cancelCount,
         activeStreamsAtAbort: activeAtAbort,
@@ -403,7 +408,7 @@ export class VaultLoadRunner {
     const recoveryDone = await Promise.all(recovery.map(call => call.done));
     const recoveryMetrics = upstream.snapshot();
     const handlesAfter = await new ProcessHandleReader().read(process.pid);
-    const vaultHandlesAfter = vaultPid ? await new ProcessHandleReader().read(vaultPid) : { fdCount: null, socketCount: null };
+    const vaultHandlesAfter = await vault.readProcessHandles();
     return {
       cancellation,
       recovery: {
@@ -415,7 +420,12 @@ export class VaultLoadRunner {
         upstreamRequests: recoveryMetrics.totalStreamRequests,
       },
       socketHandlesBeforeCancellation: { client: beforeClient, vault: beforeVault },
+      socketHandlesAfterCancellation: clientHandlesAfterCancellation && vaultHandlesAfterCancellation
+        ? { client: clientHandlesAfterCancellation, vault: vaultHandlesAfterCancellation }
+        : null,
       socketHandlesAfterRecovery: { client: handlesAfter, vault: vaultHandlesAfter },
+      clientSocketCountReturnedAfterCancellation: this.notAbove(clientHandlesAfterCancellation?.socketCount ?? null, beforeClient.socketCount),
+      vaultSocketCountReturnedAfterCancellation: this.notAbove(vaultHandlesAfterCancellation?.socketCount ?? null, beforeVault.socketCount),
       clientSocketCountReturned: this.notAbove(handlesAfter.socketCount, beforeClient.socketCount),
       vaultSocketCountReturned: this.notAbove(vaultHandlesAfter.socketCount, beforeVault.socketCount),
     };

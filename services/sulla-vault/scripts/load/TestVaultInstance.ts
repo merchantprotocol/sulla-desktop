@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import { Agent, fetch as undiciFetch } from 'undici';
+import { ProcessHandleReader, type ProcessHandles } from './TestAssets.js';
 
 export interface SyntheticServiceIdentities {
   broker: string;
@@ -43,6 +44,7 @@ export interface LoadTestVaultInstance {
   start(): Promise<void>;
   provisionSyntheticCredential(): Promise<{ principalId: string }>;
   readMetrics(): Promise<Record<string, unknown>>;
+  readProcessHandles(): Promise<ProcessHandles>;
   readRequestTimings(): Promise<Record<string, string>>;
   readTelemetryRecords(): Promise<Record<string, unknown>>;
   status(): Promise<TestVaultProcessStatus>;
@@ -63,6 +65,7 @@ export class TestVaultInstance implements LoadTestVaultInstance {
   private exitCode: number | null = null;
   private exitSignal: NodeJS.Signals | null = null;
   private adminAgent?: Agent;
+  private readonly processHandles = new ProcessHandleReader();
   readonly identities: SyntheticServiceIdentities;
   readonly origin = `https://127.0.0.1:${ TEST_VAULT_PORT }`;
   private readonly repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -119,6 +122,10 @@ export class TestVaultInstance implements LoadTestVaultInstance {
 
   async readMetrics(): Promise<Record<string, unknown>> {
     return this.readTestRoute('/_load/metrics');
+  }
+
+  async readProcessHandles(): Promise<ProcessHandles> {
+    return this.pid ? this.processHandles.read(this.pid) : { fdCount: null, socketCount: null };
   }
 
   async readRequestTimings(): Promise<Record<string, string>> {

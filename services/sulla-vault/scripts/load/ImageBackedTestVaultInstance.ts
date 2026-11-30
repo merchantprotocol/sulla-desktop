@@ -13,6 +13,7 @@ import { Agent, fetch as undiciFetch } from 'undici';
 import { POSTGRES_IMAGE } from '../../../../scripts/vault-upgrade-smoke/repositories/SyntheticPostgres.mjs';
 import type { SyntheticPostgres } from '../../../../scripts/vault-upgrade-smoke/repositories/SyntheticPostgres.mjs';
 import type { SullaToolRuntime } from '../../../../scripts/vault-upgrade-smoke/runtime.mjs';
+import type { ProcessHandles } from './TestAssets.js';
 import { VaultImagePreflight } from './VaultImagePreflight.mjs';
 import { TestVaultSetupApi, type LoadTestVaultInstance, type SyntheticServiceIdentities, type TestVaultOptions, type TestVaultProcessStatus } from './TestVaultInstance.js';
 
@@ -29,7 +30,7 @@ export interface ImageBackedVaultConfig {
   database: SyntheticPostgres;
 }
 
-/** Container-backed implementation of the existing test vault interface; never starts the real image entrypoint. */
+/** Container-backed test adapter; runs the mounted launcher through the image's privilege-dropping entrypoint, not dist/index.js. */
 export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
   readonly origin = `https://127.0.0.1:${ TEST_VAULT_PORT }`;
   readonly pid = undefined;
@@ -45,7 +46,7 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
   }
 
   async start(): Promise<void> {
-    if (this.image.runtime.name !== 'sulla') throw new Error('T1 refused: only the isolated Sulla agent runtime is supported');
+    if (this.image.runtime.name !== 'sulla') throw new Error('T1 refused: only the Sulla task runtime is supported');
     VaultImagePreflight.validateSyntheticOrigin(this.options.upstreamOrigin);
     VaultImagePreflight.validateSyntheticDatabaseUrl(this.image.database.url);
     VaultImagePreflight.validateSyntheticIdentities(this.options.identities);
@@ -83,6 +84,9 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
         ...this.image.runtime.networkArgs(),
         '--memory=768m',
         '--env-file', envFile,
+        '--user', `${ processIdentity.uid }:${ processIdentity.gid }`,
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
         '-v', `${ certificateDir }:/run/sulla-load-certificates:ro`,
         '-v', `${ scriptsPath }:/run/sulla-load-scripts:ro`,
         '--tmpfs', `/tmp/sulla-load-audit:rw,noexec,nosuid,nodev,mode=0700,uid=${ processIdentity.uid },gid=${ processIdentity.gid }`,
@@ -104,6 +108,19 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
 
   async readMetrics(): Promise<Record<string, unknown>> {
     return this.readTestRoute('/_load/metrics');
+  }
+
+  async readProcessHandles(): Promise<ProcessHandles> {
+    try {
+      const metrics = await this.readMetrics();
+      const handles = metrics.processHandles as Record<string, unknown> | undefined;
+      const fdCount = handles?.fdCount;
+      const socketCount = handles?.socketCount;
+      if (Number.isSafeInteger(fdCount) && Number(fdCount) >= 0 && Number.isSafeInteger(socketCount) && Number(socketCount) >= 0) {
+        return { fdCount: Number(fdCount), socketCount: Number(socketCount) };
+      }
+    } catch { /* unknown counts are reported as null and cannot satisfy the cancellation gate */ }
+    return { fdCount: null, socketCount: null };
   }
 
   async readRequestTimings(): Promise<Record<string, string>> {

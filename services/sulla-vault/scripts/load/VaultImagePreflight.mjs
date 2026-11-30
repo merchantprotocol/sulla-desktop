@@ -37,7 +37,7 @@ export class VaultImagePreflight {
 
   static validateNamespace(agentNamespace, probeNamespace) {
     if (!/^net:\[[0-9]+]$/.test(agentNamespace ?? '') || probeNamespace !== agentNamespace) {
-      throw new Error('T1 refused: test containers do not share the isolated Sulla agent network namespace');
+      throw new Error('T1 refused: test containers do not share the expected Sulla agent network namespace');
     }
     return agentNamespace;
   }

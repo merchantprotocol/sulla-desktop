@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
 
@@ -34,6 +34,8 @@ export class CertificateFactory {
     const upstreamPrivateKeyPath = join(certificatesDir, 'synthetic-upstream.key');
     this.createCertificate(vaultCertificatePath, vaultPrivateKeyPath, '/CN=127.0.0.1', 'IP:127.0.0.1');
     this.createCertificate(upstreamCertificatePath, upstreamPrivateKeyPath, '/CN=api.openai.com', 'DNS:api.openai.com');
+    await chmod(vaultPrivateKeyPath, 0o600);
+    await chmod(upstreamPrivateKeyPath, 0o600);
 
     const vaultCertificatePem = await readFile(vaultCertificatePath);
     const vaultFingerprint = new X509Certificate(vaultCertificatePem).fingerprint256.replaceAll(':', '').toLowerCase();
