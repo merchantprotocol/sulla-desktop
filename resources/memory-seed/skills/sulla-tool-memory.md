@@ -3,7 +3,7 @@ slug: sulla-tool-memory
 label: Use the Sulla Memory tools
 trigger_when: When you need to reuse a verified research digest or recall subject memory.
 trigger_actions: [memory, memory tool]
-trigger_phrases: [memory, memory tools, use memory, manage memory, check memory, retire memory, forget rule]
+trigger_phrases: [memory, memory tools, use memory, manage memory, check memory, retire memory, edit memory, forget rule]
 scope: [tool-memory]
 ---
 
@@ -14,11 +14,12 @@ scope: [tool-memory]
 2. Use only entries whose returned hash is current; research missing or stale paths.
 3. Store a fresh verified digest with the manifest-declared memory tool.
 4. Find what was said or done before: resolve a name with `sulla memory/episodic_resolve '{"terms":["<term>"]}'`, search past conversations with `sulla memory/episodic_search '{"query":"<query>","limit":20}'`, or recall Knowledge Base nodes with `sulla memory/episodic_recall '{"query":"<query>","limit":20}'`.
-5. Stop a remembered rule or skill from being recalled: find its id with `sulla memory/search_items '{"query":"<words>"}'`, then `sulla memory/retire_item '{"id":"<id>","reason":"<why>"}'`. Add `replacement_text` to supersede it with corrected wording. Retire is soft; nothing is deleted.
+5. Stop a remembered rule or skill from being recalled: find its id with `sulla memory/search_items '{"query":"<words>"}'`, then `sulla memory/retire_item '{"id":"<id>","reason":"<why>"}'`. Add `replacement_text` to supersede it with corrected wording. To change it instead, `sulla memory/edit_item '{"id":"<id>","reason":"<why>","text":"<new text>"}'` (or `kind`, `why`, `subject`). Both keep history; nothing is deleted.
 
 **Tools:**
 <!-- tools:generated:start -->
 - `sulla memory/dream_recent_memories '{}'`: Run the Dreamer once: consolidate the memories written since the last dream (up to 24 h) in one batch. Skips when nothing new was written, when not due, or when a dream is already running. Required: none. Optional: force.
+- `sulla memory/edit_item '{"id":"<id>","reason":"<reason>"}'`: Edit a subject-memory item or skill (id skill:<slug>) by superseding it: a new version carries the changes, the old one stays as history and drops out of recall. Records who, when and why. Give at least one of text, kind, why, scope or subject. Required: id, reason. Optional: text, kind, why, scope, subject.
 - `sulla memory/episodic_recall '{}'`: Recall Knowledge Base nodes by query or alias. Read-only. Required: none. Optional: query, terms, limit.
 - `sulla memory/episodic_resolve '{"terms":[]}'`: Resolve aliases to canonical active Knowledge Base nodes. Required: terms. Optional: none.
 - `sulla memory/episodic_search '{}'`: Search durable conversation history and message content. Empty query lists recent conversations. Required: none. Optional: query, include_archived, limit.

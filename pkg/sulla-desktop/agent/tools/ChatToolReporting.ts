@@ -14,7 +14,7 @@ export class ChatToolReporting {
     'recall_conversations', 'recall_index_lookup', 'recall_index_store',
     'upsert_conversation_keywords', 'search_conversation_keywords', 'search_conversation_logs',
     'pack_list', 'pack_install', 'pack_sync', 'pack_uninstall', 'pack_validate',
-    'search_items', 'retire_item',
+    'search_items', 'retire_item', 'edit_item',
   ]);
 
   static hiddenOperation(value: unknown): HiddenBrowserOperation | undefined {

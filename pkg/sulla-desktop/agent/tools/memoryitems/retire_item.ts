@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SubjectMemoryNotFoundError } from '../../app/Repositories/SubjectMemoryRecords';
+import { SubjectMemoryActor, SubjectMemoryNotFoundError } from '../../app/Repositories/SubjectMemoryRecords';
 import { SubjectMemoryRetireService } from '../../memory/SubjectMemoryRetireService';
 import { resetV7SubjectMemoryCache } from '../../memory/V7SubjectMemory';
 import { BaseTool, ToolResponse } from '../base';
@@ -28,6 +28,7 @@ export class MemoryRetireItemWorker extends BaseTool {
         reason,
         replacementText: typeof input.replacement_text === 'string' ? input.replacement_text : undefined,
         replacementKind: typeof input.replacement_kind === 'string' ? input.replacement_kind : undefined,
+        actor:           SubjectMemoryActor.describe(this.executionContext, this.state?.metadata?.threadId),
       });
       return { successBoolean: true, responseString: JSON.stringify(result, null, 2) };
     } catch (err: any) {

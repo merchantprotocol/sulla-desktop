@@ -39,6 +39,29 @@ export interface SubjectMemoryRetire {
   reason:           string;
   replacementText?: string;
   replacementKind?: string;
+  /** Who asked: the calling agent, recorded for audit. */
+  actor?:           string;
+}
+
+export interface SubjectMemoryEdit {
+  id:     string;
+  reason: string;
+  text?:  string;
+  kind?:  string;
+  why?:   string;
+  scope?: string[];
+  actor?: string;
+}
+
+export interface SubjectMemoryEditResult {
+  status:        'edited';
+  edited_id:     string;
+  new_id:        string;
+  previous_text: string;
+  text:          string;
+  reason:        string;
+  changed_by:    string;
+  ts:            number;
 }
 
 export interface SubjectMemoryRetireResult {
@@ -53,6 +76,44 @@ export interface SubjectMemoryRetireResult {
 export class SubjectMemoryNotFoundError extends Error {
   constructor(readonly id: string) {
     super(`No subject-memory item or skill found with id: ${ id }`);
+  }
+}
+
+/** The item or skill exists but has already been superseded or retired. */
+export class SubjectMemoryNotCurrentError extends Error {
+  constructor(readonly id: string, readonly currentId: string | null) {
+    super(currentId
+      ? `${ id } is no longer current; edit its current version ${ currentId } instead`
+      : `${ id } is retired; nothing to edit`);
+  }
+}
+
+/** Maps rule labels (DO, DON'T, DECIDED, LESSON, ...) onto the store's ptype values. */
+export class SubjectMemoryKind {
+  static readonly PTYPES: ReadonlySet<string> = new Set(['do', 'dont', 'preference', 'direction', 'lesson']);
+  private static readonly ALIASES: Readonly<Record<string, string>> = {
+    dont: 'dont', donot: 'dont', never: 'dont', decided: 'direction', decision: 'direction', prefer: 'preference',
+  };
+
+  static toPtype(value: string): string {
+    const key = value.trim().toLowerCase().replace(/[^a-z]/g, '');
+    const ptype = SubjectMemoryKind.ALIASES[key] ?? key;
+    if (!SubjectMemoryKind.PTYPES.has(ptype)) {
+      throw new Error(`kind must be one of: DO, DON'T, DECIDED, LESSON, PREFERENCE (or ${ [...SubjectMemoryKind.PTYPES].join(', ') })`);
+    }
+    return ptype;
+  }
+}
+
+/** Audit label for the caller, from the verified tool execution context. */
+export class SubjectMemoryActor {
+  static describe(context: { agent_id?: string; job_id?: string; thread_id?: string; sub?: string } | undefined, threadId?: string): string {
+    const parts = [
+      context?.agent_id ? `agent:${ context.agent_id }` : '',
+      context?.job_id ? `job:${ context.job_id }` : '',
+      context?.thread_id || threadId ? `thread:${ context?.thread_id || threadId }` : '',
+    ].filter(Boolean);
+    return parts.join(' ') || (context?.sub ? `sub:${ context.sub }` : 'unknown-agent');
   }
 }
 

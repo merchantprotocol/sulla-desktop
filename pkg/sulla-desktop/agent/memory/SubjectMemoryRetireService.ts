@@ -4,16 +4,24 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SubjectMemoryItemRepository } from '../app/Repositories/SubjectMemoryItemRepository';
-import { SubjectMemoryQuery, type SubjectMemoryHit, type SubjectMemoryRetire, type SubjectMemoryRetireResult, type SubjectMemorySearch } from '../app/Repositories/SubjectMemoryRecords';
+import {
+  SubjectMemoryQuery,
+  type SubjectMemoryEdit,
+  type SubjectMemoryEditResult,
+  type SubjectMemoryHit,
+  type SubjectMemoryRetire,
+  type SubjectMemoryRetireResult,
+  type SubjectMemorySearch,
+} from '../app/Repositories/SubjectMemoryRecords';
 import { SubjectMemorySkillRepository } from '../app/Repositories/SubjectMemorySkillRepository';
 
-type ItemStore = Pick<SubjectMemoryItemRepository, 'search' | 'retire'>;
-type SkillStore = Pick<SubjectMemorySkillRepository, 'search' | 'retire'>;
+type ItemStore = Pick<SubjectMemoryItemRepository, 'search' | 'retire' | 'edit'>;
+type SkillStore = Pick<SubjectMemorySkillRepository, 'search' | 'retire' | 'edit'>;
 
 /**
- * One entry point for memory/search_items and memory/retire_item: routes
- * `skill:<slug>` ids to skills and every other id to items, merges search
- * results, and invalidates the recall cache after a real retire.
+ * One entry point for memory/search_items, memory/retire_item and
+ * memory/edit_item: routes `skill:<slug>` ids to skills and every other id to
+ * items, merges search results, and invalidates the recall cache after a write.
  */
 export class SubjectMemoryRetireService {
   constructor(
@@ -36,6 +44,14 @@ export class SubjectMemoryRetireService {
       ? await this.skills.retire(request)
       : await this.items.retire(request);
     if (result.status === 'retired') this.resetRecall();
+    return result;
+  }
+
+  async edit(request: SubjectMemoryEdit): Promise<SubjectMemoryEditResult> {
+    const result = SubjectMemorySkillRepository.owns(request.id.trim())
+      ? await this.skills.edit(request)
+      : await this.items.edit(request);
+    this.resetRecall();
     return result;
   }
 }

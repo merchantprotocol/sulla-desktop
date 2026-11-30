@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { SubjectMemoryItemRepository } from '@pkg/agent/app/Repositories/SubjectMemoryItemRepository';
 import {
+  SubjectMemoryNotCurrentError,
   SubjectMemoryNotFoundError,
   type SubjectMemoryClient,
   type SubjectMemoryDatabase,
@@ -89,13 +90,13 @@ describe('SubjectMemoryItemRepository retire', () => {
 
   it('keeps the retired row recoverable and is idempotent', async() => {
     // risk: irreversible data loss — retire must never delete the row or its history.
-    const first = await repository.retire({ id: 'seed:approval-gate', reason: 'removed' });
+    const first = await repository.retire({ id: 'seed:approval-gate', reason: 'removed', actor: 'agent:sonnet-worker' });
     const again = await repository.retire({ id: 'seed:approval-gate', reason: 'removed twice' });
 
     expect(first).toMatchObject({ status: 'retired', previous_text: 'Never send without an approval tap.' });
     expect(again).toMatchObject({ status: 'already_retired', reason: 'removed', retired_ts: NOW });
     expect(await store.row('seed:approval-gate')).toMatchObject({
-      text: 'Never send without an approval tap.', retired_reason: 'removed', retired_ts: NOW,
+      text: 'Never send without an approval tap.', retired_reason: 'removed', retired_ts: NOW, retired_by: 'agent:sonnet-worker',
     });
     // Recoverable: clearing the markers makes the original item current again.
     await db.exec("UPDATE subject_memory.items SET retired_ts = NULL, retired_reason = NULL, superseded_ts = NULL WHERE id = 'seed:approval-gate'");
@@ -135,10 +136,25 @@ describe('SubjectMemoryItemRepository retire', () => {
     expect(result).toMatchObject({ status: 'retired', previous_text: 'Wait for a tap before sending.' });
     expect(await store.activeSkillBodies()).toEqual(['Try another path.']);
     expect(await memory.search({ query: 'tap sending' })).toEqual([]);
-    expect(await store.query("SELECT version_ts, status, body, retired_reason FROM subject_memory.skills WHERE slug = 'hold-outward-actions' ORDER BY version_ts")).toEqual([
-      { version_ts: NOW - 9_000, status: 'active', body: 'Wait for a tap before sending.', retired_reason: null },
-      { version_ts: NOW, status: 'retired', body: 'Wait for a tap before sending.', retired_reason: 'gate removed' },
+    expect(await store.query("SELECT version_ts, status, body, change_reason FROM subject_memory.skills WHERE slug = 'hold-outward-actions' ORDER BY version_ts")).toEqual([
+      { version_ts: NOW - 9_000, status: 'active', body: 'Wait for a tap before sending.', change_reason: null },
+      { version_ts: NOW, status: 'retired', body: 'Wait for a tap before sending.', change_reason: 'gate removed' },
     ]);
     expect(await memory.retire({ id: 'skill:hold-outward-actions', reason: 'again' })).toMatchObject({ status: 'already_retired', reason: 'gate removed' });
+  });
+
+  it('edits by superseding: old version leaves recall but stays in the table, with who and why recorded', async() => {
+    // risk: data accuracy + audit — an edit overwrites history, leaves both versions in recall, or loses who/why.
+    const result = await repository.edit({ id: 'seed:keep-short', reason: 'Jonathon wants one-line replies', text: 'Keep replies to one line.', kind: "DON'T", actor: 'agent:sonnet-worker job:j1' });
+
+    expect(result).toMatchObject({ status: 'edited', edited_id: 'seed:keep-short', new_id: `${ NOW }-edit-1`, previous_text: 'Keep replies short.' });
+    expect(await store.currentIds()).toEqual([result.new_id, 'seed:approval-gate']);
+    expect(await store.row('seed:keep-short')).toMatchObject({ text: 'Keep replies short.', superseded_by: result.new_id, superseded_ts: NOW });
+    expect(await store.row(result.new_id)).toMatchObject({
+      text: 'Keep replies to one line.', ptype: 'dont', kind: 'policy', scope: ['sulla'], always_on: false, supersedes: 'seed:keep-short',
+      ts: NOW, changed_by: 'agent:sonnet-worker job:j1', change_reason: 'Jonathon wants one-line replies',
+    });
+    await expect(repository.edit({ id: 'seed:keep-short', reason: 'again', text: 'x' })).rejects.toBeInstanceOf(SubjectMemoryNotCurrentError);
+    await expect(repository.edit({ id: result.new_id, reason: 'noop', text: 'Keep replies to one line.' })).rejects.toThrow('Nothing to change');
   });
 });

@@ -7,8 +7,9 @@
  * Soft retire for subject memory. A retired item keeps its row, text and
  * history; it only stops being current. current_items() feeds every agent
  * recall path, so it now also skips retired rows (even if a later seed or sync
- * write clears superseded_ts). Skills retire through a newer 'retired' version;
- * retired_reason records why on that version.
+ * write clears superseded_ts). Skills retire through a newer 'retired' version.
+ * Audit: retired_by/retired_reason on a retired item; changed_by/change_reason
+ * on a row written by an edit or replacement (its ts/version_ts is the when).
  */
 const currentItems = (retiredFilter: string) => String.raw`
 CREATE OR REPLACE FUNCTION subject_memory.current_items(asof bigint DEFAULT (extract(epoch from now())*1000)::bigint)
@@ -19,9 +20,13 @@ LANGUAGE sql STABLE AS $$ SELECT i.id,i.kind,i.ptype,i.text,i.why,i.scope,i.orig
 export const up = String.raw`
 ALTER TABLE subject_memory.items
   ADD COLUMN IF NOT EXISTS retired_ts bigint NULL,
-  ADD COLUMN IF NOT EXISTS retired_reason text NULL;
+  ADD COLUMN IF NOT EXISTS retired_reason text NULL,
+  ADD COLUMN IF NOT EXISTS retired_by text NULL,
+  ADD COLUMN IF NOT EXISTS changed_by text NULL,
+  ADD COLUMN IF NOT EXISTS change_reason text NULL;
 ALTER TABLE subject_memory.skills
-  ADD COLUMN IF NOT EXISTS retired_reason text NULL;
+  ADD COLUMN IF NOT EXISTS changed_by text NULL,
+  ADD COLUMN IF NOT EXISTS change_reason text NULL;
 ${ currentItems(' AND (i.retired_ts IS NULL OR i.retired_ts>asof)') }`;
 
 // Keeps the columns so no retire reason is lost; retired rows stay hidden through superseded_ts.

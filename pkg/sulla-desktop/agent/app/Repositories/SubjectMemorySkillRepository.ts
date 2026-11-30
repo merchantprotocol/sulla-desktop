@@ -6,10 +6,13 @@
 import { postgresClient } from '../../database/PostgresClient';
 
 import {
+  SubjectMemoryNotCurrentError,
   SubjectMemoryNotFoundError,
   SubjectMemoryQuery,
   type SubjectMemoryClient,
   type SubjectMemoryDatabase,
+  type SubjectMemoryEdit,
+  type SubjectMemoryEditResult,
   type SubjectMemoryHit,
   type SubjectMemoryRetire,
   type SubjectMemoryRetireResult,
@@ -25,11 +28,20 @@ interface SkillRow {
   scope:          string[];
   status:         string;
   worker:         string | null;
-  retired_reason: string | null;
+  change_reason:  string | null;
+}
+
+interface SkillVersion {
+  status: 'active' | 'retired';
+  reason: string;
+  actor:  string;
+  worker: string;
+  body:   string;
+  scope?: string[];
 }
 
 /**
- * Finds and soft-retires subject-memory skills. Skills are versioned by
+ * Finds, soft-retires and edits subject-memory skills. Skills are versioned by
  * (slug, version_ts) and recall reads the newest version only when it is
  * active, so retiring appends a newer 'retired' tombstone version and a
  * replacement appends a newer active version. No version is ever changed or
@@ -37,7 +49,8 @@ interface SkillRow {
  */
 export class SubjectMemorySkillRepository {
   static readonly ID_PREFIX = 'skill:';
-  static readonly WORKER = 'memory/retire_item';
+  static readonly RETIRE_WORKER = 'memory/retire_item';
+  static readonly EDIT_WORKER = 'memory/edit_item';
   private static readonly TEXT_PREVIEW = 1_000;
 
   constructor(
@@ -52,7 +65,7 @@ export class SubjectMemorySkillRepository {
   async search(request: SubjectMemorySearch): Promise<SubjectMemoryHit[]> {
     const query = new SubjectMemoryQuery(request);
     const rows = await this.database.query<SkillRow>(
-      `SELECT slug, version_ts, label, trigger_when, body, scope, status, worker, retired_reason
+      `SELECT slug, version_ts, label, trigger_when, body, scope, status, worker, change_reason
          FROM subject_memory.skills_at($4)
         WHERE (slug = $5 OR (label || ' ' || trigger_when || ' ' || array_to_string(trigger_phrases, ' ') || ' ' || body) ILIKE ALL($1::text[]))
           AND ($2::text IS NULL OR $2 = ANY(scope))
@@ -71,7 +84,7 @@ export class SubjectMemorySkillRepository {
       text:           `${ row.label }: ${ row.body }`.slice(0, SubjectMemorySkillRepository.TEXT_PREVIEW),
       created_at:     new Date(Number(row.version_ts)).toISOString(),
       retired:        row.status !== 'active',
-      retired_reason: row.retired_reason,
+      retired_reason: row.status === 'active' ? null : row.change_reason,
     }));
   }
 
@@ -79,24 +92,24 @@ export class SubjectMemorySkillRepository {
     const id = request.id.trim();
     const slug = this.slugOf(id);
     const reason = request.reason.trim();
+    const actor = request.actor?.trim() || 'unknown-agent';
     if (!slug || !reason) throw new Error('id and reason are required');
 
     return this.database.transaction(async(client: SubjectMemoryClient): Promise<SubjectMemoryRetireResult> => {
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('subject_memory.skills:' || $1))", [slug]);
-      const latest = await this.latest(client, slug);
-      if (!latest) throw new SubjectMemoryNotFoundError(id);
+      const latest = await this.lockLatest(client, slug, id);
 
       const replacementText = request.replacementText?.trim();
       const already = this.alreadyRetired(id, latest, replacementText);
       if (already) return already;
 
       const retiredTs = Math.max(this.clock(), Number(latest.version_ts) + 1);
-      await this.appendVersion(client, slug, retiredTs, { status: 'retired', reason, body: latest.body });
+      const worker = SubjectMemorySkillRepository.RETIRE_WORKER;
+      await this.appendVersion(client, slug, retiredTs, { status: 'retired', reason, actor, worker, body: latest.body });
 
       let replacementTs: number | undefined;
       if (replacementText) {
         replacementTs = retiredTs + 1;
-        await this.appendVersion(client, slug, replacementTs, { status: 'active', reason: null, body: replacementText });
+        await this.appendVersion(client, slug, replacementTs, { status: 'active', reason, actor, worker, body: replacementText });
       }
 
       return {
@@ -110,13 +123,44 @@ export class SubjectMemorySkillRepository {
     });
   }
 
+  /** Edits by appending a newer active version; every earlier version stays. */
+  async edit(request: SubjectMemoryEdit): Promise<SubjectMemoryEditResult> {
+    const id = request.id.trim();
+    const slug = this.slugOf(id);
+    const reason = request.reason.trim();
+    const actor = request.actor?.trim() || 'unknown-agent';
+    if (!slug || !reason) throw new Error('id and reason are required');
+
+    return this.database.transaction(async(client: SubjectMemoryClient): Promise<SubjectMemoryEditResult> => {
+      const latest = await this.lockLatest(client, slug, id);
+      if (latest.status !== 'active') throw new SubjectMemoryNotCurrentError(id, null);
+
+      const body = request.text?.trim() || latest.body;
+      const scope = request.scope?.length ? [...new Set(request.scope.map(value => value.trim()).filter(Boolean))] : latest.scope;
+      if (body === latest.body && scope.join('\u0000') === latest.scope.join('\u0000')) {
+        throw new Error('Nothing to change: give a different text or scope (kind and why do not apply to skills)');
+      }
+
+      const ts = Math.max(this.clock(), Number(latest.version_ts) + 1);
+      await this.appendVersion(client, slug, ts, { status: 'active', reason, actor, worker: SubjectMemorySkillRepository.EDIT_WORKER, body, scope });
+      return { status: 'edited', edited_id: id, new_id: id, previous_text: latest.body, text: body, reason, changed_by: actor, ts };
+    });
+  }
+
+  private async lockLatest(client: SubjectMemoryClient, slug: string, id: string): Promise<SkillRow> {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('subject_memory.skills:' || $1))", [slug]);
+    const latest = await this.latest(client, slug);
+    if (!latest) throw new SubjectMemoryNotFoundError(id);
+    return latest;
+  }
+
   private slugOf(id: string): string {
     return id.startsWith(SubjectMemorySkillRepository.ID_PREFIX) ? id.slice(SubjectMemorySkillRepository.ID_PREFIX.length).trim() : id.trim();
   }
 
   private async latest(client: SubjectMemoryClient, slug: string): Promise<SkillRow | undefined> {
     const found = await client.query(
-      `SELECT slug, version_ts, label, trigger_when, body, scope, status, worker, retired_reason
+      `SELECT slug, version_ts, label, trigger_when, body, scope, status, worker, change_reason
          FROM subject_memory.skills WHERE slug = $1 ORDER BY version_ts DESC LIMIT 1`,
       [slug],
     );
@@ -126,28 +170,23 @@ export class SubjectMemorySkillRepository {
   /** A retired tombstone, or the identical replacement this tool already wrote, makes a repeat call a no-op. */
   private alreadyRetired(id: string, latest: SkillRow, replacementText?: string): SubjectMemoryRetireResult | null {
     if (latest.status !== 'active') {
-      return { status: 'already_retired', retired_id: id, previous_text: latest.body, reason: latest.retired_reason ?? '', retired_ts: Number(latest.version_ts) };
+      return { status: 'already_retired', retired_id: id, previous_text: latest.body, reason: latest.change_reason ?? '', retired_ts: Number(latest.version_ts) };
     }
-    if (replacementText && latest.worker === SubjectMemorySkillRepository.WORKER && latest.body === replacementText) {
-      return { status: 'already_retired', retired_id: id, previous_text: latest.body, reason: '', retired_ts: Number(latest.version_ts) - 1, replacement_id: id };
+    if (replacementText && latest.worker === SubjectMemorySkillRepository.RETIRE_WORKER && latest.body === replacementText) {
+      return { status: 'already_retired', retired_id: id, previous_text: latest.body, reason: latest.change_reason ?? '', retired_ts: Number(latest.version_ts) - 1, replacement_id: id };
     }
     return null;
   }
 
-  /** Copies the newest version's label, triggers and scope into a new version. */
-  private async appendVersion(
-    client: SubjectMemoryClient,
-    slug: string,
-    versionTs: number,
-    version: { status: 'active' | 'retired'; reason: string | null; body: string },
-  ): Promise<void> {
+  /** Copies the newest version's label and triggers (and scope unless given) into a new version, with audit. */
+  private async appendVersion(client: SubjectMemoryClient, slug: string, versionTs: number, version: SkillVersion): Promise<void> {
     const written = await client.query(
       `INSERT INTO subject_memory.skills
-         (slug, version_ts, label, trigger_when, trigger_actions, trigger_phrases, body, scope, strength, status, worker, retired_reason)
-       SELECT slug, $2, label, trigger_when, trigger_actions, trigger_phrases, $3, scope, strength, $4, $5, $6
+         (slug, version_ts, label, trigger_when, trigger_actions, trigger_phrases, body, scope, strength, status, worker, changed_by, change_reason)
+       SELECT slug, $2, label, trigger_when, trigger_actions, trigger_phrases, $3, coalesce($8::text[], scope), strength, $4, $5, $6, $7
          FROM subject_memory.skills WHERE slug = $1 ORDER BY version_ts DESC LIMIT 1
        RETURNING slug`,
-      [slug, versionTs, version.body, version.status, SubjectMemorySkillRepository.WORKER, version.reason],
+      [slug, versionTs, version.body, version.status, version.worker, version.actor, version.reason, version.scope ?? null],
     );
     if (!written.rows.length) throw new Error(`Could not write a new version of skill ${ slug }`);
   }

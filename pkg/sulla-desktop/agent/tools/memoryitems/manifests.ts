@@ -5,7 +5,7 @@
 
 import type { ToolManifest } from '../registry';
 
-/** Find and soft-retire subject-memory items and skills (what recall feeds to agents). */
+/** Find, soft-retire and edit subject-memory items and skills (what recall feeds to agents). */
 export const memoryItemToolManifests: ToolManifest[] = [
   {
     name:        'search_items',
@@ -32,5 +32,21 @@ export const memoryItemToolManifests: ToolManifest[] = [
     },
     operationTypes: ['update'],
     loader:         () => import('./retire_item'),
+  },
+  {
+    name:        'edit_item',
+    category:    'memory',
+    description: 'Edit a subject-memory item or skill (id skill:<slug>) by superseding it: a new version carries the changes, the old one stays as history and drops out of recall. Records who, when and why. Give at least one of text, kind, why, scope or subject.',
+    schemaDef:   {
+      id:      { type: 'string', description: 'Item id, or skill:<slug>, from memory/search_items.' },
+      reason:  { type: 'string', description: 'Why the memory is changing; stored for audit.' },
+      text:    { type: 'string', optional: true, description: 'New text (item text, or skill body).' },
+      kind:    { type: 'string', optional: true, description: "Items only: DO, DON'T, DECIDED, LESSON or PREFERENCE (or do, dont, direction, lesson, preference)." },
+      why:     { type: 'string', optional: true, description: 'Items only: new rationale.' },
+      scope:   { type: 'array', optional: true, items: { type: 'string' }, description: 'New subject slugs.' },
+      subject: { type: 'string', optional: true, description: 'Shorthand for a single-subject scope.' },
+    },
+    operationTypes: ['update'],
+    loader:         () => import('./edit_item'),
   },
 ];

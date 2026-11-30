@@ -213,6 +213,7 @@
       "marketplace/download",
       "marketplace/scaffold",
       "marketplace/update",
+      "memory/edit_item",
       "memory/pack_install",
       "memory/pack_sync",
       "memory/recall_index_store",
