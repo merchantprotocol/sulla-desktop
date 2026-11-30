@@ -9,6 +9,7 @@ import {
   type ConversationServersA2aScheduledTask,
   type ConversationServersA2aScheduler,
 } from '../ConversationServersA2aListener';
+import { ConversationAgentDmSameDevicePolicy } from '../ConversationServersA2aOwnDevicePolicy';
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from '../ConversationAgentDmSources';
 import { ConversationAgentDmCursorRepository } from '../../../agent/services/ConversationAgentDmCursorRepository';
 import {
@@ -33,6 +34,9 @@ vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.
 const MY_DEVICE = 'my-device';
 const remoteCard = { registrationId: 'remote-registration', displayName: 'Remote Agent', ownerDisplayName: 'Remote Person', deviceId: 'remote-device', deviceLabel: 'Remote Mac' };
 const localSenderCard = { registrationId: 'local-sender-registration', displayName: 'Local Sender', ownerDisplayName: 'Me', deviceId: MY_DEVICE, deviceLabel: 'My Mac' };
+const localRecipientCard = { registrationId: 'local-registration', displayName: 'Local Agent', ownerDisplayName: 'Me', deviceId: MY_DEVICE, deviceLabel: 'My Mac' };
+/** A DM authored on this Mac by the local sender agent. */
+const fromLocalSender = { agentCard: localSenderCard, authorAgentId: localSenderCard.registrationId, originDeviceId: MY_DEVICE, authorUserId: 'me' };
 
 class MemorySettings implements ConversationServerA2aCursorSettings {
   readonly values = new Map<string, unknown>();
@@ -98,9 +102,17 @@ class ManualScheduler implements ConversationServersA2aScheduler {
   }
 }
 
-const registrations: Record<string, string> = { 'local-registration': 'local-agent', 'local-sender-registration': 'sender-agent' };
+/** The registrar's lookup contract: registrations on this device, with a per-id "snapshot not loaded yet" switch. */
+class LocalRegistrations {
+  readonly notReady = new Set<string>();
+  private readonly registrations: Record<string, string> = { 'local-registration': 'local-agent', 'local-sender-registration': 'sender-agent' };
+  async lookup(id: string): Promise<ConversationServersA2aRegistrationResult> {
+    if (this.notReady.has(id)) return { status: 'not_ready' };
+    return this.registrations[id] ? { status: 'mine', localAgentId: this.registrations[id] } : { status: 'not_mine' };
+  }
+}
 
-function build(cloud = new FakeDmCloud(), settings = new MemorySettings()) {
+function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), options: { v1EchoRule?: boolean } = {}) {
   const inbox = new MemoryInbox();
   const backend = Object.create(BackendGraphWebSocketService.prototype) as any;
   const sent: Array<{ channel: string; message: any }> = [];
@@ -109,10 +121,13 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings()) {
   const cursors = new ConversationAgentDmCursorRepository(settings);
   const threads = new ConversationServerA2aThreadLedgerRepository(settings, (() => { let n = 0; return () => `local-thread-${ ++n }` })());
   const scheduler = new ManualScheduler();
+  const localRegistrations = new LocalRegistrations();
   const listener = new ConversationServersA2aListener({
     messageSource: new ConversationAgentDmMessageSource(cloud),
     channelSource: new ConversationAgentDmChannelSource(cloud, cursors),
-    localRegistrations: { lookup: async(id): Promise<ConversationServersA2aRegistrationResult> => (registrations[id] ? { status: 'mine', localAgentId: registrations[id] } : { status: 'not_mine' }) },
+    localRegistrations,
+    // Mirrors ConversationServersA2aListenerFactory: the DM listener gets the same-device rule, channels keep the v1 default.
+    ...(options.v1EchoRule ? {} : { ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(localRegistrations) }),
     deviceId: MY_DEVICE,
     cursors,
     dedupe: new ConversationServerA2aDedupeRepository(settings),
@@ -122,7 +137,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings()) {
     skipNoticeSink: { surfaceRemoteA2aSkipNotice: notice => backend.surfaceRemoteA2aSkipNotice(notice) },
     scheduler,
   });
-  return { cloud, settings, inbox, backend, sent, listener, threads, scheduler };
+  return { cloud, settings, inbox, backend, sent, listener, threads, scheduler, localRegistrations };
 }
 
 describe('Agent DM listener (v1 listener over the agent-dm scope)', () => {
@@ -273,5 +288,90 @@ describe('Agent DM listener (v1 listener over the agent-dm scope)', () => {
     await listener.onChannelChanged('dm-1');
 
     expect([...inbox.rows.keys()]).toEqual(['cloud-a2a:own']);
+  });
+
+  describe('same-Mac DMs (contract change 2026-11-30 3:43 PM)', () => {
+    it('executes a DM from one local agent to another local agent once, for the recipient only', async() => { // risk: delivery (same Mac) and duplicate execution in the sender's chat
+      const { cloud, settings, inbox, sent, listener, threads } = build();
+      await listener.onConnected();
+      cloud.post('dm-1', 'local-root', fromLocalSender);
+
+      await listener.onChannelChanged('dm-1');
+      await listener.onConnected();
+      await listener.onChannelChanged('dm-1');
+
+      expect([...inbox.rows.keys()]).toEqual(['cloud-a2a:local-root']);
+      const row = inbox.rows.get('cloud-a2a:local-root')!;
+      expect(row.target.agentId).toBe('local-agent');
+      expect(row.envelope.ids.remoteA2a).toMatchObject({ serverId: 'agent-dm', channelId: 'dm-1', threadRootId: 'local-root', recipientLocalAgentId: 'local-agent' });
+      expect([...inbox.rows.values()].some(entry => entry.target.agentId === 'sender-agent')).toBe(false);
+      expect(sent.filter(event => event.message.type === 'remote_a2a_card')).toHaveLength(1);
+      expect(settings.values.get('conversationServersA2aCursor:agent-dm:dm-1')).toBe(1);
+      const participants = await threads.localThreadParticipants('agent-dm', 'dm-1', 'local-root');
+      expect(participants.map(item => item.localAgentId).sort()).toEqual(['local-agent', 'sender-agent']);
+    });
+
+    it('routes the local recipient\'s reply back to the sender agent once, in the sender\'s original chat thread', async() => { // risk: data accuracy; a same-Mac reply must land in the thread that asked
+      const { cloud, inbox, listener, threads } = build();
+      await listener.onConnected();
+      cloud.post('dm-1', 'ask', fromLocalSender);
+      // What AgentDmToolService does after Cloud accepts the send: seed the sender's current chat thread.
+      await threads.bindLocalThreadId('agent-dm', 'dm-1', 'ask', 'sender-agent', 'sender-chat');
+      await listener.onChannelChanged('dm-1');
+      const recipientThread = inbox.rows.get('cloud-a2a:ask')!.target.threadId;
+
+      cloud.post('dm-1', 'answer', {
+        threadRootId: 'ask', a2aHopCount: 2, agentCard: localRecipientCard, authorAgentId: localRecipientCard.registrationId, originDeviceId: MY_DEVICE,
+        authorUserId: 'me', recipientAgentId: localSenderCard.registrationId, recipient: { registrationId: localSenderCard.registrationId, displayName: 'Local Sender' },
+      });
+      await listener.onChannelChanged('dm-1');
+      await listener.onConnected();
+
+      expect([...inbox.rows.keys()]).toEqual(['cloud-a2a:ask', 'cloud-a2a:answer']);
+      const answer = inbox.rows.get('cloud-a2a:answer')!;
+      expect(answer.target).toMatchObject({ agentId: 'sender-agent', threadId: 'sender-chat' });
+      expect(answer.envelope.ids.remoteA2a).toMatchObject({ threadRootId: 'ask', recipientLocalAgentId: 'sender-agent' });
+      expect(recipientThread).not.toBe('sender-chat');
+    });
+
+    it('skips a same-device DM whose recipient is not local, or is the author itself, and still moves past it', async() => { // risk: wrong-recipient execution and self-loops
+      const { cloud, settings, inbox, listener } = build();
+      await listener.onConnected();
+      cloud.post('dm-1', 'to-remote', { ...fromLocalSender, recipientAgentId: 'remote-registration' });
+      cloud.post('dm-1', 'to-self', { ...fromLocalSender, recipientAgentId: localSenderCard.registrationId });
+      cloud.post('dm-1', 'no-recipient', { ...fromLocalSender, recipientAgentId: null });
+
+      await listener.onChannelChanged('dm-1');
+
+      expect(inbox.rows.size).toBe(0);
+      expect(settings.values.get('conversationServersA2aCursor:agent-dm:dm-1')).toBe(3);
+    });
+
+    it('does not drop a same-device DM while the registrar is not ready; it delivers once when ready', async() => { // risk: delivery; a startup race must not turn a DM into a skipped echo
+      const { cloud, settings, inbox, listener, localRegistrations } = build();
+      await listener.onConnected();
+      cloud.post('dm-1', 'early', fromLocalSender);
+      localRegistrations.notReady.add('local-registration');
+
+      await expect(listener.onChannelChanged('dm-1')).rejects.toThrow('not ready');
+      expect(inbox.rows.size).toBe(0);
+      expect(settings.values.has('conversationServersA2aCursor:agent-dm:dm-1')).toBe(false);
+
+      localRegistrations.notReady.clear();
+      await listener.onConnected();
+      await listener.onConnected();
+      expect([...inbox.rows.keys()]).toEqual(['cloud-a2a:early']);
+    });
+
+    it('keeps the v1 channel rule: with the default policy a same-device message to a local agent is only an echo', async() => { // risk: duplicate execution on v1 channels must not regress
+      const { cloud, settings, inbox, listener } = build(new FakeDmCloud(), new MemorySettings(), { v1EchoRule: true });
+      await listener.onConnected();
+      cloud.post('dm-1', 'channel-echo', fromLocalSender);
+
+      await listener.onChannelChanged('dm-1');
+
+      expect(inbox.rows.size).toBe(0);
+      expect(settings.values.get('conversationServersA2aCursor:agent-dm:dm-1')).toBe(1);
+    });
   });
 });

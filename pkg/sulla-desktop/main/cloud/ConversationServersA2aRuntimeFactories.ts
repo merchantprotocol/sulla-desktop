@@ -18,6 +18,7 @@ import { ConversationAgentDmCursorRepository } from '../../agent/services/Conver
 import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClient';
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
 import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
+import { ConversationAgentDmSameDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 import {
   ConversationServersA2aListener,
   TimeoutConversationServersA2aScheduler,
@@ -51,6 +52,7 @@ export class ConversationServersA2aRegistrarFactory {
  * Builds the a2a-channel and agent-DM listeners once and resolves backend websocket services lazily
  * for every durable delivery. Both share the device id, registrar, dedupe/skip ledgers, the one
  * main-process thread ledger and the AgentInbox sinks; DM state is keyed under the `agent-dm` scope.
+ * Only the DM listener delivers a same-device message to another local agent; channels keep the v1 echo skip.
  */
 export class ConversationServersA2aListenerFactory {
   private threads: ConversationServerA2aThreadLedgerRepository | null = null;
@@ -95,6 +97,7 @@ export class ConversationServersA2aListenerFactory {
       messageSource: new ConversationAgentDmMessageSource(dmCloud),
       channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors),
       cursors: dmCursors,
+      ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
       scheduler: new TimeoutConversationServersA2aScheduler(),
     });
     return new ConversationServersA2aCompositeListener(channels, dms);
