@@ -11,6 +11,8 @@ import {
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
+import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
+
 const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
   'claude-code': '@anthropic-ai/claude-code',
   codex:         '@openai/codex',
@@ -149,8 +151,6 @@ function workerImageProvider(provider: string): provider is keyof typeof PACKAGE
   return SAFE_IMAGE_COMMANDS.includes(provider) && Boolean(CLI_PROVIDERS[provider]);
 }
 
-type WorkerImageCommandResult = { stdout: string; stderr: string; exitCode: number };
-
 /**
  * Run `<cli> --version` in a throwaway worker-image container. This is a
  * Desktop control-plane check with fixed arguments, so it always runs in the
@@ -180,46 +180,12 @@ async function workerImageVersion(provider: string, prefix?: string): Promise<st
   return (result.stdout || result.stderr).trim() || undefined;
 }
 
-export class WorkerImageCliVersionError extends Error {
-  constructor(provider: string, detail: string) {
-    super(`the ${ provider } CLI version check in the worker image failed: ${ detail }`);
-    this.name = 'WorkerImageCliVersionError';
-  }
-}
-
-/**
- * Reads the CLI version baked into the worker image, never the VM helper.
- * A verified version is remembered per image reference for the life of the
- * process (bundled refs are immutable `sha-` tags), so routing does not start
- * a container on every turn. Failures are never cached and carry their reason.
- */
-export class WorkerImageCliVersionProbe {
-  private readonly verified = new Map<string, string>();
-
-  constructor(
-    private readonly imageRef: () => Promise<string>,
-    private readonly run: (provider: keyof typeof PACKAGES, image: string) => Promise<WorkerImageCommandResult>,
-  ) {}
-
-  async read(provider: string): Promise<string | undefined> {
-    if (!workerImageProvider(provider)) return undefined;
-    const image = await this.imageRef();
-    const key = `${ provider } ${ image }`;
-    const cached = this.verified.get(key);
-    if (cached) return cached;
-    const result = await this.run(provider, image);
-    const output = (result.stdout || result.stderr).trim();
-    if (result.exitCode !== 0) {
-      throw new WorkerImageCliVersionError(provider, `exit ${ result.exitCode }${ output ? `: ${ output.split('\n').slice(-2).join(' ').slice(0, 300) }` : '' }`);
-    }
-    const version = normalizedCliVersion(output);
-    if (!version) throw new WorkerImageCliVersionError(provider, 'no version in its output');
-    this.verified.set(key, version);
-    return version;
-  }
-}
-
-const workerImageCliVersionProbe = new WorkerImageCliVersionProbe(workerImageRef, (provider, image) => runWorkerImageVersion(provider, image));
+const workerImageCliVersionProbe = new WorkerImageCliVersionProbe({
+  supports:  workerImageProvider,
+  imageRef:  workerImageRef,
+  run:       (provider, image) => runWorkerImageVersion(provider as keyof typeof PACKAGES, image),
+  normalize: normalizedCliVersion,
+});
 
 /** Read a version from the actual worker image, never from the host VM helper. Throws with the reason when it cannot. */
 export async function getWorkerImageCliVersion(provider: string): Promise<string | undefined> {
