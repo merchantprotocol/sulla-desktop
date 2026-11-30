@@ -12,7 +12,7 @@ import { getVaultKeyService } from '../../services/VaultKeyService';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
-type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getIntegrationValue' | 'getFormValues'>;
+type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getIntegrationValue'>;
 type AutofillHandlerFactory = (service: WebsiteLoginService, access: AgentCredentialAccess) => WebsiteLoginAutofillHandler;
 
 interface WebsiteLoginTarget {
@@ -24,8 +24,8 @@ interface WebsiteLoginTarget {
 
 /**
  * Vault Autofill Tool. It selects a website login from metadata, then calls
- * the same main-process handler registered for vault:autofill. Credential
- * values are read and injected only by that handler.
+ * the same main-process handler registered for vault:autofill. The vault
+ * encrypts the credential for the target renderer; this tool sees only safe metadata.
  */
 export class VaultAutofillWorker extends BaseTool {
   name = '';

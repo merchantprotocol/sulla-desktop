@@ -2,13 +2,15 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import Logging from '@pkg/utils/logging';
 
 import type { IntegrationService } from '@pkg/agent/services/IntegrationService';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
+import type { BrokerWebsiteLoginFillAction, LocalVaultBrokerClient } from '@pkg/vault-broker';
 
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
 import { VaultIpcInputPolicy } from './VaultIpcInputPolicy';
@@ -31,13 +33,14 @@ export interface WebsiteLoginAutofillResult {
   accountNameSafe: boolean;
 }
 
-type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue' | 'getFormValues'>;
+type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
+type WebsiteLoginFillBroker = Pick<LocalVaultBrokerClient, 'prepareWebsiteLoginFill'>;
 type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'executeJavaScript'>;
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
- * in-process agent tool. Credential lookup, policy, origin validation, and
- * page injection all stay on the main-process side of the boundary.
+ * in-process agent tool. Metadata policy and origin validation stay in the
+ * main process; the vault prepares a page-encrypted action for the final fill.
  */
 export class WebsiteLoginAutofillHandler {
   constructor(
@@ -45,6 +48,7 @@ export class WebsiteLoginAutofillHandler {
     private readonly tabViewManager: AutofillTabViewManager,
     private readonly vaultIsUnlocked: () => boolean,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly brokerProvider: () => WebsiteLoginFillBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -83,19 +87,36 @@ export class WebsiteLoginAutofillHandler {
       const targetOrigin = this.originFrom(webContents.getURL());
       if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, true, false);
 
-      // Keep the legacy main-process form read used by the existing vault:autofill
-      // handler; do not resolve credentials through the agent vault client.
-      const formValues = await service.getFormValues('website', accountId);
-      const values: Record<string, string> = {};
-      for (const value of formValues) values[value.property] = value.value;
-      const username = values['username'] || '';
-      const password = values['password'] || '';
-      if (!username || !password) return this.finish(accountId, true, false);
+      // The renderer creates the private half and only returns its public JWK.
+      // The vault encrypts the credential for that key; the main process relays
+      // only ciphertext into the page and receives a boolean from the fill.
+      const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
+      let keyConsumed = false;
+      try {
+        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedOrigin));
+        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false);
 
-      const accountNameSafe = this.isSafeAccountName(input.displayNameCandidate, accountId, username);
-      const executionResult = await this.tabViewManager.executeJavaScript(tabId, this.buildFillScript(username, password));
+        const action = await this.brokerProvider().prepareWebsiteLoginFill(
+          accountId,
+          publicKey,
+          input.displayNameCandidate,
+        );
+        if (!this.isPreparedAction(action)) return this.finish(accountId, true, false);
 
-      return this.finish(accountId, true, executionResult === true, accountNameSafe);
+        // Do not use a key created for one page if navigation occurred while the
+        // vault prepared the encrypted payload.
+        if (this.originFrom(webContents.getURL()) !== savedOrigin) return this.finish(accountId, true, false);
+
+        const executionResult = await this.tabViewManager.executeJavaScript(
+          tabId,
+          this.buildFillScript(keySlot, savedOrigin, action),
+        );
+        keyConsumed = true;
+
+        return this.finish(accountId, true, executionResult === true, action.accountNameSafe);
+      } finally {
+        if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
+      }
     } catch {
       // Neither exception messages nor the raw page result are safe to log or return.
       return this.finish(accountId, true, false);
@@ -133,23 +154,120 @@ export class WebsiteLoginAutofillHandler {
     }
   }
 
-  private isSafeAccountName(candidate: string | undefined, accountId: string, username: string): boolean {
-    const name = candidate?.trim();
-    if (!name || name.toLowerCase() === accountId.toLowerCase()) return false;
-    return !username.trim() || !name.toLowerCase().includes(username.trim().toLowerCase());
+  private isPublicKey(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const key = value as Record<string, unknown>;
+    return key.kty === 'RSA' && key.alg === 'RSA-OAEP-256' && typeof key.n === 'string' && typeof key.e === 'string';
   }
 
-  /** The page returns a boolean only; secret-bearing field values are never read back. */
-  private buildFillScript(username: string, password: string): string {
+  private isPreparedAction(value: unknown): value is BrokerWebsiteLoginFillAction {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const action = value as Partial<BrokerWebsiteLoginFillAction>;
+    const encoded = (candidate: unknown, maxLength: number) => typeof candidate === 'string' &&
+      candidate.length <= maxLength && /^[A-Za-z0-9_-]+$/.test(candidate);
+    return action.version === 1 && encoded(action.encryptedKey, 2_048) && encoded(action.iv, 64) &&
+      encoded(action.ciphertext, 600_000) && typeof action.accountNameSafe === 'boolean';
+  }
+
+  private async discardPageKey(tabId: string, keySlot: string): Promise<void> {
+    try {
+      await this.tabViewManager.executeJavaScript(tabId, `delete window[${ JSON.stringify(keySlot) }]; true;`);
+    } catch {
+      // Key disposal must not expose a page result or a potentially sensitive error.
+    }
+  }
+
+  /** Returns a public JWK only; the private key never crosses the renderer boundary. */
+  private buildKeySetupScript(keySlot: string, origin: string): string {
     return `
-      (function() {
-        var bridge = window.sullaBridge;
-        if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
-        var form = bridge.detectLoginForm();
-        if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
-        var usernameOk = bridge.setValue(form.usernameHandle, ${ JSON.stringify(username) });
-        var passwordOk = bridge.setValue(form.passwordHandle, ${ JSON.stringify(password) });
-        return Boolean(usernameOk && passwordOk);
+      (async function() {
+        var keySlot = ${ JSON.stringify(keySlot) };
+        try {
+          var bridge = window.sullaBridge;
+          if (window.location.origin !== ${ JSON.stringify(origin) } || !window.crypto || !window.crypto.subtle ||
+              !bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return null;
+          var form = bridge.detectLoginForm();
+          if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return null;
+          var pair = await window.crypto.subtle.generateKey({
+            name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256'
+          }, false, ['encrypt', 'decrypt']);
+          Object.defineProperty(window, keySlot, { configurable: true, enumerable: false, value: pair.privateKey });
+          try {
+            return await window.crypto.subtle.exportKey('jwk', pair.publicKey);
+          } catch {
+            delete window[keySlot];
+            return null;
+          }
+        } catch {
+          return null;
+        }
+      })();
+    `;
+  }
+
+  /** Decrypts only inside the target page and returns the bridge's boolean. */
+  private buildFillScript(keySlot: string, origin: string, action: BrokerWebsiteLoginFillAction): string {
+    const encryptedAction = JSON.stringify({
+      version: action.version,
+      encryptedKey: action.encryptedKey,
+      iv: action.iv,
+      ciphertext: action.ciphertext,
+    });
+    return `
+      (async function() {
+        var keySlot = ${ JSON.stringify(keySlot) };
+        var privateKey = window[keySlot];
+        try { delete window[keySlot]; } catch {}
+        var aesKey = null;
+        var wrappedKey = null;
+        var iv = null;
+        var encrypted = null;
+        var plaintextBytes = null;
+        var plaintext = '';
+        var credentials = null;
+        try {
+          if (!privateKey || !window.crypto || !window.crypto.subtle || window.location.origin !== ${ JSON.stringify(origin) }) return false;
+          var action = ${ encryptedAction };
+          var decode = function(value) {
+            var binary = window.atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));
+            var bytes = new Uint8Array(binary.length);
+            for (var index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+            return bytes;
+          };
+          wrappedKey = decode(action.encryptedKey);
+          iv = decode(action.iv);
+          encrypted = decode(action.ciphertext);
+          var rawKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, wrappedKey);
+          aesKey = await window.crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
+          new Uint8Array(rawKey).fill(0);
+          plaintextBytes = new Uint8Array(await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv, tagLength: 128 }, aesKey, encrypted));
+          plaintext = new TextDecoder().decode(plaintextBytes);
+          credentials = JSON.parse(plaintext);
+          if (!credentials || typeof credentials.username !== 'string' || !credentials.username ||
+              typeof credentials.password !== 'string' || !credentials.password) return false;
+          var bridge = window.sullaBridge;
+          if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
+          var form = bridge.detectLoginForm();
+          if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
+          var usernameOk = bridge.setValue(form.usernameHandle, credentials.username);
+          var passwordOk = bridge.setValue(form.passwordHandle, credentials.password);
+          return Boolean(usernameOk && passwordOk);
+        } catch {
+          return false;
+        } finally {
+          if (wrappedKey) wrappedKey.fill(0);
+          if (iv) iv.fill(0);
+          if (encrypted) encrypted.fill(0);
+          if (plaintextBytes) plaintextBytes.fill(0);
+          if (credentials && typeof credentials === 'object') {
+            credentials.username = '';
+            credentials.password = '';
+          }
+          plaintext = '';
+          credentials = null;
+          aesKey = null;
+          privateKey = null;
+        }
       })();
     `;
   }
