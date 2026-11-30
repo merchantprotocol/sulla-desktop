@@ -59,7 +59,7 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
     const processIdentity = this.testProcessIdentity();
     this.image.runtime.ensureImage(this.image.imageRef);
     const probeNamespace = this.image.runtime.runOnce(
-      ['--entrypoint', 'cat'],
+      ['--entrypoint', 'readlink'],
       this.image.imageRef,
       ['/proc/self/ns/net'],
     ).trim();
