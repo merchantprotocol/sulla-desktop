@@ -104,6 +104,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationViewerMembership.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationChannelPaneBuilder.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationServerViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationMemberCountLabel.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryController.spec.ts',
     'pkg/sulla-desktop/pages/conversations/conversations-no-demo-data.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationViewBuilder.spec.ts',

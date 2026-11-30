@@ -107,6 +107,6 @@ function atStartOfHistory(): boolean {
 .welcome{padding:6px 0 4px}
 .welcome .wi{width:52px;height:52px;border-radius:14px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent-2);font-size:26px;margin-bottom:8px}
 .welcome .wi svg.i{width:26px;height:26px}
-.welcome h2{margin:0 0 3px;font-size:19px}
+.welcome h2{margin:0 0 3px;font-size:19px;font-weight:700}
 .welcome p{margin:0;color:var(--muted);font-size:12.5px;max-width:560px}
 </style>
