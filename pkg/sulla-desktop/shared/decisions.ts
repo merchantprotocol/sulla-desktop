@@ -104,6 +104,8 @@ export interface DecisionResponse {
   id:             string;
   conversationId: string;
   action:         'approved' | 'denied' | 'answered' | 'deferred' | 'passed';
+  /** Present only when a human acts from a chat card; Decide remains an unscoped inbox entry point. */
+  entryPoint?:    { kind: 'chat-card'; chatConversationId: string };
   answers?:       { question: string; selected: string[] }[];
   note?:          string;
 }

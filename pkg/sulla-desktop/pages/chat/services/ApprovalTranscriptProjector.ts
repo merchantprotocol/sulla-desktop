@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionCardConversationOwnerResolver } from '@pkg/shared/DecisionCardConversationOwnerResolver';
 import { asMessageId } from '../types/chat';
 import type { Message, ToolApprovalMessage, ToolQuestionMessage } from '../models/Message';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
@@ -15,6 +16,8 @@ import { DecisionAttention } from '@pkg/shared/decisionAttention';
  * so answering it settles the same Decide row.
  */
 export class ApprovalTranscriptProjector {
+  constructor(private readonly cardOwners = new DecisionCardConversationOwnerResolver()) {}
+
   /** Cards this transcript already rebuilt stay in place once decided, so the result is shown instead of the card vanishing. */
   private readonly projected = new Set<string>();
   private projectedConversationId?: string;
@@ -36,7 +39,7 @@ export class ApprovalTranscriptProjector {
     const fallbacks = decisions.filter(record =>
       record.kind === 'approval' && record.payload?.filesPublishRequestId && (['pending', 'deferred'].includes(record.status) || this.projected.has(record.id)) &&
       (record.conversationId === conversationId || record.relatedConversationIds?.includes(conversationId)) && !existingApprovals.has(record.id) &&
-      (!record.cardConversationId || record.cardConversationId === conversationId),
+      this.cardOwners.resolve(record) === conversationId,
     );
     for (const record of fallbacks) this.projected.add(record.id);
 
@@ -47,7 +50,7 @@ export class ApprovalTranscriptProjector {
       for (const record of decisions) {
         if (record.payload?.filesPublishRequestId || !(record.kind === 'approval' || (record.kind === 'question' && record.questions?.length))) continue;
         // A decision whose card DecisionService placed in another visible chat (an agent tab below this one) stays there.
-        if (record.cardConversationId && record.cardConversationId !== conversationId) continue;
+        if (this.cardOwners.resolve(record) !== conversationId) continue;
         const descendant = record.conversationId !== conversationId && record.relatedConversationIds?.includes(conversationId);
         // This chat's own request whose live card never arrived (or did not survive reload); settled history stays out.
         const ownLive = record.conversationId === conversationId &&

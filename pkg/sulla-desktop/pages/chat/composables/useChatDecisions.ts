@@ -308,7 +308,14 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
     resolve(record, action, answers, note) {
       return run(record, action, async() => {
         const owner = threadId.value; const version = generation; const started = eventVersion;
-        const result = await ipcRenderer.invoke('decisions:resolve', { id: record.id, conversationId: record.conversationId, action, ...(answers ? { answers } : {}), ...(note ? { note } : {}) });
+        const result = await ipcRenderer.invoke('decisions:resolve', {
+          id: record.id,
+          conversationId: record.conversationId,
+          action,
+          ...(answers ? { answers } : {}),
+          ...(note ? { note } : {}),
+          ...(owner ? { entryPoint: { kind: 'chat-card' as const, chatConversationId: owner } } : {}),
+        });
         if (!result?.settled || result.closed) throw new Error(result?.reason || 'Your answer was not recorded. Please retry.');
         if (owner !== threadId.value || version !== generation) return;
         // A delivery/settlement event can beat the response; don't overwrite newer durable state.

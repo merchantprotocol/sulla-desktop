@@ -4,18 +4,13 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionCardConversationOwnerResolver } from '@pkg/shared/DecisionCardConversationOwnerResolver';
 
 /** Finds the visible conversation that shows a decision's card, not its hidden requester thread. */
 export class DecisionConversationTargetResolver {
-  resolve(record: DecisionRecord): string {
-    // DecisionService saved where it placed the card (the nearest visible chat, which may be an agent tab).
-    if (record.cardConversationId) return record.cardConversationId;
-    const humanRoot = record.route?.chain.filter(entry => entry.kind === 'human').at(-1)?.threadId;
-    if (humanRoot) return humanRoot;
+  constructor(private readonly ownerResolver = new DecisionCardConversationOwnerResolver()) {}
 
-    const related = record.relatedConversationIds ?? [];
-    const routeThreads = new Set(record.route?.chain.map(entry => entry.threadId) ?? []);
-    const rootCandidates = related.filter(id => id !== record.conversationId && !routeThreads.has(id));
-    return rootCandidates.at(-1) ?? related.filter(id => id !== record.conversationId).at(-1) ?? record.conversationId;
+  resolve(record: DecisionRecord): string {
+    return this.ownerResolver.resolve(record);
   }
 }

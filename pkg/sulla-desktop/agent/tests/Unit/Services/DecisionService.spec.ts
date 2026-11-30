@@ -68,6 +68,63 @@ describe('DecisionService', () => {
     expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'approved' })]);
   });
 
+  it('binds chat-card resolution to its persisted card chat while leaving Decide unscoped', async() => {
+    // risk: permissions — a chat tab must not answer a decision whose card belongs to another chat; Decide remains the cross-chat inbox.
+    const record = {
+      id: 'chat-bound-publish', conversationId: 'hidden-agent', cardConversationId: 'owner-tab',
+      relatedConversationIds: ['hidden-agent', 'owner-tab', 'root-chat'], channel: 'agent',
+      kind: 'approval', status: 'pending', attention: 'active', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      payload: { filesPublishRequestId: 'publish-bound' },
+    } as any;
+    let stored = record;
+    const decisions = {
+      settleDurablePublish: vi.fn(async(_id: string, _action: string, next: any) => { stored = next; return true }),
+    };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: { findById: vi.fn(async(id: string) => id === stored.id ? stored : undefined) } as any,
+    });
+    const response = { id: record.id, conversationId: record.conversationId, action: 'approved' as const };
+
+    await expect(service.resolve({ ...response, entryPoint: { kind: 'chat-card', chatConversationId: 'root-chat' } }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: false, reason: 'This request is not shown in this chat.' });
+    expect(decisions.settleDurablePublish).not.toHaveBeenCalled();
+
+    await expect(service.resolve({ ...response, entryPoint: { kind: 'chat-card', chatConversationId: 'owner-tab' } }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: true });
+    expect(decisions.settleDurablePublish).toHaveBeenCalledOnce();
+
+    const inboxRecord = { ...record, id: 'decide-anywhere', cardConversationId: 'owner-tab', status: 'pending' };
+    stored = inboxRecord;
+    await expect(service.resolve({ ...response, id: inboxRecord.id }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+    expect(decisions.settleDurablePublish).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the documented root-most ancestry owner for a legacy chat-card resolve', async() => {
+    // risk: permissions — old rows without cardConversationId remain answerable only from one reproducible owner chat.
+    const record = {
+      id: 'legacy-publish', conversationId: 'hidden-agent',
+      relatedConversationIds: ['hidden-agent', 'visible-tab', 'root-chat'], channel: 'agent',
+      kind: 'approval', status: 'pending', attention: 'active', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      payload: { filesPublishRequestId: 'legacy-publish-request' },
+    } as any;
+    let stored = record;
+    const decisions = {
+      settleDurablePublish: vi.fn(async(_id: string, _action: string, next: any) => { stored = next; return true }),
+    };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: { findById: vi.fn(async(id: string) => id === stored.id ? stored : undefined) } as any,
+    });
+    const response = { id: record.id, conversationId: record.conversationId, action: 'approved' as const };
+
+    await expect(service.resolve({ ...response, entryPoint: { kind: 'chat-card', chatConversationId: 'visible-tab' } }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: false, reason: 'This request is not shown in this chat.' });
+    await expect(service.resolve({ ...response, entryPoint: { kind: 'chat-card', chatConversationId: 'root-chat' } }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: true });
+    expect(decisions.settleDurablePublish).toHaveBeenCalledOnce();
+  });
+
   it('keeps a generic approval live across a renderer refresh while its original waiter remains', async() => {
     // risk: irreversible side effects — a normal renderer reload must not invalidate the still-running operation or drop its live approval.
     let stored: any;
@@ -345,6 +402,40 @@ describe('DecisionService', () => {
     release();
     await expect(first).resolves.toMatchObject({ settled: true });
     await expect(result).resolves.toMatchObject({ status: 'denied', answeredBy: actor });
+    expect(decisions.settle).toHaveBeenCalledOnce();
+  });
+
+  it('never lets a free-text answer settle an approval', async() => {
+    // risk: permissions — answer text is valid only for questions and cannot authorize an approval action.
+    let stored: any;
+    const decisions = {
+      insert: vi.fn(async(record: any) => { stored = record }),
+      settle: vi.fn(async(_id: string, _status: string, next: any) => { stored = next; return true }),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => ['root-chat']),
+      findById: vi.fn(async(id: string) => id === stored?.id ? stored : undefined),
+      taskForThread: vi.fn(async() => null),
+    };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+      escalation: { reconcile: vi.fn(async() => undefined) } as any,
+    });
+    const { record, result } = await service.request({
+      kind: 'approval', title: 'Allow write?', toolName: 'write', conversationId: 'root-chat', channel: 'chat',
+    } as any, 60_000);
+
+    await expect(service.resolveAs({ kind: 'human' }, {
+      id: record.id, conversationId: record.conversationId, action: 'answered',
+      answers: [{ question: 'Allow write?', selected: ['Yes, publish the secret'] }],
+    })).rejects.toThrow('Choose approve or deny');
+    expect(decisions.settle).not.toHaveBeenCalled();
+
+    await expect(service.resolveAs({ kind: 'human' }, { id: record.id, conversationId: record.conversationId, action: 'denied' }))
+      .resolves.toMatchObject({ settled: true });
+    await expect(result).resolves.toMatchObject({ status: 'denied' });
     expect(decisions.settle).toHaveBeenCalledOnce();
   });
 

@@ -193,6 +193,7 @@ describe('ChatDecisions invalidation', () => {
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
       id: expiredQuestion.id, conversationId: expiredQuestion.conversationId, action: 'answered',
       answers: [{ question: 'Pick a path?', selected: ['A'] }],
+      entryPoint: { kind: 'chat-card', chatConversationId: 'root-thread' },
     });
   });
 
@@ -300,7 +301,7 @@ describe('ChatDecisions invalidation', () => {
     settlement.resolve({ settled: true });
     await first;
     expect(ipc.invoke.mock.calls.filter(([channel]) => channel === 'decisions:resolve')).toEqual([
-      ['decisions:resolve', { id: approval.id, conversationId: approval.conversationId, action: 'approved' }],
+      ['decisions:resolve', { id: approval.id, conversationId: approval.conversationId, action: 'approved', entryPoint: { kind: 'chat-card', chatConversationId: 'root-thread' } }],
     ]);
   });
 

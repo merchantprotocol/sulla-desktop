@@ -121,7 +121,7 @@ describe('requests answered from their chat cards', () => {
       await card.get('input').trigger('keyup.enter');
     }
     await flushPromises();
-    expect(submissions()).toEqual([['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: [reply] }] }]]);
+    expect(submissions()).toEqual([['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: [reply] }], entryPoint: { kind: 'chat-card', chatConversationId: owner } }]]);
     expect(controller.answerQuestion).not.toHaveBeenCalled();
     expect(controller.send).not.toHaveBeenCalled();
     wrapper.unmount();
@@ -145,7 +145,7 @@ describe('requests answered from their chat cards', () => {
     let release!: () => void;
     beforeResolve = () => new Promise<void>(resolve => { release = resolve; });
     await card.findAll('button')[index].trigger('click');
-    expect(submissions()).toEqual([['decisions:resolve', { id: approval.id, conversationId: owner, action }]]);
+    expect(submissions()).toEqual([['decisions:resolve', { id: approval.id, conversationId: owner, action, entryPoint: { kind: 'chat-card', chatConversationId: owner } }]]);
     release();
     await flushPromises();
     // The card shows the saved Decide row, not the transcript's copy.
@@ -257,8 +257,8 @@ describe('requests answered from their chat cards', () => {
     await transcript.getComponent(ToolTask).get('.tk-pri').trigger('click');
     await flushPromises();
     expect(submissions()).toEqual([
-      ['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }] }],
-      ['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: ['Done'] }] }],
+      ['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }], entryPoint: { kind: 'chat-card', chatConversationId: owner } }],
+      ['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: ['Done'] }], entryPoint: { kind: 'chat-card', chatConversationId: owner } }],
     ]);
     expect(controller.answerQuestion).not.toHaveBeenCalled();
     expect(controller.send).not.toHaveBeenCalled();

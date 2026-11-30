@@ -25,6 +25,7 @@ import { DecisionCardTargetResolver } from './DecisionCardTargetResolver';
 import { DecisionChatCardWriter } from './DecisionChatCardWriter';
 import { DecisionCardBackfill, type DecisionCardBackfillStore } from './DecisionCardBackfill';
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
+import { DecisionCardConversationOwnerResolver } from '@pkg/shared/DecisionCardConversationOwnerResolver';
 import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type PublishOutcomeReport } from './PublishApprovalSettlement';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
@@ -60,6 +61,7 @@ export class DecisionService {
   private readonly cardTargets: DecisionCardTargetResolver;
   private readonly cardWriter: DecisionChatCardWriter;
   private readonly cardBackfill: DecisionCardBackfill;
+  private readonly cardConversationOwners: DecisionCardConversationOwnerResolver;
   private readonly cardComposer = new DecisionChatCardComposer();
   private readonly publishApprovals: PublishApprovalSettlement;
   private readonly escalation: Pick<DecisionEscalationService, 'start' | 'reconcile' | 'answerAsAgent' | 'answerAsHuman' | 'authorize' | 'passFromResolveAs' | 'historyForAction'>;
@@ -77,6 +79,7 @@ export class DecisionService {
       holderNotifier?: DecisionHolderNotifier;
       parentFyiNotifier?: DecisionParentFyiNotifier;
       cardTargets?: DecisionCardTargetResolver;
+      cardConversationOwners?: DecisionCardConversationOwnerResolver;
       cardWriter?: DecisionChatCardWriter;
       /** Where live decisions without a chat card are found and given one; defaults to the card outbox table. */
       cardBackfillStore?: DecisionCardBackfillStore;
@@ -90,6 +93,7 @@ export class DecisionService {
     this.askerWaiter = repositories.askerWaiter ?? new DecisionAskerWaiter();
     this.parentFyiNotifier = repositories.parentFyiNotifier ?? new DecisionParentFyiNotifier(undefined, this.authorityPolicy);
     this.cardTargets = repositories.cardTargets ?? new DecisionCardTargetResolver(this.pendingDecisions);
+    this.cardConversationOwners = repositories.cardConversationOwners ?? new DecisionCardConversationOwnerResolver();
     const outbox = new DecisionChatCardOutboxRepository(postgresClient);
     this.cardWriter = repositories.cardWriter ?? new DecisionChatCardWriter(outbox, async() => getWebSocketClientService());
     this.cardBackfill = new DecisionCardBackfill(repositories.cardBackfillStore ?? outbox, this.cardComposer, this.cardTargets);
@@ -481,6 +485,15 @@ export class DecisionService {
       ? await this.pendingDecisions.findById?.(response.id) ?? entry?.record
       : entry.record;
     if (!record || record.conversationId !== response.conversationId) return { settled: false, reason: 'Request is no longer waiting.' };
+    if (response.entryPoint !== undefined) {
+      const entryPoint = response.entryPoint;
+      if (!entryPoint || entryPoint.kind !== 'chat-card' || typeof entryPoint.chatConversationId !== 'string' || !entryPoint.chatConversationId.trim()) {
+        return { settled: false, reason: 'Invalid decision entry point.' };
+      }
+      if (this.cardConversationOwners.resolve(record) !== entryPoint.chatConversationId) {
+        return { settled: false, reason: 'This request is not shown in this chat.' };
+      }
+    }
     if (entry) entry.record = record;
     if (this.publishApprovals.isPublishApproval(record) && actor.kind !== 'human') {
       return { settled: false, reason: 'Only a human can settle a Files publish approval.' };

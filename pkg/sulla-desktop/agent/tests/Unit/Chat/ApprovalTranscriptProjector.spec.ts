@@ -104,6 +104,36 @@ describe('ApprovalTranscriptProjector', () => {
     expect(new ApprovalTranscriptProjector().project([], [approval], 'other-root', true)).toEqual([]);
   });
 
+  it('assigns legacy decisions without cardConversationId to one canonical chat owner', () => {
+    // risk: consent integrity — pre-outbox rows must not rebuild the same answerable card in every ancestor chat.
+    const ancestry = ['hidden-agent-thread', 'visible-tab', 'root-chat'];
+    const expiresAt = Date.now() + 60_000;
+    const legacyPublish: DecisionRecord = {
+      id: 'legacy-publish', conversationId: ancestry[0], relatedConversationIds: ancestry,
+      channel: 'agent', kind: 'approval', status: 'pending', title: 'Publish?', createdAt: 100, expiresAt,
+      payload: { filesPublishRequestId: 'publish-1' },
+    };
+    const legacyApproval: DecisionRecord = {
+      id: 'legacy-approval', conversationId: ancestry[0], relatedConversationIds: ancestry,
+      channel: 'agent', kind: 'approval', status: 'pending', title: 'Run?', createdAt: 200, expiresAt,
+      payload: { operation: 'run' },
+    };
+    const legacyQuestion: DecisionRecord = {
+      id: 'legacy-question', conversationId: ancestry[0], relatedConversationIds: ancestry,
+      channel: 'agent', kind: 'question', status: 'pending', title: 'Choose?', createdAt: 300, expiresAt,
+      questions: [{ question: 'Choose?', options: [{ label: 'A' }] }],
+    };
+    const decisions = [legacyPublish, legacyApproval, legacyQuestion];
+
+    const rootCards = new ApprovalTranscriptProjector().project([], decisions, 'root-chat', true);
+    const tabCards = new ApprovalTranscriptProjector().project([], decisions, 'visible-tab', true);
+
+    expect(rootCards.map(card => card.kind === 'tool_approval' ? card.approvalId : card.questionId))
+      .toEqual(['legacy-publish', 'legacy-approval', 'legacy-question']);
+    expect(rootCards.every(card => card.kind === 'tool_approval' ? card.decision === 'pending' : card.status === 'pending')).toBe(true);
+    expect(tabCards).toEqual([]);
+  });
+
   it('keeps the same projected question card settled in place after its durable outcome changes', () => {
     // risk: user acknowledgement — completion must update the root card rather than remove it or duplicate its task.
     const pending: DecisionRecord = {
