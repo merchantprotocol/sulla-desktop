@@ -60,8 +60,12 @@ describe('MemberRailGrouper', () => {
       ['other-roles', 'Other roles', 1], ['agents', 'Agents', 1],
     ]);
     expect(view.groups.flatMap(group => group.members.map(row => [row.displayName, row.tag?.variant]))).toEqual([
-      ['You', 'owner'], ['Alex Kim', 'admin'], ['Maya Ross', 'member'], ['g', 'guest'], ['x', undefined], ['Release Manager', 'agent'],
+      ['You', 'owner'], ['Alex Kim', 'admin'], ['Maya Ross', 'member'], ['Member', 'guest'], ['Member', undefined], ['Release Manager', 'agent'],
     ]);
+    // risk: privacy; a member with no directory name shows as "Member", never as a raw user id
+    const shownNames = view.groups.flatMap(group => group.members.map(row => row.displayName));
+    expect(shownNames).not.toContain('g');
+    expect(shownNames).not.toContain('x');
     expect(totalRows(view)).toBe(6);
   });
 
