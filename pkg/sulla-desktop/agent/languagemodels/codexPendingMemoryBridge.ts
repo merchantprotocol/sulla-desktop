@@ -92,17 +92,28 @@ export async function createCodexPendingMemoryBridge(
   // from the decrypted current-process cache instead of a vault credential.
   const broker = {
     requestFor: (ctx: ToolExecutionContext, request: Omit<BrokerExecuteRequest, 'claims'>): BrokerExecuteRequest => ({ ...request, claims: toBrokerClaims(ctx) }),
-    executeStream: async(request: BrokerExecuteRequest, signal?: AbortSignal): Promise<Response> => fetch(request.url, {
-      method: request.method,
-      headers: {
-        ...request.headers,
-        'content-type':       'application/json',
-        authorization:        `Bearer ${ tokens.accessToken }`,
-        'chatgpt-account-id': tokens.chatgptAccountId,
-      },
-      body: JSON.stringify(request.body),
-      signal,
-    }),
+    executeProviderStream: async(
+      request: BrokerExecuteRequest,
+      signal: AbortSignal | undefined,
+      _callId: string,
+      onRequestSent?: () => void,
+    ): Promise<Response> => {
+      // The bridge owns callId for turn/timing correlation; never send this
+      // internal label to ChatGPT. Keep the request-start timing hook used by
+      // the vault-backed transport before dispatching the direct first-run call.
+      onRequestSent?.();
+      return fetch(request.url, {
+        method: request.method,
+        headers: {
+          ...request.headers,
+          'content-type':       'application/json',
+          authorization:        `Bearer ${ tokens.accessToken }`,
+          'chatgpt-account-id': tokens.chatgptAccountId,
+        },
+        body: JSON.stringify(request.body),
+        signal,
+      });
+    },
   };
 
   try {
