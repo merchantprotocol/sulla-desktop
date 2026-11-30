@@ -15,8 +15,9 @@ import type {
   ConversationMemberRailTagVariant,
   ConversationMemberRailView,
 } from './components/ConversationMemberRail.types';
+import { ConversationRoleNormalizer, type ConversationMemberRole } from './ConversationRoleNormalizer';
 
-type MemberRole = 'owner' | 'admin' | 'moderator' | 'member' | 'guest';
+type MemberRole = ConversationMemberRole;
 type RowTag = { label: string; variant: ConversationMemberRailTagVariant };
 type GroupId = 'sulla-team' | 'owner' | 'admins' | 'moderators' | 'members' | 'guests' | 'other-roles' | 'agents' | 'online' | 'offline';
 
@@ -58,6 +59,7 @@ const PRESENCE_LABEL: Record<Exclude<ConversationMemberRailPresence, 'offline'>,
  */
 export class MemberRailGrouper {
   private readonly numbers: Intl.NumberFormat;
+  private readonly roles = new ConversationRoleNormalizer();
 
   constructor(private readonly visibleLimit = 50, locale = 'en-US') {
     if (!Number.isInteger(visibleLimit) || visibleLimit < 1) throw new RangeError('visibleLimit must be a positive integer');
@@ -203,17 +205,7 @@ export class MemberRailGrouper {
 
   /** Returns undefined for roles this build doesn't know; never coerces them into Member. */
   private normalizeRole(role: unknown): MemberRole | undefined {
-    if (typeof role !== 'string') return undefined;
-    switch (role.trim().toLowerCase()) {
-    case 'owner': return 'owner';
-    case 'admin':
-    case 'administrator': return 'admin';
-    case 'moderator':
-    case 'mod': return 'moderator';
-    case 'member': return 'member';
-    case 'guest': return 'guest';
-    default: return undefined;
-    }
+    return this.roles.normalize(role);
   }
 
   private avatarTone(id: string): ConversationMemberRailAvatarTone {

@@ -29,10 +29,17 @@ export class ConversationViewerMembership {
     return server.visibility === 'organization' && (input.people ?? []).some(person => person.userId === viewerUserId);
   }
 
-  /** Servers in the rail the viewer is known to belong to without loading their member lists. */
-  knownJoinedServerIds(servers: readonly ConversationServer[], viewerUserId: string): string[] {
+  /**
+   * Servers in the rail the viewer is known to belong to: every server for which `isJoined` holds, using the
+   * member lists the screen has loaded (`loaded`, keyed by server id) and Cloud's own flags for the rest.
+   */
+  knownJoinedServerIds(
+    servers: readonly ConversationServer[],
+    viewerUserId: string,
+    loaded: ReadonlyMap<string, Pick<ConversationViewerMembershipInput, 'members' | 'people'>> = new Map(),
+  ): string[] {
     return servers
-      .filter(server => server.joined === true || (!!viewerUserId && server.ownerUserId === viewerUserId))
+      .filter(server => this.isJoined({ server, members: [], ...loaded.get(server.id), viewerUserId }))
       .map(server => server.id);
   }
 }

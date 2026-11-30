@@ -66,7 +66,7 @@ export class ConversationsPageController {
     this.inbox = new ConversationInboxController(deps.inboxGateway, deps.inboxIpc, this.store, deps.timers);
     this.servers = new ConversationServersController(deps.serversIpc, deps.channelCreator);
     this.session = new ConversationChannelSession(deps.channelGateway(serverId => void this.servers.loadUnread(serverId)), new ConversationChannelComposer(), serverId => this.servers.loadUnread(serverId));
-    this.discovery = new ConversationDiscoveryController(deps.discovery, undefined, () => this.membership.knownJoinedServerIds(this.servers.state.servers, this.currentUserId.value));
+    this.discovery = new ConversationDiscoveryController(deps.discovery, undefined, () => this.knownJoinedServerIds());
     this.sessionState = shallowRef(this.session.state);
     this.unsubscribeSession = this.session.subscribe(state => { this.sessionState.value = state; });
     watch(this.inbox.snapshot, value => this.store.setLive(value), { immediate: true });
@@ -77,7 +77,7 @@ export class ConversationsPageController {
       this.session.select(server ?? null, channels, channelId, this.inbox.state.activeOrg);
     }, { immediate: true, flush: 'sync' });
     watch(() => this.viewerJoined.value, joined => this.session.setViewerJoined(joined), { immediate: true, flush: 'sync' });
-    watch(() => this.membership.knownJoinedServerIds(this.servers.state.servers, this.currentUserId.value), ids => this.discovery.applyKnownMemberships(ids));
+    watch(() => this.knownJoinedServerIds(), ids => this.discovery.applyKnownMemberships(ids));
     watch(() => this.servers.state.loading, (loading, wasLoading) => { if (wasLoading && !loading) this.session.serverReloaded(); }, { flush: 'sync' });
     watch(() => [this.servers.state.selectedServerId, this.servers.state.selectedChannelId] as const, () => {
       this.ui.notifyMenuChannelId = '';
@@ -250,6 +250,13 @@ export class ConversationsPageController {
   async createChannel(request: CreateConversationChannelRequest): Promise<void> {
     const input: ConversationChannelCreateInput = { serverId: request.serverId, name: request.name, kind: request.kind, private: request.private, ...(request.private && request.memberUserIds.length ? { memberUserIds: [...request.memberUserIds] } : {}) };
     if (await this.servers.createChannel(input, this.currentUserId.value)) this.ui.dialog = null;
+  }
+
+  /** Servers the viewer belongs to, using the open server's loaded member list as well as Cloud's flags. */
+  private knownJoinedServerIds(): string[] {
+    const selected = this.servers.server;
+    const loaded = new Map(selected ? [[selected.id, { members: this.servers.state.members, people: this.servers.state.people }]] : []);
+    return this.membership.knownJoinedServerIds(this.servers.state.servers, this.currentUserId.value, loaded);
   }
 
   private dmTarget(threadId: string): { serverId: string; channelId: string } {

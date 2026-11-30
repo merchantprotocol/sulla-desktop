@@ -51,4 +51,14 @@ describe('ConversationViewerMembership', () => {
     expect(membership.knownJoinedServerIds(servers, ME)).toEqual(['owned', 'joined']);
     expect(membership.knownJoinedServerIds([community({ id: 'blank-owner', ownerUserId: '' })], '')).toEqual([]);
   });
+
+  it('marks a server joined from its loaded member list even when Cloud says joined:false', () => {
+    // risk: membership; Discover offered Join to a listed member of the server
+    const servers = [community({ id: 'listed-member' }), community({ id: 'not-loaded' })];
+    const loaded = new Map([['listed-member', { members: [{ userId: ME, role: 'MEMBER' }] }]]);
+    expect(membership.knownJoinedServerIds(servers, ME, loaded)).toEqual(['listed-member']);
+    // A loaded member list that doesn't include the viewer changes nothing.
+    expect(membership.knownJoinedServerIds(servers, ME, new Map([['listed-member', { members: [{ userId: 'x', role: 'owner' }] }]]))).toEqual([]);
+  });
 });
+
