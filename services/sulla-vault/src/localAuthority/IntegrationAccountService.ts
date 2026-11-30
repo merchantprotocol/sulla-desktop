@@ -79,11 +79,11 @@ export class IntegrationAccountService {
       this.host.requireGeneration(generation);
       const accountId = item.integration_ref.slice(integrationId.length + 1);
       const sourceProperties = plaintext.integration?.properties ?? {};
-      const provenanceAuthored = integrationId === 'website' && this.websiteLoginProvenance.isAgentCreated(plaintext, accountId);
+      const agentAuthored = integrationId === 'website' &&
+        this.websiteLoginProvenance.isAgentAuthored(plaintext, accountId, item.created_by_agent);
       const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId, {
-        // A missing marker is unsafe too: production SQL always returns the audit-backed boolean.
         // The encrypted provenance and exact legacy shape survive sync, restore, and held-record approval.
-        agentAuthored: item.created_by_agent !== false || provenanceAuthored,
+        agentAuthored: agentAuthored || (integrationId !== 'website' && item.created_by_agent !== false),
       });
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)

@@ -31,7 +31,7 @@ class InMemoryWebsiteLoginVaultHost {
     if (ownerId !== 'user-1' || integrationRef !== 'website/account-17') return { rows: [], rowCount: 0 };
     return { rows: [{
       id: 'item-1', owner_user_id: 'user-1', collection_id: null, ciphertext: {}, encrypted_item_key: {},
-      agent_policy: {}, revision: 1,
+      agent_policy: {}, revision: 1, created_by_agent: false,
     }], rowCount: 1 };
   });
   readonly itemRepository = { findOwnedIntegrationCredential: this.findCredential };

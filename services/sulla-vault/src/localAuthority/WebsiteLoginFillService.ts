@@ -13,6 +13,7 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
+import { WebsiteLoginItemProvenance } from './WebsiteLoginItemProvenance.js';
 
 export interface WebsiteLoginFillPreparationInput {
   accountId: string;
@@ -27,6 +28,7 @@ export class WebsiteLoginFillService {
     private readonly host: LocalAuthorityHost,
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
     private readonly agentPolicyGate: AgentPolicyGate = new AgentPolicyGate(),
+    private readonly websiteLoginProvenance: WebsiteLoginItemProvenance = new WebsiteLoginItemProvenance(),
   ) {}
 
   async prepare(
@@ -69,6 +71,9 @@ export class WebsiteLoginFillService {
 
         if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
           throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+        }
+        if (this.websiteLoginProvenance.isAgentAuthored(item, accountId, row.created_by_agent)) {
+          throw new LocalVaultError('policy_denied', 403, 'Agent-created website logins cannot be autofill targets');
         }
 
         if (input.agentId !== undefined) {

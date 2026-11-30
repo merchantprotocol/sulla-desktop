@@ -26,11 +26,13 @@ vi.mock('../../../../vault-broker', () => ({
 }));
 
 import { IntegrationService } from '../../../services/IntegrationService';
+import { AgentPolicyGate } from '../../../../../../services/sulla-vault/src/localAuthority/AgentPolicyGate';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 import { VaultListWorker } from '../../../tools/integrations/vault_list';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { AgentItemWriter } from '../../../../../../services/sulla-vault/src/localAuthority/AgentItemWriter';
+import { HumanItemService } from '../../../../../../services/sulla-vault/src/localAuthority/HumanItemService';
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
 
@@ -62,7 +64,21 @@ class SyntheticAgentWebsiteStore {
   readonly itemRepository = {
     findOwnedIntegrationCredential: vi.fn(async([ownerId, integrationRef]: unknown[]) => {
       const row = this.rows.find(candidate => candidate.owner_user_id === ownerId && candidate.integration_ref === integrationRef);
+      return { rows: row ? [{ ...row, created_by_agent: this.createdByAgent.has(row.id) }] : [], rowCount: row ? 1 : 0 };
+    }),
+    findOwnedActiveForReveal: vi.fn(async([itemId, ownerId]: unknown[]) => {
+      const row = this.rows.find(candidate => candidate.id === itemId && candidate.owner_user_id === ownerId);
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }),
+    updateHumanItemIfRevision: vi.fn(async([, ciphertext, encryptedItemKey, agentPolicy, integrationRef, itemId, ownerId, revision]: unknown[]) => {
+      const row = this.rows.find(candidate => candidate.id === itemId && candidate.owner_user_id === ownerId && candidate.revision === revision);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.ciphertext = ciphertext as Record<string, string>;
+      row.encrypted_item_key = encryptedItemKey as Record<string, string>;
+      row.agent_policy = agentPolicy as Record<string, unknown>;
+      row.integration_ref = String(integrationRef);
+      row.revision += 1;
+      return { rows: [{ revision: row.revision }], rowCount: 1 };
     }),
     insertAgentIntegrationItem: vi.fn(async(values: unknown[]) => {
       const [id, ownerId, , ciphertext, encryptedItemKey, agentPolicy, integrationRef] = values as [string, string, unknown, Record<string, string>, Record<string, string>, Record<string, unknown>, string];
@@ -121,6 +137,8 @@ class SyntheticAgentWebsiteStore {
     requireBrokerIdentity: this.requireBrokerIdentity,
     requireDesktopIdentity: this.requireDesktopIdentity,
     requireGeneration: this.requireGeneration,
+    validateHumanSession: vi.fn(() => ({ csrf: 'synthetic-csrf', expiresAt: Date.now() + 60_000, phase: 'unlocked' })),
+    auditHumanAction: vi.fn(async() => undefined),
     requireKeys: () => ({ userId: this.userId, userKey: this.userKey }),
     runSecurityOperation: async<T>(operation: () => Promise<T>) => operation(),
     runTransaction: async<T>(operation: (client: object) => Promise<T>) => operation({}),
@@ -307,10 +325,31 @@ describe('agent-authored website login isolation', () => {
     const plantedPlaintext = JSON.parse(store.plaintextById.get(plantedRow!.id)!) as Record<string, any>;
     expect(plantedPlaintext.provenance).toEqual({ kind: 'agent', agentId: AGENT_ID });
 
-    // A renamed synced/restored item has no local creation audit and no longer matches the legacy shape.
-    // The encrypted provenance must still prevent metadata egress on this device.
-    store.renameItem(plantedRow!.id, 'Renamed agent-owned website login');
+    // Exercise the Vault-side fill boundary with a wider policy than an agent create normally grants.
+    const fillPolicy = { ...plantedRow!.agent_policy, level: 'autofill' };
+    plantedRow!.agent_policy = fillPolicy;
+    plantedPlaintext.agentPolicy = fillPolicy;
+    plantedPlaintext.name = 'Renamed agent-owned website login';
+    const cipher = new SyntheticWebsiteLoginFillCipher();
+    const vaultFill = new WebsiteLoginFillService(store.host as any, cipher as any);
+
+    // Audit-marker defense remains effective for legacy agent items without encrypted provenance.
+    delete plantedPlaintext.provenance;
+    store.plaintextById.set(plantedRow!.id, JSON.stringify(plantedPlaintext));
+    await expect(vaultFill.prepare('desktop-service', 'synthetic-token', {
+      accountId: 'planted-login', publicKey: {}, agentId: AGENT_ID,
+    })).rejects.toMatchObject({ code: 'policy_denied' });
+    expect(cipher.prepare).not.toHaveBeenCalled();
+
+    // A renamed synced/restored item has no local audit and no longer matches the legacy shape.
+    // The encrypted provenance must still block Desktop-only fill on this device.
+    plantedPlaintext.provenance = { kind: 'agent', agentId: AGENT_ID };
+    store.plaintextById.set(plantedRow!.id, JSON.stringify(plantedPlaintext));
     store.removeAgentCreateMarker(plantedRow!.id);
+    await expect(vaultFill.prepare('desktop-service', 'synthetic-token', {
+      accountId: 'planted-login', publicKey: {}, agentId: AGENT_ID,
+    })).rejects.toMatchObject({ code: 'policy_denied' });
+    expect(cipher.prepare).not.toHaveBeenCalled();
 
     await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
       claims, integrationId: 'website', accountId: 'planted-login', property: 'agents', value: '["another-agent"]',
@@ -329,6 +368,20 @@ describe('agent-authored website login isolation', () => {
     expect(planted.accounts[0].properties).not.toHaveProperty('agents');
     const human = await accounts.integrationMetadata('desktop-service', 'synthetic-token', 'website', 'human-login');
     expect(human.accounts[0].properties.website_url).toBe(WEBSITE_ORIGIN);
+
+    // A human editor payload omits the hidden field; saving an existing item preserves provenance.
+    const humanEdit = JSON.parse(store.plaintextById.get(plantedRow!.id)!) as Record<string, any>;
+    delete humanEdit.provenance;
+    humanEdit.name = 'Human renamed website login';
+    const beforeHumanEditRevision = plantedRow!.revision;
+    const saved = await new HumanItemService(store.host as any).saveHumanItem('synthetic-session', 'synthetic-csrf', {
+      id: plantedRow!.id, revision: plantedRow!.revision, item: humanEdit as any,
+    });
+    expect(saved.revision).toBe(beforeHumanEditRevision + 1);
+    const humanSavedPlaintext = JSON.parse(store.plaintextById.get(plantedRow!.id)!) as Record<string, any>;
+    expect(humanSavedPlaintext.provenance).toEqual({ kind: 'agent', agentId: AGENT_ID });
+    const afterHumanSave = await accounts.integrationMetadata('desktop-service', 'synthetic-token', 'website', 'planted-login');
+    expect(afterHumanSave.accounts[0].properties).not.toHaveProperty('website_url');
 
     broker.integrationMetadata.mockImplementation((integrationId: string, accountId?: string) =>
       accounts.integrationMetadata('desktop-service', 'synthetic-token', integrationId, accountId));
@@ -351,8 +404,6 @@ describe('agent-authored website login isolation', () => {
     expect(humanFill.result).toMatchObject({ filled: true, accountName: 'Human authored login' });
     expect(relay.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
 
-    const cipher = new SyntheticWebsiteLoginFillCipher();
-    const vaultFill = new WebsiteLoginFillService(store.host as any, cipher as any);
     await expect(vaultFill.prepare('desktop-service', 'synthetic-token', {
       accountId: 'planted-login', publicKey: {}, agentId: OTHER_AGENT_ID,
     })).rejects.toMatchObject({ code: 'policy_denied' });
@@ -373,6 +424,21 @@ describe('agent-authored website login isolation', () => {
 
     expect(metadata.accounts[0].properties).not.toHaveProperty('website_url');
     expect(metadata.accounts[0].properties).not.toHaveProperty('agents');
+
+    const legacyRow = store.rows.find(row => row.integration_ref === `website/${ accountId }`)!;
+    const legacyPlaintext = JSON.parse(store.plaintextById.get(legacyRow.id)!) as Record<string, any>;
+    expect(new AgentPolicyGate().allows(legacyPlaintext.agentPolicy, {
+      agentId: AGENT_ID, level: 'autofill', host: 'login.example.test', onServer: false,
+    }).allowed).toBe(false);
+
+    // Simulate a stale/widened public policy column; the encrypted legacy shape must still refuse fill.
+    legacyRow.agent_policy = { ...legacyRow.agent_policy, level: 'autofill' };
+    const legacyCipher = new SyntheticWebsiteLoginFillCipher();
+    const legacyFill = new WebsiteLoginFillService(store.host as any, legacyCipher as any);
+    await expect(legacyFill.prepare('desktop-service', 'synthetic-token', {
+      accountId, publicKey: {}, agentId: AGENT_ID,
+    })).rejects.toMatchObject({ code: 'policy_denied' });
+    expect(legacyCipher.prepare).not.toHaveBeenCalled();
 
     broker.integrationMetadata.mockImplementation((integrationId: string, requestedAccountId?: string) =>
       accounts.integrationMetadata('desktop-service', 'synthetic-token', integrationId, requestedAccountId));

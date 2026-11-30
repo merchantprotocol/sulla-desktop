@@ -46,6 +46,7 @@ export interface ItemRow {
   encrypted_item_key:     EncryptedEnvelope;
   agent_policy:           AgentPolicy;
   revision:               number;
+  created_by_agent?:      boolean;
   org_id?:                string | null;
   role?:                  string | null;
   can_use_by_agents?:     boolean | null;

@@ -19,6 +19,11 @@ export class WebsiteLoginItemProvenance {
     return this.matchesLegacyAgentCreateShape(item, accountId);
   }
 
+  isAgentAuthored(item: VaultItemPlaintext, accountId: string, createdByAgent?: boolean): boolean {
+    // SQL supplies the audit-backed boolean; an absent marker is unknown and must fail closed.
+    return createdByAgent !== false || this.isAgentCreated(item, accountId);
+  }
+
   private matchesLegacyAgentCreateShape(item: VaultItemPlaintext, accountId: string): boolean {
     if (item.name !== `website (${ accountId })`) return false;
     const policy: unknown = item.agentPolicy;

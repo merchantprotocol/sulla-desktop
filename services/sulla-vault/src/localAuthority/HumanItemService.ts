@@ -107,6 +107,23 @@ export class HumanItemService {
     }
     const id = input.id ?? randomUUID();
     const item: VaultItemPlaintext = { ...input.item };
+    if (input.id) {
+      const storedRows = await this.host.itemRepository.findOwnedActiveForReveal<ItemRow>([id, keys.userId]);
+      const stored = storedRows.rows[0];
+      if (stored) {
+        const storedItem = JSON.parse(await this.host.openItemText(
+          { version: 1, ciphertext: stored.ciphertext, encryptedItemKey: stored.encrypted_item_key },
+          keys.userKey,
+          { itemId: stored.id, ownerId: keys.userId },
+        )) as VaultItemPlaintext;
+        this.host.requireGeneration(generation);
+        // Creator provenance is sticky across normal human edits. Adoption requires a new item;
+        // the editor never silently turns an agent-created credential into a human target.
+        if (Object.hasOwn(storedItem, 'provenance')) {
+          item.provenance = storedItem.provenance ?? { kind: 'agent', agentId: '' };
+        }
+      }
+    }
     if (item.customFields !== undefined) {
       // Unknown types (from a newer client) may only round-trip when the stored item already had them.
       const raw: unknown = item.customFields;
