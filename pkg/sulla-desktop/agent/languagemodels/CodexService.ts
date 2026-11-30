@@ -52,7 +52,7 @@ const log = Logging.background;
 const failureDiagnostics = new CodexFailureDiagnostics(line => log.warn(line));
 const perf = Logging.perf;
 
-/** Bridges Codex's deltas and completed agent_message items into reply segments. */
+/** Bridges Codex's deltas and completed agent_message items into provider message boundaries within one reply. */
 export class CodexAssistantMessageStream {
   private collectedText = '';
   private awaitingCompletedMessage = false;
@@ -733,7 +733,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const mark = (name: string) => { const now = Date.now(); marks[name] = now - lastSetupMark; lastSetupMark = now };
     const convId = options.conversationId ?? '__default__';
     const diagnosticRunId = options.diagnosticRunId ?? crypto.randomUUID();
-    const task = options.state?.metadata?.modelDecisionTask as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const taskMetadata = options.state?.metadata;
+    const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
     const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
       provider: 'codex', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
     });

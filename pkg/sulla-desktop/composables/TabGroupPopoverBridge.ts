@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { TabGroupPopoverChange, TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
-import type { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import type { IpcRendererSender, IpcRendererSubscriber } from '@pkg/utils/ipcRenderer';
 
 interface ActivePopover {
   requestId: string;
@@ -16,7 +16,7 @@ export class TabGroupPopoverBridge {
   private active?: ActivePopover;
   private connected = false;
 
-  constructor(private readonly ipc: Pick<typeof ipcRenderer, 'on' | 'removeListener' | 'send'>) {}
+  constructor(private readonly ipc: IpcRendererSubscriber & IpcRendererSender) {}
 
   open(request: TabGroupPopoverRequest, onChange: (change: TabGroupPopoverChange) => void, onClosed: () => void): void {
     if (this.active) this.close(this.active.requestId);

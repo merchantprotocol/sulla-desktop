@@ -16,8 +16,24 @@ const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
 };
 const SETTING = 'approvedProviderCliVersions';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
-const SAFE_IMAGE_COMMANDS = new Set<string>(VERSIONED_PROVIDER_CLI_IDS);
-let updateInFlight = false;
+const SAFE_IMAGE_COMMANDS: readonly string[] = VERSIONED_PROVIDER_CLI_IDS;
+
+/** Allows one provider CLI install at a time for this process. */
+class ProviderCliUpdateGate {
+  private inFlight = false;
+
+  async runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.inFlight) throw new Error('Another provider CLI update is already running.');
+    this.inFlight = true;
+    try {
+      return await operation();
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}
+
+const providerCliUpdateGate = new ProviderCliUpdateGate();
 
 export type ProviderCliUpdateStage =
   | 'prepare'
@@ -129,7 +145,7 @@ async function workerImageRef(): Promise<string> {
 }
 
 function workerImageProvider(provider: string): provider is keyof typeof PACKAGES {
-  return SAFE_IMAGE_COMMANDS.has(provider) && Boolean(CLI_PROVIDERS[provider]);
+  return SAFE_IMAGE_COMMANDS.includes(provider) && Boolean(CLI_PROVIDERS[provider]);
 }
 
 async function workerImageVersion(provider: string, prefix?: string): Promise<string | undefined> {
@@ -292,41 +308,39 @@ export async function installConfirmedProviderCli(provider: string, version: str
   const packageName = supportedPackage(provider);
   if (!packageName || !VERSION.test(version) || !CLI_PROVIDERS[provider]) throw new Error('Unsupported provider CLI update.');
   assertConfirmedCliUpdate();
-  if (updateInFlight) throw new Error('Another provider CLI update is already running.');
-  updateInFlight = true;
-  const typedProvider = provider as keyof typeof PACKAGES;
+  await providerCliUpdateGate.runExclusive(() => installCheckedProviderCli(provider as keyof typeof PACKAGES, version));
+}
+
+async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, version: string): Promise<void> {
+  const provider: string = typedProvider;
   const prefix = providerCliPrefix(typedProvider, version);
+  if (await latestVersion(provider) !== version) throw new Error('The available CLI release changed. Refresh and confirm the new version.');
+  let image: string;
+  let identity: { uid: number; gid: number };
   try {
-    if (await latestVersion(provider) !== version) throw new Error('The available CLI release changed. Refresh and confirm the new version.');
-    let image: string;
-    let identity: { uid: number; gid: number };
-    try {
-      [image, identity] = await Promise.all([workerImageRef(), getGuestRuntimeIdentity()]);
-    } catch {
-      throw new ProviderCliUpdateError('prepare', typedProvider);
-    }
-    const command = buildProviderCliInstallCommand(typedProvider, version, prefix, image, identity.uid, identity.gid);
-    let result: Awaited<ReturnType<typeof runCommand>>;
-    try {
-      result = await runCommand(command, [], { runInGuest: true, timeoutMs: 240_000, maxOutputChars: 4_000 });
-    } catch {
-      throw new ProviderCliUpdateError('unknown', typedProvider);
-    }
-    if (result.exitCode !== 0) {
-      // Only the script's dedicated marker channel (original stderr) names a stage;
-      // child output is on stdout and can neither hide nor forge the marker.
-      const stage = providerCliUpdateStageFromOutput(result.stderr) ?? (result.exitCode === -1 ? 'timeout' : 'unknown');
-      throw new ProviderCliUpdateError(stage, typedProvider);
-    }
-    const saved = await SullaSettingsModel.get(SETTING, {}) as Record<string, string>;
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved provider CLI selections are invalid; the installed release was preserved without changing the active selection.');
-    try {
-      await SullaSettingsModel.set(SETTING, { ...saved, [typedProvider]: version }, 'json');
-    } catch {
-      throw new ProviderCliUpdateError('activation', typedProvider);
-    }
-  } finally {
-    updateInFlight = false;
+    [image, identity] = await Promise.all([workerImageRef(), getGuestRuntimeIdentity()]);
+  } catch {
+    throw new ProviderCliUpdateError('prepare', typedProvider);
+  }
+  const command = buildProviderCliInstallCommand(typedProvider, version, prefix, image, identity.uid, identity.gid);
+  let result: Awaited<ReturnType<typeof runCommand>>;
+  try {
+    result = await runCommand(command, [], { runInGuest: true, timeoutMs: 240_000, maxOutputChars: 4_000 });
+  } catch {
+    throw new ProviderCliUpdateError('unknown', typedProvider);
+  }
+  if (result.exitCode !== 0) {
+    // Only the script's dedicated marker channel (original stderr) names a stage;
+    // child output is on stdout and can neither hide nor forge the marker.
+    const stage = providerCliUpdateStageFromOutput(result.stderr) ?? (result.exitCode === -1 ? 'timeout' : 'unknown');
+    throw new ProviderCliUpdateError(stage, typedProvider);
+  }
+  const saved = await SullaSettingsModel.get(SETTING, {}) as Record<string, string>;
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved provider CLI selections are invalid; the installed release was preserved without changing the active selection.');
+  try {
+    await SullaSettingsModel.set(SETTING, { ...saved, [typedProvider]: version }, 'json');
+  } catch {
+    throw new ProviderCliUpdateError('activation', typedProvider);
   }
 }
 

@@ -389,9 +389,9 @@ export class VaultLoadRunner {
 
   private async shortProbes(probes: VaultProbeClient, upstream: SyntheticUpstream, requestedPerKind: number, activeStreamsAtStart: number): Promise<ProbeSummary> {
     const resultEntries: Array<[string, ProbeResult[]]> = await Promise.all([
-      probes.runGroup('credentialLookup', requestedPerKind).then(result => ['credentialLookup', result]),
-      probes.runGroup('brokerExecute', requestedPerKind).then(result => ['brokerExecute', result]),
-      probes.runGroup('health', requestedPerKind).then(result => ['health', result]),
+      probes.runGroup('credentialLookup', requestedPerKind).then((result): [string, ProbeResult[]] => ['credentialLookup', result]),
+      probes.runGroup('brokerExecute', requestedPerKind).then((result): [string, ProbeResult[]] => ['brokerExecute', result]),
+      probes.runGroup('health', requestedPerKind).then((result): [string, ProbeResult[]] => ['health', result]),
     ]);
     const results: ProbeSummary['results'] = {};
     for (const [name, group] of resultEntries) {

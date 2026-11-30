@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ChunkCrypto, chunkId, encryptChunk } from '../src/crypto.js';
 import { FilesRequestPipeline } from '../src/Http/FilesRequestPipeline.js';
 import { ChunkIntegrityRepository } from '../src/Repositories/ChunkIntegrityRepository.js';
-import { ChunkIntegrityQueryError, ChunkIntegrityScanner, type ChunkFailure, type ChunkIntegrityScanReport } from '../src/Services/ChunkIntegrityScanner.js';
+import { ChunkIntegrityQueryError, ChunkIntegrityScanner, ZERO_KEY_OPENER, type ChunkFailure, type ChunkIntegrityScanReport } from '../src/Services/ChunkIntegrityScanner.js';
 import { Store } from '../src/store.js';
 
 // risk: data integrity. The scan must flag a chunk that another key encrypted, and must not flag healthy chunks.
@@ -301,7 +301,7 @@ describe('chunk diagnosis cap (read-only)', () => {
     expect(failures).toHaveLength(51);
     const diagnosed = failures.filter(failure => failure.opensWith !== undefined);
     expect(diagnosed).toHaveLength(50);
-    expect(diagnosed.every(failure => failure.opensWith?.collectionId === other)).toBe(true);
+    expect(diagnosed.every(failure => failure.opensWith !== ZERO_KEY_OPENER && failure.opensWith?.collectionId === other)).toBe(true);
     expect(failures.filter(failure => failure.opensWith === undefined)).toHaveLength(1);
   });
 });

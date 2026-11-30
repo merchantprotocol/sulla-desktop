@@ -4,8 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomBytes } from 'node:crypto';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { access } from 'node:fs/promises';
+import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -38,9 +39,12 @@ export interface TestVaultProcessStatus {
 
 const TEST_VAULT_PORT = 40_135;
 
+/** The spawned service: stdin ignored, stdout/stderr piped for readiness and diagnostics. */
+type VaultChildProcess = ChildProcessByStdio<null, Readable, Readable>;
+
 /** Owns the child service process, its empty PGlite store, synthetic setup API and shutdown. */
 export class TestVaultInstance {
-  private child?: ChildProcessWithoutNullStreams;
+  private child?: VaultChildProcess;
   private processId?: number;
   private output = '';
   private errorOutput = '';
@@ -149,7 +153,7 @@ export class TestVaultInstance {
     return await response.json() as Record<string, unknown>;
   }
 
-  private async waitForReady(child: ChildProcessWithoutNullStreams): Promise<void> {
+  private async waitForReady(child: VaultChildProcess): Promise<void> {
     await new Promise<void>((resolveReady, reject) => {
       let seen = this.output;
       const timeout = setTimeout(() => reject(new Error(`Synthetic vault did not become ready. ${ this.safeDiagnostics() }`)), 30_000);
@@ -175,7 +179,7 @@ export class TestVaultInstance {
     });
   }
 
-  private async waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
+  private async waitForExit(child: VaultChildProcess, timeoutMs: number): Promise<boolean> {
     if (child.exitCode !== null || child.signalCode !== null) return true;
     return new Promise(resolveExit => {
       const timer = setTimeout(() => { child.removeListener('exit', finish); resolveExit(false); }, timeoutMs);

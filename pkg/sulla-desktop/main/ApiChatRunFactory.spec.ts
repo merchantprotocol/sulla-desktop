@@ -47,7 +47,11 @@ describe('ApiChatRunFactory', () => {
 
   it('requests the owner runtime only for trusted API runs', async () => {
     // risk: keeping container CLI and owner Files access behind explicit owner authorization
-    const runtime = vi.fn(async (_state: AgentGraphState, operation: () => Promise<string>) => operation());
+    const runtimeStates = vi.fn((_state: AgentGraphState) => undefined);
+    const runtime = async <T>(runState: AgentGraphState, operation: () => Promise<T>): Promise<T> => {
+      runtimeStates(runState);
+      return operation();
+    };
     const register = vi.fn(() => ({ revoke: vi.fn() }));
     const factory = new ApiChatRunFactory(async () => 'local-owner', register, runtime);
     const run = vi.fn(async () => 'done');
@@ -55,7 +59,7 @@ describe('ApiChatRunFactory', () => {
     await factory.run(state(), true, run);
     await factory.run(state(), false, run);
 
-    expect(runtime).toHaveBeenCalledOnce();
+    expect(runtimeStates).toHaveBeenCalledOnce();
     expect(register).toHaveBeenCalledOnce();
     expect(run).toHaveBeenCalledTimes(2);
   });
@@ -102,7 +106,7 @@ describe('ApiChatRunFactory', () => {
     await expect(factory.run(graph, true, async () => { throw failure; })).rejects.toBe(failure);
 
     expect(graph.metadata.isTrustedUser).toBe('untrusted');
-    expect(graph.metadata.userId).toBe('prior-user');
+    expect(graph.metadata).toHaveProperty('userId', 'prior-user');
     expect('ownerUserId' in graph.metadata).toBe(false);
   });
 

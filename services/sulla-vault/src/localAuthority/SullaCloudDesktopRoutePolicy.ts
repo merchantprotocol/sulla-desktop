@@ -9,6 +9,10 @@
  * they may be passed around unbound (localAuthorityTestHooks).
  */
 export class SullaCloudDesktopRoutePolicy {
+  private static readonly ALLOWED_HEADERS: readonly string[] = [
+    'accept', 'content-type', 'x-sulla-timestamp', 'x-sulla-device-signature', 'x-sulla-support-token', 'x-sulla-device-id',
+  ];
+
   static readonly RULES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
     [/^\/devices\/(?:register|heartbeat)$/, ['POST']],
     [/^\/devices$/, ['GET']],
@@ -83,8 +87,20 @@ export class SullaCloudDesktopRoutePolicy {
     // Conversations server discovery and per-member notification controls used by the Desktop UI.
     [/^\/conversation-servers$/, ['GET', 'POST']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}$/, ['GET']],
-    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels$/, ['GET']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels$/, ['GET', 'POST']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/members$/, ['GET']],
+    // Cross-Desktop A2A registration and delivery routes. Workers enforces membership,
+    // device ownership, and channel permissions on each request.
+    [/^\/conversation-servers\/agent-registrations$/, ['PUT']],
+    [/^\/conversation-servers\/agent-registrations\/[A-Za-z0-9._~-]{1,200}$/, ['DELETE']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/agents$/, ['GET']],
+    // Membership and per-message actions. Workers enforces membership, invite validity and
+    // channel permissions on each request. `invites/accept` is a literal path: no server-id
+    // rule ends in `/accept`, so it can't be reached through a broader pattern.
+    [/^\/conversation-servers\/invites\/accept$/, ['POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/join$/, ['POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/messages\/[A-Za-z0-9._~-]{1,200}\/thread$/, ['GET', 'POST']],
+    [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/messages\/[A-Za-z0-9._~-]{1,200}\/(?:reactions|pin)$/, ['PUT', 'DELETE']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/notification-default$/, ['PATCH']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/notification-preference$/, ['GET', 'PUT']],
     [/^\/conversation-servers\/[A-Za-z0-9._~-]{1,200}\/channels\/[A-Za-z0-9._~-]{1,200}\/notification-override$/, ['PATCH']],
@@ -100,5 +116,10 @@ export class SullaCloudDesktopRoutePolicy {
   static allowsSullaCloudDesktopRequest(method: string, path: string): boolean {
     return SullaCloudDesktopRoutePolicy.allowsByoUsageCloudRequest(method, path) ||
       SullaCloudDesktopRoutePolicy.RULES.some(([pattern, methods]) => pattern.test(path) && methods.includes(method));
+  }
+
+  static filterRequestHeaders(headers?: Record<string, string>): Record<string, string> {
+    return Object.fromEntries(Object.entries(headers ?? {})
+      .filter(([name, value]) => SullaCloudDesktopRoutePolicy.ALLOWED_HEADERS.includes(name.toLowerCase()) && typeof value === 'string'));
   }
 }

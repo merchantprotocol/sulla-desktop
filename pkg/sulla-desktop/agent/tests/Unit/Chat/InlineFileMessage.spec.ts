@@ -143,7 +143,7 @@ describe('InlineFileMessage media previews', () => {
       mediaService,
       {} as never,
       { warn:vi.fn(), error:vi.fn() },
-    ).registerMedia({ handle:(channel, handler) => { registered.set(channel, handler); } } as never);
+    ).registerMedia({ handle:(channel, handler) => { registered.set(channel, handler); } });
 
     const invoke = ipcRenderer.invoke as any;
     invoke.mockReset();

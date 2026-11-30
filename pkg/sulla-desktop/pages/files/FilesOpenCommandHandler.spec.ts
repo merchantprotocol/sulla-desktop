@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { FilesOpenCommandHandler } from './FilesOpenCommandHandler';
 
-import type { FilesOpenCommandNavigation, FilesOpenCommandOperations, FilesOpenCommandReply } from './FilesOpenCommandHandler';
+import type { FilesOpenCommandNavigation, FilesOpenCommandOperations, FilesOpenCommandReply, FilesOpenCommandTab } from './FilesOpenCommandHandler';
 
 interface TestTab { id: string; mode: 'files'; navigation?: FilesOpenCommandNavigation }
 
@@ -19,7 +19,7 @@ class InMemoryFilesOpenCommandOperations implements FilesOpenCommandOperations {
   createFailure: 'none' | 'null' | 'throw' = 'none';
 
   hasWindow():boolean { return this.available }
-  openDocumentTab():TestTab { throw new Error('Unexpected document editor route') }
+  openDocumentTab():FilesOpenCommandTab | null { throw new Error('Unexpected document editor route') }
   findFilesTab():TestTab | undefined { return this.tabs.find(tab => tab.mode === 'files') }
   createFilesTab(navigation:FilesOpenCommandNavigation):TestTab | null {
     if (this.createFailure === 'throw') throw new Error('tab host unavailable');

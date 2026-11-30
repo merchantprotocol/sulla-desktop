@@ -18,12 +18,6 @@ interface ActiveStep {
   readonly sequence: number;
 }
 
-export interface ToolStepDisplaySelection {
-  readonly item: StatusRollupItem | null;
-  readonly toolStep: boolean;
-  readonly urgent: boolean;
-}
-
 /** One view-scoped 1s clock shared by every running trace row and status line. */
 export class ToolStepClock {
   static readonly maximumRunningMs = 30 * 60_000;
@@ -127,20 +121,6 @@ export class ToolStepClock {
       .sort((left, right) => left.item.observedAt - right.item.observedAt || left.sequence - right.sequence)
       .at(-1);
     return latest?.item ?? null;
-  }
-
-  /** Urgent needs-you/failure items stay visible ahead of a long-running tool step. */
-  selectDisplayItem(
-    threadId: string,
-    current: StatusRollupItem | null,
-    fallback: StatusRollupItem | null,
-    activeStep?: StatusRollupItem | null,
-  ): ToolStepDisplaySelection {
-    const urgent = [current, fallback].find(item => item?.urgency === 'needs-you' || item?.urgency === 'failed') ?? null;
-    if (urgent) return { item: urgent, toolStep: false, urgent: true };
-    const step = activeStep === undefined ? this.currentStep(threadId) : activeStep;
-    if (step) return { item: step, toolStep: true, urgent: false };
-    return { item: current ?? fallback, toolStep: false, urgent: false };
   }
 
   reset(): void { this.activeSteps.clear(); }

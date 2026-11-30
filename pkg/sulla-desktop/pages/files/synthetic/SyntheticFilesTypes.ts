@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { SyntheticCollection, SyntheticFile, SyntheticFolder, SyntheticFolderReceiptPlan, SyntheticMutation, SyntheticOperation, SyntheticState, SyntheticTrashState } from './SyntheticFilesTypes';
 import type { FilesFolderState, FilesItem, FilesOperationReceipt, FilesOperationRequest, FilesOperationRetry, FilesTrashTombstone, FolderShare } from '../types';
 
 /** In-memory model behind the synthetic /files-preview data source. */

@@ -528,14 +528,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       multiSelect: q?.multiSelect === true,
       task:        q?.task === true || undefined,
       command:     q?.task === true && typeof q?.command === 'string' ? q.command : undefined,
+      freeText:    q?.freeText === true || undefined,
       options:     Array.isArray(q?.options)
         ? q.options.map((o: any) => ({
           label:       typeof o?.label === 'string' ? o.label : '',
           description: typeof o?.description === 'string' ? o.description : undefined,
         })).filter((o: any) => o.label)
         : [],
-    })).filter((q: any) => q.question && q.options.length > 0);
+    })).filter((q: any) => q.question && (q.options.length > 0 || q.freeText));
     if (!questionId || questions.length === 0) return;
+    // A replayed decision card is the same card: one per decision id per thread.
+    if (ctx.messages.some(message => message.kind === 'tool_question' && message.threadId === msgThreadId &&
+      message.toolQuestion?.questionId === questionId)) return;
 
     ctx.messages.push({
       id:        `${ Date.now() }_ws_tool_question_${ questionId }`,
@@ -740,9 +744,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   // ── Streaming: update in-place, but respect segment boundaries ──
   if (kind === 'streaming' && role === 'assistant') {
     // Streaming chunks carry the FULL accumulated text-so-far, not deltas.
-    // First preference: an open streaming bubble — replace its content.
-    let existingIdx = -1;
-    for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    // First preference: the bubble this chunk's numbered segment already
+    // owns. replyStreamId + replySegment is the bubble's identity, so a later
+    // chunk updates it in place even after a tool card sealed it. A provider
+    // tool card is sent a microtask after the text around it and can land
+    // between two chunks of one segment; arrival order must never copy the
+    // reply into a second bubble. (An unnumbered id may span several bubbles
+    // split by boundaries, so it keeps the open-bubble rule below.)
+    let existingIdx = replySegment === undefined ? -1 : ctx.messages.findLastIndex(m =>
+      m.kind === 'streaming' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
+      m.replyStreamId === replyStreamId && m.replySegment === replySegment);
+    // Next: an open streaming bubble of this reply — replace its content.
+    for (let i = ctx.messages.length - 1; existingIdx === -1 && i >= 0; i--) {
       const m = ctx.messages[i];
       if (replyBoundary(m)) break;
       if (m.kind === 'streaming' && m.role === 'assistant' && m.threadId === msgThreadId && belongsToReply(m) && !(m as any)._completed) {
@@ -759,7 +772,18 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       existingIdx = -1;
     }
     if (existingIdx !== -1) {
+      // A late chunk of a segment a tool card already sealed only updates its
+      // text; the thinking that followed that tool card is still live.
+      const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
       ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      // Text resumed in the same open bubble after thinking: this agent's thinking is over.
+      for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
+        const m = ctx.messages[i];
+        if (m.kind === 'thinking' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
+          !(m as any)._completed) {
+          (ctx.messages[i] as any)._completed = true;
+        }
+      }
       return;
     }
 
@@ -794,8 +818,9 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
 
   // ── Streaming complete: close current streaming bubble so the next
-  //    streaming token starts a fresh bubble. Fired when the model
-  //    transitions from text output to thinking/tool_use.              ──
+  //    streaming token starts a fresh bubble. Producers fire it only when
+  //    visible tool work interrupts the reply, or at the end of the run;
+  //    thinking, status and provider message boundaries keep it open.  ──
   if (kind === 'streaming_complete') {
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];

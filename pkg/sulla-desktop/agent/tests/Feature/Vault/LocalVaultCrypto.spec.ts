@@ -22,7 +22,7 @@ import {
   type EncryptedEnvelope,
 } from '@sulla/vault-crypto';
 import { VaultLoginVerifier } from '../../../../../../services/sulla-vault/src/auth/VaultLoginVerifier';
-import { DesktopHumanBackup } from '../../../../../../services/sulla-vault/src/localCrypto/DesktopHumanBackup';
+import { DesktopHumanBackup, type BackupBytea, type VaultUserBackupRow } from '../../../../../../services/sulla-vault/src/localCrypto/DesktopHumanBackup';
 import type { LocalVaultCrypto } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCrypto';
 import { LocalVaultCryptoProvider } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCryptoProvider';
 import { NodeScryptFunction } from '../../../../../../services/sulla-vault/src/localCrypto/NodeScryptFunction';
@@ -41,6 +41,20 @@ class LocalCryptoScenario {
   static readonly ITEM = '0b6c3f2e-2222-4a4a-9a9a-000000000002';
 
   constructor(readonly crypto: LocalVaultCrypto) {}
+
+  /** A synthetic `users` row with every column a backup carries. */
+  static userRow(loginHashSalt: BackupBytea = Buffer.alloc(16)): VaultUserBackupRow {
+    return {
+      id:                    LocalCryptoScenario.OWNER,
+      email:                 'owner@example.test',
+      login_hash_salt:       loginHashSalt,
+      login_hash_verifier:   Buffer.alloc(32, 7),
+      public_key:            'synthetic-public-key',
+      encrypted_private_key: { synthetic: true },
+      encrypted_user_key:    { synthetic: true },
+      kdf:                   { synthetic: true },
+    };
+  }
 
   static async create(): Promise<LocalCryptoScenario> {
     return new LocalCryptoScenario(await new LocalVaultCryptoProvider().get());
@@ -155,7 +169,7 @@ describe('Desktop local vault crypto on @sulla/domain (M3 S7)', () => {
   it('backup: a sealed backup opens with the old reader to the exact payload JSON, including Buffer#toJSON bytea', async() => {
     // risk: backup/restore — a backup written by S7 must restore on an older build and keep bytea columns intact.
     const salt = Buffer.from(Uint8Array.from({ length: 16 }, (_, index) => index));
-    const contents = { user: { id: LocalCryptoScenario.OWNER, login_hash_salt: salt }, items: [{ id: LocalCryptoScenario.ITEM, revision: 2 }], recovery: null };
+    const contents = { user: LocalCryptoScenario.userRow(salt), items: [{ id: LocalCryptoScenario.ITEM, revision: 2 }], recovery: null };
     const envelope = scenario.crypto.backups.seal(contents, 'synthetic backup password');
     expect(Object.keys(envelope)).toEqual(['version', 'salt', 'parameters', 'envelope']);
     expect(envelope.parameters).toEqual({ memoryBytes: 67_108_864, operations: 3 });
@@ -171,7 +185,7 @@ describe('Desktop local vault crypto on @sulla/domain (M3 S7)', () => {
 
   it('backup: a wrong password, a foreign payload or a malformed byte field is refused', () => {
     // risk: backup/restore — a restore must never import a payload it cannot fully trust.
-    const envelope = scenario.crypto.backups.seal({ user: { id: LocalCryptoScenario.OWNER }, items: [], recovery: null }, 'synthetic backup password');
+    const envelope = scenario.crypto.backups.seal({ user: LocalCryptoScenario.userRow(), items: [], recovery: null }, 'synthetic backup password');
     expect(() => scenario.crypto.backups.open(envelope, 'wrong backup password')).toThrow();
     expect(() => scenario.crypto.backups.open({ ...envelope, version: 2 }, 'synthetic backup password')).toThrow();
 

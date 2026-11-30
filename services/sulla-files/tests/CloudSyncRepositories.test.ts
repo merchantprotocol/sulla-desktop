@@ -22,11 +22,12 @@ import { OrgRootKeyCache } from '../src/cloudSync/OrgRootKeyCache.js';
 import { Store } from '../src/store.js';
 import type { SyncHead } from '../src/cloudSync/envelope.js';
 import type { UploadSession } from '../src/cloudSync/repository.js';
+import type { Envelope } from '../src/crypto.js';
 
 const databaseUrl = process.env.SULLA_FILES_TEST_DATABASE_URL;
 const migration = (name:string) => readFileSync(new URL(`../migrations/${ name }`, import.meta.url), 'utf8');
 const hex64 = (seed:string) => seed.repeat(64).slice(0, 64);
-const wrapped = { v: 1, alg: 'test', ct: 'wrapped-root' };
+const wrapped: Envelope = { version: 1, algorithm: 'xchacha20-poly1305', nonce: 'wrapped-root-nonce', ciphertext: 'wrapped-root' };
 
 describe.skipIf(!databaseUrl)('cloud sync repositories (real Postgres)', () => {
   const schema = `files_cloud_sync_spec_${ randomUUID().replaceAll('-', '') }`;
@@ -85,7 +86,7 @@ describe.skipIf(!databaseUrl)('cloud sync repositories (real Postgres)', () => {
     expect((await state.setEnabled(collectionId, false, null)).status).toBe('off');
     await state.setStatus(collectionId, 'error', 'ignored while off');
     expect((await state.sync(collectionId))?.status).toBe('off');
-    const resumed = await state.setEnabled(collectionId, true, { v: 1, alg: 'test', ct: 'a-different-root' });
+    const resumed = await state.setEnabled(collectionId, true, { version: 1, algorithm: 'xchacha20-poly1305', nonce: 'different-root-nonce', ciphertext: 'a-different-root' });
     expect(resumed).toMatchObject({ enabled: true, status: 'idle', wrappedRoot: wrapped, lastSeq: 3, cloudCreated: true });
     expect((await state.enabledCollections()).map(row => row.collectionId)).toEqual([collectionId]);
   });
