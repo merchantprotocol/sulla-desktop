@@ -83,7 +83,7 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   const debugProjection = live.entries('debug');
   expect(detailed).toEqual(standard);
   expect(standard.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
-  expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Tool · ok')).toBe(true);
+  expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
 });
@@ -484,7 +484,7 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
     const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, standardEntries);
     const rows = turns.flatMap(turn => turn.rows);
     const trace = rows.find(row => row.kind === 'tool')!;
-    expect(trace).toMatchObject({ target: 'Shell', status: 'ok', at: tool.createdAt });
+    expect(trace).toMatchObject({ target: 'exec', status: 'ok', at: tool.createdAt });
     expect(JSON.parse(trace.payload!.serialize())).toMatchObject({ input: tool.input, output: 'FIXTURE_OUTPUT' });
     expect(rows).toContainEqual(expect.objectContaining({ at: 0, target: 'Preparing your turn…' }));
     expect(JSON.stringify(fixture.chat.messages.value)).toBe(originalRecords);
