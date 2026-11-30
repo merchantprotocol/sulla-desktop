@@ -23,6 +23,7 @@ import { VaultRepositories } from '../../src/repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from '../../src/profiles/VaultProfileSessionFactory.js';
 import { TestOnlyUpstreamHttpClient } from './TestOnlyUpstreamHttpClient.js';
 import { RequestTimingRegistry } from './RequestTimingRegistry.js';
+import { VaultTelemetryCollector } from './VaultTelemetryCollector.mjs';
 
 const TEST_VAULT_HOST = '127.0.0.1';
 const TEST_VAULT_PORT = 40_135;
@@ -61,6 +62,7 @@ class TestVaultProcess {
     const upstreamOrigin = this.required('SULLA_LOAD_UPSTREAM_ORIGIN');
     const database = new PglitePool(new PGlite(dbPath, { extensions: { pgcrypto } }));
     const requestTimings = new RequestTimingRegistry();
+    const telemetry = new VaultTelemetryCollector();
     const config = this.testConfig(vaultCertificatePath, vaultPrivateKeyPath);
     await migrate(database as unknown as Database);
 
@@ -76,7 +78,8 @@ class TestVaultProcess {
       undefined,
       host => new TestOnlyUpstreamHttpClient(host as LocalAuthorityHost, upstreamOrigin, upstreamCa),
     );
-    const callInstrumentation = new VaultCallInstrumentation();
+    const captureTelemetry = (line: string) => telemetry.record(line);
+    const callInstrumentation = new VaultCallInstrumentation(captureTelemetry);
     const routes = new VaultApplication(database as unknown as Database, config, {
       localAuthority: authority,
       callInstrumentation,
@@ -99,13 +102,14 @@ class TestVaultProcess {
       httpsServerMaxConnections: serverMaxConnections,
     }));
     app.get('/_load/timings', (_request, response) => response.json({ receivedAtNs: requestTimings.snapshot() }));
+    app.get('/_load/telemetry', (_request, response) => response.json(telemetry.snapshot()));
     app.use(routes);
     const server = https.createServer({
       cert: await readFile(vaultCertificatePath),
       key: await readFile(vaultPrivateKeyPath),
     }, app);
     callInstrumentation.attach(server);
-    const vitals = new VaultVitals(database as unknown as Database, callInstrumentation.metrics).start();
+    const vitals = new VaultVitals(database as unknown as Database, callInstrumentation.metrics, captureTelemetry).start();
     serverMaxConnections = server.maxConnections ?? 'unlimited';
 
     await new Promise<void>((resolve, reject) => {

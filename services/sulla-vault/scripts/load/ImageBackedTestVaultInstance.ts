@@ -1,0 +1,277 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { chmod, readlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { Agent, fetch as undiciFetch } from 'undici';
+
+import { POSTGRES_IMAGE } from '../../../../scripts/vault-upgrade-smoke/repositories/SyntheticPostgres.mjs';
+import type { SyntheticPostgres } from '../../../../scripts/vault-upgrade-smoke/repositories/SyntheticPostgres.mjs';
+import type { SullaToolRuntime } from '../../../../scripts/vault-upgrade-smoke/runtime.mjs';
+import type { ProcessHandles } from './TestAssets.js';
+import { VaultImagePreflight } from './VaultImagePreflight.mjs';
+import { TestVaultSetupApi, type LoadTestVaultInstance, type SyntheticServiceIdentities, type TestVaultOptions, type TestVaultProcessStatus } from './TestVaultInstance.js';
+
+const TEST_VAULT_PORT = 40_135;
+const POSTGRES_PORT = 55_432;
+const IMAGE_LAUNCHER_PATH = '/run/sulla-load-scripts/ImageVaultLauncher.mjs';
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+
+export interface ImageBackedVaultConfig {
+  imageRef: string;
+  expectedCommitSha: string;
+  jobId: string;
+  runtime: SullaToolRuntime;
+  database: SyntheticPostgres;
+}
+
+/** Container-backed test adapter; runs the mounted launcher through the image's privilege-dropping entrypoint, not dist/index.js. */
+export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
+  readonly origin = `https://127.0.0.1:${ TEST_VAULT_PORT }`;
+  readonly pid = undefined;
+  readonly containerName: string;
+  private readonly adminAgent: Agent;
+  private containerMayExist = false;
+  private databaseMayExist = false;
+  private removed = false;
+
+  constructor(private readonly options: TestVaultOptions, private readonly image: ImageBackedVaultConfig) {
+    this.containerName = `${ image.jobId }-vault`;
+    this.adminAgent = new Agent({ connect: { ca: options.vaultCertificatePem } });
+  }
+
+  async start(): Promise<void> {
+    if (this.image.runtime.name !== 'sulla') throw new Error('T1 refused: only the Sulla task runtime is supported');
+    VaultImagePreflight.validateSyntheticOrigin(this.options.upstreamOrigin);
+    VaultImagePreflight.validateSyntheticDatabaseUrl(this.image.database.url);
+    VaultImagePreflight.validateSyntheticIdentities(this.options.identities);
+    await this.assertScratchAndCertificateFiles();
+    await this.assertNoContainerCollision();
+    await this.assertPortsAvailable();
+
+    const agentNamespace = await readlink('/proc/self/ns/net');
+    if (!/^net:\[[0-9]+\]$/.test(agentNamespace)) throw new Error('T1 refused: agent network namespace identity is unavailable');
+    const processIdentity = this.testProcessIdentity();
+    this.image.runtime.ensureImage(this.image.imageRef);
+    const probeNamespace = this.image.runtime.runOnce(
+      ['--entrypoint', 'cat'],
+      this.image.imageRef,
+      ['/proc/self/ns/net'],
+    ).trim();
+    VaultImagePreflight.validateNamespace(agentNamespace, probeNamespace);
+
+    // All resources use this job's own names. PostgreSQL gets only tmpfs PGDATA and must be empty.
+    this.image.runtime.ensureImage(POSTGRES_IMAGE);
+    this.databaseMayExist = true;
+    await this.image.database.start();
+    VaultImagePreflight.validateSyntheticDatabaseUrl(this.image.database.url);
+
+    await this.writeVaultEnvironment(agentNamespace, processIdentity);
+    const scriptsPath = resolve(REPO_ROOT, 'services/sulla-vault/scripts/load');
+    const certificateDir = resolve(this.options.tempDir, 'certificates');
+    const envFile = resolve(this.options.tempDir, 'vault.env');
+    this.containerMayExist = true;
+    this.image.runtime.tool('run', {
+      image: this.image.imageRef,
+      name: this.containerName,
+      options: this.image.runtime.options([
+        '-d',
+        ...this.image.runtime.networkArgs(),
+        '--memory=768m',
+        '--env-file', envFile,
+        '--user', `${ processIdentity.uid }:${ processIdentity.gid }`,
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '-v', `${ certificateDir }:/run/sulla-load-certificates:ro`,
+        '-v', `${ scriptsPath }:/run/sulla-load-scripts:ro`,
+        '--tmpfs', `/tmp/sulla-load-audit:rw,noexec,nosuid,nodev,mode=0700,uid=${ processIdentity.uid },gid=${ processIdentity.gid }`,
+      ]),
+      command: `node ${ IMAGE_LAUNCHER_PATH }`,
+    });
+    await this.waitForReady();
+  }
+
+  async provisionSyntheticCredential(): Promise<{ principalId: string }> {
+    const api = new TestVaultSetupApi(this.origin, this.options.vaultCertificatePem);
+    try {
+      const principalId = await api.createUserAndCredential(this.options.identities);
+      return { principalId };
+    } finally {
+      await api.close();
+    }
+  }
+
+  async readMetrics(): Promise<Record<string, unknown>> {
+    return this.readTestRoute('/_load/metrics');
+  }
+
+  async readProcessHandles(): Promise<ProcessHandles> {
+    try {
+      const metrics = await this.readMetrics();
+      const handles = metrics.processHandles as Record<string, unknown> | undefined;
+      const fdCount = handles?.fdCount;
+      const socketCount = handles?.socketCount;
+      if (Number.isSafeInteger(fdCount) && Number(fdCount) >= 0 && Number.isSafeInteger(socketCount) && Number(socketCount) >= 0) {
+        return { fdCount: Number(fdCount), socketCount: Number(socketCount) };
+      }
+    } catch { /* unknown counts are reported as null and cannot satisfy the cancellation gate */ }
+    return { fdCount: null, socketCount: null };
+  }
+
+  async readRequestTimings(): Promise<Record<string, string>> {
+    const response = await this.readTestRoute('/_load/timings');
+    return response.receivedAtNs as Record<string, string>;
+  }
+
+  async readTelemetryRecords(): Promise<Record<string, unknown>> {
+    return this.readTestRoute('/_load/telemetry');
+  }
+
+  async status(): Promise<TestVaultProcessStatus> {
+    if (this.removed) return { pid: null, exitCode: 0, signal: null, heapOom: null };
+    try {
+      await this.readMetrics();
+      return { pid: null, exitCode: null, signal: null, heapOom: null };
+    } catch {
+      return { pid: null, exitCode: 1, signal: null, heapOom: null };
+    }
+  }
+
+  async stop(): Promise<void> {
+    const errors: unknown[] = [];
+    if (this.containerMayExist) await this.removeOwnedContainer(this.containerName, errors);
+    if (this.databaseMayExist) await this.removeOwnedContainer(this.image.database.name, errors);
+    await this.adminAgent.close().catch(error => errors.push(error));
+    this.removed = errors.length === 0 && !(await this.containerExists(this.containerName)) && !(await this.containerExists(this.image.database.name));
+    if (!this.removed) throw new Error('T1 cleanup failed: a job-prefixed test container remains');
+  }
+
+  private async writeVaultEnvironment(agentNamespace: string, processIdentity: { uid: number; gid: number }): Promise<void> {
+    const certificateDir = '/run/sulla-load-certificates';
+    const identities = this.options.identities;
+    const values: Record<string, string> = {
+      SULLA_LOAD_EXPECTED_COMMIT_SHA: this.image.expectedCommitSha,
+      SULLA_LOAD_IMAGE_REF: this.image.imageRef,
+      SULLA_LOAD_EXPECTED_NETWORK_NAMESPACE: agentNamespace,
+      // Match the owner of the host-generated 0600 TLS key on the read-only bind mount.
+      // The release image entrypoint drops privileges to this numeric UID:GID before Node starts.
+      SULLA_VAULT_UID: String(processIdentity.uid),
+      SULLA_VAULT_GID: String(processIdentity.gid),
+      SULLA_LOAD_DATABASE_URL: this.image.database.url,
+      NODE_OPTIONS: '--max-old-space-size=256 --max-semi-space-size=2',
+      UV_THREADPOOL_SIZE: '16',
+      SULLA_LOAD_VAULT_CERT: `${ certificateDir }/vault.crt`,
+      SULLA_LOAD_VAULT_KEY: `${ certificateDir }/vault.key`,
+      SULLA_LOAD_UPSTREAM_CA: `${ certificateDir }/synthetic-upstream.crt`,
+      SULLA_LOAD_UPSTREAM_ORIGIN: this.options.upstreamOrigin,
+      SULLA_LOAD_AUDIT_DIR: '/tmp/sulla-load-audit',
+      SULLA_LOAD_BROKER_TOKEN: identities.broker,
+      SULLA_LOAD_CONTROL_TOKEN: identities.control,
+      SULLA_LOAD_APPROVAL_TOKEN: identities.approval,
+      SULLA_LOAD_FILES_TOKEN: identities.files,
+      SULLA_LOAD_BOOTSTRAP_TOKEN: identities.bootstrap,
+    };
+    const content = `${ Object.entries(values).map(([key, value]) => `${ key }=${ value }`).join('\n') }\n`;
+    await writeFile(resolve(this.options.tempDir, 'vault.env'), content, { mode: 0o600, flag: 'wx' });
+    await chmod(resolve(this.options.tempDir, 'vault.env'), 0o600);
+  }
+
+  private async assertScratchAndCertificateFiles(): Promise<void> {
+    const expectedScratch = resolve('/mnt/worktrees/_scratch', this.image.jobId, 'runtime');
+    if (resolve(this.options.tempDir) !== expectedScratch) throw new Error('T1 refused: scratch directory is not isolated under this load job ID');
+    await chmod(this.options.vaultCertificatePath, 0o644);
+    await chmod(this.options.upstreamCertificatePath, 0o644);
+    await chmod(this.options.vaultPrivateKeyPath, 0o600);
+  }
+
+  private testProcessIdentity(): { uid: number; gid: number } {
+    if (typeof process.getuid !== 'function' || typeof process.getgid !== 'function') {
+      throw new Error('T1 refused: owner-only TLS key access requires a POSIX test-process identity');
+    }
+    const uid = process.getuid();
+    const gid = process.getgid();
+    if (!Number.isSafeInteger(uid) || uid < 1 || !Number.isSafeInteger(gid) || gid < 1) {
+      throw new Error('T1 refused: test-process UID:GID is not a non-root numeric identity');
+    }
+    return { uid, gid };
+  }
+
+  private async assertNoContainerCollision(): Promise<void> {
+    const existing = await this.containerNames();
+    if (existing.has(this.containerName) || existing.has(this.image.database.name)) {
+      throw new Error('T1 refused: job-prefixed container name already exists; refusing to reuse or remove it');
+    }
+  }
+
+  private async assertPortsAvailable(): Promise<void> {
+    await this.assertPortAvailable(TEST_VAULT_PORT);
+    await this.assertPortAvailable(POSTGRES_PORT);
+  }
+
+  private async assertPortAvailable(port: number): Promise<void> {
+    await new Promise<void>((resolvePort, rejectPort) => {
+      const probe = createServer();
+      probe.once('error', () => rejectPort(new Error('T1 refused: required loopback port is already occupied')));
+      probe.listen(port, '127.0.0.1', () => probe.close(error => error ? rejectPort(error) : resolvePort()));
+    });
+  }
+
+  private async waitForReady(): Promise<void> {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      try {
+        const state = this.image.runtime.tool('ps', { all: true, format: '{{.Names}} {{.State}}' });
+        const containerState = state.split('\n').find(line => line.startsWith(`${ this.containerName } `))?.slice(this.containerName.length + 1);
+        if (containerState && !['running', 'created'].includes(containerState.trim())) {
+          throw new Error('T1 test container exited before it became ready');
+        }
+        const metrics = await this.readMetrics();
+        VaultImagePreflight.validateArtifact({
+          imageRef: String(metrics.imageRef ?? ''),
+          expectedCommitSha: this.image.expectedCommitSha,
+          bakedCommitSha: String(metrics.bakedCommitSha ?? ''),
+        });
+        VaultImagePreflight.validateRuntime({
+          nodeVersion: String(metrics.nodeVersion ?? ''),
+          nodeOptions: String(metrics.nodeOptions ?? ''),
+          uvThreadpoolSize: String(metrics.uvThreadpoolSize ?? ''),
+          cgroupMemoryLimitBytes: Number(metrics.cgroupMemoryLimitBytes),
+        });
+        VaultImagePreflight.validateNamespace(String(metrics.networkNamespace ?? ''), await readlink('/proc/self/ns/net'));
+        return;
+      } catch {
+        await new Promise(resolveDelay => setTimeout(resolveDelay, 1_000));
+      }
+    }
+    throw new Error('T1 test vault did not pass its image, Node, namespace, and enforced-cgroup checks before database access');
+  }
+
+  private async readTestRoute(pathname: string): Promise<Record<string, unknown>> {
+    const response = await undiciFetch(`${ this.origin }${ pathname }`, {
+      dispatcher: this.adminAgent as never,
+      headers: { accept: 'application/json' },
+    });
+    if (!response.ok) throw new Error(`T1 test-vault telemetry returned HTTP ${ response.status }`);
+    return await response.json() as Record<string, unknown>;
+  }
+
+  private async containerNames(): Promise<Set<string>> {
+    return new Set(this.image.runtime.tool('ps', { all: true, format: '{{.Names}}' }).split(/\s+/).filter(Boolean));
+  }
+
+  private async containerExists(name: string): Promise<boolean> {
+    return (await this.containerNames()).has(name);
+  }
+
+  private async removeOwnedContainer(name: string, errors: unknown[]): Promise<void> {
+    try {
+      if (!(await this.containerExists(name))) return;
+      try { this.image.runtime.stop(name); } catch { /* it may already have exited; force-remove only this exact job-owned name */ }
+      this.image.runtime.remove(name);
+    } catch (error) { errors.push(error); }
+  }
+}

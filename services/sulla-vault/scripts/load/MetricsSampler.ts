@@ -5,7 +5,7 @@
 
 import { LoadReport } from './Report.js';
 import { ProcessHandleReader, type ProcessHandles } from './TestAssets.js';
-import type { TestVaultInstance } from './TestVaultInstance.js';
+import type { LoadTestVaultInstance } from './TestVaultInstance.js';
 
 interface NodeMemoryUsage { rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers?: number }
 
@@ -45,17 +45,18 @@ export class MetricsSampler {
   private vaultHandlesBefore: ProcessHandles = { fdCount: null, socketCount: null };
   private clientHandlesBefore: ProcessHandles = { fdCount: null, socketCount: null };
   private vaultHandlesAfter: ProcessHandles = { fdCount: null, socketCount: null };
+  private lastVaultHandles: ProcessHandles = { fdCount: null, socketCount: null };
   private clientHandlesAfter: ProcessHandles = { fdCount: null, socketCount: null };
   private clientRssPeak = 0;
 
-  constructor(private readonly vault: TestVaultInstance, private readonly intervalMs = 1_000) {}
+  constructor(private readonly vault: LoadTestVaultInstance, private readonly intervalMs = 1_000) {}
 
   async start(): Promise<void> {
     this.startedAtNs = process.hrtime.bigint();
     this.clientCpuStart = process.cpuUsage();
     // Warm the telemetry connection so before/after socket counts compare the same sampling path.
-    await this.vault.readMetrics();
-    this.vaultHandlesBefore = await this.readVaultHandles();
+    const initialMetrics = await this.vault.readMetrics();
+    this.vaultHandlesBefore = await this.readVaultHandles(initialMetrics);
     this.clientHandlesBefore = await this.processHandles.read(process.pid);
     await this.sample();
     this.timer = setInterval(() => { void this.sample(); }, this.intervalMs);
@@ -67,7 +68,7 @@ export class MetricsSampler {
     this.timer = undefined;
     await this.pending?.catch(() => undefined);
     await this.sample();
-    this.vaultHandlesAfter = await this.readVaultHandles();
+    this.vaultHandlesAfter = this.lastVaultHandles;
     this.clientHandlesAfter = await this.processHandles.read(process.pid);
     const elapsedMs = Number(process.hrtime.bigint() - this.startedAtNs) / 1_000_000;
     const cpu = this.clientCpuStart ? process.cpuUsage(this.clientCpuStart) : { user: 0, system: 0 };
@@ -102,16 +103,15 @@ export class MetricsSampler {
     const clientMemory = process.memoryUsage();
     this.clientRssPeak = Math.max(this.clientRssPeak, clientMemory.rss);
     let memory: NodeMemoryUsage | undefined;
-    const pid = await this.vault.pid;
-    if (pid) {
-      try {
-        const metrics = await this.vault.readMetrics();
-        memory = metrics.memory as NodeMemoryUsage;
-      } catch { /* process may be in OOM/exit; /proc status still supplies RSS below */ }
-    }
-    const vaultHandles = pid ? await this.processHandles.read(pid) : { fdCount: null, socketCount: null };
+    let metrics: Record<string, unknown> = {};
+    try {
+      metrics = await this.vault.readMetrics();
+      memory = metrics.memory as NodeMemoryUsage;
+    } catch { /* process may be in OOM/exit; /proc status still supplies RSS below */ }
+    const vaultHandles = await this.readVaultHandles(metrics);
+    this.lastVaultHandles = vaultHandles;
     const clientHandles = await this.processHandles.read(process.pid);
-    const procRss = await this.readProcRss(pid);
+    const procRss = await this.readProcRss(this.vault.pid);
     this.samples.push({
       elapsedSeconds,
       vaultRssMiB: LoadReport.mib(memory?.rss ?? procRss),
@@ -123,9 +123,16 @@ export class MetricsSampler {
     });
   }
 
-  private async readVaultHandles(): Promise<ProcessHandles> {
+  private async readVaultHandles(metrics: Record<string, unknown>): Promise<ProcessHandles> {
     const pid = this.vault.pid;
-    return pid ? this.processHandles.read(pid) : { fdCount: null, socketCount: null };
+    if (pid) return this.processHandles.read(pid);
+    const handles = metrics.processHandles as Record<string, unknown> | undefined;
+    const fdCount = handles?.fdCount;
+    const socketCount = handles?.socketCount;
+    if (Number.isSafeInteger(fdCount) && Number(fdCount) >= 0 && Number.isSafeInteger(socketCount) && Number(socketCount) >= 0) {
+      return { fdCount: Number(fdCount), socketCount: Number(socketCount) };
+    }
+    return { fdCount: null, socketCount: null };
   }
 
   private async readProcRss(pid: number | undefined): Promise<number | null> {

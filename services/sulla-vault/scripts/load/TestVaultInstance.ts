@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import { Agent, fetch as undiciFetch } from 'undici';
+import { ProcessHandleReader, type ProcessHandles } from './TestAssets.js';
 
 export interface SyntheticServiceIdentities {
   broker: string;
@@ -34,7 +35,20 @@ export interface TestVaultProcessStatus {
   pid: number | null;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
-  heapOom: boolean;
+  heapOom: boolean | null;
+}
+
+export interface LoadTestVaultInstance {
+  readonly origin: string;
+  readonly pid: number | undefined;
+  start(): Promise<void>;
+  provisionSyntheticCredential(): Promise<{ principalId: string }>;
+  readMetrics(): Promise<Record<string, unknown>>;
+  readProcessHandles(): Promise<ProcessHandles>;
+  readRequestTimings(): Promise<Record<string, string>>;
+  readTelemetryRecords(): Promise<Record<string, unknown>>;
+  status(): Promise<TestVaultProcessStatus>;
+  stop(): Promise<void>;
 }
 
 const TEST_VAULT_PORT = 40_135;
@@ -43,7 +57,7 @@ const TEST_VAULT_PORT = 40_135;
 type VaultChildProcess = ChildProcessByStdio<null, Readable, Readable>;
 
 /** Owns the child service process, its empty PGlite store, synthetic setup API and shutdown. */
-export class TestVaultInstance {
+export class TestVaultInstance implements LoadTestVaultInstance {
   private child?: VaultChildProcess;
   private processId?: number;
   private output = '';
@@ -51,6 +65,7 @@ export class TestVaultInstance {
   private exitCode: number | null = null;
   private exitSignal: NodeJS.Signals | null = null;
   private adminAgent?: Agent;
+  private readonly processHandles = new ProcessHandleReader();
   readonly identities: SyntheticServiceIdentities;
   readonly origin = `https://127.0.0.1:${ TEST_VAULT_PORT }`;
   private readonly repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -109,6 +124,10 @@ export class TestVaultInstance {
     return this.readTestRoute('/_load/metrics');
   }
 
+  async readProcessHandles(): Promise<ProcessHandles> {
+    return this.pid ? this.processHandles.read(this.pid) : { fdCount: null, socketCount: null };
+  }
+
   async readRequestTimings(): Promise<Record<string, string>> {
     try {
       const response = await this.readTestRoute('/_load/timings');
@@ -117,6 +136,10 @@ export class TestVaultInstance {
       if (this.child?.exitCode !== null && this.child?.exitCode !== undefined) return {};
       throw error;
     }
+  }
+
+  async readTelemetryRecords(): Promise<Record<string, unknown>> {
+    return this.readTestRoute('/_load/telemetry');
   }
 
   async status(): Promise<TestVaultProcessStatus> {
@@ -209,7 +232,7 @@ export class TestVaultInstance {
 }
 
 /** Creates/unlocks the empty test vault and adds its only provider item through the public API. */
-class TestVaultSetupApi {
+export class TestVaultSetupApi {
   private readonly agent: Agent;
 
   constructor(private readonly origin: string, vaultCertificate: Buffer) {
