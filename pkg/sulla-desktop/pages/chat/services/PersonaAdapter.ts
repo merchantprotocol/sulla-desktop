@@ -34,8 +34,7 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import { A2aCardMarkup } from '../messages/a2aCardMarkup';
 import { AgentTaskTab } from './agentTask/AgentTaskTab';
-import { AgentTaskTabContext } from './agentTask/AgentTaskTabContext';
-import { BrowserTabAgentChatLookup } from './agentTask/BrowserTabAgentChatLookup';
+import { AgentTaskTabContext, type AgentTaskTabMetadata } from './agentTask/AgentTaskTabContext';
 
 import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
@@ -57,8 +56,10 @@ export interface PersonaAdapterOptions {
   supportSessionId?:    string;
   supportSendBlocked?:  boolean;
   supportToolNames?:    string[];
-  /** A sub-agent task's tab (history from its log, steer-only composer); defaults to this tab's agentChat. */
+  /** A sub-agent task's tab (history from its log, steer-only composer); defaults to one built from `agentChat`. */
   agentTask?:           AgentTaskTab;
+  /** This tab's `agentChat` metadata, read reactively and synchronously (undefined = not known yet: sends fail closed). */
+  agentChat?:           () => AgentTaskTabMetadata | null | undefined;
 }
 
 export class PersonaAdapter {
@@ -131,10 +132,10 @@ export class PersonaAdapter {
     this.tabId = opts.tabId;
     this.supportOptions = { ...opts };
     this.optimisticSendFeedback = new OptimisticSendFeedback(this.controller);
-    // Only a tab opened for an agent can be a sub-agent task; other chats never load the tab store here.
-    const agentChat = opts.agentTabContractId || opts.agentTabThreadId ? new BrowserTabAgentChatLookup() : null;
+    // Only a tab opened for an agent can be a sub-agent task; its identity comes in with the tab's props.
+    const agentChat = opts.agentTabContractId || opts.agentTabThreadId ? opts.agentChat : undefined;
     this.agentTask = opts.agentTask ?? new AgentTaskTab(
-      new AgentTaskTabContext(agentChat ? opts.tabId : undefined, tabId => agentChat?.get(tabId), agentChat?.ready),
+      new AgentTaskTabContext(agentChat ? opts.tabId : undefined, () => agentChat?.()),
       this.controller,
       (channel, ...args) => (ipcRenderer.invoke as unknown as (...values: unknown[]) => Promise<unknown>)(channel, ...args),
     );
@@ -158,7 +159,7 @@ export class PersonaAdapter {
     this.controller.setSendHandler((text, attachments, opts) => this.send(text, attachments, opts?.inputSource, opts?.voiceTurnId, opts?.useCaseIntent, opts?.agentId, opts?.voiceIdentity, opts));
     this.controller.setInjectHandler((text, attachments, opts) => this.inject(text, attachments, opts));
     // A sub-agent tab's composer steers that task's current run; it never starts a run of its own.
-    this.controller.setSteerOnlySend({ owns: () => this.agentTask.active, steer: text => this.agentTask.composer.steer(text) });
+    this.controller.setSteerOnlySend({ owns: () => this.agentTask.ownsSends, steer: (text, attachmentCount) => this.agentTask.composer.steer(text, attachmentCount) });
     this.controller.setRunHandlers({
       onStop:     (sendIds) => this.ci.stop(sendIds),
       onContinue: () => this.ci.continueRun(),
@@ -411,6 +412,7 @@ export class PersonaAdapter {
       if (sendOptions?.sendId) throw new Error('Remote support readiness has expired.');
       return;
     }
+    if (this.agentTask?.ownsSends) { await this.agentTask.composer.steer(text, attachments.length); return }
     const humanSend: HumanSendDispatch = {
       sendId: sendOptions?.sendId ?? newHumanSendId(),
       ...(sendOptions?.coalescedSendIds?.length ? { coalescedSendIds: [...sendOptions.coalescedSendIds] } : {}),
@@ -619,6 +621,7 @@ export class PersonaAdapter {
    * the user's click and this call).
    */
   async inject(text: string, attachments: Attachment[], sendOptions?: SendOptions): Promise<void> {
+    if (this.agentTask?.ownsSends) { await this.agentTask.composer.steer(text, attachments.length); return }
     const humanSend: HumanSendDispatch = {
       sendId: sendOptions?.sendId ?? newHumanSendId(),
       ...(sendOptions?.coalescedSendIds?.length ? { coalescedSendIds: [...sendOptions.coalescedSendIds] } : {}),
@@ -704,6 +707,7 @@ export class PersonaAdapter {
     this.staticWorkflowArtifacts.clear();
     this.persistentArtifacts.clear();
     this.seen.clear();
+    this.agentTask?.dispose();
     this.ci.dispose();
   }
 

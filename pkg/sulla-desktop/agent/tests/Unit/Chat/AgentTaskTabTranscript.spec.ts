@@ -2,13 +2,16 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from 'vitest';
+import { shallowRef } from 'vue';
 
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import type { Message, ToolMessage } from '@pkg/pages/chat/models/Message';
 import { AgentTaskTab } from '@pkg/pages/chat/services/agentTask/AgentTaskTab';
+import { AgentTaskStatusTracker } from '@pkg/pages/chat/services/agentTask/AgentTaskStatusTracker';
 import { AgentTaskTabContext, type AgentTaskTabMetadata } from '@pkg/pages/chat/services/agentTask/AgentTaskTabContext';
+import { AgentTaskTranscriptSource } from '@pkg/pages/chat/services/agentTask/AgentTaskTranscriptSource';
 import type { AgentTaskTranscriptEntry, AgentTaskTranscriptPage } from '@pkg/pages/chat/services/agentTask/AgentTaskTranscriptTypes';
 import { ToolPayloadRepository } from '@pkg/pages/chat/services/ToolPayloadRepository';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
@@ -17,8 +20,10 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send:
 
 const REDACTED_ARGS = '{"command":"curl -H \\"Authorization: Bearer [REDACTED]\\" https://api.example.test"}';
 
-const entry = (id: string, kind: AgentTaskTranscriptEntry['kind'], at: number, extra: Partial<AgentTaskTranscriptEntry> = {}): AgentTaskTranscriptEntry =>
-  ({ id, kind, ts: new Date(Date.UTC(2026, 10, 29, 12, 0, at)).toISOString(), ...extra });
+const at = (second: number): number => Date.UTC(2026, 10, 29, 12, 0, second);
+const entry = (id: string, kind: AgentTaskTranscriptEntry['kind'], second: number, extra: Partial<AgentTaskTranscriptEntry> = {}): AgentTaskTranscriptEntry =>
+  ({ id, kind, ts: new Date(at(second)).toISOString(), ...extra });
+const running = { status: 'running' as const, live: true, finishedAt: null };
 
 const fullPage: AgentTaskTranscriptEntry[] = [
   entry('e1', 'brief', 1, { text: 'Fix the login bug' }),
@@ -54,9 +59,31 @@ class Fixture {
     };
   }
 
-  tab(): AgentTaskTab {
-    return new AgentTaskTab(new AgentTaskTabContext('tab-1', () => this.metadata), this.controller, this.invoke);
+  ticks: (() => void)[] = [];
+
+  tab(lookup: () => AgentTaskTabMetadata | null | undefined = () => this.metadata): AgentTaskTab {
+    const context = new AgentTaskTabContext('tab-1', lookup);
+    const source = new AgentTaskTranscriptSource(this.invoke);
+    // The status tracker's timer is driven by hand: each `tick()` is one 10 s interval.
+    const tracker = new AgentTaskStatusTracker(source, task => { context.task.value = task }, tick => {
+      this.ticks.push(tick);
+      return () => { this.ticks = this.ticks.filter(item => item !== tick) };
+    });
+    return new AgentTaskTab(context, this.controller, this.invoke, source, tracker);
   }
+
+  /** Wires the controller exactly as PersonaAdapter does, with spies on the normal send and inject paths. */
+  wire(tab: AgentTaskTab): { sendHandler: ReturnType<typeof vi.fn>; injectHandler: ReturnType<typeof vi.fn> } {
+    const sendHandler = vi.fn();
+    const injectHandler = vi.fn();
+    this.controller.setSendHandler(sendHandler);
+    this.controller.setInjectHandler(injectHandler);
+    this.controller.setSteerOnlySend({ owns: () => tab.ownsSends, steer: (text, attachmentCount) => tab.composer.steer(text, attachmentCount) });
+    return { sendHandler, injectHandler };
+  }
+
+  steers(): unknown[][] { return this.channels('agents:message-job').map(call => call.args) }
+  notices(): string[] { return this.controller.messages.value.filter(message => message.kind === 'notice').map(message => (message as { text: string }).text) }
 
   channels(name: string) { return this.calls.filter(call => call.channel === name) }
   ids(): string[] { return this.controller.messages.value.map(message => String(message.id)) }
@@ -139,9 +166,9 @@ describe('sub-agent tab dedupe', () => {
     // risk: no duplicates — overlapping page and live events show each step once.
     const fixture = new Fixture();
     fixture.pages.newest = fixture.page(fullPage);
-    const liveTool: ToolMessage = { id: asMessageId('1795999000000_tool_call-1'), kind: 'tool', tool: 'Shell', desc: '', status: 'ok', createdAt: 1 };
+    const liveTool: ToolMessage = { id: asMessageId('1795999000000_tool_call-1'), kind: 'tool', tool: 'Shell', desc: '', status: 'ok', createdAt: at(4) };
     fixture.controller.appendMessage(liveTool);
-    fixture.controller.appendMessage({ id: asMessageId('live-result'), kind: 'sulla', text: 'Fixed login and logout;\n PR opened.', createdAt: 2 });
+    fixture.controller.appendMessage({ id: asMessageId('live-result'), kind: 'sulla', text: 'Fixed login and logout;\n PR opened.', createdAt: at(9) });
     await fixture.tab().open();
 
     const ids = fixture.ids();
@@ -205,13 +232,9 @@ describe('sub-agent tab composer', () => {
   it('steers the running task through agents:message-job exactly once, idle or running, and never starts a run', async() => {
     // risk: irreversible side effects — typing must steer the existing run, never start a new one.
     const fixture = new Fixture();
-    fixture.pages.newest = fixture.page([]);
+    fixture.pages.newest = fixture.page([], null, { task: { ...fixture.page([]).task, ...running } });
     const tab = fixture.tab();
-    const sendHandler = vi.fn();
-    const injectHandler = vi.fn();
-    fixture.controller.setSendHandler(sendHandler);
-    fixture.controller.setInjectHandler(injectHandler);
-    fixture.controller.setSteerOnlySend({ owns: () => tab.active, steer: text => tab.composer.steer(text) });
+    const { sendHandler, injectHandler } = fixture.wire(tab);
     await tab.open();
 
     fixture.controller.send('  check the logout path  ');
@@ -261,5 +284,180 @@ describe('sub-agent tab composer', () => {
     expect(AgentTaskTabContext.parse(undefined)).toBeNull();
     expect(AgentTaskTabContext.parse({ threadId: 't', contractId: 'job-lead' })).toBeNull();
     expect(AgentTaskTabContext.parse({ threadId: 't', contractId: 'job-7#2' })).toEqual({ jobId: 'job-7', taskIndex: 2, threadId: 't' });
+  });
+});
+
+describe('sub-agent tab fails closed until it knows its task', () => {
+  it('refuses Enter while the tab metadata is still loading, then steers once it resolves', async() => {
+    // risk: irreversible side effects — a send raced ahead of the identity must never start a new run.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([], null, { task: { ...fixture.page([]).task, ...running } });
+    const metadata = shallowRef<AgentTaskTabMetadata | undefined>(undefined);
+    const tab = fixture.tab(() => metadata.value);
+    const { sendHandler, injectHandler } = fixture.wire(tab);
+    const opened = tab.open();
+
+    fixture.controller.send('first words');
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1));
+    expect(fixture.steers()).toEqual([]);
+    expect(fixture.controller.queue.value).toHaveLength(0);
+
+    metadata.value = fixture.metadata;
+    await opened;
+    fixture.controller.send('second words');
+    await vi.waitFor(() => expect(fixture.steers()).toEqual([['job-1', 0, 'second words']]));
+    expect(sendHandler).not.toHaveBeenCalled();
+    expect(injectHandler).not.toHaveBeenCalled();
+  });
+
+  it('hands sends back to the normal chat path once the tab resolves as an ordinary chat', async() => {
+    // risk: business logic — failing closed must not strand a chat that is not a sub-agent task.
+    const fixture = new Fixture();
+    const metadata = shallowRef<AgentTaskTabMetadata | null | undefined>(undefined);
+    const tab = fixture.tab(() => metadata.value);
+    const { sendHandler } = fixture.wire(tab);
+    metadata.value = null;
+    await tab.context.ready;
+
+    fixture.controller.send('hello');
+    expect(sendHandler).toHaveBeenCalledTimes(1);
+    expect(fixture.steers()).toEqual([]);
+  });
+
+  it('steers a restored queue on Send now and on drain, and a retry, never through the normal send or inject handler', async() => {
+    // risk: irreversible side effects — queued, restored or retried text must reach the running task, not a new run.
+    const queued = new ChatController();
+    queued.runState.value = { phase: 'thinking', since: Date.now() } as never;
+    queued.send('queued one');
+    queued.send('queued two');
+    const saved = queued.serialize();
+    expect(saved.queue).toHaveLength(2);
+
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([], null, { task: { ...fixture.page([]).task, ...running } });
+    fixture.controller.hydrate(saved);
+    const tab = fixture.tab();
+    const { sendHandler, injectHandler } = fixture.wire(tab);
+    await tab.open();
+
+    // "Send now" while the run is going.
+    fixture.controller.runState.value = { phase: 'thinking', since: Date.now() } as never;
+    fixture.controller.injectQueuedMessage(fixture.controller.queue.value[0].id);
+    await vi.waitFor(() => expect(fixture.steers()).toHaveLength(1));
+    // Drain once the tab is idle.
+    fixture.controller.runState.value = { phase: 'idle' } as never;
+    fixture.controller.drainQueueIfIdle();
+    await vi.waitFor(() => expect(fixture.steers()).toHaveLength(2));
+    // Retry (Transcript's resend: stop, then send the same words again).
+    fixture.controller.stop();
+    fixture.controller.send('queued two');
+    await vi.waitFor(() => expect(fixture.steers()).toHaveLength(3));
+
+    expect(fixture.steers()).toEqual([['job-1', 0, 'queued one'], ['job-1', 0, 'queued two'], ['job-1', 0, 'queued two']]);
+    expect(sendHandler).not.toHaveBeenCalled();
+    expect(injectHandler).not.toHaveBeenCalled();
+    expect(fixture.controller.queue.value).toHaveLength(0);
+  });
+
+  it('refuses a queued item with files instead of dropping them silently or sending it as a new run', async() => {
+    // risk: irreversible side effects — attachments cannot reach a running agent; say so once.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([], null, { task: { ...fixture.page([]).task, ...running } });
+    const tab = fixture.tab();
+    const { sendHandler } = fixture.wire(tab);
+    await tab.open();
+    fixture.controller.send('see file', [{ id: 'att-1', name: 'a.txt', size: 1, mime: 'text/plain' } as never]);
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1));
+    expect(fixture.steers()).toEqual([]);
+    expect(sendHandler).not.toHaveBeenCalled();
+  });
+});
+
+describe('sub-agent tab word matching is one-to-one', () => {
+  it('shows two identical steers from the log once each when one optimistic bubble is on screen', async() => {
+    // risk: data accuracy — repeating the same words must never hide a real log entry.
+    const fixture = new Fixture();
+    fixture.controller.appendMessage({ id: asMessageId('agent-steer-1-1'), kind: 'user', text: 'run the tests', createdAt: at(21) });
+    fixture.pages.newest = fixture.page([
+      entry('s1', 'steer', 10, { text: 'run the tests' }),
+      entry('a1', 'assistant', 11, { text: 'Running them.' }),
+      entry('s2', 'steer', 20, { text: 'run the tests' }),
+    ], null, { task: { ...fixture.page([]).task, ...running } });
+    await fixture.tab().open();
+
+    const steers = fixture.controller.messages.value.filter(message => message.kind === 'user');
+    expect(steers).toHaveLength(2);
+    expect(steers.every(message => (message as { text: string }).text === 'run the tests')).toBe(true);
+    expect(new Set(steers.map(message => String(message.id))).size).toBe(2);
+    // The bubble stands in for exactly one entry; the other entry is shown itself.
+    expect(fixture.ids().filter(id => id === 'agent-steer-1-1')).toHaveLength(1);
+    expect(fixture.ids().filter(id => id === 'agent-task:s1' || id === 'agent-task:s2')).toHaveLength(1);
+  });
+
+  it('never pairs words across a wide time gap or with more than one candidate', async() => {
+    // risk: data accuracy — an old live message with the same words is not this log entry.
+    const fixture = new Fixture();
+    fixture.controller.appendMessage({ id: asMessageId('live-old'), kind: 'sulla', text: 'Done.', createdAt: at(0) - 3_600_000 });
+    fixture.pages.newest = fixture.page([entry('d1', 'assistant', 5, { text: 'Done.' })]);
+    const tab = fixture.tab();
+    await tab.open();
+    expect(fixture.ids()).toEqual(expect.arrayContaining(['live-old', 'agent-task:d1']));
+
+
+    // Two live replies with the same words near one log entry: ambiguous, so nothing is merged away.
+    const twice = new Fixture();
+    twice.controller.appendMessage({ id: asMessageId('live-a'), kind: 'sulla', text: 'Same.', createdAt: at(6) });
+    twice.controller.appendMessage({ id: asMessageId('live-b'), kind: 'sulla', text: 'Same.', createdAt: at(7) });
+    twice.pages.newest = twice.page([entry('x1', 'assistant', 5, { text: 'Same.' })]);
+    await twice.tab().open();
+    expect(twice.ids()).toEqual(expect.arrayContaining(['live-a', 'live-b', 'agent-task:x1']));
+  });
+
+  it('pairs a live reply with its log entry once and lets an identical later reply through', async() => {
+    // risk: no duplicates — the same reply streamed live is not shown twice, but a second real reply is.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('r1', 'assistant', 5, { text: 'On it.' })], null, { task: { ...fixture.page([]).task, ...running } });
+    const tab = fixture.tab();
+    await tab.open();
+    expect(tab.absorbLive({ id: asMessageId('live-1'), kind: 'sulla', text: 'On it.', createdAt: at(6) })).toBe(true);
+    expect(tab.absorbLive({ id: asMessageId('live-2'), kind: 'sulla', text: 'On it.', createdAt: at(7) })).toBe(false);
+  });
+});
+
+describe('sub-agent tab follows the run to its end', () => {
+  it('hides the composer and shows how and when it finished when the run ends while the tab is open', async() => {
+    // risk: permissions — a finished agent cannot be messaged, even from a tab opened while it ran.
+    const fixture = new Fixture();
+    const live = { ...fixture.page([]).task, ...running };
+    fixture.pages.newest = fixture.page([entry('b', 'brief', 1, { text: 'Go' })], null, { task: live });
+    const tab = fixture.tab();
+    await tab.open();
+    expect(tab.context.readOnly.value).toBe(false);
+    expect(tab.context.finishNote.value).toBeNull();
+    expect(fixture.ticks).toHaveLength(1);
+
+    const finishedAt = new Date(at(40)).toISOString();
+    fixture.pages.newest = fixture.page([], null, { task: { ...live, status: 'completed', live: false, finishedAt } });
+    fixture.ticks[0]();
+    await vi.waitFor(() => expect(tab.context.readOnly.value).toBe(true));
+
+    const time = new Date(finishedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    expect(tab.context.finishNote.value).toBe(`This agent finished completed at ${ time }`);
+    // Polls read one entry's header only, and stop once the run is over.
+    expect((fixture.channels('agents:task-transcript').at(-1)!.args[0] as { limit?: number }).limit).toBe(1);
+    expect(fixture.ticks).toHaveLength(0);
+    expect(await tab.composer.steer('too late')).toMatchObject({ ok: false });
+    expect(fixture.steers()).toEqual([]);
+  });
+
+  it('opens a finished task read-only from the log header, whatever the tab metadata says', async() => {
+    // risk: permissions — a tab reopened after the run ended must not offer a composer.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('b', 'brief', 1, { text: 'Go' })], null, { task: { ...fixture.page([]).task, status: 'failed', live: false, finishedAt: null } });
+    const tab = fixture.tab();
+    await tab.open();
+    expect(tab.context.readOnly.value).toBe(true);
+    expect(tab.context.finishNote.value).toBe('This agent finished failed');
+    expect(fixture.ticks).toHaveLength(0);
   });
 });

@@ -32,7 +32,7 @@ export class AgentTaskTranscriptHydrator {
 
   constructor(
     private readonly target: AgentTaskTranscriptTarget,
-    private readonly identity: AgentTaskIdentity,
+    readonly identity: AgentTaskIdentity,
     private readonly source: AgentTaskTranscriptSource,
     private readonly mapper = new AgentTaskTranscriptMapper(identity),
     private readonly ledger = new AgentTaskMessageLedger(),
@@ -56,9 +56,9 @@ export class AgentTaskTranscriptHydrator {
       }
     }
     for (const message of pageMessages) {
-      // A copy restored from the tab's save, or the same call/words already streamed live,
-      // takes the log entry's place instead of appearing twice.
-      const shown = currentIds.has(String(message.id)) ? current.find(item => item.id === message.id) : this.ledger.match(message);
+      // A copy restored from the tab's save, the same tool call already streamed live, or the
+      // one live/optimistic message with the same words takes the log entry's place.
+      const shown = currentIds.has(String(message.id)) ? current.find(item => item.id === message.id) : this.ledger.claim(message);
       const chosen = shown ?? message;
       if (placed.has(String(chosen.id))) continue;
       placed.add(String(chosen.id));
@@ -91,9 +91,9 @@ export class AgentTaskTranscriptHydrator {
       this.rememberPage(page, cursor ?? undefined);
       const cut = rereadOwnPage ? page.entries.findIndex(entry => entry.id === oldest) : -1;
       const older = cut >= 0 ? { ...page, entries: page.entries.slice(0, cut) } : page;
-      const onScreen = new AgentTaskMessageLedger();
-      onScreen.reset(this.target.messages.value);
-      const fresh = this.pageMessages(older, false).filter(message => !onScreen.has(message));
+      // Index what is on screen now (pages may have been trimmed); word pairings stay one-to-one.
+      this.ledger.reset(this.target.messages.value);
+      const fresh = this.pageMessages(older, false).filter(message => !this.ledger.claim(message));
       for (const message of fresh) this.ledger.remember(message);
       if (!fresh.length && page.olderCursor === null) return null;
       return fresh;
@@ -108,7 +108,7 @@ export class AgentTaskTranscriptHydrator {
    */
   absorbLive(message: Message): boolean {
     if (this.target.messages.value.some(shown => shown.id === message.id)) return false;
-    const shown = this.ledger.match(message);
+    const shown = this.ledger.claim(message);
     if (!shown || shown.id === message.id) {
       this.ledger.remember(message);
       return false;

@@ -262,6 +262,7 @@
           :handoff-agent-id="initialAgentId || undefined"
           :agent-tab-contract-id="agentChat?.contractId"
           :agent-tab-thread-id="agentChat?.threadId"
+          :agent-chat="agentChat"
           @navigate-url="onNavigateUrl"
           @handoff-agent-consumed="updateTab(props.tabId, { initialAgentId: undefined })"
         />

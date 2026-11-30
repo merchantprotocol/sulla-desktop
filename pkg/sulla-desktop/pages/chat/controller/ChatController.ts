@@ -125,6 +125,9 @@ export interface ThreadPersister {
 /** Work blocks that show which agent and model produced them. */
 const STAMPED_KINDS: readonly Message['kind'][] = ['thinking', 'tool', 'patch', 'error'];
 
+/** Routes a sub-agent task tab's sends to that task (steer or refuse) instead of a new run. */
+export interface SteerOnlySend { owns(): boolean; steer(text: string, attachmentCount?: number): unknown }
+
 export class ChatController {
   // ─── Reactive state — THE SINGLE SOURCE OF TRUTH ───────────────
   readonly thread:     Ref<Thread>;
@@ -250,11 +253,11 @@ export class ChatController {
   remoteStop?: () => void;
 
   /** A sub-agent task's tab: sends steer that task (never a new run or the queue). Set by PersonaAdapter. */
-  private steerOnlySend?: { owns(): boolean; steer(text: string): unknown };
+  private steerOnlySend?: SteerOnlySend;
   /** Older history for a transcript that does not live in chat-messages (a sub-agent's log). */
   olderHistorySource?: { loadOlder(): Promise<Message[] | null> };
 
-  setSteerOnlySend(handler: { owns(): boolean; steer(text: string): unknown } | undefined): void {
+  setSteerOnlySend(handler: SteerOnlySend | undefined): void {
     this.steerOnlySend = handler;
   }
 
@@ -263,9 +266,9 @@ export class ChatController {
     if (this.remoteDraftSelected || this.thread.value.remote) return;
     if (this.steerOnlySend?.owns()) {
       const steering = text.trim();
-      if (!steering) return;
+      if (!steering && !attachments.length) return;
       this.staged.value = [];
-      void Promise.resolve(this.steerOnlySend.steer(steering)).catch(() => undefined);
+      void Promise.resolve(this.steerOnlySend.steer(steering, attachments.length)).catch(() => undefined);
       return;
     }
     if (isRunning(this.runState.value)) {
@@ -527,6 +530,14 @@ export class ChatController {
   private async dispatchQueuedMessage(id: QueuedId): Promise<void> {
     const queued = this.queue.value.find(message => message.id === id);
     if (!queued || queued.cancelledByStop) return;
+    // A sub-agent task's tab (or one not resolved yet): a queued, restored or raced item steers that
+    // task or is refused; it never reaches the normal send or inject handler.
+    if (this.steerOnlySend?.owns()) {
+      this.queue.value = this.queue.value.filter(message => message.id !== id);
+      this.persist();
+      void Promise.resolve(this.steerOnlySend.steer(queued.text, queued.attachments.length)).catch(() => undefined);
+      return;
+    }
     const running = isRunning(this.runState.value);
     const route: HumanSendRoute = running ? 'steer' : 'idle';
     const options: SendOptions = {

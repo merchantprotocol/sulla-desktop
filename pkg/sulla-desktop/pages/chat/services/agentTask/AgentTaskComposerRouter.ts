@@ -33,11 +33,15 @@ export class AgentTaskComposerRouter {
   ) {}
 
   /** True when this tab's sends belong to a sub-agent task (steer or refuse), never to a new run. */
-  get ownsSends(): boolean { return this.tab.active }
+  get ownsSends(): boolean { return this.tab.ownsSends }
 
-  async steer(text: string): Promise<AgentTaskSteerResult> {
+  async steer(text: string, attachmentCount = 0): Promise<AgentTaskSteerResult> {
     const message = text.trim();
     const identity = this.tab.identity.value;
+    // Fail closed: until the tab knows which task it shows, nothing leaves it.
+    if (this.tab.pending.value) return this.refuse('This tab is still loading the agent. Send again in a moment.');
+    if (!this.tab.active) return this.refuse('This message could not be sent from this tab.');
+    if (attachmentCount > 0) return this.refuse('Files cannot be sent to a running agent. Send the message as text.');
     if (!message) return { ok: false, error: 'Type a message for the agent.' };
     if (!identity || this.tab.readOnly.value || !this.tab.canSteer(identity)) {
       return this.refuse('This agent has finished; messages can no longer reach it.');

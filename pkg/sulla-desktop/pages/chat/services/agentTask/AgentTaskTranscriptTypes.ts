@@ -35,19 +35,21 @@ export interface AgentTaskTranscriptNotice {
   text: string;
 }
 
+export interface AgentTaskTranscriptTask {
+  jobId:           string | null;
+  taskIndex:       number | null;
+  threadId:        string | null;
+  agentId:         string | null;
+  label:           string | null;
+  status:          AgentTaskStatus;
+  live:            boolean;
+  finishedAt:      string | null;
+  parentJobId:     string | null;
+  parentTaskIndex: number | null;
+}
+
 export interface AgentTaskTranscriptPage {
-  task: {
-    jobId:           string | null;
-    taskIndex:       number | null;
-    threadId:        string | null;
-    agentId:         string | null;
-    label:           string | null;
-    status:          AgentTaskStatus;
-    live:            boolean;
-    finishedAt:      string | null;
-    parentJobId:     string | null;
-    parentTaskIndex: number | null;
-  };
+  task: AgentTaskTranscriptTask;
   /** Oldest to newest within the page. */
   entries:     AgentTaskTranscriptEntry[];
   /** Null when this page reaches the start of the conversation. */

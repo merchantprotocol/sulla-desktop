@@ -217,6 +217,8 @@ const props = defineProps<{
   /** Contract metadata used to acknowledge and hydrate an agent-owned tab. */
   agentTabContractId?: string;
   agentTabThreadId?:   string;
+  /** The tab's agentChat metadata; names the sub-agent task a tab shows, known before the first send. */
+  agentChat?:          { [field: string]: unknown };
   /** Whether this tab is the currently visible tab. Suppresses keyboard
    *  shortcut handlers on background (visibility:hidden) tabs. */
   isActive?: boolean;
@@ -453,6 +455,7 @@ const adapter = new PersonaAdapter(controller, {
   tabId:              props.tabId,
   agentTabContractId: props.agentTabContractId,
   agentTabThreadId:   props.agentTabThreadId,
+  agentChat:          () => props.agentChat ?? null,
   supportSessionId:    props.supportSessionId,
   supportToolNames:    props.supportToolNames,
   supportSendBlocked:  props.supportSendBlocked,

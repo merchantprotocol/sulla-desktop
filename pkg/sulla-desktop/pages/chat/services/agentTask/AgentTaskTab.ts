@@ -7,6 +7,7 @@ import type { Message, NoticeMessage } from '../../models/Message';
 import { asMessageId } from '../../types/chat';
 
 import { AgentTaskComposerRouter, type AgentTaskComposerTarget } from './AgentTaskComposerRouter';
+import { AgentTaskStatusTracker } from './AgentTaskStatusTracker';
 import { AgentTaskTabContext } from './AgentTaskTabContext';
 import { AgentTaskTranscriptHydrator, type AgentTaskTranscriptTarget } from './AgentTaskTranscriptHydrator';
 import { AgentTaskTranscriptSource, type AgentTaskInvoke } from './AgentTaskTranscriptSource';
@@ -27,11 +28,15 @@ export class AgentTaskTab {
     private readonly target: AgentTaskTabTarget,
     private readonly invoke: AgentTaskInvoke,
     private readonly source = new AgentTaskTranscriptSource(invoke),
+    private readonly status = new AgentTaskStatusTracker(source, task => { context.task.value = task }),
   ) {
     this.composer = new AgentTaskComposerRouter(context, target, invoke, message => this.hydrator?.remember(message));
   }
 
   get active(): boolean { return this.context.active }
+
+  /** True while no send from this tab may take the normal chat path (a sub-agent task, or not known yet). */
+  get ownsSends(): boolean { return this.context.ownsSends }
 
   /**
    * Acknowledges the opener (existing readiness handshake) and fills the tab from the log.
@@ -48,11 +53,18 @@ export class AgentTaskTab {
     const hydrator = new AgentTaskTranscriptHydrator(this.target, { ...identity, ...(!identity.threadId && threadId ? { threadId } : {}) }, this.source);
     this.hydrator = hydrator;
     try {
-      await hydrator.hydrate();
+      const page = await hydrator.hydrate();
+      // The log's task header decides read-only and the finish line, and is followed while live.
+      this.status.follow(hydrator.identity, page.task);
     } catch (error) {
       this.showProblem(error instanceof Error ? error.message : 'The agent conversation could not be read.');
     }
     return hydrator;
+  }
+
+  /** Stops following the run; the tab is closing. */
+  dispose(): void {
+    this.status.dispose();
   }
 
   /** True when a live event repeats something the log already put on screen. */
