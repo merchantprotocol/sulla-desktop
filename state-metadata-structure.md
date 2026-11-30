@@ -10,7 +10,7 @@ interface ThreadStateMetadata {
   // === Core Execution Control ===
   __emitAgentEvent?: (event: AgentRuntimeEvent) => void;  // WebSocket event emitter
   wsChannel?: string;                                // WebSocket connection identifier
-  sameNodeLoopCount?: number;                             // Prevent infinite loops on same node
+  consecutiveSameNode: number;                           // Consecutive self-transitions
   maxIterationsReached?: boolean;                         // Safety flag for max iterations
   
   // === Memory & Context ===
@@ -216,16 +216,10 @@ metadata: {
 
 ## Loop Control Logic
 
-### Same Node Loop Prevention
-```typescript
-// Graph tracks consecutive loops on same node
-metadata.sameNodeLoopCount = 3;  // After 3 loops on same node
+### Same-Node Transitions
 
-// After 15 loops, graph forces termination
-if (metadata.sameNodeLoopCount >= 15) {
-  break; // Force end
-}
-```
+`metadata.consecutiveSameNode` counts consecutive transitions back to the same
+node. Agent nodes use it to distinguish fresh turns from tool-call continuations.
 
 ### Revision Control
 ```typescript
