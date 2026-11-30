@@ -133,6 +133,32 @@ describe('first-run credentials at sign-out', () => {
     expect(mod.hasPendingCredential('custom')).toBe(false);
   });
 
+  it('clears only the exact account after custody confirmation and preserves a newer same-account sign-in', async() => {
+    // risk: credential leak — a delayed vault handoff must not erase newer pending credentials
+    await mod.queuePendingCredential({ integrationId: 'codex', accountId: 'acct-A', values: { access_token: 'old-marker' } });
+    await mod.queuePendingCredential({ integrationId: 'codex', accountId: 'acct-B', values: { access_token: 'other-marker' } });
+    const original = mod.getPendingCredential('codex', 'acct-A')!;
+
+    await mod.queuePendingCredential({ integrationId: 'codex', accountId: 'acct-A', values: { access_token: 'new-marker' } });
+    const newer = mod.getPendingCredential('codex', 'acct-A')!;
+    await mod.clearPendingCredentialAccount('codex', 'acct-A', original);
+
+    expect(mod.getPendingCredential('codex', 'acct-A')).toBe(newer);
+    expect(newer.values.access_token).toBe('new-marker');
+    expect(mod.getPendingCredential('codex', 'acct-B')?.values.access_token).toBe('other-marker');
+  });
+
+  it('wipes only the confirmed account after a successful vault handoff', async() => {
+    // risk: credential leak — transferred first-run bearer must not remain in Desktop memory
+    await mod.queuePendingCredential({ integrationId: 'codex', accountId: 'acct-A', values: { access_token: 'synthetic-marker' } });
+    const entry = mod.getPendingCredential('codex', 'acct-A')!;
+
+    await mod.clearPendingCredentialAccount('codex', 'acct-A', entry);
+
+    expect(mod.getPendingCredential('codex', 'acct-A')).toBeUndefined();
+    expect(Object.keys(entry.values)).toEqual([]);
+  });
+
   it('sign-out empties the encrypted staging table before anything is staged again', async() => {
     // risk: credential leak — rows from the signed-out account reload into memory on the next durable sync
     env.stagedRows.push({ integrationId: 'notion', accountId: 'acct-A', values: { api_key: 'old' } });

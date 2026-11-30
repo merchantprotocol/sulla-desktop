@@ -5,6 +5,7 @@
 
 import { usesContainerVaultAuthority, type ProviderCliBridgeLease } from '../../vault-broker';
 import { getPendingCredential } from '../../main/firstRun/pendingCredentials';
+import { FirstRunMemoryCustody } from '../services/oauth/custody/FirstRunMemoryCustody';
 import { ensureCodexAuthFile, extractChatgptAccountId } from '../util/codexAuthFile';
 import { createGuestCodexBrokerLease } from './codexGuestBrokerLease';
 import { createCodexPendingMemoryBridge } from './codexPendingMemoryBridge';
@@ -20,7 +21,9 @@ export type CodexExecutionAuthKind = 'guest-auth-file' | 'container-broker-lease
  * validated before the process starts, never discovered mid-run. Exactly one
  * of GuestAuthFile (legacy custody; ~/.codex/auth.json, nothing to export
  * here), ContainerBrokerLease (vault authority; opaque bridge) or
- * PendingMemoryBridge (first run; opaque bridge) applies to a given spawn.
+ * PendingMemoryBridge (first run in legacy non-vault mode only) applies to a
+ * given spawn. Vault-authority first-run credentials are promoted before a
+ * broker lease is created.
  */
 export interface CodexExecutionAuth {
   readonly kind: CodexExecutionAuthKind;
@@ -88,23 +91,42 @@ export async function resolveCodexExecutionAuth(input: {
     },
     logTiming: (message: string) => Logging.perf.log(message),
   };
+  const vaultAuthority = usesContainerVaultAuthority();
   const pending = getPendingCredential('codex');
-  if (pending?.values.access_token && !mapped) {
-    const idToken = typeof pending.values.id_token === 'string' ? pending.values.id_token : undefined;
-    const chatgptAccountId = extractChatgptAccountId(idToken);
-    if (!chatgptAccountId) {
-      throw new RoutingUnavailable('codex', { cause: new Error('First-run Codex sign-in has no ChatGPT account routing claim') });
-    }
-    try {
-      const lease = await createCodexPendingMemoryBridge({ accessToken: pending.values.access_token, chatgptAccountId }, { ...input, ...bridgeTiming });
-      return fromLease('pending-memory-bridge', lease);
-    } catch (err) {
-      if (err instanceof ProviderFailure) throw err;
-      throw legacyProviderFailure('codex', err);
+  if (pending && !mapped) {
+    if (vaultAuthority) {
+      // The vault-authority path must own the provider credential before any
+      // provider lease exists. A failed promotion is final for this attempt:
+      // do not fall back to the pending-memory bridge.
+      try {
+        await new FirstRunMemoryCustody().ensureCodexAccountInVault();
+      } catch (err) {
+        if (err instanceof ProviderFailure) throw err;
+        throw legacyProviderFailure('codex', err);
+      }
+    } else {
+      // Legacy mode still needs its first-run bridge until Story B/D moves all
+      // consumers to vault leases. It is never selected when vault authority
+      // is enabled.
+      if (typeof pending.values.access_token !== 'string' || !pending.values.access_token) {
+        throw new AuthExpired('codex', { cause: new Error('First-run Codex sign-in has no access token') });
+      }
+      const idToken = typeof pending.values.id_token === 'string' ? pending.values.id_token : undefined;
+      const chatgptAccountId = extractChatgptAccountId(idToken);
+      if (!chatgptAccountId) {
+        throw new RoutingUnavailable('codex', { cause: new Error('First-run Codex sign-in has no ChatGPT account routing claim') });
+      }
+      try {
+        const lease = await createCodexPendingMemoryBridge({ accessToken: pending.values.access_token, chatgptAccountId }, { ...input, ...bridgeTiming });
+        return fromLease('pending-memory-bridge', lease);
+      } catch (err) {
+        if (err instanceof ProviderFailure) throw err;
+        throw legacyProviderFailure('codex', err);
+      }
     }
   }
 
-  if (usesContainerVaultAuthority()) {
+  if (vaultAuthority) {
     try {
       const lease = await createGuestCodexBrokerLease({ ...input, ...bridgeTiming });
       return fromLease('container-broker-lease', lease);
