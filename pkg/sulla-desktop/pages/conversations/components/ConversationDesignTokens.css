@@ -25,3 +25,22 @@
   --r:12px;
   --bg-surface:#f8fafc; --bg-surface-alt:#f1f5f9; --border-subtle:#f1f5f9;
 }
+
+/*
+ * The app themes reach into this shell: noir-dark sets `--font-mono` on `.page-root nav button`,
+ * `.page-root h3` and (with !important) every textarea and its placeholder, plus a white textarea colour.
+ * The approved mockup uses --sans for all of these; only code/kbd (a2a instance and message ids) use
+ * --mono, and those components set it on the code/kbd element itself. `.app.conv-app` is the shell
+ * root, so this outranks the theme without touching the global theme file or Secretary Mode.
+ */
+.app.conv-app :is(button, input, select, textarea, label, h1, h2, h3, h4, h5, h6),
+.app.conv-app :is(input, textarea)::placeholder {
+  font-family: var(--sans) !important;
+}
+.app.conv-app textarea {
+  color: var(--text) !important;
+  caret-color: var(--accent);
+}
+.app.conv-app :is(input, textarea)::placeholder {
+  color: var(--dim) !important;
+}

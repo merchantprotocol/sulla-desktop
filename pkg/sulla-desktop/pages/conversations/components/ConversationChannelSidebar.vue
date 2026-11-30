@@ -37,7 +37,7 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
         <small class="server-kind">
           <svg v-if="server.visibility === 'organization'" class="i" viewBox="0 0 24 24"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M2 21h20" /></svg>
           <svg v-else class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 3 12 3z" /></svg>
-          {{ server.visibility === 'organization' ? 'Organization' : 'Public' }}<template v-if="server.memberCount !== undefined"> · {{ server.memberCount }} members</template>
+          {{ server.visibility === 'organization' ? 'Organization' : 'Public' }}<template v-if="server.memberCountLabel"> · {{ server.memberCountLabel }}</template>
         </small>
       </div>
       <button v-if="server.defaultNotificationLevel !== undefined" class="btn ghost" title="Server settings" aria-label="Server settings" :aria-expanded="serverSettingsOpen ?? false" @click="emit('toggle-server-settings')">
@@ -131,7 +131,8 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
 .nm2{min-width:0;flex:1}
 .shead b{display:flex;align-items:center;gap:6px;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .shead small{display:block;font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.server-kind{display:flex;align-items:center;gap:4px}
+.shead small.server-kind{display:flex;align-items:center;gap:4px}
+.server-kind .i{width:11px;height:11px}
 .shead .btn{padding:4px 6px}
 .i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .verified{display:inline-grid;place-items:center;width:14px;height:14px;border-radius:50%;background:var(--accent);color:var(--card-solid)}

@@ -18,6 +18,8 @@ export interface ConversationChannelSidebarServerViewModel {
   name: string;
   visibility: ConversationSidebarServerVisibility;
   memberCount?: number;
+  /** "1 member" / "12 members", from ConversationMemberCountLabel; absent when the count is unknown. */
+  memberCountLabel?: string;
   /** Render only when the connected data source actually asserts verification. */
   verified?: boolean;
   defaultNotificationLevel?: NotificationLevel;
