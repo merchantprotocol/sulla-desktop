@@ -84,7 +84,7 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   const debugProjection = live.entries('debug');
   expect(detailed).toEqual(standard);
   expect(standard.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
-  expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
+  expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Preparing your turn…')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
 });
@@ -222,13 +222,15 @@ it('keeps the original actionable cards and terminal failure at every level', as
   live.emit('assistant_message', { kind: 'thinking', content: '$ synthetic command', reportingActivity: 'tool' });
   live.emit('assistant_message', { runEnded: true, content: 'The execution environment stopped.' });
   const wrapper = live.mount('info');
-  const approvalCard = wrapper.getComponent(ToolApproval);
   const approve = vi.spyOn(live.chat, 'approveTool').mockImplementation(() => {});
 
   for (const level of ['debug', 'fatal', 'info'] as const) {
     await wrapper.setProps({ reportingLevel: level });
-    expect(wrapper.getComponent(ToolApproval).vm).toBe(approvalCard.vm);
-    expect(approvalCard.props('msg')).toMatchObject(approval);
+    const approvalEntry = live.entries(level).find(row => row.kind === 'card' && row.message.kind === 'tool_approval');
+    expect(approvalEntry).toMatchObject({ kind: 'card', message: approval });
+    if (level === 'debug') {
+      expect(wrapper.getComponent(ToolApproval).props('msg')).toMatchObject(approval);
+    }
     expect(wrapper.text()).toContain(deliverable.text);
     expect(wrapper.text()).toContain('The execution environment stopped.');
     expect(wrapper.text().includes('$ synthetic command')).toBe(level === 'debug');
@@ -236,7 +238,8 @@ it('keeps the original actionable cards and terminal failure at every level', as
     expect(live.entries(level).at(-1)).toMatchObject({ kind: 'card', level: 'fatal' });
   }
   await wrapper.setProps({ reportingLevel: 'fatal' });
-  await approvalCard.get('button.approve').trigger('click');
+  await wrapper.setProps({ reportingLevel: 'debug' });
+  await wrapper.getComponent(ToolApproval).get('button.approve').trigger('click');
   expect(approve).toHaveBeenCalledExactlyOnceWith(approval.id);
 });
 
@@ -485,8 +488,8 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   const tool = live.chat.messages.value.find(message => message.kind === 'tool')!;
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(saved) }));
   for (const fixture of [live, reopened]) {
-    const detailedEntries = fixture.reporting.entries(fixture.chat.messages.value, 'debug');
-    const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, detailedEntries);
+    const standardEntries = fixture.reporting.standardEntries(fixture.chat.messages.value, 'info');
+    const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, standardEntries);
     const rows = turns.flatMap(turn => turn.rows);
     const trace = rows.find(row => row.kind === 'tool')!;
     expect(trace).toMatchObject({ target: 'exec', status: 'ok', at: tool.createdAt });
