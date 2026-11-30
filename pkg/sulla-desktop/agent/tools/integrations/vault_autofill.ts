@@ -9,7 +9,7 @@ import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc'
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
 import { getVaultKeyService } from '../../services/VaultKeyService';
-import { WebsiteLoginMetadata } from '../../services/WebsiteLoginMetadata';
+import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
@@ -90,10 +90,10 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
-    const requestedOrigin = typeof input?.origin === 'string' && input.origin.trim()
-      ? this.websiteLoginMetadata.originFrom(input.origin)
+    const requestedSite = typeof input?.origin === 'string' && input.origin.trim()
+      ? input.origin.trim()
       : undefined;
-    if (typeof input?.origin === 'string' && input.origin.trim() && !requestedOrigin) return { target: null, reason: 'origin_mismatch' };
+    if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
     const accounts = await service.getAccounts('website', { strict: true });
     let missingUrl = false;
@@ -102,12 +102,13 @@ export class VaultAutofillWorker extends BaseTool {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
       const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true });
-      const origin = this.websiteLoginMetadata.originFrom(urlValue?.value);
+      const savedSite = urlValue?.value;
+      const origin = this.websiteLoginMetadata.originFrom(savedSite);
       if (!origin) {
         missingUrl = true;
         continue;
       }
-      if (requestedOrigin && origin !== requestedOrigin) {
+      if (requestedSite && !this.websiteLoginMetadata.matchesSite(savedSite, requestedSite)) {
         originMismatch = true;
         continue;
       }

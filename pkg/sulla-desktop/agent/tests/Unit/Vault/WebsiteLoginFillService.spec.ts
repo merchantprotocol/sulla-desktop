@@ -31,7 +31,7 @@ class InMemoryWebsiteLoginVaultHost {
     if (ownerId !== 'user-1' || integrationRef !== 'website/account-17') return { rows: [], rowCount: 0 };
     return { rows: [{
       id: 'item-1', owner_user_id: 'user-1', collection_id: null, ciphertext: {}, encrypted_item_key: {},
-      agent_policy: {}, revision: 1, created_by_agent: false,
+      agent_policy: {}, revision: 1,
     }], rowCount: 1 };
   });
   readonly itemRepository = { findOwnedIntegrationCredential: this.findCredential };
@@ -91,6 +91,7 @@ describe('WebsiteLoginFillService', () => {
       const action = await fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
         accountId: 'account-17',
         publicKey,
+        tabOrigin: 'https://login.example.test',
         displayNameCandidate: 'Personal mail',
       });
       const opened = await fixture.reader.read(action, pair.privateKey);
@@ -119,16 +120,27 @@ describe('WebsiteLoginFillService', () => {
     const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
 
     await expect(fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
-      accountId: undefined as unknown as string, publicKey,
+      accountId: undefined as unknown as string, publicKey, tabOrigin: 'https://login.example.test',
     })).rejects.toMatchObject({ code: 'invalid_operation' });
     await expect(fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
-      accountId: '', publicKey,
+      accountId: '', publicKey, tabOrigin: 'https://login.example.test',
     })).rejects.toMatchObject({ code: 'invalid_operation' });
     await expect(fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
-      accountId: 'unknown-account', publicKey,
+      accountId: 'unknown-account', publicKey, tabOrigin: 'https://login.example.test',
     })).rejects.toMatchObject({ code: 'policy_denied' });
 
     expect(fixture.host.openItemText).not.toHaveBeenCalled();
+  });
+
+  // risk: sign-in — the vault rechecks host and port after opening the encrypted item.
+  it('refuses a different canonical host before preparing the renderer action', async() => {
+    const fixture = new WebsiteLoginFillFixture();
+    const pair = await fixture.keyPair();
+    const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
+
+    await expect(fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
+      accountId: 'account-17', publicKey, tabOrigin: 'https://evil.example.test',
+    })).rejects.toMatchObject({ code: 'policy_denied' });
   });
 
   // risk: sign-in while the vault is locked
@@ -139,7 +151,7 @@ describe('WebsiteLoginFillService', () => {
     const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
 
     await expect(fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
-      accountId: 'account-17', publicKey,
+      accountId: 'account-17', publicKey, tabOrigin: 'https://login.example.test',
     })).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
     expect(fixture.host.findCredential).not.toHaveBeenCalled();
     expect(fixture.host.openItemText).not.toHaveBeenCalled();
@@ -154,6 +166,7 @@ describe('WebsiteLoginFillService', () => {
     const action = await fixture.service.prepare('sulla-desktop-approval', 'fixture-token', {
       accountId: 'account-17',
       publicKey,
+      tabOrigin: 'https://login.example.test',
       displayNameCandidate: `${ username } @ login.example.test`,
     });
 

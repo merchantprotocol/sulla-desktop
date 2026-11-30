@@ -6,20 +6,19 @@
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerWebsiteLoginFillAction } from '../contracts.js';
-import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
-import { WebsiteLoginItemProvenance } from './WebsiteLoginItemProvenance.js';
+import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 export interface WebsiteLoginFillPreparationInput {
   accountId: string;
   publicKey: unknown;
+  tabOrigin: string;
   displayNameCandidate?: string;
-  agentId?: string;
 }
 
 /** Opens a website login only long enough to encrypt it for the target renderer. */
@@ -27,8 +26,7 @@ export class WebsiteLoginFillService {
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
-    private readonly agentPolicyGate: AgentPolicyGate = new AgentPolicyGate(),
-    private readonly websiteLoginProvenance: WebsiteLoginItemProvenance = new WebsiteLoginItemProvenance(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {}
 
   async prepare(
@@ -72,21 +70,8 @@ export class WebsiteLoginFillService {
         if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
           throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
         }
-        if (this.websiteLoginProvenance.isAgentAuthored(item, accountId, row.created_by_agent)) {
-          throw new LocalVaultError('policy_denied', 403, 'Agent-created website logins cannot be autofill targets');
-        }
-
-        if (input.agentId !== undefined) {
-          const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
-          const policy = row.agent_policy ?? item.agentPolicy;
-          const decision = agentId
-            ? this.agentPolicyGate.allows(policy, {
-              agentId,
-              level: 'autofill',
-              host: this.websiteHostFrom(item.integration.properties?.website_url),
-            })
-            : { allowed: false };
-          if (!decision.allowed) throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+        if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
+          throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
         }
 
         username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
@@ -118,16 +103,6 @@ export class WebsiteLoginFillService {
     const name = typeof candidate === 'string' ? candidate.trim() : '';
     if (!name || name.toLowerCase() === accountId.toLowerCase()) return false;
     return !username.trim() || !name.toLowerCase().includes(username.trim().toLowerCase());
-  }
-
-  private websiteHostFrom(value: unknown): string | undefined {
-    if (typeof value !== 'string') return undefined;
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.hostname.toLowerCase() : undefined;
-    } catch {
-      return undefined;
-    }
   }
 
   private clearItemCredentials(item: VaultItemPlaintext | undefined): void {

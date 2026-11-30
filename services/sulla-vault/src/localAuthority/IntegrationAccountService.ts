@@ -15,7 +15,6 @@ import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
-import { WebsiteLoginItemProvenance } from './WebsiteLoginItemProvenance.js';
 
 /**
  * Integration accounts: safe metadata reads, the active-account choice, Desktop-imported and
@@ -23,10 +22,7 @@ import { WebsiteLoginItemProvenance } from './WebsiteLoginItemProvenance.js';
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class IntegrationAccountService {
-  constructor(
-    private readonly host: LocalAuthorityHost,
-    private readonly websiteLoginProvenance: WebsiteLoginItemProvenance = new WebsiteLoginItemProvenance(),
-  ) {}
+  constructor(private readonly host: LocalAuthorityHost) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
   async backupCredentials(itemId:string,kind:'s3'|'nas',target:string):Promise<Record<string,string>> {
@@ -61,7 +57,7 @@ export class IntegrationAccountService {
     }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
-    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string; created_by_agent?: boolean }>([keys.userId, integrationId, accountFilter ?? null]);
+    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string }>([keys.userId, integrationId, accountFilter ?? null]);
     this.host.requireGeneration(generation);
     const active = await this.host.localStore.findActiveAccount<{ active_account_id: string | null }>(keys.userId, integrationId);
     this.host.requireGeneration(generation);
@@ -79,12 +75,7 @@ export class IntegrationAccountService {
       this.host.requireGeneration(generation);
       const accountId = item.integration_ref.slice(integrationId.length + 1);
       const sourceProperties = plaintext.integration?.properties ?? {};
-      const agentAuthored = integrationId === 'website' &&
-        this.websiteLoginProvenance.isAgentAuthored(plaintext, accountId, item.created_by_agent);
-      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId, {
-        // The encrypted provenance and exact legacy shape survive sync, restore, and held-record approval.
-        agentAuthored: agentAuthored || (integrationId !== 'website' && item.created_by_agent !== false),
-      });
+      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)
         .some(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0);

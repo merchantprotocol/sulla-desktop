@@ -55,8 +55,8 @@ export class BrokerItemRoutes {
       response.json(await localAuthority.prepareWebsiteLoginFill(identity.serviceId, identity.token, {
         accountId: requiredString(request.body.accountId, 'accountId'),
         publicKey: requiredObject(request.body.publicKey, 'publicKey'),
+        tabOrigin: requiredString(request.body.tabOrigin, 'tabOrigin'),
         displayNameCandidate: typeof request.body.displayNameCandidate === 'string' ? request.body.displayNameCandidate : undefined,
-        agentId: typeof request.body.agentId === 'string' ? request.body.agentId : undefined,
       }));
     });
     app.put('/v1/broker/integrations/:integrationId/active-account', async(request, response) => {

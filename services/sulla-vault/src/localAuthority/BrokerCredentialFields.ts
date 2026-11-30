@@ -42,7 +42,6 @@ export class BrokerCredentialFields {
   static safeIntegrationMetadata(
     source: Record<string, unknown>,
     integrationId = '',
-    options: { agentAuthored?: boolean } = {},
   ): Record<string, string> {
     const secrets = Object.entries(source)
       .filter(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0)
@@ -51,7 +50,6 @@ export class BrokerCredentialFields {
     for (const [name, value] of Object.entries(source)) {
       if (!BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name)) continue;
       if ((name === 'website_url' || name === 'agents') && integrationId !== 'website') continue;
-      if (options.agentAuthored && (name === 'website_url' || name === 'agents')) continue;
       if (name === 'agents') {
         if (typeof value !== 'string') {
           // Preserve malformed-present as a value the Desktop policy parser rejects.

@@ -76,7 +76,7 @@ class FakeTabViewManager {
     this.pageWindow = {
       crypto: webcrypto,
       atob: globalThis.atob,
-      location: { origin: new URL(targetUrl).origin },
+      location: { origin: new URL(targetUrl).origin, href: targetUrl },
       sullaBridge: {
         detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
         setValue: (handle: string, value: string) => {
@@ -96,17 +96,17 @@ class FakeTabViewManager {
     this.scripts.push({ tabId, script });
     this.executionCount++;
     if (this.executeResult !== undefined && this.executionCount === 2) return this.executeResult;
-    const result = await runInNewContext(script, { window: this.pageWindow, TextDecoder });
+    const result = await runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
     return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
   }
 }
 
 class InMemoryWebsiteLoginFillBroker {
-  readonly requests: Array<{ accountId: string; displayNameCandidate?: string }> = [];
+  readonly requests: Array<{ accountId: string; tabOrigin: string; displayNameCandidate?: string }> = [];
   private readonly cipher = new WebsiteLoginFillEnvelopeCipher();
 
-  async prepareWebsiteLoginFill(accountId: string, publicKey: unknown, displayNameCandidate?: string) {
-    this.requests.push({ accountId, displayNameCandidate });
+  async prepareWebsiteLoginFill(accountId: string, publicKey: unknown, tabOrigin: string, displayNameCandidate?: string) {
+    this.requests.push({ accountId, tabOrigin, displayNameCandidate });
     if (accountId !== 'account-17') throw new Error('Website login unavailable');
     const encrypted = this.cipher.prepare(publicKey, username, password);
     const label = displayNameCandidate?.trim() ?? '';
@@ -226,12 +226,11 @@ describe('VaultAutofillWorker', () => {
     expect(tabs.scripts).toHaveLength(0);
   });
 
-  // risk: sign-in to the wrong site
+  // risk: sign-in to a different host or explicit non-default port
   it.each([
     'https://sub.login.example.test',
-    'http://login.example.test',
     'https://login.example.test:8443',
-  ])('does not fill a tab whose exact origin differs: %s', async(targetUrl) => {
+  ])('does not fill a tab whose canonical host or port differs: %s', async(targetUrl) => {
     const { worker, tabs } = createWorker({ targetUrl });
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
@@ -239,6 +238,15 @@ describe('VaultAutofillWorker', () => {
     expect(result.successBoolean).toBe(false);
     expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'origin_mismatch' });
     expect(tabs.scripts).toHaveLength(0);
+  });
+
+  // risk: sign-in across schemes — an explicitly accepted same-host HTTP tab can match a saved HTTPS login.
+  it('fills on HTTP when the saved URL is HTTPS on the same canonical hostname and port', async() => {
+    const { worker, tabs, broker } = createWorker({ targetUrl: 'http://login.example.test/sign-in' });
+    const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
+    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(tabs.filledFields).toEqual({ username, password });
+    expect(broker.requests).toEqual([{ accountId: 'account-17', tabOrigin: 'http://login.example.test', displayNameCandidate: 'Personal mail' }]);
   });
 
   // risk: sign-in with a credential selected for a different origin
@@ -281,7 +289,7 @@ describe('VaultAutofillWorker', () => {
       expect(result.filled).toBe(false);
     }
     expect(tabs.scripts).toHaveLength(2);
-    expect(broker.requests).toEqual([{ accountId: 'missing-account', displayNameCandidate: undefined }]);
+    expect(broker.requests).toEqual([{ accountId: 'missing-account', tabOrigin: 'https://login.example.test', displayNameCandidate: undefined }]);
   });
 
   // risk: duplicate sign-in and credential egress

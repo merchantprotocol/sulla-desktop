@@ -5,7 +5,7 @@
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
-import { WebsiteLoginMetadata } from '../../services/WebsiteLoginMetadata';
+import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
@@ -44,8 +44,9 @@ export class VaultListWorker extends BaseTool {
         }
 
         const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
-        const origin = this.websiteLoginMetadata.originFrom(storedValues['website_url']);
-        if (!origin) continue;
+        const websiteUrl = storedValues['website_url'];
+        const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
+        if (!origin || !this.websiteLoginMetadata.matchesSite(websiteUrl, origin)) continue;
 
         const llmAccess = this.credentialAccess.levelFor({
           storedLevel: agents === null ? 'none' : storedValues['llm_access'],
