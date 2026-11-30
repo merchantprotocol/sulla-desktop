@@ -119,7 +119,6 @@ export async function createCodexPendingMemoryBridge(
       }),
       logTiming:      input.logTiming ?? (message => Logging.perf.log(message)),
       advertisedHost: new URL(getMCPServerHost().getVmReachableUrl()).hostname,
-      authorize:      renewed,
       broker,
     });
     firstRunTrace('codex', 'pending-memory bridge ready', { providerId: 'codex', accountId: 'first-run', status: 'success' });

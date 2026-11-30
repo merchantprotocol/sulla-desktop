@@ -17,6 +17,7 @@ import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming
 const console = globalThis.console;
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+const CALL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SAFE_REQUEST_HEADERS = Object.freeze([
   'accept',
   'anthropic-beta',
@@ -119,12 +120,6 @@ export interface ProviderCliBridgeOptions extends ProviderCliBridgeIdentity {
   /** Non-secret Anthropic account metadata, used only for API-key requests. */
   workspaceId?: string;
   /**
-   * Called before binding and before every request. It must consult live
-   * lifecycle state. Returning a context renews short-lived caller claims.
-   */
-  authorize(identity: Readonly<ProviderCliBridgeIdentity>):
-    boolean | ToolExecutionContext | Promise<boolean | ToolExecutionContext>;
-  /**
    * Optional credential upkeep run once per request before the upstream call
    * (e.g. refreshing an expiring OAuth session inside the vault). It must not
    * return or expose credential material; failures should be handled inside.
@@ -164,7 +159,7 @@ export class ProviderCliBridgeTools {
   const ctx = input.context;
   const authMode = input.authMode ?? (input.provider === 'claude-code' ? 'api-key' : undefined);
   if (!ctx.sub || !ctx.agent_id || !ctx.pod_id || !ctx.device_id || !ctx.thread_id || !ctx.job_id) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge requires live subject, agent, device, thread, and job identity', 'identity_incomplete');
+    throw new ProviderBridgeIdentityError('Provider CLI bridge requires subject, agent, device, thread, and job identity claims', 'identity_incomplete');
   }
   const definition = PROVIDERS.find(candidate => candidate.cli === input.provider &&
     candidate.integration === ctx.credential_scope?.integration_id && candidate.authMode === authMode);
@@ -177,24 +172,9 @@ export class ProviderCliBridgeTools {
   return definition;
 }
 
-static sameIdentity(left: ToolExecutionContext, right: ToolExecutionContext): boolean {
-  return left.sub === right.sub && left.agent_id === right.agent_id && left.pod_id === right.pod_id &&
-    left.device_id === right.device_id && left.org_id === right.org_id && left.thread_id === right.thread_id &&
-    left.job_id === right.job_id;
-}
-
-static async liveContext(
-  options: ProviderCliBridgeOptions,
-  identity: Readonly<ProviderCliBridgeIdentity>,
-): Promise<ToolExecutionContext | undefined> {
-  const authorized = await options.authorize(identity);
-  if (!authorized) return undefined;
-  const context = authorized === true ? identity.context : authorized;
-  ProviderCliBridgeTools.assertIdentity({ ...identity, context });
-  if (!ProviderCliBridgeTools.sameIdentity(context, identity.context)) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge identity changed during renewal', 'identity_changed');
-  }
-  return context;
+static validCallId(value: string | string[] | undefined): string | undefined {
+  if (typeof value !== 'string' || !CALL_ID_PATTERN.test(value)) return undefined;
+  return value.toLowerCase();
 }
 
 static safeEqual(actual: string | undefined, expected: string): boolean {
@@ -313,13 +293,6 @@ export class ProviderCliBridgeFailurePolicy {
   return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(value) ? value : undefined;
 }
 
-/** Reason code for a refused authorization: the typed reason, else the error name. */
-  static denialReason(error: unknown): string {
-    const value = error as { reason?: unknown; name?: unknown } | undefined;
-    return ProviderCliBridgeFailurePolicy.safeToken(value?.reason) ??
-      `authorize_${ ProviderCliBridgeFailurePolicy.safeToken(value?.name) ?? 'Error' }`;
-  }
-
 /**
  * Classify a request failure. Vault egress outages (network change, DNS, VPN)
  * and a briefly unreachable vault are Sulla-side and transient: the CLI gets
@@ -361,4 +334,4 @@ export class ProviderCliBridgeFailurePolicy {
 
 
 export { ProviderCliBridgeService } from './ProviderCliBridgeService';
-export { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeAuthorizeUnavailableError, ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
+export { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';

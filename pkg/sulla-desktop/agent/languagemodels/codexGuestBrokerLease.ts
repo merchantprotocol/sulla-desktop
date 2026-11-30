@@ -75,6 +75,5 @@ export async function createGuestCodexBrokerLease(input: {
     }),
     logTiming:      input.logTiming ?? (message => Logging.perf.log(message)),
     advertisedHost: new URL(getMCPServerHost().getVmReachableUrl()).hostname,
-    authorize:      renewed,
   });
 }
