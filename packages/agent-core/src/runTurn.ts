@@ -28,10 +28,10 @@ import type { ResolvedCall } from './toolCalls.js';
 import type { ChatMessage, ContentBlock, NormalizedResponse, StreamEvent, ToolCall, ToolSpec, TurnStatus, Usage } from './types.js';
 
 /** Matches Desktop's `MAX_CONSECTUIVE_LOOP` in `agent/nodes/Graph.ts`. */
-export const DEFAULT_MAX_ITERATIONS = 40;
+export const DEFAULT_MAX_ITERATIONS = 4000;
 
 export interface TurnBudget {
-  /** Model calls per turn. Default 40. */
+  /** Model calls per turn. Default 4000. */
   maxIterations?:   number;
   /** Input + output tokens across the turn; the turn stops once exceeded. */
   maxTotalTokens?:  number;

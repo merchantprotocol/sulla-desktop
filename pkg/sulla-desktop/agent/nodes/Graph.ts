@@ -27,7 +27,7 @@ import type { WorkflowPlaybookState } from '../workflow/types';
 // ============================================================================
 
 const DEFAULT_WS_CHANNEL = 'heartbeat';
-const MAX_CONSECTUIVE_LOOP = 40;
+const MAX_CONSECTUIVE_LOOP = 4000;
 
 // ============================================================================
 // THREAD STATE INTERFACES
