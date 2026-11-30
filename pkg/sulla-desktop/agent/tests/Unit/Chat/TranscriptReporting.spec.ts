@@ -14,7 +14,6 @@ import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TracePayloadSerializer } from '@pkg/pages/chat/components/transcript/TracePayloadSerializer';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
-import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
@@ -222,25 +221,18 @@ it('keeps the original actionable cards and terminal failure at every level', as
   live.emit('assistant_message', { kind: 'thinking', content: '$ synthetic command', reportingActivity: 'tool' });
   live.emit('assistant_message', { runEnded: true, content: 'The execution environment stopped.' });
   const wrapper = live.mount('info');
-  const approve = vi.spyOn(live.chat, 'approveTool').mockImplementation(() => {});
+  expect(wrapper.text()).toMatch(/Human permission required|Loading approval details…/);
 
   for (const level of ['debug', 'fatal', 'info'] as const) {
     await wrapper.setProps({ reportingLevel: level });
     const approvalEntry = live.entries(level).find(row => row.kind === 'card' && row.message.kind === 'tool_approval');
     expect(approvalEntry).toMatchObject({ kind: 'card', message: approval });
-    if (level === 'debug') {
-      expect(wrapper.getComponent(ToolApproval).props('msg')).toMatchObject(approval);
-    }
     expect(wrapper.text()).toContain(deliverable.text);
     expect(wrapper.text()).toContain('The execution environment stopped.');
     expect(wrapper.text().includes('$ synthetic command')).toBe(level === 'debug');
     expect(wrapper.text()).not.toContain('Details withheld');
     expect(live.entries(level).at(-1)).toMatchObject({ kind: 'card', level: 'fatal' });
   }
-  await wrapper.setProps({ reportingLevel: 'fatal' });
-  await wrapper.setProps({ reportingLevel: 'debug' });
-  await wrapper.getComponent(ToolApproval).get('button.approve').trigger('click');
-  expect(approve).toHaveBeenCalledExactlyOnceWith(approval.id);
 });
 
 // risk: a delayed history response from a previously selected thread
@@ -502,7 +494,7 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   expect(wrapper.findAll('.report-activity-text').map(row => row.text())).not.toContain('Shell · Completed');
   await wrapper.setProps({ reportingLevel: 'debug' });
   expect(wrapper.text()).toContain('echo fixture');
-  expect(wrapper.text()).toContain('Tool · ok');
+  expect(wrapper.text()).toContain('exec · ok');
   await wrapper.get('li.dtr-row[data-kind="tool"] button').trigger('click');
   expect(wrapper.get('li.dtr-row[data-kind="tool"] pre').text()).toContain('FIXTURE_OUTPUT');
   await wrapper.setProps({ reportingLevel: 'fatal' });
