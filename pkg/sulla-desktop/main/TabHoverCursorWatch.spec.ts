@@ -51,6 +51,32 @@ describe('TabHoverCursorWatch', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([
+    { cursor: { x: 160, y: 60 }, hides: true },
+    { cursor: { x: 130, y: 74 }, hides: true },
+    { cursor: { x: 159, y: 60 }, hides: false },
+    { cursor: { x: 130, y: 73 }, hides: false },
+    { cursor: { x: 100, y: 50 }, hides: false },
+    { cursor: { x: 99, y: 60 }, hides: true },
+    { cursor: { x: 130, y: 49 }, hides: true },
+  ])('treats left/top edges as inside and right/bottom edges as outside at $cursor', ({ cursor, hides }) => {
+    vi.useFakeTimers();
+    const onLeave = vi.fn();
+    const watch = new TabHoverCursorWatch(
+      () => cursor,
+      {
+        setInterval: (callback, milliseconds) => setInterval(callback, milliseconds),
+        clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>),
+      },
+      onLeave,
+    );
+
+    watch.start(rect, () => true);
+    vi.advanceTimersByTime(100);
+    expect(onLeave).toHaveBeenCalledTimes(hides ? 1 : 0);
+    watch.stop();
+  });
+
   it('does not poll until started and clears its timer when stopped', () => {
     vi.useFakeTimers();
     const onLeave = vi.fn();

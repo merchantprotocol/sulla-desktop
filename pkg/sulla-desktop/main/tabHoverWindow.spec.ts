@@ -127,6 +127,25 @@ describe('TabHoverWindow', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([
+    { x: 200, y: 270 },
+    { x: 180, y: 300 },
+  ])('hides when the cursor reaches the first pixel past the right or bottom edge ($x, $y)', async(cursor) => {
+    const owner = opener();
+    const hover = new TabHoverWindow();
+
+    await hover.show(owner as never, request() as never);
+    const popup = popups[0];
+
+    electron.screen.getCursorScreenPoint.mockReturnValue({ x: 199, y: 299 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(true);
+
+    electron.screen.getCursorScreenPoint.mockReturnValue(cursor);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(popup.visible).toBe(false);
+  });
+
   it('hides when the owner loses focus even without a renderer hide event', async() => {
     const owner = opener();
     const hover = new TabHoverWindow();

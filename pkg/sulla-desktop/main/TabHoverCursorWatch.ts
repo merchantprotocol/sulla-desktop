@@ -52,9 +52,10 @@ export class TabHoverCursorWatch {
 
     const cursor = this.getCursor();
     const { x, y, width, height } = active.rect;
+    // The rect is a half-open pixel box [x, x + width) x [y, y + height): main rounds it outward, so x + width is the first pixel outside.
     const outside = !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y) ||
-      cursor.x < x || cursor.x > x + width ||
-      cursor.y < y || cursor.y > y + height;
+      cursor.x < x || cursor.x >= x + width ||
+      cursor.y < y || cursor.y >= y + height;
 
     if (outside) this.dismiss();
   }
