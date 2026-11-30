@@ -7,7 +7,7 @@ const CALL_PREFIX = '[VaultCallTiming] ';
 const VITALS_PREFIX = '[VaultVitals] ';
 const MAX_RECORDS = 10_000;
 const CALL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const END_REASONS = new Set(['ok', 'client_abort', 'upstream_error', 'timeout', 'refused', 'internal_error']);
+const END_REASONS = Object.freeze(['ok', 'client_abort', 'upstream_error', 'timeout', 'refused', 'internal_error']);
 const CALL_FIELDS = [
   'callId', 'acceptedMs', 'callerIdentityMs', 'credentialLookupMs', 'credentialLookupPoolWaitMs',
   'credentialLookupQueryMs', 'decryptMs', 'policyMs', 'dnsMs', 'connectTlsMs', 'upstreamHeadersMs',
@@ -36,7 +36,7 @@ export class VaultTelemetryCollector {
         !CALL_FIELDS.slice(1, -3).every(key => record[key] === null || Number.isFinite(record[key])) ||
         !Number.isFinite(record.totalMs) || !Number.isFinite(record.bytesIn) || record.bytesIn < 0 ||
         !Number.isFinite(record.bytesOut) || record.bytesOut < 0 || !Number.isInteger(record.status) ||
-        record.status < 100 || record.status > 599 || !END_REASONS.has(record.endReason)) {
+        record.status < 100 || record.status > 599 || !END_REASONS.includes(record.endReason)) {
         this.invalidRecords++;
         return;
       }
