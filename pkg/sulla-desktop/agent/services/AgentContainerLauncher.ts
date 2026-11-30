@@ -62,6 +62,7 @@ import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { ChannelTagExtractor } from '../controllers/ChannelTagExtractor';
 import type { StreamContext } from '../controllers/Extractor';
 import { resolveMemorySeedDir } from '../utils/sullaPaths';
+import { CodexConversationMessageLogger } from '../languagemodels/codexToolEvents';
 
 import { ensureOnDemandService, setOnDemandServiceDemand } from '@pkg/backend/onDemandServices';
 import { isSullaRuntimeActive } from '@pkg/backend/sullaRuntime/state';
@@ -2099,6 +2100,15 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       const timing = (run.state as any).__turnTiming ?? metadata.turnTiming;
       const providerName = String(run.provider ?? '').toLowerCase();
       const stepProvider = providerName.includes('codex') ? 'codex' : providerName.includes('claude') ? 'claude' : 'api';
+      const codexMessageLogger = stepProvider === 'codex' ? new CodexConversationMessageLogger(
+        typeof metadata.conversationId === 'string' ? metadata.conversationId : undefined,
+        {
+          logMessage: (conversationId, role, content, kind) => {
+            const { getConversationLogger } = require('./ConversationLogger') as typeof import('./ConversationLogger');
+            getConversationLogger().logMessage(conversationId, role, content, kind);
+          },
+        },
+      ) : undefined;
       const stepRunId = typeof timing?.runId === 'string' ? timing.runId : typeof metadata.runId === 'string' ? metadata.runId : crypto.randomUUID();
       // A container subprocess owns its provider stream and lifetime. Keep a
       // local recorder even if the parent turn has one: closing this process
@@ -2129,6 +2139,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           if (pendingSteers.delete(event.id)) RunActivity.touch(run.state.metadata);
           return;
         }
+        codexMessageLogger?.recordProviderEvent(event);
         replyStream.handleProviderEvent(event);
         if ((event.type === 'item.started' || event.type === 'item.completed') && event.item) {
           const item = event.item;
