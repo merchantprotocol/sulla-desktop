@@ -84,7 +84,7 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   const debugProjection = live.entries('debug');
   expect(detailed).toEqual(standard);
   expect(standard.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
-  expect(debugProjection.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(true);
+  expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
 });
@@ -231,7 +231,7 @@ it('keeps the original actionable cards and terminal failure at every level', as
     expect(approvalCard.props('msg')).toMatchObject(approval);
     expect(wrapper.text()).toContain(deliverable.text);
     expect(wrapper.text()).toContain('The execution environment stopped.');
-    expect(wrapper.text().includes('synthetic command')).toBe(level === 'debug');
+    expect(wrapper.text().includes('$ synthetic command')).toBe(level === 'debug');
     expect(wrapper.text()).not.toContain('Details withheld');
     expect(live.entries(level).at(-1)).toMatchObject({ kind: 'card', level: 'fatal' });
   }
@@ -489,7 +489,7 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
     const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, detailedEntries);
     const rows = turns.flatMap(turn => turn.rows);
     const trace = rows.find(row => row.kind === 'tool')!;
-    expect(trace).toMatchObject({ target: 'echo fixture', status: 'ok', at: tool.createdAt });
+    expect(trace).toMatchObject({ target: 'exec', status: 'ok', at: tool.createdAt });
     expect(JSON.parse(trace.payload!.serialize())).toMatchObject({ input: tool.input, output: 'FIXTURE_OUTPUT' });
     expect(rows).toContainEqual(expect.objectContaining({ at: 0, target: 'Preparing your turn…' }));
     expect(JSON.stringify(fixture.chat.messages.value)).toBe(originalRecords);
@@ -671,7 +671,7 @@ it('uses the recorded tool name and full payload through Detailed projection and
     const detailedEntries = fixture.reporting.entries(messages, 'debug');
     expect(fixture.reporting.standardEntries(messages, 'debug')).toEqual(standard);
     expect(detailedEntries.flatMap(row => row.kind === 'activity' ? [row.text] : [])).toEqual([
-      'Git · Completed', 'Browser · Completed', 'Calendar · Completed', 'Browser · Completed', 'Calendar · Completed',
+      'git_status · ok', 'get_page_text · ok', 'calendar_list · ok', 'browser_tab · ok', 'calendar_update · ok',
     ]);
     const raw = projection.project(messages, detailedEntries).flatMap(turn => turn.rows)
       .filter(row => row.kind === 'tool')

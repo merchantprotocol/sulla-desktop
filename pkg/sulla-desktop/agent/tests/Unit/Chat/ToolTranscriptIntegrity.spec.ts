@@ -119,7 +119,7 @@ it('adds every full tool payload to Detailed without a withheld placeholder in e
     'episodic_search · error', 'background_browse · error', 'github/search · ok',
   ]);
   expect(rows.map(row => row.target)).toEqual([
-    'FULL_KNOWN_INPUT', 'vendor/custom_action', 'legacy/untyped_action', 'episodic_search', 'background_browse', 'github/search',
+    'exec', 'vendor/custom_action', 'legacy/untyped_action', 'episodic_search', 'background_browse', 'github/search',
   ]);
   expect(rows.map(row => JSON.parse(row.payload!.serialize()))).toEqual([
     expect.objectContaining({ tool: 'exec', input: 'FULL_KNOWN_INPUT', output: 'FULL_KNOWN_OUTPUT', error: 'FULL_KNOWN_ERROR' }),
