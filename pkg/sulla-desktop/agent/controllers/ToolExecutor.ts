@@ -226,6 +226,7 @@ export class ToolExecutor {
           // Inject WebSocket capabilities into the tool
           if (tool instanceof BaseTool) {
             tool.setState(state);
+            tool.toolCallId = toolRunId;
             tool.sendChatMessage = (content: string, kind = 'progress', extras?: Record<string, unknown>) =>
               this.ctx.wsChatMessage(state, content, 'assistant', kind, extras);
             tool.emitProgress = async(data: any) => {
@@ -377,6 +378,7 @@ export class ToolExecutor {
 
       if (tool instanceof BaseTool) {
         tool.setState(state);
+        tool.toolCallId = toolRunId;
         tool.sendChatMessage = (content: string, kind = 'progress', extras?: Record<string, unknown>) =>
           this.ctx.wsChatMessage(state, content, 'assistant', kind, extras);
         tool.emitProgress = async(data: any) => {

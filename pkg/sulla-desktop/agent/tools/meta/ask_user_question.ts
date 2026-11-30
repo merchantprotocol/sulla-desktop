@@ -5,7 +5,7 @@
 
 /**
  * ask_user_question — save one or more persistent decision questions. The
- * chat transcript renders an interactive card in For You. Plain questions
+ * question shows as an answerable card in this chat and in Decide. Plain questions
  * from delegated agents route to their parent first; the tool returns a
  * receipt immediately and the answer arrives later through the durable inbox.
  *
@@ -25,7 +25,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions in For You and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
+  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -39,6 +39,7 @@ export class AskUserQuestionWorker extends BaseTool {
           multiSelect: { type: 'boolean', description: 'Set true to let the user pick multiple options. Default false (single choice).' },
           task:        { type: 'boolean', description: 'Set true when you need the user to DO something you cannot (run a command on their Mac, set a secret, sign in, approve something outside Sulla). Renders a task card with a Done button; options default to Done.' },
           command:     { type: 'string', description: 'For a task: the exact shell command for the user to run, shown with a Copy button. Never include secret values.' },
+          freeText:    { type: 'boolean', optional: true, description: 'Set true for an open-text question the user answers in their own words. Options become optional suggestions.' },
           options:     {
             type:        'array',
             description: '2–4 distinct options the user can choose from.',

@@ -33,6 +33,8 @@ import { asArtifactId, asMessageId, newAttachmentId, newMessageId, type Artifact
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import { A2aCardMarkup } from '../messages/a2aCardMarkup';
+import { CHAT_PANE_REFERENCE_CHANNEL } from '@pkg/shared/chatPaneReference';
+import { ChatPaneReferenceIntake } from './ChatPaneReferenceIntake';
 
 import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
@@ -158,6 +160,18 @@ export class PersonaAdapter {
     };
     ipcRenderer.on('chat-artifacts:changed', onArtifactChanged);
     this.stopWatchers.push(() => ipcRenderer.removeListener('chat-artifacts:changed', onArtifactChanged));
+    // "Showing in pane" chips: main sends them only to the tabs showing their chat; the intake re-checks the thread.
+    const paneReferences = new ChatPaneReferenceIntake({
+      backendThreadId:  () => this.ci.threadId.value,
+      has:              id => this.controller.thread.value.messages.some(message => message.id === id),
+      appendAndPersist: (message) => {
+        this.controller.appendMessage(message);
+        this.controller.persistThread();
+      },
+    });
+    const onPaneReference = (_event: unknown, payload: unknown) => { paneReferences.accept(payload) };
+    ipcRenderer.on(CHAT_PANE_REFERENCE_CHANNEL, onPaneReference);
+    this.stopWatchers.push(() => ipcRenderer.removeListener(CHAT_PANE_REFERENCE_CHANNEL, onPaneReference));
     // The list came back "not ready" while the database was starting; load it now.
     const onDatabaseAvailable = () => {
       this.loadPersistentArtifacts(this.ci.threadId.value ?? '').catch(err =>

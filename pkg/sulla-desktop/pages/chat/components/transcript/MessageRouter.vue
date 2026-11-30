@@ -18,6 +18,7 @@
 <template>
   <A2aMessage      v-if="msg.metadata?.remoteA2a || msg.metadata?.remoteA2aStop" :msg="msg" />
   <InlineFileMessage v-else-if="msg.kind === 'inline_file_reference'" :reference="{ fileId: msg.fileId, collectionId: msg.collectionId, toolCallId: msg.toolCallId, threadId: msg.threadId }" />
+  <PaneReferenceChip v-else-if="msg.kind === 'pane_reference'" :msg="msg" />
   <TurnUser        v-else-if="msg.kind === 'user'"          :msg="msg" @edit="onEdit" />
   <TurnSulla       v-else-if="msg.kind === 'sulla'"    :msg="msg"
     @regenerate="controller.regenerate(msg.id)"
@@ -91,6 +92,7 @@ import DecisionReference from './DecisionReference.vue';
 import DecisionRequestContext from '../tool/DecisionRequestContext.vue';
 import InlineReplyBody from './InlineReplyBody.vue';
 import InlineFileMessage from '../files/InlineFileMessage.vue';
+import PaneReferenceChip from './PaneReferenceChip.vue';
 import A2aMessage      from '../channel/A2aMessage.vue';
 import ErrorCard       from './ErrorCard.vue';
 import NoticeCard      from './NoticeCard.vue';

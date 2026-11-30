@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 const question: any = { kind: 'question', status: 'pending', attention: 'active', expiresAt: 1, payload: { answerRoute: 'inbox' } };
-describe('For You attention lifetime', () => {
+describe('Human request attention lifetime', () => {
   it('keeps inbox questions active after their nominal deadline, but not expired finite questions', () => {
     // risk: data accuracy — durable inbox questions never expire, while finite requests must not retain live answers after expiry.
     expect(DecisionAttention.active(question, 1000)).toBe(true); expect(DecisionAttention.label(question, 1000)).toBe('Needs your answer');

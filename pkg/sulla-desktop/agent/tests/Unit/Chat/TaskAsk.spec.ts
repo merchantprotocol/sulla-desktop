@@ -10,7 +10,6 @@ import { computed, ref } from 'vue';
 
 import { buildToolingSection } from '@pkg/agent/prompts/sections/tooling';
 import { normalizeQuestions } from '@pkg/agent/tools/meta/askUserQuestionShared';
-import WaitingOnYou from '@pkg/pages/chat/components/sidedock/WaitingOnYou.vue';
 import ToolTask from '@pkg/pages/chat/components/tool/ToolTask.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { TaskAsks } from '@pkg/pages/chat/messages/taskAsk';
@@ -21,7 +20,6 @@ vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClien
 const COMMAND = 'cd ~/Code/app && T=$(openssl rand -hex 32) && gh secret set STAGING_DEPLOY_HOOK_TOKEN -b "$T"';
 const task = { question: 'Run this in Terminal; it stores one token in GitHub and the staging worker.', header: 'Set the staging deploy token', task: true, command: COMMAND, options: [{ label: 'Done' }] };
 const taskMsg = (extra: Record<string, unknown> = {}) => ({ id: 't1', kind: 'tool_question', createdAt: Date.now() - 5 * 60_000, questionId: 'q1', status: 'pending', questions: [task], ...extra }) as any;
-const questionMsg = { id: 'q2', kind: 'tool_question', createdAt: Date.now() - 60_000, questionId: 'q2', status: 'pending', questions: [{ question: 'Merge #1361 after #4352?', header: 'Merge order', options: [{ label: 'Yes' }, { label: 'No' }] }] } as any;
 let controller: any;
 const provide = () => ({ [ChatControllerKey as symbol]: controller });
 beforeEach(() => {
@@ -69,17 +67,5 @@ describe('Sulla asks the user to do something', () => {
     TaskAsks.done(controller, taskMsg({ status: 'timed_out' }));
     expect(controller.answerQuestion).not.toHaveBeenCalled();
     expect(controller.send).toHaveBeenCalledWith('Done: Set the staging deploy token');
-  });
-
-  it('the side column lists tasks and questions first, with Done and Copy for a task', async() => {
-    const list = mount(WaitingOnYou, { props: { items: [taskMsg(), questionMsg], now: Date.now() }, global: { provide: provide() } });
-    const rows = list.findAll('.wy-i');
-    expect(list.find('.wy-n').text()).toBe('2');
-    expect(rows[0].text()).toContain('Task');
-    expect(rows[0].text()).toContain('Set the staging deploy token');
-    expect(rows[0].findAll('button').map(b => b.text())).toEqual(['Done', 'Copy command', 'Jump to']);
-    expect(rows[1].findAll('button').map(b => b.text())).toEqual(['Answer', 'Jump to']);
-    await rows[0].find('.wy-pri').trigger('click');
-    expect(controller.answerQuestion).toHaveBeenCalledWith('t1', [{ question: task.question, selected: ['Done'] }]);
   });
 });

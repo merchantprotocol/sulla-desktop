@@ -1440,6 +1440,8 @@ export interface IpcRendererEvents {
   'files-ui:native-runtime-changed': (status: import('@pkg/utils/sullaFilesNativeSource').SullaFilesNativeRuntimeStatus) => void;
   'capture-studio:recording-state': (status: { recording: boolean }) => void;
   'chat-artifacts:changed': (change: import('@pkg/shared/chatArtifacts').ChatArtifactChangedEvent) => void;
+  'chat-pane:show': (event: import('@pkg/shared/chatPane').ChatPaneShowEvent) => void;
+  'chat-pane:reference': (record: import('@pkg/shared/chatPaneReference').ChatPaneReferenceRecord) => void;
   'decisions:changed': (record: import('@pkg/shared/decisions').DecisionRecord) => void;
   /** The host shell reloaded; refresh persisted attention before reusing a cached tab badge. */
   'decisions:refresh': () => void;

@@ -5,7 +5,7 @@
 
 import type { ArtifactId } from '../types/chat';
 
-/** Kind dictates which pane renders it inside ArtifactSidebar. */
+/** Kind dictates which renderer ArtifactBody uses in the chat's artifact pane. */
 export type ArtifactKind = 'workflow' | 'html' | 'code' | 'markdown';
 
 export type ArtifactStatus = 'working' | 'done' | 'error' | 'viewing' | 'editing';
