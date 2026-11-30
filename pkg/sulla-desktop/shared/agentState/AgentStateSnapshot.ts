@@ -11,6 +11,8 @@
 import type { AgentModelStatusValue } from './AgentModelStatus';
 import type { ResultTracking } from '../agentResults/AgentResultCard';
 
+export type AgentTaskTabStatus = 'queued' | 'running' | 'parked' | 'blocked' | 'completed' | 'error' | 'failed' | 'stopped' | 'lost';
+
 export type AgentStopAttribution = { agentId: string; threadId: string } | { system: string } | 'human';
 
 export type AgentRowState =
@@ -50,6 +52,8 @@ export interface AgentStateRow extends ResultTracking {
  label: string;
  visibility: 'hidden' | 'tab';
  state: AgentRowState;
+ /** Durable task status, distinct from the renderer's derived state. */
+ taskStatus?: AgentTaskTabStatus;
  /** Human-readable reason for failed / lost / blocked / quiet / stopped, and 'scheduled wake-up' for a timer-parked task. */
  stateReason: string | null;
  /** For a task parked on a timer: why it is waiting, in the agent's words ("CI full-tests running on 391bf1f"). */

@@ -11,9 +11,8 @@
 //
 // State is polled; scoped job message and stop actions are explicit IPC calls.
 //
-// Clicking an agent opens its stored conversations: agents:conversations lists
-// the conversation_history rows for that agent's channel, and
-// agents:conversation reads one conversation's JSONL message log.
+// Studio's live agent feed reads its conversation JSONL log through
+// agents:conversation; sub-agent opens use the task-tab view IPC below.
 
 import { app, ipcMain } from 'electron';
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
@@ -35,7 +34,9 @@ import { GuestAgentContainerRuntimeSupervisor } from '@pkg/agent/services/AgentC
 import { AgentStatePublisher } from './AgentStatePublisher';
 import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManagerLifecycle';
 
-import { readConversationLog, readConversationPreview, type AgentConversationEntry, type AgentConversationLogIdentity } from './agentConversationLog';
+import { readConversationLog, type AgentConversationEntry, type AgentConversationLogIdentity } from './agentConversationLog';
+import { AgentTaskTabOpenService } from '@pkg/agent/services/AgentTaskTabOpenService';
+import { AgentTaskTabThreadResolver } from '@pkg/agent/services/AgentTaskTabThreadResolver';
 
 import { tierEntries } from '@pkg/agent/languagemodels/agentModelTiers';
 import { DEFAULT_AGENT_RUN_LOCATION } from '@pkg/agent/database/models/AgentDefinitionModel';
@@ -156,16 +157,6 @@ export interface AgentDefinitionResponse {
   type:               string | null;
 }
 
-export interface AgentConversationSummary {
-  id:           string;
-  title:        string;
-  status:       string;
-  messageCount: number;
-  createdAt:    string;
-  lastActiveAt: string;
-  preview:      string;
-}
-
 export interface AgentConversationDetail {
   id:           string;
   channel:      string | null;
@@ -202,27 +193,6 @@ export interface ThreadAgentCard {
     parentAgentId: string;
     depth:         number;
   };
-}
-
-const MAX_CONVERSATION_PAGE = 200;
-
-// First-prompt previews never change once written, and the list is re-read on
-// every poll — cache them so each refresh doesn't reopen every log file.
-const previewCache = new Map<string, string>();
-const MAX_PREVIEW_CACHE = 2000;
-
-async function previewFor(id: string, logFile: string | undefined, logsDir: string): Promise<string> {
-  const cached = previewCache.get(id);
-
-  if (cached) return cached;
-  const preview = await readConversationPreview(logFile, logsDir);
-
-  if (preview) {
-    if (previewCache.size >= MAX_PREVIEW_CACHE) previewCache.clear();
-    previewCache.set(id, preview);
-  }
-
-  return preview;
 }
 
 // ── IPC handler ──────────────────────────────────────────────────────────────
@@ -328,6 +298,20 @@ export function initAgentsIpc(): void {
   app.once('before-quit', () => parentStallNotices.stop());
   new AgentShutdownController(runtimeRehydration, agentLivenessReconciler).register(app);
   agentStatePublisher.register();
+  const taskTabOpenService = new AgentTaskTabOpenService({
+    getJob: jobId => agentJobProvider.jobs.job(jobId),
+    openHiddenTaskTab: async(job, taskIndex, focus) => {
+      const { openHiddenTaskTab } = await import('@pkg/agent/services/AgentTabOpener');
+      return openHiddenTaskTab(job, taskIndex, focus);
+    },
+  });
+  const taskTabThreadResolver = new AgentTaskTabThreadResolver({
+    findJobForThread: threadId => agentJobProvider.jobs.findByTaskThread(threadId),
+    getConversation: async threadId => {
+      const { ConversationHistoryModel } = await import('@pkg/agent/database/models/ConversationHistoryModel');
+      return ConversationHistoryModel.getById(threadId);
+    },
+  });
   ipcMain.handle('agent-definitions:list', (_event, options?: AgentDefinitionsListOptions) => listAgentDefinitions(options));
 
   ipcMain.handle('agent-definitions:create', async(_event, rawInput: unknown) => {
@@ -526,27 +510,6 @@ export function initAgentsIpc(): void {
     return { count: await agentKillService.liveDescendantCount(threadId) };
   });
 
-  ipcMain.handle('agents:conversations', async(_event, channel: string, limit = 50, offset = 0): Promise<AgentConversationSummary[]> => {
-    if (!channel || typeof channel !== 'string') return [];
-    const pageSize = Math.min(Math.max(1, Number(limit) || 50), MAX_CONVERSATION_PAGE);
-    const start = Math.max(0, Number(offset) || 0);
-
-    const { ConversationHistoryModel } = await import('@pkg/agent/database/models/ConversationHistoryModel');
-    const { resolveSullaLogsDir } = await import('@pkg/agent/utils/sullaPaths');
-    const logsDir = resolveSullaLogsDir();
-    const rows = await ConversationHistoryModel.getByChannel(channel, pageSize, start);
-
-    return Promise.all(rows.map(async row => ({
-      id:           row.id,
-      title:        row.title || row.id,
-      status:       row.status,
-      messageCount: Number(row.message_count) || 0,
-      createdAt:    toIso(row.created_at),
-      lastActiveAt: toIso(row.last_active_at),
-      preview:      row.summary || await previewFor(row.id, row.log_file, logsDir),
-    })));
-  });
-
   ipcMain.handle('agents:conversation', async(_event, id: string): Promise<AgentConversationDetail | null> => {
     if (!id || typeof id !== 'string') return null;
 
@@ -578,18 +541,25 @@ export function initAgentsIpc(): void {
     return fetchThreadAgentCards(parentThreadId);
   });
 
-  // "Open in tab": show a running hidden child's thread as a chat tab.
-  ipcMain.handle('agents:open-job-in-tab', async(_event, jobId: string, parentThreadId: string, taskIndex: number): Promise<boolean> => {
-    if (!jobId || !parentThreadId || typeof jobId !== 'string' || typeof parentThreadId !== 'string' || !Number.isInteger(taskIndex)) return false;
-    const job = await agentJobProvider.states.jobForWrite(jobId);
-    if (!job?.tasks[taskIndex] || !agentJobProvider.states.isLive(job, job.tasks[taskIndex])) return false;
-    const [{ promoteJobTaskToTab }, { markTaskPromoted }] = await Promise.all([
-      import('@pkg/agent/services/AgentTabOpener'),
-      import('@pkg/agent/tools/agents/jobRegistry'),
-    ]);
-    const opened = await promoteJobTaskToTab({ jobId, taskIndex, parentThreadId });
-    if (opened) await markTaskPromoted(jobId, taskIndex);
-    return opened;
+  // Renderer-initiated view opens are human-authorized and never promote or mutate the job.
+  ipcMain.handle('agents:open-job-in-tab', (_event, jobId: string, _parentThreadId: string, taskIndex: number): Promise<boolean> => {
+    if (!jobId || typeof jobId !== 'string' || !Number.isInteger(taskIndex) || taskIndex < 0) return Promise.resolve(false);
+    return taskTabOpenService.open(jobId, taskIndex);
+  });
+
+  ipcMain.handle('agents:task-for-thread', async(_event, threadId: string) => {
+    return taskTabThreadResolver.resolve(threadId);
+  });
+
+  ipcMain.handle('agents:open-thread-in-tab', async(_event, threadId: string, agentId: string, title = ''): Promise<boolean> => {
+    if (!threadId || typeof threadId !== 'string') return false;
+    const { ConversationHistoryModel } = await import('@pkg/agent/database/models/ConversationHistoryModel');
+    const conversation = await ConversationHistoryModel.getById(threadId);
+    const resolvedAgentId = conversation?.agent_id || conversation?.channel_id;
+    if (!conversation || conversation.type !== 'graph' || !resolvedAgentId || resolvedAgentId !== agentId
+      || (conversation.thread_id || conversation.id) !== threadId) return false;
+    const { openArchivedAgentThreadTab } = await import('@pkg/agent/services/AgentTabOpener');
+    return openArchivedAgentThreadTab(threadId, resolvedAgentId, conversation.title || title || resolvedAgentId);
   });
 
   ipcMain.handle('agents:dismiss-thread-job', async(_event, jobId: string, parentThreadId: string, taskIndex: number): Promise<boolean> => {

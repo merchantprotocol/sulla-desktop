@@ -95,7 +95,7 @@ export class AgentStateProjector {
         canLaunchAgents: launchableAgentIds.has(task.agentId), label: task.label || task.agentId,
         taskId:             task.taskId,
         modelStatus:        AgentModelStatusRegistry.get(task.threadId) ?? savedWorkerModelStatus(task.workerModelRoute) ?? (task.model ? { model: task.model, provider: task.provider, effort: task.effort ?? null, source: 'requested' } : undefined),
-        visibility: task.visibility === 'tab' || job.visibility === 'tab' ? 'tab' : 'hidden', state,
+        visibility: task.visibility === 'tab' || job.visibility === 'tab' ? 'tab' : 'hidden', state, taskStatus: task.status,
         stateReason: this.reason(state, job, task, checkin),
         ...resultTracking(task),
         // Why a parked task is waiting and when it checks again, so the window can say "waiting on GitHub checks · 12:12".

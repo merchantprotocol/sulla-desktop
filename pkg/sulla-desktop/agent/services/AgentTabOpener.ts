@@ -26,6 +26,8 @@ import { resolveLaunchModelPrecedence, type ModelDecision } from '../languagemod
 import { modelRouter } from '../languagemodels/modelRouter';
 
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
+import { AgentTaskTabMetadataProjector } from './AgentTaskTabMetadataProjector';
+import { ArchivedAgentThreadTabOpener } from './ArchivedAgentThreadTabOpener';
 
 import type { WorkerModelRoute } from '../languagemodels/workerModelBindings';
 
@@ -143,7 +145,8 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
   if (input.providerCliSnapshot) meta.providerCliSnapshot = input.providerCliSnapshot;
   await saveThreadState(state);
 
-  const rendererReady = waitForRenderer(input.jobId, input.childThreadId);
+  const contractId = `${ input.jobId }#0`;
+  const rendererReady = waitForRenderer(contractId, input.childThreadId);
   const opened = sendAgentCommand({
     command:         'open-agent-chat-tab',
     threadId:        input.childThreadId,
@@ -153,12 +156,18 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
     parentThreadId:  input.parentThreadId,
     parentAgentId:   input.parentAgentId,
     parentAgentName: input.parentAgentName,
-    contractId:      input.jobId,
+    contractId,
     depth:           input.depth,
     focus:           input.focus,
+    jobId:           input.jobId,
+    taskIndex:       0,
+    status:          'running',
+    finishedAt:      null,
+    readOnly:        false,
+    finishNote:      null,
   });
   if (!opened) {
-    cancelAgentTabReadiness(input.jobId);
+    cancelAgentTabReadiness(contractId);
     throw new Error('Sulla Desktop renderer is not available, so the agent tab could not be opened.');
   }
 
@@ -207,6 +216,8 @@ export async function promoteJobTaskToTab(input: {
 export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boolean): boolean {
   const task = job.tasks[taskIndex];
   if (!task?.threadId) return false;
+  const state = new AgentTaskTabMetadataProjector().fromJob(job, taskIndex);
+  if (!state) return false;
   return sendAgentCommand({
     command:         'open-agent-chat-tab',
     threadId:        task.threadId,
@@ -216,10 +227,16 @@ export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boole
     parentThreadId:  job.parentThreadId ?? '',
     parentAgentId:   job.parentAgentId || job.parentChannel || '',
     parentAgentName: job.parentAgentId || job.parentChannel || 'parent agent',
-    contractId:      job.visibility === 'tab' ? job.jobId : `${ job.jobId }#${ taskIndex }`,
+    contractId:      `${ job.jobId }#${ taskIndex }`,
     depth:           Number(task.depth) || 1,
     focus,
+    ...state,
   });
+}
+
+/** Adapter keeps Electron's tab command dispatch behind a small testable service. */
+export function openArchivedAgentThreadTab(threadId: string, agentId: string, title: string): boolean {
+  return new ArchivedAgentThreadTabOpener({ send: sendAgentCommand }).open(threadId, agentId, title);
 }
 
 /** Deliver a parent message to a tab child: steers a live run, else starts a turn. */

@@ -798,12 +798,14 @@ export interface IpcMainInvokeEvents {
   'agents-list':                   () => { id: string; name: string; description: string; type: string; templateId: string; path: string }[];
   'agents:list':                   () => import('@pkg/main/agentsIpc').AgentsListResponse;
   'agents:result-tracking':          (ownerThread: string) => import('@pkg/shared/agentResults/AgentResultCard').ResultActivityRecord[];
+  'agents:open-job-in-tab':       (jobId: string, parentThreadId: string, taskIndex: number) => boolean;
   'agents:trace-history':         (parentThreadId: string, jobId: string, taskIndex: number) => import('@pkg/agent/app/Services/AgentTraceHistory').AgentTraceHistoryData | null;
   'agents:state-snapshot':         () => import('@pkg/shared/agentState/AgentStateSnapshot').AgentStateSnapshot;
   'agents:message-job':            (jobId: string, taskIndex: number, message: string) => import('@pkg/shared/agentState/AgentStateSnapshot').AgentActionResult;
   'agents:stop-job':               (jobId: string) => import('@pkg/shared/agentState/AgentStateSnapshot').AgentActionResult;
-  'agents:conversations':          (channel: string, limit?: number, offset?: number) => import('@pkg/main/agentsIpc').AgentConversationSummary[];
   'agents:conversation':           (id: string) => import('@pkg/main/agentsIpc').AgentConversationDetail | null;
+  'agents:task-for-thread':        (threadId: string) => { jobId?: string; taskIndex?: number; parentThreadId?: string | null; threadId?: string; agentId?: string; title?: string } | null;
+  'agents:open-thread-in-tab':     (threadId: string, agentId: string, title?: string) => boolean;
   'agent-definitions:list':        (options?: import('@pkg/main/agentsIpc').AgentDefinitionsListOptions) => import('@pkg/main/agentsIpc').AgentDefinitionResponse[];
   'agent-definitions:create':      (input: import('@pkg/shared/agentEditor').AgentEditorCreateRequest) => import('@pkg/shared/agentEditor').AgentEditorCreateResponse;
   'agent-definitions:update':      (id: string, patch: import('@pkg/shared/agentEditor').AgentEditorPatch) => import('@pkg/agent/database/models/AgentDefinitionModel').AgentDefinition | null;
