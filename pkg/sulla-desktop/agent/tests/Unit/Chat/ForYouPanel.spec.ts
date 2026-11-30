@@ -186,16 +186,21 @@ describe('For You decision behavior', () => {
     expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
   });
 
-  it('makes Waiting on you a jump-only path, not a second decision resolver', async() => {
-    const message = { id: 'task-card', kind: 'tool_question', questionId: 'task', status: 'pending', createdAt: 10, questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] };
-    f.records = [question('task', { questions: message.questions })];
-    const view = await fixture([message]);
+  it('keeps durable decisions out of Waiting on you and makes transcript-only entries jump-only', async() => {
+    const durableMessage = { id: 'task-card', kind: 'tool_question', questionId: 'task', status: 'pending', createdAt: 10, questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] };
+    const transcriptOnly = { id: 'orphan-card', kind: 'tool_question', questionId: 'transcript-only', status: 'pending', createdAt: 20, questions: [{ question: 'A transcript-only question', options: [{ label: 'Yes' }] }] };
+    f.records = [question('task', { questions: durableMessage.questions })];
+    const view = await fixture([durableMessage, transcriptOnly]);
     const jumped = vi.fn();
     window.addEventListener('chat:jump-to-message', jumped);
 
     try {
-      await view.wrapper.findComponent(WaitingOnYou).find('button').trigger('click');
-      expect(jumped).toHaveBeenCalledWith(expect.objectContaining({ detail: { messageId: 'task-card' } }));
+      const waiting = view.wrapper.findComponent(WaitingOnYou);
+      expect(waiting.text()).toContain('A transcript-only question');
+      expect(waiting.text()).not.toContain('Finish signing in');
+      expect(waiting.findAll('button')).toHaveLength(1);
+      await waiting.find('button').trigger('click');
+      expect(jumped).toHaveBeenCalledWith(expect.objectContaining({ detail: { messageId: 'orphan-card' } }));
       expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
     } finally {
       window.removeEventListener('chat:jump-to-message', jumped);

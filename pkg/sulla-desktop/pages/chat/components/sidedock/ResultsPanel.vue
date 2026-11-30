@@ -87,12 +87,11 @@ const { activity, records, error: linksError, refresh: refreshLinks } = useResul
 const actions = AgentResultActions.useAgentResultActions();
 const entries = computed(() => allResults(groupResults(controller.messages.value, activity)));
 const rows = computed(() => ThreadGoalProgress.scope(context.backendThreadId.value, client?.snapshot.value.rows ?? [], entries.value));
-const groups = computed(() => ThreadGoalProgress.build(context.backendThreadId.value, rows.value, entries.value, records.value).filter(group => group.steps.some(step => step.report)).sort((a, b) => reportTime(b) - reportTime(a)));
+const groups = computed(() => ThreadGoalProgress.reportedResults(context.backendThreadId.value, client?.snapshot.value.rows ?? [], entries.value, records.value));
 const hasWork = computed(() => controller.isRunning.value || rows.value.some(row => ThreadGoalProgress.active(row)));
 const readError = computed(() => !!linksError.value || !!client?.error?.value);
 const earlierOpen = ref(false); const refreshing = ref(false);
 watch(context.backendThreadId, () => { earlierOpen.value = false });
-function reportTime(group: ThreadWorkstream): number { return Math.max(...group.steps.map(step => step.report ? ResultOutcome.time(step.report) : 0)) }
 async function refresh(): Promise<void> { refreshing.value = true; try { refreshLinks(); await client?.resync() } finally { refreshing.value = false } }
 function jump(messageId: string) { window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId } })) }
 

@@ -7,6 +7,7 @@
 import { computed, ref, watch, type ComputedRef, type Ref, type WatchStopHandle } from 'vue';
 
 export type ChatDrawerTab = 'sulla' | 'results' | 'for-you' | 'files' | 'artifacts';
+export type ChatDrawerMode = 'docked' | 'overlay';
 
 export const CHAT_DRAWER_DEFAULT_WIDTH = 420;
 export const CHAT_DRAWER_MIN_WIDTH = 180;
@@ -17,6 +18,7 @@ export const CHAT_DRAWER_MIN_CHAT_WIDTH = 520;
 export class ChatDrawerState {
   readonly open = ref(false);
   readonly tab = ref<ChatDrawerTab>('sulla');
+  readonly mode = ref<ChatDrawerMode>('docked');
   readonly width = ref(CHAT_DRAWER_DEFAULT_WIDTH);
   readonly preferredWidth = ref(CHAT_DRAWER_DEFAULT_WIDTH);
   readonly visible: ComputedRef<boolean>;
@@ -60,18 +62,23 @@ export class ChatDrawerState {
   }
 
   resize(width: number, availableWidth: number): boolean {
+    if (!Number.isFinite(availableWidth) || availableWidth <= 0) return false;
     if (!Number.isFinite(width)) return this.fitAvailableWidth(availableWidth);
     this.preferredWidth.value = Math.min(CHAT_DRAWER_MAX_WIDTH, Math.max(CHAT_DRAWER_MIN_WIDTH, width));
     return this.fitAvailableWidth(availableWidth);
   }
 
   fitAvailableWidth(availableWidth: number): boolean {
-    if (!Number.isFinite(availableWidth)) return false;
+    // A hidden tab/chat reports width 0. Preserve the last useful layout until
+    // ResizeObserver reports its real size after the tab becomes visible.
+    if (!Number.isFinite(availableWidth) || availableWidth <= 0) return false;
     const maximum = Math.min(CHAT_DRAWER_MAX_WIDTH, availableWidth - CHAT_DRAWER_MIN_CHAT_WIDTH);
     if (maximum < CHAT_DRAWER_MIN_WIDTH) {
-      this.close();
-      return false;
+      this.mode.value = 'overlay';
+      this.width.value = Math.min(availableWidth, this.preferredWidth.value);
+      return true;
     }
+    this.mode.value = 'docked';
     this.width.value = Math.min(maximum, Math.max(CHAT_DRAWER_MIN_WIDTH, this.preferredWidth.value));
     return true;
   }

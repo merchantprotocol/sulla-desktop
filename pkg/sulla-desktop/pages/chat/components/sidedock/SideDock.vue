@@ -8,7 +8,7 @@
   <aside
     ref="rootEl"
     class="sdk"
-    :class="{ 'sdk-resizing': dragging }"
+    :class="{ 'sdk-resizing': dragging, 'sdk-overlay': mode === 'overlay' }"
     :style="{ '--chat-drawer-width': `${width}px` }"
     aria-label="Chat drawer"
   >
@@ -90,6 +90,7 @@ import {
   CHAT_DRAWER_DEFAULT_WIDTH,
   CHAT_DRAWER_MAX_WIDTH,
   CHAT_DRAWER_MIN_WIDTH,
+  type ChatDrawerMode,
   type ChatDrawerTab,
 } from '../../services/ChatDrawerState';
 import { useChatController } from '../../controller/useChatController';
@@ -100,6 +101,7 @@ import { AgentTreeBuilder } from '@pkg/services/agentState/AgentTreeBuilder';
 
 const props = defineProps<{
   selectedTab: ChatDrawerTab;
+  mode: ChatDrawerMode;
   width: number;
   artifacts: readonly Artifact[];
 }>();
@@ -185,6 +187,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect());
   display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   border-left: 1px solid var(--border-default); background: var(--bg-surface); color: var(--text-primary); font-family: var(--font-body);
 }
+.sdk-overlay { top: 48px; box-shadow: -12px 0 28px color-mix(in srgb, #000 24%, transparent); }
 .sdk-resize { position: absolute; top: 0; bottom: 0; left: -4px; z-index: 2; width: 8px; cursor: col-resize; touch-action: none; }
 .sdk-resize::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; background: transparent; transition: background-color .15s cubic-bezier(.22, 1, .36, 1); }
 .sdk-resize:hover::after, .sdk-resize:focus-visible::after, .sdk-resizing .sdk-resize::after { background: var(--accent); }

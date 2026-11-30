@@ -79,10 +79,14 @@ const active = computed(() => actionability.filterHumanActionable(store.decision
 // Expired questions the main process still accepts stay answerable and dismissible, but never inflate the Active count.
 const late = computed(() => actionability.filterLateAnswerable(store.decisions.value));
 const waitingItems = computed(() => {
-  const openIds = new Set([...active.value, ...late.value].map(record => record.id));
+  if (store.loading.value) return [];
+  // Durable decisions are presented only by the Active/Late cards below. This
+  // jump-only list is reserved for transcript requests with no durable record.
+  const durableIds = new Set(store.decisions.value.map(record => record.id));
   return controller.messages.value.filter((message): message is ToolQuestionMessage | ToolApprovalMessage => {
     const id = message.kind === 'tool_question' ? message.questionId : message.kind === 'tool_approval' ? message.approvalId : undefined;
-    return !!id && openIds.has(id);
+    if (!id || durableIds.has(id)) return false;
+    return message.kind === 'tool_question' ? message.status === 'pending' : message.decision === 'pending';
   });
 });
 const requestGroups = computed(() => [

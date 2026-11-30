@@ -33,8 +33,8 @@ describe('ChatDrawerState opt-in gate', () => {
     drawer.dispose();
   });
 
-  it('keeps the preferred width across temporary constraints and closes when the chat cannot stay usable', () => {
-    // risk: resizing must never cover the chat, and temporary window widths must not erase a chosen size.
+  it('switches between docked and overlay without closing or losing preferred width', () => {
+    // risk: narrow and hidden chat tabs must not silently close the drawer or overwrite its chosen size.
     const enabled = ref(true);
     const drawer = new ChatDrawerState(enabled);
     drawer.openAt('sulla');
@@ -47,10 +47,21 @@ describe('ChatDrawerState opt-in gate', () => {
     expect(drawer.width.value).toBe(380);
     expect(drawer.preferredWidth.value).toBe(640);
 
-    expect(drawer.fitAvailableWidth(650)).toBe(false);
-    expect(drawer.open.value).toBe(false);
-    expect(drawer.fitAvailableWidth(1400)).toBe(true);
+    expect(drawer.fitAvailableWidth(650)).toBe(true);
+    expect(drawer.mode.value).toBe('overlay');
     expect(drawer.width.value).toBe(640);
+    expect(drawer.open.value).toBe(true);
+
+    expect(drawer.fitAvailableWidth(0)).toBe(false);
+    expect(drawer.resize(220, 0)).toBe(false);
+    expect(drawer.mode.value).toBe('overlay');
+    expect(drawer.width.value).toBe(640);
+    expect(drawer.preferredWidth.value).toBe(640);
+
+    expect(drawer.fitAvailableWidth(1400)).toBe(true);
+    expect(drawer.mode.value).toBe('docked');
+    expect(drawer.width.value).toBe(640);
+    expect(drawer.open.value).toBe(true);
     drawer.dispose();
   });
 });

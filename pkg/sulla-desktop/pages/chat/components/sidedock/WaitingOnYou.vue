@@ -6,7 +6,6 @@
 -->
 <template>
   <section
-    v-if="items.length"
     class="wy"
     aria-label="Waiting on you"
   >

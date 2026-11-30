@@ -21,7 +21,7 @@
 <template>
   <div
     class="chat-root"
-    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value }"
+    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked' }"
   >
     <Canvas />
 
@@ -109,6 +109,7 @@
       <SideDock
         v-if="drawerState.visible.value"
         :selected-tab="drawerState.tab.value"
+        :mode="drawerState.mode.value"
         :width="drawerState.width.value"
         :artifacts="controller.artifacts.value.list"
         @update:tab="selectDrawerTab"
@@ -572,10 +573,11 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
 const activeThreadId = computed(() => controller.thread.value.id);
 function availableDrawerWidth(): number {
-  return Math.max(0, (shellRef.value?.clientWidth ?? window.innerWidth) - (historyOpen.value ? 260 : 0));
+  const shellWidth = shellRef.value?.clientWidth ?? 0;
+  return shellWidth > 0 ? Math.max(0, shellWidth - (historyOpen.value ? 260 : 0)) : 0;
 }
 function fitDrawerWidth(): void {
-  if (!drawerState.fitAvailableWidth(availableDrawerWidth())) closeDrawer();
+  drawerState.fitAvailableWidth(availableDrawerWidth());
 }
 watch(() => [drawerState.visible.value, historyOpen.value] as const, ([visible]) => {
   drawerWidthObserver?.disconnect();
@@ -961,7 +963,7 @@ function selectDrawerTab(tab: ChatDrawerTab): void {
 }
 
 function resizeDrawer(width: number): void {
-  if (!drawerState.resize(width, availableDrawerWidth())) closeDrawer();
+  drawerState.resize(width, availableDrawerWidth());
 }
 
 function openArtifactInPane(artifact: Artifact): void {
