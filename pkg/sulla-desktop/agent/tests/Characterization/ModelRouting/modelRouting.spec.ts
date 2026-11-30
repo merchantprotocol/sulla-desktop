@@ -118,8 +118,9 @@ describe('vault discovery outages', () => {
   it('tries configured unknown-status providers through their normal authenticated execution path', async () => {
     const subject = new ModelRouter(() => ({
       getAvailableProviders: async () => [{ id: 'openai', connected: false, connectionStatus: 'unknown' }, { id: 'anthropic', connected: false }],
-      getModelsForProvider: async () => [],
+      getModelsForProvider: async (id: string) => [{ id: id === 'openai' ? 'top' : 'next' }],
     }));
+    // risk: availability, because a status-lookup outage must not hide a configured provider; a plain disconnect still does.
     expect(await subject.resolve('agents')).toEqual([{ provider: 'openai', model: 'top' }]);
     expect((await subject.providerInfo()).find(provider => provider.id === 'openai')).toMatchObject({ connected: false, status: 'error' });
   });
