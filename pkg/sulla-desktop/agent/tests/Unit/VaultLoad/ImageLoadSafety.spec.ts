@@ -7,7 +7,7 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ImageLoadCommandParser, VaultImageManifest } from '../../../../../../services/sulla-vault/scripts/load/ImageLoadCommand.js';
 import { ImageBackedTestVaultInstance } from '../../../../../../services/sulla-vault/scripts/load/ImageBackedTestVaultInstance.js';
@@ -93,6 +93,64 @@ describe('vault exact-image T1 preflight', () => {
       '--concurrency', '300', '--hold-seconds', '60', '--body-kb', '350', '--cancel', '100'];
     expect(parser.parse(args).loadOptions).toMatchObject({ concurrency: 300, holdSeconds: 60, bodyKb: 350, cancelCount: 100 });
     expect(() => parser.parse(args.map(value => value === '60' ? '30' : value))).toThrow(/requires 300 concurrent/);
+  });
+
+  it('risk: load bounds; accepts only the explicitly requested sequential ramp profiles', () => {
+    const parser = new ImageLoadCommandParser();
+    const profile = (concurrency: number, cancelCount: number) => [
+      '--metadata', '/tmp/image.json', '--expected-commit', COMMIT, '--job-id', JOB_ID,
+      '--ramp-level', '--concurrency', String(concurrency), '--hold-seconds', '60',
+      '--body-kb', '350', '--cancel', String(cancelCount),
+    ];
+    expect(parser.parse(profile(25, 0)).loadOptions).toMatchObject({ concurrency: 25, holdSeconds: 60, bodyKb: 350, cancelCount: 0 });
+    expect(parser.parse(profile(100, 0)).loadOptions).toMatchObject({ concurrency: 100, holdSeconds: 60, bodyKb: 350, cancelCount: 0 });
+    expect(parser.parse(profile(300, 100)).loadOptions).toMatchObject({ concurrency: 300, holdSeconds: 60, bodyKb: 350, cancelCount: 100 });
+    expect(() => parser.parse(profile(50, 0))).toThrow(/ramp/);
+    expect(() => parser.parse(profile(25, 25))).toThrow(/ramp/);
+    expect(() => parser.parse(profile(300, 0))).toThrow(/ramp/);
+    expect(() => parser.parse([...profile(25, 0), '--ramp-level'])).toThrow(/only be specified once/);
+    const shortHold = profile(25, 0);
+    shortHold[shortHold.indexOf('--hold-seconds') + 1] = '59';
+    expect(() => parser.parse(shortHold)).toThrow(/ramp/);
+    const smallerBody = profile(25, 0);
+    smallerBody[smallerBody.indexOf('--body-kb') + 1] = '349';
+    expect(() => parser.parse(smallerBody)).toThrow(/ramp/);
+    expect(() => parser.parse([...profile(25, 0), '--duration', '1'])).toThrow(/ramp/);
+    expect(() => parser.parse(['--metadata', '/tmp/image.json', '--expected-commit', COMMIT, '--job-id', JOB_ID,
+      '--concurrency', '25', '--hold-seconds', '60', '--body-kb', '350', '--cancel', '0'])).toThrow(/requires 300 concurrent/);
+  });
+
+  it('risk: network namespace isolation; probes procfs with readlink and rejects a mismatched namespace before PostgreSQL starts', async() => {
+    let probeArguments: { options: string[]; image: string; command: string[] } | undefined;
+    const runtime = {
+      name: 'sulla',
+      ensureImage: vi.fn(),
+      options: (args: string[]) => args.join(' '),
+      runOnce: vi.fn((options: string[], image: string, command: string[]) => {
+        probeArguments = { options, image, command };
+        if (options.includes('cat')) throw new Error('cat: read error: Invalid argument');
+        return 'net:[0]';
+      }),
+      tool: vi.fn(() => ''),
+    } as unknown as ConstructorParameters<typeof ImageBackedTestVaultInstance>[1]['runtime'];
+    const database = { name: `${ JOB_ID }-postgres`, url: 'postgresql://smoke:synthetic@127.0.0.1:55432/vault_smoke', start: vi.fn() };
+    const options = {
+      upstreamOrigin: 'https://api.openai.com:43127',
+      identities: { broker: 'b'.repeat(32), control: 'c'.repeat(32), approval: 'a'.repeat(32), files: 'f'.repeat(32), bootstrap: 't'.repeat(32) },
+    } as ConstructorParameters<typeof ImageBackedTestVaultInstance>[0];
+    const vault = Object.create(ImageBackedTestVaultInstance.prototype) as ImageBackedTestVaultInstance;
+    Object.defineProperties(vault, {
+      image: { value: { imageRef: IMAGE_REF, runtime, database } },
+      options: { value: options },
+      assertScratchAndCertificateFiles: { value: async() => undefined },
+      assertNoContainerCollision: { value: async() => undefined },
+      assertPortsAvailable: { value: async() => undefined },
+      testProcessIdentity: { value: () => ({ uid: 1000, gid: 1000 }) },
+    });
+
+    await expect(vault.start()).rejects.toThrow(/network namespace/);
+    expect(probeArguments).toEqual({ options: ['--entrypoint', 'readlink'], image: IMAGE_REF, command: ['/proc/self/ns/net'] });
+    expect(database.start).not.toHaveBeenCalled();
   });
 
   it('requires a matching baked SHA, supported Node flags, exact threadpool and enforced cgroup', () => {

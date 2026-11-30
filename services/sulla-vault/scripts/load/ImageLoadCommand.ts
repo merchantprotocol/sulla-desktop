@@ -50,10 +50,16 @@ export class ImageLoadCommandParser {
     let metadataPath: string | undefined;
     let expectedCommitSha: string | undefined;
     let jobId: string | undefined;
+    let rampLevel = false;
     const loadArgs: string[] = [];
     for (let index = 0; index < argv.length; index++) {
       const flag = argv[index];
       const value = argv[index + 1];
+      if (flag === '--ramp-level') {
+        if (rampLevel) throw new Error('T1 ramp level may only be specified once');
+        rampLevel = true;
+        continue;
+      }
       if (flag === '--metadata' || flag === '--expected-commit' || flag === '--job-id') {
         if (!value || value.startsWith('--')) throw new Error(`T1 requires a value for ${ flag }`);
         if (flag === '--metadata') metadataPath = value;
@@ -66,7 +72,13 @@ export class ImageLoadCommandParser {
     if (!expectedCommitSha || !FULL_SHA.test(expectedCommitSha)) throw new Error('T1 requires the full expected merged commit SHA');
     if (!jobId || !JOB_ID.test(jobId)) throw new Error('T1 requires the active agent-job ID for isolated resource names');
     const loadOptions = new LoadOptionsParser().parse(loadArgs);
-    if (loadOptions.concurrency !== 300 || loadOptions.holdSeconds < 60 || loadOptions.cancelCount !== 100 ||
+    if (rampLevel) {
+      const expectedCancelCount = new Map([[25, 0], [100, 0], [300, 100]]).get(loadOptions.concurrency);
+      if (expectedCancelCount === undefined || loadOptions.holdSeconds !== 60 || loadOptions.cancelCount !== expectedCancelCount ||
+        loadOptions.bodyKb !== 350 || loadOptions.durationSeconds !== 0) {
+        throw new Error('T1 ramp requires 25, 100, or 300 streams at a 60-second hold and 350 KB bodies; cancel only 100 at 300, with no extra soak');
+      }
+    } else if (loadOptions.concurrency !== 300 || loadOptions.holdSeconds < 60 || loadOptions.cancelCount !== 100 ||
       loadOptions.bodyKb !== 350 || loadOptions.durationSeconds !== 0) {
       throw new Error('T1 requires 300 concurrent streams, a 60-second hold, 100 cancellations, 350 KB bodies, and no extra soak');
     }
