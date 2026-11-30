@@ -23,6 +23,18 @@ export interface ProviderCliLeaseInput {
   operations: ProviderCliOperation[];
 }
 
+/** Workload claims signed by Desktop; Vault owner/generation are optional at mint and required later. */
+export interface ProviderCliWorkloadAssertionClaims extends ProviderCliLeaseInput {
+  subjectId?: string;
+  generation?: number;
+}
+
+/** Full Vault-derived owner and generation binding returned after mint for future lifecycle assertions. */
+export interface ProviderCliWorkloadContext extends ProviderCliLeaseInput {
+  subjectId: string;
+  generation: number;
+}
+
 /** No raw capability or decrypted credential is represented in a lease record. */
 export interface ProviderCliLeaseRecord extends ProviderCliLeaseInput {
   leaseId: string;
@@ -36,15 +48,19 @@ export interface ProviderCliLeaseRecord extends ProviderCliLeaseInput {
 
 export type ProviderCliLeaseGrant = Omit<ProviderCliLeaseRecord, 'tokenHash' | 'revokedAt'>;
 
+export type ProviderCliLeaseBinding = Pick<ProviderCliLeaseRecord,
+  'leaseId' | 'subjectId' | 'generation' | 'agentId' | 'jobId' | 'containerId' | 'provider' | 'integrationId' | 'accountId' | 'authMode'>;
+
 export interface ProviderCliLeaseRepository {
   create(record: ProviderCliLeaseRecord): Promise<void>;
   findByTokenHash(tokenHash: string): Promise<ProviderCliLeaseRecord | null>;
-  renew(leaseId: string, subjectId: string, generation: number, renewedAt: number, expiresAt: number): Promise<ProviderCliLeaseRecord | null>;
-  revoke(leaseId: string, revokedAt: number): Promise<void>;
+  renew(binding: ProviderCliLeaseBinding, renewedAt: number, expiresAt: number): Promise<ProviderCliLeaseRecord | null>;
+  revoke(binding: ProviderCliLeaseBinding, revokedAt: number): Promise<boolean>;
 }
 
 export interface ProviderCliCapabilityAuthority {
   requireDesktopIdentity(serviceId: string, token: string | undefined): void;
+  verifyDesktopWorkload(assertion: string | undefined): ProviderCliWorkloadAssertionClaims;
   currentVaultIdentity(): { subjectId: string; generation: number };
   requireGeneration(generation: number): void;
   assertProviderAccountBinding(binding: {
@@ -76,8 +92,10 @@ export class SystemProviderCliCapabilityClock implements ProviderCliCapabilityCl
 /**
  * Issues, validates, renews and revokes provider CLI capabilities. Cache entries contain the
  * hash-backed grant only; raw capabilities exist only in the mint return value and in the
- * client's request header. One vault process owns the cache, while Postgres remains authoritative
- * across restarts.
+ * client's request header. The cache and active-stream registry are process-local: deploy exactly
+ * one service instance per lease database unless a cross-process revocation/invalidation channel
+ * is added. Postgres is durable authority across restarts, but a cache hit on another instance
+ * would not observe revocation immediately.
  */
 export class ProviderCliCapabilityService {
   static readonly LEASE_TTL_MS = 15 * 60_000;
@@ -102,10 +120,14 @@ export class ProviderCliCapabilityService {
     rawInput: unknown,
     serviceId: string,
     serviceToken: string | undefined,
-  ): Promise<{ leaseId: string; capability: string; expiresAt: number }> {
+    workloadAssertion: string | undefined,
+  ): Promise<{ leaseId: string; capability: string; expiresAt: number; subjectId: string; generation: number }> {
     this.assertDesktopIdentity(serviceId, serviceToken);
-    const input = this.parseInput(rawInput);
+    const workload = this.verifiedWorkload(workloadAssertion);
+    const input = this.parseInput(workload);
+    this.assertInputMatches(input, this.parseInput(rawInput));
     const identity = this.currentIdentity();
+    this.assertWorkloadVaultIdentity(workload, identity, false);
     await this.authority.assertProviderAccountBinding({
       subjectId: identity.subjectId,
       provider: input.provider,
@@ -135,46 +157,67 @@ export class ProviderCliCapabilityService {
     try {
       this.authority.requireGeneration(identity.generation);
     } catch (error) {
-      await this.withStorage(() => this.repository.revoke(record.leaseId, this.clock.now()));
+      await this.withStorage(() => this.repository.revoke(this.bindingFor(record), this.clock.now()));
       throw error;
     }
     this.cacheRecord(record);
     // This is the sole return of the raw capability. Never attach it to a record or cache entry.
-    return { leaseId: record.leaseId, capability, expiresAt: record.expiresAt };
+    return {
+      leaseId: record.leaseId, capability, expiresAt: record.expiresAt,
+      subjectId: record.subjectId, generation: record.generation,
+    };
   }
 
   async renew(
     leaseId: string,
     serviceId: string,
     serviceToken: string | undefined,
+    workloadAssertion: string | undefined,
   ): Promise<{ leaseId: string; expiresAt: number }> {
     this.assertDesktopIdentity(serviceId, serviceToken);
     if (!this.isLeaseId(leaseId)) throw this.invalidRequest();
+    const workload = this.verifiedWorkload(workloadAssertion);
     const identity = this.currentIdentity();
+    this.assertWorkloadVaultIdentity(workload, identity, true);
+    const input = this.parseInput(workload);
+    const binding = this.bindingForWorkload(leaseId, workload);
+    await this.authority.assertProviderAccountBinding({
+      subjectId: binding.subjectId,
+      provider: input.provider,
+      integrationId: input.integrationId,
+      accountId: input.accountId,
+      authMode: input.authMode,
+    });
+    this.authority.requireGeneration(binding.generation);
     const now = this.clock.now();
     const record = await this.withStorage(() => this.repository.renew(
-      leaseId,
-      identity.subjectId,
-      identity.generation,
+      binding,
       now,
       now + ProviderCliCapabilityService.LEASE_TTL_MS,
     ));
     if (!record) throw this.denied();
     try {
-      this.authority.requireGeneration(identity.generation);
+      this.authority.requireGeneration(binding.generation);
     } catch (error) {
-      await this.withStorage(() => this.repository.revoke(leaseId, this.clock.now()));
+      await this.withStorage(() => this.repository.revoke(binding, this.clock.now()));
       throw error;
     }
     this.cacheRecord(record);
     return { leaseId, expiresAt: record.expiresAt };
   }
 
-  async revoke(leaseId: string, serviceId: string, serviceToken: string | undefined): Promise<void> {
+  async revoke(
+    leaseId: string,
+    serviceId: string,
+    serviceToken: string | undefined,
+    workloadAssertion: string | undefined,
+  ): Promise<void> {
     this.assertDesktopIdentity(serviceId, serviceToken);
     if (!this.isLeaseId(leaseId)) throw this.invalidRequest();
+    const workload = this.verifiedWorkload(workloadAssertion);
+    const binding = this.bindingForWorkload(leaseId, workload);
     // Commit durable revocation before returning; this endpoint intentionally works while locked.
-    await this.withStorage(() => this.repository.revoke(leaseId, this.clock.now()));
+    if (!await this.withStorage(() => this.repository.revoke(binding, this.clock.now()))) throw this.denied();
     const tokenHash = this.tokenHashByLeaseId.get(leaseId);
     if (tokenHash) {
       const cached = this.leaseCache.get(tokenHash);
@@ -276,6 +319,68 @@ export class ProviderCliCapabilityService {
       accountId,
       authMode: typedAuthMode,
       operations: [...body.operations] as ProviderCliOperation[],
+    };
+  }
+
+  private verifiedWorkload(assertion: string | undefined): ProviderCliWorkloadAssertionClaims {
+    const context = this.authority.verifyDesktopWorkload(assertion);
+    const input = this.parseInput(context);
+    const subjectId = context.subjectId === undefined
+      ? undefined : this.requiredIdentifier(context.subjectId, /^[A-Za-z0-9._-]{1,128}$/);
+    if ((subjectId === undefined) !== (context.generation === undefined) ||
+      (context.generation !== undefined && (!Number.isSafeInteger(context.generation) || context.generation < 0))) throw this.denied();
+    return { ...input, ...(subjectId !== undefined ? { subjectId, generation: context.generation } : {}) };
+  }
+
+  private assertInputMatches(left: ProviderCliLeaseInput, right: ProviderCliLeaseInput): void {
+    if (left.agentId !== right.agentId || left.jobId !== right.jobId || left.containerId !== right.containerId ||
+      left.provider !== right.provider || left.integrationId !== right.integrationId || left.accountId !== right.accountId ||
+      left.authMode !== right.authMode || left.operations.length !== right.operations.length ||
+      left.operations.some((operation, index) => operation !== right.operations[index])) throw this.denied();
+  }
+
+  private assertWorkloadVaultIdentity(
+    workload: ProviderCliWorkloadAssertionClaims,
+    identity: { subjectId: string; generation: number },
+    requireCompleteBinding: boolean,
+  ): void {
+    const hasSubject = workload.subjectId !== undefined;
+    const hasGeneration = workload.generation !== undefined;
+    if (hasSubject !== hasGeneration || (requireCompleteBinding && !hasSubject)) throw this.denied();
+    if (!hasSubject || workload.generation === undefined) return;
+    if (workload.subjectId !== identity.subjectId) throw this.denied();
+    this.authority.requireGeneration(workload.generation);
+    if (workload.generation !== identity.generation) throw this.denied();
+  }
+
+  private bindingForWorkload(leaseId: string, workload: ProviderCliWorkloadAssertionClaims): ProviderCliLeaseBinding {
+    if (workload.subjectId === undefined || workload.generation === undefined) throw this.denied();
+    return {
+      leaseId,
+      subjectId: workload.subjectId,
+      generation: workload.generation,
+      agentId: workload.agentId,
+      jobId: workload.jobId,
+      containerId: workload.containerId,
+      provider: workload.provider,
+      integrationId: workload.integrationId,
+      accountId: workload.accountId,
+      authMode: workload.authMode,
+    };
+  }
+
+  private bindingFor(record: ProviderCliLeaseRecord): ProviderCliLeaseBinding {
+    return {
+      leaseId: record.leaseId,
+      subjectId: record.subjectId,
+      generation: record.generation,
+      agentId: record.agentId,
+      jobId: record.jobId,
+      containerId: record.containerId,
+      provider: record.provider,
+      integrationId: record.integrationId,
+      accountId: record.accountId,
+      authMode: record.authMode,
     };
   }
 

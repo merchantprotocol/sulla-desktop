@@ -7,7 +7,7 @@ import type { QueryResultRow } from 'pg';
 
 import type { Queryable } from '../db.js';
 import type {
-  ProviderCliLeaseRecord, ProviderCliLeaseRepository, ProviderCliOperation, ProviderCliIntegration,
+  ProviderCliLeaseBinding, ProviderCliLeaseRecord, ProviderCliLeaseRepository, ProviderCliOperation, ProviderCliIntegration,
 } from '../localAuthority/ProviderCliCapabilityService.js';
 
 /** Durable lease storage. The repository accepts token hashes only, never raw capabilities. */
@@ -42,9 +42,7 @@ export class PostgresProviderCliLeaseRepository implements ProviderCliLeaseRepos
   }
 
   async renew(
-    leaseId: string,
-    subjectId: string,
-    generation: number,
+    binding: ProviderCliLeaseBinding,
     renewedAt: number,
     expiresAt: number,
   ): Promise<ProviderCliLeaseRecord | null> {
@@ -52,20 +50,31 @@ export class PostgresProviderCliLeaseRepository implements ProviderCliLeaseRepos
       `UPDATE provider_cli_leases
           SET expires_at = $1, renewed_at = $2
         WHERE lease_id = $3 AND subject_id = $4 AND vault_generation = $5
+          AND agent_id = $6 AND job_id = $7 AND container_id = $8 AND provider = $9
+          AND integration_id = $10 AND account_id = $11 AND auth_mode = $12
           AND revoked_at IS NULL AND expires_at > $2
       RETURNING lease_id, token_hash, subject_id, agent_id, job_id, container_id, provider,
                 integration_id, account_id, auth_mode, operations, vault_generation,
                 issued_at, expires_at, revoked_at`,
-      [new Date(expiresAt), new Date(renewedAt), leaseId, subjectId, generation],
+      [new Date(expiresAt), new Date(renewedAt), binding.leaseId, binding.subjectId, binding.generation,
+        binding.agentId, binding.jobId, binding.containerId, binding.provider, binding.integrationId,
+        binding.accountId, binding.authMode],
     );
     return result.rows[0] ? this.fromRow(result.rows[0]) : null;
   }
 
-  async revoke(leaseId: string, revokedAt: number): Promise<void> {
-    await this.database.query(
-      'UPDATE provider_cli_leases SET revoked_at = COALESCE(revoked_at, $2) WHERE lease_id = $1',
-      [leaseId, new Date(revokedAt)],
+  async revoke(binding: ProviderCliLeaseBinding, revokedAt: number): Promise<boolean> {
+    const result = await this.database.query<{ lease_id: string } & QueryResultRow>(
+      `UPDATE provider_cli_leases SET revoked_at = COALESCE(revoked_at, $1)
+        WHERE lease_id = $2 AND subject_id = $3 AND vault_generation = $4
+          AND agent_id = $5 AND job_id = $6 AND container_id = $7 AND provider = $8
+          AND integration_id = $9 AND account_id = $10 AND auth_mode = $11
+      RETURNING lease_id`,
+      [new Date(revokedAt), binding.leaseId, binding.subjectId, binding.generation, binding.agentId,
+        binding.jobId, binding.containerId, binding.provider, binding.integrationId, binding.accountId,
+        binding.authMode],
     );
+    return result.rows.length > 0;
   }
 
   private fromRow(row: ProviderCliLeaseRow): ProviderCliLeaseRecord {

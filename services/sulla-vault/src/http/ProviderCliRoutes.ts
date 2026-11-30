@@ -58,19 +58,32 @@ export class ProviderCliRoutes {
 
     app.post(ProviderCliRoutes.leasePath, authorize, express.json({ limit: '64kb' }), async(request, response) => {
       const identity = this.input.serviceIdentity(request);
-      const lease = await this.capabilities.mint(request.body, identity.serviceId, identity.token);
+      const lease = await this.capabilities.mint(
+        request.body, identity.serviceId, identity.token, request.header('x-sulla-workload-assertion'),
+      );
       response.setHeader('Cache-Control', 'no-store');
-      response.status(201).json({ leaseId: lease.leaseId, capability: lease.capability, expiresAt: new Date(lease.expiresAt).toISOString() });
+      response.status(201).json({
+        leaseId: lease.leaseId,
+        capability: lease.capability,
+        expiresAt: new Date(lease.expiresAt).toISOString(),
+        // The later Desktop issuer signs these Vault-derived owner/generation claims with the workload tuple.
+        subjectId: lease.subjectId,
+        generation: lease.generation,
+      });
     });
     app.post(`${ ProviderCliRoutes.leasePath }/:leaseId/renew`, authorize, async(request, response) => {
       const identity = this.input.serviceIdentity(request);
-      const lease = await this.capabilities.renew(this.pathLeaseId(request), identity.serviceId, identity.token);
+      const lease = await this.capabilities.renew(
+        this.pathLeaseId(request), identity.serviceId, identity.token, request.header('x-sulla-workload-assertion'),
+      );
       response.setHeader('Cache-Control', 'no-store');
       response.json({ leaseId: lease.leaseId, expiresAt: new Date(lease.expiresAt).toISOString() });
     });
     app.delete(`${ ProviderCliRoutes.leasePath }/:leaseId`, authorize, async(request, response) => {
       const identity = this.input.serviceIdentity(request);
-      await this.capabilities.revoke(this.pathLeaseId(request), identity.serviceId, identity.token);
+      await this.capabilities.revoke(
+        this.pathLeaseId(request), identity.serviceId, identity.token, request.header('x-sulla-workload-assertion'),
+      );
       response.status(204).end();
     });
   }
