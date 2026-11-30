@@ -178,7 +178,9 @@ export class BrokerExecutionService implements ProviderCliExecutionPort {
       injections,
       responseType: 'stream',
     };
-    await this.executeStream(request, this.host.config.brokerServiceId, this.host.config.brokerServiceToken, sink, timeline);
+    // Keep the service identity fallback aligned with loadConfig().
+    const brokerServiceId = this.host.config.brokerServiceId ?? 'sulla-tools';
+    await this.executeStream(request, brokerServiceId, this.host.config.brokerServiceToken, sink, timeline);
   }
 
   private async executeOAuthMutation(

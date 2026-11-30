@@ -39,8 +39,10 @@ export class LocalProviderCliCapabilityAuthority implements ProviderCliCapabilit
     const generation = this.host.generation;
     if (binding.subjectId !== owner.userId) throw this.denied();
 
+    // Keep the service identity fallback aligned with loadConfig().
+    const brokerServiceId = this.host.config.brokerServiceId ?? 'sulla-tools';
     const accounts = await this.host.parts.integrations.integrationMetadata(
-      this.host.config.brokerServiceId,
+      brokerServiceId,
       this.host.config.brokerServiceToken,
       binding.integrationId,
       binding.accountId,
