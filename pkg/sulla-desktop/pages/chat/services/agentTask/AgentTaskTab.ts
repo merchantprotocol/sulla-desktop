@@ -1,0 +1,68 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { Message, NoticeMessage } from '../../models/Message';
+import { asMessageId } from '../../types/chat';
+
+import { AgentTaskComposerRouter, type AgentTaskComposerTarget } from './AgentTaskComposerRouter';
+import { AgentTaskTabContext } from './AgentTaskTabContext';
+import { AgentTaskTranscriptHydrator, type AgentTaskTranscriptTarget } from './AgentTaskTranscriptHydrator';
+import { AgentTaskTranscriptSource, type AgentTaskInvoke } from './AgentTaskTranscriptSource';
+
+export type AgentTaskTabTarget = AgentTaskTranscriptTarget & AgentTaskComposerTarget;
+
+/**
+ * One chat tab showing a sub-agent task: its history from the agent log, live events
+ * without duplicates, and a composer that only ever steers the running task.
+ * Inactive (every call a no-op) for any tab that is not a sub-agent task.
+ */
+export class AgentTaskTab {
+  private hydrator: AgentTaskTranscriptHydrator | null = null;
+  readonly composer: AgentTaskComposerRouter;
+
+  constructor(
+    readonly context: AgentTaskTabContext,
+    private readonly target: AgentTaskTabTarget,
+    private readonly invoke: AgentTaskInvoke,
+    private readonly source = new AgentTaskTranscriptSource(invoke),
+  ) {
+    this.composer = new AgentTaskComposerRouter(context, target, invoke, message => this.hydrator?.remember(message));
+  }
+
+  get active(): boolean { return this.context.active }
+
+  /**
+   * Acknowledges the opener (existing readiness handshake) and fills the tab from the log.
+   * Read-only: never changes the job's status, never restarts or promotes it.
+   */
+  async open(contractId?: string, threadId?: string): Promise<AgentTaskTranscriptHydrator | null> {
+    await this.context.ready;
+    const identity = this.context.identity.value;
+    if (!identity) return null;
+    if (contractId && threadId) {
+      await this.invoke('agent-tab:ready', { contractId, threadId }).catch(error =>
+        console.warn('[AgentTaskTab] readiness acknowledgement failed:', error));
+    }
+    const hydrator = new AgentTaskTranscriptHydrator(this.target, { ...identity, ...(!identity.threadId && threadId ? { threadId } : {}) }, this.source);
+    this.hydrator = hydrator;
+    try {
+      await hydrator.hydrate();
+    } catch (error) {
+      this.showProblem(error instanceof Error ? error.message : 'The agent conversation could not be read.');
+    }
+    return hydrator;
+  }
+
+  /** True when a live event repeats something the log already put on screen. */
+  absorbLive(message: Message): boolean {
+    return this.active && !!this.hydrator && this.hydrator.absorbLive(message);
+  }
+
+  private showProblem(text: string): void {
+    if (this.target.messages.value.some(message => message.id === 'agent-task-read-error')) return;
+    const notice: NoticeMessage = { id: asMessageId('agent-task-read-error'), kind: 'notice', text, createdAt: Date.now() };
+    this.target.appendMessage(notice);
+  }
+}

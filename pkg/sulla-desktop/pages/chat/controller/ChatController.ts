@@ -249,9 +249,25 @@ export class ChatController {
   remoteDraftSelected = false;
   remoteStop?: () => void;
 
+  /** A sub-agent task's tab: sends steer that task (never a new run or the queue). Set by PersonaAdapter. */
+  private steerOnlySend?: { owns(): boolean; steer(text: string): unknown };
+  /** Older history for a transcript that does not live in chat-messages (a sub-agent's log). */
+  olderHistorySource?: { loadOlder(): Promise<Message[] | null> };
+
+  setSteerOnlySend(handler: { owns(): boolean; steer(text: string): unknown } | undefined): void {
+    this.steerOnlySend = handler;
+  }
+
   send(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
     // Voice, queue, and other non-composer entry points must not reach the local graph.
     if (this.remoteDraftSelected || this.thread.value.remote) return;
+    if (this.steerOnlySend?.owns()) {
+      const steering = text.trim();
+      if (!steering) return;
+      this.staged.value = [];
+      void Promise.resolve(this.steerOnlySend.steer(steering)).catch(() => undefined);
+      return;
+    }
     if (isRunning(this.runState.value)) {
       this.queueMessage(text, attachments, { ...opts, route: 'new_turn' });
       return;

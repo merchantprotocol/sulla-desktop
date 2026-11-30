@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// @vitest-environment jsdom
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
+import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
+import { ChatController } from '@pkg/pages/chat/controller/ChatController';
+import type { Message, ToolMessage } from '@pkg/pages/chat/models/Message';
+import { AgentTaskTab } from '@pkg/pages/chat/services/agentTask/AgentTaskTab';
+import { AgentTaskTabContext, type AgentTaskTabMetadata } from '@pkg/pages/chat/services/agentTask/AgentTaskTabContext';
+import type { AgentTaskTranscriptEntry, AgentTaskTranscriptPage } from '@pkg/pages/chat/services/agentTask/AgentTaskTranscriptTypes';
+import { ToolPayloadRepository } from '@pkg/pages/chat/services/ToolPayloadRepository';
+import { asMessageId } from '@pkg/pages/chat/types/chat';
+
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
+
+const REDACTED_ARGS = '{"command":"curl -H \\"Authorization: Bearer [REDACTED]\\" https://api.example.test"}';
+
+const entry = (id: string, kind: AgentTaskTranscriptEntry['kind'], at: number, extra: Partial<AgentTaskTranscriptEntry> = {}): AgentTaskTranscriptEntry =>
+  ({ id, kind, ts: new Date(Date.UTC(2026, 10, 29, 12, 0, at)).toISOString(), ...extra });
+
+const fullPage: AgentTaskTranscriptEntry[] = [
+  entry('e1', 'brief', 1, { text: 'Fix the login bug' }),
+  entry('e2', 'thinking', 2, { text: 'Reading the auth module first' }),
+  entry('e3', 'assistant', 3, { text: 'Looking at the session code.' }),
+  entry('e4', 'tool', 4, { tool: { callId: 'call-1', name: 'exec', argsPreview: REDACTED_ARGS, resultPreview: 'ok (truncated)', status: 'ok', durationMs: 2400, hasMore: true } }),
+  entry('e5', 'tool', 5, { tool: { callId: 'call-2', name: 'read_file', argsPreview: '{"path":"a.ts"}', resultPreview: 'ENOENT', status: 'error', durationMs: 120, hasMore: false } }),
+  entry('e6', 'checkin', 6, { text: 'Branch created, writing the fix' }),
+  entry('e7', 'steer', 7, { text: 'Also cover the logout path' }),
+  entry('e8', 'result', 8, { text: 'Fixed login and logout; PR opened.' }),
+];
+
+class Fixture {
+  readonly controller = new ChatController();
+  readonly calls: { channel: string; args: unknown[] }[] = [];
+  pages: Record<string, AgentTaskTranscriptPage> = {};
+  payload = { args: REDACTED_ARGS, result: 'full output [REDACTED]' };
+  steerResult: unknown = { ok: true };
+  metadata: AgentTaskTabMetadata = { jobId: 'job-1', taskIndex: 0, threadId: 'thread-child', readOnly: false, finishNote: null };
+
+  readonly invoke = async(channel: string, ...args: unknown[]): Promise<unknown> => {
+    this.calls.push({ channel, args });
+    if (channel === 'agents:task-transcript') return this.pages[(args[0] as { before?: string }).before ?? 'newest'];
+    if (channel === 'agents:task-transcript-payload') return this.payload;
+    if (channel === 'agents:message-job') return this.steerResult;
+    return undefined;
+  };
+
+  page(entries: AgentTaskTranscriptEntry[], olderCursor: string | null = null, extra: Partial<AgentTaskTranscriptPage> = {}): AgentTaskTranscriptPage {
+    return {
+      task: { jobId: 'job-1', taskIndex: 0, threadId: 'thread-child', agentId: 'opus-worker', label: 'Fix', status: 'completed', live: false, finishedAt: null, parentJobId: null, parentTaskIndex: null },
+      entries, olderCursor, notices: [], ...extra,
+    };
+  }
+
+  tab(): AgentTaskTab {
+    return new AgentTaskTab(new AgentTaskTabContext('tab-1', () => this.metadata), this.controller, this.invoke);
+  }
+
+  channels(name: string) { return this.calls.filter(call => call.channel === name) }
+  ids(): string[] { return this.controller.messages.value.map(message => String(message.id)) }
+}
+
+describe('sub-agent tab transcript hydration', () => {
+  it('maps every logged entry kind to the native typed message a human-started tab holds', async() => {
+    // risk: data accuracy — each kind must land as the message type Brief/Standard/Detailed already project.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page(fullPage);
+    await fixture.tab().open();
+
+    const messages = fixture.controller.messages.value;
+    expect(messages.map(message => message.kind)).toEqual(['user', 'thinking', 'sulla', 'tool', 'tool', 'sulla', 'user', 'sulla']);
+    expect(messages[0]).toMatchObject({ kind: 'user', text: 'Fix the login bug' });
+    expect(messages[1]).toMatchObject({ kind: 'thinking', thoughts: ['Reading the auth module first'], completed: true });
+    expect(messages[2]).toMatchObject({ kind: 'sulla', replyDisposition: 'interim' });
+    expect(messages[5]).toMatchObject({ kind: 'sulla', text: 'Branch created, writing the fix', replyDisposition: 'interim' });
+    expect(messages[6]).toMatchObject({ kind: 'user', text: 'Also cover the logout path' });
+    expect(messages[7]).toMatchObject({ kind: 'sulla', text: 'Fixed login and logout; PR opened.', replyDisposition: 'final' });
+    const okTool = messages[3] as ToolMessage;
+    expect(okTool).toMatchObject({ recordedToolName: 'exec', status: 'ok', input: REDACTED_ARGS, output: 'ok (truncated)', meta: '2.4s' });
+    expect(okTool.toolPayloadRef).toMatchObject({ toolRunId: 'call-1', agentTask: { jobId: 'job-1', taskIndex: 0, entryId: 'e4', hasMore: true } });
+    expect(messages[4]).toMatchObject({ kind: 'tool', status: 'error', error: 'ENOENT', meta: '120ms' });
+    expect((messages[4] as ToolMessage).output).toBeUndefined();
+    // Viewing reads only; it never sends anything that could change the job.
+    expect(fixture.calls.map(call => call.channel)).toEqual(['agents:task-transcript']);
+  });
+
+  it('Brief shows the brief and the outcome; Standard adds check-ins; Detailed rows carry tool, status, duration and the full payload', async() => {
+    // risk: data accuracy — the three filters must behave exactly as in a native tab.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page(fullPage);
+    await fixture.tab().open();
+    const messages = fixture.controller.messages.value;
+    const reporting = new TranscriptReporting();
+
+    const brief = reporting.entries(messages, 'fatal').filter(item => item.kind === 'card').map(item => item.sourceId);
+    expect(brief).toEqual(['agent-task:e1', 'agent-task:e7', 'agent-task:e8']);
+    const standard = reporting.entries(messages, 'info').filter(item => item.kind === 'card').map(item => item.sourceId);
+    expect(standard).toEqual(['agent-task:e1', 'agent-task:e3', 'agent-task:e6', 'agent-task:e7', 'agent-task:e8']);
+
+    const ipc = { invoke: vi.fn(async(channel: string, ...args: unknown[]) => fixture.invoke(channel, ...args)) };
+    const projection = new DetailedTraceProjection(undefined, undefined, undefined, new ToolPayloadRepository(ipc as never));
+    const rows = projection.projectRows(messages, reporting.standardEntries(messages, 'debug')).filter(row => row.kind === 'tool');
+    expect(rows.map(row => [row.target, row.status, row.durationLabel])).toEqual([['exec', 'ok', '2.4s'], ['read_file', 'failed', '120ms']]);
+    const full = await rows[0].payload!.load!() as { input: string; output: string };
+    expect(full).toMatchObject({ input: REDACTED_ARGS, output: 'full output [REDACTED]' });
+    expect(ipc.invoke).toHaveBeenCalledWith('agents:task-transcript-payload', { jobId: 'job-1', taskIndex: 0, threadId: 'thread-child', entryId: 'e4' });
+    // risk: redaction — a sub-agent step never falls back to the unredacted chat payload store.
+    expect(ipc.invoke).not.toHaveBeenCalledWith('chat-messages:tool-payload', expect.anything());
+  });
+
+  it('keeps redacted previews exactly as the log returned them', async() => {
+    // risk: secrets — the renderer must not reconstruct or reformat redacted values.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('t1', 'tool', 1, { tool: { callId: 'c', name: 'exec', argsPreview: 'token=[REDACTED]', resultPreview: 'Bearer [REDACTED]', status: 'ok', durationMs: null, hasMore: false } })]);
+    await fixture.tab().open();
+    const tool = fixture.controller.messages.value[0] as ToolMessage;
+    expect([tool.input, tool.output]).toEqual(['token=[REDACTED]', 'Bearer [REDACTED]']);
+    expect(tool.meta).toBeUndefined();
+  });
+
+  it('shows log notices as one line and the last words as the outcome of a finished task without a result', async() => {
+    // risk: data accuracy — cut or missing logs must say so; Brief must not go blank.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('a', 'brief', 1, { text: 'Do it' }), entry('b', 'assistant', 2, { text: 'Stopped halfway.' })], null, {
+      notices: [{ kind: 'partial-log', text: 'Job record expired: check-ins and result are not available' }, { kind: 'truncated', text: 'Older steps were cut' }],
+    });
+    await fixture.tab().open();
+    const notices = fixture.controller.messages.value.filter(message => message.kind === 'notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ text: 'Job record expired: check-ins and result are not available · Older steps were cut' });
+    expect(fixture.controller.messages.value.find(message => message.id === 'agent-task:b')).toMatchObject({ replyDisposition: 'final' });
+  });
+});
+
+describe('sub-agent tab dedupe', () => {
+  it('does not duplicate a tool call or reply that streamed live before the page arrived, and keeps log order', async() => {
+    // risk: no duplicates — overlapping page and live events show each step once.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page(fullPage);
+    const liveTool: ToolMessage = { id: asMessageId('1795999000000_tool_call-1'), kind: 'tool', tool: 'Shell', desc: '', status: 'ok', createdAt: 1 };
+    fixture.controller.appendMessage(liveTool);
+    fixture.controller.appendMessage({ id: asMessageId('live-result'), kind: 'sulla', text: 'Fixed login and logout;\n PR opened.', createdAt: 2 });
+    await fixture.tab().open();
+
+    const ids = fixture.ids();
+    expect(ids.filter(id => id.includes('call-1') || id === 'agent-task:e4')).toEqual(['1795999000000_tool_call-1']);
+    expect(ids.filter(id => id === 'live-result' || id === 'agent-task:e8')).toEqual(['live-result']);
+    // The live copy takes the log entry's place, so history still reads in order.
+    expect(ids.indexOf('1795999000000_tool_call-1')).toBeLessThan(ids.indexOf('agent-task:e5'));
+    expect(ids).toHaveLength(8);
+  });
+
+  it('drops live events that repeat logged entries and copies a finished status onto the logged row', async() => {
+    // risk: no duplicates — live updates after hydration must not add a second card.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('r1', 'tool', 1, { tool: { callId: 'call-9', name: 'exec', argsPreview: '{}', resultPreview: '', status: 'running', durationMs: null, hasMore: false } })]);
+    const tab = fixture.tab();
+    await tab.open();
+
+    const running: ToolMessage = { id: asMessageId('1795999000001_tool_call-9'), kind: 'tool', tool: 'Shell', desc: '', status: 'running', createdAt: 3 };
+    expect(tab.absorbLive(running)).toBe(true);
+    expect(tab.absorbLive({ ...running, status: 'ok', output: 'done' })).toBe(true);
+    const fresh: ToolMessage = { ...running, id: asMessageId('1795999000002_tool_call-10') };
+    expect(tab.absorbLive(fresh)).toBe(false);
+
+    expect(fixture.controller.messages.value).toHaveLength(1);
+    expect(fixture.controller.messages.value[0]).toMatchObject({ id: 'agent-task:r1', status: 'ok', output: 'done' });
+  });
+
+  it('shows the history once when the tab is closed and reopened', async() => {
+    // risk: no duplicates — reopening restores the saved thread and re-reads the log.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page(fullPage);
+    await fixture.tab().open();
+    const before = fixture.ids();
+    await fixture.tab().open();
+    expect(fixture.ids()).toEqual(before);
+
+    const reopened = new Fixture();
+    reopened.pages.newest = fixture.pages.newest;
+    reopened.controller.mergeCanonicalHistory(fixture.controller.messages.value as Message[]);
+    await reopened.tab().open();
+    expect(reopened.ids()).toEqual(before);
+  });
+
+  it('loads older pages before the oldest shown entry and stops at the start', async() => {
+    // risk: data accuracy — long conversations page backwards without gaps or repeats.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([entry('n1', 'assistant', 10, { text: 'newest' })], 'cur-1');
+    fixture.pages['cur-1'] = fixture.page([entry('o1', 'brief', 1, { text: 'brief' }), entry('o2', 'assistant', 2, { text: 'older' })], null);
+    const hydrator = (await fixture.tab().open())!;
+
+    const older = await hydrator.loadOlder();
+    expect(older?.map(message => String(message.id))).toEqual(['agent-task:o1', 'agent-task:o2']);
+    fixture.controller.prependOlder(older!);
+    expect(fixture.ids()).toEqual(['agent-task:o1', 'agent-task:o2', 'agent-task:n1']);
+    expect(await hydrator.loadOlder()).toBeNull();
+    expect(fixture.channels('agents:task-transcript').map(call => (call.args[0] as { before?: string }).before)).toEqual([undefined, 'cur-1']);
+  });
+});
+
+describe('sub-agent tab composer', () => {
+  it('steers the running task through agents:message-job exactly once, idle or running, and never starts a run', async() => {
+    // risk: irreversible side effects — typing must steer the existing run, never start a new one.
+    const fixture = new Fixture();
+    fixture.pages.newest = fixture.page([]);
+    const tab = fixture.tab();
+    const sendHandler = vi.fn();
+    const injectHandler = vi.fn();
+    fixture.controller.setSendHandler(sendHandler);
+    fixture.controller.setInjectHandler(injectHandler);
+    fixture.controller.setSteerOnlySend({ owns: () => tab.active, steer: text => tab.composer.steer(text) });
+    await tab.open();
+
+    fixture.controller.send('  check the logout path  ');
+    await vi.waitFor(() => expect(fixture.channels('agents:message-job')).toHaveLength(1));
+    (fixture.controller.runState as { value: unknown }).value = { phase: 'thinking', since: Date.now() };
+    fixture.controller.send('and the tests');
+    await vi.waitFor(() => expect(fixture.channels('agents:message-job')).toHaveLength(2));
+
+    expect(fixture.channels('agents:message-job').map(call => call.args)).toEqual([['job-1', 0, 'check the logout path'], ['job-1', 0, 'and the tests']]);
+    expect(sendHandler).not.toHaveBeenCalled();
+    expect(injectHandler).not.toHaveBeenCalled();
+    expect(fixture.controller.queue.value).toHaveLength(0);
+    expect(fixture.controller.messages.value.filter(message => message.kind === 'user').map(message => (message as { text: string }).text))
+      .toEqual(['check the logout path', 'and the tests']);
+  });
+
+  it('never steers a read-only or thread-only tab', async() => {
+    // risk: permissions — a finished agent or an expired job record cannot be messaged.
+    const fixture = new Fixture();
+    fixture.metadata = { ...fixture.metadata, readOnly: true, finishNote: 'This agent finished completed at 4:10 PM' };
+    const tab = fixture.tab();
+    expect(tab.context.finishNote.value).toBe('This agent finished completed at 4:10 PM');
+    expect(await tab.composer.steer('hello')).toMatchObject({ ok: false });
+
+    const threadOnly = new Fixture();
+    threadOnly.metadata = { threadId: 'thread-old', readOnly: true };
+    const old = threadOnly.tab();
+    expect(old.context.identity.value).toEqual({ threadId: 'thread-old' });
+    expect(old.context.readOnly.value).toBe(true);
+    expect(await old.composer.steer('hello')).toMatchObject({ ok: false });
+
+    expect([...fixture.channels('agents:message-job'), ...threadOnly.channels('agents:message-job')]).toHaveLength(0);
+  });
+
+  it('reports a refused steer as one notice instead of retrying or starting a run', async() => {
+    // risk: irreversible side effects — a stale task must not be retried silently.
+    const fixture = new Fixture();
+    fixture.steerResult = { ok: false, stale: true, error: 'Job job-1 task 0 is no longer live.' };
+    const result = await fixture.tab().composer.steer('ping');
+    expect(result).toEqual({ ok: false, error: 'Job job-1 task 0 is no longer live.' });
+    expect(fixture.channels('agents:message-job')).toHaveLength(1);
+    expect(fixture.controller.messages.value.filter(message => message.kind === 'notice')).toHaveLength(1);
+  });
+
+  it('leaves ordinary chats and agent-owned lead tabs alone', () => {
+    // risk: business logic — only sub-agent task tabs are steer-only.
+    expect(AgentTaskTabContext.parse(undefined)).toBeNull();
+    expect(AgentTaskTabContext.parse({ threadId: 't', contractId: 'job-lead' })).toBeNull();
+    expect(AgentTaskTabContext.parse({ threadId: 't', contractId: 'job-7#2' })).toEqual({ jobId: 'job-7', taskIndex: 2, threadId: 't' });
+  });
+});

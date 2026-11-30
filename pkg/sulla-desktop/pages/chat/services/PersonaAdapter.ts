@@ -33,6 +33,9 @@ import { asArtifactId, asMessageId, newAttachmentId, newMessageId, type Artifact
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import { A2aCardMarkup } from '../messages/a2aCardMarkup';
+import { AgentTaskTab } from './agentTask/AgentTaskTab';
+import { AgentTaskTabContext } from './agentTask/AgentTaskTabContext';
+import { BrowserTabAgentChatLookup } from './agentTask/BrowserTabAgentChatLookup';
 
 import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
@@ -54,12 +57,16 @@ export interface PersonaAdapterOptions {
   supportSessionId?:    string;
   supportSendBlocked?:  boolean;
   supportToolNames?:    string[];
+  /** A sub-agent task's tab (history from its log, steer-only composer); defaults to this tab's agentChat. */
+  agentTask?:           AgentTaskTab;
 }
 
 export class PersonaAdapter {
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
+  /** Set when this tab shows a sub-agent task; inactive otherwise. */
+  readonly agentTask: AgentTaskTab;
   private supportOptions: PersonaAdapterOptions;
   private ci:           ChatInterface;
   private readonly tabId?: string;
@@ -124,6 +131,13 @@ export class PersonaAdapter {
     this.tabId = opts.tabId;
     this.supportOptions = { ...opts };
     this.optimisticSendFeedback = new OptimisticSendFeedback(this.controller);
+    // Only a tab opened for an agent can be a sub-agent task; other chats never load the tab store here.
+    const agentChat = opts.agentTabContractId || opts.agentTabThreadId ? new BrowserTabAgentChatLookup() : null;
+    this.agentTask = opts.agentTask ?? new AgentTaskTab(
+      new AgentTaskTabContext(agentChat ? opts.tabId : undefined, tabId => agentChat?.get(tabId), agentChat?.ready),
+      this.controller,
+      (channel, ...args) => (ipcRenderer.invoke as unknown as (...values: unknown[]) => Promise<unknown>)(channel, ...args),
+    );
     this.ci = chatInterface ?? new ChatInterface(opts.channelId ?? 'sulla-desktop', opts.tabId);
     this.persistentArtifacts = new Set(
       this.controller.artifacts.value.list.filter(artifact => artifact.persistent).map(artifact => artifact.id),
@@ -143,6 +157,8 @@ export class PersonaAdapter {
     // Tell the controller to delegate send/stop/continue to us.
     this.controller.setSendHandler((text, attachments, opts) => this.send(text, attachments, opts?.inputSource, opts?.voiceTurnId, opts?.useCaseIntent, opts?.agentId, opts?.voiceIdentity, opts));
     this.controller.setInjectHandler((text, attachments, opts) => this.inject(text, attachments, opts));
+    // A sub-agent tab's composer steers that task's current run; it never starts a run of its own.
+    this.controller.setSteerOnlySend({ owns: () => this.agentTask.active, steer: text => this.agentTask.composer.steer(text) });
     this.controller.setRunHandlers({
       onStop:     (sendIds) => this.ci.stop(sendIds),
       onContinue: () => this.ci.continueRun(),
@@ -181,8 +197,12 @@ export class PersonaAdapter {
 
     // Pull in any messages that were already restored from localStorage.
     this.syncMessages();
-    if (opts.agentTabContractId && opts.agentTabThreadId) {
-      void this.acknowledgeAndHydrateAgentTab(opts.agentTabContractId, opts.agentTabThreadId);
+    if (opts.agentTabContractId || opts.agentTabThreadId || opts.agentTask) {
+      // A sub-agent task's tab fills from that agent's log; any other agent tab keeps its snapshot hydration.
+      void this.agentTask.open(opts.agentTabContractId, opts.agentTabThreadId).then(hydrator => {
+        if (hydrator) this.controller.olderHistorySource = hydrator;
+        else if (opts.agentTabContractId && opts.agentTabThreadId) void this.acknowledgeAndHydrateAgentTab(opts.agentTabContractId, opts.agentTabThreadId);
+      });
     }
 
     // React to the persona's explicit scalar revision. Deep-watching the
@@ -791,6 +811,12 @@ export class PersonaAdapter {
       // artifact sidebar) and should not produce a transcript entry.
       if (!mapped) {
         // Track as seen anyway so we don't repeatedly re-process it.
+        this.seen.add(b.id);
+        continue;
+      }
+      // A sub-agent tab already showed this from its log (same entry, tool call or words).
+      // Optional: adapters built without the constructor (tests, prototypes) have no agent task.
+      if (this.agentTask?.absorbLive(mapped)) {
         this.seen.add(b.id);
         continue;
       }

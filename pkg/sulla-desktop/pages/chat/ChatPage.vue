@@ -69,7 +69,12 @@
               />
             </template>
           </Transcript>
-          <Composer v-if="!props.supportSendBlocked" />
+          <Composer v-if="!props.supportSendBlocked && !adapter.agentTask.context.readOnly.value" />
+          <div
+            v-else-if="adapter.agentTask.context.readOnly.value"
+            role="status"
+            style="position: absolute; bottom: 0; left: 0; right: 0; z-index: 15; padding: 14px 16px; text-align: center; font-size: 13px; color: var(--text-muted, inherit);"
+          >{{ adapter.agentTask.context.finishNote.value || 'This agent can no longer receive messages.' }}</div>
         </div>
       </main>
 

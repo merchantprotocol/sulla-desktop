@@ -205,6 +205,19 @@ async function loadOlderOnScroll(): Promise<void> {
   const epoch = pageEpoch;
   loadingOlder = true;
   try {
+    // A sub-agent tab pages its own log instead of chat-messages.
+    const olderSource = controller.olderHistorySource;
+    if (olderSource) {
+      const prevHeight = el.scrollHeight;
+      const prevTop = el.scrollTop;
+      const older = await olderSource.loadOlder();
+      if (epoch !== pageEpoch) return;
+      if (!older) { historyExhausted = true; return; }
+      controller.prependOlder(older);
+      await nextTick();
+      if (epoch === pageEpoch) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+      return;
+    }
     const count = await ipcRenderer.invoke('chat-messages:message-count', threadId);
     if (epoch !== pageEpoch) return;
     if (!count.success || count.count <= messages.length) { historyExhausted = true; return; }
