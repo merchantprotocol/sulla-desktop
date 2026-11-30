@@ -95,7 +95,7 @@ export class TestVaultInstance {
     await this.waitForReady(child);
   }
 
-  async provisionSyntheticCredential(): Promise<{ principalId: string }> {
+  async provisionSyntheticCredential(): Promise<{ principalId: string; capability: string }> {
     const api = new TestVaultSetupApi(this.origin, this.options.vaultCertificatePem);
     try {
       const principalId = await api.createUserAndCredential(this.identities);
@@ -218,7 +218,7 @@ class TestVaultSetupApi {
     this.agent = new Agent({ connect: { ca: vaultCertificate } });
   }
 
-  async createUserAndCredential(identities: SyntheticServiceIdentities): Promise<string> {
+  async createUserAndCredential(identities: SyntheticServiceIdentities): Promise<{ principalId: string; capability: string }> {
     const control = this.serviceHeaders('sulla-desktop-control', identities.control);
     const session = (await this.request('/v1/human/session', {
       method: 'POST', headers: control, body: '{}',
@@ -258,7 +258,17 @@ class TestVaultSetupApi {
       }),
     });
     await this.allowSyntheticAgentForCredential(cookie, csrfToken);
-    return principalId;
+    const lease = await this.request('/v1/desktop/provider-cli/leases', {
+      method: 'POST', headers: approval,
+      body: JSON.stringify({
+        agentId: 'load-harness-agent', jobId: 'load-harness-job', containerId: 'load-harness-container',
+        provider: 'openai', integrationId: 'openai', accountId: 'synthetic-load',
+        authMode: 'api_key', operations: ['openai.responses'],
+      }),
+    });
+    const capability = String(lease.body.capability ?? '');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(capability)) throw new Error('Synthetic provider CLI capability was not issued');
+    return { principalId, capability };
   }
 
   async close(): Promise<void> { await this.agent.close(); }

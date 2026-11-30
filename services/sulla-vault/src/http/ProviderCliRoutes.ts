@@ -9,23 +9,11 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
 import type { ProviderCliLeaseGrant, ProviderCliOperation, ProviderCliProvider, ProviderCliCapabilityService } from '../localAuthority/ProviderCliCapabilityService.js';
+import type { ProviderCliExecutionPort } from '../localAuthority/ProviderCliExecution.js';
+import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
 import { LocalVaultError } from '../localAuthority/LocalVaultError.js';
 import type { BrokerStreamSink } from '../localAuthority/LocalAuthorityTypes.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
-
-export interface ProviderCliExecutionInput {
-  grant: ProviderCliLeaseGrant;
-  operation: ProviderCliOperation;
-  body: Record<string, unknown>;
-  headers: Record<string, string>;
-  callId: string;
-  signal: AbortSignal;
-}
-
-/** In-process seam: implementations build a validated broker request, then reuse broker preparation and streaming. */
-export interface ProviderCliExecutionPort {
-  executeProviderCli(input: ProviderCliExecutionInput, sink: BrokerStreamSink): Promise<void>;
-}
 
 interface ProviderCliRequestContext {
   grant: ProviderCliLeaseGrant;
@@ -49,6 +37,7 @@ export class ProviderCliRoutes {
     private readonly capabilities: ProviderCliCapabilityService,
     private readonly executor: ProviderCliExecutionPort,
     private readonly input: VaultRequestInput,
+    private readonly calls?: VaultCallInstrumentation,
   ) {}
 
   register(app: express.Express): void {
@@ -97,9 +86,11 @@ export class ProviderCliRoutes {
       async(request, response, next) => {
         try {
           response.setHeader('Cache-Control', 'no-store');
-          const capability = this.extractCapability(request, authHeader);
-          const grant = await this.capabilities.authorizeCapability(capability, provider, operation);
-          const callId = this.callId(request.header('x-sulla-call-id'));
+          const timeline = this.calls?.timelineFor(request);
+          const grant = timeline
+            ? await timeline.measureAsync('callerIdentityMs', () => this.capabilities.authorizeCapability(this.extractCapability(request, authHeader), provider, operation))
+            : await this.capabilities.authorizeCapability(this.extractCapability(request, authHeader), provider, operation);
+          const callId = timeline?.callId ?? this.callId(request.header('x-sulla-call-id'));
           response.setHeader('x-sulla-call-id', callId);
           this.requestContexts.set(request, { grant, operation, provider, callId });
           next();
@@ -116,13 +107,17 @@ export class ProviderCliRoutes {
         });
         const sink: BrokerStreamSink = {
           start: (status, headers) => {
+            this.calls?.timelineFor(request)?.setStatus(status);
             response.status(status);
             for (const [name, value] of Object.entries(this.safeResponseHeaders(headers))) response.setHeader(name, value);
             response.setHeader('x-sulla-call-id', context.callId);
             response.setHeader('Cache-Control', 'no-store');
             response.flushHeaders();
           },
-          write: chunk => response.write(chunk),
+          write: chunk => {
+            this.calls?.timelineFor(request)?.addResponseBytes(chunk.byteLength);
+            return response.write(chunk);
+          },
           onceDrain: callback => { response.once('drain', callback); },
           end: () => response.end(),
           destroy: error => response.destroy(error),
@@ -140,7 +135,7 @@ export class ProviderCliRoutes {
             headers: this.providerHeaders(request, context.provider),
             callId: context.callId,
             signal: abort.signal,
-          }, sink);
+          }, sink, this.calls?.timelineFor(request));
         } finally {
           this.capabilities.unregisterActiveStream(context.grant.leaseId, abort);
           this.requestContexts.delete(request);
@@ -172,6 +167,7 @@ export class ProviderCliRoutes {
       }
       try {
         if (!Buffer.isBuffer(request.body)) throw new Error('no-json-body');
+        this.calls?.recordRequestBytes(request, request.body.byteLength);
         const body = JSON.parse(request.body.toString('utf8')) as unknown;
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('not-an-object');
         this.capabilities.assertRequestBinding(context.grant, body);

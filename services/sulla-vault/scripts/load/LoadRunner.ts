@@ -6,14 +6,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
-import { DesktopStreamClient, type StreamCall, type StreamCallOutcome } from './DesktopStreamClient.js';
+import { ProviderCliStreamClient, type ProviderCliStreamCall, type StreamCallOutcome } from './ProviderCliStreamClient.js';
 import { LoadOptionsParser, type LoadOptions } from './LoadOptions.js';
 import { LoadReport } from './Report.js';
 import { MetricsSampler, type ResourceSummary } from './MetricsSampler.js';
 import { CertificateFactory, MachineCapacityGuard, ProcessHandleReader, type MachineCapacity } from './TestAssets.js';
+import { SustainedThroughputRunner, type SustainedThroughputSummary } from './SustainedThroughputRunner.js';
 import { SyntheticUpstream, type SyntheticUpstreamSnapshot } from './SyntheticUpstream.js';
 import { TestVaultInstance, type SyntheticServiceIdentities } from './TestVaultInstance.js';
 import { VaultProbeClient, type ProbeResult } from './VaultProbeClient.js';
@@ -78,10 +78,10 @@ export class VaultLoadRunner {
     }
     let vault: TestVaultInstance | undefined;
     let upstreamStarted = false;
-    let streamClient: DesktopStreamClient | undefined;
+    let streamClient: ProviderCliStreamClient | undefined;
     let probes: VaultProbeClient | undefined;
     let probeAgentClosed = false;
-    let transportClosed = false;
+    let clientAgentClosed = false;
     let summary: Record<string, unknown> | undefined;
     try {
       const upstreamAddress = await upstream.start();
@@ -96,25 +96,24 @@ export class VaultLoadRunner {
         identities,
       });
       await vault.start();
-      const { principalId } = await vault.provisionSyntheticCredential();
+      const { principalId, capability } = await vault.provisionSyntheticCredential();
       process.env.XDG_DATA_HOME = join(this.tempDirectory, 'xdg-data');
-      streamClient = new DesktopStreamClient(vault.origin, upstreamAddress.origin, principalId, identities);
-      await streamClient.create();
+      streamClient = new ProviderCliStreamClient(vault.origin, capability, certificates.vaultCertificatePem);
       probes = new VaultProbeClient(vault.origin, upstreamAddress.origin, principalId, identities, certificates.vaultCertificatePem);
 
       const body = this.syntheticProviderBody(this.options.bodyKb);
       const baseline = await this.singleCallBaseline(streamClient, vault, upstream, body);
       const mainHoldSeconds = this.options.durationSeconds || this.options.holdSeconds;
       const main = await this.saturationRun(streamClient, vault, upstream, probes, body, baseline, mainHoldSeconds);
+      const throughput = await this.sustainedThroughputRun(streamClient, upstream, this.syntheticProviderBody(Math.min(this.options.bodyKb, 10)));
       const cancellation = await this.cancelAndRecover(streamClient, vault, upstream, body, this.options.cancelCount);
       let processStatus = await vault.status();
-      const desktopTransportConnections = await this.readDesktopTransportConnectionSetting();
       let vaultRuntimeMetrics: Record<string, unknown> = {};
       try { vaultRuntimeMetrics = await vault.readMetrics(); } catch { /* preserve heap-OOM and exit status in the report */ }
 
       // Close owned client pools before comparing post-run fd/socket counts.
       await streamClient.close();
-      transportClosed = true;
+      clientAgentClosed = true;
       await probes.close();
       probeAgentClosed = true;
       if (upstreamStarted) {
@@ -155,6 +154,8 @@ export class VaultLoadRunner {
           bodyKb: this.options.bodyKb,
           cancelCount: this.options.cancelCount,
           durationSeconds: this.options.durationSeconds,
+          throughputConcurrency: this.options.throughputConcurrency,
+          throughputWindowSeconds: this.options.throughputWindowSeconds,
           effectiveMainHoldSeconds: mainHoldSeconds,
           maximumAllowedConnections: 1_000,
           softVaultRssLimitMiB: SOFT_VAULT_LIMIT_MIB,
@@ -167,11 +168,11 @@ export class VaultLoadRunner {
           realVaultPortTouched: false,
         },
         transport: {
-          path: 'DesktopVaultTransport.fetchStream -> Node undici Agent + repository TLS-pin connector',
-          electronSessionFactoryInvocations: 0,
-          desktopUndiciAgentConnectionsFromSource: desktopTransportConnections,
+          path: 'CLI capability-authenticated POST /v1/provider-cli/openai/v1/responses -> shared vault broker stream pipeline',
+          desktopRoundTrips: 0,
+          providerCliUndiciAgentMaxConnections: 1_000,
           vaultHttpsServerMaxConnections: vaultRuntimeMetrics.httpsServerMaxConnections ?? null,
-          desktopUndiciMaxObservedUpstreamStreams: (main.upstreamMetrics as SyntheticUpstreamSnapshot).maxConcurrentStreams,
+          providerCliMaxObservedUpstreamStreams: (main.upstreamMetrics as SyntheticUpstreamSnapshot).maxConcurrentStreams,
           vaultOutboundHttpsGlobalAgentMaxSockets: vaultRuntimeMetrics.outboundAgentMaxSockets ?? null,
           vaultUvThreadpoolSize: vaultRuntimeMetrics.uvThreadpoolSize ?? 16,
           productionPostgresPoolMax: 10,
@@ -200,6 +201,13 @@ export class VaultLoadRunner {
             exitSignal: processStatus.signal,
           },
         },
+        performanceMetrics: {
+          concurrentInFlightRequests: {
+            requested: this.options.concurrency,
+            observedPeak: main.phase.maxConcurrentStreams,
+          },
+          sustainedThroughput: throughput,
+        },
         acceptance: {
           requestedStreamConcurrency: this.options.concurrency,
           observedPeakUpstreamStreams: main.phase.maxConcurrentStreams,
@@ -216,6 +224,7 @@ export class VaultLoadRunner {
           vaultRssWithin768MiB: resource.vaultRssPeakMiB === null ? null : resource.vaultRssPeakMiB < SOFT_VAULT_LIMIT_MIB,
           vaultHeapOom: processStatus.heapOom,
           clientProcessNodeVersion: process.version,
+          sustainedThroughputWindowCompleted: throughput.completedWithinWindow > 0,
         },
         cancellationRecovery: cancellation,
         socketAudit: {
@@ -229,14 +238,14 @@ export class VaultLoadRunner {
         cleanup: {
           upstreamStopped: !upstreamStarted,
           vaultProcessExited,
-          desktopTransportAgentClosed: transportClosed,
+          providerCliAgentClosed: clientAgentClosed,
           probeAgentClosed,
           tempDirectoryRemoved: false,
         },
       };
       summary = summaryObject;
     } finally {
-      if (streamClient && !transportClosed) await streamClient.close().catch(() => undefined);
+      if (streamClient && !clientAgentClosed) await streamClient.close().catch(() => undefined);
       if (probes && !probeAgentClosed) await probes.close().catch(() => undefined);
       if (upstreamStarted) await upstream.stop().catch(() => undefined);
       if (vault) await vault.stop().catch(() => undefined);
@@ -248,7 +257,7 @@ export class VaultLoadRunner {
   }
 
   private async singleCallBaseline(
-    client: DesktopStreamClient,
+    client: ProviderCliStreamClient,
     vault: TestVaultInstance,
     upstream: SyntheticUpstream,
     body: Record<string, unknown>,
@@ -275,7 +284,7 @@ export class VaultLoadRunner {
   }
 
   private async saturationRun(
-    client: DesktopStreamClient,
+    client: ProviderCliStreamClient,
     vault: TestVaultInstance,
     upstream: SyntheticUpstream,
     probes: VaultProbeClient,
@@ -332,8 +341,16 @@ export class VaultLoadRunner {
     return { phase, probes: shortCalls, resources, upstreamMetrics };
   }
 
+  private async sustainedThroughputRun(
+    client: ProviderCliStreamClient,
+    upstream: SyntheticUpstream,
+    body: Record<string, unknown>,
+  ): Promise<SustainedThroughputSummary> {
+    return new SustainedThroughputRunner(client, upstream, this.options).run(body);
+  }
+
   private async cancelAndRecover(
-    client: DesktopStreamClient,
+    client: ProviderCliStreamClient,
     vault: TestVaultInstance,
     upstream: SyntheticUpstream,
     body: Record<string, unknown>,
@@ -412,7 +429,7 @@ export class VaultLoadRunner {
     };
   }
 
-  private makeCalls(client: DesktopStreamClient, count: number, holdSeconds: number, body: Record<string, unknown>): StreamCall[] {
+  private makeCalls(client: ProviderCliStreamClient, count: number, holdSeconds: number, body: Record<string, unknown>): ProviderCliStreamCall[] {
     return Array.from({ length: count }, () => client.open({ holdSeconds, body }));
   }
 
@@ -492,16 +509,4 @@ export class VaultLoadRunner {
     try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
   }
 
-  private async readDesktopTransportConnectionSetting(): Promise<{ control: number | null; stream: number | null }> {
-    const currentFile = fileURLToPath(import.meta.url);
-    const source = await readFile(join(dirname(currentFile), '../../../../pkg/sulla-desktop/vault-broker/desktopTransport.ts'), 'utf8');
-    const control = /const\s+VAULT_CONTROL_CONNECTIONS\s*=\s*(\d+)/m.exec(source);
-    const stream = /const\s+VAULT_STREAM_CONNECTIONS\s*=\s*(\d+)/m.exec(source);
-    // Main's pre-#2970 transport embeds the 64-connection limit directly in its dispatcher.
-    const legacyStream = /createNodeStreamDispatcher\(\):\s*Agent\s*\{\s*return\s+new Agent\(\{\s*connections:\s*(\d+)/s.exec(source);
-    return {
-      control: control ? Number(control[1]) : null,
-      stream: stream ? Number(stream[1]) : legacyStream ? Number(legacyStream[1]) : null,
-    };
-  }
 }

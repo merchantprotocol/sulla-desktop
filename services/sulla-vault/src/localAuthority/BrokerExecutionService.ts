@@ -17,13 +17,14 @@ import { LocalVaultError } from './LocalVaultError.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
+import type { ProviderCliExecutionInput, ProviderCliExecutionPort } from './ProviderCliExecution.js';
 
 /**
  * The broker's HTTP entry points: one-shot and streamed execution, OAuth token mutations
  * serialized per account, agent-usable item listing and ask-first approvals.
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
-export class BrokerExecutionService {
+export class BrokerExecutionService implements ProviderCliExecutionPort {
   private readonly staleRefreshWarnings = new Set<string>();
   constructor(private readonly host: LocalAuthorityHost) {}
 
@@ -130,6 +131,54 @@ export class BrokerExecutionService {
       }
       throw error;
     }
+  }
+
+  /** Provider-shaped CLI calls reuse the exact broker preparation and stream pipeline. */
+  async executeProviderCli(input: ProviderCliExecutionInput, sink: BrokerStreamSink, timeline?: CallTimeline): Promise<void> {
+    if (input.signal.aborted) throw new LocalVaultError('upstream_failed', 499, 'Provider CLI client disconnected');
+    const grant = input.grant;
+    const integrationId = grant.integrationId;
+    let url: string;
+    let injections: BrokerExecuteRequest['injections'];
+
+    if (input.operation === 'anthropic.messages' && grant.provider === 'anthropic' &&
+      (integrationId === 'anthropic' || integrationId === 'claude-code') && grant.authMode === 'api_key') {
+      url = 'https://api.anthropic.com/v1/messages';
+      injections = [{ field: 'api_key', target: 'header', name: 'x-api-key', scheme: 'raw' }];
+    } else if (input.operation === 'openai.responses' && grant.provider === 'openai' && integrationId === 'codex' && grant.authMode === 'chatgpt_oauth') {
+      url = 'https://chatgpt.com/backend-api/codex/responses';
+      injections = [
+        { field: 'access_token', target: 'header', name: 'authorization', scheme: 'Bearer' },
+        { field: 'chatgpt_account_id', target: 'header', name: 'chatgpt-account-id', scheme: 'raw' },
+      ];
+    } else if (input.operation === 'openai.responses' && grant.provider === 'openai' && integrationId === 'openai' && grant.authMode === 'api_key') {
+      url = 'https://api.openai.com/v1/responses';
+      injections = [{ field: 'api_key', target: 'header', name: 'authorization', scheme: 'Bearer' }];
+    } else if (input.operation === 'openai.chat_completions' && grant.provider === 'openai' && integrationId === 'openai' && grant.authMode === 'api_key') {
+      url = 'https://api.openai.com/v1/chat/completions';
+      injections = [{ field: 'api_key', target: 'header', name: 'authorization', scheme: 'Bearer' }];
+    } else {
+      throw new LocalVaultError('provider_cli_lease_denied', 403, 'Provider CLI operation is not authorized');
+    }
+
+    const request: BrokerExecuteRequest = {
+      claims: {
+        sub: grant.subjectId,
+        agent_id: grant.agentId,
+        pod_id: grant.containerId,
+        job_id: grant.jobId,
+        credential_scope: { integration_id: integrationId, account_id: grant.accountId },
+      },
+      operation: 'provider.cli',
+      ref: { integrationId, accountId: grant.accountId },
+      url,
+      method: 'POST',
+      headers: { ...input.headers, 'x-sulla-call-id': input.callId },
+      body: input.body,
+      injections,
+      responseType: 'stream',
+    };
+    await this.executeStream(request, this.host.config.brokerServiceId, this.host.config.brokerServiceToken, sink, timeline);
   }
 
   private async executeOAuthMutation(
