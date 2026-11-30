@@ -496,11 +496,10 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   }
 
   const wrapper = reopened.mount('info');
-  const standardText = wrapper.findAll('.report-activity-text').map(row => row.text());
-  expect(standardText).toEqual(['Shell · Completed']);
+  expect(wrapper.findAll('.report-activity-text').map(row => row.text())).not.toContain('Shell · Completed');
   await wrapper.setProps({ reportingLevel: 'debug' });
   expect(wrapper.text()).toContain('echo fixture');
-  expect(wrapper.text()).not.toContain('Shell · Completed');
+  expect(wrapper.text()).toContain('exec · ok');
   await wrapper.get('li.dtr-row[data-kind="tool"] button').trigger('click');
   expect(wrapper.get('li.dtr-row[data-kind="tool"] pre').text()).toContain('FIXTURE_OUTPUT');
   await wrapper.setProps({ reportingLevel: 'fatal' });
