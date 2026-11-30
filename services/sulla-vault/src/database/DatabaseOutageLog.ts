@@ -15,10 +15,11 @@ export class DatabaseOutageLog {
     private readonly logger: Pick<typeof console, 'warn'> = console,
   ) {}
 
-  warn(error: unknown): void {
+  warn(error: unknown, callId?: string): void {
     const now = this.clock();
     if (now - this.lastOutageLog < 30_000) return;
     this.lastOutageLog = now;
-    this.logger.warn(`sulla-vault: Postgres unavailable, requests return 503 until it recovers (${ this.errors.describe(error) })`);
+    const safeCallId = callId?.replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 128);
+    this.logger.warn(`sulla-vault: Postgres unavailable${ safeCallId ? ` callId=${ safeCallId }` : '' }, requests return 503 until it recovers (${ this.errors.describe(error) })`);
   }
 }

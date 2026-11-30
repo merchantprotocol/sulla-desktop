@@ -23,7 +23,9 @@ RUN cd packages/vault-crypto && npm prune --omit=dev \
  && cd /app/services/sulla-vault && npm prune --omit=dev
 
 FROM node:24-alpine AS runtime
+ARG SULLA_VAULT_COMMIT_SHA=unknown
 ENV NODE_ENV=production
+ENV SULLA_VAULT_COMMIT_SHA=${SULLA_VAULT_COMMIT_SHA}
 # DNS, crypto and filesystem work share the libuv thread pool.
 ENV UV_THREADPOOL_SIZE=16
 WORKDIR /app/services/sulla-vault

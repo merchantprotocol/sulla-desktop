@@ -102,7 +102,15 @@ export class BrokerCredentialFields {
 
   static redact(value: string, secrets: string[]): string {
     let next = value;
-    for (const secret of secrets.filter(Boolean).sort((a, b) => b.length - a.length)) {
+    const variants = new Set<string>();
+    for (const secret of secrets.filter(Boolean)) {
+      variants.add(secret);
+      variants.add(`Bearer ${ secret }`);
+      variants.add(`Bot ${ secret }`);
+      variants.add(`Token ${ secret }`);
+      variants.add(encodeURIComponent(secret));
+    }
+    for (const secret of [...variants].sort((a, b) => b.length - a.length)) {
       next = next.split(secret).join('[REDACTED]');
     }
     return next;

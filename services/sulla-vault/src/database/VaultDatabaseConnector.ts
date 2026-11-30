@@ -4,9 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import pg from 'pg';
+import { performance } from 'node:perf_hooks';
 
 import type { VaultConfig } from '../config.js';
-import type { Database } from '../db.js';
+import type { Database, DatabaseQueryTiming } from '../db.js';
 import { PostgresVaultDatabaseRepository } from '../repositories/PostgresVaultDatabaseRepository.js';
 import type { DatabaseOutageLog } from './DatabaseOutageLog.js';
 import type { DatabaseReadiness } from './DatabaseReadiness.js';
@@ -38,13 +39,13 @@ export class VaultDatabaseConnector {
 
   async connect(config: VaultConfig): Promise<Database> {
     await this.readiness.untilReady('database setup', () => this.ensureVaultDatabase(config));
-    const db = this.survivePoolErrors(this.createPool({
+    const db = this.instrumentPool(this.survivePoolErrors(this.createPool({
       connectionString:        config.databaseUrl,
       max:                     10,
       // Fail fast when the pool is starved instead of queueing callers forever.
       connectionTimeoutMillis: 10_000,
       idleTimeoutMillis:       30_000,
-    }));
+    })));
     const probe = new PostgresVaultDatabaseRepository(db);
     await this.readiness.untilReady('connect', () => probe.ping());
     return db;
@@ -60,5 +61,31 @@ export class VaultDatabaseConnector {
       this.outageLog.warn(error);
     });
     return pool;
+  }
+
+  /** Attach an explicit acquire/query split for the broker credential read path. */
+  private instrumentPool(pool: pg.Pool): Database {
+    const database = pool as Database;
+    database.withPoolQuery = <T>(operation: (client: pg.PoolClient) => Promise<T>, timing: DatabaseQueryTiming): Promise<T> =>
+      this.withPoolQuery(pool, operation, timing);
+    return database;
+  }
+
+  private async withPoolQuery<T>(
+    pool: pg.Pool,
+    operation: (client: pg.PoolClient) => Promise<T>,
+    timing: DatabaseQueryTiming,
+  ): Promise<T> {
+    const waitingAt = performance.now();
+    let client!: pg.PoolClient;
+    try { client = await pool.connect(); }
+    finally { timing.onPoolWait(performance.now() - waitingAt); }
+
+    const queryStartedAt = performance.now();
+    try { return await operation(client); }
+    finally {
+      try { timing.onQuery(performance.now() - queryStartedAt); }
+      finally { client.release(); }
+    }
   }
 }
