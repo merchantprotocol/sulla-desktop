@@ -25,10 +25,6 @@ vi.mock('@pkg/composables/useBrowserTabs', () => ({ useBrowserTabs: () => ({ cre
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: vi.fn(async(_key: string, fallback: unknown) => fallback), set: vi.fn() } }));
 vi.mock('@pkg/pages/chat/composables/useArtifactMentions', () => ({ useArtifactMentions: () => ({ prefetch: vi.fn(), list: vi.fn(async() => []) }) }));
 vi.mock('@pkg/pages/chat/composables/useCommandPopover', () => ({ useCommandPopover: vi.fn() }));
-vi.mock('@pkg/pages/chat/composables/useDockPosition', async() => {
-  const { ref } = await import('vue');
-  return { DockPositions: { use: () => ({ position: ref('bottom'), setPosition: vi.fn() }) } };
-});
 vi.mock('@pkg/pages/chat/composables/useSelectionLabel', async() => {
   const { computed } = await import('vue');
   return { useSelectionLabel: () => ({ label: computed(() => 'Fixture model'), title: computed(() => 'Fixture model') }) };

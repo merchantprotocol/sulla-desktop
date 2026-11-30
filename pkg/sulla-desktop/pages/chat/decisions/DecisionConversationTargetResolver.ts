@@ -5,9 +5,11 @@
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
-/** Finds the visible root conversation for an escalated card, not its hidden requester thread. */
+/** Finds the visible conversation that shows a decision's card, not its hidden requester thread. */
 export class DecisionConversationTargetResolver {
   resolve(record: DecisionRecord): string {
+    // DecisionService saved where it placed the card (the nearest visible chat, which may be an agent tab).
+    if (record.cardConversationId) return record.cardConversationId;
     const humanRoot = record.route?.chain.filter(entry => entry.kind === 'human').at(-1)?.threadId;
     if (humanRoot) return humanRoot;
 

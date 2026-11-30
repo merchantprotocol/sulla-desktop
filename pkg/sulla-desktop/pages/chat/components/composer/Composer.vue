@@ -32,7 +32,7 @@
         :request="shelfRequest"
         @close="shelfRequest = null"
       />
-      <!-- Kept mounted in the side dock (it also drives the tab dots); the tabs and lanes show its content there. -->
+      <!-- The status line above the message box: the agents' live actions. It also drives the tab dots. -->
       <div class="composer-up-row">
         <div class="dock-status">
           <slot name="status-line">
@@ -50,18 +50,6 @@
               @consumed="threadActivity.consumeCheckIns()"
               @shown="threadActivity?.statusItemShown($event)"
             />
-            <span class="dock-divider" aria-hidden="true" />
-            <button
-              type="button"
-              class="dock-move"
-              :class="{ on: drawerOpen }"
-              :title="drawerOpen ? 'Close the side panel' : 'Open the side panel'"
-              :aria-label="drawerOpen ? 'Close the side panel' : 'Open the side panel: agents, results, decisions and files'"
-              :aria-pressed="drawerOpen"
-              @click="setPosition(drawerOpen ? 'bottom' : 'side')"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
-            </button>
           </slot>
         </div>
         <div class="composer-agent-picker">
@@ -261,7 +249,6 @@ import type { StatusRollupItem } from './StatusRollupQueue';
 import { FIRST_RUN_STARTER_PROMPT_KEY } from '../../../firstRunStarter';
 import { useArtifactMentions } from '../../composables/useArtifactMentions';
 import { useCommandPopover } from '../../composables/useCommandPopover';
-import { DockPositions } from '../../composables/useDockPosition';
 import { useSelectionLabel } from '../../composables/useSelectionLabel';
 import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
 import { useUseCaseSuggestions } from '../../composables/useUseCaseSuggestions';
@@ -489,10 +476,6 @@ const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.
 const canContinueFromSend = computed(() => !remoteChat.remote.value && canContinue(controller.runState.value));
 const { label: selectionLabel, title: selectionTitle } = useSelectionLabel();
 const modelInitial = computed(() => selectionLabel.value.trim().charAt(0).toUpperCase() || 'S');
-
-// ─── Right drawer (side dock): the status row's button opens or closes it ───
-const { position: dockPosition, setPosition } = DockPositions.use();
-const drawerOpen = computed(() => dockPosition.value === 'side');
 
 // ─── Voice state bridge ────────────────────────────────────────────
 const isRecording  = computed(() => controller.voice.value.phase === 'recording');
@@ -1178,20 +1161,6 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
   background: transparent; color: var(--text-muted); font-size: 17px; line-height: 1;
 }
 .reply-chip-x:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
-
-/* ─── Side panel toggle ─── */
-/* The move button sits at the end of the status row: a hairline, then a quiet icon button. */
-.dock-divider { flex: none; width: 1px; height: 18px; background: var(--border-default); }
-.dock-move {
-  flex: none; display: grid; place-items: center; width: 30px; height: 30px; margin: 0 6px;
-  border: 1px solid transparent; border-radius: 8px; background: none; cursor: pointer;
-  color: color-mix(in srgb, var(--text-primary) 72%, var(--bg-surface));
-  transition: background-color .15s cubic-bezier(.22, 1, .36, 1), color .15s cubic-bezier(.22, 1, .36, 1);
-}
-.dock-move:hover { background: color-mix(in srgb, var(--text-primary) 8%, transparent); color: var(--text-primary); }
-.dock-move:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.dock-move svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
-.dock-move.on { color: var(--primary-color-text-override, var(--accent)); }
 </style>
 <style scoped src="../../styles/composer-field.css"></style>
 

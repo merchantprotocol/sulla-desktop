@@ -25,6 +25,7 @@ import { SullaFilesIpcUploadService } from './SullaFilesIpcUploadService';
 import { OrgFilesDesktopRuntime } from './cloud/orgFiles/OrgFilesDesktopRuntime';
 import { openUrlInApp } from '@pkg/window';
 import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
+import { CHAT_PANE_WEB_PARTITION } from '@pkg/shared/chatPaneWeb';
 
 import type { Protocol } from 'electron';
 import type { SullaFilesClient } from './sullaFilesClient';
@@ -71,6 +72,18 @@ export class SullaFilesIpcProvider {
       url => preview.allowsCapabilityOrigin(url),
       INLINE_HTML_PREVIEW_PARTITION,
       logger,
+    ).install();
+    // The chat pane's browser: public web pages as top-level guests, same isolation, its own in-memory session.
+    // It keeps an HTTP cache for browsing (back/forward, reloads); the partition is not `persist:`, so it lives in memory only.
+    new InlineHtmlPreviewSessionPolicy(
+      Electron.session.fromPartition(CHAT_PANE_WEB_PARTITION),
+      Electron.app,
+      openUrlInApp,
+      () => false,
+      CHAT_PANE_WEB_PARTITION,
+      logger,
+      undefined,
+      InlineHtmlPreviewSessionPolicy.PUBLIC_WEB,
     ).install();
     const previewRead = new SullaFilesIpcPreviewReadService(api);
     this.deps.registerUseCaseSuggestions(watcher);
