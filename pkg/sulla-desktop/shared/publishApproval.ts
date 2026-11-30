@@ -59,7 +59,8 @@ export class PublishApprovalViewBuilder {
     const itemKind = payload.itemKind;
     const allowedKinds: UseCaseKind[] = ['agent', 'skill', 'workflow', 'function', 'recipe'];
     const supersededBy = payload.supersededBy;
-    const settledBy = compatible.settledBy ?? compatible.answeredBy?.label ?? compatible.answeredBy?.agentId
+    const settledBy = compatible.settledBy ?? compatible.answeredBy?.label
+      ?? (compatible.answeredBy?.kind === 'agent' ? compatible.answeredBy.agentId : undefined)
       ?? (compatible.answeredBy?.kind === 'human' ? 'human' : null);
 
     return {
