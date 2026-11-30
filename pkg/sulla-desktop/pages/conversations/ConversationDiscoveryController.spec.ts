@@ -27,6 +27,20 @@ describe('ConversationDiscoveryController', () => {
     expect(cards.find(card => card.id === 'a')?.joined).toBe(true);
   });
 
+  it('shows Joined for a server the viewer owns even when Discover says joined:false', async () => {
+    // risk: membership; the owner was offered Join on their own server's Discover card
+    const fake = gateway();
+    const controller = new ConversationDiscoveryController(fake, undefined, () => ['a']);
+    await controller.load();
+    const cards = controller.props().sections.others;
+    expect(cards.find(card => card.id === 'a')?.joined).toBe(true);
+    expect(cards.find(card => card.id === 'b')?.joined).toBe(true);
+    // Unknown ids change nothing.
+    const before = controller.state.version;
+    controller.applyKnownMemberships(['missing']);
+    expect(controller.state.version).toBe(before);
+  });
+
   it('runs one membership request at a time', async () => {
     // risk: duplicate writes; a double click must not send two joins
     const fake = gateway();

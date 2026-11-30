@@ -147,8 +147,9 @@ export class MemberRailGrouper {
 
   private personRow(placed: PlacedMember, currentUserId: string | undefined, tag?: RowTag): ConversationMemberRailRow {
     const { member, person } = placed;
-    const isSelf = member.userId === currentUserId;
-    const name = person?.displayName.trim() || 'Member';
+    const isSelf = !!currentUserId && member.userId === currentUserId;
+    // The viewer is always "You" (with their role tag), named or not; other unnamed people read "Member", never an id.
+    const name = person?.displayName.trim() || (isSelf ? 'You' : 'Member');
     const presence = person?.presence;
     const subtitle = presence && presence !== 'offline' ? PRESENCE_LABEL[presence] : undefined;
     return {

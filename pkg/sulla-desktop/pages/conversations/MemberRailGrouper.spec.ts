@@ -85,6 +85,22 @@ describe('MemberRailGrouper', () => {
     expect(totalRows(pub)).toBe(3);
   });
 
+  it('labels the viewer\'s own unnamed row "You" with their real role, and other unnamed people "Member"', () => {
+    // risk: identity; the owner read their own row as "Member" and could not tell it was them
+    const view = new MemberRailGrouper().build(input({
+      layout: 'public', currentUserId: 'user-me', people: [],
+      members: [{ userId: 'user-me', role: 'owner' }, { userId: 'user-other', role: 'admin' }],
+    }));
+    const rows = view.groups.flatMap(group => group.members);
+    const self = rows.find(row => row.id === 'user-me');
+    const other = rows.find(row => row.id === 'user-other');
+    expect(self?.displayName).toBe('You');
+    expect(self?.tag?.label).toBe('Owner');
+    expect(self?.initials).not.toBe('ME');
+    expect(other?.displayName).toBe('Member');
+    expect(rows.some(row => row.displayName === 'user-other')).toBe(false);
+  });
+
   it('counts a user repeated by the members route only once', () => {
     // risk: data accuracy; duplicate API rows must not inflate counts
     const view = new MemberRailGrouper().build(input({ members: [{ userId: 'u', role: 'member' }, { userId: 'u', role: 'admin' }] }));
