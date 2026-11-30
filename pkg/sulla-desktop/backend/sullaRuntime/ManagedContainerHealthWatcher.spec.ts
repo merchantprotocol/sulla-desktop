@@ -5,7 +5,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ContainerHealPlanner, UserStoppedContainers } from '../sullaContainerHealth';
+import { ContainerHealPlanner, STATEFUL_GRACE_MS, UserStoppedContainers } from '../sullaContainerHealth';
+import { reconcileComposeService } from '../sullaServiceReconcile';
 import { ManagedContainerHealthWatcher } from './ManagedContainerHealthWatcher';
 
 class Cancelled extends Error {}
@@ -93,5 +94,62 @@ describe('ManagedContainerHealthWatcher', () => {
     await health.runHealAction({ kind: 'restart', container: 'sulla_redis', service: 'redis' } as any, ['docker', 'compose']);
 
     expect(onFilesRestarted).toHaveBeenCalledTimes(2);
+  });
+
+  // risk: data loss — a slow or unhealthy running vault must never be restarted or recreated by health supervision
+  it('leaves a running unhealthy vault untouched and logs its measured health-check latency', async() => {
+    const entry = { service: 'sulla_vault', container: 'sulla_vault' };
+    const startedAt = new Date(Date.now() - STATEFUL_GRACE_MS - 1).toISOString();
+    const healthStartedAt = new Date(Date.now() - 500).toISOString();
+    const healthEndedAt = new Date(Date.now() - 375).toISOString();
+
+    execCommand.mockImplementation(async(_options: unknown, ...command: string[]) => {
+      if (command[1] === 'ps') return 'sulla_vault\tsulla\tsulla_vault\n';
+      if (command[1] === 'inspect') return `running unhealthy ${ startedAt } ${ healthStartedAt } ${ healthEndedAt } 1`;
+
+      return '';
+    });
+    watcher().watch(() => undefined, ['docker', 'compose'], [entry], vi.fn());
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'restart', '--time', '10', 'sulla_vault');
+    expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'sulla_vault');
+    expect(vi.mocked(console.warn).mock.calls.some(([message]) =>
+      String(message).includes('sulla_vault is running but health is unhealthy')
+      && String(message).includes('last health check took 125 ms')
+      && String(message).includes('leaving it alone'))).toBe(true);
+  });
+
+  // risk: availability — an exited vault must start through normal compose up, never force-recreate
+  it('starts an exited vault through a non-forced compose up', async() => {
+    const entry = { service: 'sulla_vault', container: 'sulla_vault' };
+    const run = vi.fn(async() => undefined);
+    const starts: Promise<void>[] = [];
+
+    execCommand.mockImplementation(async(_options: unknown, ...command: string[]) => {
+      if (command[1] === 'ps') return 'sulla_vault\tsulla\tsulla_vault\n';
+      if (command[1] === 'inspect') return `exited unhealthy ${ new Date(Date.now() - 30_000).toISOString() }`;
+
+      return '';
+    });
+    watcher().watch(() => undefined, ['docker', 'compose'], [entry], (missing) => {
+      for (const service of missing) {
+        starts.push(reconcileComposeService({ composeCommand: ['docker', 'compose'], service: service.service, run }));
+      }
+    });
+    await vi.advanceTimersByTimeAsync(45_000);
+    await Promise.all(starts);
+
+    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith('docker', 'compose', 'up', '-d', '--no-deps', 'sulla_vault');
+  });
+
+  // risk: data loss — stale or accidental planner actions cannot restart or recreate the vault
+  it('rejects restart and recreate actions for the vault as a final safety boundary', async() => {
+    await watcher().runHealAction({ kind: 'restart', container: 'sulla_vault', service: 'sulla_vault' } as any, ['docker', 'compose']);
+    await watcher().runHealAction({ kind: 'recreate', container: 'sulla_vault', service: 'sulla_vault' } as any, ['docker', 'compose']);
+
+    expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'restart', '--time', '10', 'sulla_vault');
+    expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'sulla_vault');
   });
 });

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { VaultHealthMonitor } from '../../../../vault-broker/vaultHealth';
 import { ModelRecoveryPolicy } from '../../../languagemodels/ModelRecoveryPolicy';
@@ -15,6 +15,8 @@ import { VaultAvailabilityGate } from '../../../languagemodels/vaultGate';
 import type { VaultGate } from '../../../languagemodels/vaultGate';
 
 const exitFault = () => new CliFaultError('process_exit', 'Claude Code: claude exited with code 1');
+
+afterEach(() => vi.useRealTimers());
 
 /** A gate whose vault failed during the run and comes back (or not) when waited on. */
 function gate(kind: 'locked' | 'unreachable' | undefined, comesBack: boolean): VaultGate & { waits: number } {
@@ -72,10 +74,11 @@ describe('vault health from bridge failures', () => {
 
 describe('VaultAvailabilityGate', () => {
   // risk: a run that never resumes after the user unlocks the vault
-  it('returns true and clears the recorded failure once the probe reports unlocked', async() => {
+  it('returns true and clears the recorded failure as soon as the probe recovers', async() => {
     const health = new VaultHealthMonitor();
-    const probe = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    const gate = new VaultAvailabilityGate(health, 1_000, 1, probe);
+    const probe = vi.fn().mockResolvedValueOnce('unreachable').mockResolvedValueOnce('unlocked');
+    const gate = new VaultAvailabilityGate(health, 1_000, 1,
+      probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
 
     health.record('locked', 0);
     expect(gate.failureSince(0)).toBe('locked');
@@ -84,19 +87,52 @@ describe('VaultAvailabilityGate', () => {
     expect(health.failureSince(0)).toBeUndefined();
   });
 
-  // risk: a run waiting forever on a vault that never comes back
-  it('returns false after the deadline and keeps the failure', async() => {
+  // risk: a run holding resources for minutes while an unreachable vault is retried
+  it('fails with a typed unavailable error within the short retry bound', async() => {
     const health = new VaultHealthMonitor();
-    const gate = new VaultAvailabilityGate(health, 5, 1, async() => false);
+    const gate = new VaultAvailabilityGate(health, 50, 1,
+      (async() => 'unreachable') as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
 
     health.record('unreachable', 0);
-    await expect(gate.waitUntilAvailable()).resolves.toBe(false);
+    vi.useFakeTimers();
+    const start = Date.now();
+    const pending = gate.waitUntilAvailable();
+    await vi.runAllTimersAsync();
+    await expect(pending).rejects.toMatchObject({ name: 'VaultUnavailableError' });
+    expect(Date.now() - start).toBeLessThanOrEqual(50);
     expect(health.failureSince(0)).toBe('unreachable');
   });
 
+  // risk: a locked vault burning the retry window and holding caller resources
+  it('fails immediately with the clear locked-vault error', async() => {
+    const probe = vi.fn(async() => 'locked' as const);
+    const gate = new VaultAvailabilityGate(new VaultHealthMonitor(), 5_000, 100,
+      probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
+
+    const error = await gate.waitUntilAvailable().catch(error => error);
+
+    expect(error).toMatchObject({ name: 'VaultLockedError', message: 'vault is locked' });
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
+  // risk: a recovered vault being treated as down by a stale negative cache
+  it('probes again on the next call and succeeds immediately after recovery', async() => {
+    let available = false;
+    const health = new VaultHealthMonitor();
+    const probe = vi.fn(async() => available ? 'unlocked' as const : 'unreachable' as const);
+    const gate = new VaultAvailabilityGate(health, 10, 1,
+      probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
+
+    await expect(gate.waitUntilAvailable()).rejects.toMatchObject({ name: 'VaultUnavailableError' });
+    available = true;
+    await expect(gate.waitUntilAvailable()).resolves.toBe(true);
+    expect(health.failureSince(0)).toBeUndefined();
+  });
+
   it('returns false without probing when the run is already aborted', async() => {
-    const probe = vi.fn(async() => true);
-    const gate = new VaultAvailabilityGate(new VaultHealthMonitor(), 1_000, 1, probe);
+    const probe = vi.fn(async() => 'unlocked' as const);
+    const gate = new VaultAvailabilityGate(new VaultHealthMonitor(), 1_000, 1,
+      probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
 
     await expect(gate.waitUntilAvailable(AbortSignal.abort())).resolves.toBe(false);
     expect(probe).not.toHaveBeenCalled();
@@ -107,9 +143,10 @@ describe('VaultAvailabilityGate', () => {
     const probe = vi.fn(async() => {
       controller.abort();
 
-      return false;
+      return 'unreachable' as const;
     });
-    const gate = new VaultAvailabilityGate(new VaultHealthMonitor(), 60_000, 1, probe);
+    const gate = new VaultAvailabilityGate(new VaultHealthMonitor(), 60_000, 1,
+      probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
 
     await expect(gate.waitUntilAvailable(controller.signal)).resolves.toBe(false);
     expect(probe).toHaveBeenCalledTimes(1);
@@ -139,7 +176,7 @@ describe('CLI recovery with a vault outage', () => {
       { canRetry: () => true, backoffMs: 0, vaultGate: gate('unreachable', false) }).catch(e => e);
 
     expect(locked).toBeInstanceOf(VaultLocked);
-    expect(locked.message).toMatch(/Password Vault is locked/);
+    expect(locked.message).toBe('vault is locked');
     expect(unreachable).toBeInstanceOf(VaultUnreachable);
   });
 
