@@ -29,11 +29,17 @@ import { VaultRequestPipeline } from './http/VaultRequestPipeline.js';
 import { VaultRepositories } from './repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactory.js';
 import type { VaultProfileSession } from './profiles/VaultProfileSession.js';
+import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
 
 import type { VaultConfig } from './config.js';
 import type { Database } from './db.js';
 
-export interface VaultApplicationOptions { localAuthority?: LocalVaultAuthority; profileSession?: VaultProfileSession }
+export interface VaultApplicationOptions {
+  localAuthority?: LocalVaultAuthority;
+  profileSession?: VaultProfileSession;
+  callInstrumentation?: VaultCallInstrumentation;
+  buildCommitSha?: string;
+}
 
 /**
  * Composition root of the local vault HTTP API: builds the shared authorities once and mounts
@@ -61,6 +67,7 @@ export class VaultApplication {
   build(): express.Express {
     const { db, config } = this;
     const app = express();
+    const callInstrumentation = this.options.callInstrumentation ?? new VaultCallInstrumentation();
     const domainSyncCodec = new DomainVaultSyncCodecProvider();
     const repositories = this.options.localAuthority?.vaultRepositories ?? new VaultRepositories(
       this.options.profileSession ?? new VaultProfileSessionFactory(db, config.profileProvisioningEnabled ?? false).legacy(),
@@ -70,8 +77,12 @@ export class VaultApplication {
     const filesAudit = new FilesAuditEmitter(config);
     const requests = new VaultRequestInput(config);
 
-    new VaultRequestPipeline(config).register(app);
-    new DesktopControlRoutes(config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests).register(app);
+    callInstrumentation.register(app);
+    new VaultRequestPipeline(config, callInstrumentation).register(app);
+    new DesktopControlRoutes(
+      config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests,
+      this.options.buildCommitSha ?? 'unknown',
+    ).register(app);
     const activity = new HumanActivityRoutes(localAuthority, repositories.humanActivity, new AuditMetadataSanitizer(), requests);
     new HumanVaultRoutes(config, localAuthority, activity, requests).register(app);
     new BrokerItemRoutes(localAuthority, requests).register(app);
@@ -83,9 +94,9 @@ export class VaultApplication {
     }, repositories.filesCloudEscrow, filesAudit, domainSyncCodec);
     new SullaCloudRoutes(localAuthority, filesCloudEscrow, VaultApplication.enrollmentPaths, requests).register(app);
     this.mountCloudSync(app, localAuthority, filesCloudEscrow, domainSyncCodec, requests, repositories);
-    new BrokerExecutionRoutes(localAuthority, requests).register(app);
+    new BrokerExecutionRoutes(localAuthority, requests, callInstrumentation).register(app);
     new VaultConsoleRoutes(resolve(dirname(fileURLToPath(import.meta.url)), '../console/local')).register(app);
-    new VaultErrorHandler().register(app);
+    new VaultErrorHandler(callInstrumentation).register(app);
     return app;
   }
 
@@ -119,6 +130,6 @@ export class VaultApplication {
 }
 
 /** @deprecated use VaultApplication — E9 alias, removed in final cleanup */
-export function createApp(db: Database, config: VaultConfig, options: { localAuthority?: LocalVaultAuthority } = {}) {
+export function createApp(db: Database, config: VaultConfig, options: VaultApplicationOptions = {}) {
   return new VaultApplication(db, config, options).build();
 }

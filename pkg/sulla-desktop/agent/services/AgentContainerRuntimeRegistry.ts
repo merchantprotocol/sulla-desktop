@@ -81,7 +81,7 @@ export class AgentContainerRuntimeRegistry {
     return () => { if (this.bindings.get(owned.podId) === owned) this.bindings.delete(owned.podId) };
   }
   require(ctx: ToolExecutionContext): AgentContainerRuntimeBinding {
-    // `reason` is a non-secret code the provider bridge logs when it refuses a request.
+    // `reason` is a safe, non-secret code for diagnostics when a binding is refused.
     const binding = this.bindings.get(ctx.pod_id ?? ''); if (!binding) throw Object.assign(new Error('Agent tool context is not bound to a live container'), { reason: 'container_not_registered' });
     if (binding.origin === 'inventory') throw Object.assign(new Error('Agent tool context has no live Desktop capability owner'), { reason: 'container_owner_not_rehydrated' });
     if (ctx.sub !== binding.subject || ctx.org_id !== binding.orgId || ctx.agent_id !== binding.agentId || ctx.job_id !== binding.jobId || ctx.thread_id !== binding.threadId || ctx.device_id !== binding.deviceId) throw Object.assign(new Error('Agent tool context is not bound to this live container job'), { reason: 'container_job_mismatch' });
@@ -109,5 +109,4 @@ export const probeAgentContainerRuntime = (jobId?: string, threadId?: string, or
 export const snapshotAgentContainerRuntimes = () => agentContainerRuntimeRegistry.snapshot();
 export const currentAgentContainerRuntime = () => agentContainerRuntimeRegistry.current();
 export const registerAgentContainerRuntime = (binding: AgentContainerRuntimeBinding) => agentContainerRuntimeRegistry.register(binding);
-export const requireAgentContainerRuntime = (ctx: ToolExecutionContext) => agentContainerRuntimeRegistry.require(ctx);
 export const containerRuntimeForExecution = (ctx: ToolExecutionContext, target: ToolExecutionTarget | undefined) => agentContainerRuntimeRegistry.forExecution(ctx, target);

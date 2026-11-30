@@ -22,6 +22,7 @@ import webpack from 'webpack';
 import babelConfig from 'babel.config.cjs';
 
 import { EMITTED_NATIVE_NAME } from './foreign-arch-excludes';
+import { BuildIdentityResolver } from './build-identity';
 
 /**
  * A promise that is resolved when the child exits.
@@ -72,6 +73,14 @@ export default {
     const raw = fs.readFileSync(path.join(this.rootDir, 'package.json'), 'utf-8');
 
     return JSON.parse(raw);
+  },
+
+  /** Resolves identity before either Webpack bundle is launched. */
+  prepareBuildIdentity(): void {
+    const identity = new BuildIdentityResolver(this.rootDir).resolve();
+
+    process.env.SULLA_BUILD_COMMIT = identity.commitSha;
+    process.env.SULLA_EXPECTED_VAULT_IMAGE = identity.expectedVaultImage;
   },
 
   /**
@@ -225,6 +234,10 @@ export default {
       },
       plugins: [
         new webpack.EnvironmentPlugin({ NODE_ENV: mode }),
+        new webpack.DefinePlugin({
+          __SULLA_BUILD_COMMIT__: JSON.stringify(process.env.SULLA_BUILD_COMMIT || 'unknown'),
+          __SULLA_EXPECTED_VAULT_IMAGE__: JSON.stringify(process.env.SULLA_EXPECTED_VAULT_IMAGE || 'unavailable'),
+        }),
       ],
       stats: {
         warnings:       false,
