@@ -78,11 +78,29 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   live.emit('assistant_message', { kind: 'user', content: 'hello' });
   live.emit('assistant_message', { kind: 'thinking', content: 'Preparing your turn…', reportingActivity: 'status' });
   live.emit('assistant_message', { kind: 'citation', citations: [{ num: 1, title: 'Evidence', origin: 'fixture' }] });
+  live.emit('assistant_message', { kind: 'tool', tool: 'Bash', status: 'ok', desc: '', input: '', output: 'done' });
   const standard = live.reporting.standardEntries(live.chat.messages.value, 'info');
   const detailed = live.reporting.standardEntries(live.chat.messages.value, 'debug');
+  const debugProjection = live.entries('debug');
   expect(detailed).toEqual(standard);
+  expect(standard.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
+  expect(debugProjection.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
+});
+
+// risk: completed tool calls do not leak into Standard, but remain inspectable in Detailed.
+it('keeps a completed tool call out of Standard and present in Detailed', () => {
+  const live = new ReportingFixture();
+  live.chat.appendMessage({
+    id: asMessageId('completed-tool'), createdAt: 1, kind: 'tool', tool: 'Bash',
+    desc: '', input: '', output: 'done', status: 'ok',
+  });
+
+  const standard = live.reporting.standardEntries(live.chat.messages.value, 'info');
+  const detailed = live.entries('debug');
+  expect(standard.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(false);
+  expect(detailed.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
 });
 
 // risk: Brief either leaks completed mid-turn narration or hides the turn-ending answer.
@@ -185,6 +203,7 @@ it('projects full tool activity without leaking untyped reasoning before and aft
     desc: 'PRIVATE_LEGACY', input: 'PRIVATE_LEGACY', status: 'ok',
   }]);
   expect(reopened.entries('debug').some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
+  expect(reopened.entries('info').some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(false);
   expect(reopened.chat.messages.value.some(message => message.id === 'legacy-tool')).toBe(true);
 });
 
