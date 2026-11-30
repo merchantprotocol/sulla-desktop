@@ -100,12 +100,12 @@ describe('ManagedContainerHealthWatcher', () => {
   it('leaves a running unhealthy vault untouched and logs its measured health-check latency', async() => {
     const entry = { service: 'sulla_vault', container: 'sulla_vault' };
     const startedAt = new Date(Date.now() - STATEFUL_GRACE_MS - 1).toISOString();
-    const healthStartedAt = new Date(Date.now() - 500).toISOString();
+    const healthStartedAt = new Date(Date.now() - 4_500).toISOString();
     const healthEndedAt = new Date(Date.now() - 375).toISOString();
 
     execCommand.mockImplementation(async(_options: unknown, ...command: string[]) => {
       if (command[1] === 'ps') return 'sulla_vault\tsulla\tsulla_vault\n';
-      if (command[1] === 'inspect') return `running unhealthy ${ startedAt } ${ healthStartedAt } ${ healthEndedAt } 1`;
+      if (command[1] === 'inspect') return `running unhealthy ${ startedAt } ${ JSON.stringify([{ Start: healthStartedAt, End: healthEndedAt, ExitCode: 1 }]) }`;
 
       return '';
     });
@@ -116,7 +116,32 @@ describe('ManagedContainerHealthWatcher', () => {
     expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'sulla_vault');
     expect(vi.mocked(console.warn).mock.calls.some(([message]) =>
       String(message).includes('sulla_vault is running but health is unhealthy')
-      && String(message).includes('last health check took 125 ms')
+      && String(message).includes('last health check took 4125 ms')
+      && String(message).includes('(slow)')
+      && String(message).includes('leaving it alone'))).toBe(true);
+  });
+
+  // risk: data loss — a slow successful health check must not trigger a Vault restart
+  it('warns on a slow healthy vault check and still leaves the running container alone', async() => {
+    const entry = { service: 'sulla_vault', container: 'sulla_vault' };
+    const startedAt = new Date(Date.now() - STATEFUL_GRACE_MS - 1).toISOString();
+    const checkStartedAt = new Date(Date.now() - 3_000).toISOString();
+    const checkEndedAt = new Date(Date.now() - 500).toISOString();
+
+    execCommand.mockImplementation(async(_options: unknown, ...command: string[]) => {
+      if (command[1] === 'ps') return 'sulla_vault\tsulla\tsulla_vault\n';
+      if (command[1] === 'inspect') return `running healthy ${ startedAt } ${ JSON.stringify([{ Start: checkStartedAt, End: checkEndedAt, ExitCode: 0 }]) }`;
+
+      return '';
+    });
+    watcher().watch(() => undefined, ['docker', 'compose'], [entry], vi.fn());
+    await vi.advanceTimersByTimeAsync(45_000);
+
+    expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'restart', '--time', '10', 'sulla_vault');
+    expect(execCommand).not.toHaveBeenCalledWith({ root: true }, 'docker', 'compose', 'up', '-d', '--no-deps', '--force-recreate', 'sulla_vault');
+    expect(vi.mocked(console.warn).mock.calls.some(([message]) =>
+      String(message).includes('sulla_vault is running but health is healthy (slow)')
+      && String(message).includes('last health check took 2500 ms')
       && String(message).includes('leaving it alone'))).toBe(true);
   });
 
@@ -145,7 +170,7 @@ describe('ManagedContainerHealthWatcher', () => {
   });
 
   // risk: data loss — stale or accidental planner actions cannot restart or recreate the vault
-  it('rejects restart and recreate actions for the vault as a final safety boundary', async() => {
+  it('ignores restart and recreate actions for the vault as a final safety boundary', async() => {
     await watcher().runHealAction({ kind: 'restart', container: 'sulla_vault', service: 'sulla_vault' } as any, ['docker', 'compose']);
     await watcher().runHealAction({ kind: 'recreate', container: 'sulla_vault', service: 'sulla_vault' } as any, ['docker', 'compose']);
 

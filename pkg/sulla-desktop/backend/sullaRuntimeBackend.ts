@@ -2165,12 +2165,17 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
                 '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}', container,
               ).catch(() => '')).trim(); // a fresh install has no container yet
 
+              const vaultHealthPending = service === 'sulla_vault' && (state === 'running starting' || state === 'running unhealthy');
+
               // Files can legitimately spend minutes applying a first-start
               // schema upgrade. Do not re-run compose against a live starter;
               // let it finish, then replace it only if a newer image exists.
               // Any other service still in its start period is left to finish
               // too: compose's fallback would recreate it mid-migration.
-              if (service === 'sulla_files') {
+              if (vaultHealthPending) {
+                // A slow/failing health check is not a reason to run Compose or config-drift
+                // repair against the live Vault; its health watcher logs the measured check latency.
+              } else if (service === 'sulla_files') {
                 // The image check lets a starter reach healthy and can take
                 // minutes. Do not hold the Compose writer queue during that wait.
                 const needsStart = !state.startsWith('running') || await this.#imageFreshness.isStale(container, service, generation);

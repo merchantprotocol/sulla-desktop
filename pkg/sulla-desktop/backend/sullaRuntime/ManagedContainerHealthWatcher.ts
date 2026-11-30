@@ -11,15 +11,20 @@ import {
 
 export interface ManagedServiceEntry { service: string; container: string }
 type FilesLifecycle = (target: ManagedServiceEntry, heal: (definitionDrifted: boolean) => Promise<void>, checkpoint: () => void) => Promise<void>;
+// Warn before the Vault's Docker healthcheck timeout (3 s) turns a slow pass unhealthy.
+const VAULT_SLOW_HEALTH_CHECK_MS = 2_000;
 
 /**
- * Keep managed containers honest: every minute, heal any Sulla container that Docker
- * reports unhealthy (or restart-looping) past its grace period: restart it first, then
- * recreate it if the restart did not help (see ContainerHealPlanner). Covers the sulla
- * compose project and the containers Desktop runs directly (the agent host relay). The
- * Files adapter's stale guest mount is handled by the Files mount manager, not here.
+ * Keep managed containers honest: every minute, heal containers that Docker reports
+ * unhealthy (or restart-looping) past their grace period: restart first, then recreate
+ * if needed (see ContainerHealPlanner). A running Vault is never health-restarted; only a
+ * missing or exited Vault goes through ordinary Compose start reconciliation. Covers the
+ * sulla compose project and the containers Desktop runs directly (the agent host relay).
+ * The Files adapter's stale guest mount is handled by the Files mount manager, not here.
  */
 export class ManagedContainerHealthWatcher {
+  #lastVaultHealthWarningKey?: string;
+
   constructor(
     private readonly guest: Pick<VMExecutor, 'execCommand'>,
     private readonly userStopped: UserStoppedContainers,
@@ -40,6 +45,7 @@ export class ManagedContainerHealthWatcher {
     onMissing: (missing: ManagedServiceEntry[]) => void,
   ): void {
     this.healPlanner.reset();
+    this.#lastVaultHealthWarningKey = undefined;
     let ticking = false;
     let lastMissing = '';
     const tick = async(): Promise<void> => {
@@ -55,17 +61,24 @@ export class ManagedContainerHealthWatcher {
         const managedBy = project === 'sulla' ? 'compose' : DOCKER_MANAGED_CONTAINERS.includes(container) ? 'docker' : undefined;
 
         if (!managedBy) continue;
+        const measureVaultHealth = container === 'sulla_vault' || service === 'sulla_vault';
+        const stateFormat = measureVaultHealth
+          // JSON keeps Docker's health timestamps unambiguous for normal parsing.
+          ? '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}} {{if .State.Health}}{{json .State.Health.Log}}{{else}}[]{{end}}'
+          : '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}';
         const state = (await this.guest.execCommand(
-          { capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format',
-          '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.StartedAt}}', container,
-        ).catch(() => '')).trim().split(' ');
+          { capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format', stateFormat, container,
+        ).catch(() => '')).trim().split(/\s+/);
 
         if (state.length < 3) continue;
+        const [containerState, health, startedAt] = state;
+        if (!containerState || !health || !startedAt) continue;
         rows.push({
           container, service: managedBy === 'compose' ? service : container, managedBy,
-          state: state[0], health: state[1], runningForMs: Date.now() - Date.parse(state[2]),
+          state: containerState, health, runningForMs: Date.now() - Date.parse(startedAt), ...this.latestHealthCheck(state[3]),
         });
       }
+      for (const row of rows) this.reportVaultHealth(row);
       // Missing, or stopped for good (exited/dead is not restart-looping, so
       // the unhealthy check below leaves it alone).
       const present = new Set(rows.filter(row => row.state !== 'exited' && row.state !== 'dead').map(row => row.container));
@@ -106,6 +119,11 @@ export class ManagedContainerHealthWatcher {
   /** Run one planned heal. The host relay is rebuilt by its launcher, never by compose. */
   async runHealAction(action: HealAction, composeCommand: string[], checkpoint = () => {}): Promise<void> {
     if (action.kind === 'give-up') return;
+    if (action.container === 'sulla_vault' || action.service === 'sulla_vault') {
+      console.warn(`[Sulla] Refusing automatic ${ action.kind } for sulla_vault; health-driven Vault restarts and recreates are disabled.`);
+
+      return;
+    }
     if (action.container === 'sulla_files' || action.service === 'sulla_files') {
       await this.withFilesLifecycle({ container: action.container, service: 'sulla_files' }, async(drifted) => {
         if (action.kind === 'restart' && !drifted) {
@@ -130,5 +148,50 @@ export class ManagedContainerHealthWatcher {
       return;
     }
     await this.guest.execCommand({ root: true }, ...composeCommand, 'up', '-d', '--no-deps', '--force-recreate', action.service);
+  }
+
+  private latestHealthCheck(historyJson?: string): Pick<ManagedContainerRow, 'healthCheckLatencyMs' | 'healthCheckEndedAt'> {
+    let history: unknown;
+    try {
+      history = JSON.parse(historyJson ?? '[]');
+    } catch {
+      return {};
+    }
+    if (!Array.isArray(history) || !history.length) return {};
+    const latest = history.at(-1);
+    if (!latest || typeof latest !== 'object') return {};
+    const { Start: startedAtText, End: endedAtText } = latest as { Start?: unknown; End?: unknown };
+    if (typeof startedAtText !== 'string' || typeof endedAtText !== 'string') return {};
+
+    const startedAt = Date.parse(startedAtText);
+    const endedAt = Date.parse(endedAtText);
+
+    if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt) || endedAt < startedAt || endedAt <= 0) return {};
+
+    return { healthCheckLatencyMs: endedAt - startedAt, healthCheckEndedAt: endedAtText };
+  }
+
+  private reportVaultHealth(row: ManagedContainerRow): void {
+    if (row.container !== 'sulla_vault' && row.service !== 'sulla_vault') return;
+
+    const shouldWarn = row.state === 'running'
+      && (row.health === 'unhealthy' || row.health === 'starting'
+        || (row.healthCheckLatencyMs !== undefined && row.healthCheckLatencyMs >= VAULT_SLOW_HEALTH_CHECK_MS));
+
+    if (!shouldWarn) {
+      this.#lastVaultHealthWarningKey = undefined;
+
+      return;
+    }
+    const key = `${ row.health }:${ row.healthCheckEndedAt ?? row.healthCheckLatencyMs ?? 'unavailable' }`;
+
+    if (key === this.#lastVaultHealthWarningKey) return;
+    this.#lastVaultHealthWarningKey = key;
+    const measurement = row.healthCheckLatencyMs === undefined
+      ? 'last health-check latency unavailable'
+      : `last health check took ${ row.healthCheckLatencyMs } ms`;
+    const speed = row.healthCheckLatencyMs !== undefined && row.healthCheckLatencyMs >= VAULT_SLOW_HEALTH_CHECK_MS ? ' (slow)' : '';
+
+    console.warn(`[Sulla] sulla_vault is running but health is ${ row.health }${ speed }; ${ measurement } (container running for ${ Math.round(row.runningForMs / 1_000) } s). leaving it alone; automatic restart/recreate is disabled.`);
   }
 }

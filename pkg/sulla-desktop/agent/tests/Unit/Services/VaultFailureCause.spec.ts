@@ -115,6 +115,23 @@ describe('VaultAvailabilityGate', () => {
     expect(probe).toHaveBeenCalledOnce();
   });
 
+  // risk: a locked broker status being mistaken for an outage and retried
+  it('maps the configured broker locked response to an immediate locked error', async() => {
+    const status = vi.fn(async() => ({ unlocked: false }));
+
+    vi.doMock('@pkg/vault-broker', () => ({
+      configuredVaultBrokerProvider: { requireConfiguredCredentialBroker: () => ({ status }) },
+    }));
+    try {
+      const error = await new VaultAvailabilityGate(new VaultHealthMonitor()).waitUntilAvailable().catch(error => error);
+
+      expect(error).toMatchObject({ name: 'VaultLockedError', message: 'vault is locked' });
+      expect(status).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock('@pkg/vault-broker');
+    }
+  });
+
   // risk: a recovered vault being treated as down by a stale negative cache
   it('probes again on the next call and succeeds immediately after recovery', async() => {
     let available = false;
@@ -123,7 +140,10 @@ describe('VaultAvailabilityGate', () => {
     const gate = new VaultAvailabilityGate(health, 10, 1,
       probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
 
-    await expect(gate.waitUntilAvailable()).rejects.toMatchObject({ name: 'VaultUnavailableError' });
+    vi.useFakeTimers();
+    const unavailable = gate.waitUntilAvailable();
+    await vi.runAllTimersAsync();
+    await expect(unavailable).rejects.toMatchObject({ name: 'VaultUnavailableError' });
     available = true;
     await expect(gate.waitUntilAvailable()).resolves.toBe(true);
     expect(health.failureSince(0)).toBeUndefined();
