@@ -5,7 +5,7 @@
 
 import { LoadReport } from './Report.js';
 import { ProcessHandleReader, type ProcessHandles } from './TestAssets.js';
-import type { TestVaultInstance } from './TestVaultInstance.js';
+import type { LoadTestVaultInstance } from './TestVaultInstance.js';
 
 interface NodeMemoryUsage { rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers?: number }
 
@@ -48,7 +48,7 @@ export class MetricsSampler {
   private clientHandlesAfter: ProcessHandles = { fdCount: null, socketCount: null };
   private clientRssPeak = 0;
 
-  constructor(private readonly vault: TestVaultInstance, private readonly intervalMs = 1_000) {}
+  constructor(private readonly vault: LoadTestVaultInstance, private readonly intervalMs = 1_000) {}
 
   async start(): Promise<void> {
     this.startedAtNs = process.hrtime.bigint();
@@ -102,13 +102,11 @@ export class MetricsSampler {
     const clientMemory = process.memoryUsage();
     this.clientRssPeak = Math.max(this.clientRssPeak, clientMemory.rss);
     let memory: NodeMemoryUsage | undefined;
-    const pid = await this.vault.pid;
-    if (pid) {
-      try {
-        const metrics = await this.vault.readMetrics();
-        memory = metrics.memory as NodeMemoryUsage;
-      } catch { /* process may be in OOM/exit; /proc status still supplies RSS below */ }
-    }
+    const pid = this.vault.pid;
+    try {
+      const metrics = await this.vault.readMetrics();
+      memory = metrics.memory as NodeMemoryUsage;
+    } catch { /* process may be in OOM/exit; /proc status still supplies RSS below */ }
     const vaultHandles = pid ? await this.processHandles.read(pid) : { fdCount: null, socketCount: null };
     const clientHandles = await this.processHandles.read(process.pid);
     const procRss = await this.readProcRss(pid);

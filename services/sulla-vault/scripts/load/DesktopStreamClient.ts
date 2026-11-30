@@ -131,6 +131,7 @@ export class StreamCall {
         headers: {
           'content-type': 'application/json',
           'x-sulla-load-id': this.id,
+          'x-sulla-call-id': this.id,
           'x-sulla-service-id': 'sulla-tools',
           authorization: `Bearer ${ this.identities.broker }`,
         },
