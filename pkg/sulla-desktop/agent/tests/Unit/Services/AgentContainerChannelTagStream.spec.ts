@@ -18,6 +18,8 @@ vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test' } }, app
 
 import { AgentContainerChannelTagStream } from '../../../services/AgentContainerLauncher';
 import { ChannelTagExtractor, CHANNEL_TAG_OVERSIZED_MESSAGE } from '../../../controllers/ChannelTagExtractor';
+import { ContainerReplyStream } from '../../../services/ContainerReplyStream';
+import { StreamSegmentPolicy } from '../../../services/StreamSegmentPolicy';
 
 const MARKER = /⟦SULLA_A2A:([A-Za-z0-9_-]+)⟧/g;
 const context = () => ({ state: { metadata: { agentId: 'opus-worker', wsChannel: 'opus-worker', delegatedJobId: 'job-9' } }, threadId: 'child-thread', channel: 'opus-worker' } as any);
@@ -102,5 +104,43 @@ describe('container provider stream channel delivery', () => {
     stream.finish();
     expect(stream.currentText()).toBe('See <channel:x> without a closer');
     expect(routed()).toHaveLength(0);
+  });
+
+  // risk: lost/leaked agent messages — the real one-bubble container stream (main #2960) must route
+  // through the run's channel router: a block split across a tool split is delivered once, and no
+  // emitted bubble ever carries the raw tag or its private body.
+  describe('through the one-bubble ContainerReplyStream', () => {
+    const run = (events: unknown[]) => {
+      const emitted: { content: string; kind: string; disposition?: string }[] = [];
+      let ids = 0;
+      const stream = new ContainerReplyStream(
+        (content, kind, _id, disposition) => emitted.push({ content, kind, disposition }),
+        new StreamSegmentPolicy(() => `seg-${ ++ids }`),
+        () => 0,
+        new AgentContainerChannelTagStream(context(), new ChannelTagExtractor()),
+      );
+      for (const event of events) stream.handleProviderEvent(event);
+      stream.close('completed');
+      return emitted;
+    };
+    const text = (t: string) => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } });
+    const tool = { type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 't1', name: 'Read' } } };
+
+    it('delivers a Claude block split across tool work once and never shows it raw', () => {
+      const emitted = run([text('Handing off. <channel:account-manager#thr'), tool, text('_1>private body'), text('</channel:account-manager> Done.')]);
+      expect(routed()).toEqual([expect.objectContaining({ channel: 'account-manager', targetId: 'thr_1', body: 'private body' })]);
+      const bubbles = emitted.filter(e => e.kind === 'streaming').map(e => e.content);
+      expect(bubbles.join('|')).not.toMatch(/<\/?channel:/);
+      expect(prose(bubbles.join('|'))).not.toContain('private body');
+      expect(bubbles[0]).toBe('Handing off.');
+      expect(prose(bubbles.at(-1)!).trim()).toBe('Done.');
+      expect(emitted.filter(e => e.kind === 'streaming_complete').map(e => e.disposition)).toEqual(['interim', 'final']);
+    });
+
+    it('delivers a Codex tag-only message once and leaves no visible prose', () => {
+      const emitted = run([{ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: '<channel:coding-manager#job-1>status ok</channel:coding-manager#job-1>' } }]);
+      expect(routed()).toEqual([expect.objectContaining({ channel: 'coding-manager', targetId: 'job-1', body: 'status ok' })]);
+      for (const bubble of emitted.filter(e => e.kind === 'streaming')) expect(prose(bubble.content).trim()).toBe('');
+    });
   });
 });

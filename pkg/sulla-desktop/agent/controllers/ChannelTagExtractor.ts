@@ -65,6 +65,11 @@ export class ChannelTagStreamFilter {
     return this.consume(text, ctx, true).output;
   }
 
+  /** Whether a possible `<channel:…>` block is open (held back, not yet classified). */
+  get holding(): boolean {
+    return this.pending.length > 0 || this.discardingOversizedBlock;
+  }
+
   /** Release an unfinished candidate as ordinary text at the end of a turn. */
   flush(): string {
     // Once a block crosses the cap its body is intentionally lost; never turn a

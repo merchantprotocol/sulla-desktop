@@ -380,7 +380,8 @@ it('completes a partial container bubble once on stop and creates none for tool-
 });
 
 // risk: data accuracy — a failed or stopped container run has no answer: its partial text stays
-// interim (never 'final'), so Brief never shows it as the answer; a completed run's last bubble is final.
+// interim (never 'final'); a completed run's last bubble is final. Once the run has ended, Brief's
+// closed-turn fallback (BriefReplySelector) shows the stopped turn's last reply so the turn is never blank.
 it('marks a container run’s last bubble final only when the run completed, interim when it failed or stopped', () => {
   const dispositions = (events: unknown[], outcome: ContainerRunOutcome) => {
     const fixture = new TranscriptFixture();
@@ -399,8 +400,8 @@ it('marks a container run’s last bubble final only when the run completed, int
 
   expect(dispositions(textOnly, 'completed')).toEqual({ bubbles: [['Partial answer.', 'final']], closures: ['final'], brief: ['Partial answer.'] });
   for (const outcome of ['failed', 'stopped'] as const) {
-    expect(dispositions(textOnly, outcome)).toEqual({ bubbles: [['Partial answer.', 'interim']], closures: ['interim'], brief: [] });
-    expect(dispositions(afterToolSplit, outcome)).toEqual({ bubbles: [['Checking the logs.', 'interim']], closures: ['interim'], brief: [] });
+    expect(dispositions(textOnly, outcome)).toEqual({ bubbles: [['Partial answer.', 'interim']], closures: ['interim'], brief: ['Partial answer.'] });
+    expect(dispositions(afterToolSplit, outcome)).toEqual({ bubbles: [['Checking the logs.', 'interim']], closures: ['interim'], brief: ['Checking the logs.'] });
   }
 });
 
@@ -799,7 +800,8 @@ it('completes a partial streamed bubble exactly once when the provider errors mi
 });
 
 // risk: data accuracy — a stopped, aborted or failed call has no answer: its partial text stays
-// interim (with or without a tool split), so Brief never shows it as the answer.
+// interim (with or without a tool split), never 'final'. After the run ends, Brief shows it only
+// as the closed turn's fallback reply, so a stopped turn is not blank.
 it('leaves partial text interim when the provider stops or errors, with or without a tool split', async() => {
   const run = async(splitByTool: boolean) => {
     const fixture = new TranscriptFixture();
@@ -826,7 +828,7 @@ it('leaves partial text interim when the provider stops or errors, with or witho
     expect(await run(splitByTool)).toEqual({
       bubbles: [['I will check the logs.', 'interim', true]],
       closures: ['interim'],
-      brief: [],
+      brief: ['I will check the logs.'],
       replies: ['I will check the logs.'],
     });
   }

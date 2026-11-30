@@ -35,6 +35,8 @@ import { legacyProviderFailure, VaultLocked } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
+import { ChannelTagStreamFilter } from '../controllers/ChannelTagExtractor';
+import type { StreamContext } from '../controllers/Extractor';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { SupportSessionPolicy } from '../services/SupportSessionPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
@@ -576,9 +578,17 @@ export class ClaudeCodeService extends BaseLanguageModel {
       let streamedText = '';
       // Persist the reply with the live bubble's paragraph rule: a provider
       // message boundary becomes a paragraph break before the next text.
+      // Never inside an open <channel:…> block, though: the persisted block
+      // must equal the one routed live, or the final pass re-sends a
+      // different (corrupted) body.
       const paragraphs = new StreamSegmentPolicy(() => 'claude-reply-text');
+      // Tracks block boundaries only: its no-op onBlock routes nothing (BaseNode's extractor does).
+      const channelBlocks = new ChannelTagStreamFilter(() => '');
+      const trackingContext = {} as StreamContext;
       guardedCallbacks.onToken = (token: string) => {
-        streamedText += paragraphs.prefixFor(token, streamedText) + token;
+        const paragraphBreak = paragraphs.prefixFor(token, streamedText);
+        streamedText += (channelBlocks.holding ? '' : paragraphBreak) + token;
+        channelBlocks.processChunk(token, trackingContext);
         callbacks.onToken?.(token);
       };
       guardedCallbacks.onMessageBoundary = () => {
