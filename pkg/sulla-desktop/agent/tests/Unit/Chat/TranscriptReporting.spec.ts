@@ -193,7 +193,8 @@ it('projects full tool activity without leaking untyped reasoning before and aft
   live.emit('progress', { phase: 'tool_result', toolRunId: 'fixture-call', success: false, error: 'PRIVATE_ERROR', result: 'PRIVATE_OUTPUT' });
   const settled = live.entries('debug');
   expect(settled.map(row => row.id)).toEqual(debug.map(row => row.id));
-  expect(live.entries('info')).toContainEqual({ ...debug[3], level: 'info', text: 'Shell · Failed' });
+  expect(live.entries('info').some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
+  expect(live.entries('debug').some(row => row.kind === 'activity' && row.text === 'exec · error')).toBe(true);
   expect(live.entries('fatal')).toEqual([]);
   expect(JSON.stringify(settled)).not.toMatch(/withheld/i);
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(JSON.stringify(live.chat.serialize())) }));
