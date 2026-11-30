@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Desktop build diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  yarn-build:
+    name: Diagnose Desktop yarn build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/yarn-install
+
+      - name: Run yarn build with an error annotation
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+
+          if yarn build 2>&1 | tee "$log"; then
+            exit 0
+          else
+            rc=$?
+          fi
+
+          msg=$(tail -n 60 "$log" | tail -c 3500 | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+          echo "::error title=yarn build failed::${msg}"
+          exit "$rc"
