@@ -10,7 +10,6 @@ import { AgentTaskTranscriptLogReader } from './AgentTaskTranscriptLogReader';
 import { AgentTaskTranscriptPageWindow } from './AgentTaskTranscriptPageWindow';
 import { LogSecretScrubber } from './LogSecretScrubber';
 import type {
-  AgentTaskTranscriptEntry,
   AgentTaskTranscriptNotice,
   AgentTaskTranscriptPage,
   AgentTaskTranscriptPageRequest,
@@ -143,12 +142,6 @@ export class AgentTaskTranscriptReader {
     };
   }
 
-  private validateTaskIdentity(jobId: string, taskIndex: number): void {
-    if (typeof jobId !== 'string' || !jobId.trim() || jobId.length > 512 || !Number.isSafeInteger(taskIndex) || taskIndex < 0) {
-      throw new Error('Invalid sub-agent task identity.');
-    }
-  }
-
   private taskMetadata(job: AgentJob, task: AgentJobTask, jobId: string, taskIndex: number): AgentTaskTranscriptTask {
     const isOpenBlocker = task.status === 'blocked' && !task.returnedAt && !task.finishedAt;
     const live = ['running', 'parked'].includes(job.status) && (
@@ -158,7 +151,7 @@ export class AgentTaskTranscriptReader {
     return {
       jobId,
       taskIndex,
-      threadId: typeof task.threadId === 'string' ? task.threadId : '',
+      threadId: this.secrets.scrub(typeof task.threadId === 'string' ? task.threadId : ''),
       agentId: this.secrets.scrub(task.agentId),
       label: this.secrets.scrub(task.label),
       status: task.status as AgentTaskTranscriptStatus,

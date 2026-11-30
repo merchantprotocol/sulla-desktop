@@ -14,7 +14,7 @@ export class LogSecretScrubber {
       .replace(/\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
       .replace(/\b(?:ghp|gho|ghs)_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED TOKEN]')
       .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/gi, '[REDACTED TOKEN]')
-      .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gi, '[REDACTED TOKEN]')
+      .replace(/\bxox[a-z0-9]*-[A-Za-z0-9-]{10,}\b/gi, '[REDACTED TOKEN]')
       .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED TOKEN]')
       .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED JWT]')
       .replace(/\b((?:password|passwd|pwd|token|secret|api[_-]?key)\b["']?\s*[:=]\s*)(["'])(.*?)\2/gi, '$1$2[REDACTED]$2')
