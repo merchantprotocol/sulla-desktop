@@ -79,7 +79,7 @@ afterEach(async() => {
   vi.restoreAllMocks();
 });
 
-async function openBridge(overrides: Partial<ProviderCliBridgeOptions> & { broker?: FakeBroker }) {
+async function openBridge(overrides: Omit<Partial<ProviderCliBridgeOptions>, 'broker'> & { broker?: FakeBroker }) {
   const timings: string[] = [];
   const lease = await new ProviderCliBridgeService(() => { throw new Error('no default broker in tests') }).create({
     context, provider: 'codex', accountId: 'acct-1', authorize: () => true,

@@ -6,6 +6,7 @@ import { BrowserWindow, ipcMain } from 'electron';
 
 import type { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
 import type { AgentStateService } from '@pkg/agent/app/Services/AgentStateService';
+import type { ActivityDiagnosticPort } from '@pkg/agent/services/ActivityDiagnosticLogger';
 import { AgentModelStatusRegistry } from '@pkg/agent/services/AgentModelStatusRegistry';
 import { RunActivity } from '@pkg/agent/services/RunActivity';
 import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
@@ -16,6 +17,7 @@ export interface AgentStateActivitySource {
 
 /** Coalesces authoritative snapshots and publishes them to every renderer. */
 export class AgentStatePublisher {
+  private static readonly liveStates: ReadonlySet<string> = new Set(['queued', 'working', 'parked', 'quiet', 'blocked']);
   private timer?: ReturnType<typeof setTimeout>;
   private activityTimer?: ReturnType<typeof setTimeout>;
   private activityDirty = false;
@@ -28,7 +30,8 @@ export class AgentStatePublisher {
   private unsubscribeModels?: () => void;
   private unsubscribeActivity?: () => void;
   constructor(private readonly states: AgentStateService, private readonly projector: AgentStateProjector, private readonly delayMs = 250,
-    private readonly activity: AgentStateActivitySource = RunActivity, private readonly activityIntervalMs = 1_000) {}
+    private readonly activity: AgentStateActivitySource = RunActivity, private readonly activityIntervalMs = 1_000,
+    private readonly diagnostics: ActivityDiagnosticPort = RunActivity.diagnostics) {}
   register(): void {
     this.disposed = false;
     ipcMain.handle('agents:result-tracking', async(_event, ownerThread: string) => {
@@ -80,6 +83,8 @@ export class AgentStatePublisher {
       if (this.disposed) return;
       // An IPC reader may have started before the change that scheduled this publish.
       if (snapshot.version < this.states.version) this.dirty = true;
+      // Finished rows stay in snapshots; only live ones are traced so cleared keys are not re-added.
+      for (const row of snapshot.rows) if (AgentStatePublisher.liveStates.has(row.state)) this.diagnostics.publishRow(`${ row.jobId }#${ row.taskIndex }`, row.actionCount ?? 0, snapshot.version);
       for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send(AGENT_STATE_CHANGED_EVENT, snapshot);
     } finally {
       this.publishing = false;

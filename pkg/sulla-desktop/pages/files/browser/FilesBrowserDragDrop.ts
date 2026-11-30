@@ -109,7 +109,10 @@ export class FilesBrowserDragDrop {
     if (!this.dragTargets.value.length && event.dataTransfer?.files.length) {
       const files = [...event.dataTransfer.files]; this.dropTargetKey.value = ''; this.dragging.value = false; this.externalDragDepth = 0;
 
-      await this.browser.refresher.runMutation(() => state.props.dataSource.uploadDroppedFiles ? state.props.dataSource.uploadDroppedFiles(files, entry.path) : Promise.reject(new Error('This Desktop build cannot read dropped files.')));
+      await this.browser.refresher.runMutation(async() => {
+        if (!state.props.dataSource.uploadDroppedFiles) throw new Error('This Desktop build cannot read dropped files.');
+        await state.props.dataSource.uploadDroppedFiles(files, entry.path);
+      });
       return;
     }
     const targets = this.dragTargets.value.map(target => FilesDropTargets.operationTarget(target, entry.path)); const sourceCollectionId = this.dragSourceCollectionId; const sourceCapability = this.dragSourceCapability;

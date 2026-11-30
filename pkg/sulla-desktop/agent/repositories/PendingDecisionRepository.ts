@@ -169,13 +169,14 @@ export class PendingDecisionRepository {
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
     const rows = await this.client.query<AgentJobTaskTarget>(`SELECT j.job_id AS "jobId", j.status AS "jobStatus",
-        task.ordinality - 1 AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
+        (task.ordinality - 1)::int AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
         j.parent_channel AS "parentChannel", j.parent_thread_id AS "parentThreadId",
         j.parent_job_id AS "parentJobId", task.value->>'spawnMode' AS "spawnMode",
         task.value->>'label' AS label, task.value->>'agentId' AS "agentId"
       FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
       WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
-    return rows[0] ?? null;
+    // WITH ORDINALITY is bigint, which the driver returns as a string; routing compares task indexes strictly.
+    return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;
   }
 
   /** Persist expiry transitions and return the authoritative records to every subscribed consumer. */

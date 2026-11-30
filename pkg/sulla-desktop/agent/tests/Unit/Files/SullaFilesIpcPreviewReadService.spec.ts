@@ -61,7 +61,7 @@ describe('bounded Files preview read', () => {
 
   it('returns authorized in-cap PDF bytes without a Range request', async() => {
     // risk: authorization + data integrity — the inline PDF renderer must receive the complete current version only within the byte cap.
-    const stream = vi.fn(async() => new Response(pdfFixture));
+    const stream = vi.fn(async(_endpoint:string, _init:RequestInit) => new Response(pdfFixture));
     const client = clientFor(pdfMetadata(), stream);
     const result = await serviceFor(client).read('f');
 

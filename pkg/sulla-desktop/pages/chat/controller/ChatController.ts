@@ -243,6 +243,8 @@ export class ChatController {
 
   // ─── Send / queue ────────────────────────────────────────────────
   readonly remoteDiscoveries = ref<import('../models/Thread').RemoteDiscoveredThread[]>([]);
+  /** A remote/mobile-driven run of this thread is live on its bound device. RemoteChatSession owns it; runState stays local. */
+  readonly remoteRunning = ref(false);
   openRemoteDiscovery?: (threadId: string) => void;
   remoteDraftSelected = false;
   remoteStop?: () => void;

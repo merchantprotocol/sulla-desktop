@@ -183,9 +183,12 @@ describe('DecisionService', () => {
       expiresAt: Date.now() + 60_000, payload: { filesPublishRequestId: 'files-request' },
     } as any;
     let stored = record;
-    const query = vi.fn(async(sql: string, params: unknown[] = []) =>
-      sql.includes("COALESCE(record->'relatedConversationIds'") && params[0] === 'root-thread' && Array.isArray(params[1]) && params[1].includes(record.id)
-        ? [{ record }] : []);
+    // Stands in for Postgres, which returns untyped rows; the repository names the row shape it reads.
+    const query = async <T>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      const rows: unknown[] = sql.includes("COALESCE(record->'relatedConversationIds'") && params[0] === 'root-thread' && Array.isArray(params[1]) && params[1].includes(record.id)
+        ? [{ record }] : [];
+      return rows as T[];
+    };
     const pendingRepository = new (await import('../../../repositories/PendingDecisionRepository')).PendingDecisionRepository({ query });
     const pendingDecisions = {
       findById: async(id: string) => id === stored.id ? stored : undefined,
