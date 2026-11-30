@@ -9,7 +9,7 @@ const rect = { x: 100, y: 50, width: 60, height: 24 };
 describe('TabHoverCursorWatch', () => {
   afterEach(() => vi.useRealTimers());
 
-  it('dismisses within one polling tick when the cursor leaves the tab rect', () => {
+  it('dismisses within one polling tick when the cursor is one DIP outside the tab rect', () => {
     vi.useFakeTimers();
     let cursor = { x: 120, y: 60 };
     const onLeave = vi.fn();
@@ -23,7 +23,7 @@ describe('TabHoverCursorWatch', () => {
     );
 
     watch.start(rect, () => true);
-    cursor = { x: 163, y: 60 };
+    cursor = { x: 161, y: 60 };
     vi.advanceTimersByTime(99);
     expect(onLeave).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
