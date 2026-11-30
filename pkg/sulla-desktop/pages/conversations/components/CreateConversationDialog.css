@@ -34,7 +34,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .modal{width:760px;max-width:100%;max-height:100%;overflow:auto;background:var(--card-solid);border-radius:16px;box-shadow:var(--shadow-lg);display:grid;grid-template-columns:1fr 250px;font-family:var(--sans);font-size:13px;line-height:1.45;color:var(--text)}
 .modal .mm{padding:20px 22px;display:grid;gap:14px;align-content:start}
 .modal .mh{display:flex;align-items:center;gap:8px}
-.modal .mh h2{margin:0;font-size:17px}
+.modal .mh h2{margin:0;font-size:17px;font-weight:700}
 .modal .mh .btn{margin-left:auto}
 .mtabs{display:flex;border:1px solid var(--line-2);border-radius:9px;padding:2px;gap:2px;width:max-content}
 .mtabs button{border:0;background:transparent;padding:5px 14px;border-radius:7px;font-size:12.5px;font-weight:500;color:var(--muted)}
@@ -62,7 +62,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .toggle .tx{flex:1}
 .toggle b{display:block;font-size:12.5px}
 .toggle small{display:block;font-size:11px;color:var(--muted)}
-.toggle b svg.i{width:12px;height:12px;vertical-align:-1px}
+.toggle b svg.i{display:inline-block;width:12px;height:12px;vertical-align:-1px}
 .sw{width:34px;height:20px;border-radius:999px;background:var(--line-2);position:relative;border:0;flex:none;padding:0}
 .sw::after{content:"";position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:var(--shadow-sm);transition:left .15s}
 .sw.on{background:var(--accent)}
@@ -74,6 +74,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .mprev .pl{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
 .mprev .pl.gap{margin-top:6px}
 .preview-note{font-size:11px;line-height:1.4;color:var(--muted);margin:0}
+.soon{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;background:var(--idle-soft);color:var(--muted);font-size:9.5px;font-weight:600;letter-spacing:.02em;vertical-align:1px;white-space:nowrap}
 .mini{border:1px solid var(--line);border-radius:12px;background:var(--card-solid);padding:10px;display:grid;gap:4px;box-shadow:var(--shadow-sm)}
 .mini .mt{display:flex;gap:8px;align-items:center}
 .mini .mt .srv{width:32px;height:32px;border-radius:10px;font-size:11px;display:grid;place-items:center;font-weight:700;letter-spacing:.02em;color:#3d4b59;background:var(--paper-2);flex:none}

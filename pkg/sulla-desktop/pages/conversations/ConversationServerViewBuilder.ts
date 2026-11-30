@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { ConversationA2aInfoViewBuilder } from './ConversationA2aInfoViewBuilder';
+import { ConversationMemberCountLabel } from './ConversationMemberCountLabel';
 import { ConversationMemberNames, type ConversationNamedPerson } from './ConversationMemberNames';
 import type { RelayState } from './ConversationScreenStore';
 import type { ConversationChannel, ConversationServer, NotificationLevel } from './ConversationServersData';
@@ -29,6 +30,7 @@ export class ConversationServerViewBuilder {
   constructor(
     private readonly grouper: MemberRailGrouper = new MemberRailGrouper(),
     private readonly a2aInfo: ConversationA2aInfoViewBuilder = new ConversationA2aInfoViewBuilder(new MemberRailGrouper()),
+    private readonly memberCountLabel: ConversationMemberCountLabel = new ConversationMemberCountLabel(),
   ) {}
 
   /** Names for the selected server: org directory first, then the signed-in profile, never a raw id. */
@@ -53,12 +55,14 @@ export class ConversationServerViewBuilder {
   ): ConversationChannelSidebarProps {
     const role = this.roleOf(state, server, options.currentUserId);
     const memberCount = server.visibility === 'organization' ? state.people.length || state.members.length : state.members.length;
+    const memberCountLabel = this.memberCountLabel.format(memberCount);
     return {
       server: {
         id: server.id,
         name: server.name,
         visibility: server.visibility,
         ...(memberCount > 0 ? { memberCount } : {}),
+        ...(memberCountLabel ? { memberCountLabel } : {}),
         // Only owners and admins may change the server default (Workers: mayManage), so others get no settings cog.
         ...(options.canManage ? { defaultNotificationLevel: server.notificationDefault } : {}),
         ...(server.visibility === 'organization' && role ? { currentUserRole: role } : {}),

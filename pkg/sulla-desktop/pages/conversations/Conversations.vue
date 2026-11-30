@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
 .secretary-scrim{position:absolute;inset:0;z-index:90;display:grid;place-items:center;padding:20px;background:rgba(26,35,50,.32);backdrop-filter:blur(2px)}
 .secretary-modal{display:flex;flex-direction:column;width:min(860px,100%);height:min(720px,100%);overflow:hidden;background:var(--card-solid);border-radius:16px;box-shadow:var(--shadow-lg);font-family:var(--sans);font-size:13px;color:var(--text)}
 .mh{display:flex;align-items:center;gap:8px;padding:14px 18px;border-bottom:1px solid var(--line)}
-.mh h2{margin:0;font-size:17px}
+.mh h2{margin:0;font-size:17px;font-weight:700}
 .btn{margin-left:auto;display:inline-flex;align-items:center;padding:3px 8px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:16px;cursor:pointer}
 .btn:hover{background:var(--ink-05);color:var(--text)}
 .secretary-body{flex:1;min-height:0;overflow:auto}

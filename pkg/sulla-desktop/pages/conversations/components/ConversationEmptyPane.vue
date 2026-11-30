@@ -26,7 +26,7 @@ const emit = defineEmits<{ (event: 'action'): void }>();
 .welcome{padding:6px 0 4px}
 .welcome .wi{width:52px;height:52px;border-radius:14px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent-2);font-size:26px;margin-bottom:8px}
 .welcome .wi svg.i{width:24px;height:24px}
-.welcome h2{margin:0 0 3px;font-size:19px}
+.welcome h2{margin:0 0 3px;font-size:19px;font-weight:700}
 .welcome p{margin:0 0 10px;color:var(--muted);font-size:12.5px;max-width:560px}
 svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .sys{align-self:center;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted);padding:5px 12px;border-radius:999px;background:var(--ink-05);max-width:92%;text-align:center}
