@@ -141,7 +141,7 @@ describe('broker call instrumentation', () => {
     await fixture.start();
     const marker = 'SYNTHETIC_SECRET_MARKER_DO_NOT_LOG';
     const callId = '01e5a662-5b57-4c4e-8f32-bc40a9d73de7';
-    const response = await fixture.post('/v1/broker/execute', { operation: 'synthetic', secret: marker }, { 'x-sulla-call-id': callId });
+    const response = await fixture.post('/v1/broker/execute', { operation: 'synthetic', secret: marker }, { 'x-sulla-bridge-call-id': callId });
     const responseBody = await response.text();
     const lines = await fixture.waitForTimingLine();
     expect(response.headers.get('x-sulla-call-id')).toBe(callId);
@@ -165,20 +165,42 @@ describe('broker call instrumentation', () => {
       write(chunk: Buffer): boolean;
       end(): void;
     }) => {
-      sink.start(200, { 'X-Sulla-Call-Id': 'upstream-collision', 'content-type': 'text/plain' });
+      sink.start(200, {
+        'X-Sulla-Call-Id': 'upstream-collision',
+        'X-Sulla-Bridge-Call-Id': 'upstream-bridge-collision',
+        'content-type': 'text/plain',
+      });
       sink.write(Buffer.from('synthetic response'));
       sink.end();
     });
     await fixture.start();
     const streamCallId = '01e5a662-5b57-4c4e-8f32-bc40a9d73de8';
-    const response = await fixture.post('/v1/broker/execute-stream', { operation: 'synthetic-stream' }, { 'x-sulla-call-id': streamCallId });
+    const response = await fixture.post('/v1/broker/execute-stream', { operation: 'synthetic-stream' }, { 'x-sulla-bridge-call-id': streamCallId });
     await response.arrayBuffer();
     const lines = await fixture.waitForTimingLine();
     expect(lines).toHaveLength(1);
     expect(response.headers.get('x-sulla-call-id')).toBe(streamCallId);
+    expect(response.headers.get('x-sulla-bridge-call-id')).toBeNull();
     expect(timingPayload(lines[0]).callId).toBe(streamCallId);
     expect(timingPayload(lines[0]).bytesOut).toBe(Buffer.byteLength('synthetic response'));
     expectAllStageKeys(timingPayload(lines[0]));
+  });
+
+  it('does not adopt a valid generic caller id on an authenticated broker request', async() => {
+    // risk: correlation integrity — service auth alone does not prove a caller id was minted by the provider bridge.
+    const fixture = new BrokerRouteFixture();
+    fixtures.push(fixture);
+    await fixture.start();
+    const externalCallId = '01e5a662-5b57-4c4e-8f32-bc40a9d73df0';
+    const response = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, { 'x-sulla-call-id': externalCallId });
+    await response.text();
+    const lines = await fixture.waitForTimingLine();
+
+    const trustedId = response.headers.get('x-sulla-call-id');
+    expect(trustedId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(trustedId).not.toBe(externalCallId);
+    expect(timingPayload(lines[0]).callId).toBe(trustedId);
+    expect(lines[0]).not.toContain(externalCallId);
   });
 
   it('writes one complete timing line for an upstream failure', async() => {
@@ -225,7 +247,10 @@ describe('broker call instrumentation', () => {
     expect(aborted.bytesOut).toBe(64 * 1024);
     expectAllStageKeys(aborted);
 
-    const malformed = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, { 'x-sulla-call-id': 'bad@id' });
+    const malformed = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, {
+      'x-sulla-call-id': 'bad@id',
+      'x-sulla-bridge-call-id': 'bad@id',
+    });
     await malformed.text();
     const lines = await fixture.waitForTimingLine(2);
     expect(malformed.status).toBe(200);
@@ -239,6 +264,7 @@ describe('broker call instrumentation', () => {
     const externalToken = 'SYNTHETIC_EXTERNAL_BEARER_TOKEN_DO_NOT_LOG';
     const denied = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, {
       'x-sulla-call-id': externalCallId,
+      'x-sulla-bridge-call-id': externalCallId,
       authorization: `Bearer ${ externalToken }`,
     });
     const deniedBody = await denied.text();
@@ -259,6 +285,7 @@ describe('broker call instrumentation', () => {
     const repeatedExternalToken = 'SYNTHETIC_REPEATED_EXTERNAL_BEARER_TOKEN_DO_NOT_LOG';
     const repeatedDenied = await fixture.post('/v1/broker/execute', { operation: 'synthetic' }, {
       'x-sulla-call-id': externalCallId,
+      'x-sulla-bridge-call-id': externalCallId,
       authorization: `Bearer ${ repeatedExternalToken }`,
     });
     const repeatedDeniedBody = await repeatedDenied.text();

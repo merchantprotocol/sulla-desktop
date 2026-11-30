@@ -57,19 +57,19 @@ describe('DesktopVaultTransport sessions', () => {
     expect(sessionFactory).not.toHaveBeenCalled();
   });
 
-  it('preserves the provider call correlation header on the vault stream request', async() => {
+  it('preserves the provider bridge correlation header on the vault stream request', async() => {
     // risk: bridge and vault timings cannot be joined if the Desktop stream transport drops the call id.
     const callId = '01e5a662-5b57-4c4e-8f32-bc40a9d73de7';
     const nodeResponse = new Response('stream');
     const nodeFetch = vi.fn(async(_input: string, init: { headers?: HeadersInit; dispatcher?: unknown }) => {
-      expect(new Headers(init.headers).get('x-sulla-call-id')).toBe(callId);
+      expect(new Headers(init.headers).get('x-sulla-bridge-call-id')).toBe(callId);
       return nodeResponse;
     });
     const transport = new DesktopVaultTransport({} as never, () => ({ fetch: vi.fn() }) as never, async() => {}, nodeFetch as never, () => ({ close: vi.fn() } as never));
     vi.stubEnv('SULLA_VAULT_STREAM_TRANSPORT', 'node');
     try {
       expect(await transport.fetchStream('https://127.0.0.1:30135/v1/broker/execute-stream', {
-        method: 'POST', headers: { 'x-sulla-call-id': callId },
+        method: 'POST', headers: { 'x-sulla-bridge-call-id': callId },
       })).toBe(nodeResponse);
     } finally { vi.unstubAllEnvs(); }
     expect(nodeFetch).toHaveBeenCalledTimes(1);

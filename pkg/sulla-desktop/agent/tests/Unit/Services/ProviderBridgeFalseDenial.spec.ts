@@ -38,6 +38,10 @@ class FakeBroker {
     this.calls.push(request);
     return this.respond(signal);
   };
+  executeProviderStream = async(request: unknown, signal: AbortSignal | undefined, _callId: string, onRequestSent?: () => void) => {
+    onRequestSent?.();
+    return this.executeStream(request, signal);
+  };
 }
 
 /**
@@ -124,7 +128,7 @@ describe('provider bridge request correlation', () => {
     expect(Number(line.match(/\btimeToVaultMs=([0-9.]+)/)?.[1])).toBeGreaterThan(0);
     expect(line).not.toContain('liveContextMs=');
     expect(vaultRequests).toHaveLength(1);
-    expect(new Headers(vaultRequests[0].init?.headers).get('x-sulla-call-id')).toBe(timedCallId);
+    expect(new Headers(vaultRequests[0].init?.headers).get('x-sulla-bridge-call-id')).toBe(timedCallId);
     expect(line).not.toContain('synthetic-vault-service-token');
   });
 
@@ -165,7 +169,7 @@ describe('provider bridge request correlation', () => {
     const timedCallId = line.match(/\bcallId=([0-9a-f-]+)/)?.[1];
     expect(timedCallId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     expect(timedCallId).not.toBe(invalidCallId);
-    expect(new Headers(vaultRequests[0].init?.headers).get('x-sulla-call-id')).toBe(timedCallId);
+    expect(new Headers(vaultRequests[0].init?.headers).get('x-sulla-bridge-call-id')).toBe(timedCallId);
     expect(line).not.toContain(invalidCallId);
   });
 
@@ -208,7 +212,7 @@ describe('provider bridge request correlation', () => {
     expect(trustedIds[1]).toMatch(/^[0-9a-f-]{36}$/i);
     expect(trustedIds[0]).not.toBe(trustedIds[1]);
     expect(trustedIds).not.toContain(repeatedId);
-    expect(vaultRequests.map(request => new Headers(request.init?.headers).get('x-sulla-call-id'))).toEqual(trustedIds);
+    expect(vaultRequests.map(request => new Headers(request.init?.headers).get('x-sulla-bridge-call-id'))).toEqual(trustedIds);
 
     const invalidCapability = 'SYNTHETIC_EXTERNAL_CAPABILITY_DO_NOT_LOG';
     const denied = await loopback.post(

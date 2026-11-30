@@ -54,11 +54,11 @@ export class VaultCallInstrumentation {
     return this.timelines.get(request);
   }
 
-  /** Called only after broker service authentication; untrusted ids never reach logs or headers. */
+  /** Called after service authentication; only the provider bridge's dedicated minted-id header is trusted. */
   trustAuthenticatedCorrelation(request: IncomingMessage, response: ServerResponse): void {
     const timeline = this.timelines.get(request);
     if (!timeline) return;
-    const rawCallId = request.headers['x-sulla-call-id'];
+    const rawCallId = request.headers['x-sulla-bridge-call-id'];
     if (typeof rawCallId === 'string' && CALL_ID_PATTERN.test(rawCallId)) {
       timeline.adoptAuthenticatedCallId(rawCallId);
     }

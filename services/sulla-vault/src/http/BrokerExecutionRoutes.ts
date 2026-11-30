@@ -51,7 +51,7 @@ export class BrokerExecutionRoutes {
             timeline?.setStatus(status);
             response.status(status);
             for (const [name, value] of Object.entries(headers)) {
-              if (name.toLowerCase() === 'x-sulla-call-id') continue;
+              if (['x-sulla-call-id', 'x-sulla-bridge-call-id'].includes(name.toLowerCase())) continue;
               response.setHeader(name, value);
             }
             response.flushHeaders();

@@ -221,12 +221,26 @@ export class LocalVaultBrokerClient {
   }
 
   async executeStream(
-    request: BrokerExecuteRequest, signal?: AbortSignal, callId?: string,
+    request: BrokerExecuteRequest, signal?: AbortSignal,
+  ): Promise<Response> {
+    return this.executeStreamResponse(request, signal);
+  }
+
+  /** Provider bridge calls only: propagate its locally minted id through a dedicated header. */
+  async executeProviderStream(
+    request: BrokerExecuteRequest, signal: AbortSignal | undefined, callId: string,
     onRequestSent?: () => void,
   ): Promise<Response> {
     ProviderCallCorrelation.assertValid(callId);
+    return this.executeStreamResponse(request, signal, callId, onRequestSent);
+  }
+
+  private async executeStreamResponse(
+    request: BrokerExecuteRequest, signal?: AbortSignal, bridgeCallId?: string,
+    onRequestSent?: () => void,
+  ): Promise<Response> {
     const streamRequest = { ...request, responseType: request.responseType ?? 'stream' } as BrokerExecuteRequest;
-    const response = await this.send('/v1/broker/execute-stream', streamRequest, signal, this.streamTransport, callId, onRequestSent);
+    const response = await this.send('/v1/broker/execute-stream', streamRequest, signal, this.streamTransport, bridgeCallId, onRequestSent);
     // Upstream provider errors are legitimate streamed responses. The vault
     // marks its own pre-header denials so callers can distinguish them without
     // consuming or buffering a provider response body.
@@ -328,7 +342,7 @@ export class LocalVaultBrokerClient {
 
   private async send(
     path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
-    transport = this.transport, callId?: string, onRequestSent?: () => void,
+    transport = this.transport, bridgeCallId?: string, onRequestSent?: () => void,
   ): Promise<Response> {
     if (!request.claims?.sub || !request.claims.agent_id || !request.claims.pod_id) {
       const error = new VaultBrokerError('invalid_caller_identity', 'Vault broker request has incomplete caller claims', 401);
@@ -336,7 +350,7 @@ export class LocalVaultBrokerClient {
       throw error;
     }
     try {
-      const headers = ProviderCallCorrelation.headersWithCallId(await this.serviceHeaders(true), callId);
+      const headers = ProviderCallCorrelation.headersWithBridgeCallId(await this.serviceHeaders(true), bridgeCallId);
       onRequestSent?.();
       const response = await transport(`${ this.endpoint }${ path }`, {
         method:  'POST',

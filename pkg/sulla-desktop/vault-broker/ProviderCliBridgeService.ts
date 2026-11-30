@@ -262,7 +262,7 @@ export class ProviderCliBridgeService {
         injections:   [...definition.injections],
         responseType: 'stream',
       });
-      const upstream = await broker.executeStream(vaultRequest, requestAbort.signal, callId, () => {
+      const upstream = await broker.executeProviderStream(vaultRequest, requestAbort.signal, callId, () => {
         const sentAt = performance.now();
         vaultRequestSentAt = sentAt;
         timeToVaultMs = sentAt - startedAt;
