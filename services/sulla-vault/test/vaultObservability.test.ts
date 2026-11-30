@@ -19,6 +19,7 @@ import { DatabaseReadiness } from '../src/database/DatabaseReadiness.js';
 import { VaultDatabaseConnector } from '../src/database/VaultDatabaseConnector.js';
 import type { VaultDatabaseErrorClassifier } from '../src/database/VaultDatabaseErrorClassifier.js';
 import type { DatabaseQueryTiming } from '../src/db.js';
+import { BrokerCredentialFields } from '../src/localAuthority/BrokerCredentialFields.js';
 import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
 import { BrokerStreamSender } from '../src/localAuthority/BrokerStreamSender.js';
 import { UpstreamHttpClient, type UpstreamHttpRequestFactory } from '../src/localAuthority/UpstreamHttpClient.js';
@@ -319,6 +320,15 @@ describe('vault call observability', () => {
     );
 
     await expect(request).rejects.toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+  });
+
+  it('checks unsupported nested encodings after scrubbing a literal credential match', () => {
+    // risk: credential custody — one literal match must not hide a second encoded credential in the same JSON value.
+    const marker = 'SYNTHETIC_MIXED_CREDENTIAL_82e1/+==';
+    const nestedEncoding = encodeURIComponent(encodeURIComponent(encodeURIComponent(marker)));
+    const value = JSON.stringify({ token: `${ marker } ${ nestedEncoding }` });
+
+    expect(() => BrokerCredentialFields.scrubJsonResponse(value, [marker])).toThrow(/unsupported escaped representation/i);
   });
 
   it('passes a gzip stream and its structural headers through byte-for-byte', async() => {

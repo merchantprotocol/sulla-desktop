@@ -187,21 +187,21 @@ export class BrokerCredentialFields {
 
   private static scrubStructuredText(value: string, variants: readonly string[]): string {
     const direct = BrokerCredentialFields.redactWithVariants(value, variants);
-    if (direct !== value) return direct;
-    let uriDecoded = value;
-    try { uriDecoded = decodeURIComponent(value); } catch { /* malformed escapes remain unchanged */ }
-    if (uriDecoded !== value && BrokerCredentialFields.redactWithVariants(uriDecoded, variants) !== uriDecoded) return '[REDACTED]';
-    const entitiesDecoded = value.replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi, (_match, code: string) => {
+    let uriDecoded = direct;
+    try { uriDecoded = decodeURIComponent(direct); } catch { /* malformed escapes remain unchanged */ }
+    if (uriDecoded !== direct && BrokerCredentialFields.redactWithVariants(uriDecoded, variants) !== uriDecoded) return '[REDACTED]';
+    const entitiesDecoded = direct.replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi, (_match, code: string) => {
       const numeric = code[0].toLowerCase() === 'x' ? Number.parseInt(code.slice(1), 16) : Number.parseInt(code, 10);
       return Number.isFinite(numeric) && numeric <= 0x10ffff ? String.fromCodePoint(numeric) : _match;
     });
-    if (entitiesDecoded !== value && BrokerCredentialFields.redactWithVariants(entitiesDecoded, variants) !== entitiesDecoded) return '[REDACTED]';
+    if (entitiesDecoded !== direct && BrokerCredentialFields.redactWithVariants(entitiesDecoded, variants) !== entitiesDecoded) return '[REDACTED]';
     // JSON.parse already decoded one JSON-string escape layer. Percent/entity or
     // literal backslash escapes remaining after one supported decode are outside
-    // the bounded representation contract, so do not pass them through.
-    if ([value, uriDecoded, entitiesDecoded].some(text => BrokerCredentialFields.hasUnsupportedTextEncoding(text))) {
+    // the bounded representation contract. Check after literal scrubbing too:
+    // a value can contain both a direct credential and a nested encoded copy.
+    if ([direct, uriDecoded, entitiesDecoded].some(text => BrokerCredentialFields.hasUnsupportedTextEncoding(text))) {
       throw new Error('Credential response uses an unsupported escaped representation');
     }
-    return value;
+    return direct;
   }
 }
