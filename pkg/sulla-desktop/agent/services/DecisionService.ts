@@ -97,7 +97,6 @@ export class DecisionService {
     this.cardBackfill = new DecisionCardBackfill(repositories.cardBackfillStore ?? outbox, this.cardComposer, this.cardTargets);
     this.lateAnswerHandler = lateAnswerHandler ?? new LateDecisionAnswerHandler(
       this.pendingDecisions,
-      { find: conversationId => this.pendingDecisions.findConversation(conversationId) },
       new LazyLateAnswerMessageSender(() => getWebSocketClientService()),
     );
     this.escalation = repositories.escalation ?? new DecisionEscalationService({
@@ -566,10 +565,11 @@ export class DecisionService {
       }
       const routeHistory = action === 'deferred' || !entry.record.route ? []
         : this.escalation.historyForAction(entry.record, actor, action, response.note);
+      // A live resolution uses the waiter, not the late inbox or its recovery sweep.
       const next: DecisionRecord = {
         ...entry.record, status: action,
         ...(action !== 'deferred' ? { attention: 'answered' as const, answeredBy: actor } : {}),
-        ...(action === 'answered' ? { answers, settledAt: Date.now() } : {}),
+        ...(action === 'answered' ? { answers, settledAt: Date.now(), answerDelivery: 'delivered' as const } : {}),
         ...(routeHistory.length && entry.record.route ? { route: { ...entry.record.route, history: [...entry.record.route.history, ...routeHistory] } } : {}),
       };
       const { route: _route, ...patch } = next;

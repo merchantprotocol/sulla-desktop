@@ -177,7 +177,7 @@ class EscalationHarness {
     this.routeResolver = routes;
     this.escalation = new DecisionEscalationService(this.store as any, routes, this.authority, this.notifier,
       (actor, response) => this.decisions.resolveAs(actor, response), () => undefined, () => this.now);
-    const lateAnswers = new LateDecisionAnswerHandler(this.store as any, this.store as any, { send: async(channel, message) => {
+    const lateAnswers = new LateDecisionAnswerHandler(this.store as any, { send: async(channel, message) => {
       this.chatAnswerWakes.push({ channel, type: message.type }); return true;
     } }, {
       send: async(jobId, taskIndex, message) => { this.askerMessages.push({ jobId, taskIndex, message }); return true },
