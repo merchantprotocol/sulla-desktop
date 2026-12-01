@@ -41,7 +41,7 @@ export class VaultDatabaseConnector {
     await this.readiness.untilReady('database setup', () => this.ensureVaultDatabase(config));
     const db = this.instrumentPool(this.survivePoolErrors(this.createPool({
       connectionString:        config.databaseUrl,
-      max:                     config.databasePoolMax ?? 30,
+      max:                     config.databasePoolMax ?? 15,
       // Fail fast when the pool is starved instead of queueing callers forever.
       connectionTimeoutMillis: config.databaseAcquireTimeoutMs ?? 10_000,
       idleTimeoutMillis:       30_000,
