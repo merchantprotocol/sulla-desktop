@@ -52,7 +52,7 @@ jobs:
   typecheck:
     name: typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25  # three tsc graphs take ~13 min plus install; 15 cancelled runs before the gate could report
     # write access is only exercised by the write-baseline steps below,
     # which are themselves gated on workflow_dispatch + write_baseline=true.
     # A pull_request-triggered run never reaches them.
