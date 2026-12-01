@@ -98,6 +98,31 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(await messages.pendingDecisionMessageIds(custody)).toEqual([id]);
   });
 
+  it('reports a consumed receipt only to exact non-null custody', async() => {
+    // risk: malformed or unrelated custody falsely acknowledges delivery
+    const custody = await mailbox.open('consumed-custody');
+    const { id } = await mailbox.enqueue('consumed-custody', custody);
+    const claim = await messages.claimDecisionMessage(id, custody);
+    expect(await messages.consumeDecisionMessage(claim!)).toBe(true);
+
+    const mismatches = [
+      { jobId: null },
+      { taskIndex: null },
+      { threadId: null },
+      { generation: null },
+      { jobId: 'different-job' },
+      { taskIndex: 1 },
+      { threadId: 'different-thread' },
+      { generation: 2 },
+    ];
+    for (const mismatch of mismatches) {
+      // Simulate a nullable runtime payload crossing the typed repository boundary.
+      const invalid = { ...custody, ...mismatch } as DelegatedDecisionCustody;
+      expect(await messages.decisionMessageState(id, invalid)).toBe('unavailable');
+    }
+    expect(await messages.decisionMessageState(id, custody)).toBe('consumed');
+  });
+
   it('deduplicates concurrent enqueues and claims and never overwrites or reopens consumed mail', async() => {
     // risk: duplicate side effects when settlement or intake races
     const custody = await mailbox.open('dedupe');

@@ -129,7 +129,7 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
   /** Reconcile a known stable mail ID. A stale/missing key never resolves to a replacement task. */
   async decisionMessageState(id: string, custody: DelegatedDecisionCustody): Promise<DelegatedDecisionMailState | 'missing'> {
     const rows = await this.connection.select<{ state: DelegatedDecisionMailState }>(`
-      SELECT CASE WHEN NOT (${ AgentJobMessagingRepository.EXACT_DECISION_MAIL }) THEN 'unavailable'
+      SELECT CASE WHEN (${ AgentJobMessagingRepository.EXACT_DECISION_MAIL }) IS NOT TRUE THEN 'unavailable'
                   WHEN m.consumed_at IS NOT NULL THEN 'consumed'
                   WHEN NOT EXISTS (${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY }) THEN 'unavailable'
                   WHEN m.claim_id IS NOT NULL THEN 'claimed' ELSE 'pending' END AS state
