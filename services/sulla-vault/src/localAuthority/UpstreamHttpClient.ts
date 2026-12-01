@@ -363,7 +363,7 @@ export class UpstreamHttpClient {
             onError: (error, incomplete) => {
               if (incomplete) {
                 this.host.inFlight.delete(request);
-                reject(error);
+                reject(signal?.aborted ? signal.reason : error);
               }
               request.destroy(error);
             },
