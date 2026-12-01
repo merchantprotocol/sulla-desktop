@@ -322,6 +322,38 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect(repository.rows.get(messageId)?.delivered).toBe(true);
   });
 
+  it('defers a legacy sulla-channel replay while the default chat run guard is held, then delivers it exactly once', async() => {
+    // risk: a legacy replay bypassing the default chat's run guard starts a second graph on the same thread
+    const { service, repository, scheduler, guard, dispatchToAgent } = createIdleDispatchService();
+    const remote = { ...inbound('dm-during-run'), recipientLocalAgentId: 'sulla', localThreadId: 'default-chat-thread' };
+    const messageId = 'cloud-a2a:dm-during-run';
+    const defaultChat: AgentInboxTarget = { channel: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' };
+    await repository.enqueue({
+      target: { channel: 'sulla', threadId: 'default-chat-thread', agentId: 'sulla' },
+      envelope: { from: remote.sender.ownerDisplayName, kind: 'peer', body: remote.body, senderLabel: remote.sender.displayName, ids: { messageId, remoteA2a: remote } },
+    });
+    const activeDefaultChatRun = guard.tryReserve(defaultChat)!;
+
+    expect(await service.agentInbox.replayPending()).toBe(0);
+
+    expect(dispatchToAgent).not.toHaveBeenCalled();
+    const row = repository.rows.get(messageId)!;
+    expect(row.entry.target).toEqual(defaultChat);
+    expect(row.delivered).toBe(false);
+    expect(row.owner).toBeUndefined();
+    expect(scheduler.callbacks).toHaveLength(1);
+
+    activeDefaultChatRun.release();
+    scheduler.callbacks.splice(0).forEach(callback => callback());
+    await vi.waitFor(() => expect(repository.rows.get(messageId)?.delivered).toBe(true));
+    expect(await service.agentInbox.flush(defaultChat)).toBe(0);
+    expect(await service.agentInbox.replayPending()).toBe(0);
+
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+    expect(dispatchToAgent.mock.calls[0][0]).toBe('sulla-desktop');
+    expect(dispatchToAgent.mock.calls[0][3]).toBe('default-chat-thread');
+  });
+
   it('routes stop and skip notices for sulla into the default Sulla chat and leaves other agents on their own channel', async() => {
     // risk: hop-cap and poison notices for the default chat would be invisible; other agents must not be redirected
     const { service, repository } = createService();

@@ -111,6 +111,7 @@ export class AgentInbox {
     if (!reservation) return 0;
     let delivered = 0;
     let hitCap = false;
+    const deferredTargets: AgentInboxTarget[] = [];
     try {
       for (let turn = 0; turn < this.maxDrainTurns; turn++) {
         const claim = await this.repository.claim(target, randomUUID());
@@ -133,11 +134,14 @@ export class AgentInbox {
             if (!this.repository.retargetClaimEntries) throw new Error('Inbox repository cannot persist a legacy remote A2A target');
             // Persist before dispatch: active-run acknowledgements use the current route as their target.
             await this.repository.retargetClaimEntries(claim, retargetedEntries);
-            const groups = this.groupByTarget(preparedEntries);
-            for (const group of groups) {
-              receipt = await this.delivery.wake(group.target, this.render(group.entries), group.entries, { runGuardReserved: true });
+            for (const group of this.groupByTarget(preparedEntries)) {
+              const groupReceipt = await this.wakeRetargetedGroup(target, group);
+              if (groupReceipt === 'busy') deferredTargets.push(group.target);
+              receipt = groupReceipt === 'busy' ? 'deferred' : groupReceipt;
               if (receipt !== 'accepted') break;
-              await this.repository.acknowledgeIds(group.target, group.entries.map(entry => entry.envelope.ids.messageId));
+              // Ack by this claim's lease, not receiver columns: NULL-thread rows
+              // carry the claim's thread in memory and would never match.
+              await this.repository.acknowledge({ ...claim, entries: group.entries });
             }
           } else {
             receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
@@ -161,6 +165,9 @@ export class AgentInbox {
       return delivered;
     } finally {
       reservation.release();
+      // A retargeted row deferred behind another receiver's guard is now
+      // persisted and unleased there; retry it once that receiver is idle.
+      for (const deferred of deferredTargets) this.scheduler.schedule(() => { void this.flush(deferred).catch(() => undefined); });
       if (hitCap) {
         try {
           const pendingTargets = await this.repository.pendingTargets();
@@ -171,6 +178,24 @@ export class AgentInbox {
           // Preserve the original delivery or repository error.
         }
       }
+    }
+  }
+
+  /**
+   * A legacy row retargeted to another receiver must respect that receiver's
+   * own run guard; the flush only holds the guard for its claim target.
+   * 'busy' means another flush/run holds that receiver and nothing was woken.
+   */
+  private async wakeRetargetedGroup(flushTarget: AgentInboxTarget, group: { target: AgentInboxTarget; entries: AgentInboxEntry[] }): Promise<AgentInboxDeliveryReceipt | 'busy'> {
+    const render = () => this.render(group.entries);
+    if (this.isSameTarget(group.target, flushTarget)) return this.delivery.wake(group.target, render(), group.entries, { runGuardReserved: true });
+    if (this.delivery.isRunning(group.target)) return 'busy';
+    const groupReservation = this.runGuard.tryReserve(group.target);
+    if (!groupReservation) return 'busy';
+    try {
+      return await this.delivery.wake(group.target, render(), group.entries, { runGuardReserved: true });
+    } finally {
+      groupReservation.release();
     }
   }
 
