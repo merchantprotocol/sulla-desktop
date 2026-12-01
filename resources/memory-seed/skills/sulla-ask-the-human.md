@@ -18,4 +18,3 @@ scope: [sulla-chat]
 **Don't:**
 - Ask for approval for a reversible action you can safely execute.
 - Post a separate copy of a decision question or re-ask one that is still live. Keep waiting on the existing request until it is answered, denied, or expired.
-- send, post, pay, delete, or expose secrets without the human's tap.

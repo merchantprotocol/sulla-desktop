@@ -4,6 +4,7 @@
 // the real ChatPage, ThreadRegistry, LocalStoragePersister and ChatController run; only IPC is faked.
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
 
 const f = vi.hoisted(() => ({
   pending: new Map<string, Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }>>(),
@@ -12,6 +13,12 @@ const f = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({ webUtils: { getPathForFile: () => '' }, ipcRenderer: { invoke: vi.fn(), on: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
+vi.mock('../../../../pages/chat/composables/useChatDrawerSetting', async() => {
+  const { ref } = await import('vue');
+  return { useChatDrawerSetting: () => ref(false) };
+});
+vi.mock('../../../../pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
+vi.mock('@pkg/main/cloud/byoUsageSync', () => ({ ByoUsageSync: { enqueue: vi.fn(), flush: vi.fn(), start: vi.fn(), stop: vi.fn() } }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {
   invoke: vi.fn((channel: string) => {
     if (f.hold.has(channel)) return new Promise((resolve, reject) => { f.pending.set(channel, [...(f.pending.get(channel) ?? []), { resolve, reject }]) });
@@ -33,6 +40,7 @@ import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController'
 import { LocalStoragePersister } from '@pkg/pages/chat/services/LocalStoragePersister';
 import { asMessageId, type ThreadId } from '@pkg/pages/chat/types/chat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 
 import type { ThreadState } from '@pkg/pages/chat/models/Thread';
 
@@ -65,7 +73,10 @@ function release(channel: string, value: unknown): void {
 }
 
 function mountChat() {
-  const wrapper = shallowMount(ChatPage, { props: { tabId: TAB } }) as VueWrapper;
+  const wrapper = shallowMount(ChatPage, {
+    props:  { tabId: TAB },
+    global: { provide: { [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ version: 1, generatedAt: '', rows: [] }) } } },
+  }) as VueWrapper;
   mounted.push(wrapper);
   const provides = (wrapper.vm as unknown as { $: { provides: Record<symbol, unknown> } }).$.provides;
   return () => provides[ChatControllerKey as symbol] as ChatController;
