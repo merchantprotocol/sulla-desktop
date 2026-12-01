@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// A8: a website login fills on a plain-http page of the same hostname. Plain-http
+// pages are not secure contexts (no WebCrypto), so the page-key exchange cannot run
+// there; main fills from the trusted side through an isolated world instead.
+import { runInNewContext } from 'node:vm';
+import { webcrypto } from 'node:crypto';
+import { TextDecoder } from 'node:util';
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
+
+vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
+vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
+vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
+
+import type { IntegrationAccount, IntegrationValue } from '../../../services/IntegrationService';
+import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
+import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
+import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
+import { TabFillSingleFlight } from '../../../../main/startup/TabFillSingleFlight';
+import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
+import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
+
+const username = 'synthetic-user-marker@example.test';
+const password = 'synthetic-password-marker-91c2';
+
+/** Minimal DOM input: `value` is a prototype accessor, as on a real HTMLInputElement. */
+class FakeInput {
+  readonly dispatched: unknown[] = [];
+  private current = '';
+
+  constructor(
+    readonly type: string,
+    readonly name: string,
+    readonly id: string,
+    readonly form: FakeForm,
+    readonly placeholder = '',
+  ) {}
+
+  get value(): string { return this.current; }
+  set value(next: string) { this.current = next; }
+
+  getAttribute(name: string): string | null { return name === 'autocomplete' ? '' : null; }
+  closest(selector: string): FakeForm | null { return selector === 'form' ? this.form : null; }
+  getClientRects(): unknown[] { return [{}]; }
+  get parentElement(): null { return null; }
+  dispatchEvent(event: unknown): boolean {
+    this.dispatched.push(event);
+    this.form.page.observeEvent(event, this);
+    return true;
+  }
+}
+
+class FakeEvent {
+  constructor(readonly type: string, init?: { bubbles?: boolean }) {
+    (this as any).bubbles = Boolean(init?.bubbles);
+  }
+}
+
+class FakeForm {
+  readonly inputs: FakeInput[] = [];
+  constructor(readonly page: FakeLoginPage) {}
+  querySelectorAll(selector: string): FakeInput[] { return selector === 'input' ? this.inputs : []; }
+}
+
+/**
+ * One browser tab. The page's main world is `pageWindow` (where scripts from
+ * executeJavaScript run, including a page-owned listener that records every event it
+ * sees). executeJavaScriptInIsolatedWorld runs in a separate global scope that shares
+ * only the DOM (document, inputs, location), like a Chromium isolated world.
+ */
+class FakeLoginPage {
+  readonly mainWorldScripts: string[] = [];
+  readonly isolatedRuns: Array<{ worldId: number; code: string }> = [];
+  readonly pageObservedEvents: Array<{ type: string; payload: string }> = [];
+  readonly bridgeSetValueCalls: string[] = [];
+  readonly form = new FakeForm(this);
+  readonly usernameInput: FakeInput;
+  readonly passwordInput: FakeInput;
+  readonly pageWindow: Record<string, any>;
+  navigateBeforeIsolatedRun: string | null = null;
+  private url: URL;
+
+  constructor(targetUrl: string, readonly tabId = 'tab-one') {
+    this.url = new URL(targetUrl);
+    this.usernameInput = new FakeInput('email', 'email', 'login-email', this.form);
+    this.passwordInput = new FakeInput('password', 'password', 'login-password', this.form);
+    this.form.inputs.push(this.usernameInput, this.passwordInput);
+    const page = this;
+    this.pageWindow = {
+      // Plain-http pages outside loopback are not secure contexts: no crypto.subtle.
+      crypto: this.isSecureContext() ? webcrypto : {},
+      atob: globalThis.atob,
+      get location() { return page.locationParts(); },
+      sullaBridge: {
+        detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
+        setValue: (handle: string, value: string) => {
+          page.bridgeSetValueCalls.push(handle);
+          (handle === 'username' ? page.usernameInput : page.passwordInput).value = value;
+          return true;
+        },
+      },
+    };
+  }
+
+  navigate(next: string): void { this.url = new URL(next); }
+
+  observeEvent(event: unknown, target: FakeInput): void {
+    // What a page listener can read from the event object itself (not target.value).
+    const own: Record<string, unknown> = {};
+    for (const key of Object.getOwnPropertyNames(event)) own[key] = (event as any)[key];
+    this.pageObservedEvents.push({ type: String((event as any).type), payload: JSON.stringify(own) + target.name });
+  }
+
+  webContents() {
+    const page = this;
+    return {
+      getURL: () => page.url.href,
+      get mainFrame() { return { origin: page.url.origin }; },
+      executeJavaScriptInIsolatedWorld: async(worldId: number, scripts: Array<{ code: string }>) => {
+        page.isolatedRuns.push({ worldId, code: scripts.map(script => script.code).join('\n') });
+        if (page.navigateBeforeIsolatedRun) page.navigate(page.navigateBeforeIsolatedRun);
+        return runInNewContext(scripts[0].code, {
+          location: page.locationParts(),
+          document: { querySelectorAll: (selector: string) => page.form.querySelectorAll(selector), body: page.form },
+          HTMLInputElement: FakeInput,
+          Event: FakeEvent,
+          getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        });
+      },
+    };
+  }
+
+  /** BrowserTabViewManager.executeJavaScript: always the page's main world. */
+  async executeJavaScript(_tabId: string, script: string): Promise<unknown> {
+    this.mainWorldScripts.push(script);
+    const result = await runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
+    return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
+  }
+
+  private isSecureContext(): boolean {
+    return this.url.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(this.url.hostname);
+  }
+
+  private locationParts() {
+    return { href: this.url.href, origin: this.url.origin, protocol: this.url.protocol, hostname: this.url.hostname, port: this.url.port };
+  }
+}
+
+class FakeTabs {
+  constructor(private readonly page: FakeLoginPage) {}
+  getWebContents(tabId: string) { return tabId === this.page.tabId ? this.page.webContents() : null; }
+  executeJavaScript(tabId: string, script: string) { return this.page.executeJavaScript(tabId, script); }
+}
+
+class InMemoryWebsiteLoginService {
+  constructor(private readonly savedUrl: string) {}
+  async initialize(): Promise<void> {}
+  async getAccounts(): Promise<IntegrationAccount[]> {
+    return [{ integration_id: 'website', account_id: 'account-17', label: 'Staging admin', active: false, connected: true }];
+  }
+
+  async getIntegrationValue(_integrationId: string, property: string): Promise<IntegrationValue | null> {
+    const values: Record<string, string> = { website_url: this.savedUrl, llm_access: 'autofill', agents: JSON.stringify(['qa-agent']) };
+    const value = values[property];
+    return value === undefined ? null : {
+      value_id: -1, integration_id: 'website', account_id: 'account-17', property, value, is_default: false, created_at: new Date(0), updated_at: new Date(0),
+    };
+  }
+}
+
+/** Mirrors the vault's prepare step: site recheck, then the real envelope cipher. */
+class InMemoryFillBroker {
+  readonly requests: Array<{ tabOrigin: string; publicKey: Record<string, unknown> }> = [];
+  beforeReturn: (() => void) | null = null;
+  gate: Promise<void> | null = null;
+  tamper = false;
+  private readonly cipher = new WebsiteLoginFillEnvelopeCipher();
+  private readonly metadata = new WebsiteLoginMetadata();
+
+  constructor(private readonly savedUrl: string) {}
+
+  async prepareWebsiteLoginFill(_accountId: string, publicKey: unknown, tabOrigin: string) {
+    this.requests.push({ tabOrigin, publicKey: publicKey as Record<string, unknown> });
+    if (this.gate) await this.gate;
+    if (!this.metadata.matchesSite(this.savedUrl, tabOrigin)) throw new Error('Website login is unavailable');
+    const action = { ...this.cipher.prepare(publicKey, username, password), accountNameSafe: true };
+    if (this.tamper) action.ciphertext = `${ action.ciphertext.slice(0, -4) }AAAA`;
+    this.beforeReturn?.();
+    return action;
+  }
+}
+
+class TestVaultAutofillWorker extends VaultAutofillWorker {
+  async fill(input: unknown) {
+    this.setState({ metadata: { routedAgentId: 'qa-agent' } } as any);
+    return this._validatedCall(input);
+  }
+}
+
+function setup(savedUrl: string, targetUrl: string) {
+  const page = new FakeLoginPage(targetUrl);
+  const tabs = new FakeTabs(page);
+  const service = new InMemoryWebsiteLoginService(savedUrl);
+  const broker = new InMemoryFillBroker(savedUrl);
+  const singleFlight = new TabFillSingleFlight<any>();
+  const handlerFactory = (websiteService: any, access: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
+    () => websiteService, tabs as any, () => true, access, () => broker, new WebsiteLoginMetadata(), singleFlight,
+  );
+  const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess());
+  return { page, broker, worker, handler: handlerFactory(service, new AgentCredentialAccess()) };
+}
+
+function loggedText(): string {
+  return JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
+}
+
+describe('Website login fill on plain-http pages (A8)', () => {
+  beforeEach(() => {
+    loggingMock.log.mockClear();
+    loggingMock.warn.mockClear();
+    loggingMock.error.mockClear();
+  });
+
+  // risk: sign-in — same-host http page must fill for both saved schemes
+  it.each([
+    ['https-saved', 'https://app.example.test/login'],
+    ['http-saved', 'http://app.example.test/login'],
+  ])('fills an http page of the same hostname from a %s login', async(_label, savedUrl) => {
+    const { page, broker, worker } = setup(savedUrl, 'http://app.example.test/sign-in');
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.successBoolean).toBe(true);
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Staging admin' });
+    expect(page.usernameInput.value).toBe(username);
+    expect(page.passwordInput.value).toBe(password);
+    expect(broker.requests.map(request => request.tabOrigin)).toEqual(['http://app.example.test']);
+    // Filled from a dedicated isolated world, never the page world (0) or the preload world (999).
+    expect(page.isolatedRuns).toHaveLength(1);
+    expect([0, 999]).not.toContain(page.isolatedRuns[0].worldId);
+    expect(page.mainWorldScripts).toHaveLength(0);
+  });
+
+  // risk: sign-in to a different host — every A8 refusal still refuses on http
+  it.each([
+    'http://example.test/sign-in', // parent domain
+    'http://www.app.example.test/sign-in', // www.
+    'http://login.app.example.test/sign-in', // login.
+    'http://app.example.test.evil.test/sign-in', // .evil.test suffix
+    'http://app.example.test:8080/sign-in', // other port
+    'http://app.example.test:443/sign-in', // explicit non-default port for http
+    'http://app-example.test/sign-in', // lookalike
+    'http://app.examp1e.test/sign-in', // lookalike
+    'javascript:alert(document.cookie)', // javascript: origin
+  ])('refuses %s and sends nothing to the page', async(targetUrl) => {
+    const { page, broker, worker } = setup('https://app.example.test/login', targetUrl);
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(broker.requests).toHaveLength(0);
+    expect(page.isolatedRuns).toHaveLength(0);
+    expect(page.mainWorldScripts).toHaveLength(0);
+    expect(page.usernameInput.value).toBe('');
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: sign-in into a page that navigated away while the vault prepared the login
+  it('refuses with origin_changed when the tab navigates during the vault request', async() => {
+    const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    broker.beforeReturn = () => page.navigate('http://app.example.test.evil.test/');
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_changed' });
+    expect(result.error).toContain('Page changed');
+    expect(page.isolatedRuns).toHaveLength(0);
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: sign-in into a page that navigated between main's check and the fill itself
+  it('re-checks the live frame location inside the isolated world at fill time', async() => {
+    const { page, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    page.navigateBeforeIsolatedRun = 'http://evil.test/phish';
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_changed' });
+    expect(page.isolatedRuns).toHaveLength(1);
+    expect(page.usernameInput.value).toBe('');
+    expect(page.passwordInput.value).toBe('');
+    expect(JSON.stringify(result)).not.toContain(password);
+  });
+
+  // risk: tampered vault envelope must not write anything
+  it('fills nothing when the envelope fails authentication', async() => {
+    const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    broker.tamper = true;
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'fill_failed' });
+    expect(page.isolatedRuns).toHaveLength(0);
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: https behaviour must not change — still the page-key path in the page
+  it.each([
+    'https://app.example.test/sign-in',
+    'http://localhost:3000/sign-in',
+  ])('keeps the existing encrypted page-key path on secure page %s', async(targetUrl) => {
+    const savedUrl = targetUrl.startsWith('https:') ? 'https://app.example.test/login' : 'http://localhost:3000/login';
+    const { page, worker } = setup(savedUrl, targetUrl);
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: true });
+    expect(page.isolatedRuns).toHaveLength(0);
+    expect(page.mainWorldScripts).toHaveLength(2);
+    expect(page.mainWorldScripts[0]).toContain('exportKey');
+    expect(page.mainWorldScripts[1]).toContain('RSA-OAEP');
+    expect(page.bridgeSetValueCalls).toEqual(['username', 'password']);
+    expect(page.passwordInput.value).toBe(password);
+  });
+
+  // risk: duplicate sign-in — concurrent calls for one tab write the page once
+  it.each([
+    ['http', 'http://app.example.test/sign-in'],
+    ['https', 'https://app.example.test/sign-in'],
+  ])('fills once for two concurrent identical calls on one %s tab', async(_label, targetUrl) => {
+    const { page, broker, worker } = setup('https://app.example.test/login', targetUrl);
+    let release!: () => void;
+    broker.gate = new Promise(resolve => { release = resolve; });
+
+    const first = worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+    const second = worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const results = await Promise.all([first, second]);
+
+    expect(broker.requests).toHaveLength(1);
+    expect(page.isolatedRuns.length + page.bridgeSetValueCalls.length / 2).toBe(1);
+    for (const result of results) expect(result.result).toMatchObject({ filled: true });
+  });
+
+  // risk: duplicate sign-in — a different login cannot interleave with a running fill
+  it('refuses a concurrent fill for a different login on the same tab with fill_in_progress', async() => {
+    const { broker, handler } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    let release!: () => void;
+    broker.gate = new Promise(resolve => { release = resolve; });
+
+    const first = handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = await handler.handle({ accountId: 'account-99', tabId: 'tab-one', agentId: 'qa-agent' });
+    release();
+
+    expect(second).toEqual({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_in_progress' });
+    expect((await first).filled).toBe(true);
+    expect(broker.requests).toHaveLength(1);
+  });
+
+  // risk: duplicate sign-in — A10, sequential calls still each fill
+  it('fills again on a sequential second call', async() => {
+    const { page, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+
+    await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+    page.passwordInput.value = '';
+    const second = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(second.result).toMatchObject({ filled: true });
+    expect(page.isolatedRuns).toHaveLength(2);
+    expect(page.passwordInput.value).toBe(password);
+  });
+
+  // risk: credential egress — tool response, logs, page globals, page events, page bridge
+  it('keeps the secret out of the response, logs and everything the page world can read', async() => {
+    const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: true });
+    for (const secret of [username, password]) {
+      expect(JSON.stringify(result)).not.toContain(secret);
+      expect(loggedText()).not.toContain(secret);
+      expect(page.mainWorldScripts.join('\n')).not.toContain(secret);
+      expect(JSON.stringify(page.pageWindow)).not.toContain(secret);
+      expect(JSON.stringify(page.pageObservedEvents)).not.toContain(secret);
+    }
+    // The page-owned bridge (replaceable by the page with context isolation off) is never handed the secret.
+    expect(page.bridgeSetValueCalls).toEqual([]);
+    expect(page.pageObservedEvents.map(event => event.type)).toEqual(['input', 'change', 'input', 'change']);
+    // Only a public key leaves main for the vault.
+    expect(broker.requests[0].publicKey).not.toHaveProperty('d');
+    expect(broker.requests[0].publicKey).toMatchObject({ kty: 'RSA', alg: 'RSA-OAEP-256' });
+  });
+});
