@@ -28,6 +28,7 @@ import { integrationsToolManifests } from './integrations/manifests';
 import { ledgerToolManifests } from './ledger/manifests';
 import { mailToolManifests } from './mail/manifests';
 import { marketplaceToolManifests } from './marketplace/manifests';
+import { memoryItemToolManifests } from './memoryitems/manifests';
 import { memoryPackToolManifests } from './memorypacks/manifests';
 import { metaToolManifests } from './meta/manifests';
 import { mobileToolManifests } from './mobile/manifests';
@@ -70,6 +71,7 @@ export const allToolManifests: ToolManifest[] = [
   ...mailToolManifests,
   ...marketplaceToolManifests,
   ...memoryPackToolManifests,
+  ...memoryItemToolManifests,
   ...metaToolManifests,
   ...mobileToolManifests,
   ...modelsToolManifests,

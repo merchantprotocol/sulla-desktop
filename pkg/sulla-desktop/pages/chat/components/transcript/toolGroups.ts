@@ -175,7 +175,7 @@ export class TranscriptReporting {
       if (level !== 'debug' && ChatToolReporting.isBackgroundBrowse(message.recordedToolName ?? message.tool)) return;
       const text = this.toolText(message, level);
       if (text) yield { ...base, kind: 'activity', label: 'Tool',
-        level: message.status === 'running' || message.tool === 'Memory' || ChatToolReporting.isMemoryTool(message.recordedToolName) ? 'debug' : 'info', text };
+        level: 'debug', text };
       return;
     }
 
