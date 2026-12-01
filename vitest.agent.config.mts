@@ -2,11 +2,12 @@
 // Vitest config for the agent-runtime test suite (OOP rebuild plan §4/§11).
 // Tests live under pkg/sulla-desktop/agent/tests/** and run in GitHub CI
 // (.github/workflows/agent-tests.yml) against a real Postgres service.
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
+import { compileScript, compileTemplate, parse, registerTS, type SFCScriptCompileOptions } from '@vue/compiler-sfc';
 import { transformWithEsbuild, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import yaml from 'yaml';
@@ -18,6 +19,18 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 class VueSfcTestPlugin implements Plugin {
   readonly name = 'sulla-vue-sfc-tests';
   readonly enforce = 'pre' as const;
+  // Vitest loads compiler-sfc's ESM build, which has no default file system, so
+  // `defineProps<ImportedType>()` can't resolve the type without these (as @vitejs/plugin-vue passes).
+  private readonly fileSystem: NonNullable<SFCScriptCompileOptions['fs']> = {
+    fileExists: file => fs.existsSync(file),
+    readFile:   file => fs.readFileSync(file, 'utf8'),
+    realpath:   file => fs.realpathSync(file),
+  };
+
+  constructor() {
+    // Non-relative type imports (e.g. `@pkg/...`) resolve through TypeScript, as in @vitejs/plugin-vue.
+    registerTS(() => createRequire(import.meta.url)('typescript'));
+  }
 
   async transform(source: string, id: string) {
     if (!id.endsWith('.vue')) return null;
@@ -26,7 +39,7 @@ class VueSfcTestPlugin implements Plugin {
     if (errors.length) throw errors[0];
     const componentId = `data-v-${ Buffer.from(id).toString('hex').slice(-8) }`;
     const script = descriptor.script || descriptor.scriptSetup
-      ? compileScript(descriptor, { id: componentId, inlineTemplate: true }).content
+      ? compileScript(descriptor, { id: componentId, inlineTemplate: true, fs: this.fileSystem }).content
       : descriptor.template
         ? (() => {
           const compiled = compileTemplate({ source: descriptor.template!.content, filename: id, id: componentId });
@@ -100,6 +113,30 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabAgentHeaderLifecycle.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupMenuActions.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupPopoverBridge.spec.ts',
+    // Conversations Discover (S4)
+    'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationInviteTokenParser.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryGateway.spec.ts',
+    'pkg/sulla-desktop/main/ConversationServersCloudClient.spec.ts',
+    'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/MemberRailGrouper.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationA2aInfoViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationComposerEditor.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationScreenStore.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationServersController.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationChannelSession.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationViewerMembership.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationRoleNormalizer.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationChannelPaneBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationServerViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationMemberCountLabel.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryController.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationJoinNotice.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/conversations-no-demo-data.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationViewBuilder.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationProjection.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/Conversations.events.spec.ts',
   ];
 }
 
