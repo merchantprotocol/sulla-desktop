@@ -10,9 +10,9 @@ export class LegacyRemoteA2aInboxTargetNormalizer {
   constructor(private readonly identity = new LocalA2aAgentIdentity()) {}
 
   normalize(target: AgentInboxTarget, entry: AgentInboxEntry): AgentInboxTarget {
+    // Stop rows persist only RemoteA2aStopMetadata (no local agent id), so their recipient comes from the stored target.
     const stopAgentId = entry.envelope.ids.remoteA2aStop ? target.agentId ?? target.channel : undefined;
     const remoteAgentId = entry.envelope.ids.remoteA2a?.recipientLocalAgentId
-      ?? entry.envelope.ids.remoteA2aStop?.localAgentId
       ?? entry.envelope.ids.remoteA2aSkip?.localAgentId;
     const recipientId = remoteAgentId ?? stopAgentId;
     if (recipientId !== LocalA2aAgentIdentity.SULLA_AGENT_ID) return target;
