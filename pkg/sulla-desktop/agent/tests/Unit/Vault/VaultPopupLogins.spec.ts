@@ -5,9 +5,7 @@
 // Synthetic items only; the fake vault API answers like /v1/human/* (summaries carry no passwords).
 import { afterEach, describe, expect, it } from 'vitest';
 
-// @ts-expect-error plain browser JS module without type declarations
 import { PopupLoginIndex } from '../../../../../../services/sulla-vault/console/local/app/PopupLoginIndex.js';
-// @ts-expect-error plain browser JS module without type declarations
 import { VaultPopup } from '../../../../../../services/sulla-vault/console/local/app/VaultPopup.js';
 
 const login = (id: string, name: string, username: string, uri?: string, type = 'login') => ({ id, type, name, username, uris: uri ? [{ uri }] : [] });
