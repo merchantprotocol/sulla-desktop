@@ -6,6 +6,8 @@
 import { BaseTool, ToolResponse } from '../base';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+
 /**
  * Click Element Tool - Clicks a button, link, or element on a website asset.
  *
@@ -18,7 +20,7 @@ export class ClickElementWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { handle } = input;
-    const result = await resolveBridge(input.assetId);
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
 
     try {
