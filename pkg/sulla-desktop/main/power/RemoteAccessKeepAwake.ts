@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import { getCloudPreferences, onCloudPreferencesChanged } from '@pkg/main/cloud/cloudSettings';
 import { startCaffeinate, stopCaffeinate } from '@pkg/main/SleepPreventionService';
 
 export type PowerSourceEvent = 'on-ac' | 'on-battery';
@@ -25,6 +26,12 @@ export interface KeepAwakeSettingStore {
   write(enabled: boolean): Promise<void>;
 }
 
+/** The Cloud "Reach this Mac" switch. The relay socket can stay paired while it is off. */
+export interface RemoteAccessPreference {
+  read(): Promise<boolean>;
+  onChange(listener: (enabled: boolean) => void): () => void;
+}
+
 export interface KeepAwakeLogger {
   log(line: string): void;
 }
@@ -35,15 +42,17 @@ export interface KeepAwakeLogger {
  * Electron's prevent-app-suspension only stops idle sleep from a full wake. Once
  * an unattended Mac drops into Maintenance Sleep / DarkWake, it cycles ~45 s
  * asleep, ~45 s awake, and every phone or web send waits out the sleep. When the
- * human turns this on, Sulla holds a system-sleep assertion while the Mac is on
- * AC power and the remote-access relay is connected, and drops it on battery, on
- * disconnect, or when the setting goes off. Default off: no change for anyone
+ * human turns this on, Sulla holds a system-sleep assertion while remote access
+ * is on, the Mac is on AC power and the relay is connected, and drops it on
+ * battery, on disconnect, or when either setting goes off. Default off: no change for anyone
  * who hasn't asked for it.
  */
 export class RemoteAccessKeepAwake {
   static readonly HOLD_LABEL = 'remote-access-keep-awake';
 
   private enabled = false;
+  private remoteAccessAllowed = false;
+  private stopFollowingRemoteAccess: (() => void) | null = null;
   private onBattery = false;
   private held = false;
   private started = false;
@@ -56,6 +65,7 @@ export class RemoteAccessKeepAwake {
     private readonly assertion: SystemSleepAssertion,
     private readonly settings: KeepAwakeSettingStore,
     private readonly logger: KeepAwakeLogger,
+    private readonly remoteAccess: RemoteAccessPreference,
   ) {}
 
   get holding(): boolean {
@@ -73,11 +83,14 @@ export class RemoteAccessKeepAwake {
     this.onBattery = this.power.isOnBatteryPower();
     this.power.on('on-ac', this.handleAc);
     this.power.on('on-battery', this.handleBattery);
-    try {
-      this.enabled = await this.settings.read();
-    } catch {
-      this.enabled = false;
-    }
+    this.stopFollowingRemoteAccess = this.remoteAccess.onChange(allowed => this.setRemoteAccessAllowed(allowed));
+    const [enabled, allowed] = await Promise.all([
+      this.settings.read().catch(() => false),
+      this.remoteAccess.read().catch(() => false),
+    ]);
+
+    this.enabled = enabled;
+    this.remoteAccessAllowed = allowed;
     this.sync('started');
   }
 
@@ -87,6 +100,13 @@ export class RemoteAccessKeepAwake {
     this.sync(enabled ? 'setting turned on' : 'setting turned off');
 
     return this.enabled;
+  }
+
+  /** Turning remote access off releases the hold even though the paired relay socket stays open. */
+  setRemoteAccessAllowed(allowed: boolean): void {
+    if (allowed === this.remoteAccessAllowed) return;
+    this.remoteAccessAllowed = allowed;
+    this.sync(allowed ? 'remote access turned on' : 'remote access turned off');
   }
 
   relayConnected(holder: string): void {
@@ -105,11 +125,13 @@ export class RemoteAccessKeepAwake {
     this.started = false;
     this.power.removeListener('on-ac', this.handleAc);
     this.power.removeListener('on-battery', this.handleBattery);
+    this.stopFollowingRemoteAccess?.();
+    this.stopFollowingRemoteAccess = null;
     this.sync('stopped');
   }
 
   private sync(reason: string): void {
-    const shouldHold = this.started && this.enabled && !this.onBattery && this.relayHolders.size > 0;
+    const shouldHold = this.started && this.enabled && this.remoteAccessAllowed && !this.onBattery && this.relayHolders.size > 0;
 
     if (shouldHold === this.held) return;
     this.held = shouldHold;
@@ -171,6 +193,16 @@ class ElectronKeepAwakePowerSource implements KeepAwakePowerSource {
   }
 }
 
+class CloudRemoteAccessPreference implements RemoteAccessPreference {
+  async read(): Promise<boolean> {
+    return (await getCloudPreferences()).remoteAccess;
+  }
+
+  onChange(listener: (enabled: boolean) => void): () => void {
+    return onCloudPreferencesChanged((prefs, changed) => { if (changed.includes('remoteAccess')) listener(prefs.remoteAccess) });
+  }
+}
+
 class CaffeinateSystemSleepAssertion implements SystemSleepAssertion {
   acquire(label: string): void { startCaffeinate(label) }
   release(label: string): void { stopCaffeinate(label) }
@@ -182,4 +214,5 @@ export const remoteAccessKeepAwake = new RemoteAccessKeepAwake(
   new CaffeinateSystemSleepAssertion(),
   new SullaKeepAwakeSettingStore(),
   { log: line => console.log(line) },
+  new CloudRemoteAccessPreference(),
 );
