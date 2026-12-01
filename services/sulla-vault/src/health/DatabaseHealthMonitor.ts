@@ -38,7 +38,10 @@ export class DatabaseHealthMonitor implements VaultHealthCheck {
 
   private lastSuccessAt: number | undefined;
   private lastError: unknown;
+  /** The bounded probe callers share; settles at the ping's answer or its timeout, whichever comes first. */
   private inFlight: Promise<void> | undefined;
+  /** True from the start of a ping until it really settles, even after its timeout, so no second query stacks behind it. */
+  private pingPending = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private running = false;
 
@@ -61,9 +64,14 @@ export class DatabaseHealthMonitor implements VaultHealthCheck {
     this.timer = undefined;
   }
 
-  /** One bounded probe; joins the probe already in flight instead of stacking another on a starved pool. */
+  /**
+   * One bounded probe; joins the probe already in flight instead of stacking another on a starved pool.
+   * While a timed-out ping has still not answered, it issues no new query: the timeout failure stands.
+   */
   probeOnce(): Promise<void> {
-    this.inFlight ??= this.runProbe().finally(() => { this.inFlight = undefined });
+    if (this.inFlight) return this.inFlight;
+    if (this.pingPending) return Promise.resolve();
+    this.inFlight = this.runProbe().finally(() => { this.inFlight = undefined });
     return this.inFlight;
   }
 
@@ -86,8 +94,9 @@ export class DatabaseHealthMonitor implements VaultHealthCheck {
       timeout = setTimeout(() => reject(new DatabaseHealthProbeError('Database health probe timed out')), this.settings.timeoutMs);
       timeout.unref?.();
     });
+    const ping = this.trackPing();
     try {
-      await Promise.race([this.probe.ping(), deadline]);
+      await Promise.race([ping, deadline]);
       this.lastSuccessAt = this.now();
       this.lastError = undefined;
     } catch (error) {
@@ -95,5 +104,16 @@ export class DatabaseHealthMonitor implements VaultHealthCheck {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  /** Starts the ping and marks it pending until it settles; a synchronous throw becomes a rejection. */
+  private trackPing(): Promise<void> {
+    this.pingPending = true;
+    return new Promise<void>((resolve, reject) => {
+      this.probe.ping().then(
+        () => { this.pingPending = false; resolve() },
+        (error: unknown) => { this.pingPending = false; reject(error) },
+      );
+    });
   }
 }
