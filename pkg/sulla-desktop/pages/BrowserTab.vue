@@ -262,9 +262,10 @@
           :handoff-agent-id="initialAgentId || undefined"
           :agent-tab-contract-id="agentChat?.contractId"
           :agent-tab-thread-id="agentChat?.threadId"
-          :agent-chat="agentChat ? { jobId: agentChat.jobId, taskIndex: agentChat.taskIndex, readOnly: agentChat.readOnly, finishNote: agentChat.finishNote } : undefined"
+          :agent-chat="agentChat"
           @navigate-url="onNavigateUrl"
           @handoff-agent-consumed="updateTab(props.tabId, { initialAgentId: undefined })"
+          @agent-task-settled="patch => agentChat && updateTab(props.tabId, { agentChat: { ...agentChat, ...patch } })"
         />
       </div>
     </template>

@@ -129,7 +129,7 @@ export interface ThinkingMessage extends MessageBase {
 export interface ToolMessage extends MessageBase {
   kind:          'tool';
   providerTool?: boolean;
-  toolPayloadRef?: { threadId: string; toolRunId: string };
+  toolPayloadRef?: { threadId: string; toolRunId: string; agentTask?: import('../services/ToolPayloadRepository').ToolPayloadReference['agentTask'] };
   recordedToolName?: string;
   tool:          string;        // Standard-view label; Detailed uses recordedToolName
   desc:          string;        // formatter description when available

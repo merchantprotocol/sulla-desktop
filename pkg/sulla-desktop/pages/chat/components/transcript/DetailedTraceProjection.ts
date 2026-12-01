@@ -174,7 +174,7 @@ export class DetailedTraceProjection {
         const event = await this.toolPayloads.load(message.toolPayloadRef!);
         const stored = event && typeof event === 'object' ? event as Record<string, unknown> : {};
         if (!Object.prototype.hasOwnProperty.call(stored, 'result')) throw new Error('The conversation log entry has no complete tool result.');
-        return { tool: target, status: message.status, input, output: stored.result, error: typeof stored.error === 'string' ? stored.error : error, description: desc, meta };
+        return { tool: target, status: message.status, input: message.toolPayloadRef?.agentTask && typeof stored.args === 'string' ? stored.args : input, output: stored.result, error: typeof stored.error === 'string' ? stored.error : error, description: desc, meta };
       } : undefined);
     const duration = step?.endedAt !== undefined
       ? this.toolSteps.durationLabel(this.toolSteps.elapsedMs(step.startedAt, step.endedAt))
