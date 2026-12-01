@@ -12,7 +12,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('authoritative chat heartbeat repository (real Postgres)', () => {
   const db = new TestDatabase();
-  const repo = new ChatHeartbeatRepository({ query: (sql, values = []) => db.query(sql, values) });
+  const repo = new ChatHeartbeatRepository({ query: async<T>(sql: string, values: unknown[] = []) => await db.query(sql, values) as T[] });
   beforeAll(async() => db.initialize(), 60_000);
   afterAll(async() => db.dispose());
 

@@ -80,12 +80,15 @@ export class ChatHeartbeatDeliveryService {
     // `source` is deliberately left to wakeParkedAgent ('orchestrator_job_message'): that source is
     // what makes dispatchToAgent defer behind a live run instead of aborting it.
     try {
-      const delivered = await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, {
+      const metadata = {
         origin: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
         ...(options.canDispatch ? { heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt } : {}),
         delegatedJobId: target.jobId, delegatedTaskIndex: target.taskIndex,
         ...(queued ? { jobId: target.jobId, taskIndex: target.taskIndex, jobMessageId: queued.id, jobMessageThreadId: threadId } : {}),
-      }, ...(options.canDispatch ? [options] as const : [] as const));
+      };
+      const delivered = options.canDispatch
+        ? await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata, options)
+        : await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata);
       return delivered ? { delivered: true } : busy;
     } catch {
       return busy;

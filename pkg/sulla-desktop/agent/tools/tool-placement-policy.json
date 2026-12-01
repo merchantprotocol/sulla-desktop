@@ -95,6 +95,7 @@
   ],
   "sideEffects": {
     "read": [
+      "chat/get_heartbeat",
       "budget/budget_status",
       "desktop/find",
       "desktop/get",
@@ -172,7 +173,6 @@
       "chat/launch_agent_tab",
       "chat/message_tab",
       "chat/return_contract",
-      "chat/get_heartbeat",
       "chat/set_heartbeat",
       "desktop/act",
       "desktop/app",
