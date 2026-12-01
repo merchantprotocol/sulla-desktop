@@ -13,7 +13,7 @@ scope: [tool-extensions]
 1. Discover candidates with `sulla extensions/list_extension_catalog '{"query":"<terms>"}'`; check an exact installed extension: `sulla extensions/get_extension_status '{"id":"<id>"}'`.
 2. Install a reviewed recipe package: `sulla extensions/install_extension '{"id":"<slug:version>"}'`.
 3. Verify with `sulla extensions/get_extension_status '{"id":"<id>"}'`; start with `sulla extensions/start_extension`, or stop with `sulla extensions/stop_extension '{"id":"<id>","confirm":true}'`.
-4. Uninstall with `sulla extensions/uninstall_extension '{"id":"<id>"}'` to preserve `data/`; use `deleteData:true` only with explicit human approval because it deletes extension data.
+4. Uninstall with `sulla extensions/uninstall_extension '{"id":"<id>"}'` to preserve `data/`; keep `deleteData:false` by default. Set `deleteData:true` only when deleting that extension's data is part of the request, after backing up data that should be retained.
 
 **Tools:**
 <!-- tools:generated:start -->

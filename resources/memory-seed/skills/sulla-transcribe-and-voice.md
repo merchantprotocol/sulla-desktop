@@ -19,6 +19,6 @@ scope: [sulla-capture-studio, sulla-desktop]
 
 **Check:** `audio_state` must show the expected mic driver; a finalized manifest must name the actual track. Verify a transcript against the audio before saving it.
 
-**Cleanup:** Release mic/speaker holds and keep recordings in their existing capture directory. Do not upload recordings without explicit approval.
+**Cleanup:** Release mic/speaker holds when done and keep recordings in their existing capture directory. Upload a recording only when that destination is part of the request; verify the destination and exclude unrelated or private recordings.
 
 **Traps:** Microphone and Screen Recording permissions are macOS controls. Capture tracks may be WAV, Opus/WebM, or video; never assume an extension or a single muxed file.

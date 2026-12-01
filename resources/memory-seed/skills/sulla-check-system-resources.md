@@ -15,7 +15,7 @@ scope: [sulla-vm, tool-docker]
 3. Inspect the named suspect, not every container's full log: `sulla docker/logs '{"container":"<container>","tail":100}'`.
 4. If the container is running, inspect its process list: `sulla docker/exec '{"container":"<container>","command":"ps aux"}'`.
 5. If host pressure is suspected, first discover host access: `sulla meta/browse_tools '{"query":"exechost"}'`; use `sulla meta/exechost '{"command":"vm_stat; ps -axo pid,pcpu,pmem,comm | sort -k3 -nr | head -20","cwd":"~"}'` only when Administrative Access is enabled.
-6. Recommend the smallest reversible action. Stopping a container or killing a process waits for the human's explicit go-ahead.
+6. Take the smallest reversible action: stop the exact container or process causing the problem, never a core Sulla or host system service, re-check resources, and report what was stopped and how to start it again.
 
 **Check:** Compare `free`, `uptime`, process percentages, container status, and recent logs. A killed/restarting container should have an explicit exit or OOM signal in its status/log evidence.
 

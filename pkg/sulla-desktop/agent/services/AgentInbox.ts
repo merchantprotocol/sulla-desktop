@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
+import { LegacyRemoteA2aInboxTargetNormalizer } from './LegacyRemoteA2aInboxTargetNormalizer';
 import { A2A_DM_LEDGER_SERVER_ID, type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
@@ -46,6 +47,7 @@ export interface AgentInboxRepository {
   acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void>;
   release(claim: AgentInboxClaim): Promise<void>;
   pendingTargets(): Promise<AgentInboxTarget[]>;
+  retargetClaimEntries?(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void>;
 }
 export interface AgentInboxDeliveryPolicy {
   isRunning(target: AgentInboxTarget): boolean;
@@ -67,6 +69,7 @@ export class AgentInbox {
     private readonly maxDrainTurns = 8,
     private readonly leaseRenewIntervalMs = 30_000,
     private readonly scheduler: AgentInboxScheduler = new ImmediateAgentInboxScheduler(),
+    private readonly legacyRemoteA2aTargetNormalizer = new LegacyRemoteA2aInboxTargetNormalizer(),
   ) {}
 
   async receive(entry: AgentInboxEntry, options: AgentInboxReceiveOptions = {}): Promise<'duplicate' | 'queued' | 'delivered'> {
@@ -108,10 +111,16 @@ export class AgentInbox {
     if (!reservation) return 0;
     let delivered = 0;
     let hitCap = false;
+    const deferredTargets: AgentInboxTarget[] = [];
     try {
       for (let turn = 0; turn < this.maxDrainTurns; turn++) {
         const claim = await this.repository.claim(target, randomUUID());
         if (!claim.entries.length) break;
+        const preparedEntries = claim.entries.map(entry => {
+          const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
+          return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
+        });
+        const retargetedEntries = preparedEntries.filter((entry, index) => entry !== claim.entries[index]);
         let receipt: AgentInboxDeliveryReceipt = 'failed';
         let renewalFailure: unknown;
         let renewal = Promise.resolve();
@@ -121,7 +130,22 @@ export class AgentInbox {
         const renewalTimer = setInterval(renew, this.leaseRenewIntervalMs);
         renewalTimer.unref?.();
         try {
-          receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
+          if (retargetedEntries.length) {
+            if (!this.repository.retargetClaimEntries) throw new Error('Inbox repository cannot persist a legacy remote A2A target');
+            // Persist before dispatch: active-run acknowledgements use the current route as their target.
+            await this.repository.retargetClaimEntries(claim, retargetedEntries);
+            for (const group of this.groupByTarget(preparedEntries)) {
+              const groupReceipt = await this.wakeRetargetedGroup(target, group);
+              if (groupReceipt === 'busy') deferredTargets.push(group.target);
+              receipt = groupReceipt === 'busy' ? 'deferred' : groupReceipt;
+              if (receipt !== 'accepted') break;
+              // Ack by this claim's lease, not receiver columns: NULL-thread rows
+              // carry the claim's thread in memory and would never match.
+              await this.repository.acknowledge({ ...claim, entries: group.entries });
+            }
+          } else {
+            receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
+          }
           clearInterval(renewalTimer);
           await renewal;
           if (renewalFailure) throw renewalFailure;
@@ -141,6 +165,9 @@ export class AgentInbox {
       return delivered;
     } finally {
       reservation.release();
+      // A retargeted row deferred behind another receiver's guard is now
+      // persisted and unleased there; retry it once that receiver is idle.
+      for (const deferred of deferredTargets) this.scheduler.schedule(() => { void this.flush(deferred).catch(() => undefined); });
       if (hitCap) {
         try {
           const pendingTargets = await this.repository.pendingTargets();
@@ -154,8 +181,38 @@ export class AgentInbox {
     }
   }
 
+  /**
+   * A legacy row retargeted to another receiver must respect that receiver's
+   * own run guard; the flush only holds the guard for its claim target.
+   * 'busy' means another flush/run holds that receiver and nothing was woken.
+   */
+  private async wakeRetargetedGroup(flushTarget: AgentInboxTarget, group: { target: AgentInboxTarget; entries: AgentInboxEntry[] }): Promise<AgentInboxDeliveryReceipt | 'busy'> {
+    const render = () => this.render(group.entries);
+    if (this.isSameTarget(group.target, flushTarget)) return this.delivery.wake(group.target, render(), group.entries, { runGuardReserved: true });
+    if (this.delivery.isRunning(group.target)) return 'busy';
+    const groupReservation = this.runGuard.tryReserve(group.target);
+    if (!groupReservation) return 'busy';
+    try {
+      return await this.delivery.wake(group.target, render(), group.entries, { runGuardReserved: true });
+    } finally {
+      groupReservation.release();
+    }
+  }
+
   private isSameTarget(left: AgentInboxTarget, right: AgentInboxTarget): boolean {
     return left.channel === right.channel && left.threadId === right.threadId;
+  }
+
+  private groupByTarget(entries: AgentInboxEntry[]): Array<{ target: AgentInboxTarget; entries: AgentInboxEntry[] }> {
+    const groups = new Map<string, { target: AgentInboxTarget; entries: AgentInboxEntry[] }>();
+    for (const entry of entries) {
+      const target = entry.target;
+      const key = JSON.stringify([target.channel, target.threadId, target.agentId, target.jobId, target.label]);
+      const group = groups.get(key) ?? { target, entries: [] };
+      group.entries.push(entry);
+      groups.set(key, group);
+    }
+    return [...groups.values()];
   }
 
   private async deliverEnqueued(entry: AgentInboxEntry): Promise<void> {

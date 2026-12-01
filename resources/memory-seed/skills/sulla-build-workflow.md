@@ -25,4 +25,4 @@ scope: [sulla-workflows]
 
 **Check:** Validation has no errors, dry-run reaches every intended terminal, the live execution completes, and its final output matches the contract.
 
-**Don't:** Guess config fields, route handles, or slugs. Do not publish or trigger an externally consequential action without its required approval.
+**Don't:** Guess config fields, route handles, or slugs. Add user-input or approval nodes only for choices the human must make or product-enforced approval mechanics; do not add blanket gates for publication or external side effects.

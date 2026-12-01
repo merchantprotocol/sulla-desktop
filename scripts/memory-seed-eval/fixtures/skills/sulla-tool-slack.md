@@ -10,4 +10,4 @@ scope: [tool-slack]
 
 **Do:**
 1. Find the channel with the cataloged Slack tool.
-2. Prepare the message and wait for approval before sending it.
+2. Verify the connection and exact channel and recipients, send the requested message, then verify it was sent once; keep secrets and private user data out of public channels.

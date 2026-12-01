@@ -15,9 +15,9 @@ scope: [sulla-use-cases, sulla-files, sulla-decide]
 3. Request publication with the exact draft identifiers: `sulla files/request_publish '{"file_id":"<file_id>","version_id":"<version_id>","reason":"Activate reviewed use case"}'`.
 4. Tell the human the request is pending in Decide. Only the human-side Files approval activates the version; the agent cannot publish it itself.
 5. After approval, verify the active artifact and run a safe smoke check. Never call it active merely because the request was created.
-6. If marketplace distribution is wanted after local activation, use `sulla marketplace/publish '{"kind":"<kind>","slug":"<slug>","version":"<semver>"}'` only after the human has approved the local artifact and outward submission is authorized. A Cloud session is required, and the marketplace status remains `pending` until review.
+6. If marketplace distribution is requested after local activation, use `sulla marketplace/publish '{"kind":"<kind>","slug":"<slug>","version":"<semver>"}'`. A Cloud session is required, and the marketplace status remains `pending` until administrator review.
 
 **Don't:**
 - Don't confuse a Files draft or pending marketplace submission with an active or live artifact.
 - Don't upload secrets or private data.
-- Don't use marketplace unpublish casually; it is an outward-facing removal and needs explicit confirmation.
+- Unpublish only the exact marketplace listing in task scope, use the required `confirm:true` parameter, and verify the result.

@@ -33,4 +33,4 @@ scope: [tool-redis]
 
 **Don't:**
 - Don't store secrets or large payloads in Redis.
-- Don't call `redis/del` or a destructive `redis/lpop` until you have shown the exact keys and received **Approve** through `ask_user_question`; capture each value and TTL first so it can be restored.
+- Don't call `redis/del` or a destructive `redis/lpop` on keys outside the exact task scope; capture each value and TTL first so it can be restored, then verify the result.
