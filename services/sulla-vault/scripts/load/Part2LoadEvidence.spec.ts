@@ -1,0 +1,74 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { describe, expect, it } from 'vitest';
+
+import { Part2LoadEvidence } from './Part2LoadEvidence.js';
+
+describe('Part 2 load evidence', () => {
+  const evidence = new Part2LoadEvidence();
+
+  it('rejects a request started after rotation if upstream received the old credential fingerprint', () => {
+    const boundary = {
+      appliedAtNs: '200',
+      oldFingerprint: 'sha256:old',
+      expectedFingerprint: 'sha256:new',
+      mustRefuse: false,
+    };
+    const afterRotation = [
+      { requestId: 'next', startedAtNs: '201', completedAtNs: '210', status: 200, credentialFingerprint: 'sha256:new', errorCode: null, elapsedMs: 9 },
+    ];
+
+    expect(evidence.assertCredentialBoundary(afterRotation, boundary).testedCalls).toBe(1);
+    expect(() => evidence.assertCredentialBoundary([
+      { ...afterRotation[0], credentialFingerprint: 'sha256:old' },
+    ], boundary)).toThrow(/stale credential/);
+  });
+
+  it('uses a deterministic nearest-rank percentile and leaves the caller sample order intact', () => {
+    const values = [10, 1, 9, 2, 8, 3, 7, 4, 6, 5];
+
+    expect(evidence.percentiles(values)).toMatchObject({ count: 10, p50Ms: 5, p95Ms: 10, maxMs: 10 });
+    expect(values).toEqual([10, 1, 9, 2, 8, 3, 7, 4, 6, 5]);
+    expect(evidence.percentiles([])).toMatchObject({ count: 0, p50Ms: null, p95Ms: null, maxMs: null });
+  });
+
+  it('parses Vault timing and vitals JSON lines and summarizes pool, lookup, response, RSS and optional cache counters', () => {
+    const report = evidence.parseVaultLogs([
+      '[VaultCallTiming] {"callId":"a","credentialLookupPoolWaitMs":12,"credentialLookupMs":25,"upstreamHeadersMs":30,"totalMs":40,"status":200}',
+      '[VaultCallTiming] {"callId":"b","credentialLookupPoolWaitMs":20,"credentialLookupMs":35,"upstreamHeadersMs":45,"totalMs":60,"status":503}',
+      '[VaultVitals] {"rssBytes":1048576,"cacheHits":7,"cacheMisses":2,"pgPoolWaiting":1}',
+      '[VaultVitals] {"rssBytes":2097152,"pgPoolWaiting":0}',
+      '[VaultCallTiming] {broken-json',
+    ].join('\n'));
+
+    expect(report.timingLines).toBe(2);
+    expect(report.vitalsLines).toBe(2);
+    expect(report.invalidLines).toBe(1);
+    expect(report.dbPoolWait).toMatchObject({ count: 2, p50Ms: 20, p95Ms: 20, maxMs: 20 });
+    expect(report.credentialLookup).toMatchObject({ count: 2, p50Ms: 35, p95Ms: 35 });
+    expect(report.headers).toMatchObject({ count: 2, p50Ms: 45, p95Ms: 45 });
+    expect(report.total).toMatchObject({ count: 2, p50Ms: 60, p95Ms: 60 });
+    expect(report.peakRssBytes).toBe(2_097_152);
+    expect(report.cacheCounters).toEqual({ cacheHits: 7, cacheMisses: 2 });
+  });
+
+  it('fails locked calls that are slow, successful, not explicitly locked, or served upstream', () => {
+    const calls = [
+      { requestId: 'locked', startedAtNs: '1', completedAtNs: '2', status: 423, credentialFingerprint: null, errorCode: 'vault_locked', elapsedMs: 12 },
+    ];
+
+    expect(evidence.assertLockedCalls(calls, 100).testedCalls).toBe(1);
+    expect(() => evidence.assertLockedCalls([{ ...calls[0], status: 200 }], 100)).toThrow(/served while locked/);
+    expect(() => evidence.assertLockedCalls([{ ...calls[0], elapsedMs: 101 }], 100)).toThrow(/not fast/);
+    expect(() => evidence.assertLockedCalls([{ ...calls[0], credentialFingerprint: 'sha256:secret' }], 100)).toThrow(/reached upstream/);
+  });
+
+  it('scans every captured log for the marker and reports only the source label on a leak', () => {
+    expect(() => evidence.assertNoSecretLeak({ vault: 'safe timing only', upstream: 'sha256:abc', runner: 'clean' }, 'SYNTHETIC_SECRET_MARKER')).not.toThrow();
+    expect(() => evidence.assertNoSecretLeak({ vault: 'clean', upstream: 'SYNTHETIC_SECRET_MARKER leaked' }, 'SYNTHETIC_SECRET_MARKER'))
+      .toThrow('Synthetic secret marker found in upstream log');
+  });
+});
