@@ -38,6 +38,14 @@ describe('ConversationServerProfileRules.parseCreate (IPC create boundary)', () 
     expect(rules.parseCreate({ ...publicCreate, discovery: 'invite_only', description: '', category: null })).toMatchObject({ discovery: 'invite_only', description: '', category: null });
   });
 
+  it('counts server names in Unicode code points, as Cloud and its DB CHECK do', () => {
+    // risk: data integrity; an 80-emoji name is valid on Cloud (160 UTF-16 units) and must not be refused here
+    expect(rules.name('🥘'.repeat(80))).toBe('🥘'.repeat(80));
+    expect(rules.name('🥘'.repeat(81))).toBeNull();
+    expect(rules.parseUpdate({ serverId: 'srv-1', changes: { name: ' ' + '🥘'.repeat(80) + ' ' } })).toEqual({ serverId: 'srv-1', changes: { name: '🥘'.repeat(80) } });
+    expect(rules.parseUpdate({ serverId: 'srv-1', changes: { name: '🥘'.repeat(81) } })).toBeNull();
+  });
+
   it('keeps organization creates to name, visibility and org id only', () => {
     // risk: tenant isolation; a Create click must never write profile settings onto an existing org singleton
     expect(rules.parseCreate({ name: 'Ops', visibility: 'organization', orgId: ' org-1 ' })).toEqual({ name: 'Ops', visibility: 'organization', orgId: 'org-1' });
