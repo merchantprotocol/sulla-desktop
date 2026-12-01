@@ -14,6 +14,7 @@ import {
   type SubjectMemoryDatabase,
 } from '@pkg/agent/app/Repositories/SubjectMemoryRecords';
 import { SubjectMemorySkillRepository } from '@pkg/agent/app/Repositories/SubjectMemorySkillRepository';
+import { V7DreamRepository } from '@pkg/agent/app/Repositories/V7DreamRepository';
 import { up as up0133 } from '@pkg/agent/database/migrations/0133_create_v7_subject_memory';
 import { up as up0135 } from '@pkg/agent/database/migrations/0135_seeded_subject_memory';
 import { up as up0170 } from '@pkg/agent/database/migrations/0170_episode_checkin_supersede';
@@ -156,5 +157,17 @@ describe('SubjectMemoryItemRepository retire', () => {
     });
     await expect(repository.edit({ id: 'seed:keep-short', reason: 'again', text: 'x' })).rejects.toBeInstanceOf(SubjectMemoryNotCurrentError);
     await expect(repository.edit({ id: result.new_id, reason: 'noop', text: 'Keep replies to one line.' })).rejects.toThrow('Nothing to change');
+  });
+
+  it('keeps an edited item\'s old version out of the dream window', async() => {
+    // risk: data accuracy — the dreamer re-learns a rule the human already corrected.
+    const result = await repository.edit({ id: 'seed:keep-short', reason: 'one-line replies', text: 'Keep replies to one line.' });
+
+    const batch = await new V7DreamRepository(store as any).loadWindow({ fromTs: NOW - 10_000, toTs: NOW + 1 }, { episodes: 10, items: 10 });
+
+    const texts = batch.items.map(item => item.text);
+    expect(texts).toContain('Keep replies to one line.');
+    expect(texts).not.toContain('Keep replies short.');
+    expect(batch.items.map(item => item.id)).toEqual(['seed:approval-gate', result.new_id]);
   });
 });
