@@ -80,6 +80,12 @@ export class PostgresVaultItemRepository {
          WHERE owner_user_id=$1 AND integration_ref=$2 AND deleted_at IS NULL LIMIT 1`, values);
   }
 
+  /** Agent update that also moves agent_policy (only its sites change) with the ciphertext, atomically. */
+  updateOwnedCiphertextAndPolicyIfRevision<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
+    return client.query<T>(`UPDATE items SET ciphertext=$1,encrypted_item_key=$2,agent_policy=$3,revision=revision+1,updated_at=now()
+           WHERE id=$4 AND owner_user_id=$5 AND revision=$6 AND deleted_at IS NULL RETURNING revision`, values);
+  }
+
   updateCiphertextIfRevision<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`UPDATE items SET ciphertext=$1,encrypted_item_key=$2,revision=revision+1,updated_at=now() WHERE id=$3 AND revision=$4 RETURNING revision`, values);
   }
