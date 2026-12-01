@@ -23,21 +23,6 @@ export class ProviderBridgeIdentityError extends Error {
   }
 }
 
-/**
- * The live authorization check could not run (for example Redis was briefly
- * unreachable while reading the revocation key). This says nothing about the
- * job: the bridge answers 503 + Retry-After and keeps the lease alive instead
- * of revoking it as an identity change.
- */
-export class ProviderBridgeAuthorizeUnavailableError extends Error {
-  readonly retryable = true;
-
-  constructor(readonly reason: string, options?: { cause?: unknown }) {
-    super(`Provider CLI bridge authorization check is unavailable (${ reason })`, options);
-    this.name = 'ProviderBridgeAuthorizeUnavailableError';
-  }
-}
-
 /** The CLI sent a request the bridge cannot forward (empty, oversized or non-JSON body). */
 export class ProviderBridgeRequestError extends Error {
   constructor(message: string, readonly status: number, readonly reason: string) {

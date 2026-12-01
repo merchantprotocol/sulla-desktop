@@ -17,6 +17,7 @@ import type {
 import type {
   RemoteA2aStopEnvelope,
 } from '../../agent/services/AgentInbox';
+import { ConversationServersA2aEchoOnlyPolicy, ConversationServersA2aRegistrarNotReadyError, type ConversationServersA2aOwnDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 
 /** Cloud ChannelMessageDto shape, including fields returned as null on system rows. */
 export type ConversationServersA2aMessage = {
@@ -131,6 +132,8 @@ export interface ConversationServersA2aListenerDependencies {
   inboundSink: ConversationServersA2aInboundSink;
   skipNoticeSink: ConversationServersA2aSkipNoticeSink;
   bodyPolicy?: A2aBodyPolicy;
+  /** Defaults to the v1 self-echo rule; the agent-DM listener injects the same-device-recipient rule. */
+  ownDevicePolicy?: ConversationServersA2aOwnDevicePolicy;
   scheduler?: ConversationServersA2aScheduler;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
@@ -154,13 +157,6 @@ export class PermanentConversationServersA2aMessageError extends Error {
   }
 }
 
-class ConversationServersA2aRegistrarNotReadyError extends Error {
-  constructor() {
-    super('The local A2A registrar is not ready');
-    this.name = 'ConversationServersA2aRegistrarNotReadyError';
-  }
-}
-
 /** Receives only locally addressed Cloud messages and advances only after durable enqueue or visible skip notice. */
 export class ConversationServersA2aListener {
   private readonly channelRuns = new Map<string, ChannelRun>();
@@ -168,6 +164,7 @@ export class ConversationServersA2aListener {
   private readonly retryAttempts = new Map<string, number>();
   private readonly retryScheduler: ConversationServersA2aScheduler;
   private readonly bodyPolicy: A2aBodyPolicy;
+  private readonly ownDevicePolicy: ConversationServersA2aOwnDevicePolicy;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private watchedChannelsCache?: Map<string, WatchedChannel>;
@@ -179,6 +176,7 @@ export class ConversationServersA2aListener {
     if (!dependencies.deviceId.trim()) throw new Error('A2A listener requires this device id');
     this.retryScheduler = dependencies.scheduler ?? new TimeoutConversationServersA2aScheduler();
     this.bodyPolicy = dependencies.bodyPolicy ?? new DefaultA2aBodyPolicy();
+    this.ownDevicePolicy = dependencies.ownDevicePolicy ?? new ConversationServersA2aEchoOnlyPolicy();
     this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
   }
@@ -354,10 +352,10 @@ export class ConversationServersA2aListener {
     if (message.kind !== 'a2a' && message.kind !== 'system') return;
     const threadRootId = this.threadRootId(message, cloudMessageId);
     if (message.kind === 'a2a') {
-      if (message.originDeviceId === this.dependencies.deviceId) {
-        await this.rememberOwnEcho(serverId, channelId, threadRootId, message);
-        return;
-      }
+      // The sender's echo is only bookkeeping; a local recipient executes it once when the policy allows.
+      const ownDevice = message.originDeviceId === this.dependencies.deviceId;
+      if (ownDevice) await this.rememberOwnEcho(serverId, channelId, threadRootId, message);
+      if (ownDevice && !await this.ownDevicePolicy.deliversOwnDeviceMessage(message)) return;
       await this.processAddressedMessage(serverId, channelId, threadRootId, cloudMessageId, message);
       return;
     }

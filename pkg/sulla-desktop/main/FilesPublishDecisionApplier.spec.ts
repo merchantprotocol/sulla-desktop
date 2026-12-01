@@ -219,6 +219,31 @@ describe('Files publish decision flow', () => {
     } finally { flow.dispose() }
   });
 
+  it.each([
+    { label: 'first publish with no published version', requestId: 'request/base-null-current-null', baseline: null, current: null, status: 'published' },
+    { label: 'first publish after another version appeared', requestId: 'request/base-null-current-version', baseline: null, current: 'version-other', status: 'superseded' },
+    { label: 'unchanged published baseline', requestId: 'request/base-version-current-same', baseline: 'version-base', current: 'version-base', status: 'published' },
+    { label: 'a different published version', requestId: 'request/base-version-current-other', baseline: 'version-base', current: 'version-newer', status: 'superseded' },
+    { label: 'a non-null baseline followed by no published version', requestId: 'request/base-version-current-null', baseline: 'version-base', current: null, status: 'superseded' },
+  ])('compares the current Files version to the approved baseline ($label)', async({ requestId, baseline, current, status }) => {
+    // risk: irreversible side effects — never overwrite a published state that changed after the human approved this version.
+    const flow = new InlineApprovalFlowHarness();
+    flow.files.details.set('file-state', { id: 'file-state', deleted_at: null, published_version_id: current });
+    try {
+      const { record } = await flow.ask(requestId, 'file-state', 'version-approved', { publishedVersionId: baseline });
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe(status));
+
+      if (status === 'published') {
+        expect(flow.files.posts()).toEqual([`/v1/files/publish-requests/${ encodeURIComponent(requestId) }/approve`]);
+        expect(flow.records.get(record.id)?.status).toBe('approved');
+      } else {
+        expect(flow.files.posts()).toEqual([`/v1/files/publish-requests/${ encodeURIComponent(requestId) }/reject`]);
+        expect(flow.records.get(record.id)).toMatchObject({ status: 'denied', payload: { publishApprovalStatus: 'superseded' } });
+      }
+    } finally { flow.dispose() }
+  });
+
   it('denying resolves the same decision and rejects without calling the publish endpoint', async() => {
     // risk: irreversible side effects — a denial must never reach the publish endpoint.
     const flow = new InlineApprovalFlowHarness();
@@ -283,6 +308,39 @@ describe('Files publish decision flow', () => {
       await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'published' }));
       expect(PublishApprovalViewBuilder.fromRecord(flow.records.get(record.id)!).status).toBe('published');
       expect(flow.files.posts()).toHaveLength(2);
+    } finally { flow.dispose() }
+  });
+
+  it('fails closed when a replayed approval has no Files file id to verify', async() => {
+    // risk: irreversible side effects — a corrupt persisted request id alone cannot establish the approved draft's current state.
+    const flow = new InlineApprovalFlowHarness();
+    const record: DecisionRecord = {
+      id: 'missing-file-id', conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'approved',
+      title: 'Publish?', toolName: 'files_request_publish', createdAt: 100, expiresAt: 200,
+      payload: { filesPublishRequestId: 'request/missing-file-id', versionId: 'version-unverified', publishedVersionId: null, publishApprovalStatus: 'pending' },
+      answeredBy: { kind: 'human' },
+    };
+    flow.records.set(record.id, record);
+    try {
+      await flow.publisher.replayPending();
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('failed'));
+
+      expect(flow.files.calls).toEqual([]);
+      expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', retryable: true });
+    } finally { flow.dispose() }
+  });
+
+  it('fails closed when Files cannot provide the current published version', async() => {
+    // risk: irreversible side effects — an incomplete Files read is not permission to publish an unverified draft.
+    const flow = new InlineApprovalFlowHarness();
+    flow.files.details.set('file-unreadable-state', { id: 'file-unreadable-state', deleted_at: null });
+    try {
+      const { record } = await flow.ask('request/unreadable-state', 'file-unreadable-state', 'version-unreadable', { publishedVersionId: null });
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('failed'));
+
+      expect(flow.files.posts()).toEqual([]);
+      expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', retryable: true });
     } finally { flow.dispose() }
   });
 
@@ -409,33 +467,37 @@ describe('Files publish decision flow', () => {
   it('makes one Files call when the same approved decision is announced twice', async() => {
     // risk: irreversible side effects — a repeated decision event (two windows, a retry) must never publish a draft twice.
     const feed = new AnnouncedDecisions();
-    const request = vi.fn(async() => ({ ok: true, status: 200 }));
+    const request = vi.fn(async(_path: string, options: { method: string }): Promise<FilesResponse> => options.method === 'GET'
+      ? { ok: true, status: 200, json: async() => ({ deleted_at: null, published_version_id: null }) }
+      : { ok: true, status: 200 });
     const publisher = new FilesPublishDecisionApplier(feed, async() => ({ request }), () => undefined, new FilesPublishRetryPolicy([]));
     const approved: DecisionRecord = {
       id: 'decision-twice', conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'approved',
       title: 'Publish?', toolName: 'files_request_publish', createdAt: 100, expiresAt: 200,
-      payload: { filesPublishRequestId: 'request/9', publishApprovalStatus: 'pending' },
+      payload: { filesPublishRequestId: 'request/9', fileId: 'file-9', versionId: 'version-9', publishedVersionId: null, publishApprovalStatus: 'pending' },
       answeredBy: { kind: 'human' },
     };
     publisher.start();
     try {
       feed.announce(approved);
       feed.announce({ ...approved });
-      await vi.waitFor(() => expect(request).toHaveBeenCalled());
-      await Promise.resolve();
-      expect(request).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F9/approve', expect.any(Object)));
+      expect(request.mock.calls.filter(([, options]) => options.method === 'POST').map(([path]) => path))
+        .toEqual(['/v1/files/publish-requests/request%2F9/approve']);
     } finally { publisher.dispose() }
   });
 
   it('refuses non-human and actorless approvals while applying human approvals and denials', async() => {
     // risk: irreversible side effects — missing attribution is not proof of human approval and must never trigger Files publication.
     const feed = new AnnouncedDecisions();
-    const request = vi.fn(async() => ({ ok: true, status: 200 }));
+    const request = vi.fn(async(_path: string, options: { method: string }): Promise<FilesResponse> => options.method === 'GET'
+      ? { ok: true, status: 200, json: async() => ({ deleted_at: null, published_version_id: null }) }
+      : { ok: true, status: 200 });
     const publisher = new FilesPublishDecisionApplier(feed, async() => ({ request }), () => undefined, new FilesPublishRetryPolicy([]));
     const decision = (id: string, answeredBy?: DecisionRecord['answeredBy']): DecisionRecord => ({
       id, conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'approved',
       title: 'Publish?', toolName: 'files_request_publish', createdAt: 100, expiresAt: 200,
-      payload: { filesPublishRequestId: id, publishApprovalStatus: 'pending' },
+      payload: { filesPublishRequestId: id, fileId: `file-${ id }`, versionId: `version-${ id }`, publishedVersionId: null, publishApprovalStatus: 'pending' },
       ...(answeredBy ? { answeredBy } : {}),
     });
     publisher.start();
@@ -450,8 +512,9 @@ describe('Files publish decision flow', () => {
       await Promise.resolve();
       expect(request).not.toHaveBeenCalledWith(expect.stringMatching(/\/approve$/), expect.anything());
       feed.announce(decision('human-approval', { kind: 'human' }));
-      await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
-      expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/human-approval/approve', expect.any(Object));
+      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/human-approval/approve', expect.any(Object)));
+      expect(request.mock.calls.filter(([, options]) => options.method === 'POST').map(([path]) => path))
+        .toEqual(['/v1/files/publish-requests/agent-denial/reject', '/v1/files/publish-requests/human-approval/approve']);
     } finally { publisher.dispose() }
   });
 
@@ -528,9 +591,31 @@ describe('Files publish decision flow', () => {
     } finally { flow.dispose() }
   });
 
+  it('supersedes a retry after restart when Files reports no published version against a non-null baseline', async() => {
+    // risk: irreversible side effects — restart replay must not publish over a changed state just because Files now reports null.
+    const beforeRestart = new InlineApprovalFlowHarness();
+    beforeRestart.files.details.set('file-restart-null', { id: 'file-restart-null', deleted_at: null, published_version_id: 'version-base' });
+    beforeRestart.files.actionResults.push(new Error('Files offline'));
+    try {
+      const { record } = await beforeRestart.ask('request/restart-null', 'file-restart-null', 'version-approved', { publishedVersionId: 'version-base' });
+      await beforeRestart.approve(record);
+      await vi.waitFor(() => expect(beforeRestart.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', retryable: true }));
+
+      const restarted = new InlineApprovalFlowHarness();
+      restarted.records.set(record.id, beforeRestart.records.get(record.id)!);
+      try {
+        await restarted.publisher.replayPending();
+        await vi.waitFor(() => expect(restarted.records.get(record.id)?.payload?.publishApprovalStatus).toBe('superseded'));
+        expect(restarted.records.get(record.id)).toMatchObject({ status: 'denied', payload: { publishApprovalStatus: 'superseded' } });
+        expect(restarted.files.posts()).toEqual(['/v1/files/publish-requests/request%2Frestart-null/reject']);
+      } finally { restarted.dispose() }
+    } finally { beforeRestart.dispose() }
+  });
+
   it('supersedes a stale retry on restart when Files already published a different version', async() => {
     // risk: irreversible side effects — startup replay must check what Files has live before re-applying an old approval.
     const flow = new InlineApprovalFlowHarness();
+    flow.files.details.set('file-live', { id: 'file-live', deleted_at: null, published_version_id: 'version-base' });
     flow.files.actionResults.push(new Error('Files offline'));
     try {
       const { record } = await flow.ask('request/old', 'file-live', 'version-old', { publishedVersionId: 'version-base' });

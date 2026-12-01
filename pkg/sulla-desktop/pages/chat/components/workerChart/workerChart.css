@@ -58,11 +58,12 @@
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  background: var(--mk-bg);
+  background: transparent;
   color: var(--mk-text);
 }
 .worker-chart__surface--overlay {
   position: fixed;
+  background: var(--bg-surface);
   top: var(--chat-header-height, 48px);
   right: 0;
   bottom: 0;
@@ -128,7 +129,7 @@
 .worker-chart__node:hover .worker-chart__marker { transform: scale(1.12); }
 .worker-chart__node:active .worker-chart__marker { transform: scale(.94); }
 .worker-chart__node[aria-expanded="true"] .worker-chart__marker {
-  box-shadow: 0 0 0 2px var(--mk-bg), 0 0 0 3.5px var(--mk-text);
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 3.5px var(--mk-text);
 }
 .worker-chart__marker {
   position: relative;

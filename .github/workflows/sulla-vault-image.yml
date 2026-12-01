@@ -73,6 +73,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            SULLA_VAULT_COMMIT_SHA=${{ github.sha }}
       - name: Write immutable base image metadata
         run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-vault ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-vault-base-image.json
       - name: Upload immutable base image metadata

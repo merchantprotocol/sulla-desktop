@@ -18,5 +18,3 @@ scope: [sulla-chat, sulla-mobile]
 **Check:** Remove setup, recap, and caveats that do not change the decision. The human should be able to understand the reply by listening once.
 
 **Cleanup:** Do not create a separate transcript or note just to shorten a reply.
-
-**Traps:** Do not omit a safety gate for an action that sends, posts, pays, or deletes. Say that one gate plainly, then stop for the human's approval.

@@ -65,6 +65,7 @@ class Builder {
   async build() {
     console.log('Building...');
     buildUtils.isDevelopment = false;
+    buildUtils.prepareBuildIdentity();
     await this.buildAudioNative();
     await this.buildRenderer();
     await buildUtils.buildPreload();

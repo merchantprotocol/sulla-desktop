@@ -19,6 +19,8 @@ COPY pkg/sulla-desktop/utils ./pkg/sulla-desktop/utils
 COPY services/sulla-vault/src/sullaCloudRelay.ts ./services/sulla-vault/src/sullaCloudRelay.ts
 # The settings model the catalog loads imports the primary color tokens (dependency-free).
 COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primaryColor.ts
+# The startup migrations share the built-in agent rename table with Desktop.
+COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJobNames.ts
 # Dependency-free modules the Files read tools import (FilesListingPager ships with agent/ above). Copy exact files only;
 # the rest of shared/ and main/ stay out of the container.
 COPY pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts ./pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts

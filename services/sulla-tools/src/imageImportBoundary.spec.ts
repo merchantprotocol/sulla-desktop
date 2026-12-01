@@ -37,6 +37,19 @@ describe('sulla-tools image import boundary', () => {
 
     expect(boundary.violations()).toEqual([]);
   });
+
+  it('ships the shared agent job names used by the startup migrations', () => {
+    const boundary = new ToolsImageImportBoundary({
+      root:        repoRoot,
+      dockerfile:  readFileSync(path.join(repoRoot, 'services/sulla-tools/Dockerfile'), 'utf8'),
+      entrypoints: [
+        'pkg/sulla-desktop/agent/services/AgentAwarenessDefaults.ts',
+        'pkg/sulla-desktop/agent/database/migrations/0174_builtin_agent_identities.ts',
+      ],
+    });
+
+    expect(boundary.violations()).toEqual([]);
+  });
 });
 
 describe('ToolsImageImportBoundary against a fixture image', () => {
