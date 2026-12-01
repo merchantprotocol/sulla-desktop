@@ -7,6 +7,8 @@ import { BaseTool, ToolResponse } from '../base';
 import { LIVE_VIEW_NOTE, saveScreenshot } from './screenshot_store';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+
 /**
  * Move Mouse Tool - Moves the mouse to coordinates without clicking.
  *
@@ -20,7 +22,7 @@ export class MoveMouseWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { x, y } = input;
-    const result = await resolveBridge(input.assetId);
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
 
     try {
