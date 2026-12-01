@@ -187,26 +187,28 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     const id = `interrupted-retry-${ randomUUID() }`;
     const record: DecisionRecord = {
       id, conversationId: `interrupted-chat-${ id }`, channel: 'chat', title: 'Which?', kind: 'question', status: 'answered', attention: 'active',
-      answerDelivery: 'interrupted', createdAt: 1, expiresAt: 10, answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
+      answerDelivery: 'interrupted', createdAt: 1, expiresAt: 10, settledAt: 2, answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
       payload: { answerRoute: 'inbox' }, questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }],
       route: { authority: 'any', holderIndex: 0, holderSince: 1, chain: [
         { threadId: 'parent', channel: 'chat', agentId: 'manager', kind: 'agent' },
         { threadId: 'root', channel: 'chat', agentId: 'human', kind: 'human' },
-      ], history: [] },
+      ], history: [{ threadId: 'root', agentId: 'human', action: 'answered', at: 2 }] },
     };
     await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [id, 'retry-session', 'answered', JSON.stringify(record)]);
-    const answers = [{ question: 'Which?', selected: ['B'] }];
+    const answers = record.answers!;
+    await expect(repository.queueLateAnswer(record, [{ question: 'Which?', selected: ['B'] }], 'edited answer')).resolves.toBeUndefined();
+    await expect(repository.findById(id)).resolves.toMatchObject(record);
 
     const [first, second] = await Promise.all([
-      repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry one'),
-      repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry two'),
+      repository.queueLateAnswer(record, answers, 'retry one'),
+      repository.queueLateAnswer(record, answers, 'retry two'),
     ]);
 
     expect([first, second].filter(Boolean)).toHaveLength(1);
-    await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
+    await expect(repository.findById(id)).resolves.toMatchObject({ ...record, attention: 'answered', answerDelivery: 'queued' });
     const inbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1 AND delivered_at IS NULL', [`decision-answer:${ id }`]);
     expect(inbox).toHaveLength(1);
-    await expect(repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry three')).resolves.toBeUndefined();
+    await expect(repository.queueLateAnswer(record, answers, 'retry three')).resolves.toBeUndefined();
   });
 
   it('recovers only answered routed questions whose mailbox delivery was never queued', async() => {

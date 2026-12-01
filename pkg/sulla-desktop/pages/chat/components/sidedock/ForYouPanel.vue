@@ -21,7 +21,7 @@
       <p v-if="store.actionError(record.id)" role="alert">{{ store.actionError(record.id) }}</p>
       <template v-if="record.kind === 'question'">
         <pre v-if="record.questions?.length !== 1 || !record.questions[0].task" v-for="question in record.questions?.filter(question => question.command)" :key="question.question" class="fy-command">{{ question.command }}</pre>
-        <ToolTask v-if="record.questions?.length === 1 && record.questions[0].task" :msg="questionMessage(record)" :draft="store.draft(record)" :blocked="store.busy(record.id)" :submit-answer="value => taskAnswer(record, value)" />
+        <ToolTask v-if="record.questions?.length === 1 && record.questions[0].task" :msg="questionMessage(record)" :draft="store.draft(record)" :blocked="store.busy(record.id)" :submit-answer="(value, isReply) => taskAnswer(record, value, isReply)" />
         <ToolQuestion v-else :msg="questionMessage(record)" persistent :draft="store.draft(record)" :blocked="store.busy(record.id)" :submit-answers="answers => answer(record, answers)" />
       </template>
       <template v-else>
@@ -109,8 +109,8 @@ function messageFor(record: DecisionRecord) { return controller.messages.value.f
 function jump(record: DecisionRecord) { const message = messageFor(record); if (!message) { actions.openAgent({ threadId: record.conversationId, agentId: record.channel, label: record.title }); return; } window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId: message.id } })); }
 function approvalCommand(record: DecisionRecord): string { const message = messageFor(record); return message?.kind === 'tool_approval' ? message.command : ''; }
 function questionMessage(record: DecisionRecord): ToolQuestionMessage { return { id: record.id as ToolQuestionMessage['id'], kind: 'tool_question', role: 'assistant', createdAt: record.createdAt, questionId: record.id, questions: record.questions ?? [], status: 'pending', text: '' } as ToolQuestionMessage; }
-function answer(record: DecisionRecord, answers: ToolQuestionAnswerItem[]) { return store.resolve(record, 'answered', answers.map(answer => ({ question: answer.question, selected: [...answer.selected] }))); }
-function taskAnswer(record: DecisionRecord, value: string) { return answer(record, [{ question: record.questions![0].question, selected: [value] }]); }
+function answer(record: DecisionRecord, answers: ToolQuestionAnswerItem[]) { return store.resolve(record, 'answered', answers.map(answer => ({ ...answer, selected: [...answer.selected] }))); }
+function taskAnswer(record: DecisionRecord, value: string, isReply: boolean) { return answer(record, [{ question: record.questions![0].question, selected: [value], ...(isReply ? { selection: { choices: [], freeText: value } } : {}) }]); }
 function decide(record: DecisionRecord, action: 'approved' | 'denied') { return store.resolve(record, action).catch(() => { /* The shared store displays the error. */ }); }
 function dismiss(record: DecisionRecord) { return store.dismiss(record).catch(() => { /* The shared store displays the error. */ }); }
 </script>

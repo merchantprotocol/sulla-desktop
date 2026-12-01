@@ -68,6 +68,13 @@ export type DecisionAskerCustody = Readonly<{
   generation: number;
 }>;
 
+/** The original string array remains the compatibility projection for older clients. */
+export interface DecisionAnswerItem {
+  question: string;
+  selected: string[];
+  selection?: { choices: string[]; freeText?: string };
+}
+
 export interface DecisionRecord {
   id:                      string;
   conversationId:          string;
@@ -77,7 +84,7 @@ export interface DecisionRecord {
   status:                  'pending' | 'deferred' | 'approved' | 'denied' | 'answered' | 'expired';
   createdAt:               number;
   expiresAt:               number;
-  /** Durable publish approval outcome metadata, when this is a Files publish request. */
+  /** Server settlement time in epoch milliseconds (question answers and Files publish outcomes). */
   settledAt?:              number;
   settledBy?:              string;
   note?:                   string | null;
@@ -106,7 +113,7 @@ export interface DecisionRecord {
   /** A question with `freeText` is answered in the human's own words and may have no options. */
   questions?:              { question: string; header?: string; multiSelect?: boolean; task?: boolean; command?: string; freeText?: boolean; options: { label: string; description?: string }[] }[];
   /** What the user chose, kept so an answer survives even if delivering it fails. */
-  answers?:                { question: string; selected: string[] }[];
+  answers?:                DecisionAnswerItem[];
   /** Opaque, local-only action data consumed by the Desktop main process. */
   payload?:                DecisionPayload;
 }
@@ -114,12 +121,12 @@ export interface DecisionResponse {
   id:             string;
   conversationId: string;
   action:         'approved' | 'denied' | 'answered' | 'deferred' | 'passed';
-  answers?:       { question: string; selected: string[] }[];
+  answers?:       DecisionAnswerItem[];
   note?:          string;
 }
 export interface DecisionOutcome {
   status:  DecisionRecord['status'];
-  answers: { question: string; selected: string[] }[];
+  answers: DecisionAnswerItem[];
   answeredBy?: DecisionActor;
   note?: string;
 }

@@ -171,7 +171,7 @@ describe('persistent questions', () => {
     await expect(service.resolveAs({ kind: 'human' }, { id: request.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }))
       .resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
     expect(repository.recordJobAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, '[Decision answered by your human]\nChoose a scope\nWhich scope?: A');
+    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, expect.stringContaining('"answeredBy":{"kind":"human"}'));
     expect(repository.markJobAnswerDelivered).toHaveBeenCalledWith(request.record.id);
   });
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {

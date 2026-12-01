@@ -44,7 +44,7 @@ describe('DecideAnswerPanelController', () => {
 
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
       id: question.id, conversationId: question.conversationId, action: 'answered',
-      answers: [{ question: 'Where?', selected: ['Staging (after the smoke test)'] }],
+      answers: [{ question: 'Where?', selected: ['Staging (after the smoke test)'], selection: { choices: ['Staging'], freeText: 'after the smoke test' } }],
     });
   });
 
@@ -197,7 +197,7 @@ describe('DecideAnswerPanelController for route-less and guarded rows', () => {
     expect(ipc.invoke).toHaveBeenCalledTimes(1);
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
       id: legacyQuestion.id, conversationId: legacyQuestion.conversationId, action: 'answered',
-      answers: [{ question: 'Where?', selected: ['Production'] }],
+      answers: [{ question: 'Where?', selected: ['Production'], selection: { choices: ['Production'] } }],
     });
   });
 
@@ -324,7 +324,7 @@ describe('DecideAnswerPanelController free-text questions', () => {
     expect(ipc.invoke).toHaveBeenCalledTimes(1);
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', {
       id: record.id, conversationId: record.conversationId, action: 'answered',
-      answers: [{ question: record.questions![0].question, selected: ['Ship the Decide fixes'] }],
+      answers: [{ question: record.questions![0].question, selected: ['Ship the Decide fixes'], selection: { choices: [], freeText: 'Ship the Decide fixes' } }],
     });
   });
 
@@ -367,7 +367,7 @@ describe('DecideAnswerPanelController free-text questions', () => {
 
     expect(ipc.invoke).toHaveBeenCalledTimes(1);
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({
-      answers: [{ question: 'Where?', selected: ['Production'] }],
+      answers: [{ question: 'Where?', selected: ['Production'], selection: { choices: ['Production'] } }],
     }));
   });
 });

@@ -313,14 +313,22 @@ export class PendingDecisionRepository {
     const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH chosen AS (
       UPDATE human_decisions SET record=record || jsonb_build_object('attention','answered','answerDelivery','queued','answers',$3::jsonb,'answerAttempt',$7::text,'answeredBy',$8::jsonb) ||
-        CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' THEN record->'route' ELSE
+        CASE WHEN $14::bigint IS NOT NULL THEN jsonb_build_object('settledAt',$14::bigint) ELSE '{}'::jsonb END ||
+        CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' OR record->>'answerDelivery'='interrupted' THEN record->'route' ELSE
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
-        AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
-          -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
-          -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
-          OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))
+        -- A retry only owns the attempt it observed; missing legacy attempts match only missing attempts.
+        AND (record->>'answerAttempt') IS NOT DISTINCT FROM $15::text
+        AND (
+          -- Interrupted retries replay the exact saved settlement, even if delivery left its status open.
+          (record->>'answerDelivery'='interrupted' AND record->>'attention'='active'
+            AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb
+            AND (record->>'settledAt')::bigint IS NOT DISTINCT FROM $14::bigint)
+          OR ((record->>'answerDelivery' IS DISTINCT FROM 'interrupted'
+              OR COALESCE(record->'answers','[]'::jsonb) IN ('[]'::jsonb,'null'::jsonb))
+            AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
+              OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
+              OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))))
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($8::jsonb->>'kind'='human' OR ($11::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$11 AND record#>>ARRAY['route','chain',$11::text,'threadId']=$13))
@@ -332,7 +340,7 @@ export class PendingDecisionRepository {
         (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
           ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) FROM chosen
       ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=NULL,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id
-      ) SELECT record FROM chosen`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery: 'queued' }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '']);
+      ) SELECT record FROM chosen`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery: 'queued' }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null, record.answerAttempt ?? null]);
     return rows[0]?.record;
   }
 
@@ -345,6 +353,7 @@ export class PendingDecisionRepository {
     const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status='answered',
       record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery','queued','answers',$2::jsonb,'answeredBy',$3::jsonb) ||
+        CASE WHEN $8::bigint IS NOT NULL THEN jsonb_build_object('settledAt',$8::bigint) ELSE '{}'::jsonb END ||
         CASE WHEN record ? 'route' AND status <> 'answered' THEN jsonb_build_object('route',
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $6::jsonb)) ELSE '{}'::jsonb END,updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$4
@@ -353,7 +362,7 @@ export class PendingDecisionRepository {
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($3::jsonb->>'kind'='human' OR ($5::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$5 AND record#>>ARRAY['route','chain',$5::text,'threadId']=$7)) RETURNING record`,
-    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '']);
+    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null]);
     return rows[0]?.record;
   }
 

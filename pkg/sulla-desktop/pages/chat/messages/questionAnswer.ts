@@ -3,14 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-/**
- * What a question card sends for one question. A single-choice question accepts exactly one answer,
- * so a typed note is folded into the chosen option instead of being sent as a second answer
- * (a second answer is rejected and the reply is lost).
- */
+import { DecisionAnswerSelection } from '@pkg/shared/DecisionAnswerSelection';
+import type { DecisionAnswerItem } from '@pkg/shared/decisions';
+
 export function answerSelection(picked: readonly string[], other: string, multiSelect: boolean): string[] {
-  const note = other.trim();
-  if (multiSelect) return note ? [...picked, note] : [...picked];
-  if (!picked.length) return note ? [note] : [];
-  return [note ? `${ picked[0] } (${ note })` : picked[0]];
+  return DecisionAnswerSelection.project(picked, other, multiSelect);
+}
+
+export function explicitQuestionAnswer(question: string, choices: readonly string[], other: string, multiSelect: boolean): DecisionAnswerItem {
+  const freeText = other.trim();
+  return {
+    question,
+    selected: answerSelection(choices, freeText, multiSelect),
+    selection: { choices: [...choices], ...(freeText ? { freeText } : {}) },
+  };
 }

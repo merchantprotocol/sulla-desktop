@@ -24,9 +24,11 @@ function interruptedRow(): DecisionRecord {
   return {
     id: 'interrupted-1', conversationId: 'asker-chat', channel: 'sulla-desktop', title: 'Which region?', kind: 'question',
     status: 'answered', attention: 'active', answerDelivery: 'interrupted', createdAt: 1, expiresAt: 2,
-    answeredBy: { kind: 'human' }, answers: [{ question: question.question, selected: ['us-east'] }],
+    answeredBy: { kind: 'human' }, settledAt: 3, answers: [{ question: question.question, selected: ['us-east'] }],
     questions: [question], payload: { answerRoute: 'inbox' },
-    route: { authority: 'any', holderIndex: 0, holderSince: 1, history: [], chain: [
+    route: { authority: 'any', holderIndex: 0, holderSince: 1, history: [
+      { threadId: 'root-thread', agentId: 'human', action: 'answered', at: 3 },
+    ], chain: [
       { threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', kind: 'agent' },
       { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ] },
@@ -36,11 +38,11 @@ function interruptedRow(): DecisionRecord {
 /** Mirrors queueLateAnswer's interrupted-retry CAS: only an active, interrupted answered row is re-queued. */
 class InterruptedRowStore {
   row = interruptedRow();
-  readonly queueLateAnswer = vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
+  readonly queueLateAnswer = vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers'], _body: string) => {
     const current = this.row;
     if (current.id !== record.id || current.status !== 'answered' || current.attention !== 'active' ||
       current.answerDelivery !== 'interrupted' || record.answeredBy?.kind !== 'human') return undefined;
-    this.row = { ...current, attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy };
+    this.row = { ...current, attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy, settledAt: record.settledAt, route: record.route };
     return this.row;
   });
 
@@ -68,9 +70,10 @@ describe('retrying an answered question whose delivery was interrupted', () => {
     expect(predicate.acceptsLateAnswer({ ...interruptedRow(), payload: { answerRoute: 'inbox', lateAnswerDelivered: 'true' } })).toBe(false);
   });
 
-  it('re-queues the human retry once and refuses a second retry', async() => {
-    // risk: data accuracy — the interrupted answer is retried with the new choice exactly once; no double delivery.
+  it('re-queues the original settlement once and ignores the edited retry answer', async() => {
+    // risk: data accuracy — an edited retry must not change the saved answer or its provenance, or deliver twice.
     const store = new InterruptedRowStore();
+    const original = interruptedRow();
     const answers = [{ question: question.question, selected: ['eu-west'] }];
 
     const first = await store.service.resolve({ id: 'interrupted-1', conversationId: 'asker-chat', action: 'answered', answers }, { kind: 'human' });
@@ -79,7 +82,16 @@ describe('retrying an answered question whose delivery was interrupted', () => {
     expect(first.settled).toBe(true);
     expect(second.settled).toBe(false);
     expect(store.queueLateAnswer).toHaveBeenCalledTimes(1);
-    expect(store.row).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
+    expect(store.row).toEqual({ ...original, attention: 'answered', answerDelivery: 'queued' });
+    const [[record, queuedAnswers, body]] = store.queueLateAnswer.mock.calls;
+    expect(record).toEqual(original);
+    expect(queuedAnswers).toEqual(original.answers);
+    expect(JSON.parse(body.slice(body.indexOf('\n') + 1))).toMatchObject({
+      decisionId: original.id,
+      answeredBy: original.answeredBy,
+      settledAt: original.settledAt,
+      questions: [{ question: question.question, selected: ['us-east'] }],
+    });
     expect(store.pending.settleAs).not.toHaveBeenCalled();
   });
 

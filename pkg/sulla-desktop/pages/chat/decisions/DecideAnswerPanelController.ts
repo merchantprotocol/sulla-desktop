@@ -5,7 +5,7 @@
 
 import { reactive } from 'vue';
 
-import { answerSelection } from '@pkg/pages/chat/messages/questionAnswer';
+import { explicitQuestionAnswer } from '@pkg/pages/chat/messages/questionAnswer';
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 
@@ -179,14 +179,12 @@ export class DecideAnswerPanelController {
   }
 
   private answersFor(record: DecisionRecord): DecisionResponse['answers'] {
-    return record.questions?.map((question, index) => ({
-      question: question.question,
-      selected: answerSelection(
-        this.isFreeText(question) ? [] : this.selected(record, index),
-        this.note(record, index),
-        !!question.multiSelect,
-      ),
-    }));
+    return record.questions?.map((question, index) => explicitQuestionAnswer(
+      question.question,
+      this.isFreeText(question) ? [] : this.selected(record, index),
+      this.note(record, index),
+      !!question.multiSelect,
+    ));
   }
 
   /** Explains why the guard refuses an action so a click is never silently dropped. */

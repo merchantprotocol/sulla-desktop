@@ -6,7 +6,7 @@ class MemoryConversationDb implements Queryable {
   readonly messages = new Map<string, { id: string; position: number; payload: unknown }>();
 
   async query(text: string, params: any[] = []): Promise<{ rows: any[]; rowCount?: number | null }> {
-    if (text.includes('FROM conversation_history') && text.includes('LIMIT 1')) return { rows: [{ id: 'thread-a' }] };
+    if (text.includes('FROM conversation_history')) return { rows: [{ id: 'thread-a' }] };
     if (text.includes('SELECT id, position FROM conversation_messages')) {
       return { rows: [...this.messages.values()].map(({ id, position }) => ({ id, position })) };
     }
@@ -66,12 +66,12 @@ describe('ConversationThreadStore explicit message deletion', () => {
     const calls: Array<{ text: string; params: any[] }> = [];
     const db: Queryable = { query: async(text, params = []) => {
       calls.push({ text, params });
-      if (text.includes('FROM conversation_history') && text.includes('LIMIT 1')) return { rows: [{ id: 'thread-a' }] };
+      if (text.includes('FROM conversation_history')) return { rows: [{ id: 'thread-a' }] };
       return { rows: [] };
     } };
     const { deleteMessagesWith } = await import('./ConversationThreadStore');
     await deleteMessagesWith(db, 'thread-a', ['answer-1']);
     const deletion = calls.find(call => call.text.includes('UPDATE conversation_messages'));
-    expect(deletion?.params).toEqual(['thread-a', ['thread-a:answer-1']]);
+    expect(deletion?.params).toEqual(['thread-a', ['thread-a:answer-1'], []]);
   });
 });
