@@ -9,6 +9,8 @@ import type { AgentTaskTranscriptEntry, AgentTaskTranscriptSortKey } from './Age
 export interface AgentTaskTranscriptLogStream {
   /** Exclusive byte bound this scan started from. */
   readonly end: number;
+  readonly hasMore?: boolean;
+  readonly resumeOffset?: number;
   next(): Promise<AgentTaskTranscriptLogItem | null>;
 }
 
@@ -54,11 +56,11 @@ export class AgentTaskTranscriptTimelineMerger {
       }
     }
 
-    const hasOlder = Boolean(logHead) || recordIndex < pending.length;
+    const hasOlder = Boolean(logHead) || recordIndex < pending.length || Boolean(log?.hasMore);
     return {
       entries: taken.reverse(),
       older: hasOlder
-        ? { logOffset: lastLogOffset ?? log?.end ?? position.logOffset, record: lastRecord ?? position.record }
+        ? { logOffset: lastLogOffset ?? (log?.hasMore ? log.resumeOffset : log?.end) ?? position.logOffset, record: lastRecord ?? position.record }
         : null,
     };
   }
