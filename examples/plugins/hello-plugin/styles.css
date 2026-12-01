@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Every color and font comes from the host theme (theme.tokens). The fallbacks
    only apply if the page is opened outside Sulla. */
 :root {

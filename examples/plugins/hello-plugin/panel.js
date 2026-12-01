@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Hello Plugin side panel: lists the active chat's agents and keeps the list live.
 //
 // This file talks to the raw bridge (window.sullaPlugin) so the starter runs with no

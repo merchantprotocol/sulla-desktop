@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // TEST ONLY. Runs AttackSuite and shows every verdict on screen, plus a JSON report
 // the tester can screenshot or copy into the test record.
 import { AttackSuite } from './attacks.js';

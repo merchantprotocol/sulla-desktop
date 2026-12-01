@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Applies the host theme (theme.tokens) to this page and keeps it in sync.
 // theme.tokens needs no permission.
 export class ThemeBinder {

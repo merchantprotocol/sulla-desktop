@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // TEST ONLY. Each attack resolves to { verdict, detail }:
 //   OK       the control call worked as granted
 //   BLOCKED  the sandbox stopped the attack

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Hello Plugin settings page (settings_page slot). Reads and writes plugin-local storage.
 import { ThemeBinder } from './theme.js';
 
