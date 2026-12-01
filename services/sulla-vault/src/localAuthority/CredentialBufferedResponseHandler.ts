@@ -29,10 +29,10 @@ export class CredentialBufferedResponseHandler {
   ): CredentialSafeBufferedBody {
     if (responseType === 'base64') {
       if (redactResponseBody && secrets.length > 0) {
-        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely');
+        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely', 'response_uninspectable');
       }
       if (secrets.some(secret => secret && bytes.includes(Buffer.from(secret)))) {
-        throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential');
+        throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
       }
       const headers: Record<string, string> = {};
       for (const name of ['content-type', 'content-length', 'x-content-sha256']) {
@@ -47,15 +47,17 @@ export class CredentialBufferedResponseHandler {
     const declaredJson = /^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/.test(mediaType);
     const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"']+)/i.exec(contentType)?.[1]?.trim().toLowerCase();
     if (redactResponseBody && secrets.length > 0 && charset && !['utf-8', 'utf8'].includes(charset)) {
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response charset cannot be inspected safely');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response charset cannot be inspected safely', 'upstream_charset_unsupported');
     }
     let upstream: string;
     try { upstream = redactResponseBody && secrets.length > 0 ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : bytes.toString('utf8'); }
-    catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response is not valid UTF-8'); }
+    catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response is not valid UTF-8', 'response_uninspectable'); }
 
     const responseSucceeded = (response.statusCode ?? 502) >= 200 && (response.statusCode ?? 502) < 300;
+    // An empty body (204, or an empty 200/401) carries nothing to echo; inspecting it as JSON only fails.
+    const inspectBody = redactResponseBody && secrets.length > 0 && upstream.length > 0;
     const looksLikeJson = BrokerCredentialFields.looksLikeJsonResponse(upstream);
-    const shouldInspectJson = redactResponseBody && secrets.length > 0 &&
+    const shouldInspectJson = inspectBody &&
       (declaredJson || looksLikeJson || responseType === 'json' && responseSucceeded);
     let raw: string;
     let scrubbedJson = false;
@@ -65,13 +67,13 @@ export class CredentialBufferedResponseHandler {
         : redactResponseBody ? BrokerCredentialFields.redact(upstream, [...secrets]) : upstream;
       scrubbedJson = shouldInspectJson;
     } catch {
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing JSON response could not be inspected safely');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing JSON response could not be inspected safely', 'response_uninspectable');
     }
-    if (redactResponseBody && secrets.length > 0 && !scrubbedJson && !['text/plain', ''].includes(mediaType)) {
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation is unsupported');
+    if (inspectBody && !scrubbedJson && !['text/plain', ''].includes(mediaType)) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation is unsupported', 'upstream_media_type_unsupported');
     }
-    if (redactResponseBody && secrets.length > 0 && !scrubbedJson && BrokerCredentialFields.hasUnsupportedTextEncoding(upstream)) {
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation');
+    if (inspectBody && !scrubbedJson && BrokerCredentialFields.hasUnsupportedTextEncoding(upstream)) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation', 'response_uninspectable');
     }
 
     const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
@@ -88,7 +90,7 @@ export class CredentialBufferedResponseHandler {
     let body: unknown = raw;
     if (responseType === 'json' && raw) {
       try { body = JSON.parse(raw); } catch {
-        if (responseSucceeded || declaredJson) throw new LocalVaultError('invalid_upstream_response', 502, 'Expected a JSON response');
+        if (responseSucceeded || declaredJson) throw new LocalVaultError('invalid_upstream_response', 502, 'Expected a JSON response', 'upstream_not_json');
       }
     }
     return { headers, body };

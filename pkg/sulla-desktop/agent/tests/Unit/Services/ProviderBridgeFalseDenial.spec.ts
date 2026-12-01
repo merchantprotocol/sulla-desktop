@@ -481,4 +481,116 @@ describe('provider bridge never falsely denies a healthy container job', () => {
     expect(response.status).toBe(503);
     expect(response.headers.get('retry-after')).toBe('5');
   });
+
+  it('passes a Codex model-not-on-account 400 through unchanged and records it without secrets', async() => {
+    // risk: the provider's model refusal turned into a generic bridge 502/denial that looks like an outage
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) });
+    const secret = 'sk-proj-synthetic-secret-token';
+    const upstreamBody = JSON.stringify({ error: {
+      code:    'model_not_in_accessible_catalog',
+      message: `The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account. ${ secret }`,
+      type:    'invalid_request_error',
+    } });
+    const broker = new FakeBroker(async() => new Response(upstreamBody, { status: 400, headers: { 'content-type': 'application/json' } }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send('{"model":"gpt-6.2-sol"}');
+    const text = await response.text();
+
+    expect(response.status).toBe(400);
+    expect(text).toBe(upstreamBody);
+    const timing = timings.at(-1)!;
+    expect(timing).toContain('status=400');
+    expect(timing).toContain('failure=model_not_in_accessible_catalog');
+    expect(timing).not.toContain(secret);
+    const refusal = warnings.find(line => line.includes('refused the model'));
+    expect(refusal).toContain('model=gpt-6.2-sol');
+    expect(refusal).not.toContain(secret);
+  });
+
+  it('does not label an unrelated Codex 400 as a model refusal', async() => {
+    // risk: every bad request mis-reported as "model not on account"
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const broker = new FakeBroker(async() => new Response(JSON.stringify({ error: { code: 'invalid_value', message: 'bad tool schema' } }), { status: 400 }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send();
+    await response.text();
+
+    expect(response.status).toBe(400);
+    expect(timings.at(-1)).not.toContain('model_not_in_accessible_catalog');
+  });
+
+  it('logs a Codex 429 plan usage cap by its code token and reset, never its message text', async() => {
+    // risk: a ChatGPT plan cap indistinguishable from a short rate limit in logs, or provider text/secrets leaking into perf.log
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) });
+    const secret = 'sk-proj-synthetic-secret-token';
+    const upstreamBody = JSON.stringify({ error: {
+      type:              'usage_limit_reached',
+      message:           `The usage limit has been reached ${ secret }`,
+      plan_type:         'plus',
+      resets_in_seconds: 1800,
+    } });
+    const broker = new FakeBroker(async() => new Response(upstreamBody, { status: 429, headers: { 'content-type': 'application/json' } }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send();
+    const text = await response.text();
+
+    expect(response.status).toBe(429);
+    expect(text).toBe(upstreamBody);
+    const timing = timings.at(-1)!;
+    expect(timing).toContain('openai_code=usage_limit_reached');
+    expect(timing).toContain('failure=usage_limit');
+    expect(timing).toContain('resets_in=1800s');
+    expect(timing).not.toContain('usage limit has been reached');
+    expect(timing).not.toContain(secret);
+    const line = warnings.find(warning => warning.includes('openai_code='));
+    expect(line).toContain('openai_code=usage_limit_reached');
+    expect(line).not.toContain(secret);
+  });
+
+  it('logs a Codex 429 rate_limit_exceeded with retry-after and no usage-cap label', async() => {
+    // risk: a short rate limit mislabelled as a plan cap (or vice versa) in the diagnostics we triage outages from
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const broker = new FakeBroker(async() => new Response(JSON.stringify({ error: {
+      code:    'rate_limit_exceeded',
+      type:    'requests',
+      message: 'Rate limit reached for gpt-5 in organization org-SyntheticOrgId1234567890 on requests per min. Please try again in 9s.',
+    } }), { status: 429, headers: { 'retry-after': '9' } }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send();
+    await response.text();
+
+    const timing = timings.at(-1)!;
+    expect(timing).toContain('status=429');
+    expect(timing).toContain('retry_after=9s');
+    expect(timing).toContain('openai_code=rate_limit_exceeded');
+    expect(timing).not.toContain('usage_limit');
+    expect(timing).not.toContain('org-SyntheticOrgId1234567890');
+    expect(timing).not.toContain('Rate limit reached');
+  });
+
+  it('drops a provider error code that is free text instead of a short token', async() => {
+    // risk: a hostile or malformed upstream body smuggling text or credentials into logs through error.code
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const secret = 'sk-proj-synthetic-secret-token';
+    const broker = new FakeBroker(async() => new Response(JSON.stringify({ error: {
+      code:    `slow down ${ secret }`,
+      message: 'busy',
+    } }), { status: 429 }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send();
+    await response.text();
+
+    const timing = timings.at(-1)!;
+    expect(timing).toContain('status=429');
+    expect(timing).not.toContain('openai_code=');
+    expect(timing).not.toContain(secret);
+    expect(timing).not.toContain('slow down');
+  });
 });

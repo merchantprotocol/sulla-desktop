@@ -29,6 +29,7 @@ import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallE
 import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { CodexFailureDiagnostics } from './codexFailureDiagnostics';
+import { CODEX_SAFE_DEFAULT_MODEL, CodexModelResolver } from './CodexModelResolver';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
@@ -177,8 +178,7 @@ export class CodexService extends BaseLanguageModel {
    * own thread: the key is conversation + model.
    */
   private sessionKey(convId: string): string {
-    const model = this.model && this.model !== 'codex' ? this.model : 'default';
-    return `${ convId }@${ model }`;
+    return `${ convId }@${ this.launchModel() }`;
   }
 
   private async getSession(convId: string): Promise<string | undefined> {
@@ -270,9 +270,7 @@ export class CodexService extends BaseLanguageModel {
     if (p.instructionsPath) {
       codexArgs.push('-c', shq(`model_instructions_file=${ JSON.stringify(p.instructionsPath) }`));
     }
-    if (this.model && this.model !== 'codex') {
-      codexArgs.push('--model', shq(this.model));
-    }
+    codexArgs.push('--model', shq(this.launchModel()));
     if (this.effort) codexArgs.push('-c', shq(`model_reasoning_effort=${ JSON.stringify(this.effort) }`));
     for (const override of CODEX_MEMORY_CONFIG_OVERRIDES) {
       codexArgs.push('-c', shq(override));
@@ -311,7 +309,7 @@ export class CodexService extends BaseLanguageModel {
     for (const pin of CODEX_NATIVE_SPAWN_FEATURE_PINS) args.push('-c', pin);
     for (const override of p.configOverrides ?? []) args.push('-c', override);
     if (p.instructionsPath) args.push('-c', `model_instructions_file=${ JSON.stringify(p.instructionsPath) }`);
-    if (this.model && this.model !== 'codex') args.push('--model', this.model);
+    args.push('--model', this.launchModel());
     if (this.effort) args.push('-c', `model_reasoning_effort=${ JSON.stringify(this.effort) }`);
     for (const override of CODEX_MEMORY_CONFIG_OVERRIDES) args.push('-c', override);
     args.push('-');
@@ -349,9 +347,13 @@ export class CodexService extends BaseLanguageModel {
   override getEffort(): string { return this.effort }
   setEffort(effort: string | undefined): void { this.effort = /^[a-z]{2,10}$/.test(effort || '') ? effort! : '' }
 
-  /** The `--model` value this CLI is launched with; '' when the CLI picks its own default. */
+  /**
+   * The `--model` value this CLI is launched with. Always concrete: with no
+   * model selected the CLI would fall back to its own built-in default, which
+   * the connected account may not be allowed to use.
+   */
   private launchModel(): string {
-    return this.model && this.model !== 'codex' ? this.model : '';
+    return this.modelResolver.resolve(this.model);
   }
 
   override getProviderName(): string {
@@ -367,6 +369,7 @@ export class CodexService extends BaseLanguageModel {
     agentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
+    private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
@@ -826,6 +829,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       } catch (err) {
         log.log(`[CodexService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
       }
+    }
+    if (mcpSession?.prepareCliLease) {
+      try { await mcpSession.prepareCliLease(); } catch (error) { mcpSession.revoke(); throw error; }
     }
     const transportContext = mcpSession
       ? await transport.context({

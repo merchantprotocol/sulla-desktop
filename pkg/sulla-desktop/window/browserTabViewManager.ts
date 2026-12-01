@@ -22,6 +22,7 @@ import { usesContainerVaultAuthority } from '@pkg/vault-broker';
 import { getWindow, openUrlInApp, windowMapping } from '@pkg/window';
 import { buildContextMenuInjection } from '@pkg/window/browserContextMenu';
 import { BrowserLoginVault } from '@pkg/window/browserLoginVault';
+import { WindowOverlayLayers } from '@pkg/window/WindowOverlayLayers';
 
 const console = Logging.sulla;
 const perf = Logging.perf;
@@ -198,7 +199,9 @@ export class BrowserTabViewManager {
   private webRequestFixer: SullaWebRequestFixer | null = null;
 
   private constructor(readonly agentViewports: AgentViewportPolicy, readonly agentScreenshots: AgentScreenshotCapture,
-    readonly parkedEmulation: ParkedViewportEmulation) {}
+    readonly parkedEmulation: ParkedViewportEmulation,
+    /** Views (the vault popup) kept above whichever page view this manager promotes. */
+    readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
 
   displayDpr(window: Electron.BrowserWindow | null): number | null {
     return window && !window.isDestroyed() ? Electron.screen.getDisplayMatching(window.getBounds()).scaleFactor : null;
@@ -766,6 +769,7 @@ export class BrowserTabViewManager {
     if (mainWindow.isDestroyed()) continue;
     const focusedTabId = this.focusedFor(mainWindow);
     let touched = 0;
+    let promoted = false;
 
     for (const [tabId, view] of this.views) {
       if ((onlyTabId !== undefined && onlyTabId !== tabId) || this.owners.get(tabId) !== mainWindow) continue;
@@ -787,6 +791,7 @@ export class BrowserTabViewManager {
           // addChildView on an attached view promotes it to top of z-order;
           // on a detached view, re-attaches at top. Either way: top.
           mainWindow.contentView.addChildView(view);
+          promoted = true;
         } catch (err) {
           console.warn(`[BrowserTabView] reconcile attach failed tabId=${ tabId }:`, err);
         }
@@ -818,6 +823,8 @@ export class BrowserTabViewManager {
       }
     }
 
+    // The focused page just went to the top; an open overlay (vault popup) goes back above it.
+    if (promoted) this.overlays.raiseAbove(mainWindow);
     totalTouched += touched;
     }
     return totalTouched;
@@ -1055,6 +1062,7 @@ export class BrowserTabViewManager {
         mainWindow.contentView.addChildView(view);
         health.recoveryStage = 'reattached';
       }
+      this.overlays.raiseAbove(mainWindow);
 
       this.views.get(tabId)?.webContents.focus();
       health.captureFailures = 0;

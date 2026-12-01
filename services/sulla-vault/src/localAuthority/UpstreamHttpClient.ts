@@ -110,6 +110,7 @@ export class UpstreamHttpClient {
       failureMessage: string;
       timeoutError: () => LocalVaultError;
       timeline?: CallTimeline;
+      signal?: AbortSignal;
     },
     hooks: {
       onRequest(request: ClientRequest): void;
@@ -244,6 +245,16 @@ export class UpstreamHttpClient {
           hooks.onError(request, resolveError instanceof LocalVaultError ? resolveError : failure);
         });
       });
+      const onAbort = () => request.destroy(new LocalVaultError('invalid_operation', 400, 'Broker request cancelled'));
+      const removeAbortListener = () => options.signal?.removeEventListener('abort', onAbort);
+      if (options.signal) {
+        options.signal.addEventListener('abort', onAbort, { once: true });
+        request.once('close', removeAbortListener);
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+      }
       if (options.payload) request.write(options.payload);
       request.end();
     };
@@ -264,6 +275,8 @@ export class UpstreamHttpClient {
     operation = 'broker.request',
     integrationId?: string,
     timeline?: CallTimeline,
+    signal?: AbortSignal,
+    allowPreTlsRetries = true,
   ): Promise<BrokerExecuteResponse> {
     if (redactResponseBody && secrets.length) {
       try { BrokerCredentialFields.responseCredentialVariants(secrets); }
@@ -303,6 +316,7 @@ export class UpstreamHttpClient {
         failureMessage: 'Broker upstream request failed',
         timeoutError: () => new LocalVaultError('upstream_timeout', 504, 'Broker request timed out'),
         timeline,
+        signal,
       }, {
         onRequest: () => undefined,
         onError: (_request, error) => reject(error),
@@ -359,6 +373,7 @@ export class UpstreamHttpClient {
             }
           });
         },
+        canRetry: () => allowPreTlsRetries && !signal?.aborted,
       });
     });
   }

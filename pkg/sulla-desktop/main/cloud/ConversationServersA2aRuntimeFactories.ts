@@ -18,6 +18,8 @@ import { ConversationAgentDmCursorRepository } from '../../agent/services/Conver
 import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClient';
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
 import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
+import { ConversationAgentDmCatchUpPoller } from './ConversationAgentDmCatchUpPoller';
+import { ConversationAgentDmDeliveryLog } from './ConversationServersA2aDeliveryObserver';
 import { ConversationAgentDmSameDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 import {
   ConversationServersA2aListener,
@@ -64,10 +66,15 @@ export class ConversationServersA2aListenerFactory {
     createThreadLedger(): ConversationServerA2aThreadLedgerRepository;
     threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'set'>;
     loadBackend(): Promise<ConversationServersA2aInboundSink & ConversationServersA2aSkipNoticeSink>;
+    /** True while the Cloud LiveEvents socket is open; slows the DM catch-up poll to a safety net. */
+    liveConnected?(): boolean;
+    logger?: Pick<Console, 'log' | 'warn'>;
+    dmPollIntervalMs?: number;
   }) {}
 
   async create(registrar: ConversationAgentRegistrar): Promise<ConversationServersA2aCompositeListener> {
     const deviceId = await this.dependencies.deviceId();
+    const logger = this.dependencies.logger ?? console;
     const threads = this.getThreadLedger();
     this.dependencies.threadLedgerProvider.set(threads);
     const shared = {
@@ -99,8 +106,18 @@ export class ConversationServersA2aListenerFactory {
       cursors: dmCursors,
       ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
       scheduler: new TimeoutConversationServersA2aScheduler(),
+      deliveryObserver: new ConversationAgentDmDeliveryLog(logger),
     });
-    return new ConversationServersA2aCompositeListener(channels, dms);
+    const poller = new ConversationAgentDmCatchUpPoller({
+      reader: dmCloud,
+      cursors: dmCursors,
+      catchUp: dmId => dms.onChannelChanged(dmId),
+      scheduler: new TimeoutConversationServersA2aScheduler(),
+      liveConnected: () => this.dependencies.liveConnected?.() === true,
+      logger,
+      fallbackIntervalMs: this.dependencies.dmPollIntervalMs,
+    });
+    return new ConversationServersA2aCompositeListener(channels, dms, poller);
   }
 
   private getThreadLedger(): ConversationServerA2aThreadLedgerRepository {

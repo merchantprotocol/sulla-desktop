@@ -422,7 +422,8 @@ export class ModelRouter {
   attemptToken(provider: string): number { return this.epochs.get(canonicalProviderId(provider)) || 0 }
   async markFailure(provider: string, error: unknown, headers?: Record<string, string>, attemptEpoch?: number): Promise<void> {
     await this.loadHealth(); provider = canonicalProviderId(provider); const failure = classifyLLMFailure(error); const text = redactLLMFailureMessage(error);
-    if (failure.kind === 'interrupted' || failure.kind === 'infrastructure') return;
+    // A model the account cannot use says nothing about the provider's health.
+    if (failure.kind === 'interrupted' || failure.kind === 'infrastructure' || failure.kind === 'model_unavailable') return;
     if (attemptEpoch !== undefined && attemptEpoch !== (this.epochs.get(provider) || 0)) return;
     const usage = failure.kind === 'quota' || failure.kind === 'rate_limit';
     const failures = (this.health.get(provider)?.failures || 0) + 1;

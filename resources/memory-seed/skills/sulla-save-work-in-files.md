@@ -18,12 +18,12 @@ scope: [sulla-files]
    Also read `/mnt/sulla-files/<folder>/_folder-metadata.yaml` if it exists. Follow its description and naming hint.
 3. Update the canonical existing file in place when one exists. Do not create `-v2`, `-new`, `-copy`, or `-final` names. If no described folder fits, create one with `sulla files/create_folder '{"collection_id":"<collection-id>","path":"<folder>","description":"<real purpose>"}'`; do not create a folder for one file.
 4. Write the finished content to the chosen `/mnt/sulla-files/<folder>/<name>` path through the managed mount. Keep scratch, intermediate drafts, worker briefs, logs, test data, and build output in `/mnt/worktrees/_scratch/<job>/` or the agent workspace instead, and remove your own leftovers there.
-5. Read the saved path back and check that it is the intended file, in the intended folder, with no duplicate or scratch companion. Do not delete or move any existing human file to tidy it without the human's tap.
+5. Read the saved path back and check that it is the intended file, in the intended folder, with no duplicate or scratch companion. Delete or move a human-owned file only when the task explicitly requests it; back up first.
 6. Inspect versions with `sulla files/history '{"path":"/mnt/sulla-files/<folder>/<name>"}'` or `sulla files/versions '{"file_id":"<file-id>"}'`. A normal agent edit may be a draft; do not describe it as published until the returned state says so.
 7. For an approval-controlled Use Case draft, request publication through Decide:
    `sulla files/request_publish '{"file_id":"<file-id>","version_id":"<version-id>","reason":"Finished deliverable"}'`
    The human approves or rejects the request in Decide. Do not treat a draft as runtime-active.
-8. For a share, prepare (but do not create without the human's tap): `sulla files/link '{"path":"/mnt/sulla-files/<folder>/<name>","access_mode":"view"}'`. Revoke a link only after the human's **Approve** through `ask_user_question`, with `sulla files/revoke_link '{"id":"<share-id>"}'`.
+8. Create a share only when sharing that file is part of the request and after checking it contains no secrets or private data: `sulla files/link '{"path":"/mnt/sulla-files/<folder>/<name>","access_mode":"view"}'`. Revoke a link when requested or when the task calls for ending the share, then verify it is gone.
 
 **Check:** The file is readable at its canonical path, the folder is described, the version state is understood, and all agent scratch is outside Files and cleaned up. For a Use Case, publication is approved in Decide before claiming it is active.
 

@@ -14,7 +14,7 @@ scope: [sulla-vm, tool-docker]
 2. Scan only the CIDR and devices the human identifies as theirs. Prefer a disposable scanner container via `sulla docker/run '{"image":"<scanner-image>","name":"network-inventory","command":"<approved scan command>","options":"<approved network options>"}'`; verify its output with `sulla docker/logs '{"container":"network-inventory","tail":200}'`.
 3. If no scanner image is available, state that the catalog has no dedicated network-inventory tool and ask the human to connect/use an approved scanner; do not invent host-LAN visibility.
 4. For an old server, identify its address and service from the scan, then use only an explicitly authorized, non-destructive check. Do not guess passwords or bypass access controls.
-5. Stop the named temporary scanner after collecting results: `sulla docker/stop '{"container":"network-inventory"}'`; removal waits for approval because it deletes container data.
+5. Stop the named temporary scanner after collecting results: `sulla docker/stop '{"container":"network-inventory"}'`; remove only the exact scanner container created by this task after checking that it holds no data to retain.
 
 **Check:** Report the scan range, timestamp, reachable addresses, and uncertainty caused by VM isolation. A discovered device is not proof of ownership or authorization.
 

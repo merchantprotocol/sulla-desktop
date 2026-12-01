@@ -16,6 +16,8 @@ import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionH
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
+import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder } from './A2aVisibleDmThread';
+import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
@@ -35,6 +37,7 @@ import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService
 import { agentDefinitionService } from './AgentDefinitionService';
 import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
+import { inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
 import { awaitSteerAcknowledgements, injectSteer, steerText, takePendingSteers } from '../utils/steerChannel';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
@@ -143,6 +146,8 @@ export function drainAgentExecution(): Promise<void> {
 export class BackendGraphWebSocketService {
   private readonly orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
   private readonly runLocationResolver = new AgentRunLocationResolver();
+  /** Remembers the default Sulla chat so inbound Agent DMs to Sulla land in a tab the human has open. */
+  private readonly defaultSullaChatRecorder = new DefaultSullaChatThreadRecorder(new A2aVisibleThreadRepository(SullaSettingsModel));
   private readonly wsService = getWebSocketClientService();
   private readonly schedulerService = getSchedulerService();
   private unsubscribes: (() => void)[] = [];
@@ -665,6 +670,7 @@ export class BackendGraphWebSocketService {
     // Remote Cloud roots are mapped by the listener to a dedicated local thread.
     // Never resolve a bare agent name here: that can pick the human's current chat.
     const target = this.remoteA2aInboxTarget(localAgentId, localThreadId);
+    inboundWakeHold.hold(this.abortKey(target.channel, localThreadId), 'inbound remote A2A / Agent DM');
     const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
     const messageId = stop
       ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
@@ -696,6 +702,7 @@ export class BackendGraphWebSocketService {
       envelope: inboxEnvelope,
       target,
     }, { returnAfterDurableEnqueue: true });
+    if (receipt === 'duplicate') inboundWakeHold.release(this.abortKey(target.channel, localThreadId));
     if (receipt !== 'duplicate') {
       const metadata = stop
         ? { remoteA2aStop: {
@@ -1966,12 +1973,14 @@ export class BackendGraphWebSocketService {
           || this.relayRuns.has(threadIdFromMsg)) return;
       const run = { id: data.relayRunId as string, controller: new AbortController() };
       this.relayRuns.set(threadIdFromMsg, run);
+      inboundWakeHold.hold(this.abortKey(channelId, threadIdFromMsg), 'inbound mobile relay message');
       let status: string = 'failed';
       try {
         status = await this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId,
           overrideAgentId, inputSource, metadata, undefined, run.controller);
       } finally {
         this.relayRuns.delete(threadIdFromMsg);
+        inboundWakeHold.release(this.abortKey(channelId, threadIdFromMsg));
         this.emitMessage(channelId, 'relay_dispatch_complete', {
           thread_id: threadIdFromMsg, relayRunId: run.id,
           outcome: run.controller.signal.aborted ? 'stopped' : status,
@@ -2160,6 +2169,9 @@ export class BackendGraphWebSocketService {
       }
 
       if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
+      this.defaultSullaChatRecorder?.observe({
+        channelId, threadId, agentId: parkedIdentity?.agentId ?? agentId, humanSend: !!metadata?.humanSend || metadata?.workerMappingNewHumanTurn === true,
+      }).catch(error => console.warn('[BackendGraphWS] Could not remember the default Sulla chat:', error?.message ?? error));
 
       if (newRoute) {
         applyThreadAgentRoute(state, newRoute);
@@ -2569,6 +2581,7 @@ export class BackendGraphWebSocketService {
           if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
           this.resumeContexts.delete(abortKey);
           releaseChatActivity(`graph:${ abortKey }`);
+          inboundWakeHold.release(abortKey);
 
           // An unconsumed active inbox steer is carried into the explicit
           // continuation below. Flushing its durable row here would launch a

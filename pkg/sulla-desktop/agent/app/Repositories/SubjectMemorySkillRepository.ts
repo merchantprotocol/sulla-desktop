@@ -20,24 +20,31 @@ import {
 } from './SubjectMemoryRecords';
 
 interface SkillRow {
-  slug:           string;
-  version_ts:     number | string;
-  label:          string;
-  trigger_when:   string;
-  body:           string;
-  scope:          string[];
-  status:         string;
-  worker:         string | null;
-  change_reason:  string | null;
+  slug:             string;
+  version_ts:       number | string;
+  label:            string;
+  trigger_when:     string;
+  trigger_actions?: string[];
+  trigger_phrases?: string[];
+  body:             string;
+  scope:            string[];
+  status:           string;
+  worker:           string | null;
+  change_reason:    string | null;
 }
 
 interface SkillVersion {
-  status: 'active' | 'retired';
-  reason: string;
-  actor:  string;
-  worker: string;
-  body:   string;
-  scope?: string[];
+  status:           'active' | 'retired';
+  reason:           string;
+  actor:            string;
+  worker:           string;
+  body:             string;
+  scope?:           string[];
+  /** Unset fields carry over from the newest version. */
+  label?:           string;
+  trigger_when?:    string;
+  trigger_actions?: string[];
+  trigger_phrases?: string[];
 }
 
 /**
@@ -135,16 +142,36 @@ export class SubjectMemorySkillRepository {
       const latest = await this.lockLatest(client, slug, id);
       if (latest.status !== 'active') throw new SubjectMemoryNotCurrentError(id, null);
 
-      const body = request.text?.trim() || latest.body;
-      const scope = request.scope?.length ? [...new Set(request.scope.map(value => value.trim()).filter(Boolean))] : latest.scope;
-      if (body === latest.body && scope.join('\u0000') === latest.scope.join('\u0000')) {
-        throw new Error('Nothing to change: give a different text or scope (kind and why do not apply to skills)');
+      const next = {
+        body:            request.text?.trim() || latest.body,
+        scope:           request.scope?.length ? this.cleanList(request.scope) : latest.scope,
+        label:           request.label?.trim() || latest.label,
+        trigger_when:    request.trigger_when?.trim() || latest.trigger_when,
+        trigger_actions: request.trigger_actions ? this.cleanList(request.trigger_actions) : latest.trigger_actions ?? [],
+        trigger_phrases: request.trigger_phrases ? this.cleanList(request.trigger_phrases) : latest.trigger_phrases ?? [],
+      };
+      if (!this.differs(latest, next)) {
+        throw new Error('Nothing to change: give a different text, scope, label or trigger (kind and why do not apply to skills)');
       }
 
       const ts = Math.max(this.clock(), Number(latest.version_ts) + 1);
-      await this.appendVersion(client, slug, ts, { status: 'active', reason, actor, worker: SubjectMemorySkillRepository.EDIT_WORKER, body, scope });
-      return { status: 'edited', edited_id: id, new_id: id, previous_text: latest.body, text: body, reason, changed_by: actor, ts };
+      await this.appendVersion(client, slug, ts, { status: 'active', reason, actor, worker: SubjectMemorySkillRepository.EDIT_WORKER, ...next });
+      return {
+        status: 'edited', edited_id: id, new_id: id, previous_text: latest.body, text: next.body,
+        previous_label: latest.label, label: next.label, reason, changed_by: actor, ts,
+      };
     });
+  }
+
+  /** True when any editable field of the next version differs from the newest one. */
+  private differs(latest: SkillRow, next: Required<Pick<SkillVersion, 'body' | 'scope' | 'label' | 'trigger_when' | 'trigger_actions' | 'trigger_phrases'>>): boolean {
+    const sameList = (left: string[] = [], right: string[] = []) => left.join('\u0000') === right.join('\u0000');
+    return next.body !== latest.body || next.label !== latest.label || next.trigger_when !== latest.trigger_when ||
+      !sameList(next.scope, latest.scope) || !sameList(next.trigger_actions, latest.trigger_actions) || !sameList(next.trigger_phrases, latest.trigger_phrases);
+  }
+
+  private cleanList(values: string[]): string[] {
+    return [...new Set(values.map(value => String(value).trim()).filter(Boolean))];
   }
 
   private async lockLatest(client: SubjectMemoryClient, slug: string, id: string): Promise<SkillRow> {
@@ -160,7 +187,7 @@ export class SubjectMemorySkillRepository {
 
   private async latest(client: SubjectMemoryClient, slug: string): Promise<SkillRow | undefined> {
     const found = await client.query(
-      `SELECT slug, version_ts, label, trigger_when, body, scope, status, worker, change_reason
+      `SELECT slug, version_ts, label, trigger_when, trigger_actions, trigger_phrases, body, scope, status, worker, change_reason
          FROM subject_memory.skills WHERE slug = $1 ORDER BY version_ts DESC LIMIT 1`,
       [slug],
     );
@@ -178,15 +205,19 @@ export class SubjectMemorySkillRepository {
     return null;
   }
 
-  /** Copies the newest version's label and triggers (and scope unless given) into a new version, with audit. */
+  /** Copies the newest version's label, triggers and scope (each unless given) into a new version, with audit. */
   private async appendVersion(client: SubjectMemoryClient, slug: string, versionTs: number, version: SkillVersion): Promise<void> {
     const written = await client.query(
       `INSERT INTO subject_memory.skills
          (slug, version_ts, label, trigger_when, trigger_actions, trigger_phrases, body, scope, strength, status, worker, changed_by, change_reason)
-       SELECT slug, $2, label, trigger_when, trigger_actions, trigger_phrases, $3, coalesce($8::text[], scope), strength, $4, $5, $6, $7
+       SELECT slug, $2, coalesce($9::text, label), coalesce($10::text, trigger_when), coalesce($11::text[], trigger_actions),
+              coalesce($12::text[], trigger_phrases), $3, coalesce($8::text[], scope), strength, $4, $5, $6, $7
          FROM subject_memory.skills WHERE slug = $1 ORDER BY version_ts DESC LIMIT 1
        RETURNING slug`,
-      [slug, versionTs, version.body, version.status, version.worker, version.actor, version.reason, version.scope ?? null],
+      [
+        slug, versionTs, version.body, version.status, version.worker, version.actor, version.reason, version.scope ?? null,
+        version.label ?? null, version.trigger_when ?? null, version.trigger_actions ?? null, version.trigger_phrases ?? null,
+      ],
     );
     if (!written.rows.length) throw new Error(`Could not write a new version of skill ${ slug }`);
   }

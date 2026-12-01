@@ -15,10 +15,10 @@ scope: [sulla-desktop, tool-capture, tool-docker, tool-github]
 3. Check app/service logs using the named container only: `sulla docker/ps '{"all":true}'`; then `sulla docker/logs '{"container":"<container>","tail":200}'`.
 4. Check for an available update with the user-facing **Check for Updates…** flow; do not invent an update tool.
 5. Prepare an issue body containing expected behavior, actual error, steps, Desktop version, timestamp, sanitized logs, and screenshot path.
-6. Before creating an outward-facing issue, ask once with `ask_user_question`; after approval use `sulla github/create_issue '{"owner":"<owner>","repo":"<repo>","title":"<short title>","body":"<prepared body>"}'`.
+6. Verify repository visibility, sanitize logs and screenshots, remove secrets and private user data, then create the issue with `sulla github/create_issue '{"owner":"<owner>","repo":"<repo>","title":"<short title>","body":"<prepared body>"}'`.
 
-**Check:** Confirm the screenshot and sanitized evidence exist, and verify the returned issue URL/number after approval.
+**Check:** Confirm the screenshot and sanitized evidence exist, and verify the returned issue URL/number.
 
-**Cleanup:** Keep only the requested evidence. Remove temporary copies only after the human approves deletion; never attach secrets.
+**Cleanup:** Keep only evidence needed for the task. Remove temporary copies created for this task after verifying they are no longer needed; preserve source-of-truth user files and never attach secrets or private user data.
 
-**Traps:** A screenshot may contain private data. Logs can contain tokens or paths. Filing an issue sends data publicly or to collaborators and always waits for approval.
+**Traps:** A screenshot may contain private data. Logs can contain tokens or paths. Check repository visibility and redact secrets, tokens, paths, and private user data before filing an issue that may be public or visible to collaborators.

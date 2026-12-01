@@ -7,6 +7,7 @@
 import { ToolResult } from '../types';
 import { toolRequiresHostAccess } from './util/hostAccessPolicy';
 import { requiresApproval as requiresToolApproval, type ToolSideEffect } from './toolPlacement';
+import { toolSessionOrigin } from '../services/ToolSessionOrigin';
 import { toolDecisionPort } from './toolDecisionPort';
 import { DecisionAnswererLabel } from '../services/DecisionAnswererLabel';
 
@@ -46,6 +47,9 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
    * Absent on paths that have no tool call id (HTTP tool calls, direct use).
    */
   toolCallId?: string;
+
+  /** Absolute wall-clock deadline shared by transports and broker retries. */
+  deadlineAt?: number;
 
   // ─────────────────────────────────────────────────────────────
   // Runtime validation + JSON schema generation
@@ -96,7 +100,9 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
         break;
       }
       case 'boolean':
-        result[key] = !!value;
+        // A string "false"/"0" is a false flag, not a truthy string: callers
+        // that serialise arguments must not flip e.g. active:false to true.
+        result[key] = typeof value === 'string' ? !['false', '0', ''].includes(value.trim().toLowerCase()) : !!value;
         break;
       case 'enum':
         if (!spec.enum?.includes(value as string)) {
@@ -282,7 +288,7 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
         if (answerer) decisionAttribution = `Approved by ${ answerer }.`;
       }
       if (signal?.aborted) throw new Error('Action cancelled; nothing was executed.');
-      const response = await this._validatedCall(validated);
+      const response = await toolSessionOrigin.withinTool(() => this._validatedCall(validated));
       const { successBoolean, responseString, ...extra } = response as any;
       return {
         toolName: this.name,

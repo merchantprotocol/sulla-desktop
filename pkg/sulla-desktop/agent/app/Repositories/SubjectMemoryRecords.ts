@@ -51,17 +51,38 @@ export interface SubjectMemoryEdit {
   why?:   string;
   scope?: string[];
   actor?: string;
+  /** Skills only: the new title. */
+  label?:           string;
+  /** Skills only: when the skill applies. */
+  trigger_when?:    string;
+  /** Skills only: replaces the action triggers (an empty array clears them). */
+  trigger_actions?: string[];
+  /** Skills only: replaces the phrase triggers (an empty array clears them). */
+  trigger_phrases?: string[];
+}
+
+/** The SubjectMemoryEdit fields that only skills have. */
+export class SubjectMemorySkillFields {
+  static readonly NAMES = ['label', 'trigger_when', 'trigger_actions', 'trigger_phrases'] as const;
+
+  /** Names of the skill-only fields this edit sets. */
+  static given(request: SubjectMemoryEdit): string[] {
+    return SubjectMemorySkillFields.NAMES.filter(name => request[name] !== undefined);
+  }
 }
 
 export interface SubjectMemoryEditResult {
-  status:        'edited';
-  edited_id:     string;
-  new_id:        string;
-  previous_text: string;
-  text:          string;
-  reason:        string;
-  changed_by:    string;
-  ts:            number;
+  status:          'edited';
+  edited_id:       string;
+  new_id:          string;
+  previous_text:   string;
+  text:            string;
+  /** Skills only: the title before and after the edit. */
+  previous_label?: string;
+  label?:          string;
+  reason:          string;
+  changed_by:      string;
+  ts:              number;
 }
 
 export interface SubjectMemoryRetireResult {
@@ -76,6 +97,13 @@ export interface SubjectMemoryRetireResult {
 export class SubjectMemoryNotFoundError extends Error {
   constructor(readonly id: string) {
     super(`No subject-memory item or skill found with id: ${ id }`);
+  }
+}
+
+/** A skill-only field (label or a trigger) was given for an item that is not a skill. */
+export class SubjectMemorySkillOnlyFieldError extends Error {
+  constructor(readonly id: string, readonly fields: string[]) {
+    super(`${ fields.join(', ') } only apply to skills (ids starting with skill:); ${ id } is not a skill`);
   }
 }
 

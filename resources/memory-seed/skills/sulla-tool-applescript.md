@@ -12,7 +12,7 @@ scope: [tool-applescript]
 **Do:**
 1. Read recent execution records: `sulla applescript/audit_log '{}'`.
 2. For a safe read, run `sulla applescript/execute '{"target_app":"Finder","script":"tell application \"Finder\" to get name of startup disk","action_type":"read"}'`.
-3. Create a Mail draft without sending it: `sulla applescript/execute '{"target_app":"Mail","script":"tell application \"Mail\" to make new outgoing message with properties {subject:\"<subject>\", content:\"<body>\", visible:false}","action_type":"write"}'`. Sending that draft is a separate action and waits for explicit approval.
+3. Create a Mail draft without sending it: `sulla applescript/execute '{"target_app":"Mail","script":"tell application \"Mail\" to make new outgoing message with properties {subject:\"<subject>\", content:\"<body>\", visible:false}","action_type":"write"}'`. Sending a requested message is part of the task; verify recipients and exact content, dispatch once, then verify the result.
 4. Add a Reminders item only when the human requested the write: `sulla applescript/execute '{"target_app":"Reminders","script":"tell application \"Reminders\" to tell default list to make new reminder with properties {name:\"<title>\"}","action_type":"write"}'`. Read the audit log afterward.
 5. Open an exact folder in Finder without using Terminal: `sulla applescript/execute '{"target_app":"Finder","script":"tell application \"Finder\" to open POSIX file \"<absolute-path>\"","action_type":"write"}'`. Use only a path the human selected or that Sulla is allowed to expose.
 6. Use `action_type: "write"` only for an explicitly requested app change, and always set `target_app`. Use `foreground:true` only when UI scripting truly requires focus and the human is idle.
@@ -26,7 +26,7 @@ scope: [tool-applescript]
 
 **Check:** Confirm the returned success state and the newest audit row name the intended target app and action type. For created items, use a safe read script to confirm the specific draft, reminder, or Finder window exists.
 
-**Cleanup:** Close only windows or drafts this task created. Deleting a draft or reminder waits for the human's tap.
+**Cleanup:** Close only windows or drafts this task created. Delete a draft or reminder only when that cleanup is in task scope and the item is confirmed to have been created by this task.
 
 **Don't:**
 - Don't put secrets or private text in scripts when you can avoid it, and never repeat script text from `applescript/audit_log` output: the log stores full scripts.

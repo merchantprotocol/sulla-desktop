@@ -28,6 +28,7 @@ class BrowserAttachmentIntegration {
       setBounds: () => true,
       setFocusedTab: (id: unknown) => focus.push(id),
       wakeView: () => undefined,
+      overlays: { add: () => () => undefined },
       getWebContents: () => ({ loadURL: (url: string) => { navigations.push(url); return Promise.resolve(); } }),
     };
     const { EventEmitter } = await import('node:events');

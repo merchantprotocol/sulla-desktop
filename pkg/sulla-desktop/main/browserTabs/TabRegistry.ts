@@ -22,6 +22,7 @@
 import { EventEmitter } from 'node:events';
 
 import type { AgentViewport } from './AgentViewportPolicy';
+import type { TabCaller } from './TabCaller';
 import { GuestBridge } from './GuestBridge';
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -60,6 +61,38 @@ class TabRegistryImpl {
   private readonly owners = new Map<string, TabOwner>();
   private readonly emitter = new EventEmitter();
   private activeAssetId: string | null = null;
+  /** TabCaller.key -> the tab that caller most recently opened or navigated. */
+  private readonly callerTabs = new Map<string, string>();
+  /** assetId -> every TabCaller.key that opened or navigated that tab while it has been open. */
+  private readonly tabOpeners = new Map<string, Set<string>>();
+
+  /** Anonymous (sessionless) callers share one key, so they are never remembered. */
+  private rememberCallerTab(caller: TabCaller | undefined, assetId: string): void {
+    if (!caller || caller.anonymous) return;
+    this.callerTabs.set(caller.key, assetId);
+    const openers = this.tabOpeners.get(assetId) ?? new Set<string>();
+    openers.add(caller.key);
+    this.tabOpeners.set(assetId, openers);
+  }
+
+  /** A fallback may never land on another graph's tab or any tab another caller opened. */
+  private usableAsFallback(assetId: string, caller: TabCaller): boolean {
+    const record = this.records.get(assetId);
+    if (!record) return false;
+    if (record.owner && !this.sameOwner(record.owner, caller.owner)) return false;
+    for (const key of this.tabOpeners.get(assetId) ?? []) {
+      if (key !== caller.key) return false;
+    }
+    return true;
+  }
+
+  private mostRecentUserTab(): string | null {
+    let best: TabRecord | null = null;
+    for (const record of this.records.values()) {
+      if (record.origin === 'user' && (!best || record.lastAccessedAt >= best.lastAccessedAt)) best = record;
+    }
+    return best?.assetId ?? null;
+  }
 
   /** Close oldest agent tabs until we're under the cap. No-op if under. */
   private enforceCap(): void {
@@ -117,8 +150,15 @@ class TabRegistryImpl {
     if (this.sameOwner(reserved, owner)) this.owners.delete(assetId);
   }
 
-  /** Open or update a tab. Re-entrant: same assetId + URL is a no-op. */
-  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow }): TabRecord {
+  /**
+   * Open or update a tab. Re-entrant: same assetId + URL is a no-op.
+   * `active: false` opens or navigates the tab in the background: the
+   * current active tab is left untouched. Omitted means active (unchanged
+   * behaviour for user-opened tabs). `caller` remembers the tab as that
+   * caller's own, so its later tool calls without an assetId land here.
+   */
+  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; active?: boolean; caller?: TabCaller }): TabRecord {
+    const activate = input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError(input.assetId);
@@ -140,7 +180,8 @@ class TabRegistryImpl {
         manager.wakeView(input.assetId);
         manager.getWebContents(input.assetId)?.loadURL(input.url).catch(() => {});
       }
-      this.activeAssetId = input.assetId;
+      if (activate) this.activeAssetId = input.assetId;
+      this.rememberCallerTab(input.caller, input.assetId);
       this.notify();
       return existing;
     }
@@ -163,7 +204,8 @@ class TabRegistryImpl {
     };
     if (input.owner) this.owners.set(input.assetId, { ...input.owner });
     this.records.set(input.assetId, record);
-    this.activeAssetId = input.assetId;
+    if (activate) this.activeAssetId = input.assetId;
+    this.rememberCallerTab(input.caller, input.assetId);
     if (record.origin === 'agent') this.enforceCap();
     this.notify();
     return record;
@@ -186,8 +228,14 @@ class TabRegistryImpl {
     BrowserTabViewManager.getInstance().destroyView(assetId);
     this.records.delete(assetId);
     this.owners.delete(assetId);
+    this.tabOpeners.delete(assetId);
+    for (const [key, remembered] of this.callerTabs) {
+      if (remembered === assetId) this.callerTabs.delete(key);
+    }
     if (this.activeAssetId === assetId) {
-      this.activeAssetId = this.records.size > 0 ? [...this.records.keys()][0] : null;
+      // Hand the human's screen back to their own most recent tab; a
+      // background agent tab is never promoted to active.
+      this.activeAssetId = this.mostRecentUserTab();
     }
     this.notify();
     return true;
@@ -214,6 +262,28 @@ class TabRegistryImpl {
 
   getActiveAssetId(): string | null {
     return this.activeAssetId;
+  }
+
+  /**
+   * The tab a browser tool acts on when the caller omits assetId: the tab
+   * this caller most recently opened or navigated, while it is still open;
+   * otherwise the active tab, or the only open tab, as long as neither
+   * belongs to another graph session or was opened by another caller.
+   * Sessionless callers skip the own-tab lookup.
+   */
+  defaultTabFor(caller: TabCaller): string | null {
+    const own = caller.anonymous ? undefined : this.callerTabs.get(caller.key);
+    if (own) {
+      const record = this.records.get(own);
+      if (record && this.sameOwner(record.owner, caller.owner)) return own;
+      this.callerTabs.delete(caller.key);
+    }
+    if (this.activeAssetId && this.usableAsFallback(this.activeAssetId, caller)) return this.activeAssetId;
+    if (this.records.size === 1) {
+      const [only] = this.records.keys();
+      if (this.usableAsFallback(only, caller)) return only;
+    }
+    return null;
   }
 
   setActive(assetId: string): void {

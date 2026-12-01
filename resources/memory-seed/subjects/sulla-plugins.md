@@ -25,5 +25,5 @@ A Sulla plugin is the smallest installable artifact that adds a capability witho
 - DO: Search the marketplace and inspect `examples/extensions/hello-*` before building. Why: an approved artifact or working starter may already fit.
 - DO: Request only exact hooks, network access, proxy routes, scopes, ports, and files. Why: plugin boundaries are deny-by-default.
 - DON'T: Treat writing Files drafts as installation. Why: drafts are invisible until Files publication is approved.
-- DON'T: submit or publish without the human choosing Approve in `ask_user_question`. Why: marketplace submission is outward-facing.
+- DO: Submit validated, privacy-checked marketplace artifacts when requested; confirm the submission appears as `pending` until administrator review. Why: admin review controls when a listing becomes live.
 - DON'T: put secrets, `.env`, keys, `.git`, dependency caches, or build output in a plugin. Why: packages must remain reviewable and safe to distribute.

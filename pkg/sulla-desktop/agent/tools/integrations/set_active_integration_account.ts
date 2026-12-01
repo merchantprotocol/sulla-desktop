@@ -4,7 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { getIntegrationService } from '../../services/IntegrationService';
+import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
+import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
 
 /**
  * Set Active Integration Account Tool
@@ -15,6 +17,13 @@ import { BaseTool, ToolResponse } from '../base';
 export class SetActiveIntegrationAccountWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteAccounts: WebsiteAccountVisibility = new WebsiteAccountVisibility(credentialAccess),
+  ) {
+    super();
+  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { account_type, account_id } = input;
@@ -30,8 +39,9 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
       const service = getIntegrationService();
       await service.initialize();
 
-      // Verify the account exists
-      const accounts = await service.getAccounts(account_type);
+      // Verify the account exists among the ones this agent may know about
+      const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
       const account = accounts.find(a => a.account_id === account_id);
 
       if (!account) {
@@ -39,6 +49,14 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
         return {
           successBoolean: false,
           responseString: `Account "${ account_id }" not found for integration "${ account_type }". Available accounts: ${ available || 'none' }`,
+        };
+      }
+
+      // The default is shared by every agent, so a website login limited to some agents can't be it.
+      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id)) {
+        return {
+          successBoolean: false,
+          responseString: `Account "${ account_id }" is limited to specific agents, so it can't be the default website login. Pass its account_id to vault/autofill instead.`,
         };
       }
 
