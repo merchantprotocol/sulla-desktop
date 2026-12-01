@@ -132,10 +132,10 @@ export type PluginBridgeResponse =
   | { id: string; ok: true; result: unknown }
   | { id: string; ok: false; error: PluginBridgeError };
 
-export interface PluginBridgeEvent {
-  topic: PluginBridgeTopic;
-  data:  unknown;
-}
+/** Sent only for topics the view subscribed to (bridge.subscribe) and is still granted. */
+export type PluginBridgeEvent =
+  | { topic: PluginBridgeTopic; data: unknown }
+  | { topic: typeof PLUGIN_BRIDGE_REVOKED_TOPIC; data: { topic: PluginBridgeTopic } };
 
 // ── Bridge: guest API (window.sullaPlugin) ──────────────────────────────
 
@@ -242,6 +242,20 @@ export interface PluginMethodMap extends Record<PluginBridgeMethod, { params: un
   'navigate.toFile':     { params: { fileId: string }; result: unknown };
   'storage.get':         { params: { key: string }; result: unknown };
   'storage.set':         { params: { key: string; value: unknown }; result: unknown };
+  'bridge.subscribe':    { params: { topic: PluginBridgeTopic }; result: unknown };
+  'bridge.unsubscribe':  { params: { topic: PluginBridgeTopic }; result: unknown };
+}
+
+/** Params per method (guest-supplied; validated in main). */
+export interface PluginBridgeParams {
+  'navigate.toMessage':  { messageId: string };
+  'navigate.toDecision': { decisionId: string };
+  'navigate.toArtifact': { artifactId: string };
+  'navigate.toFile':     { fileId: string };
+  'storage.get':         { key: string };
+  'storage.set':         { key: string; value: unknown };
+  'bridge.subscribe':    { topic: PluginBridgeTopic };
+  'bridge.unsubscribe':  { topic: PluginBridgeTopic };
 }
 
 export const PLUGIN_BRIDGE_METHODS = [
@@ -258,6 +272,8 @@ export const PLUGIN_BRIDGE_METHODS = [
   'navigate.toFile',
   'storage.get',
   'storage.set',
+  'bridge.subscribe',
+  'bridge.unsubscribe',
 ] as const;
 export type PluginBridgeMethod = typeof PLUGIN_BRIDGE_METHODS[number];
 
@@ -275,6 +291,9 @@ export const PLUGIN_METHOD_PERMISSIONS: Readonly<Record<PluginBridgeMethod, Plug
   'navigate.toFile':     'chat.navigate',
   'storage.get':         'storage',
   'storage.set':         'storage',
+  // Subscribing checks the topic's own permission (PLUGIN_TOPIC_PERMISSIONS) in main.
+  'bridge.subscribe':    null,
+  'bridge.unsubscribe':  null,
 });
 
 export interface PluginTopicMap extends Record<PluginBridgeTopic, unknown> {
