@@ -1,0 +1,3 @@
+# Built by scripts/build.mjs: the bundled SDK copy and the packed zip. Never commit them.
+/dist/
+/package/vendor/
