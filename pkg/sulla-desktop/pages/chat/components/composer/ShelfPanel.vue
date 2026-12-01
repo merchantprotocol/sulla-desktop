@@ -286,9 +286,8 @@ async function shelve(): Promise<void> {
     const hadHeartbeat = heartbeatOn.value;
     if (threadId) {
       progress.value = 'Turning off the heartbeat…';
-      const result = await ipcRenderer.invoke('chat-heartbeat:set', {
-        threadId, config: normalizeChatHeartbeatConfig({ ...controller.heartbeat.value, intervalMinutes: null }),
-      });
+      const config = normalizeChatHeartbeatConfig({ ...controller.heartbeat.value, intervalMinutes: null });
+      const result = await ipcRenderer.invoke('chat-heartbeat:set', { threadId, config });
       if (!result.success) throw new Error(result.error);
       controller.confirmHeartbeat(result.status);
     }
