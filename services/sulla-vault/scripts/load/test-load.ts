@@ -19,9 +19,17 @@ const originalInfo = console.info.bind(console);
 console.info = (...values) => process.stderr.write(`${ values.map(value => String(value)).join(' ') }\n`);
 
 try {
-  const { VaultLoadRunner } = await import('./LoadRunner.js');
-  const runner = await VaultLoadRunner.fromArgs(process.argv.slice(2));
-  await runner.run();
+  const { LoadOptionsParser } = await import('./LoadOptions.js');
+  const options = new LoadOptionsParser().parse(process.argv.slice(2));
+  if (options.image) {
+    // Part 2: image-backed break-it charter against a pinned, disposable Vault container.
+    const { Part2LoadRunner } = await import('./Part2LoadRunner.js');
+    await (await Part2LoadRunner.fromArgs(process.argv.slice(2))).run();
+  } else {
+    // Part 1: in-process synthetic Vault (unchanged).
+    const { VaultLoadRunner } = await import('./LoadRunner.js');
+    await (await VaultLoadRunner.fromArgs(process.argv.slice(2))).run();
+  }
 } catch (error) {
   const message = error instanceof Error ? error.message : 'Unknown harness failure';
   process.stderr.write(`Vault load harness failed: ${ message }\n`);
