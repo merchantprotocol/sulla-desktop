@@ -9,6 +9,7 @@ import {
   A2aVisibleThreadRepository,
   DefaultSullaChatThreadRecorder,
   HistoryA2aDmThreadAnnouncer,
+  HumanTurnSequence,
   type A2aDmThreadAnnouncer,
   type A2aHistoryRecorder,
 } from '../../../services/A2aVisibleDmThread';
@@ -102,7 +103,7 @@ function receivingService() {
 describe('inbound Agent DMs land in a thread the human can see', () => {
   it('puts every new DM to Sulla in the default Sulla chat and renders the A2A card in that chat', async() => { // risk: lost inbound DMs — a fresh unowned thread is invisible in every tab
     const { ledger, recorder, announcer } = build();
-    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-7', agentId: 'sulla-desktop', humanSend: true })).toBe(true);
+    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-7', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 1 })).toBe(true);
 
     const first = await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'sulla');
     const second = await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-2', 'root-2', 'sulla');
@@ -120,7 +121,7 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
 
   it('still lands a DM in the recorded default chat after an app restart', async() => { // risk: lost inbound DMs — the default chat must survive a restart
     const { settings, recorder } = build();
-    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-7', agentId: 'sulla-desktop', humanSend: true });
+    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-7', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 2 });
 
     // A restart keeps only the settings store: rebuild every object over it.
     const announcer = new RecordingAnnouncer();
@@ -133,7 +134,7 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
   it('keeps a known Cloud root on its original thread so replies stay threaded', async() => { // risk: data accuracy — an existing ledger row must not be rebound
     const { ledger, recorder } = build();
     const before = await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'sulla');
-    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-9', agentId: 'sulla', humanSend: true });
+    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-9', agentId: 'sulla', humanSend: true, acceptedSeq: 3 });
 
     expect(await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'sulla')).toBe(before);
     expect(await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-3', 'sulla')).toBe('human-chat-9');
@@ -141,11 +142,11 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
 
   it('only a human turn with the built-in Sulla on the desktop channel moves the default chat', async() => { // risk: an automated or other-agent turn must not hijack where DMs land
     const { recorder, repository } = build();
-    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat', agentId: 'sulla-desktop', humanSend: true });
+    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 4 });
 
-    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'agent-inbox-run', agentId: 'sulla-desktop', humanSend: false })).toBe(false);
-    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'coder-chat', agentId: 'generalist', humanSend: true })).toBe(false);
-    expect(await recorder.observe({ channelId: 'heartbeat', threadId: 'heartbeat-run', agentId: 'sulla-desktop', humanSend: true })).toBe(false);
+    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'agent-inbox-run', agentId: 'sulla-desktop', humanSend: false, acceptedSeq: 5 })).toBe(false);
+    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'coder-chat', agentId: 'generalist', humanSend: true, acceptedSeq: 6 })).toBe(false);
+    expect(await recorder.observe({ channelId: 'heartbeat', threadId: 'heartbeat-run', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 7 })).toBe(false);
     expect(await repository.defaultSullaChatThread()).toBe('human-chat');
   });
 
@@ -169,7 +170,7 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
 
   it('keeps one fresh thread per root for channel A2A outside Agent DMs', async() => { // risk: unrelated channel conversations merged into one thread
     const { ledger, recorder } = build();
-    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat', agentId: 'sulla-desktop', humanSend: true });
+    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 8 });
 
     expect(await ledger.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-1', 'sulla')).toBe('minted-1');
     expect(await ledger.getOrCreateLocalThreadId('server-1', 'channel-1', 'root-2', 'sulla')).toBe('minted-2');
@@ -191,5 +192,144 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
       { id: 'a2a-dm-dm-thread-s', thread_id: 'dm-thread-s', type: 'chat', hidden: false, channel_id: 'sulla-desktop' },
     ]);
     expect(sent).toEqual([{ channel: 'generalist', type: 'thread_created', threadId: 'dm-thread-g' }]);
+  });
+});
+
+/** Settings whose reads and writes yield to the event loop, so concurrent callers really interleave. */
+class SlowSettings extends MemorySettings {
+  override async get(property: string, defaultValue: unknown = null): Promise<unknown> {
+    await new Promise(resolve => setTimeout(resolve, 1));
+    return super.get(property, defaultValue);
+  }
+  override async set(property: string, value: unknown, cast?: string): Promise<void> {
+    await new Promise(resolve => setTimeout(resolve, 1));
+    return super.set(property, value, cast);
+  }
+}
+
+/** Fails the first `failures` announcements, then records like RecordingAnnouncer. */
+class FlakyAnnouncer extends RecordingAnnouncer {
+  attempts = 0;
+  constructor(private failures: number) { super() }
+  override async announce(input: { localAgentId: string; threadId: string; route: { channel: string } }): Promise<void> {
+    this.attempts++;
+    if (this.failures > 0) {
+      this.failures--;
+      throw new Error('History database is busy');
+    }
+    await super.announce(input);
+  }
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+
+describe('#3271 review fixes: concurrent and failed DM thread bookkeeping', () => {
+  it('(a) two first DMs on different Cloud DMs to one agent share one thread and one History row', async() => { // risk: data accuracy — duplicate DM threads and History rows for one agent
+    const settings = new SlowSettings();
+    const announcer = new RecordingAnnouncer();
+    let n = 0;
+    const createThreadId = () => `minted-${ ++n }`;
+    const ledger = new ConversationServerA2aThreadLedgerRepository(settings, createThreadId, undefined,
+      new A2aVisibleDmThreadAllocator(new A2aVisibleThreadRepository(settings), announcer, createThreadId));
+
+    const [first, second] = await Promise.all([
+      ledger.getOrCreateLocalThreadId('agent-dm', 'dm-from-bob', 'root-b', 'generalist'),
+      ledger.getOrCreateLocalThreadId('agent-dm', 'dm-from-carol', 'root-c', 'generalist'),
+    ]);
+    await settle();
+
+    expect(second).toBe(first);
+    expect(announcer.calls).toEqual([{ localAgentId: 'generalist', threadId: first, channel: 'generalist' }]);
+  });
+
+  it('(b) a later-accepted human turn wins even when an earlier one is observed after it', async() => { // risk: lost inbound DMs — DMs land in a stale chat the human left
+    const settings = new SlowSettings();
+    const repository = new A2aVisibleThreadRepository(settings);
+    const recorder = new DefaultSullaChatThreadRecorder(repository);
+
+    // Turn 1 (chat-old) was accepted first, but its observe runs after turn 2's (chat-new) started.
+    const newer = recorder.observe({ channelId: 'sulla-desktop', threadId: 'chat-new', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 2 });
+    const older = recorder.observe({ channelId: 'sulla-desktop', threadId: 'chat-old', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 1 });
+    await Promise.all([newer, older]);
+    expect(await repository.defaultSullaChatThread()).toBe('chat-new');
+
+    // A stale turn observed alone, long after, is still refused.
+    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'chat-old', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 1 })).toBe(false);
+    expect(await recorder.observe({ channelId: 'sulla-desktop', threadId: 'chat-next', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: 3 })).toBe(true);
+    expect(await repository.defaultSullaChatThread()).toBe('chat-next');
+  });
+
+  it('(b) acceptance stamps keep rising even when the wall clock stalls or steps back', () => { // risk: lost inbound DMs — a clock step must not make a newer send look stale
+    const clock = [1_000, 1_000, 900, 1_500];
+    const sequence = new HumanTurnSequence(() => clock.shift()!);
+    expect([sequence.next(), sequence.next(), sequence.next(), sequence.next()]).toEqual([1_000, 1_001, 1_002, 1_500]);
+  });
+
+  it('(c) a failed History announcement is retried on the next DM allocation and cleared once stored', async() => { // risk: lost inbound DMs — a DM thread missing from History forever
+    const settings = new MemorySettings();
+    const announcer = new FlakyAnnouncer(1);
+    let n = 0;
+    const createThreadId = () => `minted-${ ++n }`;
+    const ledger = new ConversationServerA2aThreadLedgerRepository(settings, createThreadId, undefined,
+      new A2aVisibleDmThreadAllocator(new A2aVisibleThreadRepository(settings), announcer, createThreadId));
+
+    const threadId = await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'generalist');
+    await settle();
+    expect(announcer.calls).toEqual([]);
+
+    await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-2', 'root-2', 'generalist');
+    await settle();
+    expect(announcer.calls).toEqual([{ localAgentId: 'generalist', threadId, channel: 'generalist' }]);
+
+    // Once stored it is not announced again.
+    await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-3', 'root-3', 'generalist');
+    await settle();
+    expect(announcer.calls).toHaveLength(1);
+  });
+
+  it('(c) a History announcement that failed before an app restart is retried at startup', async() => { // risk: lost inbound DMs — the pending marker must survive a restart
+    const settings = new MemorySettings();
+    const failing = new FlakyAnnouncer(5);
+    const before = new ConversationServerA2aThreadLedgerRepository(settings, () => 'dm-thread-1', undefined,
+      new A2aVisibleDmThreadAllocator(new A2aVisibleThreadRepository(settings), failing, () => 'dm-thread-1'));
+    await before.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'generalist');
+    await settle();
+    expect(failing.calls).toEqual([]);
+
+    const announcer = new RecordingAnnouncer();
+    const restarted = new ConversationServerA2aThreadLedgerRepository(settings, () => 'unused', undefined,
+      new A2aVisibleDmThreadAllocator(new A2aVisibleThreadRepository(settings), announcer, () => 'unused'));
+    await restarted.resumePendingThreadAnnouncements();
+    expect(announcer.calls).toEqual([{ localAgentId: 'generalist', threadId: 'dm-thread-1', channel: 'generalist' }]);
+    await restarted.resumePendingThreadAnnouncements();
+    expect(announcer.calls).toHaveLength(1);
+  });
+});
+
+describe('the A2A card names the org/server an inbound DM came through', () => {
+  it('puts the envelope scope on the remote_a2a_card payload and in the agent\'s wake text', async() => { // risk: data accuracy; both chats must show which org/server a DM belongs to (D14)
+    const { service, sent } = receivingService();
+    const scope = { scopeType: 'server' as const, scopeId: 'srv-guild', scopeName: 'Design Guild' };
+    expect(await service.receiveRemoteA2a({ ...inboundDm('root-s', 'chat-s'), scope })).toBe('queued');
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0].message.data.metadata.remoteA2a.scope).toEqual(scope);
+    const inbox = new AgentInbox(new MemoryInboxRepository(), { isRunning: () => true, wake: async() => 'deferred' });
+    const wake = inbox.render([{ target: { channel: 'sulla-desktop', threadId: 'chat-s', agentId: 'sulla-desktop' }, envelope: sent[0].message.data.metadata && {
+      from: 'Remote Person', kind: 'peer', body: 'Can you check the build?', ids: { messageId: 'm', remoteA2a: sent[0].message.data.metadata.remoteA2a },
+    } } as any]);
+    expect(wake).toContain('Via server: Design Guild');
+  });
+
+  it('refuses a malformed scope instead of rendering it', async() => { // risk: injection; a scope that is not org/server must not reach the card
+    const { service, sent } = receivingService();
+    await expect(service.receiveRemoteA2a({ ...inboundDm('root-x', 'chat-x'), scope: { scopeType: 'team', scopeId: 'x', scopeName: '<b>' } })).rejects.toThrow('Invalid remote A2A scope');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('still accepts an envelope without a scope (channel A2A and older Cloud)', async() => { // risk: lost delivery; scope is optional
+    const { service, sent } = receivingService();
+    expect(await service.receiveRemoteA2a(inboundDm('root-n', 'chat-n'))).toBe('queued');
+    expect(sent[0].message.data.metadata.remoteA2a).not.toHaveProperty('scope');
   });
 });

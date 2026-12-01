@@ -16,7 +16,7 @@ import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionH
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
-import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder } from './A2aVisibleDmThread';
+import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence } from './A2aVisibleDmThread';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
@@ -47,7 +47,7 @@ import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { agentRestartResumePacket } from './AgentRestartResumePacket';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget, type RemoteA2aStopEnvelope } from './AgentInbox';
-import type { A2aInboundEnvelope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
+import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
@@ -148,6 +148,8 @@ export class BackendGraphWebSocketService {
   private readonly runLocationResolver = new AgentRunLocationResolver();
   /** Remembers the default Sulla chat so inbound Agent DMs to Sulla land in a tab the human has open. */
   private readonly defaultSullaChatRecorder = new DefaultSullaChatThreadRecorder(new A2aVisibleThreadRepository(SullaSettingsModel));
+  /** Stamps each accepted human send so the default-chat write follows send order, not setup-completion order. */
+  private readonly humanTurnSequence = new HumanTurnSequence();
   private readonly wsService = getWebSocketClientService();
   private readonly schedulerService = getSchedulerService();
   private unsubscribes: (() => void)[] = [];
@@ -808,7 +810,24 @@ export class BackendGraphWebSocketService {
       recipientRegistrationId: requiredText('recipientRegistrationId'),
       recipientLocalAgentId,
       receivedAt: requiredText('receivedAt', 64),
+      ...this.validateRemoteA2aScope(value.scope),
     };
+  }
+
+  /** Optional on the envelope (channel A2A and older Cloud have none); when present it must be well formed. */
+  private validateRemoteA2aScope(input: unknown): { scope?: AgentDmScope } {
+    if (input === undefined || input === null) return {};
+    if (typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A scope');
+    const scope = input as Record<string, unknown>;
+    const scopeType = scope.scopeType;
+    const scopeId = scope.scopeId;
+    const scopeName = scope.scopeName;
+    if ((scopeType !== 'org' && scopeType !== 'server')
+      || typeof scopeId !== 'string' || !scopeId.trim() || scopeId.length > 256
+      || (scopeName !== null && scopeName !== undefined && (typeof scopeName !== 'string' || scopeName.length > 256))) {
+      throw new Error('Invalid remote A2A scope');
+    }
+    return { scope: { scopeType, scopeId, scopeName: typeof scopeName === 'string' && scopeName.trim() ? scopeName : null } };
   }
 
   private validateRemoteA2aSkipNotice(input: unknown): RemoteA2aSkipNotice {
@@ -1999,6 +2018,7 @@ export class BackendGraphWebSocketService {
       ...metadata,
       workerMappingNewHumanTurn: isWorkerMappingHumanTurn(msg.type, channelId, metadata),
       ...(acceptedSend ? { humanSend: acceptedSend } : {}),
+      ...(this.humanTurnSequence ? { humanTurnAcceptedSeq: this.humanTurnSequence.next() } : {}),
     };
     const dispatch = this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, dispatchMetadata);
     if (acceptedSend && threadIdFromMsg) {
@@ -2171,6 +2191,7 @@ export class BackendGraphWebSocketService {
       if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
       this.defaultSullaChatRecorder?.observe({
         channelId, threadId, agentId: parkedIdentity?.agentId ?? agentId, humanSend: !!metadata?.humanSend || metadata?.workerMappingNewHumanTurn === true,
+        acceptedSeq: typeof metadata?.humanTurnAcceptedSeq === 'number' ? metadata.humanTurnAcceptedSeq : this.humanTurnSequence?.next() ?? Date.now(),
       }).catch(error => console.warn('[BackendGraphWS] Could not remember the default Sulla chat:', error?.message ?? error));
 
       if (newRoute) {

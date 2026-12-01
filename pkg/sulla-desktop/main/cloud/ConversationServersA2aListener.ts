@@ -6,6 +6,7 @@ import type {
   A2aBodyPolicy,
   A2aInboundEnvelope,
   A2aSender,
+  AgentDmScope,
   ConversationA2aAgentCard,
   RemoteA2aSkipNotice,
 } from '../../shared/conversationServerA2a';
@@ -45,6 +46,8 @@ export type ConversationServersA2aMessage = {
   systemKind: string | null;
   maxHops: number | null;
   recipient: { registrationId: string; displayName: string | null } | null;
+  /** Agent DMs only: the org/server the DM belongs to. */
+  scope?: AgentDmScope | null;
 };
 
 export interface ConversationServersA2aMessagePage {
@@ -493,6 +496,7 @@ export class ConversationServersA2aListener {
       recipientRegistrationId,
       recipientLocalAgentId: localAgentId,
       receivedAt: this.receivedAt(message, localAgentId, localThreadId, threadRootId),
+      ...(message.scope ? { scope: message.scope } : {}),
     };
     try {
       const result = await this.dependencies.inboundSink.receiveRemoteA2a(envelope);

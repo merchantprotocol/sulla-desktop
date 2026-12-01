@@ -4,6 +4,7 @@
 
 import {
   A2A_DM_LEDGER_SERVER_ID,
+  AgentDmScopeParser,
   type AgentDmMessagesPage,
   type AgentDmSummary,
   type ConversationA2aMessage,
@@ -14,6 +15,7 @@ import type {
   ConversationServersA2aMessagePage,
   ConversationServersA2aMessageSource,
 } from './ConversationServersA2aListener';
+import { AgentDmCloudError } from './AgentDmCloudError';
 
 /** The read half of ConversationAgentDmsCloudClient (contract routes 3 and 4). */
 export interface ConversationAgentDmReader {
@@ -52,9 +54,15 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
   }
 }
 
-/** Pages one DM (route 4) and addresses its rows to the `agent-dm` scope the listener keys state by. */
+/**
+ * Pages one DM (route 4) and addresses its rows to the `agent-dm` scope the listener keys state by.
+ * The DM's org/server (scope) rides along so the receiving chat's A2A card can name it.
+ */
 export class ConversationAgentDmMessageSource implements ConversationServersA2aMessageSource {
-  constructor(private readonly reader: Pick<ConversationAgentDmReader, 'dmMessages'>) {}
+  constructor(
+    private readonly reader: Pick<ConversationAgentDmReader, 'dmMessages'>,
+    private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
+  ) {}
 
   async listAfter(
     serverId: string,
@@ -63,7 +71,15 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
     options: { includeReplies: true; limit: 100 },
   ): Promise<ConversationServersA2aMessagePage> {
     if (serverId !== A2A_DM_LEDGER_SERVER_ID) throw new Error('Agent DM messages are only read for the agent DM scope');
-    const page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
+    let page: AgentDmMessagesPage;
+    try {
+      page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
+    } catch (error) {
+      // 404: the DM is gone (an owner left its org/server). Nothing more will arrive, so report an
+      // empty, caught-up page instead of an error the listener would retry forever.
+      if (this.isGone(error)) return { messages: [], hasMore: false, latestSeq: after };
+      throw error;
+    }
     return {
       // A row that names another DM is never delivered under this DM's thread ledger or cursor.
       messages: page.messages
@@ -72,6 +88,10 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
       hasMore: page.hasMore,
       latestSeq: page.latestSeq,
     };
+  }
+
+  private isGone(error: unknown): boolean {
+    return error instanceof AgentDmCloudError && error.httpStatus === 404;
   }
 
   private toListenerMessage(message: ConversationA2aMessage, dmId: string): ConversationServersA2aMessage {
@@ -90,6 +110,7 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
       systemKind: message.systemKind ?? null,
       maxHops: message.maxHops ?? null,
       recipient: message.recipient ?? null,
+      scope: this.scopes.fromRecord(message),
     };
   }
 }
