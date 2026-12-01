@@ -58,7 +58,7 @@ export function loadConfig(): VaultConfig {
     throw new Error('SULLA_VAULT_DATABASE_URL is required');
   }
   const poolMaxText = process.env.SULLA_VAULT_DATABASE_POOL_MAX?.trim();
-  const databasePoolMax = poolMaxText ? Number(poolMaxText) : 30;
+  const databasePoolMax = poolMaxText ? Number(poolMaxText) : 15;
   if (!Number.isSafeInteger(databasePoolMax) || databasePoolMax < 1 || databasePoolMax > 50) {
     throw new Error('SULLA_VAULT_DATABASE_POOL_MAX must be an integer from 1 to 50');
   }
