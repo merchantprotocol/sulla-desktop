@@ -25,8 +25,8 @@ describe('ApprovalTranscriptProjector', () => {
 
     expect(projected).toHaveLength(1);
     expect(projected[0]).toMatchObject({
-      kind: 'tool_approval', approvalId: record.id, title: record.title, reason: record.approvalPresentation.reason,
-      command: record.approvalPresentation.command, expiresAt: record.expiresAt, origin: record.approvalPresentation.origin,
+      kind: 'tool_approval', approvalId: record.id, title: record.title, reason: record.approvalPresentation?.reason,
+      command: record.approvalPresentation?.command, expiresAt: record.expiresAt, origin: record.approvalPresentation?.origin,
       requestedBy: { agentId: 'codex-luna-worker', label: 'Publish the agent' },
     });
   });

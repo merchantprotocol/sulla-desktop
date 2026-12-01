@@ -75,7 +75,7 @@ const context = {
   credential_scope: { integration_id: 'clerk', account_id: 'default' },
 } as ToolExecutionContext;
 
-const policy = { mode: 'agents', level: 'autofill', agents: [], sites: ['api.clerk.com'], expiresAt: null, askFirst: false, allowServerAgents: false };
+const policy = { mode: 'agents', level: 'autofill', agents: [] as string[], sites: ['api.clerk.com'], expiresAt: null, askFirst: false, allowServerAgents: false };
 const ok = (body: unknown = {}): BrokerExecuteResponse => ({ status: 200, headers: {}, body });
 const testKey = 'sk_test_FAKE';
 const liveKey = 'sk_live_FAKE';
@@ -96,7 +96,7 @@ function fixture(contextPort?: (caller: any) => Promise<ToolExecutionContext>) {
     _url: URL, _method: string, _headers: Record<string, string>, _body?: unknown,
     _responseType?: string, _secrets?: string[], _generation?: number, _redactResponseBody?: boolean,
     _maxRequestBytes?: number, _maxResponseBytes?: number, _operation?: string, _integrationId?: string,
-    _signal?: AbortSignal,
+    _timeline?: unknown, _signal?: AbortSignal, _allowPreTlsRetries?: boolean,
   ): Promise<BrokerExecuteResponse> => Promise.resolve(ok()));
   const validateTarget = vi.fn((input: string) => Promise.resolve(new URL(input)));
   const wait = vi.fn((_ms: number, _signal?: AbortSignal) => Promise.resolve());

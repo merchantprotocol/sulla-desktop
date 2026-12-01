@@ -32,6 +32,7 @@ import type {
   AccountPasswordRewrapResponse,
   VaultDeviceApprovalWrapRequest, VaultEnrollmentWrapRequest, VaultEnrollmentAdoptRequest,
   RecoveryKeyRotateResponse,
+  LocalVaultErrorResponse,
 } from '../../../services/sulla-vault/src/contracts';
 
 export type {
