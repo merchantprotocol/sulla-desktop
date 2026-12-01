@@ -97,6 +97,27 @@ class SyntheticUpstreamResponse extends Readable {
   }
 }
 
+class GatedSyntheticUpstreamResponse extends Readable {
+  statusCode = 200;
+  headers = { 'content-type': 'text/plain' };
+  private sentFirst = false;
+  private ended = false;
+
+  _read(): void {
+    if (!this.sentFirst) {
+      this.sentFirst = true;
+      this.push(Buffer.from('first'));
+    }
+  }
+
+  finish(): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.push(Buffer.from('second'));
+    this.push(null);
+  }
+}
+
 class SyntheticUpstreamRequest extends Writable {
   readonly reusedSocket = true;
   readonly received: Buffer[] = [];
@@ -104,6 +125,7 @@ class SyntheticUpstreamRequest extends Writable {
   constructor(
     private readonly respond: (response: IncomingMessage) => void,
     private readonly onFirstBodyChunk: () => void,
+    private readonly makeResponse: () => Readable = () => new SyntheticUpstreamResponse(),
   ) {
     super({ highWaterMark: 16 * 1024 });
   }
@@ -117,17 +139,20 @@ class SyntheticUpstreamRequest extends Writable {
   _final(callback: (error?: Error | null) => void): void {
     this.emit('socket', new EventEmitter());
     callback();
-    setImmediate(() => this.respond(new SyntheticUpstreamResponse() as unknown as IncomingMessage));
+    setImmediate(() => this.respond(this.makeResponse() as unknown as IncomingMessage));
   }
 }
 
 class SyntheticUpstreamRequestFactory implements UpstreamHttpRequestFactory {
   request?: SyntheticUpstreamRequest;
 
-  constructor(private readonly onFirstBodyChunk: () => void) {}
+  constructor(
+    private readonly onFirstBodyChunk: () => void,
+    private readonly makeResponse: () => Readable = () => new SyntheticUpstreamResponse(),
+  ) {}
 
   request(_options: HttpsRequestOptions, callback: (response: IncomingMessage) => void): import('node:http').ClientRequest {
-    this.request = new SyntheticUpstreamRequest(callback, this.onFirstBodyChunk);
+    this.request = new SyntheticUpstreamRequest(callback, this.onFirstBodyChunk, this.makeResponse);
     return this.request as unknown as import('node:http').ClientRequest;
   }
 }
@@ -223,6 +248,78 @@ describe('broker streaming and memory admission', () => {
 
     expect(await result).toBe(200);
     expect(Buffer.concat(upstreamFactory.request?.received ?? []).byteLength).toBe(350 * 1024);
+  });
+
+  it('streams upstream response chunks to the client before the upstream response ends', async() => {
+    // risk: memory exhaustion — a slow response must flow to the client with backpressure, not be buffered whole.
+    const upstreamResponse = new GatedSyntheticUpstreamResponse();
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => upstreamResponse);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { 'content-type': 'application/octet-stream' },
+      body: undefined,
+      secrets: [],
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const authority = {
+      requireBrokerIdentity: () => undefined,
+      executeStream: async(
+        input: BrokerExecuteRequest,
+        _serviceId: string,
+        _token: string | undefined,
+        sink: BrokerStreamSink,
+        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
+        requestBody: Readable,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody),
+    } as unknown as LocalVaultAuthority;
+    const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
+    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
+    new VaultErrorHandler(calls).register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const request = httpRequest(`${ server.origin }/v1/broker/execute-stream`, {
+      method: 'POST',
+      headers: {
+        ...brokerHeaders,
+        'content-type': 'application/vnd.sulla.broker-stream',
+        'x-sulla-broker-request': JSON.stringify(streamMetadata()),
+      },
+    });
+    const firstChunk = new Promise<Buffer>((resolve, reject) => {
+      request.once('response', response => {
+        response.once('data', chunk => resolve(Buffer.from(chunk)));
+        response.once('error', reject);
+      });
+      request.once('error', reject);
+    });
+    const completed = new Promise<Buffer>((resolve, reject) => {
+      request.once('response', response => {
+        const chunks: Buffer[] = [];
+        response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+        response.once('end', () => resolve(Buffer.concat(chunks)));
+        response.once('error', reject);
+      });
+      request.once('error', reject);
+    });
+    request.end(Buffer.from('request body'));
+
+    expect((await firstChunk).toString()).toBe('first');
+    expect(upstreamResponse.readableEnded).toBe(false);
+    upstreamResponse.finish();
+    expect((await completed).toString()).toBe('firstsecond');
   });
 
   it('sheds a new call within 100 ms at the budget, then admits again after the held call finishes', async() => {
