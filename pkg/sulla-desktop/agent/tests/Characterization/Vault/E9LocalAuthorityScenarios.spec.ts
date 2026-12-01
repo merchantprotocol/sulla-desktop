@@ -31,6 +31,17 @@ import { E9Clock } from '../../Support/E9Legacy/E9TestDoubles';
 
 const SLOW = 180_000;
 
+class GitHubFixtureReply {
+  constructor(readonly status: number, private readonly headers: import('node:http').IncomingHttpHeaders, private readonly body: Buffer) {}
+
+  header(name: string): string | undefined {
+    const value = this.headers[name];
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  json(): unknown { return JSON.parse(this.body.toString('utf8')); }
+}
+
 class GitHubBrokerRouteFixture {
   private readonly app = express();
   private readonly server = createServer(this.app);
@@ -58,8 +69,19 @@ class GitHubBrokerRouteFixture {
     await new Promise<void>(resolve => this.server.close(() => resolve()));
   }
 
-  post(): Promise<Response> {
-    return fetch(this.origin, { method: 'POST', headers: this.headers(), body: JSON.stringify(this.input) });
+  post(): Promise<GitHubFixtureReply> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(this.origin, { method: 'POST', headers: this.headers() }, response => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk: Buffer) => chunks.push(chunk));
+        response.once('error', reject);
+        response.once('end', () => {
+          resolve(new GitHubFixtureReply(response.statusCode ?? 502, response.headers, Buffer.concat(chunks)));
+        });
+      });
+      request.once('error', reject);
+      request.end(JSON.stringify(this.input));
+    });
   }
 
   disconnectAfter(partial: Promise<void>): Promise<boolean> {
@@ -80,7 +102,6 @@ class GitHubBrokerRouteFixture {
   async waitForAdmission(): Promise<number> {
     for (let count = 0; count < 25; count++) {
       const reply = await this.post();
-      await reply.arrayBuffer();
       if (reply.status !== 503) return reply.status;
       await nextTurn();
     }
@@ -178,8 +199,7 @@ class E9Scripts {
           const caller = route.disconnectAfter(disconnect);
           await bodyRead;
           const busy = await route.post();
-          const busyReason = busy.headers.get('x-sulla-vault-error-reason');
-          await busy.arrayBuffer();
+          const busyReason = busy.header('x-sulla-vault-error-reason');
           c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: '{"ok":true}' });
           resumeDisconnect();
           const noResponse = await caller;
@@ -198,7 +218,7 @@ class E9Scripts {
           const destroyed = new Promise<Error | undefined>(resolve => { destroyObserved = resolve; });
           c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: wrap('"}]'), termination: 'hold', onDestroyed: destroyObserved });
           const timedOut = await route.post();
-          const body = await timedOut.json() as { reason?: string };
+          const body = timedOut.json() as { reason?: string };
           const destroyReason = ((await destroyed) as (Error & { reason?: string }) | undefined)?.reason;
           c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: '{"ok":true}' });
           return { status: timedOut.status, reason: body.reason, upstreamBodyReturned: Object.hasOwn(body, 'body'), destroyReason, recovered: await route.waitForAdmission() };
@@ -553,7 +573,8 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
     for (const name of ['incomplete frame', 'upstream aborted mid-body']) {
       expect(step(name)).toMatchObject({ ok: false, error: { reason: 'upstream_response_incomplete' } });
     }
-    expect(step('caller disconnect destroys upstream and releases capacity')).toMatchObject({
+    const disconnect = step('caller disconnect destroys upstream and releases capacity') as { error?: { name?: string; code?: string; reason?: string } } | undefined;
+    expect(disconnect, JSON.stringify({ name: disconnect?.error?.name, code: disconnect?.error?.code, reason: disconnect?.error?.reason })).toMatchObject({
       ok: true, value: { busyStatus: 503, busyReason: 'github_json_capacity', noResponse: true, destroyReason: 'client_disconnected', recovered: 200 },
     });
     expect(step('absolute deadline destroys upstream and releases capacity')).toMatchObject({

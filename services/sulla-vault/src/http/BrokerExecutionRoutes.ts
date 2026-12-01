@@ -34,23 +34,31 @@ export class BrokerExecutionRoutes {
         if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
         else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
         this.calls.trustAuthenticatedCorrelation(request, response);
-        if (this.githubAdmission.handles(request.body)) githubLease = this.githubAdmission.enter(response);
-        githubLease?.requireActive();
+        if (this.githubAdmission.handles(request.body)) {
+          const lease = this.githubAdmission.enter(response);
+          githubLease = lease;
+          await lease.run(async() => {
+            const result = await localAuthority.execute(request.body, identity.serviceId, identity.token, timeline, lease.signal);
+            lease.requireActive();
+            const payload = Buffer.from(JSON.stringify(result));
+            lease.requireActive();
+            response.setHeader('content-type', 'application/json; charset=utf-8');
+            response.setHeader('content-length', payload.byteLength);
+            response.end(payload);
+          });
+          return;
+        }
         const controller = request.body?.operation === 'clerk.backend' ? new AbortController() : undefined;
         if (controller) response.once('close', () => {
           if (!response.writableFinished) controller.abort();
         });
-        const result = await localAuthority.execute(
-          request.body, identity.serviceId, identity.token, timeline, githubLease?.signal ?? controller?.signal,
-        );
-        githubLease?.requireActive();
-        response.json(result);
+        response.json(await localAuthority.execute(
+          request.body, identity.serviceId, identity.token, timeline, controller?.signal,
+        ));
       } catch (error) {
         timeline?.fail(error);
         if (githubLease && response.destroyed) return;
         throw error;
-      } finally {
-        githubLease?.finishWork();
       }
     });
     app.post('/v1/broker/execute-stream', async(request, response) => {
