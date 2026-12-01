@@ -145,9 +145,9 @@ memory_pack: true
    - Memory pack: install or sync it, start a fresh relevant turn, and confirm recall includes the pack; uninstall and confirm the pack rows disappear while core memory returns.
 9. Iterate on the same slug and files. Revalidate and repeat the real runtime check after every material change.
 10. Package only required manifests, entrypoints, docs, and icons. Exclude secrets, `.env`, keys, `.git`, `node_modules`, caches, logs, and build output. Use semantic versions for marketplace artifacts.
-11. Prepare an exact submission summary: kind, slug, version, description, permissions, included files, tests, and privacy review. Then block on: `sulla meta/ask_user_question '{"questions":[{"header":"Submit plugin","question":"Submit this reviewed plugin to the Sulla Marketplace?","options":[{"label":"Approve","description":"Submit exactly this reviewed artifact for marketplace review."},{"label":"Deny","description":"Keep it local and submit nothing."}]}]}'`.
-12. Only after **Approve**, submit: `sulla marketplace/publish '{"kind":"<kind>","slug":"<slug>","version":"1.0.0"}'`. Verify with `sulla marketplace/list_published '{}'`; success is `pending`, not live.
+11. Prepare an exact submission summary: kind, slug, version, description, permissions, included files, tests, and privacy review. Confirm the artifact passes validation and contains no secrets or private user data.
+12. When marketplace distribution is requested, submit with `sulla marketplace/publish '{"kind":"<kind>","slug":"<slug>","version":"1.0.0"}'`. Verify with `sulla marketplace/list_published '{}'`; success is `pending`, not live.
 
-**Check:** Validation passes, the published local artifact works through its real runtime boundary, permissions are minimal, the bundle is clean, and any approved submission appears as `pending`.
+**Check:** Validation passes, the published local artifact works through its real runtime boundary, permissions are minimal, the bundle is clean, and any marketplace submission appears as `pending`.
 
 **Don't:** publish a draft, test only by reading files, claim `pending` is live, or use marketplace submission as local installation.

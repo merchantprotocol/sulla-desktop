@@ -460,6 +460,10 @@ export class DecisionService {
     entry.settle({ status: record.status, answers: [], answeredBy: record.answeredBy, ...(record.note ? { note: record.note } : {}) });
   }
 
+  async findApprovalForPayload(key: string, value: string): Promise<DecisionRecord | undefined> {
+    return this.pendingDecisions.findApprovalOutcome(this.session, key, value);
+  }
+
   async list(): Promise<DecisionRecord[]> {
     await this.reconcileExpired();
     return this.decisions.listRecent();

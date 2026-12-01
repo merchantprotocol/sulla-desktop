@@ -5,7 +5,9 @@
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { getCloudPreferences, onCloudPreferencesChanged } from '@pkg/main/cloud/cloudSettings';
-import { startCaffeinate, stopCaffeinate } from '@pkg/main/SleepPreventionService';
+
+import { ExecFilePowerCommandRunner, PmsetBatteryPresenceDetector, type BatteryPresenceSource } from './BatteryPresenceDetector';
+import { CaffeinateSystemSleepAssertion, ElectronKeepAwakePowerSource } from './SystemSleepAdapters';
 
 export type PowerSourceEvent = 'on-ac' | 'on-battery';
 
@@ -44,8 +46,9 @@ export interface KeepAwakeLogger {
  * asleep, ~45 s awake, and every phone or web send waits out the sleep. When the
  * human turns this on, Sulla holds a system-sleep assertion while remote access
  * is on, the Mac is on AC power and the relay is connected, and drops it on
- * battery, on disconnect, or when either setting goes off. Default off: no change for anyone
- * who hasn't asked for it.
+ * battery, on disconnect, or when either setting goes off. Until the human saves a
+ * choice it defaults on for a Mac with no battery and off for a laptop (see
+ * SullaKeepAwakeSettingStore).
  */
 export class RemoteAccessKeepAwake {
   static readonly HOLD_LABEL = 'remote-access-keep-awake';
@@ -160,36 +163,43 @@ export class RemoteAccessKeepAwakeIpc {
   }
 }
 
-/** Starts with "cloudRemoteAccess" so isProtectedSetting() keeps agent settings tools off it. */
+export interface KeepAwakeSettingsModel {
+  get(property: string, defaultValue?: unknown): Promise<unknown>;
+  set(property: string, value: unknown, cast?: string): Promise<void>;
+}
+
+/**
+ * Starts with "cloudRemoteAccess" so isProtectedSetting() keeps agent settings tools off it.
+ * Unsaved, it defaults ON for a Mac with no battery (an unattended desktop) and OFF
+ * for a laptop or when detection fails. A value the human saved always wins.
+ */
 export class SullaKeepAwakeSettingStore implements KeepAwakeSettingStore {
   static readonly KEY = 'cloudRemoteAccessKeepAwake';
 
-  async read(): Promise<boolean> {
-    const value = await SullaSettingsModel.get(SullaKeepAwakeSettingStore.KEY, false);
+  constructor(
+    private readonly model: KeepAwakeSettingsModel = SullaSettingsModel,
+    private readonly battery: BatteryPresenceSource = new PmsetBatteryPresenceDetector(new ExecFilePowerCommandRunner()),
+  ) {}
 
-    return value === true || value === 'true';
+  async read(): Promise<boolean> {
+    const value = await this.model.get(SullaKeepAwakeSettingStore.KEY, null);
+
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
+
+    return this.defaultForThisMac();
   }
 
   async write(enabled: boolean): Promise<void> {
-    await SullaSettingsModel.set(SullaKeepAwakeSettingStore.KEY, enabled, 'boolean');
-  }
-}
-
-class ElectronKeepAwakePowerSource implements KeepAwakePowerSource {
-  isOnBatteryPower(): boolean {
-    return this.monitor().isOnBatteryPower();
+    await this.model.set(SullaKeepAwakeSettingStore.KEY, enabled, 'boolean');
   }
 
-  on(event: PowerSourceEvent, listener: () => void): void {
-    this.monitor().on(event as any, listener);
-  }
-
-  removeListener(event: PowerSourceEvent, listener: () => void): void {
-    this.monitor().removeListener(event as any, listener);
-  }
-
-  private monitor(): Electron.PowerMonitor {
-    return (require('electron') as typeof import('electron')).powerMonitor;
+  private async defaultForThisMac(): Promise<boolean> {
+    try {
+      return (await this.battery.detect()) === 'absent';
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -201,11 +211,6 @@ class CloudRemoteAccessPreference implements RemoteAccessPreference {
   onChange(listener: (enabled: boolean) => void): () => void {
     return onCloudPreferencesChanged((prefs, changed) => { if (changed.includes('remoteAccess')) listener(prefs.remoteAccess) });
   }
-}
-
-class CaffeinateSystemSleepAssertion implements SystemSleepAssertion {
-  acquire(label: string): void { startCaffeinate(label) }
-  release(label: string): void { stopCaffeinate(label) }
 }
 
 /** The main process's one instance; it does nothing until start(). */

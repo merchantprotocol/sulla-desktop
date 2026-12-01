@@ -7,7 +7,7 @@ aliases: [vault, Sulla vault]
 ---
 
 ## Overview
-Vault tools expose credential metadata, integration account state, controlled autofill, and ingress-only creation of new passwords and credentials. Secret values are not returned by listing or creation tools; credential deletion requires confirm:true and the owner's approval.
+Vault tools expose credential metadata, integration account state, controlled autofill, and ingress-only creation of new passwords and credentials. Secret values are not returned by listing or creation tools; delete a credential only when its owner explicitly requested the exact deletion, and pass confirm:true as required by the tool.
 
 ## Facts
 - Use the paired `sulla-tool-vault` skill for the exact operations and parameters.

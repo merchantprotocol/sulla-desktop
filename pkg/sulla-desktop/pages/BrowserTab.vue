@@ -169,6 +169,7 @@
               :site-url="pageUrl"
               :tab-id="props.tabId"
               :active="props.isVisible"
+              @status="status => vaultPopupGate.report(status)"
             />
           </div>
         </div>
@@ -424,6 +425,7 @@ import { isBrowserTabTransferPending, useBrowserTabs, type BrowserTabMode, type 
 import { useFocusGuard } from '@pkg/composables/useFocusGuard';
 import { useTheme } from '@pkg/composables/useTheme';
 import { useVaultUnlock } from '@pkg/composables/useVaultUnlock';
+import { VaultPopupPageGate } from '@pkg/pages/VaultPopupPageGate';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 // Tab bodies load on first use instead of with the agent window: each screen
@@ -857,6 +859,18 @@ const canGoBack = ref(false);
 const canGoForward = ref(false);
 const viewCreated = ref(false);
 const vaultPopupOpen = ref(false);
+// While the popup shows its own waiting/error state, the native page view would cover it: step the page aside.
+const vaultPopupGate = new VaultPopupPageGate((hidePage) => {
+  if (!shouldShowView.value) return;
+  if (hidePage) {
+    void ipcRenderer.invoke('browser-tab-view:focus', null, props.tabId, Date.now()).catch(() => undefined);
+    return;
+  }
+  void ipcRenderer.invoke('browser-tab-view:focus', props.tabId, undefined, Date.now()).catch(() => undefined);
+  lastSentBounds = '';
+  nextTick(() => sendBounds());
+});
+watch(vaultPopupOpen, open => vaultPopupGate.setOpen(open), { flush: 'sync' });
 
 function toggleVaultPopup(): void {
   promote();

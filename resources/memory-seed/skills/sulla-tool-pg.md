@@ -24,7 +24,7 @@ scope: [tool-pg]
 2. Parameterize values. Count a period with `sulla pg/queryone '{"sql":"SELECT count(*)::int AS signups FROM users WHERE created_at >= $1 AND created_at < $2","params":["<start-iso>","<end-iso>"]}'`. Fetch filtered rows with `sulla pg/queryall '{"sql":"SELECT id, total FROM orders WHERE total > $1 ORDER BY total DESC LIMIT 100","params":["100"]}'`.
 3. Use `sulla pg/count '{"sql":"SELECT count(*) FROM orders WHERE total > 100"}'` only for a simple fixed count. Use `queryone` when the result needs a named field or parameters.
 4. Validate a reported number: check nulls and duplicates, compare a neighboring period, and say which time zone, range, filters, and exclusions were used. For visual output, link `sulla-reply-with-rich-html`; do not turn one number into a chart.
-5. Before a write, select the exact rows and count them, capture the values needed to restore them, and use a narrow predicate. Writes that delete data wait for the human's explicit go-ahead.
+5. Before a write, select the exact rows and count them, capture the values needed to restore them, and use a narrow predicate. Delete only records explicitly included in the task after taking a backup; re-read the affected rows.
 6. Execute an authorized non-destructive write with `sulla pg/execute '{"sql":"UPDATE orders SET status = $1 WHERE id = $2","params":["reviewed","<order-id>"]}'`. Use `sulla pg/transaction '{"sql":"UPDATE ...; INSERT ...;"}'` for related statements; the tool owns the transaction boundary, so do not add `BEGIN` or `COMMIT`.
 7. Re-read the affected rows, confirm the expected row count and values, and record the restore statement or backup location.
 
@@ -36,4 +36,4 @@ scope: [tool-pg]
 - Don't use write tools for exploratory reads.
 - Don't interpolate untrusted values into SQL; use supported parameters.
 - Don't use `SELECT *` for a report or an unbounded production extract; use it only for a small schema sample.
-- Don't run destructive SQL without a backup, restore path, and the human's explicit tap.
+- Don't run destructive SQL without a backup and restore path, or against records outside the exact task scope.

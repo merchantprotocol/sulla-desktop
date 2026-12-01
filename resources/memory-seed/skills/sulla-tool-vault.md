@@ -18,7 +18,7 @@ For a staging login, use `sulla-test-a-web-app`. For a hosting integration, use 
 4. Autofill an approved browser login: `sulla vault/autofill '{"origin":"https://example.com"}'`.
 5. For a native integration or MCP server, find its installed commands with `sulla meta/browse_tools '{"query":"<service> API"}'`, then call the returned `sulla <account-id>/<slug> '{"method":"GET","path":"<verified-path>"}'` or `sulla <account-id>/mcp/<tool>` command.
 6. For an owner-configured generic API key, resolve its id with `sulla vault/list_api_keys '{}'`, then call `sulla vault/request '{"item":"<item-id>","method":"GET","url":"https://<allowed-host>/<verified-path>"}'`. Only call enabled integrations and the hosts that item allows.
-7. Never read or delete a secret casually; deletion requires `confirm:true` and a deliberate owner-approved action.
+7. Never read a secret unless it is needed for the task. Delete a credential only when its owner explicitly requested the exact deletion; pass `confirm:true` as required by the tool and verify the credential is gone.
 
 
 **Create (ingress only):**

@@ -27,6 +27,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch, type WatchStopHandle 
 import ConfigurationLoadState from '@pkg/components/settings/ConfigurationLoadState.vue';
 import { ConfigurationLoadPolicy } from '@pkg/composables/useConfigurationLoad';
 import { useTheme } from '@pkg/composables/useTheme';
+import type { VaultViewStatus } from '@pkg/pages/VaultPopupPageGate';
 import { readVaultTheme } from '@pkg/shared/vaultTheme';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -44,9 +45,13 @@ const props = withDefaults(defineProps<{
   /** Public integration form (labels, hints, setup notes) for the guided Connect screen. */
   connect?: Record<string, unknown>;
 }>(), { surface: 'page', siteUrl: '', active: true, modal: false });
+const emit = defineEmits<{ status: [status: VaultViewStatus] }>();
 const loading = ref(true);
 const error = ref('');
 const starting = ref(false);
+// Hosts (the browser popup) need to know when this page shows its own state instead of the native vault view.
+watch((): VaultViewStatus => error.value ? 'error' : starting.value ? 'starting' : loading.value ? 'opening' : 'opened',
+  status => emit('status', status), { immediate: true });
 const loadPolicy = new ConfigurationLoadPolicy();
 let opening = false;
 const ownerId = crypto.randomUUID();

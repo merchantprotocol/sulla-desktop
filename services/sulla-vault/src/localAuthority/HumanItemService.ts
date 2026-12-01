@@ -13,6 +13,7 @@ import {
   type VaultItemPlaintext,
 } from '@sulla/vault-crypto';
 
+import { AgentWebsiteLoginPolicySync } from './AgentWebsiteLoginPolicySync.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
@@ -23,7 +24,10 @@ import { LocalVaultError } from './LocalVaultError.js';
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class HumanItemService {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly agentWebsiteLoginPolicy: AgentWebsiteLoginPolicySync = new AgentWebsiteLoginPolicySync(),
+  ) {}
 
   async listHumanItems(sessionId: string | undefined, csrf: string | undefined): Promise<Array<Record<string, unknown>>> {
     return this.host.runSecurityOperation(async() => {
@@ -106,7 +110,7 @@ export class HumanItemService {
       throw new LocalVaultError('invalid_operation', 400, 'Agent access policy is invalid');
     }
     const id = input.id ?? randomUUID();
-    const item: VaultItemPlaintext = { ...input.item };
+    let item: VaultItemPlaintext = { ...input.item };
     if (item.customFields !== undefined) {
       // Unknown types (from a newer client) may only round-trip when the stored item already had them.
       const raw: unknown = item.customFields;
@@ -123,6 +127,10 @@ export class HumanItemService {
       if (!checked.ok) throw new LocalVaultError('invalid_operation', 400, checked.error);
       item.proxy = checked.proxy;
     }
+    if (input.id) {
+      item = await this.governAgentWebsiteLogin(keys, input.id, item);
+      this.host.requireGeneration(generation);
+    }
     const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });
     const result = await this.host.runTransaction(async client => {
       if (!input.id) {
@@ -135,7 +143,7 @@ export class HumanItemService {
       }
     const revision = Number(input.revision);
     if (!Number.isSafeInteger(revision) || revision < 1) throw new LocalVaultError('invalid_operation', 400, 'Item revision is required');
-    const updated = await this.host.itemRepository.updateHumanItemIfRevision<{ revision: number }>([input.item.type, encrypted.ciphertext, encrypted.encryptedItemKey, input.item.agentPolicy,
+    const updated = await this.host.itemRepository.updateHumanItemIfRevision<{ revision: number }>([input.item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy,
         input.item.integration ? `${ input.item.integration.integrationId }/${ input.item.integration.accountId }` : null,
         id, keys.userId, revision], client);
     if (!updated.rowCount) throw new LocalVaultError('invalid_operation', 409, 'Vault item changed; reload and retry');
@@ -146,6 +154,25 @@ export class HumanItemService {
     });
     return result;
     });
+  }
+
+  /**
+   * An agent-created website login is governed by the policy the human saves here: the console's
+   * agentPolicy is mapped onto the website properties the Desktop fill gate reads. Human-created
+   * items are returned unchanged.
+   */
+  private async governAgentWebsiteLogin(keys: { userId: string; userKey: Uint8Array }, itemId: string, item: VaultItemPlaintext): Promise<VaultItemPlaintext> {
+    if (!this.agentWebsiteLoginPolicy.governs(item)) return item;
+    const createdByAgent = await this.host.auditLogRepository.wasCreatedByAnyAgent([itemId]);
+    if (!createdByAgent.rowCount) return item;
+    const result = await this.host.itemRepository.findOwnedActiveForReveal<ItemRow>([itemId, keys.userId]);
+    const row = result.rows[0];
+    if (!row) return item;
+    const stored = JSON.parse(await this.host.openItemText(
+      { version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey,
+      { itemId: row.id, ownerId: keys.userId },
+    )) as VaultItemPlaintext;
+    return this.agentWebsiteLoginPolicy.apply(stored, item);
   }
 
   /** Decrypts only the custom fields of a stored item; used to let unknown field types round-trip. */
