@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  AuthExpired, AuthRevoked, CliExhausted, EmptyResponse, Interrupted, ProviderFailure, QuotaExceeded, RateLimited,
+  AuthExpired, AuthRevoked, CliExhausted, EmptyResponse, Interrupted, ModelUnavailable, ProviderFailure, QuotaExceeded, RateLimited,
   RoutingUnavailable, TimedOut, Transient, Unknown, legacyProviderFailure, findVaultFailure,
 } from './failures';
 
@@ -12,6 +12,7 @@ export type LLMFailureKind =
   | 'auth'
   | 'quota'
   | 'rate_limit'
+  | 'model_unavailable'
   | 'timeout'
   | 'unavailable'
   | 'empty'
@@ -24,7 +25,16 @@ export interface LLMFailureRecovery {
   retryPrimary:    boolean;
   fallbackAllowed: boolean;
   userMessage:     string;
+  /** The provider's own wait (retry-after or usage-limit reset), when it named one. */
+  retryAfterSeconds?: number;
 }
+
+/**
+ * A rate limit whose provider-named wait is longer than this is not retried on
+ * the same model within the turn: BaseNode's same-model retries come seconds
+ * apart, so they could only hit the same 429 again.
+ */
+export const RATE_LIMIT_IMMEDIATE_RETRY_MAX_SECONDS = 30;
 
 /** A local Sulla runtime/setup failure. It is never evidence that a model provider is unhealthy. */
 export class InfrastructureFailure extends Error {
@@ -97,6 +107,12 @@ export function classifyLLMFailure(error: unknown): LLMFailureRecovery {
   const message = redactLLMFailureMessage(error);
   const lower = `${ name || '' } ${ message }`.toLowerCase();
 
+  // Checked first: a bridge-denial or infrastructure wrapper around this refusal
+  // would otherwise read as a Sulla outage and be retried.
+  const modelUnavailable = ModelUnavailable.from(typeof (error as any)?.providerId === 'string' ? (error as any).providerId : 'codex', error);
+  if (modelUnavailable) {
+    return { kind: 'model_unavailable', retryPrimary: false, fallbackAllowed: false, userMessage: modelUnavailable.userMessage };
+  }
   // Failures in Sulla's runtime/container plumbing are not provider failures and must never affect routing health.
   const infrastructure = error instanceof InfrastructureFailure || (error as any)?.code === 'SULLA_INFRA' ||
     lower.includes('sulla-runtime exec') ||
@@ -165,15 +181,18 @@ export function classifyLLMFailure(error: unknown): LLMFailureRecovery {
       retryPrimary:    false,
       fallbackAllowed: true,
       userMessage:     typed.userMessage,
+      ...(typed.retryAfterSeconds !== undefined ? { retryAfterSeconds: typed.retryAfterSeconds } : {}),
     };
   }
 
   if (typed instanceof RateLimited) {
+    const wait = typed.retryAfterSeconds;
     return {
       kind:            'rate_limit',
-      retryPrimary:    true,
+      retryPrimary:    wait === undefined || wait <= RATE_LIMIT_IMMEDIATE_RETRY_MAX_SECONDS,
       fallbackAllowed: true,
       userMessage:     typed.userMessage,
+      ...(wait !== undefined ? { retryAfterSeconds: wait } : {}),
     };
   }
 

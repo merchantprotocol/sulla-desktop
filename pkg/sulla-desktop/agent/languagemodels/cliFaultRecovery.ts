@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  AuthExpired, AuthRevoked, CliExhausted, ProviderFailure, QuotaExceeded, RateLimited,
+  AuthExpired, AuthRevoked, CliExhausted, ModelUnavailable, ProviderFailure, QuotaExceeded, RateLimited,
   legacyProviderFailure,
 } from './failures';
 import { InfrastructureFailure, ProviderBridgeDeniedFailure, isProviderBridgeDenial } from './providerRecovery';
@@ -122,7 +122,7 @@ export function isCliFault(error: unknown): error is CliFaultError {
 export function isPermanentCliFailure(error: unknown, providerId = 'cli'): boolean {
   const failure = error instanceof ProviderFailure ? error : legacyProviderFailure(providerId, error);
   return failure instanceof AuthExpired || failure instanceof AuthRevoked ||
-    failure instanceof QuotaExceeded || failure instanceof RateLimited;
+    failure instanceof QuotaExceeded || failure instanceof RateLimited || failure instanceof ModelUnavailable;
 }
 
 export async function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -225,6 +225,10 @@ export async function runWithCliFaultRecovery<T>(
         throw vault === 'locked' ? new VaultLockedError(error) : new VaultUnavailableError(error);
       }
       if (isContainerLifecycleLost(error)) throw new ContainerLifecycleLostError(error);
+      // The account cannot use this model: every re-run fails the same way, and
+      // a bridge-denial wrapper around it must not hide the provider's answer.
+      const modelUnavailable = ModelUnavailable.from(providerName, error);
+      if (modelUnavailable) throw modelUnavailable;
       // A denied bridge lease fails identically on every re-run: fail fast, once.
       if (isProviderBridgeDenial(error)) throw error instanceof InfrastructureFailure ? error : new ProviderBridgeDeniedFailure(error);
       if (!isCliFault(error)) throw error;
