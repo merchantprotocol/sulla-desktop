@@ -54,9 +54,13 @@ export function loadConfig(): VaultConfig {
   if (!databaseUrl) {
     throw new Error('SULLA_VAULT_DATABASE_URL is required');
   }
+  const port = Number(process.env.SULLA_VAULT_PORT ?? 8787);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('SULLA_VAULT_PORT must be an integer between 1 and 65535');
+  }
   return {
     mode,
-    port:                       Number(process.env.SULLA_VAULT_PORT ?? 8787),
+    port,
     databaseUrl,
     adminDatabaseUrl:           process.env.SULLA_VAULT_ADMIN_DATABASE_URL,
     desktopLoginHash:           process.env.SULLA_VAULT_DESKTOP_LOGIN_HASH,
