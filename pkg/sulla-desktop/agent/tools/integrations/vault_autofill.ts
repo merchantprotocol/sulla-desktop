@@ -24,6 +24,11 @@ interface WebsiteLoginTarget {
   displayNameCandidate: string;
 }
 
+/** BaseTool spreads extra response fields into the ToolResult, so a refusal's readable text rides as `error`. */
+interface VaultAutofillToolResponse extends ToolResponse {
+  error?: string;
+}
+
 interface WebsiteLoginTargetLookup {
   target: WebsiteLoginTarget | null;
   reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied';
@@ -68,7 +73,7 @@ export class VaultAutofillWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
+      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
       const { target, reason } = await this.findTarget(service, input, agentId);
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
@@ -159,7 +164,7 @@ export class VaultAutofillWorker extends BaseTool {
     accountName: string,
     origin: string,
     reason?: string,
-  ): ToolResponse {
+  ): VaultAutofillToolResponse {
     const result = { filled, accountName, origin };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
     return {
