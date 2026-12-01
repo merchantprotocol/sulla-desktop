@@ -179,7 +179,10 @@ export class ConversationsPageController {
   readonly profileDialog = computed(() => {
     const server = this.servers.server;
     if (this.ui.dialog !== 'profile' || !server || !this.canEditProfile.value) return null;
-    return { server, support: this.serverProfiles.state.support, busy: this.serverProfiles.state.saving, error: this.serverProfiles.state.error };
+    return {
+      server, support: this.serverProfiles.state.support, canChangeDiscovery: this.serverProfiles.canChangeDiscovery(this.currentUserId.value),
+      busy: this.serverProfiles.state.saving, error: this.serverProfiles.state.error,
+    };
   });
 
   async mount(): Promise<void> {
