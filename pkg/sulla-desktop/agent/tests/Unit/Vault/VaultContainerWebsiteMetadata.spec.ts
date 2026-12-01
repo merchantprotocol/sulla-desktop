@@ -158,7 +158,7 @@ class TestVaultListWorker extends VaultListWorker {
   constructor(service: IntegrationService) { super(() => service); }
 
   list(agentId = 'qa-agent') {
-    this.setState({ metadata: { routedAgentId: agentId } } as any);
+    this.setState({ metadata: { agentId } } as any);
     return (this as any)._validatedCall({});
   }
 }
@@ -176,7 +176,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
   }
 
   fill(agentId = 'qa-agent', input: unknown = { assetId: 'synthetic-tab-1' }) {
-    this.setState({ metadata: { routedAgentId: agentId } } as any);
+    this.setState({ metadata: { agentId } } as any);
     return (this as any)._validatedCall(input);
   }
 }
