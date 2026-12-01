@@ -13,6 +13,7 @@ import type { BrokerStreamSink, PreparedBrokerRequest } from './LocalAuthorityTy
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
+import { CredentialByteStreamGuard, type CredentialResponseChunkGuard } from './CredentialByteStreamGuard.js';
 import { CredentialStreamResponseGuard, type CredentialStreamFormat } from './CredentialStreamResponseGuard.js';
 
 /** Streams prepared responses with size limits and credential echo protection across chunk boundaries. */
@@ -27,10 +28,7 @@ export class BrokerStreamSender {
   ): Promise<void> {
     if (prepared.secrets.length) {
       try { BrokerCredentialFields.responseCredentialVariants(prepared.secrets); }
-      catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound'); }
-      if (input.responseType === 'binary-stream') {
-        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely');
-      }
+      catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound', 'response_uninspectable'); }
     }
     const method = input.method.toUpperCase();
     const blockedRequestHeaders = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'cookie', 'x-sulla-git-request-id']);
@@ -97,7 +95,7 @@ export class BrokerStreamSender {
             })) {
               if (hasCredentials && (BrokerCredentialFields.redact(location, prepared.secrets) !== location || BrokerCredentialFields.hasUnsupportedTextEncoding(location))) {
                 response.resume();
-                request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely'));
+                request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely', 'response_uninspectable'));
                 return;
               }
               response.resume();
@@ -116,30 +114,35 @@ export class BrokerStreamSender {
           const contentEncoding = String(response.headers['content-encoding'] ?? 'identity').toLowerCase();
           if (hasCredentials && contentEncoding && contentEncoding !== 'identity') {
             response.resume();
-            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Compressed upstream stream cannot be inspected safely'));
+            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Compressed upstream stream cannot be inspected safely', 'upstream_compressed'));
             return;
           }
           const rawContentType = String(response.headers['content-type'] ?? '');
           const contentType = rawContentType.toLowerCase();
           const bodyless = BrokerHttpBody.streamResponseIsBodyless(method, response.statusCode ?? 0, response.headers['content-length']);
           let credentialFormat: CredentialStreamFormat | undefined;
-          if (hasCredentials && !bodyless) {
+          let byteGuard: CredentialByteStreamGuard | undefined;
+          if (hasCredentials && !bodyless && binary) {
+            // Opaque git packs are inspected as raw bytes; nothing is decoded or rewritten.
+            byteGuard = new CredentialByteStreamGuard(prepared.secrets, streamLimit);
+          } else if (hasCredentials && !bodyless) {
+            const mediaType = this.diagnosticMediaType(contentType, prepared.secrets);
             const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"']+)/i.exec(rawContentType)?.[1]?.trim().toLowerCase();
-            if (binary || charset && !['utf-8', 'utf8'].includes(charset)) {
+            if (charset && !['utf-8', 'utf8'].includes(charset)) {
               response.resume();
-              request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation cannot be inspected safely'));
+              request.destroy(new LocalVaultError('invalid_upstream_response', 502, `Credential-bearing response representation cannot be inspected safely (media type: ${ mediaType }, non-UTF-8 charset)`, 'upstream_charset_unsupported'));
               return;
             }
-            credentialFormat = this.credentialStreamFormat(contentType);
+            credentialFormat = this.credentialStreamFormat(contentType, prepared, headers);
             if (!credentialFormat) {
               response.resume();
-              request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation is unsupported'));
+              request.destroy(new LocalVaultError('invalid_upstream_response', 502, `Credential-bearing response representation is unsupported (media type: ${ mediaType })`, 'upstream_media_type_unsupported'));
               return;
             }
           }
           if (!binary && !bodyless && contentType && !contentType.startsWith('text/') && !contentType.includes('json') && !contentType.includes('event-stream') && !contentType.includes('ndjson')) {
             response.resume();
-            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Streaming adapter requires a textual upstream response'));
+            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Streaming adapter requires a textual upstream response', 'upstream_media_type_unsupported'));
             return;
           }
           const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
@@ -153,13 +156,13 @@ export class BrokerStreamSender {
           }
           started = true;
           timeline?.setStatus(response.statusCode ?? 502);
-          const credentialGuard = credentialFormat
+          const credentialGuard: CredentialResponseChunkGuard | undefined = byteGuard ?? (credentialFormat
             ? new CredentialStreamResponseGuard(
               prepared.secrets, credentialFormat,
               credentialFormat === 'json' ? MAX_CREDENTIAL_RESPONSE_FRAME_BYTES : streamLimit,
               MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
             )
-            : undefined;
+            : undefined);
           const bufferJsonUntilInspected = credentialFormat === 'json';
           if (!bufferJsonUntilInspected) {
             outputStarted = true;
@@ -223,12 +226,39 @@ export class BrokerStreamSender {
     });
   }
 
-  private credentialStreamFormat(contentType: string): CredentialStreamFormat | undefined {
+  /**
+   * Picks the inspection format for a credential-bearing textual response. Clearly binary media
+   * types stay unsupported. An untyped body (chatgpt.com answers Codex /responses streams and error
+   * replies without a content-type) is classified only from request-side signals the upstream cannot
+   * forge: an SSE request is framed as an event stream, so its JSON data frames are decoded and
+   * scrubbed instead of tripping the raw-text escape check; anything else is scanned as raw text.
+   */
+  private credentialStreamFormat(
+    contentType: string,
+    prepared: PreparedBrokerRequest,
+    requestHeaders: Record<string, string>,
+  ): CredentialStreamFormat | undefined {
     const mediaType = contentType.split(';', 1)[0].trim();
     if (/^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/.test(mediaType)) return 'json';
     if (mediaType === 'text/event-stream') return 'event-stream';
     if (mediaType === 'application/x-ndjson' || mediaType === 'application/ndjson') return 'ndjson';
-    if (mediaType === 'text/plain') return 'text';
+    if (!mediaType) return this.requestExpectsEventStream(prepared, requestHeaders) ? 'event-stream' : 'text';
+    if (mediaType.startsWith('text/')) return 'text';
     return undefined;
+  }
+
+  private requestExpectsEventStream(prepared: PreparedBrokerRequest, requestHeaders: Record<string, string>): boolean {
+    const accept = Object.entries(requestHeaders).find(([name]) => name.toLowerCase() === 'accept')?.[1];
+    if (typeof accept === 'string' && /(?:^|,)\s*text\/event-stream\b/i.test(accept)) return true;
+    return /\/responses\/?$/.test(prepared.target.pathname);
+  }
+
+  /** The bare media type for error messages; never echoes parameters or anything credential-shaped. */
+  private diagnosticMediaType(contentType: string, secrets: readonly string[]): string {
+    const mediaType = contentType.split(';', 1)[0].trim();
+    if (!mediaType) return '(none)';
+    const wellFormed = mediaType.length <= 100 && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaType);
+    if (!wellFormed || BrokerCredentialFields.redact(mediaType, [...secrets]) !== mediaType) return '(unrecognized)';
+    return mediaType;
   }
 }
