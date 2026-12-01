@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Vault broker streaming specs
+on:
+  pull_request:
+    paths:
+      - 'services/sulla-vault/**'
+      - '.github/workflows/sulla-vault-broker-stream-tests.yml'
+jobs:
+  broker-stream-specs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Vault dependencies
+        run: cd services/sulla-vault && npm install --ignore-scripts
+      - name: Run broker streaming and observability specs
+        run: npx --yes vitest@3.2.7 run services/sulla-vault/test/brokerStreamingAdmission.test.ts services/sulla-vault/test/vaultObservability.test.ts
