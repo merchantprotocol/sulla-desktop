@@ -34,10 +34,15 @@ export const PLUGIN_BRIDGE_METHODS = [
   'navigate.toFile',
   'storage.get',
   'storage.set',
+  'bridge.subscribe',
+  'bridge.unsubscribe',
 ] as const;
 export type PluginBridgeMethod = typeof PLUGIN_BRIDGE_METHODS[number];
 
-/** Permission each method needs; `null` means no grant is needed. */
+/**
+ * Permission each method needs; `null` means no grant is needed. `bridge.subscribe` is checked
+ * against the requested topic's permission instead (PLUGIN_TOPIC_PERMISSIONS), per Amendment 1.
+ */
 export const PLUGIN_METHOD_PERMISSIONS: Readonly<Record<PluginBridgeMethod, PluginPermission | null>> = {
   'host.info':           null,
   'theme.tokens':        null,
@@ -52,6 +57,8 @@ export const PLUGIN_METHOD_PERMISSIONS: Readonly<Record<PluginBridgeMethod, Plug
   'navigate.toFile':     'chat.navigate',
   'storage.get':         'storage',
   'storage.set':         'storage',
+  'bridge.subscribe':    null,
+  'bridge.unsubscribe':  null,
 };
 
 export const PLUGIN_BRIDGE_TOPICS = ['chat.agents', 'chat.results', 'chat.decisions', 'chat.files', 'chat.artifacts', 'theme', 'host.thread'] as const;
@@ -94,10 +101,13 @@ export type PluginBridgeResponse =
   | { id: string; ok: true; result: unknown }
   | { id: string; ok: false; error: PluginBridgeError };
 
-export interface PluginBridgeEvent {
-  topic: PluginBridgeTopic;
-  data:  unknown;
-}
+/** Pushed when a revoke drops a view's subscription; data is {topic}. */
+export const PLUGIN_BRIDGE_REVOKED_TOPIC = 'bridge.revoked';
+
+/** Sent only for topics the view subscribed to (bridge.subscribe) and is still granted. */
+export type PluginBridgeEvent =
+  | { topic: PluginBridgeTopic; data: unknown }
+  | { topic: typeof PLUGIN_BRIDGE_REVOKED_TOPIC; data: { topic: PluginBridgeTopic } };
 
 export type PluginAgentStatus = 'running' | 'parked' | 'done' | 'failed' | 'blocked' | 'stopped';
 
@@ -173,4 +183,6 @@ export interface PluginBridgeParams {
   'navigate.toFile':     { fileId: string };
   'storage.get':         { key: string };
   'storage.set':         { key: string; value: unknown };
+  'bridge.subscribe':    { topic: PluginBridgeTopic };
+  'bridge.unsubscribe':  { topic: PluginBridgeTopic };
 }

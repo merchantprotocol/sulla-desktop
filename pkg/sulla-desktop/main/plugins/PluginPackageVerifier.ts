@@ -43,10 +43,13 @@ export class PluginPackageVerifier {
       .map(key => ({ keyId: key.keyId, publicKey: this.normalizer.toPem(key.publicKey) }))
       .filter((key): key is { keyId: string; publicKey: string } => !!key.publicKey);
     if (!keys.length) this.refuse('untrusted_signature', 'no trusted plugin publisher keys are pinned');
-    if (!keys.some(key => key.keyId === signature.keyId)) this.refuse('untrusted_signature', `signing key "${ signature.keyId }" is not pinned`);
+    const candidates = keys.filter(key => key.keyId === signature.keyId);
+    if (!candidates.length) this.refuse('untrusted_signature', `signing key "${ signature.keyId }" is not pinned`);
 
-    const verifier = new Ed25519SignatureVerifier({ keys });
-    if (!verifier.verify({ integrity: actual, signature })) this.refuse('untrusted_signature', 'the publisher signature is invalid');
+    // Staging and production share a keyId with different keys, and Ed25519SignatureVerifier
+    // only tries the first key with a matching id, so try each candidate on its own.
+    const verified = candidates.some(key => new Ed25519SignatureVerifier({ keys: [key] }).verify({ integrity: actual, signature }));
+    if (!verified) this.refuse('untrusted_signature', 'the publisher signature is invalid');
     return { keyId: signature.keyId, integrity: actual };
   }
 
