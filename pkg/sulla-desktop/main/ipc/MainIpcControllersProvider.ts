@@ -15,6 +15,7 @@ import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
 import { cloudRequest } from '../cloud/cloudFetch';
 import { ConversationDiscoveryIpcController } from '../ConversationDiscoveryIpc';
+import { ConversationServerPresenceIpcController } from '../ConversationServerPresenceIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
 import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../integrationGrantIpc';
@@ -73,6 +74,7 @@ export class MainIpcControllersProvider {
   readonly modelDefaults:        ModelDefaultsIpcController;
   readonly orgConversations:     OrgConversationsIpcController;
   readonly conversationDiscovery: ConversationDiscoveryIpcController;
+  readonly conversationPresence: ConversationServerPresenceIpcController;
   readonly bookmarks:            BookmarksIpcController;
   readonly chatMessages:         ChatMessagesIpcController;
   readonly conversationMessages: ConversationMessagesIpcController;
@@ -142,6 +144,7 @@ export class MainIpcControllersProvider {
       return getBackendGraphWebSocketService();
     });
     this.conversationDiscovery = new ConversationDiscoveryIpcController(raw);
+    this.conversationPresence = new ConversationServerPresenceIpcController(raw);
     this.bookmarks = new BookmarksIpcController(proxy, {
       bookmarks:             bookmarkService as any,
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),
