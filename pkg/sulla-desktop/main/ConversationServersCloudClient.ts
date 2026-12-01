@@ -237,29 +237,16 @@ export class ConversationServersCloudClient {
     return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
   }
 
-  /**
-   * An agent's text reply to a person in a channel thread: kind='text' authored by the agent's registration
-   * (`agentId`), always in an existing thread. One attempt; the caller retries with the same clientMessageId.
-   */
+  /** An agent's kind='text' reply in a person's channel thread (`/:rootId/thread`; the top-level route drops threadRootId). One attempt. */
   async postAgentText(request: { serverId: string; channelId: string; threadRootId: string; body: string; senderAgentId: string; clientMessageId: string }): Promise<ConversationA2aPostResult> {
     const path = `/conversation-servers/${encodeURIComponent(request.serverId)}/channels/${encodeURIComponent(request.channelId)}/messages/${encodeURIComponent(request.threadRootId)}/thread`;
     try {
-      const response = await this.requestRaw('POST', path, {
-        kind: 'text',
-        body: request.body,
-        agentId: request.senderAgentId,
-        clientMessageId: request.clientMessageId,
-      });
-      if (!response.ok) {
-        const failure = await this.mapHttpError(response);
-        if (failure.code === 'cloud_unreachable') return this.unknownPostResult(request.clientMessageId, this.unknownReasonFor(failure), failure.httpStatus);
-        return this.postFailure(failure);
-      }
-      const payload = await this.readObject(response);
-      if (!this.isConversationMessage(payload.message)) {
-        return this.unknownPostResult(request.clientMessageId, `Cloud returned an invalid success response (HTTP ${ response.status })`, response.status);
-      }
-      return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
+      const response = await this.requestRaw('POST', path, { kind: 'text', body: request.body, agentId: request.senderAgentId, clientMessageId: request.clientMessageId });
+      const payload = response.ok ? await this.readObject(response) : {};
+      if (response.ok && this.isConversationMessage(payload.message)) return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
+      const failure = response.ok ? null : await this.mapHttpError(response);
+      if (failure && failure.code !== 'cloud_unreachable') return this.postFailure(failure);
+      return this.unknownPostResult(request.clientMessageId, failure ? this.unknownReasonFor(failure) : `Cloud returned an invalid success response (HTTP ${ response.status })`, response.status);
     } catch (error) {
       return this.unknownPostResult(request.clientMessageId, this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed');
     }
