@@ -30,6 +30,14 @@ export class TabCaller {
     return new TabCaller(threadId, owner);
   }
 
+  /**
+   * A sessionless caller (no thread, no graph owner). Every such caller
+   * shares one key, so it has no tab of its own to remember.
+   */
+  get anonymous(): boolean {
+    return !this.owner && this.threadId === 'default';
+  }
+
   /** Stable identity: the graph owner when bound, otherwise the thread. */
   get key(): string {
     return this.owner ? `${ this.owner.kind }:${ this.owner.sessionId }` : `thread:${ this.threadId }`;
