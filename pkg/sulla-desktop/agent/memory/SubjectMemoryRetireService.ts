@@ -6,6 +6,8 @@
 import { SubjectMemoryItemRepository } from '../app/Repositories/SubjectMemoryItemRepository';
 import {
   SubjectMemoryQuery,
+  SubjectMemorySkillFields,
+  SubjectMemorySkillOnlyFieldError,
   type SubjectMemoryEdit,
   type SubjectMemoryEditResult,
   type SubjectMemoryHit,
@@ -47,10 +49,13 @@ export class SubjectMemoryRetireService {
     return result;
   }
 
+  /** Label and trigger fields only exist on skills; giving them for an item is refused, not ignored. */
   async edit(request: SubjectMemoryEdit): Promise<SubjectMemoryEditResult> {
-    const result = SubjectMemorySkillRepository.owns(request.id.trim())
-      ? await this.skills.edit(request)
-      : await this.items.edit(request);
+    const isSkill = SubjectMemorySkillRepository.owns(request.id.trim());
+    const skillOnly = SubjectMemorySkillFields.given(request);
+    if (!isSkill && skillOnly.length) throw new SubjectMemorySkillOnlyFieldError(request.id.trim(), skillOnly);
+
+    const result = isSkill ? await this.skills.edit(request) : await this.items.edit(request);
     this.resetRecall();
     return result;
   }
