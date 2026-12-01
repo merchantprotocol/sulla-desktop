@@ -125,6 +125,9 @@ class SyntheticTabViewManager {
     };
   }
 
+  /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
+  wakeView(_tabId: string): void {}
+
   getWebContents(_tabId: string): Record<string, unknown> { return this.webContents; }
 
   async executeJavaScript(tabId: string, script: string): Promise<unknown> {
