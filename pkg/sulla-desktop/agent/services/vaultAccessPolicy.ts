@@ -19,6 +19,7 @@
 
 import { agentPolicyFromLegacyLlmAccess } from '../../../../packages/vault-crypto/src/itemSchema.js';
 import { AgentPolicyGate } from '../../../../services/sulla-vault/src/localAuthority/AgentPolicyGate.js';
+import { resolveAgentIdentity, type AgentIdentityMetadata } from '../utils/agentIdentity';
 
 export type LlmAccessLevel = 'none' | 'metadata' | 'autofill' | 'full';
 
@@ -67,8 +68,17 @@ export class AgentCredentialAccess {
     return this.gate.allows(policy, { agentId: input.agentId, level: 'metadata' }).allowed ? level : 'none';
   }
 
-  /** The calling agent's id from tool state, as the vault autofill tool already derives it. */
-  agentIdFrom(metadata: { routedAgentId?: unknown; wsChannel?: unknown } | null | undefined): string {
-    return String(metadata?.routedAgentId || metadata?.wsChannel || 'sulla');
+  /**
+   * The calling agent's id for vault policy checks. It is the same identity the vault stamps on
+   * agent writes: the verified broker claim (executionContext.agent_id) when the tool has one,
+   * otherwise the graph identity the broker context is issued from (agentId, then wsChannel).
+   * routedAgentId is a chat-routing hint, not an identity, so it is never used here.
+   */
+  agentIdFrom(
+    metadata: AgentIdentityMetadata | null | undefined,
+    executionContext?: { agent_id?: unknown } | null,
+  ): string {
+    const verified = typeof executionContext?.agent_id === 'string' ? executionContext.agent_id.trim() : '';
+    return verified || resolveAgentIdentity(metadata) || 'sulla';
   }
 }
