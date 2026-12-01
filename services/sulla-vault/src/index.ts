@@ -19,68 +19,75 @@ import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactor
 import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
 import { VaultVitals } from './observability/VaultVitals.js';
 
-const failureReporter = new StartupFailureReporter();
-const guard = new ProcessGuard({
-  name: 'sulla-vault',
-  onFatal: (_reason, error) => failureReporter.report(error, 'startup'),
-}).catchCrashes();
-let startupStage: StartupFailureStage = 'config';
+class VaultStartup {
+  private readonly failureReporter = new StartupFailureReporter();
 
-try {
-  const config = loadConfig();
-  startupStage = 'database';
-  const db = await connectDatabase(config);
-  startupStage = 'migrations';
-  await untilDatabaseReady('migrations', () => migrate(db));
+  async start(): Promise<void> {
+    const guard = new ProcessGuard({
+      name: 'sulla-vault',
+      onFatal: (_reason, error) => this.failureReporter.report(error, 'startup'),
+    }).catchCrashes();
+    let startupStage: StartupFailureStage = 'config';
 
-  startupStage = 'key-material';
-  const profileSessions = new VaultProfileSessionFactory(db, config.profileProvisioningEnabled ?? false);
-  const repositories = new VaultRepositories(profileSessions.legacy());
-  await untilDatabaseReady('desktop account', () => ensureDesktopAccount(db, config, repositories));
-  const localAuthority = new LocalVaultAuthority(db, config, undefined, repositories);
-  const buildCommitSha = process.env.SULLA_VAULT_COMMIT_SHA ?? 'unknown';
-  const callInstrumentation = new VaultCallInstrumentation();
+    try {
+      const config = loadConfig();
+      startupStage = 'database';
+      const db = await connectDatabase(config);
+      startupStage = 'migrations';
+      await untilDatabaseReady('migrations', () => migrate(db));
 
-  startupStage = 'startup';
-  const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha });
-  // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
-  void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
+      startupStage = 'key-material';
+      const profileSessions = new VaultProfileSessionFactory(db, config.profileProvisioningEnabled ?? false);
+      const repositories = new VaultRepositories(profileSessions.legacy());
+      await untilDatabaseReady('desktop account', () => ensureDesktopAccount(db, config, repositories));
+      const localAuthority = new LocalVaultAuthority(db, config, undefined, repositories);
+      const buildCommitSha = process.env.SULLA_VAULT_COMMIT_SHA ?? 'unknown';
+      const callInstrumentation = new VaultCallInstrumentation();
 
-  startupStage = 'key-material';
-  if (!config.tlsCertificatePath || !config.tlsPrivateKeyPath) {
-    throw new Error('Desktop vault TLS identity is required');
+      startupStage = 'startup';
+      const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha });
+      // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
+      void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
+
+      startupStage = 'key-material';
+      if (!config.tlsCertificatePath || !config.tlsPrivateKeyPath) {
+        throw new Error('Desktop vault TLS identity is required');
+      }
+      const certificate = await readFile(config.tlsCertificatePath);
+      const privateKey = await readFile(config.tlsPrivateKeyPath);
+
+      startupStage = 'startup';
+      const server = https.createServer({ cert: certificate, key: privateKey }, app);
+      callInstrumentation.attach(server);
+      const vitals = new VaultVitals(db, callInstrumentation.metrics).start();
+      console.info(`[VaultBuildIdentity] ${ JSON.stringify({ commitSha: buildCommitSha }) }`);
+
+      startupStage = 'listen';
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error) => {
+          server.removeListener('error', onError);
+          reject(error);
+        };
+        server.once('error', onError);
+        server.listen(config.port, '0.0.0.0', () => {
+          server.removeListener('error', onError);
+          resolve();
+        });
+      });
+      console.log(`sulla-vault listening on :${ config.port } (${ config.mode } mode)`);
+
+      // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
+      guard.handleSignals(async() => {
+        vitals.stop();
+        server.closeIdleConnections();
+        server.close();
+        await localAuthority.outboundAuditSink.close();
+        await db.end();
+      });
+    } catch (error) {
+      this.failureReporter.report(error, startupStage);
+    }
   }
-  const certificate = await readFile(config.tlsCertificatePath);
-  const privateKey = await readFile(config.tlsPrivateKeyPath);
-
-  startupStage = 'startup';
-  const server = https.createServer({ cert: certificate, key: privateKey }, app);
-  callInstrumentation.attach(server);
-  const vitals = new VaultVitals(db, callInstrumentation.metrics).start();
-  console.info(`[VaultBuildIdentity] ${ JSON.stringify({ commitSha: buildCommitSha }) }`);
-
-  startupStage = 'listen';
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error) => {
-      server.removeListener('error', onError);
-      reject(error);
-    };
-    server.once('error', onError);
-    server.listen(config.port, '0.0.0.0', () => {
-      server.removeListener('error', onError);
-      resolve();
-    });
-  });
-  console.log(`sulla-vault listening on :${ config.port } (${ config.mode } mode)`);
-
-  // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
-  guard.handleSignals(async() => {
-    vitals.stop();
-    server.closeIdleConnections();
-    server.close();
-    await localAuthority.outboundAuditSink.close();
-    await db.end();
-  });
-} catch (error) {
-  failureReporter.report(error, startupStage);
 }
+
+void new VaultStartup().start();
