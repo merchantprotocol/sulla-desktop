@@ -17,6 +17,7 @@ import type { ConversationServerChannelViewGateway } from './ConversationServerC
 import type { NotificationLevel } from './ConversationServersData';
 import { ConversationServersController } from './ConversationServersController';
 import { ConversationServerProfileController } from './ConversationServerProfileController';
+import { ConversationServerPresenceHeartbeat, type ConversationServerPresenceIpc } from './ConversationServerPresenceHeartbeat';
 import type { ConversationServerProfileIpc } from './ConversationServerProfileGateway';
 import type { ConversationServerProfileChanges } from '../../shared/conversationServerProfileContract';
 import type { ConversationServersIpc } from './ConversationServersIpc';
@@ -40,6 +41,8 @@ export interface ConversationsPageDeps {
   timers: ConversationTimers;
   /** Server profile reads/writes; without it the profile editor stays hidden. */
   serverProfiles?: ConversationServerProfileIpc;
+  /** Presence lease heartbeat; without it the open server is never reported as online. */
+  presence?: ConversationServerPresenceIpc;
 }
 
 export type ConversationsDestination = 'home' | 'server' | 'discover';
@@ -57,6 +60,7 @@ export class ConversationsPageController {
   readonly serverProfiles: ConversationServerProfileController;
   readonly session: ConversationChannelSession;
   readonly discovery: ConversationDiscoveryController;
+  readonly presence: ConversationServerPresenceHeartbeat;
   /** The mockup's "Joined <name> · it's on your rail" toast. */
   readonly notice = new ConversationJoinNotice();
   readonly ui = reactive({
@@ -77,6 +81,7 @@ export class ConversationsPageController {
     this.serverProfiles = new ConversationServerProfileController(deps.serverProfiles ?? null, this.servers);
     this.session = new ConversationChannelSession(deps.channelGateway(serverId => void this.servers.loadUnread(serverId)), new ConversationChannelComposer(), serverId => this.servers.loadUnread(serverId));
     this.discovery = new ConversationDiscoveryController(deps.discovery, undefined, () => this.knownJoinedServerIds());
+    this.presence = new ConversationServerPresenceHeartbeat(deps.presence ?? null, deps.timers);
     this.sessionState = shallowRef(this.session.state);
     this.unsubscribeSession = this.session.subscribe(state => { this.sessionState.value = state; });
     watch(this.inbox.snapshot, value => this.store.setLive(value), { immediate: true });
@@ -93,6 +98,9 @@ export class ConversationsPageController {
       this.ui.notifyMenuChannelId = '';
       void this.servers.loadChannelAgents();
     });
+    // Presence: only the server actually on screen is leased, and only while signed in.
+    watch(() => (this.ui.destination === 'server' ? this.servers.state.selectedServerId || null : null), id => this.presence.setServer(id), { immediate: true, flush: 'sync' });
+    watch(() => this.inbox.cloudStatus.value?.signedIn !== false, signedIn => this.presence.setSignedIn(signedIn), { immediate: true, flush: 'sync' });
     // The open server vanished (deleted, or you were removed): go back to the DM home.
     watch(() => this.servers.state.selectedServerId, id => { if (!id && this.ui.destination === 'server') this.ui.destination = 'home'; });
   }
@@ -191,12 +199,16 @@ export class ConversationsPageController {
   }
 
   unmount(): void {
+    this.presence.stop();
     this.unsubscribeSession();
     this.session.dispose();
     this.servers.dispose();
     this.discovery.dispose();
     this.inbox.unmount();
   }
+
+  /** The window gained or lost focus (or was hidden); presence is only sent while it is focused. */
+  setWindowFocused(focused: boolean): void { this.presence.setFocused(focused); }
 
   // Navigation
   showHome(): void { this.ui.destination = 'home'; this.servers.showHome(); }
@@ -284,6 +296,7 @@ export class ConversationsPageController {
     if (await this.discovery.join(server.id)) {
       await this.servers.load();
       this.session.retryHistory();
+      this.presence.retry();
     } else if (this.discovery.state.message) {
       this.servers.state.notice = this.discovery.state.message;
     }
