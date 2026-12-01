@@ -58,7 +58,9 @@ export class IsolatedWorldLoginFiller {
       const url = target.getURL();
       const frameOrigin = target.mainFrame?.origin;
       const saved = `${ savedSite.protocol }//${ savedSite.hostname }${ savedSite.port ? `:${ savedSite.port }` : '' }`;
+      // This filler is only for plain-http pages; a page that went https uses the page-key path.
       return typeof frameOrigin === 'string' &&
+        new URL(url).protocol === 'http:' &&
         this.websiteLoginMetadata.matchesSite(saved, url) &&
         this.websiteLoginMetadata.matchesSite(saved, frameOrigin);
     } catch {
@@ -80,7 +82,8 @@ export class IsolatedWorldLoginFiller {
         var savedSite = ${ JSON.stringify(savedSite) };
         var credentials = ${ payload };
         try {
-          if (!matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port })) return 'origin_changed';
+          if (location.protocol !== 'http:' ||
+              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port })) return 'origin_changed';
           var isVisible = function(el) {
             if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
             var style = getComputedStyle(el);
