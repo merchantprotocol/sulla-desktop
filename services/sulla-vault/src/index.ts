@@ -16,6 +16,8 @@ import { VaultRepositories } from './repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactory.js';
 import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
 import { VaultVitals } from './observability/VaultVitals.js';
+import { DatabaseHealthMonitor } from './health/DatabaseHealthMonitor.js';
+import { PostgresVaultHealthRepository } from './repositories/PostgresVaultHealthRepository.js';
 
 // Crash -> non-zero exit -> Docker's restart policy. Postgres outages are waited out
 // (untilDatabaseReady) and /healthz reports them; they never crash the vault.
@@ -30,7 +32,10 @@ await untilDatabaseReady('desktop account', () => ensureDesktopAccount(db, confi
 const localAuthority = new LocalVaultAuthority(db, config, undefined, repositories);
 const buildCommitSha = process.env.SULLA_VAULT_COMMIT_SHA ?? 'unknown';
 const callInstrumentation = new VaultCallInstrumentation();
-const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha });
+// /healthz answers from this background probe so a CPU-starved pool cannot fail Docker's 3 s healthcheck.
+const healthMonitor = new DatabaseHealthMonitor(new PostgresVaultHealthRepository(db));
+await healthMonitor.start();
+const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha, healthCheck: healthMonitor });
 // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
 void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
 if (!config.tlsCertificatePath || !config.tlsPrivateKeyPath) {
@@ -50,6 +55,7 @@ server.listen(config.port, '0.0.0.0', () => {
 // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
 guard.handleSignals(async() => {
   vitals.stop();
+  healthMonitor.stop();
   server.closeIdleConnections();
   server.close();
   await localAuthority.outboundAuditSink.close();

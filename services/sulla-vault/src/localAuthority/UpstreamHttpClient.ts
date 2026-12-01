@@ -11,7 +11,7 @@ import type { BrokerExecuteResponse } from '../contracts.js';
 import { pinnedAddressesLookup, pinnedLookup, type PinnedAddress } from '../pinnedLookup.js';
 import {
   describeUpstreamError, familySummary, formatUpstreamFailureLog, isReconnectableUpstreamError, retryAddressOrder,
-  UPSTREAM_CONNECT_TIMEOUT_MS, UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS, UPSTREAM_MAX_ATTEMPTS,
+  UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS, UPSTREAM_MAX_ATTEMPTS,
   UPSTREAM_RETRY_ATTEMPT_FAMILY_TIMEOUT_MS, UPSTREAM_RETRY_DELAYS_MS,
   upstreamFailurePhase, upstreamFailureReason,
 } from '../upstreamEgress.js';
@@ -21,6 +21,7 @@ import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { CredentialBufferedResponseHandler } from './CredentialBufferedResponseHandler.js';
+import { UpstreamConnectDeadline } from './UpstreamConnectDeadline.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 
@@ -47,6 +48,7 @@ export class UpstreamHttpClient {
     private readonly trustAnchor?: string | Buffer,
     private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsRequestFactory(),
     private readonly bufferedResponseHandler = new CredentialBufferedResponseHandler(),
+    private readonly connectDeadline = new UpstreamConnectDeadline(),
   ) {}
 
   async validateTarget(
@@ -195,7 +197,7 @@ export class UpstreamHttpClient {
         connectStartedAt = performance.now();
         connectTimer = setTimeout(() => {
           request.destroy(Object.assign(new Error('Upstream connect timed out'), { code: 'UPSTREAM_CONNECT_TIMEOUT', syscall: 'connect' }));
-        }, UPSTREAM_CONNECT_TIMEOUT_MS);
+        }, this.connectDeadline.milliseconds);
         connectTimer.unref?.();
         socket.once('secureConnect', () => { connected = true; recordConnectTime(); clearConnectTimer() });
         socket.once('close', clearConnectTimer);
