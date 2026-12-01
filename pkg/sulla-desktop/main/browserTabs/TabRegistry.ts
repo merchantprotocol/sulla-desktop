@@ -117,8 +117,14 @@ class TabRegistryImpl {
     if (this.sameOwner(reserved, owner)) this.owners.delete(assetId);
   }
 
-  /** Open or update a tab. Re-entrant: same assetId + URL is a no-op. */
-  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow }): TabRecord {
+  /**
+   * Open or update a tab. Re-entrant: same assetId + URL is a no-op.
+   * `active: false` opens or navigates the tab in the background: the
+   * current active tab is left untouched. Omitted means active (unchanged
+   * behaviour for user-opened tabs).
+   */
+  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; active?: boolean }): TabRecord {
+    const activate = input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError(input.assetId);
@@ -140,7 +146,7 @@ class TabRegistryImpl {
         manager.wakeView(input.assetId);
         manager.getWebContents(input.assetId)?.loadURL(input.url).catch(() => {});
       }
-      this.activeAssetId = input.assetId;
+      if (activate) this.activeAssetId = input.assetId;
       this.notify();
       return existing;
     }
@@ -163,7 +169,7 @@ class TabRegistryImpl {
     };
     if (input.owner) this.owners.set(input.assetId, { ...input.owner });
     this.records.set(input.assetId, record);
-    this.activeAssetId = input.assetId;
+    if (activate) this.activeAssetId = input.assetId;
     if (record.origin === 'agent') this.enforceCap();
     this.notify();
     return record;
