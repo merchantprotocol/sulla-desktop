@@ -120,6 +120,113 @@ dbDescribe('decision answer transcript append on migrated PostgreSQL', () => {
       .toMatchObject({ title: 'Actual tab', thread_state: { thread: { id: tab, messages: [] } } });
   });
 
+  it('resolves and adopts a JSON-only link through append, alias reads, and rollback of a thread clear', async() => {
+    // risk: a committed answer lands outside the transcript or survives a committed clear
+    const fixture = new TranscriptFixture(`${prefix}-json`);
+    const tab = `${fixture.thread}-tab`;
+    await fixture.save();
+    await pool.query(`
+      INSERT INTO conversation_history (id, type, source, thread_state)
+      VALUES ($1, 'chat', 'desktop', $2::jsonb)
+    `, [tab, JSON.stringify({ thread: { id: tab, backendThreadId: fixture.thread, messages: [] } })]);
+    await expect(fixture.append()).resolves.toBe('appended');
+    expect(await fixture.rows()).toEqual([]);
+    const load = (key: string) => fixture.transaction(tx => loadThreadStateWith(tx, key));
+    expect((await load(fixture.thread))?.thread.messages.map(m => m.id)).toEqual(['before', 'decision-answer:q']);
+    expect(await load(tab)).toEqual(await load(fixture.thread));
+
+    await expect(fixture.transaction(async(tx) => {
+      await deleteThreadStateWith(tx, fixture.thread);
+      expect(await loadThreadStateWith(tx, tab)).toBeNull();
+      throw new Error('clear cancelled');
+    })).rejects.toThrow('clear cancelled');
+    expect((await load(tab))?.thread.messages).toHaveLength(2);
+    await fixture.transaction(tx => deleteThreadStateWith(tx, fixture.thread));
+    expect(await load(tab)).toBeNull();
+    await expect(fixture.append()).resolves.toBe('unavailable');
+  });
+
+  it.each(['contradictory', 'ambiguous'] as const)('fails closed on %s bindings instead of mutating any candidate', async(mode) => {
+    // risk: answers leak into a different conversation or deletes erase the wrong chat
+    const fixture = new TranscriptFixture(`${prefix}-${mode}`);
+    const tab = `${fixture.thread}-tab`;
+    await fixture.save();
+    const binding = mode === 'contradictory' ? `${fixture.thread}-other-owner` : fixture.thread;
+    await pool.query(`
+      INSERT INTO conversation_history (id, thread_id, type, source, thread_state)
+      VALUES ($1, $2, 'chat', 'desktop', $3::jsonb)
+    `, [tab, fixture.thread, JSON.stringify({ thread: { id: tab, backendThreadId: binding, messages: [] } })]);
+    if (mode === 'ambiguous') {
+      await pool.query(`
+        INSERT INTO conversation_history (id, thread_id, type, source)
+        VALUES ($1, $2, 'chat', 'desktop')
+      `, [`${tab}-second`, fixture.thread]);
+    }
+    const before = await fixture.rows();
+    await expect(fixture.append()).resolves.toBe('unavailable');
+    await fixture.transaction(async(tx) => {
+      expect(await loadThreadStateWith(tx, fixture.thread)).toBeNull();
+      await deleteMessagesWith(tx, fixture.thread, ['before']);
+      await deleteThreadStateWith(tx, fixture.thread);
+    });
+    expect(await fixture.rows()).toEqual(before);
+    expect(await fixture.rows(tab)).toEqual([]);
+  });
+
+  it('revalidates ownership after a relink between lookup and the row lock', async() => {
+    // risk: a decision leaks into a tab that switched to a different backend thread
+    const fixture = new TranscriptFixture(`${prefix}-relink`);
+    const tab = `${fixture.thread}-tab`;
+    await pool.query(`
+      INSERT INTO conversation_history (id, thread_id, type, source)
+      VALUES ($1, $2, 'chat', 'desktop')
+    `, [tab, fixture.thread]);
+    await fixture.save(undefined, tab);
+    const before = await fixture.rows(tab);
+    let relinked = false;
+    await expect(fixture.transaction(tx => appendDecisionAnswerWith({
+      async query(sql, params) {
+        if (!relinked && sql.includes('FOR UPDATE') && params?.[0] === tab) {
+          await pool.query('UPDATE conversation_history SET thread_id = $2 WHERE id = $1', [tab, `${fixture.thread}-new`]);
+          relinked = true;
+        }
+        return tx.query(sql, params);
+      },
+    }, fixture.thread, answer))).resolves.toBe('unavailable');
+    expect(relinked).toBe(true);
+    expect(await fixture.rows(tab)).toEqual(before);
+  });
+
+  it.each(['explicit', 'cache'] as const)('tombstones an adopted answer via the tab alias (%s)', async(mode) => {
+    // risk: an explicit removal is ignored, or a stale save/retry resurrects it
+    const fixture = new TranscriptFixture(`${prefix}-alias-${mode}`);
+    const tab = `${fixture.thread}-tab`;
+    const outside = new TranscriptFixture(`${fixture.thread}-outside`);
+    await fixture.save();
+    await outside.save();
+    await fixture.append();
+    await outside.append();
+    await pool.query(`
+      INSERT INTO conversation_history (id, thread_id, type, source)
+      VALUES ($1, $2, 'chat', 'desktop')
+    `, [tab, fixture.thread]);
+
+    if (mode === 'explicit') {
+      await fixture.transaction(tx => deleteMessagesWith(tx, tab, ['decision-answer:q']));
+    } else {
+      await fixture.transaction(tx => saveThreadStateWith(tx, tab, {
+        thread: { id: tab, messages: [{ id: 'decision-answer:q', kind: 'user', text: 'Stale cache' }],
+          remote: { removedFromCache: ['decision-answer:q'] } },
+      }));
+    }
+    const savedAnswer = (await fixture.rows(tab)).find(row => row.payload.id === 'decision-answer:q');
+    expect(savedAnswer).toMatchObject({ position: 1, deleted_at: expect.any(Date), payload: { text: 'Blue' } });
+    expect((await outside.rows()).at(-1)?.deleted_at).toBeNull();
+    await fixture.save([{ id: 'decision-answer:q', kind: 'user', text: 'Stale renderer copy' }], tab);
+    await expect(fixture.append()).resolves.toBe('unavailable');
+    expect((await fixture.rows(tab)).find(row => row.payload.id === 'decision-answer:q')).toEqual(savedAnswer);
+  });
+
   it('does not create a missing header or revive a deleted header or message', async() => {
     // risk: a late answer silently re-creates a deleted thread or message
     const fixture = new TranscriptFixture(`${prefix}-deleted`);
