@@ -32,7 +32,26 @@ class BufferedGitHubLease {
     this.signal.throwIfAborted();
   }
 
-  finishWork(): void {
+  /** Reply to timeout promptly, but keep the slot until the underlying work settles. */
+  async run(work: () => Promise<void>): Promise<void> {
+    let abort!: () => void;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(this.signal.reason);
+      this.signal.addEventListener('abort', abort, { once: true });
+      if (this.signal.aborted) abort();
+    });
+    const settled = Promise.resolve().then(() => {
+      this.requireActive();
+      return work();
+    }).finally(() => this.finishWork());
+    try {
+      await Promise.race([settled, aborted]);
+    } finally {
+      this.signal.removeEventListener('abort', abort);
+    }
+  }
+
+  private finishWork(): void {
     this.workDone = true;
     this.maybeRelease();
   }
