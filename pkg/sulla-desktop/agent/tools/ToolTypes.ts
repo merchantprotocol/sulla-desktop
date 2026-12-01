@@ -36,8 +36,6 @@ export interface ToolResponse {
   successBoolean: boolean;
   responseString: string;
   errorCode?:     ToolResult['errorCode'];
-  /** Optional readable failure text; BaseTool passes it through as ToolResult.error for the caller. */
-  error?:         string;
   /** Optional structured payload; BaseTool exposes it without double encoding. */
   result?: unknown;
 }
