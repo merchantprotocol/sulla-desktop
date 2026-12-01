@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { startEventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
+import { eventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
@@ -25,7 +25,7 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     const tabViewManager = BrowserTabViewManager.getInstance();
 
     ctx.tabViewManager = tabViewManager;
-    startEventLoopLagMonitor();
+    eventLoopLagMonitor.start();
 
     const { tabRegistry } = await import('@pkg/main/browserTabs/TabRegistry');
     const ownerWindow = (event: Electron.IpcMainInvokeEvent): Electron.BrowserWindow => {
