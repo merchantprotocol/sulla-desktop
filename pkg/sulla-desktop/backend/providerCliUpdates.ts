@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import { withoutAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { getGuestRuntimeIdentity } from '@pkg/agent/services/GuestRuntimeTransport';
 import { getCliStatus, CLI_PROVIDERS } from '@pkg/agent/tools/models/shared';
 import { runCommand } from '@pkg/agent/tools/util/CommandRunner';
@@ -9,6 +10,8 @@ import {
   providerCliSnapshotForSelection, type ProviderCliSnapshot,
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
+
+import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
 
 const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
   'claude-code': '@anthropic-ai/claude-code',
@@ -148,9 +151,15 @@ function workerImageProvider(provider: string): provider is keyof typeof PACKAGE
   return SAFE_IMAGE_COMMANDS.includes(provider) && Boolean(CLI_PROVIDERS[provider]);
 }
 
-async function workerImageVersion(provider: string, prefix?: string): Promise<string | undefined> {
-  if (!workerImageProvider(provider)) return undefined;
-  const [image, identity] = await Promise.all([workerImageRef(), getGuestRuntimeIdentity()]);
+/**
+ * Run `<cli> --version` in a throwaway worker-image container. This is a
+ * Desktop control-plane check with fixed arguments, so it always runs in the
+ * VM: a graph turn is container-bound, and there the shared command runner
+ * would otherwise execute `docker run` inside the agent container, which has
+ * no Docker, and every CLI version check would read as "not installed".
+ */
+async function runWorkerImageVersion(provider: keyof typeof PACKAGES, image: string, prefix?: string): Promise<WorkerImageCommandResult> {
+  const identity = await getGuestRuntimeIdentity();
   const args = ['run', '--rm', '--pull=never', '--network=none', '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
     '--user', `${ identity.uid }:${ identity.gid }`, '--env', 'HOME=/tmp',
     '--label', 'com.sulla.workload=cli-version-check'];
@@ -161,14 +170,27 @@ async function workerImageVersion(provider: string, prefix?: string): Promise<st
     args.push('--volume', `${ prefix }:${ target }:ro`, '--env', `PATH=${ target }/node_modules/.bin:${ imagePath }`);
   }
   args.push('--entrypoint', CLI_PROVIDERS[provider].command, image, '--version');
-  const result = await runCommand('docker', args, { runInGuest: true, timeoutMs: 15_000, maxOutputChars: 4_000 });
+  return withoutAgentContainerRuntime(() => runCommand('docker', args, { runInGuest: true, timeoutMs: 15_000, maxOutputChars: 4_000 }));
+}
+
+async function workerImageVersion(provider: string, prefix?: string): Promise<string | undefined> {
+  if (!workerImageProvider(provider)) return undefined;
+  const result = await runWorkerImageVersion(provider, await workerImageRef(), prefix);
   if (result.exitCode !== 0) return undefined;
   return (result.stdout || result.stderr).trim() || undefined;
 }
 
-/** Read a version from the actual worker image, never from the host VM helper. */
+// Lives for the whole main process so verified immutable-image versions survive across turns.
+const workerImageCliVersionProbe = new WorkerImageCliVersionProbe({
+  supports:  workerImageProvider,
+  imageRef:  workerImageRef,
+  run:       (provider, image) => runWorkerImageVersion(provider as keyof typeof PACKAGES, image),
+  normalize: normalizedCliVersion,
+});
+
+/** Read a version from the actual worker image, never from the host VM helper. Throws with the reason when it cannot. */
 export async function getWorkerImageCliVersion(provider: string): Promise<string | undefined> {
-  return normalizedCliVersion(await workerImageVersion(provider));
+  return workerImageCliVersionProbe.read(provider);
 }
 
 async function latestVersion(provider: string): Promise<string> {

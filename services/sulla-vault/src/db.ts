@@ -11,7 +11,17 @@ import type pg from 'pg';
 import type { VaultConfig } from './config.js';
 import { VaultDatabaseRuntime } from './database/VaultDatabaseRuntime.js';
 
-export type Database = pg.Pool;
+export interface DatabaseQueryTiming {
+  onPoolWait(elapsedMs: number): void;
+  onQuery(elapsedMs: number): void;
+}
+
+export type Database = pg.Pool & {
+  withPoolQuery?: <T>(
+    operation: (client: pg.PoolClient) => Promise<T>,
+    timing: DatabaseQueryTiming,
+  ) => Promise<T>;
+};
 export type Queryable = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
 
 /** @deprecated use VaultDatabaseErrorClassifier#isTransient (VaultDatabaseRuntime.shared.errors) — E9 alias, removed in final cleanup */
@@ -25,8 +35,8 @@ export function describeDbError(error: unknown): string {
 }
 
 /** @deprecated use DatabaseOutageLog#warn (VaultDatabaseRuntime.shared.outageLog) — E9 alias, removed in final cleanup */
-export function warnDatabaseUnavailable(error: unknown): void {
-  VaultDatabaseRuntime.shared.outageLog.warn(error);
+export function warnDatabaseUnavailable(error: unknown, callId?: string): void {
+  VaultDatabaseRuntime.shared.outageLog.warn(error, callId);
 }
 
 /** @deprecated use DatabaseReadiness#untilReady (VaultDatabaseRuntime.shared.readiness) — E9 alias, removed in final cleanup */

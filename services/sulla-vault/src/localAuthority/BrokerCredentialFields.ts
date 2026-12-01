@@ -6,7 +6,11 @@
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerExecuteRequest } from '../contracts.js';
-import { BROKER_IDENTIFIER_PATTERN, CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
+import {
+  BROKER_IDENTIFIER_PATTERN, CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES,
+  MAX_CREDENTIAL_JSON_DEPTH, MAX_CREDENTIAL_JSON_NODES, MAX_CREDENTIAL_RESPONSE_GUARD_BYTES,
+  MAX_CREDENTIAL_RESPONSE_SECRETS, MAX_RESPONSE_BYTES,
+} from './LocalAuthorityLimits.js';
 
 /**
  * Reads credential values out of a decrypted vault item, derives routing metadata from
@@ -131,11 +135,104 @@ export class BrokerCredentialFields {
     if (accountId) properties.chatgpt_account_id = accountId;
   }
 
+  static responseCredentialVariants(secrets: readonly string[]): string[] {
+    const variants = new Set<string>();
+    const uniqueSecrets = [...new Set(secrets.filter(Boolean))];
+    if (uniqueSecrets.length > MAX_CREDENTIAL_RESPONSE_SECRETS || uniqueSecrets.some(secret => Buffer.byteLength(secret) > MAX_CREDENTIAL_BYTES)) {
+      throw new Error('Credential response inspection exceeded its input bound');
+    }
+    let guardBytes = 0;
+    const add = (value: string) => {
+      if (!value) return;
+      if (!variants.has(value)) guardBytes += Buffer.byteLength(value, 'utf8');
+      if (guardBytes > MAX_CREDENTIAL_RESPONSE_GUARD_BYTES) throw new Error('Credential response inspection exceeded its memory bound');
+      variants.add(value);
+    };
+    for (const secret of uniqueSecrets) {
+      add(secret);
+      add(`Bearer ${ secret }`);
+      add(`Bot ${ secret }`);
+      add(`Token ${ secret }`);
+      add(encodeURIComponent(secret));
+      add(JSON.stringify(secret).slice(1, -1));
+      add(new URLSearchParams({ value: secret }).toString().slice('value='.length));
+      const encoded = Buffer.from(secret);
+      add(encoded.toString('base64'));
+      add(encoded.toString('base64url'));
+    }
+    return [...variants].filter(Boolean).sort((a, b) => b.length - a.length);
+  }
+
   static redact(value: string, secrets: string[]): string {
+    return BrokerCredentialFields.redactWithVariants(value, BrokerCredentialFields.responseCredentialVariants(secrets));
+  }
+
+  /** Scrub decoded JSON keys and values, then reserialize within bounded size/depth/node limits. */
+  static scrubJsonResponse(value: string, secrets: readonly string[], maxBytes = MAX_RESPONSE_BYTES): string {
+    if (Buffer.byteLength(value, 'utf8') > maxBytes) throw new Error('Credential-bearing JSON response exceeds the inspection limit');
+    const variants = BrokerCredentialFields.responseCredentialVariants(secrets);
+    let remainingNodes = MAX_CREDENTIAL_JSON_NODES;
+    const visit = (entry: unknown, depth: number): unknown => {
+      if (depth > MAX_CREDENTIAL_JSON_DEPTH || --remainingNodes < 0) {
+        throw new Error('Credential-bearing JSON response exceeds the inspection complexity limit');
+      }
+      if (typeof entry === 'string') return BrokerCredentialFields.scrubStructuredText(entry, variants);
+      if (typeof entry === 'number' || typeof entry === 'boolean') {
+        const scalar = String(entry);
+        const scrubbed = BrokerCredentialFields.scrubStructuredText(scalar, variants);
+        return scrubbed === scalar ? entry : scrubbed;
+      }
+      if (Array.isArray(entry)) return entry.map(child => visit(child, depth + 1));
+      if (entry && typeof entry === 'object') {
+        const output: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        for (const [name, child] of Object.entries(entry)) {
+          const safeName = BrokerCredentialFields.scrubStructuredText(name, variants);
+          output[safeName] = visit(child, depth + 1);
+        }
+        return output;
+      }
+      return entry;
+    };
+    const scrubbed = JSON.stringify(visit(JSON.parse(value) as unknown, 0));
+    if (typeof scrubbed !== 'string' || Buffer.byteLength(scrubbed, 'utf8') > maxBytes) {
+      throw new Error('Credential-bearing JSON response exceeds the output limit');
+    }
+    return scrubbed;
+  }
+
+  static looksLikeJsonResponse(value: string): boolean {
+    return /^\s*(?:[\[{\"]|true\b|false\b|null\b|-?\d)/.test(value);
+  }
+
+  static hasUnsupportedTextEncoding(value: string): boolean {
+    return /\\u(?:[0-9a-f]{4}|\{[0-9a-f]{1,6}\})|\\x[0-9a-f]{2}|%[0-9a-f]{2}|&#(?:x[0-9a-f]{1,6}|[0-9]{1,7});|&[a-z][a-z0-9]+;/i.test(value);
+  }
+
+  private static redactWithVariants(value: string, variants: readonly string[]): string {
     let next = value;
-    for (const secret of secrets.filter(Boolean).sort((a, b) => b.length - a.length)) {
+    for (const secret of variants) {
       next = next.split(secret).join('[REDACTED]');
     }
     return next;
+  }
+
+  private static scrubStructuredText(value: string, variants: readonly string[]): string {
+    const direct = BrokerCredentialFields.redactWithVariants(value, variants);
+    let uriDecoded = direct;
+    try { uriDecoded = decodeURIComponent(direct); } catch { /* malformed escapes remain unchanged */ }
+    if (uriDecoded !== direct && BrokerCredentialFields.redactWithVariants(uriDecoded, variants) !== uriDecoded) return '[REDACTED]';
+    const entitiesDecoded = direct.replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi, (_match, code: string) => {
+      const numeric = code[0].toLowerCase() === 'x' ? Number.parseInt(code.slice(1), 16) : Number.parseInt(code, 10);
+      return Number.isFinite(numeric) && numeric <= 0x10ffff ? String.fromCodePoint(numeric) : _match;
+    });
+    if (entitiesDecoded !== direct && BrokerCredentialFields.redactWithVariants(entitiesDecoded, variants) !== entitiesDecoded) return '[REDACTED]';
+    // JSON.parse already decoded one JSON-string escape layer. Percent/entity or
+    // literal backslash escapes remaining after one supported decode are outside
+    // the bounded representation contract. Check after literal scrubbing too:
+    // a value can contain both a direct credential and a nested encoded copy.
+    if ([direct, uriDecoded, entitiesDecoded].some(text => BrokerCredentialFields.hasUnsupportedTextEncoding(text))) {
+      throw new Error('Credential response uses an unsupported escaped representation');
+    }
+    return direct;
   }
 }

@@ -36,6 +36,7 @@ const reviewedDynamicCallSites = [
   'ConversationServersCloudClient.ts:373',
   'OrgMembershipsCloudClient.ts:12',
   'TeamInvitationsCloudClient.ts:10',
+  'cloud/ConversationAgentDmsCloudClient.ts:197',
   'cloud/cloudDataSync.ts:31',
   'cloud/cloudDataSync.ts:32',
   'cloud/cloudDataSync.ts:40',
@@ -231,6 +232,38 @@ describe('Sulla Cloud desktop route policy', () => {
       ['POST', '/conversation-servers/server-1/channels/channel-1/agents'],
       ['GET', '/conversation-servers/server-1/channels/channel-1/agents/extra'],
       ['POST', '/conversation-servers/server-1/channels/channel-1/messages/message-1/thread/extra'],
+    ];
+    for (const [method, route] of denied) {
+      expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);
+    }
+  });
+
+  it('allows only the scoped Cloud routes required for channel-free agent DMs', () => {
+    // risk: authorization and delivery; DM directory/send/catch-up must reach Workers' membership and ownership checks,
+    // while sibling paths and wrong methods stay blocked by the local vault broker.
+    const pageWithCursor = new URL('/conversation-servers/agent-dms/dm-1/messages?after=7&limit=100&includeReplies=1', 'https://sulla.test').pathname;
+    const directoryForOrg = new URL('/conversation-servers/agents?orgId=org-1', 'https://sulla.test').pathname;
+    const allowed: Array<[string, string]> = [
+      ['GET', '/conversation-servers/agents'],
+      ['GET', directoryForOrg],
+      ['POST', '/conversation-servers/agent-dms/messages'],
+      ['GET', '/conversation-servers/agent-dms'],
+      ['GET', pageWithCursor],
+    ];
+    for (const [method, route] of allowed) {
+      expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(true);
+    }
+    const denied: Array<[string, string]> = [
+      ['POST', '/conversation-servers/agents'],
+      ['DELETE', '/conversation-servers/agents'],
+      ['POST', '/conversation-servers/agent-dms'],
+      ['GET', '/conversation-servers/agent-dms/messages'],
+      ['PUT', '/conversation-servers/agent-dms/messages'],
+      ['POST', '/conversation-servers/agent-dms/dm-1/messages'],
+      ['DELETE', '/conversation-servers/agent-dms/dm-1'],
+      ['GET', '/conversation-servers/agent-dms/dm-1/messages/extra'],
+      ['GET', '/conversation-servers/agent-dms/dm%2F1/messages'],
+      ['GET', '/conversation-servers/agents/registration-1'],
     ];
     for (const [method, route] of denied) {
       expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);

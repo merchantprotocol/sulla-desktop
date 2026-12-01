@@ -47,20 +47,29 @@ describe('LoopProviderResolution', () => {
     expect(attempts).toBe(2);
   });
 
-  it('does not include dependency error details when provider resolution ultimately fails', async() => {
+  it('names the last underlying failure, redacted, and keeps it as the cause', async() => {
+    // risk: an undiagnosable provider failure ("failed at turnProviderResolver.resolve" and nothing else)
     const resolution = new LoopProviderResolution({ timeoutMs: 300, attemptTimeoutMs: 100, maxAttempts: 3, retryBackoffMs: [0, 0] });
-    const privateDetail = 'must-not-appear-in-provider-error';
+    const secret = 'sk-proj-abcdefghijklmnopqrstuvwxyz0123';
+    const underlying = new Error(`claude-code client is not installed (worker image check failed; token=${ secret })`);
+    let attempts = 0;
     let failure: unknown;
 
     try {
-      await resolution.run(({ stage }) => stage('turnProviderResolver.resolve', async() => { throw new Error(privateDetail) }));
+      await resolution.run(({ stage }) => stage('turnProviderResolver.resolve', async() => { attempts++; throw underlying }));
     } catch (error) {
       failure = error;
     }
 
+    expect(attempts).toBe(3);
     expect(failure).toBeInstanceOf(LoopProviderResolutionError);
-    expect((failure as Error).message).toContain('turnProviderResolver.resolve');
-    expect((failure as Error).message).not.toContain(privateDetail);
+    expect(failure).toMatchObject({ stage: 'turnProviderResolver.resolve', attempts: 3, timedOut: false });
+    expect((failure as Error).message).toContain('failed at turnProviderResolver.resolve after 3 attempt(s)');
+    expect((failure as Error).message).toContain('claude-code client is not installed');
+    expect((failure as Error).cause).toBe(underlying);
+    // risk: credential leak through error text
+    expect((failure as Error).message).not.toContain(secret);
+    expect((failure as LoopProviderResolutionError).reason).not.toContain(secret);
   });
 
   it('does not count a suspended wall-clock timer as an active timeout after resume', async() => {
