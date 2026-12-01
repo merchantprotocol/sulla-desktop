@@ -51,7 +51,8 @@ import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 
 import type { BaseThreadState, NodeResult } from './Graph';
 import type { ModelDecision } from '../languagemodels/modelPrecedence';
-import { SafeToolLabel, type TurnTiming } from '../services/TurnTiming';
+import { SafeToolLabel, TurnTimingRouteLabel, type TurnTiming } from '../services/TurnTiming';
+import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import type { StreamContext } from '../controllers/Extractor';
 import { turnAgentDefinitionMemo } from './turnAgentDefinitionMemo';
 import { turnProviderResolver } from './TurnProviderResolver';
@@ -524,6 +525,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     name: string,
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
+    private readonly turnTimingRouteLabel: TurnTimingRouteLabel = new TurnTimingRouteLabel(cliPinnedModelId),
   ) {
     this.id = id;
     this.name = name;
@@ -1920,6 +1922,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const metadata = state.metadata as any;
     const turnTiming = (state as any).__turnTiming ?? metadata.turnTiming;
     const providerId = String(provider.getProviderId?.() ?? '').toLowerCase();
+    // Label the turn with the route this call actually runs on (the primary route has no agent-config provider).
+    if (typeof turnTiming?.recordModelRoute === 'function') {
+      turnTiming.recordModelRoute(this.turnTimingRouteLabel.route(providerId, provider.getModel?.()));
+    }
     const stepProvider = providerId.includes('codex') ? 'codex' : providerId.includes('claude') ? 'claude' : 'api';
     metadata.toolStepProvider = stepProvider;
     const stepRunId = typeof turnTiming?.runId === 'string' ? turnTiming.runId

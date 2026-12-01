@@ -32,6 +32,39 @@ export interface TurnTimingProviderRequestSink {
   endProviderRequest(bridgeRequestId: string, status: number | null, bodyBytes: number | null): void;
 }
 
+/** Resolves a provider-relative model choice (tier alias, CLI default) to an exact model id. */
+export type TurnTimingModelIdResolver = (providerId: string, model: string | null | undefined) => string | undefined;
+
+export interface TurnTimingRoute {
+  provider: TurnTimingProvider;
+  model: string | null;
+}
+
+/**
+ * Maps a provider id and model choice to the stable TurnTiming labels.
+ * CLI providers (Claude Code, Codex) go through the injected resolver so tier
+ * aliases become exact ids and the CLI's own "default" stays unknown (null).
+ */
+export class TurnTimingRouteLabel {
+  constructor(private readonly cliModelId: TurnTimingModelIdResolver) {}
+
+  provider(providerId: string | null | undefined): TurnTimingProvider {
+    const name = String(providerId ?? '').trim().toLowerCase();
+    if (name === 'codex') return 'codex';
+    if (name.includes('claude')) return 'claude';
+    return ['openai', 'anthropic', 'api'].includes(name) ? 'api' : 'other';
+  }
+
+  route(providerId: string | null | undefined, model: string | null | undefined): TurnTimingRoute {
+    const name = String(providerId ?? '').trim().toLowerCase();
+    const provider = this.provider(name);
+    const resolved = provider === 'codex' || provider === 'claude'
+      ? this.cliModelId(name, model) ?? null
+      : typeof model === 'string' && model.trim() ? model.trim() : null;
+    return { provider, model: resolved };
+  }
+}
+
 export interface TurnTimingOptions {
   clock: TurnTimingClock;
   perfLog: TurnTimingLog;
@@ -184,6 +217,19 @@ export class TurnTiming implements TurnTimingProviderRequestSink {
     if (this.finished) return;
     this.provider = provider;
     this.model = typeof model === 'string' && model.trim() ? model.trim() : null;
+  }
+
+  /**
+   * Record the route a model call actually ran on. Dispatch-time labels are a
+   * guess from the turn's agent config, which is empty for the primary route;
+   * the provider service that served the call is the source of truth. A known
+   * model from the dispatch label is kept when the service reports none.
+   */
+  recordModelRoute(route: TurnTimingRoute): void {
+    if (this.finished) return;
+    const sameProvider = route.provider === this.provider;
+    this.provider = route.provider;
+    this.model = route.model ?? (sameProvider ? this.model : null);
   }
 
   beginProviderRequest(bridgeRequestId: string): void {
