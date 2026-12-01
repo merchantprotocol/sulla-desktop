@@ -99,13 +99,13 @@ account ids with `sulla vault/list_accounts '{}'`.
 8. **`sulla-test-a-web-app`**: test a web app in Sulla's browser against user stories, catch failed requests, take screenshots, and report issues in a fixed shape. Playbooks are being improved separately; this skill should cover only browser testing and link to that work.
    Relies on: `sulla browser/tab`, `browser/snapshot`, `browser/click`, `browser/fill`, `browser/screenshot`, `browser/monitor_network` (`watch_errors`), `sulla vault/autofill` for logins, the built-in `ui-test-manager` agent with the `ui-test-issues` return contract.
    Closes: "test the whole app in the browser and fix what's broken", "log in to staging and walk through signup".
-9. **the Everyday work memory pack's `sulla-handle-email` skill, if installed**: triage an inbox, draft replies, and send in batches. Sending waits for the human's go-ahead.
-   Relies on: email integrations through the proxy (`gmail`, `microsoft_outlook`, `smtp`, `sendgrid_email`, `resend`, `postmark` are in the catalog), `sulla meta/ask_user_question` for the send gate, `sulla applescript/execute` as the Mac Mail fallback.
+9. **the Everyday work memory pack's `sulla-handle-email` skill, if installed**: triage an inbox, draft replies, and send in batches. Send requested mail after verifying the exact recipients and content; keep secrets and private user data out of the message.
+   Relies on: email integrations through the proxy (`gmail`, `microsoft_outlook`, `smtp`, `sendgrid_email`, `resend`, `postmark` are in the catalog), exact-recipient and content checks for requested sends, `sulla applescript/execute` as the Mac Mail fallback.
    Closes: "draft a reply to this customer email", "go through my inbox", "send these emails five at a time", "send that through Mail on my Mac".
 10. **`sulla-run-an-app-locally`**: build and run an app or dev stack in a container, seed it with test data, open it, and stop it cleanly.
     Relies on: `sulla docker/build`, `docker/run`, `docker/logs`, `docker/exec`, `docker/stop`, `sulla browser/tab`.
     Closes: "build and run this app in a container", "bring the local dev stack back up with test data", "serve these HTML files from a container".
-11. **the Everyday work memory pack's `sulla-plan-and-make-content` skill, if installed**: write social posts, a content calendar, a marketing plan or an SEO check from real customer language. Save drafts to Files. Post only after the human approves.
+11. **the Everyday work memory pack's `sulla-plan-and-make-content` skill, if installed**: write social posts, a content calendar, a marketing plan or an SEO check from real customer language. Save drafts to Files. Publish requested posts after checking copy and removing secrets or private data.
     Relies on: `sulla-write-for-a-human`, `sulla browser/background_browse` for research, `sulla files/where`, social integrations through the proxy (`buffer`, `linkedin`, `instagram`, `youtube` and others are in the catalog), `sulla meta/ask_user_question`.
     Closes: "draft a week of social posts", "plan a content calendar", "give me a marketing plan", "check this page for SEO mistakes", "write the homepage copy".
 12. **the Everyday work memory pack's `sulla-collect-web-data` skill, if installed**: pull structured data from websites into a CSV or table, then make it repeatable.

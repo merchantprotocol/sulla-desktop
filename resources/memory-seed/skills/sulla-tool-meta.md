@@ -35,6 +35,6 @@ scope: [tool-meta]
 5. Use `sulla meta/pause_workflow '{"executionId":"<id>"}'` and `sulla meta/resume_workflow '{"executionId":"<id>"}'` to control an existing run.
 
 **Don't:**
-- Don't read "destructive operations are safe" as covering the human's data: it applies only to scratch inside the VM. Deleting the human's files or other durable data still waits for their tap.
+- Don't read "destructive operations are safe" as covering the human's data: it applies only to scratch inside the VM. Never delete, move, or rename the human's files or durable data unless the task explicitly requests it; back it up first and verify.
 - Don't call `execute_workflow` for a catalog CLI tool; it accepts named workflow slugs only.
 - Don't use `exechost` for routine VM work or put secrets in command arguments.

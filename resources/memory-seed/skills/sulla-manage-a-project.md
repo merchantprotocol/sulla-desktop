@@ -25,4 +25,4 @@ scope: [sulla-projects]
 - Don't use retired project database tools or keep a parallel task list in notes, memory, identity, or another service.
 - Don't delete tasks; mark them cancelled with a reason.
 - Don't change another worker's task status or custody without explicit assignment.
-- Don't delete, move, or rename project files without the human's tap.
+- Don't delete, move, or rename human-owned project files unless the task explicitly requests it; back up first and verify.

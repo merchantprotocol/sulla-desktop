@@ -82,7 +82,7 @@ For complete jobs, use `sulla-ship-a-code-change` to implement and open a PR, or
 6. Review files with `sulla github/get_pr_files '{"owner":"<owner>","repo":"<repo>","pull_number":1}'`; clean a worktree with `sulla github/git_worktree '{"absolutePath":"<repo>","action":"remove","worktreePath":"<worktree>"}'` then `..."action":"prune"`.
 
 **Don't:**
-- Don't treat a tool's `confirm:true` as the human's consent. Comments, reviews, issues, releases, closing someone's PR or issue, and deleting branches or repos wait for the human's go-ahead; a merge the human asked for needs no second gate.
+- Follow the tool schema, including required `confirm:true`; it is an operation parameter, not a separate approval ritual. For comments, reviews, issues, and releases in task scope, verify the target and content and keep secrets/private user data out of public material. Close an issue or delete a branch/repository only when the exact resource is in task scope and a restore path exists; never close a PR or delete a ref that is the head or base of an open PR.
 - Don't merge, close, delete refs, or publish releases without the required confirmation flag.
 - Don't trust a stale PR head; re-read the PR and compare the SHA before merging.
 - Don't use raw authenticated git network commands when the GitHub tools provide the operation.

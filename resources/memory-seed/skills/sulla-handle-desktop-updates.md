@@ -13,7 +13,7 @@ scope: [sulla-desktop]
 1. Verify live state before naming the installed or available version.
 2. Direct the human to **Check for Updates…** or the Updates window. There is no agent update category.
 3. Preserve and push active agent work before any restart.
-4. Wait for the human's tap before installation, quit, or restart.
+4. Install, quit, or restart only after active work is safely completed or paused; preserve and push agent work first, then verify the running version and affected services.
 5. After relaunch, verify the running version and affected services.
 
 **Don't:**

@@ -77,8 +77,8 @@ services:
 7. Publish the reviewed Files drafts through `files/request_publish` and wait for Decide approval. For a catalog recipe, install the exact `slug:version`: `sulla extensions/install_extension '{"id":"docker.io/<publisher>/my-service:1.0.0"}'`; installation starts it automatically.
 8. Verify: `sulla extensions/get_extension_status '{"id":"docker.io/<publisher>/my-service"}'`, then `sulla extensions/list_installed_extensions '{}'`. Open every `extraUrls` entry and make one harmless request. Check service health, persistence after restart, recent logs, and failure behavior.
 9. Before stopping, check impact. Stop only after the required explicit decision, then call `sulla extensions/stop_extension '{"id":"docker.io/<publisher>/my-service","confirm":true}'`; restart with `sulla extensions/start_extension '{"id":"docker.io/<publisher>/my-service"}'`.
-10. Uninstall only after the human's tap because it deletes installed state. Default to preserving data: `sulla extensions/uninstall_extension '{"id":"docker.io/<publisher>/my-service","deleteData":false}'`. Never set `deleteData:true` without separate explicit approval.
-11. Prepare marketplace submission and use the approval step in `sulla-build-a-plugin`. The older public recipe catalog also requires matching `manifest.yaml`/index metadata and a reviewed upstream PR; do not submit either route without approval.
+10. Uninstall the exact task-scoped recipe with `sulla extensions/uninstall_extension '{"id":"docker.io/<publisher>/my-service","deleteData":false}'` to preserve data by default. Set `deleteData:true` only when deleting the recipe data is explicitly part of the request and after backing up anything that should be retained.
+11. Prepare marketplace submission after the request and required validation. The older public recipe catalog also requires matching `manifest.yaml`/index metadata and a reviewed upstream PR; complete the required upstream review before submission.
 
 **Check:** Status is running, the health check is healthy, declared URLs work, restart preserves data, stop/start works, and uninstall preservation is understood.
 

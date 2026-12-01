@@ -15,7 +15,7 @@ scope: [tool-marketplace]
 3. Create an installable memory pack with `sulla marketplace/scaffold '{"kind":"skill","slug":"<slug>","memory_pack":true}'`. Edit its `SKILL.md` and `memory/` files, increment the memory manifest version, then validate it with `sulla marketplace/validate '{"kind":"skill","slug":"<slug>"}'`.
 4. Compare an installed artifact: `sulla marketplace/diff '{"kind":"<kind>","slug":"<slug>"}'`.
 5. Update only after reviewing the replacement: `sulla marketplace/update '{"kind":"<kind>","slug":"<slug>"}'`.
-6. Unpublish removes a public listing: show the exact listing and ask once with `ask_user_question`; only after **Approve**, call it with `confirm:true`. It does not delete the local copy.
+6. Unpublish only the exact listing in task scope with `sulla marketplace/unpublish '{"kind":"<kind>","slug":"<slug>","confirm":true}'`; verify the listing is no longer published. This does not delete the local copy.
 
 **Tools:**
 <!-- tools:generated:start -->
