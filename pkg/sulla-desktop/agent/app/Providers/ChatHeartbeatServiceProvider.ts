@@ -10,7 +10,7 @@ import { HeartbeatNoticeBuilder } from '../../services/HeartbeatNoticeBuilder';
 import type { ChatHeartbeatThreadTask } from '../../services/ChatHeartbeatRegistrationService';
 import { ChatHeartbeatJobRepository, type ChatHeartbeatJobRecordStore } from '../Repositories/ChatHeartbeatJobRepository';
 import { ChatHeartbeatRepository, type ChatHeartbeatRecord, type ChatHeartbeatRecordStore } from '../Repositories/ChatHeartbeatRepository';
-import { GraphRegistry } from '../../services/GraphRegistry';
+import { BackendGraphWebSocketService } from '../../services/BackendGraphWebSocketService';
 import { getWebSocketClientService } from '../../services/WebSocketClientService';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { postgresClient } from '../../database/PostgresClient';
@@ -70,10 +70,7 @@ export class ChatHeartbeatServiceProvider {
         if (active) acquireChatActivity(`chat-heartbeat:${ id }`);
         else releaseChatActivity(`chat-heartbeat:${ id }`);
       },
-      isBusy: (id) => {
-        const record = GraphRegistry.get(id);
-        return !!record && record.state?.metadata?.cycleComplete !== true;
-      },
+      isBusy: id => BackendGraphWebSocketService.isThreadExecutionOwned(id),
       deliver: delivery.deliver.bind(delivery),
       pendingWait: async({ jobId, taskIndex }) =>
         Boolean(await (await import('../../services/AgentWaitServices')).agentWaitProvider.repository.pending(jobId, taskIndex)),

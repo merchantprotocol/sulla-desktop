@@ -14,10 +14,10 @@ import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
-vi.mock('@pkg/agent/services/GraphRegistry', () => ({ GraphRegistry: { get: vi.fn() } }));
 const mocks = vi.hoisted(() => ({ pending: vi.fn(async() => true), wake: vi.fn(async() => true) }));
 vi.mock('@pkg/agent/services/AgentWaitServices', () => ({ agentWaitProvider: { repository: { pending: mocks.pending } } }));
 vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({
+  BackendGraphWebSocketService: { isThreadExecutionOwned: () => false },
   getBackendGraphWebSocketService: () => ({ wakeParkedAgent: mocks.wake }),
 }));
 

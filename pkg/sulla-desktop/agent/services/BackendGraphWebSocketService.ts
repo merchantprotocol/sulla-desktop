@@ -442,13 +442,27 @@ export class BackendGraphWebSocketService {
     }));
   }
 
+  /** Scheduler probe: inspect ownership without starting the WebSocket service. */
+  static isThreadExecutionOwned(threadId: string): boolean {
+    return (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId) ?? false)
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+  }
+
+  private static hasRuntimeOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    const metadata = state?.metadata as (AgentGraphState['metadata'] & { runtimeRunnerActive?: boolean; delegatedRunActive?: boolean }) | undefined;
+    return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(threadId);
+  }
+
+  private hasActiveRunForThread(threadId: string): boolean {
+    const suffix = `|${ threadId }`;
+    return [...this.activeAborts.keys()].some(key => key.endsWith(suffix));
+  }
+
   private hasParentInputRun(channelId: string, threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
-    const metadata = state?.metadata as any;
     return this.hasActiveRun(channelId, threadId)
       || this.hasActiveRunOnAnotherChannel(channelId, threadId)
-      || Boolean(metadata?.runtimeRunnerActive)
-      || Boolean(metadata?.delegatedRunActive)
-      || agentJobLifecycle.hasLiveWaiter(threadId);
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId, state);
   }
 
   /** Route durable manager messages into a live graph without acknowledging before a provider boundary. */
@@ -2101,7 +2115,9 @@ export class BackendGraphWebSocketService {
     // Otherwise create a new one and notify the frontend via thread_created.
     const isNewThread = !threadIdFromMsg;
     const threadId = threadIdFromMsg || nextThreadId();
-    if (!decisionTurn && !restartTurn && metadata?.source !== 'sub_agent_completion') {
+    // A heartbeat is disposable until its final admission fence. Leave queued
+    // child results to completion dispatch or the normal post-turn continuation.
+    if (!heartbeat && !decisionTurn && !restartTurn && metadata?.source !== 'sub_agent_completion') {
       const pendingCompletions = takeAgentCompletions(channelId, threadId);
       if (pendingCompletions.length) {
         metadata = {
@@ -2148,7 +2164,7 @@ export class BackendGraphWebSocketService {
     // duration rather than lying 'parked' while it is actually executing.
     let wakeTurnToRepark: { jobId: string; taskIndex: number } | undefined;
 
-    const isCurrentRun = () => (!(decisionTurn || restartTurn) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
+    const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
     const assertDecisionOwner = () => {
       if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))) {
         const interrupted = new Error('Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
@@ -2525,9 +2541,8 @@ export class BackendGraphWebSocketService {
         }
       } else if (err?.name !== 'AbortError') {
         console.error(`[BackendGraphWS] Agent execution FAILED on ${ channelId }:`, err);
-        // The turn is over even though it failed (including failures before
-        // the graph ran). Leaving cycleComplete false kept the thread "busy"
-        // and its chat heartbeat paused forever.
+        // The turn is over even though it failed. Keep the graph's lifecycle
+        // state accurate independently of execution ownership.
         if (state && isCurrentRun()) {
           state.metadata.cycleComplete = true;
           state.metadata.waitingForUser = true;
