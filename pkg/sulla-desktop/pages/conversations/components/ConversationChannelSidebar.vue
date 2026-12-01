@@ -32,7 +32,7 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
       <div class="nm2">
         <b>
           {{ server.name }}
-          <span v-if="server.verified" class="verified" title="Verified by Sulla"><svg viewBox="0 0 24 24"><path d="M8.5 12.2l2.4 2.3 4.6-4.8" /></svg></span>
+          <span v-if="server.verified" class="verified" title="Verified by Sulla"><svg viewBox="0 0 24 24" fill="currentColor" aria-label="Verified"><path d="M12 2l2.4 1.8 3-.2.9 2.9 2.5 1.7-1 2.8 1 2.8-2.5 1.7-.9 2.9-3-.2L12 22l-2.4-1.8-3 .2-.9-2.9-2.5-1.7 1-2.8-1-2.8 2.5-1.7.9-2.9 3 .2z" /><path d="M8.5 12.2l2.4 2.3 4.6-4.8" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" /></svg></span>
         </b>
         <small class="server-kind">
           <svg v-if="server.visibility === 'organization'" class="i" viewBox="0 0 24 24"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M2 21h20" /></svg>
@@ -135,8 +135,9 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
 .server-kind .i{width:11px;height:11px}
 .shead .btn{padding:4px 6px}
 .i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.verified{display:inline-grid;place-items:center;width:14px;height:14px;border-radius:50%;background:var(--accent);color:var(--card-solid)}
-.verified svg{width:11px;height:11px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+/* The mockup's verified badge (I.badge), the same glyph as on Discover cards. */
+.verified{color:var(--accent);display:inline-grid}
+.verified svg{width:14px;height:14px}
 .cat{font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);padding:12px 8px 4px;display:flex;align-items:center;gap:4px}
 .cat .i{width:11px;height:11px}
 .cat button{margin-left:auto;border:0;background:transparent;color:var(--dim);padding:0 2px;font-size:15px;line-height:1}

@@ -88,6 +88,16 @@ describe('ConversationServersCloudClient', () => {
     ]);
   });
 
+  it('passes a real Discover member count through and drops a malformed one', async() => {
+    // risk: data accuracy; Discover must show Cloud's real member count or none, never a made-up or garbled number
+    const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [
+      { id: 'counted', name: 'Counted', visibility: 'public', discovery: 'listed', joined: false, memberCount: 4812 },
+      { id: 'text', name: 'Text', visibility: 'public', discovery: 'listed', joined: false, memberCount: '4812' },
+      { id: 'none', name: 'None', visibility: 'public', discovery: 'listed', joined: false },
+    ] }), { status: 200 }), deviceId, noDelay);
+    expect((await client.discover()).map(server => [server.id, server.memberCount])).toEqual([['counted', 4812], ['text', undefined], ['none', undefined]]);
+  });
+
   it('puts nothing on the rail when Cloud ignores scope=joined and omits the joined flag', async() => {
     // risk: membership; an older Cloud answering with its browse list must fail closed, not leak non-members onto the rail
     const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [

@@ -19,16 +19,7 @@ const emit = defineEmits<ConversationServerDiscoveryEmits>();
 const searchInput = ref<HTMLInputElement | null>(null);
 const inviteInput = ref('');
 
-const plural = (count: number) => `${ count } ${ count === 1 ? 'server' : 'servers' }`;
 const searching = computed(() => props.query.trim().length > 0);
-const groups = computed(() => [
-  // Keep the approved sections visible when the live directory has no trusted
-  // metadata for them. Never infer official status or popularity.
-  { key: 'official', title: 'Official', note: 'Run by the Sulla team', cards: props.sections.official },
-  { key: 'popular', title: 'Popular this week', note: props.sections.popular.length ? plural(props.sections.popular.length) : '', cards: props.sections.popular },
-  // Preserve listed servers that have not received staff or popularity metadata.
-  ...(props.sections.others.length ? [{ key: 'others', title: 'All public servers', note: plural(props.sections.others.length), cards: props.sections.others }] : []),
-]);
 const joinLocked = computed(() => props.pendingServerId !== null || props.inviteBusy);
 
 function onSearch(event: Event): void {
@@ -95,7 +86,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
           {{ searching ? `No public servers match “${ query.trim() }”.` : 'No public servers are listed yet.' }}
         </div>
 
-        <template v-for="group in groups" :key="group.key">
+        <template v-for="group in props.groups" :key="group.key">
             <div class="dsec"><h2>{{ group.title }}</h2><small>{{ group.note }}</small></div>
             <div class="grid">
               <div v-for="card in group.cards" :key="card.id" class="scard">
@@ -109,6 +100,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
                       <svg viewBox="0 0 24 24" fill="currentColor" aria-label="Verified"><path d="M12 2l2.4 1.8 3-.2.9 2.9 2.5 1.7-1 2.8 1 2.8-2.5 1.7-.9 2.9-3-.2L12 22l-2.4-1.8-3 .2-.9-2.9-2.5-1.7 1-2.8-1-2.8 2.5-1.7.9-2.9 3 .2z" /><path d="M8.5 12.2l2.4 2.3 4.6-4.8" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" /></svg>
                     </span>
                   </b>
+                  <div v-if="card.memberCountLabel" class="st"><span>{{ card.memberCountLabel }}</span></div>
                 </div>
                 <div class="ft">
                   <span class="sp" />
@@ -166,7 +158,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
 .hero .art span{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;color:#3d4b59;font-weight:700;font-size:12px;box-shadow:var(--shadow-sm);background:linear-gradient(var(--tone),var(--tone)),var(--card-solid)}
 .dsec{display:flex;align-items:baseline;gap:10px;margin:24px 0 10px}
 .dsec h2{margin:0;font-size:15px;font-weight:700}
-.dsec small{color:var(--dim)}
+.dsec small{color:var(--dim);font-size:10.83px} /* the mockup's browser `smaller` of 13px; the app preflight's 80% gives 10.4px */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
 .scard{border:1px solid var(--line);border-radius:14px;background:var(--card-solid);box-shadow:var(--shadow-sm);overflow:hidden;display:flex;flex-direction:column}
 .scard:hover{box-shadow:var(--shadow);border-color:var(--accent-line)}
@@ -175,6 +167,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
 .scard .bd{padding:24px 14px 12px;display:grid;gap:6px;flex:1}
 .scard b{font-size:14px;display:flex;align-items:center;gap:6px;min-width:0}
 .scard b .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scard .st{display:flex;gap:10px;font-size:11.5px;color:var(--muted);align-items:center;flex-wrap:wrap}
 .scard .ft{display:flex;align-items:center;gap:6px;padding:10px 14px;border-top:1px solid var(--line)}
 .sp{flex:1}
 .verified{color:var(--accent);display:inline-grid}

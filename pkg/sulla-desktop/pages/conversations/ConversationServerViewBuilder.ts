@@ -64,6 +64,8 @@ export class ConversationServerViewBuilder {
         id: server.id,
         name: server.name,
         visibility: server.visibility,
+        // Staff-designated by Sulla (Cloud's official registry): the mockup's verified badge after the name.
+        ...(server.visibility === 'public' && server.discoverMetadata?.official === true ? { verified: true } : {}),
         ...(memberCount > 0 ? { memberCount } : {}),
         ...(memberCountLabel ? { memberCountLabel } : {}),
         // Only owners and admins may change the server default (Workers: mayManage), so others get no settings cog.

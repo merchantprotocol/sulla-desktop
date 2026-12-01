@@ -107,4 +107,44 @@ describe('DiscoveryDirectoryModel', () => {
     again.load([listed('s0', 'Renamed')]);
     expect(again.sections().others[0].tone).toBe(cards[0].tone);
   });
+
+  it('leaves out an empty Official or Popular this week, as the mockup never draws an empty section', () => {
+    // risk: data accuracy; an empty section heading suggests staff or ranked servers that do not exist
+    const model = new DiscoveryDirectoryModel(() => NOW);
+    model.load([listed('plain', 'Plain'), listed('other', 'Other')]);
+    expect(model.groups().map(group => [group.key, group.title, group.note, ids(group.cards)])).toEqual([
+      ['others', 'All public servers', '2 servers', ['plain', 'other']],
+    ]);
+    model.load([
+      listed('staff', 'Staff', { discoverMetadata: { official: true } }),
+      listed('hot', 'Hot', { discoverMetadata: { popularity: { rank: 1, expiresAt: future } } }),
+      listed('plain', 'Plain'),
+    ]);
+    expect(model.groups().map(group => [group.key, group.title, group.note])).toEqual([
+      ['official', 'Official', 'Run by the Sulla team'],
+      ['popular', 'Popular this week', '1 server'],
+      ['others', 'All public servers', '1 server'],
+    ]);
+    expect(model.groups('hot').map(group => group.key)).toEqual(['popular']);
+    expect(model.groups('nothing like this')).toEqual([]);
+    model.load([]);
+    expect(model.groups()).toEqual([]);
+  });
+
+  it('labels a card with Cloud\'s real member count and draws no count for a missing or malformed one', () => {
+    // risk: data accuracy; the card must never show a placeholder or invented member count
+    const model = new DiscoveryDirectoryModel(() => NOW);
+    model.load([
+      listed('big', 'Big', { memberCount: 4812 }),
+      listed('one', 'One', { memberCount: 1 }),
+      listed('none', 'None'),
+      listed('text', 'Text', { memberCount: '4812' }),
+      listed('neg', 'Negative', { memberCount: -3 }),
+      listed('frac', 'Fraction', { memberCount: 2.5 }),
+      listed('zero', 'Zero', { memberCount: 0 }),
+    ]);
+    expect(model.sections().others.map(card => [card.id, card.memberCountLabel])).toEqual([
+      ['big', '4,812 members'], ['one', '1 member'], ['none', null], ['text', null], ['neg', null], ['frac', null], ['zero', null],
+    ]);
+  });
 });

@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { DiscoverySections, DiscoveryServerCard, DiscoveryTone } from './components/ConversationServerDiscovery.types';
+import { ConversationMemberCountLabel } from './ConversationMemberCountLabel';
+import type { DiscoverySectionGroup, DiscoverySections, DiscoveryServerCard, DiscoveryTone } from './components/ConversationServerDiscovery.types';
 
 type Clock = () => number;
 
@@ -17,7 +18,10 @@ export class DiscoveryDirectoryModel {
   private static readonly TONES = 6;
   private cards: DiscoveryServerCard[] = [];
 
-  constructor(private readonly now: Clock = () => Date.now()) {}
+  constructor(
+    private readonly now: Clock = () => Date.now(),
+    private readonly memberCounts: ConversationMemberCountLabel = new ConversationMemberCountLabel(),
+  ) {}
 
   /** Replaces the directory with a fresh Cloud response. */
   load(rows: unknown): void {
@@ -55,6 +59,21 @@ export class DiscoveryDirectoryModel {
     return { official, popular, others, matched: matches.length };
   }
 
+  /**
+   * The sections the grid draws, in the mockup's order. The mockup never draws an empty section, so an
+   * Official or Popular this week with no cards is left out; listed servers with neither flag keep the
+   * build-only "All public servers" section (NOT-COVERED #15).
+   */
+  groups(query = ''): DiscoverySectionGroup[] {
+    const { official, popular, others } = this.sections(query);
+    const all: DiscoverySectionGroup[] = [
+      { key: 'official', title: 'Official', note: 'Run by the Sulla team', cards: official },
+      { key: 'popular', title: 'Popular this week', note: this.serverCount(popular.length), cards: popular },
+      { key: 'others', title: 'All public servers', note: this.serverCount(others.length), cards: others },
+    ];
+    return all.filter(group => group.cards.length > 0);
+  }
+
   heroTiles(): DiscoveryServerCard[] {
     const { official, popular, others } = this.sections();
     return [...official, ...popular, ...others].slice(0, DiscoveryDirectoryModel.HERO_TILES);
@@ -86,7 +105,17 @@ export class DiscoveryDirectoryModel {
       joined: value.joined === true,
       official: metadata.official === true,
       popularityRank: this.popularityRank(metadata.popularity),
+      memberCountLabel: this.memberCountLabel(value.memberCount),
     };
+  }
+
+  /** Only a real, positive whole number from Cloud gets a count row; anything else draws none (no placeholder). */
+  private memberCountLabel(value: unknown): string | null {
+    return typeof value === 'number' && Number.isSafeInteger(value) ? this.memberCounts.format(value) : null;
+  }
+
+  private serverCount(count: number): string {
+    return `${ count } ${ count === 1 ? 'server' : 'servers' }`;
   }
 
   private popularityRank(value: unknown): number | null {

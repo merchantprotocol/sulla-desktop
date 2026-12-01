@@ -14,9 +14,11 @@ export type ConversationServerDiscoverMetadata = { official?: true; popularity?:
 export type ConversationServerDto = {
   id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: ConversationServerNotificationLevel;
   discovery?: ConversationServerDiscovery; joined?: boolean; createdAt?: string; discoverMetadata?: ConversationServerDiscoverMetadata;
+  /** Optional: Cloud does not send it yet. Discover draws a member count only when it is a real number. */
+  memberCount?: number;
 };
 /** Display-only Discover row: owner and notification fields never leave the main process. */
-export type ConversationDiscoverServer = Pick<ConversationServerDto, 'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata'> & { visibility: 'public' };
+export type ConversationDiscoverServer = Pick<ConversationServerDto, 'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata' | 'memberCount'> & { visibility: 'public' };
 /** Membership confirmation Cloud returns for both public join and invite redemption. */
 export type ConversationServerMembershipResult = { serverId: string; joined: true };
 export type ConversationChannelDto = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[] };

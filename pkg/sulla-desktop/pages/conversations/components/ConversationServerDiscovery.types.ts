@@ -16,6 +16,16 @@ export interface DiscoveryServerCard {
   readonly official: boolean;
   /** Current, unexpired weekly popularity rank, or null. */
   readonly popularityRank: number | null;
+  /** "4,812 members" from Cloud's real member count, or null when Cloud sent none; the card draws no count row then. */
+  readonly memberCountLabel: string | null;
+}
+
+/** One Discover section as the grid draws it. Sections with no cards are never produced. */
+export interface DiscoverySectionGroup {
+  readonly key: 'official' | 'popular' | 'others';
+  readonly title: string;
+  readonly note: string;
+  readonly cards: readonly DiscoveryServerCard[];
 }
 
 /** The mockup's Discover sections, already filtered by the search query. */
@@ -34,6 +44,8 @@ export type DiscoveryLoadState = 'loading' | 'ready' | 'error';
 export interface ConversationServerDiscoveryProps {
   readonly state: DiscoveryLoadState;
   readonly sections: DiscoverySections;
+  /** The sections to draw, in order; an empty Official or Popular this week is left out, as in the mockup. */
+  readonly groups: readonly DiscoverySectionGroup[];
   /** Up to six real listed servers for the hero tiles; empty hides the tiles. */
   readonly heroTiles: readonly DiscoveryServerCard[];
   readonly query: string;

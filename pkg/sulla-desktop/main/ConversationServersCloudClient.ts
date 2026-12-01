@@ -98,6 +98,7 @@ export class ConversationServersCloudClient {
         discovery: server.discovery,
         joined: server.joined,
         ...(server.discoverMetadata ? { discoverMetadata: server.discoverMetadata } : {}),
+        ...(typeof server.memberCount === 'number' && Number.isSafeInteger(server.memberCount) && server.memberCount >= 0 ? { memberCount: server.memberCount } : {}),
       }));
   }
 
