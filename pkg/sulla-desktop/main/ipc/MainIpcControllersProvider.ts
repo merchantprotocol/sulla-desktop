@@ -7,6 +7,8 @@ import { BrowserWindow, dialog, ipcMain, webContents } from 'electron';
 import * as fs from 'fs/promises';
 
 import { AgentTabContractIpcController } from '../agentTabContractIpc';
+import { AgentTaskTranscriptIpcController } from '../agentTaskTranscriptIpc';
+import { AgentTaskTranscriptReader } from '../AgentTaskTranscriptReader';
 import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
@@ -33,6 +35,8 @@ import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { getBrowserSession } from '@pkg/main/browserTabs/browserSession';
 import { ChatArtifactModel } from '@pkg/agent/database/models/ChatArtifactModel';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
+import { AgentTraceHistory } from '@pkg/agent/app/Services/AgentTraceHistory';
+import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
 import { ConversationMessagesModel } from '@pkg/agent/database/models/ConversationMessagesModel';
 import { ConversationThreadStore } from '@pkg/agent/database/models/ConversationThreadStore';
 import { modelDefaultsState, resetModelDefaults, setModelDefaults } from '@pkg/agent/languagemodels/modelDefaults';
@@ -67,6 +71,7 @@ export class MainIpcControllersProvider {
   readonly integrationGrant:     IntegrationGrantIpcController;
   readonly supportSession:       SupportSessionIpcController;
   readonly agentTabContract:     AgentTabContractIpcController;
+  readonly agentTaskTranscript:  AgentTaskTranscriptIpcController;
   readonly tabs:                 TabsIpcController;
   readonly modelRouting:         ModelRoutingIpcController;
   readonly modelDefaults:        ModelDefaultsIpcController;
@@ -107,6 +112,12 @@ export class MainIpcControllersProvider {
     this.integrationGrant = new IntegrationGrantIpcController(raw, new IntegrationGrantPackageStore());
     this.supportSession = new SupportSessionIpcController(proxy, new SupportSessionCloudClient((method, path, init) => cloudRequest(method, path, init)), (message, details) => log.error(message, details));
     this.agentTabContract = new AgentTabContractIpcController(raw, { acknowledgeReady: acknowledgeAgentTabReady, snapshot: getAgentTabThreadSnapshot });
+    this.agentTaskTranscript = new AgentTaskTranscriptIpcController(raw, new AgentTaskTranscriptReader({
+      jobs:          agentJobProvider.jobs,
+      traceHistory:  new AgentTraceHistory(agentJobProvider.jobs, agentJobProvider.messaging),
+      conversations: ConversationHistoryModel,
+      logsDir:       resolveSullaLogsDir,
+    }), { isAppWindow: sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender) });
     this.tabs = new TabsIpcController(raw, tabRegistry as any, {
       allWebContents: () => webContents.getAllWebContents(),
       browserSession: () => getBrowserSession(),
