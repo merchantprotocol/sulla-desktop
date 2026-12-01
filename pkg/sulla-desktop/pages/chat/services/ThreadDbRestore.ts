@@ -11,7 +11,7 @@ import type { MessageId, ThreadId }      from '../types/chat';
 import type { RestoringThreadPersister } from './RestoringThreadPersister';
 
 /** What the restore needs from the open chat. */
-export type RestoringChat = Pick<ChatController, 'thread' | 'serialize' | 'persistThread' | 'mergeCanonicalHistory' | 'removalsBeforeMerge'>;
+export type RestoringChat = Pick<ChatController, 'thread' | 'serialize' | 'persistThread' | 'adoptMissingThread' | 'removalsBeforeMerge'>;
 
 export interface ThreadDbRestoreOptions {
   /** The tab's own thread id; the chat is already open under it, empty. */
@@ -21,7 +21,7 @@ export interface ThreadDbRestoreOptions {
   holder:  RestoringThreadPersister;
   /** Reads the durable copy (throws when the database is unavailable) and writes through the normal save path. */
   store:   { loadAsync(id: ThreadId): Promise<ThreadState | null>; save(state: ThreadState): void };
-  /** Merge a found copy into the open chat (the page keeps a model the human picked meanwhile). */
+  /** Merge a found copy into the open chat (settings a person changed meanwhile win). */
   adopt:   (state: ThreadState) => void;
   /** Point the tab at `id` once the restore settles. */
   linkTab: (id: ThreadId) => void;
@@ -40,7 +40,9 @@ const UNAVAILABLE: Outcome = { kind: 'unavailable' };
  * settles, the stored copy and everything made live meanwhile are merged and
  * saved once. A read that never settles ends as "database unavailable" after
  * a deadline: the id stays, and the live state is saved once as a partial
- * snapshot (append-only in the store, so it can't erase stored history).
+ * snapshot (append-only in the store, so it can't erase stored history) that
+ * carries only the settings a person changed (`settingsPatch`), so the store
+ * keeps its stored title, model, provider and agent.
  * A new chat started during the read, a closed tab, or an app quit each save
  * the old thread's live state under its own id instead of losing it.
  */
@@ -50,14 +52,11 @@ export class ThreadDbRestore {
 
   private settled = false;
   private deadline: ReturnType<typeof setTimeout> | undefined;
-  /** What the chat opened with, so a setting changed during the read can be told apart from a placeholder. */
-  private readonly placeholder: ThreadState;
   /** The old thread's live state, captured when the tab moved to a new chat during the read. */
   private detached: { live: ThreadState; removed: ReadonlySet<MessageId> } | null = null;
 
   constructor(private readonly opts: ThreadDbRestoreOptions) {
     opts.holder.hold(opts.id);
-    this.placeholder = opts.chat.serialize();
   }
 
   get id(): ThreadId {
@@ -121,14 +120,14 @@ export class ThreadDbRestore {
       this.opts.holder.release(this.opts.id);
       return;
     }
-    // Merge while saves are still held, so the merge (and a model the human picked,
-    // which the page re-applies) can't write on its own; one save follows.
+    // Merge while saves are still held, so the merge can't write on its own; one save follows.
     let held: ThreadState | null;
     try {
       if (outcome.kind === 'found') this.opts.adopt(outcome.state);
       // Nothing stored under the id: what the chat holds is the whole thread.
-      else if (outcome.kind === 'missing') chat.mergeCanonicalHistory([]);
-      // Unavailable: the chat stays partial, so its saves only append and the next open completes it.
+      else if (outcome.kind === 'missing') chat.adoptMissingThread();
+      // Unavailable: the chat stays partial with unknown settings, so its saves only append
+      // messages and the human-changed settings, and the next open completes it.
     } finally {
       // The latest held save is never dropped: the open chat holds a superset of it, so this one save carries it.
       held = this.opts.holder.release(this.opts.id);
@@ -145,8 +144,9 @@ export class ThreadDbRestore {
   private saveDetached(outcome: Outcome, held: ThreadState | null): void {
     const { live, removed } = this.detached!;
     if (!held && !this.hasContent(live)) return;
-    if (outcome.kind === 'found') return this.opts.store.save(new RestoredThreadMerger(removed).state(outcome.state, live, this.placeholder));
-    const { partialHistory: _partial, ...complete } = live;
+    if (outcome.kind === 'found') return this.opts.store.save(new RestoredThreadMerger(removed).state(outcome.state, live));
+    // Nothing stored: the live state is the whole thread, settings included.
+    const { partialHistory: _partial, settingsPatch: _patch, ...complete } = live;
     this.opts.store.save(outcome.kind === 'missing' ? complete : { ...live, partialHistory: true });
   }
 

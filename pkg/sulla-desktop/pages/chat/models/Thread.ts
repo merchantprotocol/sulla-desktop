@@ -12,6 +12,7 @@ import type { RunState } from './RunState';
 import type { VoiceState } from './VoiceState';
 import type { ThreadId, ArtifactId } from '../types/chat';
 import type { ChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import type { ThreadSettingsPatch } from './HumanThreadEdits';
 
 export interface ModelDescriptor {
   id:   string;
@@ -122,4 +123,10 @@ export interface ThreadState {
    * not know the full history. The store must not delete, renumber or overwrite rows from it.
    */
   partialHistory?:  boolean;
+  /**
+   * Write provenance only: the chat has not read this thread's stored settings yet (title,
+   * model, provider, agent, ...), so its own values are placeholders. The store keeps its stored
+   * settings and writes over them only these fields, which a person changed meanwhile.
+   */
+  settingsPatch?:   ThreadSettingsPatch;
 }

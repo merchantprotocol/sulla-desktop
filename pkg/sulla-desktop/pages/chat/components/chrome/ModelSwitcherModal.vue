@@ -148,7 +148,7 @@ watch(open, (isOpen) => {
 }, { immediate: true });
 
 function setRunLocation(event: Event): void {
-  controller.thread.value = { ...controller.thread.value, runLocation: (event.target as HTMLInputElement).checked ? 'container' : 'vm' };
+  controller.setRunLocationByHuman((event.target as HTMLInputElement).checked ? 'container' : 'vm');
 }
 
 async function pick(option: ModelOption): Promise<void> {
