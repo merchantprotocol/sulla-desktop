@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { ConversationServerAgentPolicy, ConversationServerCategory, ConversationServerDiscoveryState } from '../../shared/conversationServerProfileContract';
+import { ConversationServerProfileRules, type ConversationServerAgentPolicy, type ConversationServerCategory, type ConversationServerDiscoveryState } from '../../shared/conversationServerProfileContract';
 
 export type NotificationLevel = 'all' | 'mentions' | 'nothing';
 export type ConversationServer = {
@@ -15,6 +15,20 @@ export type ConversationServerMember = { userId: string; role: string };
 
 /** Applies the shared per-member → channel override → server default notification policy. */
 export class ConversationServersData {
+  constructor(private readonly profileRules: ConversationServerProfileRules = new ConversationServerProfileRules()) {}
+
+  /**
+   * Keeps a rail DTO's profile fields only when they pass the shared profile rules as a whole; otherwise the
+   * server carries none, so the editor starts from honest defaults instead of a malformed value.
+   */
+  withCheckedProfile(server: ConversationServer): ConversationServer {
+    const { description: _description, category: _category, discovery: _discovery, agentPolicy: _agentPolicy, a2aEnabled: _a2aEnabled, ...base } = server;
+    const profile = this.profileRules.readProfile(server);
+    if (!profile) return base;
+    const { name: _name, ...fields } = profile;
+    return { ...base, ...fields };
+  }
+
   mentionToken(userId: string): string { return `<@${userId}>`; }
 
   badge(level: NotificationLevel, unread: number, mentions: number): string {
