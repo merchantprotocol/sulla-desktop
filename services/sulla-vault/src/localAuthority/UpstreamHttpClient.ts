@@ -20,6 +20,7 @@ import { MAX_RESPONSE_BYTES } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
+import { BufferedBrokerResponseReader } from './BufferedBrokerResponseReader.js';
 import { CredentialBufferedResponseHandler } from './CredentialBufferedResponseHandler.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
@@ -32,28 +33,6 @@ class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
   request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest {
     return https.request(options, callback);
   }
-}
-
-/** Retain at most one bounded buffer, even if upstream sends tiny chunks. */
-class BufferedGitHubJson {
-  private buffer = Buffer.alloc(0);
-  private length = 0;
-
-  constructor(private readonly limit: number) {}
-
-  push(chunk: Buffer): void {
-    const needed = this.length + chunk.byteLength;
-    if (needed > this.limit) throw new LocalVaultError('response_too_large', 502, 'Broker response exceeded the size limit');
-    if (needed > this.buffer.byteLength) {
-      const next = Buffer.allocUnsafe(Math.min(this.limit, Math.max(needed, this.buffer.byteLength * 2, 64 * 1024)));
-      this.buffer.copy(next, 0, 0, this.length);
-      this.buffer = next;
-    }
-    chunk.copy(this.buffer, this.length);
-    this.length = needed;
-  }
-
-  bytes(): Buffer { return this.buffer.subarray(0, this.length); }
 }
 
 /**
@@ -69,6 +48,7 @@ export class UpstreamHttpClient {
     private readonly trustAnchor?: string | Buffer,
     private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsRequestFactory(),
     private readonly bufferedResponseHandler = new CredentialBufferedResponseHandler(),
+    private readonly bufferedResponseReader = new BufferedBrokerResponseReader(),
   ) {}
 
   async validateTarget(
@@ -377,60 +357,28 @@ export class UpstreamHttpClient {
           const githubJsonLimit = redactResponseBody && secrets.length > 0
             ? this.bufferedResponseHandler.githubJsonLimit(operation, responseType, response)
             : undefined;
-          const githubJson = githubJsonLimit === undefined ? undefined : new BufferedGitHubJson(githubJsonLimit);
-          const chunks: Buffer[] = [];
-          let size = 0;
-          let receivedEnd = false;
-          let failed = false;
-          const failIncomplete = () => {
-            if (receivedEnd || failed) return;
-            failed = true;
-            const error = new LocalVaultError('invalid_upstream_response', 502, 'Upstream JSON response ended before completion', 'upstream_response_incomplete');
-            this.host.inFlight.delete(request);
-            reject(error);
-            request.destroy(error);
-          };
-          if (githubJson) {
-            response.on('error', failIncomplete);
-            response.once('close', failIncomplete);
-          }
-          response.on('data', (chunk: Buffer) => {
-            if (failed) return;
-            if (githubJson) {
-              try { githubJson.push(chunk); }
-              catch (error) {
-                failed = true;
-                request.destroy(error as Error);
+          this.bufferedResponseReader.read(response, method, githubJsonLimit ?? maxResponseBytes, githubJsonLimit !== undefined, {
+            onError: (error, incomplete) => {
+              if (incomplete) {
+                this.host.inFlight.delete(request);
+                reject(error);
               }
-              return;
-            }
-            size += chunk.byteLength;
-            if (size > maxResponseBytes) request.destroy(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the size limit'));
-            else chunks.push(chunk);
-          });
-          response.on('end', () => {
-            if (failed) return;
-            const body = githubJson?.bytes();
-            const announcedLength = response.headers['content-length'];
-            if (body && (response.complete === false ||
-                (method !== 'HEAD' && response.statusCode !== 204 && response.statusCode !== 304 &&
-                 typeof announcedLength === 'string' && Number(announcedLength) !== body.byteLength))) {
-              failIncomplete();
-              return;
-            }
-            receivedEnd = true;
-            try {
-              this.host.requireGeneration(generation);
-              const result = this.bufferedResponseHandler.process(
-                body ?? Buffer.concat(chunks), response, responseType, secrets, redactResponseBody,
-                githubJsonLimit ?? maxResponseBytes, githubJson !== undefined,
-              );
-              this.host.inFlight.delete(request);
-              resolve({ status: response.statusCode ?? 502, ...result });
-            } catch (error) {
-              this.host.inFlight.delete(request);
-              reject(error);
-            }
+              request.destroy(error);
+            },
+            onBody: bytes => {
+              try {
+                this.host.requireGeneration(generation);
+                const result = this.bufferedResponseHandler.process(
+                  bytes, response, responseType, secrets, redactResponseBody,
+                  githubJsonLimit ?? maxResponseBytes, githubJsonLimit !== undefined,
+                );
+                this.host.inFlight.delete(request);
+                resolve({ status: response.statusCode ?? 502, ...result });
+              } catch (error) {
+                this.host.inFlight.delete(request);
+                reject(error);
+              }
+            },
           });
         },
         canRetry: () => allowPreTlsRetries && !signal?.aborted,
