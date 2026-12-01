@@ -11,6 +11,8 @@
 import type { AgentModelStatusValue } from './AgentModelStatus';
 import type { ResultTracking } from '../agentResults/AgentResultCard';
 
+export type AgentTaskTabStatus = 'queued' | 'running' | 'parked' | 'blocked' | 'completed' | 'error' | 'failed' | 'stopped' | 'lost';
+
 export type AgentStopAttribution = { agentId: string; threadId: string } | { system: string } | 'human';
 
 export type AgentRowState =
