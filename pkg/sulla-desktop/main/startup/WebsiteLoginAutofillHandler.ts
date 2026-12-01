@@ -8,6 +8,7 @@ import Logging from '@pkg/utils/logging';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
@@ -68,7 +69,8 @@ export class WebsiteLoginAutofillHandler {
       }
       const savedSite = websiteUrl?.value;
       const savedOrigin = this.websiteLoginMetadata.originFrom(savedSite);
-      if (!savedOrigin) return this.finish(accountId, false, false, false, 'missing_url');
+      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
+      if (!savedOrigin || !savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
 
       if (input.origin !== undefined) {
         if (!this.websiteLoginMetadata.matchesSite(savedSite, input.origin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
@@ -106,7 +108,7 @@ export class WebsiteLoginAutofillHandler {
       const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
       let keyConsumed = false;
       try {
-        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedOrigin));
+        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedSiteParts));
         if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
@@ -125,7 +127,7 @@ export class WebsiteLoginAutofillHandler {
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
-          this.buildFillScript(keySlot, savedOrigin, action),
+          this.buildFillScript(keySlot, savedSiteParts, action),
         );
         keyConsumed = true;
 
@@ -180,15 +182,20 @@ export class WebsiteLoginAutofillHandler {
   }
 
   /** Returns a public JWK only; the private key never crosses the renderer boundary. */
-  private buildKeySetupScript(keySlot: string, origin: string): string {
+  private buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     return `
       (async function() {
         var keySlot = ${ JSON.stringify(keySlot) };
         var matchesSite = ${ matchesSiteSource };
+        var savedSite = ${ JSON.stringify(savedSite) };
         try {
           var bridge = window.sullaBridge;
-          if (!matchesSite(${ JSON.stringify(origin) }, window.location.href) || !window.crypto || !window.crypto.subtle ||
+          if (!matchesSite(savedSite, {
+            protocol: window.location.protocol,
+            hostname: window.location.hostname,
+            port: window.location.port
+          }) || !window.crypto || !window.crypto.subtle ||
               !bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return null;
           var form = bridge.detectLoginForm();
           if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return null;
@@ -210,7 +217,7 @@ export class WebsiteLoginAutofillHandler {
   }
 
   /** Decrypts only inside the target page and returns the bridge's boolean. */
-  private buildFillScript(keySlot: string, origin: string, action: BrokerWebsiteLoginFillAction): string {
+  private buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const encryptedAction = JSON.stringify({
       version: action.version,
@@ -223,6 +230,7 @@ export class WebsiteLoginAutofillHandler {
         var keySlot = ${ JSON.stringify(keySlot) };
         var privateKey = window[keySlot];
         var matchesSite = ${ matchesSiteSource };
+        var savedSite = ${ JSON.stringify(savedSite) };
         try { delete window[keySlot]; } catch {}
         var aesKey = null;
         var wrappedKey = null;
@@ -232,7 +240,11 @@ export class WebsiteLoginAutofillHandler {
         var plaintext = '';
         var credentials = null;
         try {
-          if (!privateKey || !window.crypto || !window.crypto.subtle || !matchesSite(${ JSON.stringify(origin) }, window.location.href)) return false;
+          if (!privateKey || !window.crypto || !window.crypto.subtle || !matchesSite(savedSite, {
+            protocol: window.location.protocol,
+            hostname: window.location.hostname,
+            port: window.location.port
+          })) return false;
           var action = ${ encryptedAction };
           var decode = function(value) {
             var binary = window.atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));

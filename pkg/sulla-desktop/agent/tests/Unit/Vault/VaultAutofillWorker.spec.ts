@@ -73,10 +73,17 @@ class FakeTabViewManager {
   private readonly pageWindow: Record<string, any>;
 
   constructor(public targetUrl = 'https://login.example.test/sign-in', private readonly availableAssetId = 'tab-one') {
+    const location = new URL(targetUrl);
     this.pageWindow = {
       crypto: webcrypto,
       atob: globalThis.atob,
-      location: { origin: new URL(targetUrl).origin, href: targetUrl },
+      location: {
+        origin: location.origin,
+        href: targetUrl,
+        protocol: location.protocol,
+        hostname: location.hostname,
+        port: location.port,
+      },
       sullaBridge: {
         detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
         setValue: (handle: string, value: string) => {

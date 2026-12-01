@@ -3,7 +3,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 /** Canonical website routing metadata shared by the agent and Desktop fill paths. */
+export interface WebsiteLoginSiteParts {
+  protocol: 'http:' | 'https:';
+  hostname: string;
+  port: string;
+}
+
 export class WebsiteLoginMetadata {
+  sitePartsFrom(value: unknown): WebsiteLoginSiteParts | null {
+    if (typeof value !== 'string' || !value) return null;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+      return { protocol: url.protocol, hostname: url.hostname, port: url.port };
+    } catch {
+      return null;
+    }
+  }
+
   originFrom(value: unknown): string | null {
     if (typeof value !== 'string' || !value) return null;
     try {
@@ -16,21 +33,14 @@ export class WebsiteLoginMetadata {
 
   /** Same canonical host and effective port; HTTP and HTTPS are both permitted. */
   matchesSite(savedValue: unknown, tabValue: unknown): boolean {
-    if (typeof savedValue !== 'string' || !savedValue || typeof tabValue !== 'string' || !tabValue) return false;
-    try {
-      const saved = new URL(savedValue);
-      const tab = new URL(tabValue);
-      const savedIsWeb = saved.protocol === 'http:' || saved.protocol === 'https:';
-      const tabIsWeb = tab.protocol === 'http:' || tab.protocol === 'https:';
-      return savedIsWeb && tabIsWeb && saved.hostname === tab.hostname && saved.port === tab.port;
-    } catch {
-      return false;
-    }
+    const savedSite = this.sitePartsFrom(savedValue);
+    const tabSite = this.sitePartsFrom(tabValue);
+    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite);
   }
 
-  /** The method is closure-free so the page-side navigation guard uses this exact rule. */
+  /** The method is closure-free so the page-side location guard uses this exact rule. */
   browserMatcherSource(): string {
-    return `({${ Function.prototype.toString.call(this.matchesSite) }}).matchesSite`;
+    return `({${ Function.prototype.toString.call(this.matchesSiteParts) }}).matchesSiteParts`;
   }
 
   /** Missing and empty lists preserve legacy behavior; malformed values fail closed. */
@@ -45,5 +55,17 @@ export class WebsiteLoginMetadata {
     } catch {
       return null;
     }
+  }
+
+  /** Host and normalized port are compared identically in main and the page. */
+  private matchesSiteParts(savedValue: unknown, tabValue: unknown): boolean {
+    if (!savedValue || typeof savedValue !== 'object' || !tabValue || typeof tabValue !== 'object') return false;
+    const saved = savedValue as Record<string, unknown>;
+    const tab = tabValue as Record<string, unknown>;
+    const savedIsWeb = saved.protocol === 'http:' || saved.protocol === 'https:';
+    const tabIsWeb = tab.protocol === 'http:' || tab.protocol === 'https:';
+    return savedIsWeb && tabIsWeb && typeof saved.hostname === 'string' && typeof tab.hostname === 'string' &&
+      typeof saved.port === 'string' && typeof tab.port === 'string' &&
+      saved.hostname === tab.hostname && saved.port === tab.port;
   }
 }

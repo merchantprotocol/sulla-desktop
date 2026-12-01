@@ -133,11 +133,23 @@ class SyntheticTabViewManager {
   readonly filledFields = { username: '', password: '' };
   private readonly pageWindow: Record<string, any>;
 
-  constructor(private readonly url: string) {
+  constructor(
+    private readonly url: string,
+    pageUrl = url,
+    private readonly pageUrlConstructor: typeof URL = URL,
+  ) {
+    const location = new URL(pageUrl);
     this.pageWindow = {
       crypto: webcrypto,
       atob: globalThis.atob,
-      location: { origin: new URL(url).origin, href: url },
+      URL: this.pageUrlConstructor,
+      location: {
+        origin: location.origin,
+        href: pageUrl,
+        protocol: location.protocol,
+        hostname: location.hostname,
+        port: location.port,
+      },
       sullaBridge: {
         detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
         setValue: (handle: string, value: string) => {
@@ -153,7 +165,7 @@ class SyntheticTabViewManager {
 
   async executeJavaScript(_tabId: string, script: string): Promise<unknown> {
     this.scripts.push(script);
-    return runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
+    return runInNewContext(script, { window: this.pageWindow, TextDecoder, URL: this.pageUrlConstructor });
   }
 }
 
@@ -258,5 +270,27 @@ describe('agent-created website logins', () => {
     });
     expect(mismatchedResult.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
     expect(mismatchedTab.scripts).toHaveLength(0);
+
+    // risk: page-origin verification — an untrusted page's global URL constructor cannot override location checks.
+    const alwaysMatchingURL = class {
+      readonly protocol = 'https:';
+      readonly hostname = 'login.example.test';
+      readonly port = '';
+      readonly origin = 'https://login.example.test';
+      constructor(_value: string) {}
+    } as unknown as typeof URL;
+    const hostilePage = new SyntheticTabViewManager(
+      'https://login.example.test/sign-in',
+      'https://login.example.test.evil.example/sign-in',
+      alwaysMatchingURL,
+    );
+    const hostileBroker = new SyntheticWebsiteLoginFillBroker(vaultFill);
+    const hostilePrepare = vi.spyOn(hostileBroker, 'prepareWebsiteLoginFill');
+    const hostileResult = await new TestVaultAutofillWorker(service, hostilePage, hostileBroker).fill(CREATOR_AGENT_ID, {
+      assetId: 'synthetic-tab', accountId: ACCOUNT_ID,
+    });
+    expect(hostileResult.result).toMatchObject({ filled: false });
+    expect(hostilePage.filledFields).toEqual({ username: '', password: '' });
+    expect(hostilePrepare).not.toHaveBeenCalled();
   });
 });
