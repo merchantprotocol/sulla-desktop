@@ -76,8 +76,11 @@ export class BrowserTabWorker extends BaseTool {
 
     const title = typeof input.title === 'string' && input.title.trim().length > 0 ? input.title.trim() : 'Website';
 
-    tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport });
-    if (input.active === true) tabRegistry.requestActivation(assetId, this.owner);
+    // Only an explicit active:true may take the human's active tab; anything
+    // else opens or navigates in the background without relabelling it.
+    const active = input.active === true;
+    tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active });
+    if (active) tabRegistry.requestActivation(assetId, this.owner);
 
     return await this.readPageState(assetId, title, url);
   }
