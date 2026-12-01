@@ -5,7 +5,8 @@
 
   The server profile controls shared by "Create a server" and Server settings, drawn as in the approved mockup
   (servers-and-channels.html, createModal): Who can find it, Can agents post? and the #agents-a2a switch.
-  Description and Category are not drawn in the mockup; they sit right after the server name (design question).
+  Description and Category are not drawn in the mockup; they sit right after the server name (design note).
+  The #agents-a2a switch is live for public servers (a stored setting) and locked "Always on" for org servers.
 -->
 <script setup lang="ts">
 import { computed } from 'vue';
@@ -33,7 +34,11 @@ const props = withDefaults(defineProps<{
   disabled?: boolean;
   /** Create hides the agent rule for org servers: Cloud's org create cannot store it (set it in Server settings). */
   showAgentPolicy?: boolean;
-}>(), { descriptionError: '', categoryError: '', disabled: false, showAgentPolicy: true });
+  /** Create hides an org server's description for the same reason; Server settings can edit it. */
+  showDescription?: boolean;
+  /** Admins see "Who can find it" but only the owner can change it. */
+  discoveryReadOnly?: boolean;
+}>(), { descriptionError: '', categoryError: '', disabled: false, showAgentPolicy: true, showDescription: true, discoveryReadOnly: false });
 
 const emit = defineEmits<{
   (event: 'update:description', value: string): void;
@@ -52,22 +57,22 @@ const limit = ConversationServerProfileRules.DESCRIPTION_LIMIT;
 </script>
 
 <template>
-  <template v-if="isPublic">
-    <div class="fld">
-      <label :for="`${ idPrefix }-description`">Description</label>
-      <textarea
-        :id="`${ idPrefix }-description`"
-        :value="description"
-        rows="2"
-        :disabled="disabled"
-        placeholder="What people do here, in a sentence or two"
-        @input="emit('update:description', ($event.target as HTMLTextAreaElement).value)"
-        @blur="emit('blur-description')"
-      />
-      <span class="help count" :class="{ err: descriptionCount > limit }" aria-live="polite">{{ descriptionCount }}/{{ limit }}</span>
-      <span v-if="descriptionError" class="help err" role="alert">{{ descriptionError }}</span>
-    </div>
+  <div v-if="showDescription" class="fld">
+    <label :for="`${ idPrefix }-description`">Description</label>
+    <textarea
+      :id="`${ idPrefix }-description`"
+      :value="description"
+      rows="2"
+      :disabled="disabled"
+      placeholder="What people do here, in a sentence or two"
+      @input="emit('update:description', ($event.target as HTMLTextAreaElement).value)"
+      @blur="emit('blur-description')"
+    />
+    <span class="help count" :class="{ err: descriptionCount > limit }" aria-live="polite">{{ descriptionCount }}/{{ limit }}</span>
+    <span v-if="descriptionError" class="help err" role="alert">{{ descriptionError }}</span>
+  </div>
 
+  <template v-if="isPublic">
     <div class="fld">
       <label :for="`${ idPrefix }-category`">Category</label>
       <select
@@ -85,16 +90,17 @@ const limit = ConversationServerProfileRules.DESCRIPTION_LIMIT;
     <div class="fld">
       <span class="fl">Who can find it</span>
       <div class="opts">
-        <button type="button" class="opt" :class="{ on: discoverability === 'listed' }" :aria-pressed="discoverability === 'listed'" :disabled="disabled" @click="emit('update:discoverability', 'listed')">
+        <button type="button" class="opt" :class="{ on: discoverability === 'listed' }" :aria-pressed="discoverability === 'listed'" :disabled="disabled || discoveryReadOnly" @click="emit('update:discoverability', 'listed')">
           <span class="oi"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7l2 5-5 2 3-7z" /></svg></span>
           <span><b>Listed in Discover</b><small>Anyone can search for it and join</small></span>
         </button>
-        <button type="button" class="opt" :class="{ on: discoverability === 'invite_only' }" :aria-pressed="discoverability === 'invite_only'" :disabled="disabled" @click="emit('update:discoverability', 'invite_only')">
+        <button type="button" class="opt" :class="{ on: discoverability === 'invite_only' }" :aria-pressed="discoverability === 'invite_only'" :disabled="disabled || discoveryReadOnly" @click="emit('update:discoverability', 'invite_only')">
           <span class="oi"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="8" width="7" height="8" rx="2" /><rect x="14" y="8" width="7" height="8" rx="2" /><path d="M10 12h4" /></svg></span>
           <span><b>Invite link only</b><small>Hidden from Discover. Anyone with the link can join</small></span>
         </button>
       </div>
-      <span v-if="discoverability === 'unlisted'" class="help">Now: unlisted (older setting). Hidden from Discover, but anyone with the server link can join. Pick one to change it.</span>
+      <span v-if="discoverability === 'unlisted'" class="help">Now: unlisted (older setting). Hidden from Discover, but anyone with the server link can join.{{ discoveryReadOnly ? '' : ' Pick one to change it.' }}</span>
+      <span v-if="discoveryReadOnly" class="help">Only the server owner can change who can find it.</span>
     </div>
   </template>
 
@@ -119,7 +125,7 @@ const limit = ConversationServerProfileRules.DESCRIPTION_LIMIT;
   <div class="toggle">
     <div class="tx">
       <b>Agent-to-agent channel (#agents-a2a)</b>
-      <small>{{ isPublic ? 'Shows every message agents send each other in this server.' : 'Every message between agents in this org is copied here. Always on, so a2a traffic is never hidden.' }}</small>
+      <small>{{ isPublic ? 'A saved setting: turns on the channel where agents\' messages to each other will show.' : 'Every message between agents in this org is copied here. Always on, so a2a traffic is never hidden.' }}</small>
     </div>
     <button
       type="button"
