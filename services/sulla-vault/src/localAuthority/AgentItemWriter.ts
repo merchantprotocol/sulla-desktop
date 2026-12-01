@@ -14,6 +14,7 @@ import type {
   BrokerVaultItemWriteRequest,
   BrokerVaultItemWriteResponse,
 } from '../contracts.js';
+import type { Queryable } from '../db.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow, UnlockedKeys } from './LocalAuthorityTypes.js';
@@ -59,46 +60,86 @@ export class AgentItemWriter {
     const properties: Record<string, string> = {
       website_url:   String(item.uris?.[0]?.uri ?? ''),
       account_label: item.name,
-      agents:        JSON.stringify([creatorAgentId]),
-      llm_access:    'autofill',
+      ...this.creatorOnlyAccess(creatorAgentId),
     };
     if (item.username) properties.username = String(item.username);
     if (item.password) properties.password = String(item.password);
     return properties;
   }
 
-  /** Keeps an agent-created website login's integration fields equal to its edited login fields. */
-  private syncWebsiteLoginProperties(item: VaultItemPlaintext): void {
+  /**
+   * Every agent-created website login, whichever tool built it, starts usable by its creator only:
+   * the Desktop gate reads a missing agents list as every agent and a missing llm_access as autofill.
+   */
+  private creatorOnlyAccess(creatorAgentId: string): Record<'agents' | 'llm_access', string> {
+    return { agents: JSON.stringify([creatorAgentId]), llm_access: 'autofill' };
+  }
+
+  /** A username or password on the login, in its fields or its website properties. */
+  private holdsLoginSecret(item: VaultItemPlaintext): boolean {
+    const properties = item.integration?.properties ?? {};
+    return [item.username, item.password, properties.username, properties.password]
+      .some(value => typeof value === 'string' && value.length > 0);
+  }
+
+  /**
+   * Keeps an agent-created website login's integration fields equal to its edited login fields.
+   * Returns true when agentPolicy.sites changed, so the caller also writes the policy column.
+   */
+  private syncWebsiteLoginProperties(item: VaultItemPlaintext, storedHeldSecret: boolean): boolean {
     const properties = item.integration?.integrationId === 'website' ? item.integration.properties : undefined;
-    if (!properties) return;
+    if (!properties) return false;
     const url = item.uris?.[0]?.uri;
+    let sitesChanged = false;
     if (url !== undefined) {
-      this.requireSameWebsiteSite(properties.website_url, url);
+      this.requireSameWebsiteSite(properties.website_url, url, storedHeldSecret);
       properties.website_url = url;
-      this.keepPolicySitesInStep(item, url);
+      sitesChanged = this.keepPolicySitesInStep(item, url);
     }
     properties.account_label = item.name;
     if (item.username !== undefined) properties.username = String(item.username);
     if (item.password !== undefined) properties.password = String(item.password);
+    return sitesChanged;
   }
 
   /**
    * An agent may change the path of its website login but never move it to another host or port:
    * the fill path would then put the stored password (vault-generated, or one the human later
-   * saved on this login) on a page the agent chose. The first http(s) address is free to set.
+   * saved on this login) on a page the agent chose. The first http(s) address is free to set only
+   * while the login holds no username or password; after that the host is locked.
    */
-  private requireSameWebsiteSite(currentUrl: unknown, nextUrl: unknown): void {
+  private requireSameWebsiteSite(currentUrl: unknown, nextUrl: unknown, holdsSecret: boolean): void {
     if (!this.websiteLoginMetadata.sitePartsFrom(nextUrl)) throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
-    if (currentUrl === undefined || currentUrl === null || currentUrl === '') return;
+    if (currentUrl === undefined || currentUrl === null || currentUrl === '') {
+      if (holdsSecret) throw new LocalVaultError('policy_denied', 403, 'Set website_url before the username or password; a website login that holds a secret keeps its host');
+      return;
+    }
     if (!this.websiteLoginMetadata.matchesSite(currentUrl, nextUrl)) {
       throw new LocalVaultError('policy_denied', 403, 'Agents may not move a website login to another host or port; the human can change it in the vault');
     }
   }
 
   /** agentPolicy.sites names the website login's host, so the policy shows where it can be used. */
-  private keepPolicySitesInStep(item: VaultItemPlaintext, url: string): void {
+  private keepPolicySitesInStep(item: VaultItemPlaintext, url: string): boolean {
     const site = this.websiteLoginMetadata.sitePartsFrom(url);
-    if (site && item.agentPolicy) item.agentPolicy = { ...item.agentPolicy, sites: [site.hostname] };
+    if (!site || !item.agentPolicy) return false;
+    const changed = item.agentPolicy.sites?.length !== 1 || item.agentPolicy.sites[0] !== site.hostname;
+    if (changed) item.agentPolicy = { ...item.agentPolicy, sites: [site.hostname] };
+    return changed;
+  }
+
+  /**
+   * Writes the ciphertext, and the agent_policy column too when sites moved, so the column and the
+   * plaintext can't drift. The column keeps every other field it holds (a human may have set them).
+   */
+  private async writeAgentUpdate(
+    client: Queryable, row: ItemRow, ownerId: string, encrypted: { ciphertext: unknown; encryptedItemKey: unknown }, sites: string[] | null,
+  ) {
+    if (sites) {
+      const policy = { ...row.agent_policy, sites };
+      return this.host.itemRepository.updateOwnedCiphertextAndPolicyIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, policy, row.id, ownerId, row.revision], client);
+    }
+    return this.host.itemRepository.updateOwnedCiphertextIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, row.id, ownerId, row.revision], client);
   }
 
   private generatedPassword(): string {
@@ -167,6 +208,7 @@ export class AgentItemWriter {
         { version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey,
         { itemId: row.id, ownerId: keys.userId },
       )) as VaultItemPlaintext;
+      const storedHeldSecret = this.holdsLoginSecret(item);
       if (input.password !== undefined && input.generate === true) throw new LocalVaultError('invalid_operation', 400, 'Provide password or generate:true, not both');
       if (input.password !== undefined) item.password = String(input.password);
       if (input.generate === true) item.password = this.generatedPassword();
@@ -176,11 +218,11 @@ export class AgentItemWriter {
       if (input.notes !== undefined) item.notes = String(input.notes);
       if (input.folder !== undefined) item.folder = String(input.folder);
       if (input.tags !== undefined) item.tags = input.tags.map(String).filter(Boolean).slice(0, 50);
-      this.syncWebsiteLoginProperties(item);
+      const sitesChanged = this.syncWebsiteLoginProperties(item, storedHeldSecret);
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const generation = this.host.generation;
       const revision = await this.host.runTransaction(async client => {
-        const updated = await this.host.itemRepository.updateOwnedCiphertextIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, row.id, keys.userId, row.revision], client);
+        const updated = await this.writeAgentUpdate(client, row, keys.userId, encrypted, sitesChanged ? item.agentPolicy.sites : null);
         if (!updated.rowCount) throw new LocalVaultError('invalid_operation', 409, 'Vault item changed; retry');
         this.host.requireGeneration(generation);
         await this.host.auditLogRepository.recordAgentUpdated([keys.userId, row.id, input.claims.pod_id, { agentId: input.claims.agent_id }], client);
@@ -214,15 +256,18 @@ export class AgentItemWriter {
       if (!owned.rowCount) throw new LocalVaultError('policy_denied', 403, 'Agents may update only credentials they created');
       const item = JSON.parse(await this.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey, { itemId: row.id, ownerId: keys.userId })) as VaultItemPlaintext;
       item.integration ??= { integrationId, accountId, properties: {} };
+      let sitesChanged = false;
       if (integrationId === 'website' && property === 'website_url') {
-        this.requireSameWebsiteSite(item.integration.properties.website_url, String(input.value));
-        this.keepPolicySitesInStep(item, String(input.value));
+        this.requireSameWebsiteSite(item.integration.properties.website_url, String(input.value), this.holdsLoginSecret(item));
+        sitesChanged = this.keepPolicySitesInStep(item, String(input.value));
         if (item.uris?.length) item.uris = [{ ...item.uris[0], uri: String(input.value) }, ...item.uris.slice(1)];
       }
       item.integration.properties[property] = String(input.value);
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const updated = await this.host.runTransaction(async client => {
-        const result = await this.host.itemRepository.updateCiphertextIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, row.id, row.revision], client);
+        const result = sitesChanged
+          ? await this.writeAgentUpdate(client, row, keys.userId, encrypted, item.agentPolicy.sites)
+          : await this.host.itemRepository.updateCiphertextIfRevision<{ revision: number }>([encrypted.ciphertext, encrypted.encryptedItemKey, row.id, row.revision], client);
         if (!result.rowCount) throw new LocalVaultError('invalid_operation', 409, 'Vault item changed; retry');
         await this.host.auditLogRepository.recordIntegrationAgentUpdated([keys.userId, row.id, input.claims.pod_id, { agentId: input.claims.agent_id }], client);
         return Number(result.rows[0].revision);
@@ -234,9 +279,14 @@ export class AgentItemWriter {
   private async createAgentIntegrationItem(keys: UnlockedKeys, input: BrokerIntegrationCredentialWriteRequest, integrationId: string, accountId: string, property: string): Promise<BrokerVaultItemWriteResponse> {
     const id = randomUUID();
     const item: VaultItemPlaintext = { type: 'login', name: `${ integrationId } (${ accountId })`, integration: { integrationId, accountId, properties: { [property]: String(input.value) } }, agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false } };
-    if (integrationId === 'website' && property === 'website_url') {
-      this.requireSameWebsiteSite(undefined, String(input.value));
-      this.keepPolicySitesInStep(item, String(input.value));
+    if (integrationId === 'website') {
+      // Same access as a login saved with vault/create_password: the creator only, autofill.
+      Object.assign(item.integration!.properties, this.creatorOnlyAccess(input.claims.agent_id));
+      item.agentPolicy = { ...item.agentPolicy!, level: 'autofill' };
+      if (property === 'website_url') {
+        this.requireSameWebsiteSite(undefined, String(input.value), false);
+        this.keepPolicySitesInStep(item, String(input.value));
+      }
     }
     const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });
     const revision = await this.host.runTransaction(async client => {
