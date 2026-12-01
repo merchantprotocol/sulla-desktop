@@ -31,6 +31,7 @@ export interface ConversationAgentDmBaseline {
 /** Records DMs Cloud answered 404 for, so they leave catch-up and the watched list for good. */
 export interface ConversationAgentDmTombstones {
   markGone(dmId: string): Promise<void>;
+  isGone(dmId: string): Promise<boolean>;
 }
 
 /**
@@ -58,7 +59,11 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
 
   async channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>> {
     if (serverId !== A2A_DM_LEDGER_SERVER_ID) return [];
-    return this.listed.map(dm => ({ id: dm.dmId, kind: 'a2a', private: true }));
+    // Re-checked here too: a DM tombstoned since the last listing must not come back from this view.
+    const live: AgentDmSummary[] = [];
+    for (const dm of this.listed) if (!(await this.baseline.isGone(dm.dmId))) live.push(dm);
+    this.listed = live;
+    return live.map(dm => ({ id: dm.dmId, kind: 'a2a', private: true }));
   }
 }
 
@@ -80,6 +85,8 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
     options: { includeReplies: true; limit: 100 },
   ): Promise<ConversationServersA2aMessagePage> {
     if (serverId !== A2A_DM_LEDGER_SERVER_ID) throw new Error('Agent DM messages are only read for the agent DM scope');
+    // A tombstoned DM is never read again.
+    if (await this.tombstones.isGone(dmId)) return { messages: [], hasMore: false, latestSeq: after, gone: true };
     let page: AgentDmMessagesPage;
     try {
       page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
@@ -88,7 +95,7 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
       // list drop it for good, and report an empty, caught-up page instead of a retried error.
       if (this.isGone(error)) {
         await this.tombstones.markGone(dmId);
-        return { messages: [], hasMore: false, latestSeq: after };
+        return { messages: [], hasMore: false, latestSeq: after, gone: true };
       }
       throw error;
     }

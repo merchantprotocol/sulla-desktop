@@ -54,6 +54,8 @@ export interface ConversationServersA2aMessagePage {
   messages: ConversationServersA2aMessage[];
   hasMore: boolean;
   latestSeq: number;
+  /** The channel no longer exists for this caller (an agent DM whose owner left its scope): stop watching it. */
+  gone?: boolean;
 }
 
 export interface ConversationServersA2aMessageSource {
@@ -311,6 +313,13 @@ export class ConversationServersA2aListener {
     return [...unique.values()];
   }
 
+  /** Drops a gone channel from the watched view at once, so a later change event does not read it again. */
+  private forgetChannel(serverId: string, channelId: string): void {
+    this.watchedChannelsCache?.delete(this.channelKey(serverId, channelId));
+    this.knownChannelIdsCache?.delete(channelId);
+    this.sequenceGaps.clear(this.channelKey(serverId, channelId));
+  }
+
   private catchUpSerialized(serverId: string, channelId: string): Promise<void> {
     const key = this.channelKey(serverId, channelId);
     const existing = this.channelRuns.get(key);
@@ -340,6 +349,7 @@ export class ConversationServersA2aListener {
     let cursor = await this.dependencies.cursors.load(serverId, channelId);
     if (cursor === null) {
       const latest = await this.dependencies.messageSource.listAfter(serverId, channelId, 0, { includeReplies: true, limit: 100 });
+      if (latest.gone) return this.forgetChannel(serverId, channelId);
       this.assertLatestSeq(latest.latestSeq);
       await this.dependencies.cursors.initialize(serverId, channelId, latest.latestSeq);
       if (latest.latestSeq > 0) this.delivery.skipped({ serverId, channelId, messageId: null, seq: latest.latestSeq, reason: 'history before this device first listed it (cursor started at the latest sequence)' });
@@ -354,6 +364,7 @@ export class ConversationServersA2aListener {
         cursor,
         { includeReplies: true, limit: 100 },
       );
+      if (page.gone) return this.forgetChannel(serverId, channelId);
       this.assertLatestSeq(page.latestSeq);
       if (!Array.isArray(page.messages)) throw new Error('Invalid A2A Cloud message page');
       if (!page.messages.length) {

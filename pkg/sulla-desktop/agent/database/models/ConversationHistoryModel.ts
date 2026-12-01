@@ -181,7 +181,7 @@ export class ConversationHistoryModel {
   /** Same upsert, but rejects when the row was not stored, for callers that must retry a failed write. */
   static async recordConversationStrict(meta: RecordConversationInput): Promise<void> {
     const hidden = await this.hiddenAtStart(meta);
-    const stored = await postgresClient.queryWithResult(`
+    const stored = await postgresClient.query<{ id: string }>(`
       INSERT INTO ${ ConversationHistoryModel.TABLE }
         (id, thread_id, session_id, type, title, summary, url, favicon,
          channel_id, agent_id, tab_id, status, log_file,
@@ -204,6 +204,7 @@ export class ConversationHistoryModel {
         pinned         = COALESCE(EXCLUDED.pinned, ${ ConversationHistoryModel.TABLE }.pinned),
         hidden         = EXCLUDED.hidden OR ${ ConversationHistoryModel.TABLE }.hidden,
         last_active_at = NOW()
+      RETURNING id
     `, [
       meta.id,
       meta.thread_id ?? null,
@@ -222,8 +223,8 @@ export class ConversationHistoryModel {
       meta.pinned ?? false,
       hidden,
     ]);
-    // A shutting-down client resolves with no rows; that is not a stored row.
-    if (!stored.rowCount) throw new Error('Conversation history row was not stored');
+    // RETURNING proves the row was written; a shutting-down client resolves with no rows.
+    if (!stored.length) throw new Error('Conversation history row was not stored');
   }
 
   /**

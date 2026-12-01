@@ -228,6 +228,24 @@ describe('Inbound agent DM org/server scope', () => {
     expect(cloud.readLog).not.toContain('dm-left');
   });
 
+  it('drops a DM from the watched list the moment it answers 404, so the next change event does not reread it', async() => { // risk: runaway reads; a gone DM must leave the live view at once, not on the next full refresh
+    const { cloud, inbox, listener } = build();
+    await listener.onConnected();
+    cloud.post('dm-left', 'msg-l1');
+    cloud.post('dm-ok', 'msg-ok1');
+    await listener.onChannelChanged('dm-ok'); // a new DM: refreshes the watched list with both DMs
+    cloud.gone.add('dm-left');
+
+    await listener.onChannelChanged('dm-left');
+    const watched = () => [...((listener as any).watchedChannelsCache as Map<string, { channelId: string }>).values()].map(channel => channel.channelId);
+    expect(watched()).toEqual(['dm-ok']);
+
+    cloud.readLog.length = 0;
+    await listener.onChannelChanged('dm-left');
+    expect(cloud.readLog).toEqual([]);
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['msg-ok1']);
+  });
+
   it('names the org from orgId when Cloud predates scopes', async() => { // risk: data accuracy; older Cloud must still show the org on the card
     const { cloud, inbox, listener } = build();
     await listener.onConnected();
