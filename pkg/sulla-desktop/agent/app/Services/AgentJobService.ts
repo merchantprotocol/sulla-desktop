@@ -150,10 +150,12 @@ async recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobRes
  * completion yet, inside the per-job mutation queue. True when this call
  * recorded it, so exactly one of several racing settlers delivers it.
  */
-async recordTaskCompletionOnce(jobId: string, taskIndex: number, result: AgentJobResult): Promise<boolean> {
+async recordTaskCompletionOnce(jobId: string, taskIndex: number, result: AgentJobResult, expected?: Pick<AgentJobTask, 'threadId' | 'generation'>): Promise<boolean> {
   let recorded = false;
   await this.states.mutateJob(jobId, job => {
-    if (!job.tasks[taskIndex] || job.tasks[taskIndex].completion) return undefined;
+    const task = job.tasks[taskIndex];
+    if (!task || task.completion || (expected && (task.threadId !== expected.threadId ||
+      (task.generation ?? 1) !== (expected.generation ?? 1) || !task.returnedAt || !['running', 'parked'].includes(task.status)))) return undefined;
     recorded = true;
     return this.withTaskCompletion(job, taskIndex, result);
   });

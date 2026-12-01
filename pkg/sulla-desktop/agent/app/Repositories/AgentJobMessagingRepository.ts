@@ -137,6 +137,29 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     return rows[0]?.state ?? 'missing';
   }
 
+  /** Replay only the original receiver keys persisted with pending mail. */
+  async pendingDecisionCustodies(): Promise<DelegatedDecisionCustody[]> {
+    const rows = await this.connection.select<DelegatedDecisionCustody>(`
+      SELECT DISTINCT m.job_id AS "jobId", m.task_index AS "taskIndex", m.thread_id AS "threadId", m.generation
+        FROM agent_job_decision_mail m
+        JOIN agent_jobs j ON j.job_id = m.job_id
+       WHERE m.consumed_at IS NULL AND m.claim_id IS NULL AND j.status IN ('running', 'parked')
+         AND j.tasks -> m.task_index ->> 'status' IN ('queued', 'running', 'parked')
+         AND j.tasks -> m.task_index ->> 'threadId' = m.thread_id
+         AND COALESCE(NULLIF(j.tasks -> m.task_index -> 'generation', 'null'::jsonb), '1'::jsonb) = to_jsonb(m.generation)
+         AND j.tasks -> m.task_index ->> 'returnedAt' IS NULL`, []);
+    return rows;
+  }
+
+  /** A claimed row may already have reached a provider; generic recovery must not bypass it. */
+  async hasUnresolvedDecisionMail(custody: DelegatedDecisionCustody): Promise<boolean> {
+    const rows = await this.connection.select<{ id: string }>(`
+      SELECT m.id FROM agent_job_decision_mail m
+       WHERE ${ AgentJobMessagingRepository.EXACT_DECISION_MAIL } AND m.consumed_at IS NULL
+       LIMIT 1`, this.decisionCustodyBindings(custody));
+    return rows.length > 0;
+  }
+
   /** Discovery only; do not hand off mail without winning the claim. */
   async pendingDecisionMessageIds(custody: DelegatedDecisionCustody): Promise<string[]> {
     const rows = await this.connection.select<{ id: string }>(`
@@ -149,16 +172,21 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
   }
 
   /** Claim at intake, not when a wake or tab transport is accepted. */
-  async claimDecisionMessage(id: string, custody: DelegatedDecisionCustody): Promise<DelegatedDecisionClaim | null> {
+  async claimDecisionMessage(id: string, custody: DelegatedDecisionCustody,
+    route?: { taskStatus: 'running' | 'parked'; visibility: 'tab' | 'hidden' }): Promise<DelegatedDecisionClaim | null> {
     const claimId = crypto.randomUUID();
     const bindings = this.decisionCustodyBindings(custody);
     const rows = await this.connection.select<{ message: string }>(`
-      WITH owner AS (${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY } FOR UPDATE)
+      WITH owner AS (${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY }
+        AND ($7::text IS NULL OR tasks -> $2::int ->> 'status' = $7)
+        AND ($8::text IS NULL OR CASE WHEN COALESCE(tasks -> $2::int ->> 'visibility', visibility) = 'tab'
+             THEN 'tab' ELSE 'hidden' END = $8)
+        FOR UPDATE)
       UPDATE agent_job_decision_mail m SET claim_id = $6::uuid, claimed_at = now()
        FROM owner
        WHERE ${ AgentJobMessagingRepository.EXACT_DECISION_MAIL } AND m.id = $5
          AND m.consumed_at IS NULL AND m.claim_id IS NULL
-       RETURNING m.message`, [...bindings, id, claimId]);
+       RETURNING m.message`, [...bindings, id, claimId, route?.taskStatus ?? null, route?.visibility ?? null]);
     return rows[0] ? {
       id, custody: { jobId: bindings[0], taskIndex: bindings[1], threadId: bindings[2], generation: bindings[3] },
       message: rows[0].message, claimId,

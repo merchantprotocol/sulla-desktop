@@ -42,7 +42,7 @@ import { workerModelRouting } from '../services/WorkerModelRouting';
 import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
-import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
+import { admitDelegatedDecisionSteer, awaitSteerAcknowledgements, markSteerDelivered, pendingSteers } from '../utils/steerChannel';
 import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -1976,6 +1976,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     let reply: NormalizedResponse | null = null;
+    const delegatedInputs = new Set<ChatMessage>();
     try {
       const providerId = provider.getProviderId?.();
       TurnHopTiming.mark(state, 'provider.getAccountId.start');
@@ -1996,12 +1997,32 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         messages = prompt;
       }
       DeferredStallInput.setStaleOnly(state, false);
+      if (messages.some(message => message.metadata?.delegatedDecisionIntake === true)) {
+        const candidates = pendingSteers(state).filter(message => message.metadata?.delegatedDecisionIntake === true);
+        const admitted = new Map<ChatMessage['metadata'], string>();
+        for (const candidate of candidates) {
+          if (!messages.some(message => message.metadata === candidate.metadata)) continue;
+          delegatedInputs.add(candidate);
+          const body = await admitDelegatedDecisionSteer(candidate);
+          if (body !== undefined) admitted.set(candidate.metadata, body);
+        }
+        messages = messages.flatMap(message => message.metadata?.delegatedDecisionIntake !== true ? [message]
+          : admitted.has(message.metadata) ? [{ ...message, content: admitted.get(message.metadata)! }] : []);
+        throwIfAborted(state, 'Chat operation aborted');
+        if (delegatedInputs.size && !admitted.size && !messages.some(message => message.role !== 'system')) {
+          for (const input of delegatedInputs) {
+            const index = state.messages.indexOf(input);
+            if (index >= 0) state.messages.splice(index, 1);
+          }
+          return null;
+        }
+      }
       // Only confirm steers in the actual provider snapshot. Anything queued
       // during provider setup/validation remains pending in the live state.
       const promptMeta = new Set(messages.map(message => message.metadata));
       TurnHopTiming.mark(state, 'steerHandling.start');
       for (const steer of pendingSteers(state)) {
-        if (!DeferredStallInput.read(steer) && promptMeta.has(steer.metadata)) markSteerDelivered(steer);
+        if (!DeferredStallInput.read(steer) && steer.metadata?.delegatedDecisionIntake !== true && promptMeta.has(steer.metadata)) markSteerDelivered(steer);
       }
       TurnHopTiming.mark(state, 'steerHandling.end');
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
@@ -2013,8 +2034,22 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         onModelRequestStart: () => RunActivity.recordActionForMetadata(state.metadata, 'request_start'),
         onFilePatch, onContextCompaction, onToolEvent, onToolStarted, onLiveness,
       }, { ...options, state, executionContext });
+      // A successful reply proves the private input was submitted. A rejection,
+      // cancellation or unknown outcome never makes its claim replayable.
+      for (const input of delegatedInputs) {
+        if (reply && messages.some(message => message.metadata === input.metadata)) markSteerDelivered(input);
+      }
+      if (delegatedInputs.size) await awaitSteerAcknowledgements(state);
+      for (const input of delegatedInputs) {
+        const index = state.messages.indexOf(input);
+        if (index >= 0) state.messages.splice(index, 1);
+      }
       TurnHopTiming.mark(state, 'provider.chatStream.end');
     } catch (error) {
+      for (const input of delegatedInputs) {
+        const index = state.messages.indexOf(input);
+        if (index >= 0) state.messages.splice(index, 1);
+      }
       // Once a provider-owned tool began, replaying this call could repeat a side effect,
       // even when the provider later reported a result for that tool.
       if (providerToolStarted && error && typeof error === 'object') (error as any).unsafeToFallback = true;

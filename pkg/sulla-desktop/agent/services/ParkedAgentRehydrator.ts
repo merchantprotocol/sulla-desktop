@@ -54,11 +54,13 @@ export class ParkedAgentRehydrator {
    * this task from rehydration (or vice versa — a sibling parking must not
    * stop a still-running task from being recognised as recovered).
    */
-  async resolve(threadId: string, deliveringDecision = false, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<ParkedAgentIdentity | null> {
+  async resolve(threadId: string, deliveringDecision = false, wakeClaim?: RuntimeWakeRecoveryClaim, decisionCustody?: RuntimeWakeRecoveryClaim): Promise<ParkedAgentIdentity | null> {
     const job = await this.jobs.findByTaskThread(threadId);
     if (!job || ['stopped', 'failed', 'completed'].includes(job.status)) return null;
     const taskIndex = job.tasks.findIndex(task => task.threadId === threadId);
     const task = job.tasks[taskIndex];
+    if (decisionCustody && (!task || decisionCustody.jobId !== job.jobId || decisionCustody.taskIndex !== taskIndex ||
+      decisionCustody.threadId !== task.threadId || decisionCustody.generation !== (task.generation ?? 1) || task.returnedAt)) return null;
     const matchesWakeClaim = Boolean(wakeClaim && job.status === 'running' && job.visibility !== 'tab' && task &&
       task.status === 'running' && !task.returnedAt && (task.visibility ?? job.visibility) !== 'tab' &&
       wakeClaim.jobId === job.jobId && wakeClaim.taskIndex === taskIndex && wakeClaim.threadId === threadId &&
@@ -68,6 +70,7 @@ export class ParkedAgentRehydrator {
     const definition = agentId ? await this.definitions.findBySlug(agentId) : null;
     if (!agentId || !definition || !definition.enabled || definition.status === 'archive') {
       const message = `Agent "${ agentId || '(missing)' }" was removed or disabled; this parked job cannot wake.`;
+      if (decisionCustody) return null;
       await this.fail(job.jobId, message);
       this.notifyFailure(job, message);
       throw new Error(message);
@@ -83,6 +86,7 @@ export class ParkedAgentRehydrator {
       const provider = String(task.provider ?? '').trim() || 'unknown';
       const model = String(task.model ?? '').trim() || 'unspecified';
       const message = `Agent "${ agentId }" has an invalid saved model override "${ provider }/${ model }"; this parked job cannot wake. ${(error as Error).message}`;
+      if (decisionCustody) return null;
       await this.fail(job.jobId, message);
       this.notifyFailure(job, message);
       throw new Error(message);

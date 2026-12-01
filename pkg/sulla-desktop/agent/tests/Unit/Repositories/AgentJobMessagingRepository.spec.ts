@@ -98,6 +98,33 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(await messages.pendingDecisionMessageIds(custody)).toEqual([id]);
   });
 
+  it('discovers persisted original custody and excludes replaced, returned and interrupted claims from replay', async() => {
+    // risk: startup recovery delivers private input to a replacement or submits an unknown claim twice
+    const pending = await mailbox.open('replay-pending');
+    const replaced = await mailbox.open('replay-replaced');
+    const returned = await mailbox.open('replay-returned');
+    const interrupted = await mailbox.open('replay-interrupted');
+    for (const custody of [pending, replaced, returned, interrupted]) await mailbox.enqueue(custody.jobId, custody);
+    await messages.claimDecisionMessage(`decision-answer:${ interrupted.jobId }`, interrupted);
+    await database.query("UPDATE agent_jobs SET tasks = jsonb_set(tasks, '{0,generation}', '2') WHERE job_id = $1", [replaced.jobId]);
+    await database.query("UPDATE agent_jobs SET tasks = jsonb_set(tasks, '{0,returnedAt}', '1') WHERE job_id = $1", [returned.jobId]);
+    const keys = await messages.pendingDecisionCustodies();
+    expect(keys).toContainEqual(pending);
+    for (const custody of [replaced, returned, interrupted]) expect(keys).not.toContainEqual(custody);
+    expect(await messages.hasUnresolvedDecisionMail(interrupted)).toBe(true);
+    expect(await messages.hasUnresolvedDecisionMail({ ...replaced, generation: 2 })).toBe(false);
+  });
+
+  it('does not claim on an outdated status or visibility even when custody did not change', async() => {
+    // risk: the receiver changed after the runtime's final read but before the claim
+    const custody = await mailbox.open('changed-route');
+    const { id } = await mailbox.enqueue('changed-route', custody);
+    await database.query("UPDATE agent_jobs SET tasks = jsonb_set(jsonb_set(tasks, '{0,status}', '\"parked\"'), '{0,visibility}', '\"tab\"') WHERE job_id = $1", [custody.jobId]);
+    await expect(messages.claimDecisionMessage(id, custody, { taskStatus: 'running', visibility: 'tab' })).resolves.toBeNull();
+    await expect(messages.claimDecisionMessage(id, custody, { taskStatus: 'parked', visibility: 'hidden' })).resolves.toBeNull();
+    await expect(messages.claimDecisionMessage(id, custody, { taskStatus: 'parked', visibility: 'tab' })).resolves.toMatchObject({ id, custody });
+  });
+
   it('reports a consumed receipt only to exact non-null custody', async() => {
     // risk: malformed or unrelated custody falsely acknowledges delivery
     const custody = await mailbox.open('consumed-custody');

@@ -30,11 +30,17 @@ export type SteerListener = (message: ChatMessage) => boolean;
 const listeners = new WeakMap<object, Set<SteerListener>>();
 const STEER_CONSUMED_CALLBACK = Symbol('steer-consumed-callback');
 const PARENT_INPUT_WAIT_RECORDER = Symbol('parent-input-wait-recorder');
+const DELEGATED_DECISION_ADMISSION = Symbol('delegated-decision-admission');
+type DelegatedDecisionAdmission = {
+  admit(): Promise<string | undefined>;
+  releaseUnsubmitted(): Promise<unknown>;
+};
 const STEER_CONSUMED_PROMISE = Symbol('steer-consumed-promise');
 
 export interface SteerInjectionOptions {
   /** Runtime-only callback; it is deliberately non-enumerable and never persisted with thread state. */
   onConsumed?: (message: ChatMessage, boundary: ParentInputWaitBoundary) => Promise<void> | void;
+  delegatedDecision?: DelegatedDecisionAdmission;
   /** Injected with the steer so the same recorder owns both defer and delivery events. */
   recorder?: ParentInputWaitRecorder;
 }
@@ -65,6 +71,8 @@ export function markSteerDelivered(message: ChatMessage, boundary: ParentInputWa
     if (waits.length) {
       const recorder = ((message as any)[PARENT_INPUT_WAIT_RECORDER] as ParentInputWaitRecorder | undefined) ?? new ParentInputWaitRecorder();
       for (const wait of waits) recorder.delivered(wait, deliveredBoundary, meta.steerDeliveredAt);
+    }
+    if (waits.length || meta.delegatedDecisionIntake === true) {
       const onConsumed = (message as any)[STEER_CONSUMED_CALLBACK] as SteerInjectionOptions['onConsumed'] | undefined;
       delete (message as any)[STEER_CONSUMED_CALLBACK];
       delete (message as any)[PARENT_INPUT_WAIT_RECORDER];
@@ -113,6 +121,7 @@ export function injectSteer(state: {
     state.metadata.reportingSteerRevision = (state.metadata.reportingSteerRevision ?? 0) + 1;
   }
   if (options.onConsumed) Object.defineProperty(message, STEER_CONSUMED_CALLBACK, { value: options.onConsumed, configurable: true });
+  if (options.delegatedDecision) Object.defineProperty(message, DELEGATED_DECISION_ADMISSION, { value: options.delegatedDecision, configurable: true });
   if (options.recorder) Object.defineProperty(message, PARENT_INPUT_WAIT_RECORDER, { value: options.recorder, configurable: true });
   (message as any).metadata = { ...((message as any).metadata || {}), steerPending: true };
   DeferredStallInput.appendActionable(state, message);
@@ -121,7 +130,8 @@ export function injectSteer(state: {
 
 function offerSteer(state: object, message: ChatMessage): boolean {
   // A synchronous CLI steer cannot validate a process-local stall episode.
-  if (DeferredStallInput.read(message)) return false;
+  // The provider prompt path can await the durable custody fence; live stdin cannot.
+  if (DeferredStallInput.read(message) || message.metadata?.delegatedDecisionIntake === true) return false;
   for (const listener of listeners.get(state) ?? []) {
     let taken = false;
     try { taken = listener(message) } catch { /* a broken listener must not drop the steer */ }
@@ -134,6 +144,29 @@ function offerSteer(state: object, message: ChatMessage): boolean {
     }
   }
   return false;
+}
+
+/** One initial provider submission for a private delegated answer. No callback means no authority. */
+export async function admitDelegatedDecisionSteer(message: ChatMessage): Promise<string | undefined> {
+  return takeDelegatedDecisionAdmission(message)?.admit();
+}
+
+/** Removing a never-admitted placeholder proves this process did not submit its answer. */
+export async function releaseUnsubmittedDelegatedSteers(state: { messages: ChatMessage[] }): Promise<void> {
+  const pending = state.messages.filter(message => message.metadata?.delegatedDecisionIntake === true);
+  if (!pending.length) return;
+  for (const message of pending) {
+    const index = state.messages.indexOf(message);
+    if (index >= 0) state.messages.splice(index, 1);
+    await takeDelegatedDecisionAdmission(message)?.releaseUnsubmitted();
+  }
+}
+
+function takeDelegatedDecisionAdmission(message: ChatMessage): DelegatedDecisionAdmission | undefined {
+  const local = message as ChatMessage & { [DELEGATED_DECISION_ADMISSION]?: DelegatedDecisionAdmission };
+  const admission = local[DELEGATED_DECISION_ADMISSION];
+  delete local[DELEGATED_DECISION_ADMISSION];
+  return admission;
 }
 
 /**

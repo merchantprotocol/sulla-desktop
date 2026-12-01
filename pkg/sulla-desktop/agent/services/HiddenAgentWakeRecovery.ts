@@ -9,7 +9,9 @@ export interface ActiveAgentJobs { list(): Promise<AgentJob[]>; getJob(jobId: st
 export type HiddenWorkerResumeResult = 'accepted' | 'deferred' | 'stale';
 export type HiddenWorkerResume = (job: AgentJob, taskIndex: number, generation: number, threadId: string) => void | HiddenWorkerResumeResult | Promise<void | HiddenWorkerResumeResult>;
 
-export interface PendingDecisionReader { hasPendingDecision(threadId: string): Promise<boolean> }
+export interface PendingDecisionReader {
+  hasPendingDecision(threadId: string, custody: import('../database/models/AgentJobMessagingModel').DelegatedDecisionCustody): Promise<boolean>;
+}
 
 interface InterruptedHiddenTask { job: AgentJob; taskIndex: number; generation: number; threadId: string }
 
@@ -90,7 +92,9 @@ export class HiddenAgentWakeRecovery {
       if (!await this.isCurrentOwner(task)) return;
       if (await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId) !== 'deferred') return;
       // Decision delivery wakes a worker waiting on a decision; polling here would spin for as long as the human takes.
-      if (await this.decisions.hasPendingDecision(task.threadId).catch(() => false)) return;
+      if (await this.decisions.hasPendingDecision(task.threadId, {
+        jobId: task.job.jobId, taskIndex: task.taskIndex, generation: task.generation, threadId: task.threadId,
+      }).catch(() => false)) return;
       await this.waitBeforeRetry(this.backoff.delayFor(attempt));
     }
   }

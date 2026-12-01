@@ -23,10 +23,13 @@ export class AgentWaitServiceProvider {
       const task = job?.tasks[wait.taskIndex];
       // Nothing left to wake: the task already resumed, settled or was stopped.
       if (!job || !task?.threadId || task.status !== 'parked') return true;
+      // A private answer already owns the continuation, including an unknown
+      // provider submission after interruption. Leave the timer for retry.
+      const custody = { jobId: job.jobId, taskIndex: wait.taskIndex, threadId: task.threadId, generation: task.generation ?? 1 };
       const { getBackendGraphWebSocketService } = await import('./BackendGraphWebSocketService');
       // false = deferred (a turn is already running); the scheduler retries it.
       return getBackendGraphWebSocketService().wakeParkedAgent(job.parentChannel ?? 'sulla-desktop', task.threadId,
-        `[Wait complete]\n${ wait.reason }`, task.agentId, { jobId: wait.jobId, taskIndex: wait.taskIndex, source: 'agent_wait_timer' });
+        `[Wait complete]\n${ wait.reason }`, task.agentId, { jobId: wait.jobId, taskIndex: wait.taskIndex, source: 'agent_wait_timer' }, undefined, custody);
     }, () => Date.now(), waitForAutomaticAgentExecution);
     this.parking = new AgentTaskParkingService(this.repository, async(wait) => Boolean(await agentJobProvider.states.mutateJob(wait.jobId, current =>
       AgentTaskParkingService.parkedJob(current, wait))), this.scheduler);
