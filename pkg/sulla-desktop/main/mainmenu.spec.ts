@@ -29,6 +29,8 @@ const state = vi.hoisted(() => {
     focused:     null as FakeWindow | null,
     lastFocused: null as FakeWindow | null,
     templates:   [] as any[],
+    focusedBrowserTab: null as { reload: ReturnType<typeof vi.fn>; reloadIgnoringCache: ReturnType<typeof vi.fn>; isDestroyed: () => boolean } | null,
+    reloadVisibleTab:  vi.fn((_owner: unknown, _force: boolean) => false),
   };
 });
 
@@ -56,15 +58,29 @@ vi.mock('electron', () => {
       Object.assign(this, options);
     }
   }
-  const BrowserWindow = {
-    fromWebContents: vi.fn(),
-    getFocusedWindow: vi.fn(() => null),
-    getAllWindows:    vi.fn(() => []),
-  };
+  class BrowserWindow {
+    static fromWebContents = vi.fn();
+    static getFocusedWindow = vi.fn(() => null);
+    static getAllWindows = vi.fn(() => []);
+  }
+  class WebContentsView {
+    webContents = {
+      listeners: {} as Record<string, (...args: any[]) => void>,
+      loadURL: vi.fn().mockResolvedValue(undefined),
+      on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
+      isDestroyed: () => false,
+      isFocused: vi.fn(() => false),
+      reload: vi.fn(),
+      reloadIgnoringCache: vi.fn(),
+      close: vi.fn(),
+    };
+    setBounds = vi.fn();
+    setBackgroundColor = vi.fn();
+  }
   const ipcMain = { on: vi.fn(), handle: vi.fn() };
   const shell = { openExternal: vi.fn() };
 
-  return { default: { app, Menu, MenuItem, BrowserWindow, ipcMain, shell }, app, Menu, MenuItem, BrowserWindow, ipcMain, shell };
+  return { default: { app, Menu, MenuItem, BrowserWindow, WebContentsView, ipcMain, shell }, app, Menu, MenuItem, BrowserWindow, WebContentsView, ipcMain, shell };
 });
 
 vi.mock('@pkg/agent/database/models/ConversationHistoryModel', () => ({ ConversationHistoryModel: {} }));
@@ -100,6 +116,21 @@ vi.mock('@pkg/window/agentWindows', () => ({
   isAgentWebContents:   (wc: unknown) => state.windows.some(w => w.webContents === wc),
   newAgentWindow:       vi.fn(),
 }));
+
+// External edges of the Cmd+R routing: the browser-tab registry and the internal-tab registry.
+vi.mock('@pkg/window/browserTabViewManager', () => ({
+  BrowserTabViewManager: {
+    getInstance: () => ({
+      getFocusedTab:  () => (state.focusedBrowserTab ? 'browser-1' : null),
+      getWebContents: () => state.focusedBrowserTab,
+    }),
+  },
+}));
+vi.mock('@pkg/window/internalTabViewManager', () => ({
+  InternalTabViewManager: { getInstance: () => ({ reloadVisibleTab: state.reloadVisibleTab }) },
+}));
+
+import { BrowserWindow } from 'electron';
 
 import buildApplicationMenu, { sendAgentCommand } from './mainmenu';
 
@@ -169,5 +200,117 @@ describe('File menu agent entries', () => {
     expect(labels).toContain('New Agent Tab');
     expect(labels).toContain('New Agent Window');
     expect(labels).not.toContain('Open Sulla Agent');
+  });
+});
+
+describe('Cmd+R / Cmd+Shift+R target', () => {
+  const shellWindow = () => {
+    const win = Object.assign(Object.create(BrowserWindow.prototype), {
+      id:          7,
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, reload: vi.fn(), reloadIgnoringCache: vi.fn() },
+    });
+
+    return win;
+  };
+
+  const reloadItem = (accelerator: string): any => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    state.templates.length = 0;
+    try {
+      buildApplicationMenu();
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+
+    for (const menu of state.templates[0]) {
+      const hit = (menu.submenu ?? []).find((entry: any) => entry.accelerator === accelerator);
+
+      if (hit) return hit;
+    }
+    throw new Error(`no menu item for ${ accelerator }`);
+  };
+
+  beforeEach(() => {
+    state.focusedBrowserTab = null;
+    state.reloadVisibleTab.mockReset();
+    state.reloadVisibleTab.mockReturnValue(false);
+  });
+
+  it('reloads the visible chat tab, not the window shell under it', async() => {
+    // risk: the reported bug — Cmd+R on a chat tab refreshed only the shell, so the chat never reloaded.
+    const win = shellWindow();
+
+    state.reloadVisibleTab.mockReturnValue(true);
+    await reloadItem('CmdOrCtrl+R').click(null, win);
+
+    expect(state.reloadVisibleTab).toHaveBeenCalledWith(win, false);
+    expect(win.webContents.reload).not.toHaveBeenCalled();
+    expect(win.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+
+  it('force-reloads the visible chat tab on Cmd+Shift+R', async() => {
+    // risk: force reload must bypass the cache in the tab the user sees.
+    const win = shellWindow();
+
+    state.reloadVisibleTab.mockReturnValue(true);
+    await reloadItem('Shift+CmdOrCtrl+R').click(null, win);
+
+    expect(state.reloadVisibleTab).toHaveBeenCalledWith(win, true);
+    expect(win.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['CmdOrCtrl+R', false, 'reload'],
+    ['Shift+CmdOrCtrl+R', true, 'reloadIgnoringCache'],
+  ] as const)('recovers a crashed selected chat tab instead of reloading the shell (%s)', async(accelerator, force, method) => {
+    // risk: when the visible chat renderer crashes it must recover instead of only refreshing the shell beneath it.
+    const { InternalTabViewManager: Manager } = await vi.importActual<typeof import('@pkg/window/internalTabViewManager')>('@pkg/window/internalTabViewManager');
+    const instance = new (Manager as any)();
+    const win = shellWindow();
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+
+    Object.assign(win, {
+      once: vi.fn(),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    });
+    Object.assign(win.webContents, { send: vi.fn() });
+    instance.activate(win, 'crashed-chat', 'main', bounds, { id: 'crashed-chat', mode: 'chat' });
+    const tab = instance.tabs.get('crashed-chat');
+
+    tab.view.webContents.listeners['render-process-gone']();
+    state.reloadVisibleTab.mockImplementation((owner, reloadForce) => instance.reloadVisibleTab(owner as any, reloadForce));
+    await reloadItem(accelerator).click(null, win);
+
+    expect(tab.view.webContents[method]).toHaveBeenCalledOnce();
+    expect(win.webContents.reload).not.toHaveBeenCalled();
+    expect(win.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+
+  it('a focused browser tab still wins over the internal tab and the shell', async() => {
+    // risk: the fix must not steal Cmd+R from a web page the user is looking at.
+    const win = shellWindow();
+    const page = { reload: vi.fn(), reloadIgnoringCache: vi.fn(), isDestroyed: () => false };
+
+    state.focusedBrowserTab = page;
+    state.reloadVisibleTab.mockReturnValue(true);
+    await reloadItem('CmdOrCtrl+R').click(null, win);
+
+    expect(page.reload).toHaveBeenCalledOnce();
+    expect(state.reloadVisibleTab).not.toHaveBeenCalled();
+    expect(win.webContents.reload).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the window shell when no internal tab is shown', async() => {
+    // risk: windows with no tab view (e.g. the shell alone) must still reload.
+    const win = shellWindow();
+
+    await reloadItem('CmdOrCtrl+R').click(null, win);
+    expect(win.webContents.reload).toHaveBeenCalledOnce();
+
+    await reloadItem('Shift+CmdOrCtrl+R').click(null, win);
+    expect(win.webContents.reloadIgnoringCache).toHaveBeenCalledOnce();
   });
 });
