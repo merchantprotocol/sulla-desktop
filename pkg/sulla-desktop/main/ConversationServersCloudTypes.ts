@@ -20,9 +20,12 @@ export type ConversationServerDto = {
   /** Profile fields (sulla-workers #434); absent on a Cloud that does not store server profiles yet. */
   description?: string; category?: import('../shared/conversationServerProfileContract').ConversationServerCategory | null;
   agentPolicy?: import('../shared/conversationServerProfileContract').ConversationServerAgentPolicy; a2aEnabled?: boolean;
+  /** Discover only (sulla-workers CLOUD-3): present only when the server's presence object answered; absent is never zero. */
+  onlineCount?: number;
 };
 /** Display-only Discover row: owner and notification fields never leave the main process. */
-export type ConversationDiscoverServer = Pick<ConversationServerDto, 'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata' | 'memberCount'> & { visibility: 'public' };
+export type ConversationDiscoverServer = Pick<ConversationServerDto,
+  'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata' | 'memberCount' | 'onlineCount' | 'description' | 'category' | 'agentPolicy' | 'a2aEnabled'> & { visibility: 'public' };
 /** Membership confirmation Cloud returns for both public join and invite redemption. */
 export type ConversationServerMembershipResult = { serverId: string; joined: true };
 export type ConversationChannelDto = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[] };
