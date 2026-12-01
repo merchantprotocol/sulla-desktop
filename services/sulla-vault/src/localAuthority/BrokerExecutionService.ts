@@ -70,10 +70,11 @@ export class BrokerExecutionService {
       }
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
+      signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
+        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline, signal,
       );
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
       return result;

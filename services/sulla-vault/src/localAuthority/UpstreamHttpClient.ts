@@ -247,7 +247,9 @@ export class UpstreamHttpClient {
           hooks.onError(request, resolveError instanceof LocalVaultError ? resolveError : failure);
         });
       });
-      const onAbort = () => request.destroy(new LocalVaultError('invalid_operation', 400, 'Broker request cancelled'));
+      const onAbort = () => request.destroy(options.signal?.reason instanceof LocalVaultError
+        ? options.signal.reason
+        : new LocalVaultError('invalid_operation', 400, 'Broker request cancelled'));
       const removeAbortListener = () => options.signal?.removeEventListener('abort', onAbort);
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -367,6 +369,7 @@ export class UpstreamHttpClient {
             },
             onBody: bytes => {
               try {
+                signal?.throwIfAborted();
                 this.host.requireGeneration(generation);
                 const result = this.bufferedResponseHandler.process(
                   bytes, response, responseType, secrets, redactResponseBody,
