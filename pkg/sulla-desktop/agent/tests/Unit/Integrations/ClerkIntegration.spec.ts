@@ -1048,7 +1048,7 @@ describe('Clerk guarded egress', () => {
     await f.client.raw({ path: '/users/user_a' }, f.caller);
     let reachWire!: (signal: AbortSignal) => void;
     const wireStarted = new Promise<AbortSignal>(resolve => { reachWire = resolve });
-    f.send.mockImplementationOnce((_url, _method, _headers, _body, _responseType, _secrets, _generation, _redact, _maxRequestBytes, _maxResponseBytes, _operation, _integrationId, signal) =>
+    f.send.mockImplementationOnce((_url, _method, _headers, _body, _responseType, _secrets, _generation, _redact, _maxRequestBytes, _maxResponseBytes, _operation, _integrationId, _timeline, signal) =>
       new Promise<BrokerExecuteResponse>((_resolve, reject) => {
         if (!signal) throw new Error('Clerk wire request is missing its abort signal');
         reachWire(signal);

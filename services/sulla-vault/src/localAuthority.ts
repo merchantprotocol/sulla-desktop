@@ -43,7 +43,6 @@ import type { LegacyMigrationService } from './localAuthority/LegacyMigrationSer
 import type { SullaCloudService } from './localAuthority/SullaCloudService.js';
 import type { BrokerRelayService } from './localAuthority/BrokerRelayService.js';
 import type { BrokerExecutionService } from './localAuthority/BrokerExecutionService.js';
-import type { WebsiteLoginFillService } from './localAuthority/WebsiteLoginFillService.js';
 import type { ServiceIdentityGuard } from './localAuthority/ServiceIdentityGuard.js';
 import type { CacheUpdateStager } from './localAuthority/CacheUpdateStager.js';
 import { LocalAuthorityCollaborators, type UpstreamHttpClientFactory } from './localAuthority/LocalAuthorityCollaborators.js';
@@ -326,7 +325,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   }
   approve(...args: Parameters<BrokerExecutionService['approve']>) { return this.parts.brokerExecution.approve(...args) }
   execute(...args: Parameters<BrokerExecutionService['execute']>) { return this.parts.brokerExecution.execute(...args) }
-  prepareWebsiteLoginFill(...args: Parameters<WebsiteLoginFillService['prepare']>) { return this.parts.websiteLoginFill.prepare(...args) }
   listBrokerItems(...args: Parameters<BrokerExecutionService['listBrokerItems']>) { return this.parts.brokerExecution.listBrokerItems(...args) }
   executeStream(...args: Parameters<BrokerExecutionService['executeStream']>) { return this.parts.brokerExecution.executeStream(...args) }
   requireControlIdentity(...args: Parameters<ServiceIdentityGuard['requireControlIdentity']>) { return this.parts.identities.requireControlIdentity(...args) }

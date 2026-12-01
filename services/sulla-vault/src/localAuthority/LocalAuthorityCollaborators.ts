@@ -20,7 +20,6 @@ import { UpstreamHttpClient } from './UpstreamHttpClient.js';
 import { BrokerStreamSender } from './BrokerStreamSender.js';
 import { BrokerRequestPreparer } from './BrokerRequestPreparer.js';
 import { BrokerExecutionService } from './BrokerExecutionService.js';
-import { WebsiteLoginFillService } from './WebsiteLoginFillService.js';
 import { OAuthTokenStore } from './OAuthTokenStore.js';
 import { BrokerAuditRecorder } from './BrokerAuditRecorder.js';
 import { ServiceIdentityGuard } from './ServiceIdentityGuard.js';
@@ -54,7 +53,6 @@ export class LocalAuthorityCollaborators {
   readonly streams: BrokerStreamSender;
   readonly brokerRequests: BrokerRequestPreparer;
   readonly brokerExecution: BrokerExecutionService;
-  readonly websiteLoginFill: WebsiteLoginFillService;
   readonly oauthTokens: OAuthTokenStore;
   readonly brokerAudit: BrokerAuditRecorder;
   readonly identities: ServiceIdentityGuard;
@@ -83,7 +81,6 @@ export class LocalAuthorityCollaborators {
     this.streams = new BrokerStreamSender(host);
     this.brokerRequests = new BrokerRequestPreparer(host);
     this.brokerExecution = new BrokerExecutionService(host);
-    this.websiteLoginFill = new WebsiteLoginFillService(host);
     this.oauthTokens = new OAuthTokenStore(host);
     this.brokerAudit = new BrokerAuditRecorder(host);
     this.identities = new ServiceIdentityGuard(host);
