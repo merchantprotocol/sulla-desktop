@@ -24,6 +24,31 @@ export function buildSullaRuntimeScript(): string {
   var S = {};
   S.__log = [];
 
+  // Independently retain password-field identity for SullaRuntime form dumps;
+  // sites may remove the DOM marker after changing a password input to text.
+  var knownPasswordFields = new WeakSet();
+  function isPasswordField(inp) {
+    var type = String(inp.type || inp.getAttribute('type') || 'text').toLowerCase();
+    if (type === 'password') knownPasswordFields.add(inp);
+    return type === 'password' || knownPasswordFields.has(inp) || inp.hasAttribute('data-sulla-password-field');
+  }
+  try {
+    var passwordFieldObserver = new MutationObserver(function(records) {
+      for (var i = 0; i < records.length; i++) {
+        var record = records[i];
+        var oldType = String(record.oldValue || '').toLowerCase();
+        var currentType = String(record.target.getAttribute('type') || 'text').toLowerCase();
+        if (oldType === 'password' || currentType === 'password') {
+          knownPasswordFields.add(record.target);
+          if (!record.target.hasAttribute('data-sulla-password-field')) record.target.setAttribute('data-sulla-password-field', '1');
+        } else if (record.attributeName === 'data-sulla-password-field' && knownPasswordFields.has(record.target) && !record.target.hasAttribute('data-sulla-password-field')) {
+          record.target.setAttribute('data-sulla-password-field', '1');
+        }
+      }
+    });
+    passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field'], subtree: true });
+  } catch (_) {}
+
   // ── Internal helpers ───────────────────────────────────────
 
   function log(fn, args, ok, ms, extra) {
@@ -479,10 +504,12 @@ export function buildSullaRuntimeScript(): string {
           if (lbl) label = (lbl.innerText || '').trim();
         }
         if (!label) label = inp.getAttribute('placeholder') || inp.getAttribute('aria-label') || '';
+        var fieldType = String(inp.type || inp.tagName.toLowerCase()).toLowerCase();
+        var passwordField = isPasswordField(inp);
         fields.push({
           name: inp.name || inp.id || '',
-          type: inp.type || inp.tagName.toLowerCase(),
-          value: inp.value || '',
+          type: fieldType,
+          value: passwordField ? '[hidden]' : (inp.value || ''),
           label: label.substring(0, 100),
           required: inp.required,
           handle: inp.getAttribute('data-sulla-handle') || null

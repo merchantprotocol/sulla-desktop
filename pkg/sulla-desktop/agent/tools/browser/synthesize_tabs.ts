@@ -42,15 +42,16 @@ export class SynthesizeTabsWorker extends BaseTool {
         : allTabs.filter(t => !t.isLoading);
 
       if (targetTabs.length === 0) {
-        const available = allTabs.map(t => `  - ${ t.assetId } "${ t.title }" (${ t.url })`).join('\n');
+        const available = allTabs.map(t => `  - ${ t.assetId }`).join('\n');
         return { successBoolean: false, responseString: `No matching tabs found. Available:\n${ available }` };
       }
 
       const results = await Promise.all(targetTabs.map(async(asset) => {
         const bridge = tabRegistry.bridge(asset.assetId, caller);
-        if (!bridge) return { assetId: asset.assetId, title: asset.title, url: asset.url, content: '' };
+        if (!bridge) return { assetId: asset.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
         let content = '';
-        let title = asset.title;
+        let title = await bridge.getPageTitle().catch(() => '[unavailable]');
+        const url = await bridge.getPageUrl().catch(() => '[omitted]');
 
         try {
           // Try Readability first
@@ -58,7 +59,7 @@ export class SynthesizeTabsWorker extends BaseTool {
           if (html && html.length > 200) {
             const extracted = await extractReadableContent({
               html,
-              url:         asset.url,
+              url,
               extractMode: 'markdown',
             });
             if (extracted?.text && extracted.text.trim().length > 100) {
@@ -88,7 +89,7 @@ export class SynthesizeTabsWorker extends BaseTool {
           content = content.slice(0, maxCharsPerTab) + '\n\n[...truncated]';
         }
 
-        return { assetId: asset.assetId, title, url: asset.url, content };
+        return { assetId: asset.assetId, title, url, content };
       }));
 
       // Build combined response
