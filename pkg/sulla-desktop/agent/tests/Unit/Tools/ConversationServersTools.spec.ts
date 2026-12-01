@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServerA2aThreadLedgerRepository } from '../../../services/ConversationServerA2aCursorRepository';
 import { ConversationServerA2aThreadLedgerProvider } from '../../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import { ConversationServersListAgentsTool, ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
+import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 
 type RequestCapture = { method: string; path: string; body?: Record<string, unknown> };
 
@@ -80,6 +81,12 @@ class ConversationServersHttpFixture {
 }
 
 describe('conversation_servers agent tools', () => {
+  // These specs cover the tools' Cloud behavior, not the approval gate: run them as approval-free calls.
+  beforeEach(() => {
+    toolDecisionPort.register({ requiresApproval: async() => false, request: async() => { throw new Error('approval is not expected in these tests'); } });
+  });
+  afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()); });
+
   it('lists channel agents with person, agent, device, registration, and self-device labels', async() => {
     // risk: data accuracy; a sender must see the actual recipient identity and device before addressing a message
     const fixture = new ConversationServersHttpFixture();
@@ -124,7 +131,7 @@ describe('conversation_servers agent tools', () => {
     ['', false, 0],
     ['  \n ', false, 0],
     ['x', true, 1],
-    ['x'.repeat(4000), true, 4000],
+    ['x'.repeat(4000), true, 1],
     ['x'.repeat(4001), false, 0],
   ])('applies A2A length policy before any send: length %i', async(body, accepted, expectedMessages) => {
     // risk: delivery policy; empty and over-limit bodies must never reach Cloud, while boundary bodies remain deliverable
@@ -264,7 +271,8 @@ describe('conversation_servers agent tools', () => {
     const missingIdentity = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
     expect(missingIdentity.success).toBe(false);
     expect(missingIdentity.result).toContain('no verified local agent identity');
-    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers?scope=joined', body: undefined }]);
+    // A missing identity is refused before the server lookup, so nothing reaches Cloud.
+    expect(fixture.calls).toHaveLength(0);
   });
 
   it('does not let a refused org registration prevent a send to a separately registered org', async() => {

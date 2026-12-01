@@ -228,15 +228,16 @@ export class ConversationServersSendAgentMessageTool extends ConversationServers
     }
 
     try {
-      const resolution = await this.support.organizationServer(serverId);
-      if (resolution.refusal) return this.support.failure(resolution.refusal);
-      const server = resolution.server!;
+      // Identity is checked before any Cloud request, so a conflicting execution claim never reaches Cloud.
       const runtimeAgentId = String(this.executionContext?.agent_id ?? '').trim();
       const metadata = (this.state as any)?.metadata;
       const senderLocalAgentId = String(metadata?.agentId ?? '').trim();
       if (!senderLocalAgentId || (runtimeAgentId && runtimeAgentId !== senderLocalAgentId)) {
         return this.support.failure('Not sent: the calling agent has no verified local agent identity.');
       }
+      const resolution = await this.support.organizationServer(serverId);
+      if (resolution.refusal) return this.support.failure(resolution.refusal);
+      const server = resolution.server!;
       const localThreadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
       if (!localThreadId) return this.support.failure('Not sent: the calling chat has no verified thread id.');
 
