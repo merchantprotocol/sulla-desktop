@@ -13,10 +13,11 @@ export interface ConversationServerPresenceIpc {
 
 /**
  * Keeps this window counted as "online" in the server it has open (sulla-workers CLOUD-3): while a server
- * is open, the window is focused and the user is signed in, it renews one lease about every 30 s. It sends
- * nothing while unfocused (the lease simply expires after 90 s), releases the lease when the user leaves the
- * server, and goes quiet for the rest of that visit when Cloud has no presence route (older Cloud) or the
- * viewer is not a member. Every failure is silent: presence only feeds an online count, never the UI.
+ * is open, the page is on screen (window focused, document visible, its tab shown) and the user is signed
+ * in, it renews one lease about every 30 s. Losing the screen, leaving the server, signing out and closing
+ * the page all release the lease at once; the 90 s TTL covers a release that never arrives. It goes quiet
+ * for the rest of that visit when Cloud has no presence route (older Cloud) or the viewer is not a member.
+ * Every failure is silent: presence only feeds an online count, never the UI.
  */
 export class ConversationServerPresenceHeartbeat {
   static readonly DEFAULT_INTERVAL_MS = 30_000;
@@ -26,8 +27,10 @@ export class ConversationServerPresenceHeartbeat {
   private serverId: string | null = null;
   private focused = false;
   private signedIn = true;
+  /** Cloud answered "signed out" to a renewal; cleared by any new server, focus, retry or Cloud status update. */
+  private authRefused = false;
   private disposed = false;
-  /** The server whose lease Cloud may still hold for this window, so leaving it can release the lease. */
+  /** The server whose lease Cloud may still hold for this window, so losing the screen can release the lease. */
   private leasedServerId: string | null = null;
   /** The open server Cloud refused (no route, not a member, bad request); retried on the next visit. */
   private refusedServerId: string | null = null;
@@ -37,6 +40,8 @@ export class ConversationServerPresenceHeartbeat {
   private intervalMs = ConversationServerPresenceHeartbeat.DEFAULT_INTERVAL_MS;
   /** Bumped on every state change so a late answer for an old state is ignored. */
   private generation = 0;
+  /** Requests go out one after another, so a release never overtakes the renewal it undoes. */
+  private queue: Promise<unknown> = Promise.resolve();
   private readonly leaseId: string;
 
   constructor(
@@ -50,39 +55,41 @@ export class ConversationServerPresenceHeartbeat {
   /** The server the page has open, or null for DMs/Discover. */
   setServer(serverId: string | null): void {
     if (serverId === this.serverId) return;
-    this.leave();
+    this.release();
     this.serverId = serverId;
     this.refusedServerId = null;
+    this.authRefused = false;
     this.sync();
   }
 
+  /** Whether the page is on screen: losing it releases the lease but keeps the server, so regaining it leases again. */
   setFocused(focused: boolean): void {
     if (focused === this.focused) return;
     this.focused = focused;
-    if (!focused) this.pause();
+    if (focused) this.authRefused = false;
+    else this.release();
     this.sync();
   }
 
-  /** Sign-out stops the heartbeat without a request (the session is gone); sign-in resumes it. */
+  /** Sign-out releases the lease (best effort: the session may already be gone) and stops; sign-in resumes. */
   setSignedIn(signedIn: boolean): void {
     if (signedIn === this.signedIn) return;
     this.signedIn = signedIn;
-    if (!signedIn) {
-      this.pause();
-      this.leasedServerId = null;
-    }
+    this.authRefused = false;
+    if (!signedIn) this.release();
     this.sync();
   }
 
-  /** Try the open server again, e.g. right after the viewer joined it (a refused non-member is now a member). */
+  /** Try the open server again: after the viewer joined it, or after any Cloud status update. */
   retry(): void {
     this.refusedServerId = null;
+    this.authRefused = false;
     this.sync();
   }
 
   /** Page unmount: release the lease and never send again. */
   stop(): void {
-    this.leave();
+    this.release();
     this.disposed = true;
     this.serverId = null;
   }
@@ -91,7 +98,8 @@ export class ConversationServerPresenceHeartbeat {
   get running(): boolean { return this.timer !== null || this.inFlight; }
 
   private active(): boolean {
-    return !!this.ipc && !this.disposed && this.focused && this.signedIn && !!this.serverId && this.serverId !== this.refusedServerId;
+    return !!this.ipc && !this.disposed && this.focused && this.signedIn && !this.authRefused &&
+      !!this.serverId && this.serverId !== this.refusedServerId;
   }
 
   private sync(): void {
@@ -103,11 +111,11 @@ export class ConversationServerPresenceHeartbeat {
     const generation = ++this.generation;
     this.inFlight = true;
     this.leasedServerId = serverId;
-    const outcome = await this.send('heartbeat', serverId);
+    const outcome = await this.request('heartbeat', serverId);
     if (generation !== this.generation) return;
     this.inFlight = false;
     if (!outcome.ok && outcome.reason === 'signed_out') {
-      this.signedIn = false;
+      this.authRefused = true;
       this.leasedServerId = null;
       return;
     }
@@ -120,26 +128,27 @@ export class ConversationServerPresenceHeartbeat {
     if (this.active()) this.timer = this.timers.setTimeout(() => { this.timer = null; this.sync(); }, this.intervalMs);
   }
 
-  /** Stops renewing without telling Cloud; the lease runs out on its own. */
-  private pause(): void {
+  /** Stop renewing and release any lease Cloud may hold, after a renewal still in flight has settled. */
+  private release(): void {
     this.generation += 1;
     this.inFlight = false;
     if (this.timer !== null) this.timers.clearTimeout(this.timer);
     this.timer = null;
-  }
-
-  /** Leaving the server: stop renewing and, while the window is focused, release the lease right away. */
-  private leave(): void {
-    this.pause();
     const leased = this.leasedServerId;
     this.leasedServerId = null;
-    if (leased && this.focused && this.signedIn && !this.disposed) void this.send('release', leased);
+    if (leased && this.ipc && !this.disposed) void this.request('release', leased);
   }
 
   private interval(seconds: number | null): number {
-    if (seconds === null) return ConversationServerPresenceHeartbeat.DEFAULT_INTERVAL_MS;
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return ConversationServerPresenceHeartbeat.DEFAULT_INTERVAL_MS;
     const { MIN_INTERVAL_MS: min, MAX_INTERVAL_MS: max } = ConversationServerPresenceHeartbeat;
     return Math.min(max, Math.max(min, Math.round(seconds * 1000)));
+  }
+
+  private request(kind: 'heartbeat' | 'release', serverId: string): Promise<ConversationServerPresenceOutcome> {
+    const next = this.queue.then(() => this.send(kind, serverId));
+    this.queue = next;
+    return next;
   }
 
   private async send(kind: 'heartbeat' | 'release', serverId: string): Promise<ConversationServerPresenceOutcome> {
