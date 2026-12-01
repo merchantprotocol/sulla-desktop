@@ -226,7 +226,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { ToolQuestionMessage, ToolQuestionAnswerItem } from '../../models/Message';
 import { useChatController } from '../../controller/useChatController';
-import { answerSelection } from '../../messages/questionAnswer';
+import { answerSelection, explicitQuestionAnswer } from '../../messages/questionAnswer';
 import { ChatDecisions } from '../../composables/useChatDecisions';
 import { useDecisionRoutePresenter } from '../../decisions/useDecisionRoutePresenter';
 import DecisionHolderLine from './DecisionHolderLine.vue';
@@ -318,7 +318,8 @@ function jumpTo(qi: number): void {
 async function submit(): Promise<void> {
   if (locked.value || !canSubmit.value) return;
   const answers: ToolQuestionAnswerItem[] = props.msg.questions.map((q, qi) => {
-    return { question: q.question, selected: answerSelection(picks[qi] ?? [], selection.customAnswer(qi), !!q.multiSelect) };
+    const { question, selected, selection: explicit } = explicitQuestionAnswer(q.question, picks[qi] ?? [], selection.customAnswer(qi), !!q.multiSelect);
+    return props.submitAnswers ? { question, selected, selection: explicit } : { question, selected };
   });
   sending.value = true;
   if (props.submitAnswers) {

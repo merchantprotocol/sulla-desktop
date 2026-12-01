@@ -113,7 +113,7 @@ import { TaskAsks } from '../../messages/taskAsk';
 
 import type { ToolQuestionMessage } from '../../models/Message';
 
-const props = defineProps<{ msg: ToolQuestionMessage; blocked?: boolean; stateLabel?: string; submitAnswer?: (value: string) => Promise<void>; draft?: { other: string[] } }>();
+const props = defineProps<{ msg: ToolQuestionMessage; blocked?: boolean; stateLabel?: string; submitAnswer?: (value: string, isReply: boolean) => Promise<void>; draft?: { other: string[] } }>();
 const sending = ref(false);
 const controller = useChatController();
 
@@ -138,13 +138,13 @@ async function done(): Promise<void> {
   if (props.blocked || answered.value || (props.submitAnswer && props.msg.status !== 'pending')) return;
   if (!props.submitAnswer) { TaskAsks.done(controller, props.msg); return }
   if (sending.value) return; sending.value = true;
-  try { await props.submitAnswer('Done') } catch { /* The inbox displays the error and preserves the draft. */ } finally { sending.value = false }
+  try { await props.submitAnswer('Done', false) } catch { /* The inbox displays the error and preserves the draft. */ } finally { sending.value = false }
 }
 async function sendReply(): Promise<void> {
   if (props.blocked || answered.value || (props.submitAnswer && props.msg.status !== 'pending') || !text.value.trim() || sending.value) return;
   if (props.submitAnswer) {
     sending.value = true;
-    try { await props.submitAnswer(text.value) } catch { return } finally { sending.value = false }
+    try { await props.submitAnswer(text.value, true) } catch { return } finally { sending.value = false }
   } else TaskAsks.reply(controller, props.msg, text.value);
   text.value = '';
   replying.value = false;

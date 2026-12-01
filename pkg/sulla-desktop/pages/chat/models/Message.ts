@@ -192,6 +192,7 @@ export interface ToolQuestionItem {
 export interface ToolQuestionAnswerItem {
   question: string;
   selected: readonly string[];
+  selection?: import('@pkg/shared/decisions').DecisionAnswerItem['selection'];
 }
 export interface ToolQuestionMessage extends MessageBase {
   resolutionError?: string;

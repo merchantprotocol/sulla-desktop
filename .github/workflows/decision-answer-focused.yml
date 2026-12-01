@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Temporary verification lane for epic PR #3307; not a shared required check.
+name: decision-answer-focused
+
+on:
+  pull_request:
+    branches: [epic/decision-answer-delivery]
+  push:
+    branches: [epic/decision-answer-delivery]
+
+permissions:
+  contents: read
+
+jobs:
+  decision-answer-focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      # PRs verify the proposed head; pushes verify the exact integrated commit.
+      TEST_SHA: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.sha) || (github.event_name == 'push' && github.sha) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TEST_SHA }}
+          persist-credentials: false
+      - name: Verify and record exact checkout SHA
+        run: |
+          actual_sha=$(git rev-parse HEAD)
+          if [[ "$actual_sha" != "$TEST_SHA" ]]; then
+            printf '::error::Checkout SHA mismatch: expected %s, got %s\n' "$TEST_SHA" "$actual_sha"
+            exit 1
+          fi
+          printf 'Tested %s commit: `%s`\n' "$GITHUB_EVENT_NAME" "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install locked CI dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run allowlisted decision delivery suites
+        timeout-minutes: 5
+        env:
+          SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+        run: |
+          specs=(
+            pkg/sulla-desktop/agent/tests/Feature/Agents/PostgresAgentInboxRepository.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Languagemodels/ClaudeSteerAdmission.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.parent-input-steer.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.remote-a2a.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/DecisionAnswerDelivery.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/InterruptedAnswerRetry.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/LateDecisionAnswerHandler.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Repositories/AgentJobMessagingRepository.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Repositories/PendingDecisionRepository.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/ConversationThreadStoreSave.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Tools/AskUserQuestionPersistent.spec.ts
+          )
+          for spec in "${specs[@]}"; do
+            test -f "$spec" || { echo "::error::Missing allowlisted suite: $spec"; exit 1; }
+          done
+          report_dir=$(mktemp -d)
+          trap 'rm -f "$report_dir/results.json"; rmdir "$report_dir"' EXIT
+          report="$report_dir/results.json"
+          vitest_status=0
+          yarn test:agent --no-passWithNoTests --reporter=default --reporter=github-actions \
+            --reporter=json --outputFile.json="$report" "${specs[@]}" || vitest_status=$?
+
+          coverage_status=0
+          node - "$report" "${specs[@]}" <<'NODE' || coverage_status=$?
+          const { appendFileSync, readFileSync } = require('node:fs');
+          const { resolve } = require('node:path');
+
+          const [reportPath, ...specs] = process.argv.slice(2);
+          const errors = [];
+          const summary = [
+            '### Focused test coverage',
+            '',
+            '| Spec | Passed | Failed | Not run |',
+            '| --- | ---: | ---: | ---: |',
+          ];
+
+          try {
+            const { testResults } = JSON.parse(readFileSync(reportPath, 'utf8'));
+            const expected = new Map(specs.map((spec) => [resolve(spec), spec]));
+            const results = new Map();
+            for (const result of testResults) {
+              const path = resolve(result.name);
+              if (!expected.has(path)) {
+                errors.push('Vitest reported a suite outside the allowlist.');
+              } else if (results.has(path)) {
+                errors.push(`Duplicate suite result: ${expected.get(path)}`);
+              } else {
+                results.set(path, result);
+              }
+            }
+            for (const [path, spec] of expected) {
+              const assertions = results.get(path)?.assertionResults;
+              if (!Array.isArray(assertions)) {
+                errors.push(`No Vitest assertion results for: ${spec}`);
+                summary.push(`| \`${spec}\` | — | — | missing |`);
+                continue;
+              }
+              const passed = assertions.filter(({ status }) => status === 'passed').length;
+              const failed = assertions.filter(({ status }) => status === 'failed').length;
+              // Treat skipped, pending (including filters), todo and unknown as unapproved.
+              const notRun = assertions.length - passed - failed;
+              summary.push(`| \`${spec}\` | ${passed} | ${failed} | ${notRun} |`);
+              if (passed + failed === 0) errors.push(`No tests executed in: ${spec}`);
+              if (notRun > 0) errors.push(`${notRun} tests not executed in: ${spec}`);
+            }
+          } catch {
+            errors.push('Vitest did not produce a readable JSON results report.');
+          }
+          for (const error of errors) console.error(`::error::${error}`);
+          if (errors.length) summary.push('', ...errors.map((error) => `- ${error}`));
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n');
+          process.exitCode = errors.length ? 1 : 0;
+          NODE
+          if (( vitest_status != 0 )); then
+            exit "$vitest_status"
+          fi
+          exit "$coverage_status"

@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AgentInbox, type AgentInboxClaim, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxScheduler, type AgentInboxTarget } from '../../../services/AgentInbox';
 import { BackendGraphWebSocketService } from '../../../services/BackendGraphWebSocketService';
+import { GraphRegistry } from '../../../services/GraphRegistry';
 import { ReceiverRunGuard } from '../../../services/ReceiverRunGuard';
 import type { A2aInboundEnvelope } from '../../../../shared/conversationServerA2a';
 import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
@@ -106,14 +107,15 @@ function createIdleDispatchService(repository = new MemoryInboxRepository()) {
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const scheduler = new ManualScheduler();
   const guard = new ReceiverRunGuard();
-  // Mirrors the leading parameters of the private BackendGraphWebSocketService.dispatchToAgent.
+  // Capture private dispatch arguments, including the separately claimed answer input.
   const dispatchToAgent = vi.fn(async(
     _channelId: string, _triggerType: string, _message: string, _threadId?: string, _scopedWorkflowId?: string, _overrideAgentId?: string,
+    _inputSource?: string, _metadata?: unknown, _decisionInputs?: unknown,
   ): Promise<AgentInboxDeliveryReceipt> => 'accepted');
   service.inboxRunGuard = guard;
   service.wsService = { send: vi.fn() };
-  service.hasActiveRun = () => false;
-  service.inboxThread = () => undefined;
+  service.activeAborts = new Map();
+  service.deliveringDecisionThreads = new Set<string>();
   service.dispatchToAgent = dispatchToAgent;
   service.agentInbox = new AgentInbox(repository, {
     isRunning: target => guard.isActive(target) || service.inboxThread(target) !== undefined,
@@ -122,6 +124,100 @@ function createIdleDispatchService(repository = new MemoryInboxRepository()) {
   service.inboxReceiverResolver = { resolve: vi.fn(async() => { throw new Error('A2A must not resolve a bare agent name'); }) };
   return { service, repository, scheduler, guard, dispatchToAgent };
 }
+
+describe('BackendGraphWebSocketService inbox wake reservation', () => {
+  const target = { channel: 'local-agent', threadId: 'remote-thread-1', agentId: 'local-agent' };
+  const answer: AgentInboxEntry = {
+    target: { ...target, agentId: 'asking-agent' },
+    envelope: { from: 'human', kind: 'human', body: 'Proceed with option B', ids: { messageId: 'decision-answer:q1', answerAttempt: 'attempt-1' } as AgentInboxEntry['envelope']['ids'] },
+  };
+
+  it.each([false, true])('wakes the idle asker once and drains any remote row separately (mixed remote batch: %s)', async(mixed) => {
+    // risk: a saved answer never wakes its asker, or wakes a different agent on the same channel
+    const { service, repository, guard, dispatchToAgent } = createIdleDispatchService();
+    const remote = inbound('mixed-remote');
+    if (mixed) {
+      await repository.enqueue({
+        target,
+        envelope: { from: remote.sender.ownerDisplayName, kind: 'peer', body: remote.body, ids: { messageId: 'cloud-a2a:mixed-remote', remoteA2a: remote } },
+      });
+    }
+    await repository.enqueue(answer);
+
+    expect(await service.agentInbox.flush(target)).toBe(1);
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+    const answerDispatch = dispatchToAgent.mock.calls[0];
+    expect(answerDispatch[0]).toBe(target.channel);
+    expect(answerDispatch[2]).toBe('');
+    expect(answerDispatch[8]).toEqual([expect.objectContaining({ id: 'decision-answer:q1', body: expect.stringContaining(answer.envelope.body) })]);
+    expect(answerDispatch[3]).toBe(target.threadId);
+    expect(answerDispatch[5]).toBe(answer.target.agentId);
+    expect(await repository.pendingTargets()).toEqual(mixed ? [target] : []);
+    expect(guard.isActive(target)).toBe(false);
+
+    if (mixed) {
+      expect(await service.agentInbox.flush(target)).toBe(1);
+      const remoteDispatch = dispatchToAgent.mock.calls[1];
+      expect(remoteDispatch[2]).toContain(remote.body);
+      expect(remoteDispatch[2]).not.toContain(answer.envelope.body);
+      expect(remoteDispatch[3]).toBe(target.threadId);
+      expect(remoteDispatch[5]).toBe(target.agentId);
+      expect(remoteDispatch[7]).toMatchObject({ remoteA2a: remote, inboxMessageIds: ['cloud-a2a:mixed-remote'] });
+      expect(remoteDispatch[8]).toBeUndefined();
+    }
+    expect(await service.agentInbox.flush(target)).toBe(0);
+    expect(dispatchToAgent).toHaveBeenCalledTimes(mixed ? 2 : 1);
+    expect(await repository.pendingTargets()).toEqual([]);
+    expect(guard.isActive(target)).toBe(false);
+  });
+
+  it('keeps an answer queued and refuses an unowned peer wake during a competing reservation', async() => {
+    // risk: relaxing the self-reservation check admits a concurrent turn on another flush's lease
+    const { service, repository, guard, dispatchToAgent } = createIdleDispatchService();
+    const competitor = guard.tryReserve(target)!;
+    await repository.enqueue(answer);
+    const peer: AgentInboxEntry = {
+      target,
+      envelope: { from: 'peer-agent', kind: 'peer', body: 'Status update', ids: { messageId: 'peer:q1' } },
+    };
+
+    expect(await service.agentInbox.flush(target)).toBe(0);
+    expect(await service.agentInbox.receive(peer)).toBe('queued');
+    expect(dispatchToAgent).not.toHaveBeenCalled();
+    expect(await repository.pendingTargets()).toEqual([answer.target, target]);
+    expect(guard.isActive(target)).toBe(true);
+
+    competitor.release();
+  });
+
+  it.each(['active graph', 'delegated run'] as const)('releases the inbox claim without waking over an %s', async(owner) => {
+    // risk: a graph starts after the inbox reserves; the answer must not race that graph
+    const { service, repository, guard, dispatchToAgent } = createIdleDispatchService();
+    await repository.enqueue(answer);
+    const claim = repository.claim.bind(repository);
+    const registryGet = GraphRegistry.get.bind(GraphRegistry);
+    const graph = vi.spyOn(GraphRegistry, 'get');
+    vi.spyOn(repository, 'claim').mockImplementationOnce(async(receiver, leaseOwner) => {
+      const claimed = await claim(receiver, leaseOwner);
+      if (owner === 'active graph') service.activeAborts.set(service.abortKey(target.channel, target.threadId), new AbortController());
+      else graph.mockImplementation(threadId => threadId === target.threadId
+        ? { state: { metadata: { delegatedRunActive: true } } } as ReturnType<typeof GraphRegistry.get>
+        : registryGet(threadId));
+      return claimed;
+    });
+    try {
+      expect(await service.agentInbox.flush(target)).toBe(0);
+      expect(dispatchToAgent).not.toHaveBeenCalled();
+      expect(await repository.pendingTargets()).toEqual([answer.target]);
+      expect(guard.isActive(target)).toBe(false);
+    } finally {
+      graph.mockRestore();
+    }
+    service.activeAborts.clear();
+    expect(await service.agentInbox.flush(target)).toBe(1);
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
   it('enqueues exactly once under a namespaced Cloud id and keeps the Cloud thread isolated', async() => { // risk: duplicate IDs from other inbox message kinds or delivery to the wrong local chat

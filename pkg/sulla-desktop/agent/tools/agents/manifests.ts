@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ToolManifest } from '../registry';
+import { answerDecisionSchema } from './AnswerDecisionSchema';
 
 export const agentToolManifests: ToolManifest[] = [
   {
@@ -135,12 +136,7 @@ export const agentToolManifests: ToolManifest[] = [
     name:        'answer_decision',
     description: 'Answer or pass a plain question currently held by you. Approvals can only be decided by a human. Identity is bound to your verified tool session.',
     category:    'agents',
-    schemaDef:   {
-      decisionId: { type: 'string', description: 'The decision id from the holder notification.' },
-      action: { type: 'enum', enum: ['answer', 'pass'], description: 'Answer or pass a plain question currently held by you.' },
-      answers: { type: 'array', optional: true, items: { type: 'object', properties: { question: { type: 'string' }, selected: { type: 'array', items: { type: 'string' } } } } },
-      note: { type: 'string', optional: true, description: 'Plain-text pass note, capped at 500 characters.' },
-    },
+    schemaDef:   answerDecisionSchema,
     operationTypes: ['update'],
     loader:         () => import('./answer_decision'),
   },

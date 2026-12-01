@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { answerDecisionSchema } from './AnswerDecisionSchema';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { BaseTool, type ToolResponse } from '../base';
 import type { DecisionAgentAction, DecisionResponse } from '@pkg/shared/decisions';
@@ -14,14 +15,7 @@ export class AnswerDecisionWorker extends BaseTool {
 
   name = '';
   description = '';
-  schemaDef = {
-    decisionId: { type: 'string' as const, description: 'The decision id from the holder notification.' },
-    action: { type: 'enum' as const, enum: ['answer', 'pass'], description: 'Answer or pass a plain question.' },
-    answers: { type: 'array' as const, optional: true, items: { type: 'object' as const, properties: {
-      question: { type: 'string' as const }, selected: { type: 'array' as const, items: { type: 'string' as const } },
-    } } },
-    note: { type: 'string' as const, optional: true, description: 'A short plain-text pass note (stored up to 500 characters).' },
-  };
+  schemaDef = answerDecisionSchema;
 
   private readonly invocationThread = new AsyncLocalStorage<string>();
 
