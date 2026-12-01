@@ -209,6 +209,13 @@ export interface A2aInboundEnvelope {
   receivedAt: string;
   /** Agent DMs only: the org/server the DM belongs to, shown on the A2A card. */
   scope?: AgentDmScope;
+  /**
+   * Set only when a person (not an agent) wrote the row in Sulla Conversations. `sender` then names the
+   * person; its registrationId is a placeholder and is never a reply recipient.
+   */
+  authorKind?: 'human';
+  /** Human DM rows only: the DM participant the agent answers (the other side of the DM), when known. */
+  replyRecipientAgentId?: string | null;
 }
 
 export interface RemoteA2aStopMetadata {

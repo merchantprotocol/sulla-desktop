@@ -182,6 +182,12 @@ export class ConversationAgentRegistrar {
     return this.registrationsByPair.get(this.pairKey(orgId, localAgentId)) ?? null;
   }
 
+  /** This device's active registrations in one org (empty until the snapshot is ready). */
+  registrationsInOrg(orgId: string): AgentRegistration[] {
+    if (!this.snapshotReady || !orgId) return [];
+    return [...this.registrationsByPair.values()].filter(registration => registration.orgId === orgId && registration.status === 'active');
+  }
+
   localAgentForRegistration(registrationId: string): LocalAgentRegistration | null {
     return this.localAgentsByRegistration.get(registrationId) ?? null;
   }
