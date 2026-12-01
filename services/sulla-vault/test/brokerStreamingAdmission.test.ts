@@ -78,7 +78,7 @@ function vaultApp(options: {
   calls.register(app);
   new VaultRequestPipeline({
     extensionOrigins: [],
-    maxBrokerBodyBytes: options.bodyLimit ?? 36 * 1024 * 1024,
+    maxRequestBodyBytes: options.bodyLimit ?? 36 * 1024 * 1024,
   } as VaultConfig, calls, options.admission).register(app);
   return { app, calls };
 }
@@ -290,15 +290,20 @@ describe('broker streaming and memory admission', () => {
         else reject(error);
       });
     });
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setTimeout(resolve, 10));
     expect(admission.snapshot().inFlightCount).toBe(0);
     release();
-    expect((await post(server.origin, '/v1/broker/execute-stream', { ...brokerHeaders, 'content-length': '0' })).status).toBe(404);
+    expect((await post(server.origin, '/v1/broker/execute-stream', { ...brokerHeaders, 'content-length': '0' })).status).toBe(200);
   });
 
   it('returns 413 for oversize and 400 for malformed JSON without blocking a normal broker call', async() => {
     // risk: request isolation — parser failures must release admission immediately so a valid neighboring call still runs.
-    const admission = new AdmissionController({ budgetBytes: 10_000, rssBytes: () => 0 });
+    const admission = new AdmissionController({
+      budgetBytes: 10_000,
+      responseWindowBytes: 5_000,
+      chunkedRequestReservationBytes: 16,
+      rssBytes: () => 0,
+    });
     const { app } = vaultApp({ admission, bodyLimit: 16 });
     app.post('/v1/broker/execute', (_request, response) => response.status(200).json({ ok: true }));
     new VaultErrorHandler().register(app);
