@@ -16,6 +16,7 @@ vi.mock('../../../services/ModelProviderService', () => ({
 }));
 
 const channel = 'heartbeat-test-channel';
+const humanChannel = 'chat-test-channel';
 const threadId = 'heartbeat-restart-thread';
 const minute = 60_000;
 const route = async() => ({ channel });
@@ -32,7 +33,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
   const durable = await import('../../../nodes/ThreadStateStore');
   vi.spyOn(durable, 'loadThreadState').mockResolvedValue(saved);
-  vi.spyOn(durable, 'saveThreadState').mockResolvedValue(undefined);
+  const save = vi.spyOn(durable, 'saveThreadState').mockResolvedValue(undefined);
   vi.spyOn(SullaSettingsModel, 'get').mockResolvedValue('');
   vi.spyOn(AgentJobMessagingModel, 'pendingMessagesForThread').mockResolvedValue([]);
   const definition = vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue(null);
@@ -40,7 +41,12 @@ async function fixture(saved: BaseThreadState | null = null) {
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunEnded').mockImplementation(() => {});
   vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
   vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
+  const { agentExecutionReadiness } = await import('../../../services/AgentExecutionReadiness');
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
+  vi.spyOn(agentExecutionReadiness, 'wait').mockResolvedValue(undefined);
+  vi.spyOn((await import('../../../services/WorkerModelRouting')).workerModelRouting, 'newRoute').mockResolvedValue(undefined);
+  const firstDelivered = vi.spyOn(agentJobProvider.jobs, 'markTaskCompletionFirstDelivered').mockResolvedValue(undefined);
+  const delivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionDelivered').mockResolvedValue(undefined);
 
   // Run the real transport admission, graph registry and inbox. Stop at the
   // execution boundary rather than invoking an external model or container.
@@ -53,6 +59,10 @@ async function fixture(saved: BaseThreadState | null = null) {
       dispatchedRuns: new Set(),
       activeCompletionConsumptions: new Map(),
       resumeContexts: new Map(),
+      humanSendReceipts: new Map(),
+      cancelledHumanSends: new Set(),
+      humanSendInFlight: new Set(),
+      humanSendWaitRecorder: { accepted: vi.fn() },
       resolveRunLocation: () => 'vm',
       wsService: { send: vi.fn() },
     });
@@ -60,7 +70,11 @@ async function fixture(saved: BaseThreadState | null = null) {
   const wake = vi.spyOn(service, 'wakeChatHeartbeat');
   const records = new MemoryChatHeartbeatStore();
   const makeAuthority = () => new ChatHeartbeatServiceProvider({ records, jobHeartbeats: new MemoryHeartbeatStore() }).scheduler();
-  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness };
+  const sendHuman = (target = humanChannel) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
+    type: 'user_message',
+    data: { content: 'Keep this human input', threadId, humanSend: { sendId: 'cross-channel-human' } },
+  });
+  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness, sendHuman, service, save, firstDelivered, delivered };
 }
 
 describe('backend chat-heartbeat dispatch', () => {
@@ -101,12 +115,95 @@ describe('backend chat-heartbeat dispatch', () => {
     if (saved) expect(state.messages[0]?.content).toBe('Previous chat turn');
   });
 
-  it.each(['OFF', 'competing run'] as const)('leaves the completion available when %s wins during wake setup', async winner => {
-    // risk: a deferred beat steals an unrelated child completion from its real consumer.
-    const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
-    const { AbortService } = await import('../../../services/AbortService');
+  it.each(['human', 'heartbeat'] as const)('keeps one graph owner when %s starts first on another channel', async first => {
+    // risk: one window overwrites the live graph's response channel/abort or drops the human send.
     const f = await fixture();
-    enqueueAgentCompletionQuietly(channel, threadId, { jobId: 'child', taskIndex: 0, results: [] } as any);
+    const authority = f.makeAuthority();
+    await authority.configure(threadId, { intervalMinutes: 1, message: 'Check progress' }, route);
+    let releaseFirst!: () => void;
+    const firstSettles = new Promise<void>(resolve => { releaseFirst = resolve });
+    f.execute.mockImplementationOnce(async state => { await firstSettles; return state });
+
+    if (first === 'human') await f.sendHuman();
+    await vi.advanceTimersByTimeAsync(first === 'heartbeat' ? minute : 0);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    const state = f.execute.mock.calls[0][0];
+    const owner = first === 'heartbeat' ? channel : humanChannel;
+    const abort = state.metadata.options.abort;
+    expect(state.metadata.wsChannel).toBe(owner);
+    let releaseSave!: () => void;
+    if (first === 'heartbeat') f.save.mockImplementationOnce(() => new Promise(resolve => {
+      releaseSave = resolve;
+    }));
+    try {
+      if (first === 'heartbeat') {
+        await f.sendHuman();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.execute).toHaveBeenCalledTimes(1);
+        expect(state.messages.some(message => message.metadata?.humanSendId === 'cross-channel-human')).toBe(false);
+        expect((f.service as any).wsService.send.mock.calls.some(([target, event]: any[]) =>
+          target === humanChannel && event.type === 'human_send_receipt')).toBe(false);
+      } else {
+        // Use the real backend entry point with its instance-level ownership
+        // fence while the ordinary graph really is in flight on another channel.
+        await expect(f.wake(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(false);
+        expect(f.execute).toHaveBeenCalledTimes(1);
+      }
+      expect(state.metadata.wsChannel).toBe(owner);
+      expect(state.metadata.options.abort).toBe(abort);
+      expect(abort?.signal.aborted).toBe(false);
+      expect([...f.activeAborts.keys()]).toEqual([`${ owner }|${ threadId }`]);
+    } finally {
+      releaseFirst();
+      if (first === 'heartbeat') {
+        try {
+          await vi.advanceTimersByTimeAsync(0);
+          expect(releaseSave).toBeTypeOf('function');
+          expect(f.activeAborts.size).toBe(0);
+          expect(f.execute).toHaveBeenCalledTimes(1);
+        } finally {
+          releaseSave?.();
+        }
+      }
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    if (first === 'heartbeat') {
+      await expect(f.wake.mock.results[0].value).resolves.toBe(true);
+      expect(f.execute).toHaveBeenCalledTimes(2);
+      expect(f.execute.mock.calls[1][0]).toBe(state);
+      expect(state.metadata.wsChannel).toBe(humanChannel);
+      expect(state.metadata.options.abort).not.toBe(abort);
+      expect((f.service as any).wsService.send).toHaveBeenCalledWith(humanChannel, expect.objectContaining({
+        type: 'human_send_receipt',
+        data: expect.objectContaining({ sendId: 'cross-channel-human', status: 'accepted' }),
+      }));
+    }
+    expect(state.messages.filter(message => message.metadata?.humanSendId === 'cross-channel-human')
+      .map(message => message.content)).toEqual(['Keep this human input']);
+  });
+
+  it('releases the heartbeat thread before a reentrant inbox dispatch completes', async() => {
+    // risk: inbox flush waits for a dispatch that waits for the heartbeat to release ownership.
+    const f = await fixture();
+    const inboxDelivery = vi.fn(async() => (f.service as any).handleChannelMessage(channel, 'sulla-desktop', {
+      type: 'user_message', data: { content: 'Queued input', threadId, metadata: { inputSource: 'system' } },
+    }));
+    (f.service as any).agentInbox = { flush: vi.fn().mockImplementationOnce(inboxDelivery).mockResolvedValue(undefined) };
+    const wake = f.wake(channel, threadId, 'Check progress', 1, { canDispatch: () => true });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(wake).resolves.toBe(true);
+    expect(inboxDelivery).toHaveBeenCalledTimes(1);
+    await inboxDelivery.mock.results[0].value;
+    expect(f.execute).toHaveBeenCalledTimes(2);
+    expect(f.execute.mock.calls[1][0].messages.at(-1)?.content).toBe('Queued input');
+  });
+
+  it.each(['OFF', 'expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
+    // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
+    const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
+    const f = await fixture();
+    const completion = { jobId: 'child', taskIndex: 0, results: [] };
+    enqueueAgentCompletionQuietly(channel, threadId, completion);
     const authority = f.makeAuthority();
     const enabled = await authority.configure(threadId, { intervalMinutes: 1, message: 'Check progress' }, route);
 
@@ -114,7 +211,6 @@ describe('backend chat-heartbeat dispatch', () => {
     f.definition.mockImplementationOnce(() => new Promise(resolve => {
       releaseDefinition = () => resolve(null);
     }));
-    const competing = new AbortService();
     try {
       await vi.advanceTimersByTimeAsync(minute);
       expect(f.readiness).toHaveBeenCalledTimes(1);
@@ -124,13 +220,30 @@ describe('backend chat-heartbeat dispatch', () => {
         const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
-      } else f.activeAborts.set(`another-channel|${ threadId }`, competing);
+      } else {
+        expect(enabled.expiresAt).toBeGreaterThan(Date.now());
+        // Advance wall time with setup still in flight; don't run intervening beats.
+        vi.setSystemTime(enabled.expiresAt!);
+      }
     } finally {
       releaseDefinition?.();
     }
     await expect(f.wake.mock.results[0].value).resolves.toBe(false);
     expect(f.execute).not.toHaveBeenCalled();
-    expect(competing.signal.aborted).toBe(false);
-    expect(takeAgentCompletions(channel, threadId)).toEqual([expect.objectContaining({ jobId: 'child', taskIndex: 0 })]);
+    expect(f.delivered).not.toHaveBeenCalled();
+    const consumed: unknown[] = [];
+    f.execute.mockImplementationOnce(async state => {
+      consumed.push(state.messages.at(-1)?.metadata?.completionEntries);
+      expect(f.delivered).not.toHaveBeenCalled();
+      return state;
+    });
+    await f.sendHuman(channel);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    expect(consumed).toEqual([[expect.objectContaining(completion)]]);
+    expect(f.firstDelivered).toHaveBeenCalledExactlyOnceWith('child', 0, expect.any(Number));
+    expect(f.delivered).toHaveBeenCalledExactlyOnceWith('child', 0);
+    expect(takeAgentCompletions(channel, threadId)).toEqual([]);
+    expect(enqueueAgentCompletionQuietly(channel, threadId, completion)).toBe(false);
   });
 });

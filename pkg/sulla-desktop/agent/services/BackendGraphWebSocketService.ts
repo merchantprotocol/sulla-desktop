@@ -143,6 +143,46 @@ export function drainAgentExecution(): Promise<void> {
   });
 }
 
+/**
+ * A heartbeat has exclusive use of the backend thread, including graph load
+ * and cleanup. Ordinary turns are counted, not serialized with one another:
+ * their existing same-channel replace/steer policy still applies.
+ */
+class ChatHeartbeatTurnGate {
+  private ordinaryTurns = 0;
+  private heartbeatWaiters?: Set<() => void>;
+
+  get idle(): boolean { return this.ordinaryTurns === 0 && !this.heartbeatWaiters }
+
+  beginHeartbeat(): (() => void) | undefined {
+    if (!this.idle) return;
+    const waiters = this.heartbeatWaiters = new Set<() => void>();
+    return () => {
+      this.heartbeatWaiters = undefined;
+      for (const wake of waiters) wake();
+    };
+  }
+
+  beginOrdinaryTurn(): () => void {
+    this.ordinaryTurns++;
+    return () => { this.ordinaryTurns-- };
+  }
+
+  waitForHeartbeat(signal: AbortSignal): Promise<void> | undefined {
+    const waiters = this.heartbeatWaiters;
+    if (!waiters || signal.aborted) return;
+    return new Promise(resolve => {
+      const wake = () => {
+        waiters.delete(wake);
+        signal.removeEventListener('abort', wake);
+        resolve();
+      };
+      waiters.add(wake);
+      signal.addEventListener('abort', wake, { once: true });
+    });
+  }
+}
+
 export class BackendGraphWebSocketService {
   private readonly orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
   private readonly runLocationResolver = new AgentRunLocationResolver();
@@ -162,6 +202,7 @@ export class BackendGraphWebSocketService {
   private suspendedRuns = new Set<string>();
   private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
+  private heartbeatTurnGates?: Map<string, ChatHeartbeatTurnGate>;
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
   private readonly recoveryAbort = new AbortController();
   private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({
@@ -2055,6 +2096,8 @@ export class BackendGraphWebSocketService {
     waiters.add(controller);
     this.readinessWaits.set(key, waiters);
     const run = (async(): Promise<AgentInboxDeliveryReceipt> => {
+      let gate: ChatHeartbeatTurnGate | undefined;
+      let releaseTurn: (() => void) | undefined;
       try {
         const automatic = inputSource === 'system' || channelId === HEARTBEAT_CHANNEL_ID || metadata?.source === 'system_resume';
         if (heartbeat) {
@@ -2068,12 +2111,37 @@ export class BackendGraphWebSocketService {
           return Promise.resolve();
         });
         if (controller.signal.aborted || agentExecutionReadiness.draining) return 'deferred';
-        // The guard ends here. Normal dispatch still replaces/steers active turns as before.
+        const gates = this.heartbeatTurnGates ??= new Map();
+        gate = gates.get(threadId) ?? new ChatHeartbeatTurnGate();
+        gates.set(threadId, gate);
+        if (heartbeat) {
+          releaseTurn = gate.beginHeartbeat();
+          if (!releaseTurn) return 'deferred';
+        } else {
+          // Keep the original payload and its receipt pending until the
+          // heartbeat has finished touching shared graph/response state.
+          releaseTurn = gate.beginOrdinaryTurn();
+          const heartbeatSettled = gate.waitForHeartbeat(controller.signal);
+          if (heartbeatSettled) {
+            await heartbeatSettled;
+            if (controller.signal.aborted || agentExecutionReadiness.draining) {
+              // Completion dispatch may already own its entries; return them
+              // quietly rather than resurrecting a thread that just stopped.
+              if (metadata?.source === 'sub_agent_completion' && Array.isArray(metadata.completionEntries)) {
+                for (const entry of metadata.completionEntries) requeueAgentCompletionQuietly(channelId, threadId, entry);
+              }
+              return 'deferred';
+            }
+            if (metadata?.humanSend && this.cancelledHumanSend(channelId, threadId, metadata.humanSend)) return 'deferred';
+          }
+        }
         return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, heartbeat);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
       } finally {
+        releaseTurn?.();
+        if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
       }
@@ -2635,8 +2703,11 @@ export class BackendGraphWebSocketService {
               && Array.isArray(message?.metadata?.parentInputWait)
               && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox'));
           if (!inboxSteerPending) {
-            await this.agentInbox?.flush({ channel: channelId, threadId, agentId })
+            const flushing = this.agentInbox?.flush({ channel: channelId, threadId, agentId })
               .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
+            // Flush can await a new dispatch for this thread, which itself
+            // waits on our heartbeat gate. Let cleanup finish and release it.
+            if (!heartbeat) await flushing;
           }
 
           if (decisionTurn && this.activeAborts.has(abortKey)) return;
