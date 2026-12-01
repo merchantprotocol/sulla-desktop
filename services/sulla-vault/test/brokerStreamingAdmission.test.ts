@@ -144,7 +144,7 @@ class SyntheticUpstreamRequest extends Writable {
 }
 
 class SyntheticUpstreamRequestFactory implements UpstreamHttpRequestFactory {
-  request?: SyntheticUpstreamRequest;
+  lastRequest?: SyntheticUpstreamRequest;
 
   constructor(
     private readonly onFirstBodyChunk: () => void,
@@ -152,8 +152,8 @@ class SyntheticUpstreamRequestFactory implements UpstreamHttpRequestFactory {
   ) {}
 
   request(_options: HttpsRequestOptions, callback: (response: IncomingMessage) => void): import('node:http').ClientRequest {
-    this.request = new SyntheticUpstreamRequest(callback, this.onFirstBodyChunk, this.makeResponse);
-    return this.request as unknown as import('node:http').ClientRequest;
+    this.lastRequest = new SyntheticUpstreamRequest(callback, this.onFirstBodyChunk, this.makeResponse);
+    return this.lastRequest as unknown as import('node:http').ClientRequest;
   }
 }
 
@@ -248,7 +248,7 @@ describe('broker streaming and memory admission', () => {
     request.end(remaining);
 
     expect(await result).toBe(200);
-    expect(Buffer.concat(upstreamFactory.request?.received ?? []).byteLength).toBe(350 * 1024);
+    expect(Buffer.concat(upstreamFactory.lastRequest?.received ?? []).byteLength).toBe(350 * 1024);
   });
 
   it('streams upstream response chunks to the client before the upstream response ends', async() => {
@@ -384,7 +384,7 @@ describe('broker streaming and memory admission', () => {
     request.end(Buffer.from('request body'));
     await firstChunk;
 
-    const upstreamRequest = upstreamFactory.request;
+    const upstreamRequest = upstreamFactory.lastRequest;
     expect(upstreamRequest).toBeDefined();
     if (!upstreamRequest) throw new Error('Synthetic upstream request was not created');
     if (!upstreamRequest.destroyed) await new Promise<void>(resolve => upstreamRequest.once('close', () => resolve()));
