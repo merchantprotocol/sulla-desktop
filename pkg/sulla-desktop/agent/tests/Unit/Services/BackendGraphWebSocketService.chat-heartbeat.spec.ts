@@ -87,7 +87,7 @@ describe('backend chat-heartbeat dispatch', () => {
     const authority = f.makeAuthority();
     await authority.hydrate();
 
-    expect(f.GraphRegistry.get(threadId)).toBeUndefined();
+    expect(f.GraphRegistry.get(threadId)).toBeNull();
     await vi.advanceTimersByTimeAsync(minute);
     expect(f.wake).toHaveBeenCalledTimes(1);
     await expect(f.wake.mock.results[0].value).resolves.toBe(true);
