@@ -117,8 +117,6 @@
       @close="switcherOpen = false"
     />
 
-    <SubAgentDrawer :target="subAgentTarget" @close="subAgentTarget = null" />
-
     <ModelSwitcherModal />
     <ShortcutsModal />
     <TokenUsageModal />
@@ -144,7 +142,6 @@ import WorkerChart       from './components/workerChart/WorkerChart.vue';
 import HistoryRail       from './components/history/HistoryRail.vue';
 import EmptyState        from './components/empty/EmptyState.vue';
 import ChatFilesDrawer from './components/files/ChatFilesDrawer.vue';
-import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
 import { ChatDecisions } from './composables/useChatDecisions';
@@ -152,6 +149,7 @@ import { DockPositions } from './composables/useDockPosition';
 import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
 import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
+import { AgentTaskTabOpenClient, type AgentTaskTabOpenIpc } from './services/AgentTaskTabOpenClient';
 
 import { restoreChatFromHistory } from './services/historyRestore';
 
@@ -481,8 +479,12 @@ const artifactCollapsed  = ref(!!readCollapsed().artifact);
 watch(artifactCollapsed, artifact => {
   try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify({ ...readCollapsed(), artifact })) } catch { /* storage full/unavailable */ }
 });
-const subAgentTarget = ref<SubAgentConversationTarget | null>(null);
 const subAgentParentThreadId = computed(() => adapter.backendThreadId);
+const agentTaskTabOpenClient = new AgentTaskTabOpenClient(ipcRenderer as unknown as AgentTaskTabOpenIpc);
+const openSubAgentConversation = (target: SubAgentConversationTarget): Promise<boolean> => agentTaskTabOpenClient.open({
+  threadId: target.conversationId,
+  parentThreadId: subAgentParentThreadId.value,
+});
 // The composer's activity line reads this thread's agents and reports its state to the tab strip.
 provide('chat:activity-context', { tabId: props.tabId, backendThreadId: subAgentParentThreadId });
 const mainDecisionTranscript = computed(() => !props.agentTabContractId && !props.agentTabThreadId &&
@@ -514,10 +516,6 @@ const snippetTick = threadAgentActivity.snippetTick;
 const actionBlips = threadAgentActivity.actionBlips;
 const activityNow = () => threadAgentActivity.clock.value;
 provide(THREAD_AGENT_ACTIVITY_KEY, threadAgentActivity);
-
-function openSubAgentConversation(target: SubAgentConversationTarget): void {
-  subAgentTarget.value = target;
-}
 
 provide('chat:open-subagent-conversation', openSubAgentConversation);
 onBeforeUnmount(() => {

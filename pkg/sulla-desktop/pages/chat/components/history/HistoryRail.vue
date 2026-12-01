@@ -71,6 +71,7 @@ import { ChatControllerKey } from '../../controller/useChatController';
 import { asThreadId } from '../../types/chat';
 import type { Thread }    from '../../models/Thread';
 import type { ThreadId, MessageId }  from '../../types/chat';
+import type { SubAgentConversationTarget } from '../subagent/subAgentConversation';
 
 export interface PinnedEntry {
   threadId:    ThreadId;
@@ -92,6 +93,9 @@ const props = defineProps<{
    */
   rehydratableIds?: ReadonlySet<ThreadId>;
 }>();
+const openSubAgentConversation = inject<((target: SubAgentConversationTarget) => Promise<boolean>) | undefined>(
+  'chat:open-subagent-conversation', undefined,
+);
 const emit = defineEmits<{
   (e: 'activate', id: ThreadId): void;
   (e: 'jump-to', target: { threadId: ThreadId; messageId: MessageId }): void;
@@ -116,11 +120,13 @@ function isRehydratable(id: ThreadId): boolean {
   return discovered.value.some(item => item.id === id) || !props.rehydratableIds || props.rehydratableIds.has(id);
 }
 
-function onRowClick(id: ThreadId): void {
+async function onRowClick(id: ThreadId): Promise<void> {
   if (discovered.value.some(item => item.id === id)) {
     controller?.openRemoteDiscovery?.(id);
     return;
   }
+  const opened = await openSubAgentConversation?.({ agentId: 'agent', label: 'Agent', conversationId: id });
+  if (opened) return;
   // Always attempt activation. The parent's onActivate() walks the full
   // hydration chain — in-memory registry → localStorage → conversations DB —
   // so a thread that's only in the Postgres backup (localStorage evicted or a

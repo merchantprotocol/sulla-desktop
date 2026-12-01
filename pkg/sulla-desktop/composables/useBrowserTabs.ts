@@ -88,6 +88,12 @@ export interface BrowserTab {
     parentAgentName: string;
     contractId:      string;
     depth:           number;
+    jobId?:          string;
+    taskIndex?:      number;
+    status?:         import('@pkg/shared/agentState/AgentStateSnapshot').AgentTaskTabStatus;
+    finishedAt?:     string | null;
+    readOnly:        boolean;
+    finishNote:      string | null;
   };
 }
 
