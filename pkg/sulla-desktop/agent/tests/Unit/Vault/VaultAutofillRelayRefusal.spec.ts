@@ -17,7 +17,8 @@ const fixture = vi.hoisted(() => ({
 vi.mock('@pkg/agent/services/GraphRegistry', () => ({ GraphRegistry: { get: () => null } }));
 vi.mock('@pkg/agent/tools', () => ({ toolRegistry: fixture.toolRegistry }));
 vi.mock('@pkg/agent/services/AgentContainerRuntimeRegistry', () => ({
-  containerRuntimeForExecution: () => undefined,
+  containerRuntimeForExecution:          () => undefined,
+  containerRuntimeForForwardedExecution: () => undefined,
   withAgentContainerRuntime: (_runtime: unknown, run: () => unknown) => run(),
 }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: () => '' }) }));
