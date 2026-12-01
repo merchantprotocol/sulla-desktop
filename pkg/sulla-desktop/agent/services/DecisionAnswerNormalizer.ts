@@ -19,7 +19,7 @@ export class DecisionAnswerNormalizer {
       const normalized = { question: question.question, selected: selected.map(value => value.trim()) };
       if (answer.selection === undefined) return normalized;
       const selection = answer.selection;
-      if (!selection || !Array.isArray(selection.choices) ||
+      if (answer.question !== question.question || !selection || !Array.isArray(selection.choices) ||
           Array.from(selection.choices).some(choice => !this.isText(choice) || !question.options.some(option => option.label === choice)) ||
           new Set(selection.choices).size !== selection.choices.length ||
           (!question.multiSelect && selection.choices.length > 1) ||

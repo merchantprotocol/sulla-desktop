@@ -12,6 +12,9 @@ import { DecisionEscalationService } from '../../../services/DecisionEscalationS
 import { DecisionHolderNotifier, type DecisionHolderDelivery } from '../../../services/DecisionHolderNotifier';
 import { DecisionService } from '../../../services/DecisionService';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
+import { agentToolManifests } from '../../../tools/agents/manifests';
+import { ToolRegistry } from '../../../tools/registry';
+import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import type { DecisionRoutePatch, DecisionSettlementStatus, DecisionTransitionActor } from '../../../repositories/DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../../../database/models/AgentJobMessagingModel';
 
@@ -325,16 +328,37 @@ describe('DecisionEscalationService', () => {
     expect(harness.delivery.jobMessages[0]).toMatchObject({ jobId: 'parent-job', taskIndex: 1, waitForWake: false, messageKind: 'decision' });
     expect(harness.delivery.jobMessages[0].message).toContain(`[Decision from codex-sol-worker (decision ${ record.id })]`);
 
-    await expect(harness.decisions.answerAsAgent('parent-thread', record.id, 'answer', [
-      { question: 'Which route?', selected: ['B'] },
-    ])).resolves.toMatchObject({ settled: true, conversationId: 'child-thread', late: true });
-    expect(await harness.store.findById(record.id)).toMatchObject({
-      status: 'answered', answerDelivery: 'delivered', answeredBy: { kind: 'agent', threadId: 'parent-thread' },
-      answers: [{ question: 'Which route?', selected: ['B'] }],
+    const registry = new ToolRegistry();
+    registry.registerManifests(agentToolManifests.filter(manifest => manifest.name === 'answer_decision'));
+    const advertised = await registry.convertToolToLLM('answer_decision');
+    const answerItem = advertised.function.parameters.properties.answers.items;
+    expect(answerItem.properties.selection).toMatchObject({
+      type: 'object', required: ['choices'],
+      properties: { choices: { type: 'array', items: { type: 'string' } }, freeText: { type: 'string' } },
     });
-    expect(harness.askerMessages).toEqual([{
-      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('"agentId":"coding-manager"'),
-    }]);
+    expect(answerItem.required).not.toContain('selection');
+
+    const answers = [{ question: 'Which route?', selected: ['B (stage it first)'],
+      selection: { choices: ['B'], freeText: 'stage it first' } }];
+    // Only the unrelated approval lookup is isolated; the registered tool calls the real settlement service.
+    const resolvePort = vi.spyOn(toolDecisionPort, 'resolve').mockReturnValue({
+      requiresApproval: async() => false, request: async() => { throw new Error('Unexpected tool approval') },
+    });
+    const resolveAgentPort = vi.spyOn(toolDecisionPort, 'resolveAgentAnswerPort').mockReturnValue(harness.decisions);
+    try {
+      const worker = await registry.createToolForCategory('agents', 'answer_decision');
+      await expect(worker.callWithVerifiedSession('parent-thread', { decisionId: record.id, action: 'answer', answers }))
+        .resolves.toMatchObject({ success: true });
+    } finally { resolvePort.mockRestore(); resolveAgentPort.mockRestore() }
+    expect(await harness.store.findById(record.id)).toMatchObject({
+      status: 'answered', answerDelivery: 'delivered', answeredBy: { kind: 'agent', threadId: 'parent-thread' }, answers,
+    });
+    expect(harness.askerMessages).toHaveLength(1);
+    expect(harness.askerMessages[0]).toMatchObject({ jobId: 'child-job', taskIndex: 3 });
+    expect(JSON.parse(harness.askerMessages[0].message.split('\n')[1])).toMatchObject({
+      answeredBy: { kind: 'agent', agentId: 'coding-manager', threadId: 'parent-thread' },
+      questions: answers,
+    });
   });
 
   it('skips a holder without answer_decision, re-delivers a missing startup notice, and advances an overdue one', async() => {

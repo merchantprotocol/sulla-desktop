@@ -74,13 +74,6 @@ export class DecisionEscalationService {
     }
     const answers = this.answerNormalizer.normalize(record, response.answers);
     const actor: DecisionActor = { kind: 'human' };
-    // Already settled as answered, but its delivery was recovered as interrupted: retry delivery only.
-    // The route stays settled; queueLateAnswer's CAS (attention active + answerDelivery interrupted) admits one retry.
-    if (record.status === 'answered' && record.attention === 'active' && record.answerDelivery === 'interrupted') {
-      const retry: DecisionRecord = { ...record, answeredBy: actor, answers };
-      const receipt = await deliver(retry);
-      return { ...receipt, settled: receipt.settled, conversationId: record.conversationId };
-    }
     const history = this.historyForAction(record, actor, 'answered', response.note);
     const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers, settledAt: history[0]?.at };
     if (!await this.records.settleAs(record.id, route.holderIndex, actor, 'answered', patch, history)) {
