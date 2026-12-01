@@ -118,6 +118,18 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
     expect(ctx.messages[0]).toMatchObject({ channelId: 'sulla-desktop', threadId: 'human-chat-7', metadata: { remoteA2a: { cloudMessageId: 'root-1' } } });
   });
 
+  it('still lands a DM in the recorded default chat after an app restart', async() => { // risk: lost inbound DMs — the default chat must survive a restart
+    const { settings, recorder } = build();
+    await recorder.observe({ channelId: 'sulla-desktop', threadId: 'human-chat-7', agentId: 'sulla-desktop', humanSend: true });
+
+    // A restart keeps only the settings store: rebuild every object over it.
+    const announcer = new RecordingAnnouncer();
+    const restarted = new ConversationServerA2aThreadLedgerRepository(settings, () => 'minted-after-restart', undefined,
+      new A2aVisibleDmThreadAllocator(new A2aVisibleThreadRepository(settings), announcer, () => 'minted-after-restart'));
+    expect(await restarted.getOrCreateLocalThreadId('agent-dm', 'dm-9', 'root-after-restart', 'sulla')).toBe('human-chat-7');
+    expect(announcer.calls).toEqual([]);
+  });
+
   it('keeps a known Cloud root on its original thread so replies stay threaded', async() => { // risk: data accuracy — an existing ledger row must not be rebound
     const { ledger, recorder } = build();
     const before = await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'sulla');
