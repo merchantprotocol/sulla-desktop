@@ -67,6 +67,12 @@ export interface ChatControllerOptions {
   /** Per-tab scoping key; used in persister. */
   tabId?:       string;
   /**
+   * Start empty under this existing thread id instead of minting a new one.
+   * A tab restoring its thread from the database keeps its own identity, so
+   * nothing it shows is ever saved under a second id.
+   */
+  threadId?:    ThreadId;
+  /**
    * When set, `send()` fully delegates to this handler instead of
    * performing the default optimistic local append + runState transition.
    * Use this to wire the controller into a real backend (e.g. the
@@ -189,7 +195,7 @@ export class ChatController {
     this.tabId = opts.tabId;
     this.sendHandler = opts.sendHandler;
 
-    const initial: ThreadState = opts.hydrateFrom ?? this.fresh();
+    const initial: ThreadState = opts.hydrateFrom ?? this.fresh(opts.threadId);
 
     const initialMessages = initial.partialHistory ? initial.thread.messages : new MessageWindow().trim(initial.thread.messages);
     this.thread = ref(initialMessages.length === initial.thread.messages.length
@@ -1147,6 +1153,29 @@ export class ChatController {
     if (changed) this.persist();
   }
 
+  /**
+   * Take on a restored thread state while keeping what arrived live during
+   * the read: the restored messages come first, live copies win by id, and
+   * live messages the store does not have yet stay after them.
+   */
+  adoptRestoredState(state: ThreadState): void {
+    const live = this.thread.value.messages;
+    // The backend owns the run; a queued or staged item made during the read is newer than the stored one.
+    const runState = this.runState.value;
+    const queue = this.queue.value;
+    const staged = this.staged.value;
+    this.hydrate(state);
+    this.runState.value = runState;
+    if (queue.length > 0) this.queue.value = queue;
+    if (staged.length > 0) this.staged.value = staged;
+    if (live.length === 0) return;
+    const restored = this.thread.value.messages;
+    const partial = this.partialHistory;
+    this.thread.value = { ...this.thread.value, messages: [...live] };
+    this.mergeCanonicalHistory(restored);
+    this.partialHistory = partial;
+  }
+
   hydrate(state: ThreadState): void {
     // The backend thread belongs to this tab's persona, not the stored blob.
     // DB-restored blobs often lack it; dropping it left per-chat features
@@ -1219,9 +1248,9 @@ export class ChatController {
     this.thread.value = { ...this.thread.value, title };
   }
 
-  private fresh(): ThreadState {
+  private fresh(id: ThreadId = newThreadId()): ThreadState {
     const thread: Thread = {
-      id:        newThreadId(),
+      id,
       title:     'New chat',
       createdAt: Date.now(),
       updatedAt: Date.now(),

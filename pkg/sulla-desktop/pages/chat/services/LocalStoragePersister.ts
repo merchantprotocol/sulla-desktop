@@ -107,12 +107,14 @@ export class LocalStoragePersister implements ThreadPersister {
       this.setItemWithEviction(KEY(state.thread.id), cacheJson, state.thread.id);
     } catch (e) { console.error('[LocalStoragePersister] cache write failed:', e); }
 
+    // Keep the index most-recently-SAVED first. Eviction drops the tail, so it
+    // must be least-recently-used. It used to be first-save order, which made
+    // the longest-lived chats (the tabs open every day) the first evicted.
     try {
       const index = this.readIndex();
 
-      if (!index.includes(state.thread.id)) {
-        index.unshift(state.thread.id);
-        localStorage.setItem(INDEX_KEY, JSON.stringify(index));
+      if (index[0] !== state.thread.id) {
+        localStorage.setItem(INDEX_KEY, JSON.stringify([state.thread.id, ...index.filter(id => id !== state.thread.id)]));
       }
     } catch (e) { console.warn('[LocalStoragePersister] index update failed:', e); }
   }
@@ -242,7 +244,7 @@ export class LocalStoragePersister implements ThreadPersister {
    * localStorage has no pruning of its own: the index grows unbounded and every
    * thread ever opened keeps its `chat:thread:*` blob forever. Once the ~5-10MB
    * quota fills, EVERY subsequent write throws QuotaExceededError. We recover by
-   * evicting the oldest threads (tail of the newest-first index) and retrying.
+   * evicting the least-recently-saved threads (index tail) and retrying.
    * The durable copy lives in Postgres (chat-messages:save via IPC), so evicting
    * a localStorage blob only costs a DB round-trip on next load, never data.
    */
@@ -254,7 +256,7 @@ export class LocalStoragePersister implements ThreadPersister {
       if (!isQuotaError(e)) throw e;
     }
 
-    // Evict oldest threads (tail first) until the write succeeds or we run out.
+    // Evict least-recently-saved threads (tail first) until the write succeeds or we run out.
     const index = this.readIndex().filter(id => id !== keepId);
     for (let i = index.length - 1; i >= 0; i--) {
       const evictId = index[i];
@@ -288,7 +290,7 @@ export class LocalStoragePersister implements ThreadPersister {
    *  1. Delete orphaned chat:thread:* blobs — eviction removes blobs and then
    *     rewrites the index best-effort, so a failed index write leaves blobs
    *     that nothing will ever load OR delete. They only accumulate.
-   *  2. Enforce a total budget on the chat cache by evicting the oldest
+   *  2. Enforce a total budget on the chat cache by evicting the least-recently-saved
    *     threads (index tail) BEFORE the quota fills, so the next write —
    *     e.g. the first message of a brand-new thread — has room. Deliberately
    *     leaves chat:tab:* pointers alone: they're ~50 bytes and History
@@ -325,7 +327,7 @@ export class LocalStoragePersister implements ThreadPersister {
     if (total > CHAT_CACHE_BUDGET_UNITS) {
       const survivors = [...index];
 
-      // Oldest-created threads live at the index tail; keep at least one.
+      // Least-recently-saved threads live at the index tail; keep at least one.
       while (total > CHAT_CACHE_BUDGET_UNITS && survivors.length > 1) {
         const evict = survivors.pop() as ThreadId;
 

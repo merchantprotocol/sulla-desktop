@@ -185,6 +185,7 @@ import {
 } from './controller/useChatController';
 import { findModel }             from './services/ModelRegistry';
 
+import { RestoringThreadPersister } from './services/RestoringThreadPersister';
 import { LocalStoragePersister } from './services/LocalStoragePersister';
 import { PersonaAdapter }        from './services/PersonaAdapter';
 
@@ -265,7 +266,9 @@ const emit = defineEmits<{
 
 // ─── Registry + controller (single-source-of-truth root) ─────────
 const persister = new LocalStoragePersister();
-const registry  = new ThreadRegistry(persister);
+// Holds back saves of a tab's thread while it is restored from the database.
+const restoringPersister = new RestoringThreadPersister(persister);
+const registry  = new ThreadRegistry(restoringPersister);
 
 // Each tab remembers its last active thread. On mount, if a tabId is
 // provided and we can rehydrate a stored thread for it, reopen that
@@ -286,18 +289,20 @@ function initController(): ChatController {
       // localStorage miss — but the thread may still live in the durable
       // conversations DB backup. This is the normal case when reopening
       // from the History sidebar: threads scribed by the relay/mobile
-      // persistence path (or blobs the startup GC evicted for budget) never
-      // land in THIS renderer's localStorage. Spin up a provisional fresh
-      // controller so the tab mounts, then hydrate it in place from the DB.
-      // Only drop the pointer if the DB has nothing either — clearing it on
-      // a mere localStorage miss was the bug that made History reopen blank.
+      // persistence path (or blobs the cache GC evicted for budget) never
+      // land in THIS renderer's localStorage. Mount the tab empty UNDER ITS
+      // OWN THREAD ID (never a fresh one: backend sync appends and saves
+      // before the DB read returns, and a fresh id re-saved the whole recent
+      // history under a second row prefix), hold its saves so placeholder
+      // state can't overwrite the stored thread, then merge the DB copy in.
       pendingRestoreId = storedId;
+      restoringPersister.hold(storedId);
       void hydrateFromDbBackup(storedId);
     }
   }
   // Only a tab with no saved thread to restore starts brand new.
   startedNewThread = !pendingRestoreId;
-  return registry.create({ tabId: props.tabId });
+  return registry.create({ tabId: props.tabId, ...(pendingRestoreId ? { threadId: pendingRestoreId } : {}) });
 }
 /** True when initController made a new thread rather than restoring this tab's saved one. */
 let startedNewThread = false;
@@ -321,34 +326,34 @@ async function hydrateFromDbBackup(id: ThreadId): Promise<void> {
     try {
       const dbState = await persister.loadAsync(id);
       pendingRestoreId = null;
-      if (dbState) {
-        // Don't clobber a conversation the user already started in the
-        // provisional thread while the load was in flight.
-        if (controller.thread.value.messages.length === 0) {
-          const pick = humanSelectedModel
-            ? { model: controller.model.value, providerId: controller.thread.value.providerId ?? null, agentId: controller.thread.value.agentId ?? null }
-            : null;
-          controller.hydrate(dbState);
-          if (pick) controller.selectForChat(pick.model, pick.providerId, pick.agentId);
-          else restoreSelectorFromThread();
-        }
-        if (props.tabId) persister.setTabThread(props.tabId, controller.thread.value.id);
-        return;
+      // A /new during the read moved this tab to a new thread; leave that one alone.
+      if (dbState && controller.thread.value.id === id) {
+        // Same thread id, so messages that arrived live while the read was in
+        // flight merge into the restored history instead of replacing it.
+        const pick = humanSelectedModel
+          ? { model: controller.model.value, providerId: controller.thread.value.providerId ?? null, agentId: controller.thread.value.agentId ?? null }
+          : null;
+        controller.adoptRestoredState(dbState);
+        if (pick) controller.selectForChat(pick.model, pick.providerId, pick.agentId);
+        else restoreSelectorFromThread();
       }
-      // Truly nowhere to load from — now it's safe to forget the pointer.
-      if (props.tabId) persister.clearTabThread(props.tabId);
+      // Nothing stored under the id either: the tab keeps it and starts empty.
+      // Lift the save hold and write the merged thread once, under its own id.
+      restoringPersister.release(id);
+      if (controller.thread.value.id !== id) return;
+      if (props.tabId) persister.setTabThread(props.tabId, id);
+      if (dbState || controller.thread.value.messages.length > 0) controller.persistThread();
       return;
     } catch (e) {
       console.error(`[ChatPage] history DB rehydrate failed (attempt ${ attempt + 1 }):`, e);
       await new Promise(resolve => setTimeout(resolve, 2_000 * (attempt + 1)));
     }
   }
-  // Leave the pointer intact so the next open can try again — unless the
-  // user already started a new conversation here, which must stay linked.
+  // The pointer still names this tab's own thread, so the next open can try
+  // again; anything that arrived meanwhile is saved under that same id.
   pendingRestoreId = null;
-  if (props.tabId && controller.thread.value.messages.length > 0) {
-    persister.setTabThread(props.tabId, controller.thread.value.id);
-  }
+  restoringPersister.release(id);
+  if (controller.thread.value.id === id && controller.thread.value.messages.length > 0) controller.persistThread();
 }
 
 // Same bounded retry as hydrateFromDbBackup. A failure keeps the cached tail and the
