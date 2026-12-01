@@ -132,7 +132,7 @@ const autofillManifest = integrationsToolManifests.find(manifest => manifest.nam
 
 class TestVaultAutofillWorker extends VaultAutofillWorker {
   async fill(input: unknown, agentId = 'qa-agent') {
-    this.setState({ metadata: { routedAgentId: agentId } } as any);
+    this.setState({ metadata: { agentId } } as any);
     return this._validatedCall(input);
   }
 
@@ -141,7 +141,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
     this.name = autofillManifest.name;
     this.schemaDef = autofillManifest.schemaDef ?? {};
     this.metadata = { category: 'vault', operationTypes: autofillManifest.operationTypes };
-    return this.invoke(input, { metadata: { routedAgentId: agentId } } as any);
+    return this.invoke(input, { metadata: { agentId } } as any);
   }
 }
 
