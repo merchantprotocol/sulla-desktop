@@ -5,7 +5,7 @@
 -->
 <!-- The one Conversations page: the approved shell (servers-and-channels.html) for DMs, servers, Discover and create. -->
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import SecretaryMode from '@pkg/pages/SecretaryMode.vue';
 import type { ConversationCloudStatus } from './ConversationInboxController';
@@ -27,7 +27,9 @@ import CreateConversationChannelDialog from './components/CreateConversationChan
 import CreateConversationServerDialog from './components/CreateConversationServerDialog.vue';
 import ConversationServerSettingsDialog from './components/ConversationServerSettingsDialog.vue';
 
-const props = defineProps<{ tabId: string }>();
+// isVisible: false while BrowserTab keeps this tab mounted behind another (v-show). Vue casts a missing
+// boolean prop to false, so the default must say "shown" explicitly.
+const props = withDefaults(defineProps<{ tabId: string; isVisible?: boolean }>(), { isVisible: true });
 const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
 
 const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
@@ -51,6 +53,11 @@ const onChannelChanged = (_event: unknown, update: { channelId?: string }): void
 const onNetwork = (): void => inbox.setOnline(navigator.onLine);
 const exit = (): void => { window.dispatchEvent(new CustomEvent('sulla:conversations-exit')); };
 const openPreferences = (): void => emit('set-mode', 'preferences');
+// Presence leases run only while this page is on screen: window focused, document visible and its tab shown.
+const onWindowFocus = (): void => page.setWindowFocused(document.hasFocus() && document.visibilityState !== 'hidden' && props.isVisible);
+// The page is going away (window close, reload): release the lease now rather than waiting for the TTL.
+const onPageHide = (): void => page.setWindowFocused(false);
+watch(() => props.isVisible, onWindowFocus);
 
 onMounted(() => {
   inbox.setOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
@@ -58,6 +65,12 @@ onMounted(() => {
   window.addEventListener('sulla:open-conversations-secretary', onOpenSecretary);
   window.addEventListener('online', onNetwork);
   window.addEventListener('offline', onNetwork);
+  window.addEventListener('focus', onWindowFocus);
+  window.addEventListener('blur', onWindowFocus);
+  document.addEventListener('visibilitychange', onWindowFocus);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onWindowFocus);
+  onWindowFocus();
   ipcRenderer.on('sulla-cloud-connection:status-changed', onCloudStatus);
   ipcRenderer.on('conversation-servers:changed', onChannelChanged);
   ipcRenderer.invoke('sulla-cloud-connection:get-status').then(status => inbox.setCloudStatus(status)).catch(() => undefined);
@@ -66,6 +79,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('sulla:open-conversations-secretary', onOpenSecretary);
   window.removeEventListener('online', onNetwork);
   window.removeEventListener('offline', onNetwork);
+  window.removeEventListener('focus', onWindowFocus);
+  window.removeEventListener('blur', onWindowFocus);
+  document.removeEventListener('visibilitychange', onWindowFocus);
+  window.removeEventListener('pagehide', onPageHide);
+  window.removeEventListener('pageshow', onWindowFocus);
   ipcRenderer.removeListener('sulla-cloud-connection:status-changed', onCloudStatus);
   ipcRenderer.removeListener('conversation-servers:changed', onChannelChanged);
   page.unmount();
@@ -80,7 +98,13 @@ onBeforeUnmount(() => {
       </template>
 
       <template #nav>
-        <ConversationDiscoverSidebar v-if="ui.destination === 'discover'" :footer="page.footer.value" @open-settings="openPreferences" />
+        <ConversationDiscoverSidebar
+          v-if="ui.destination === 'discover'"
+          :footer="page.footer.value"
+          :categories="discovery.categories()"
+          @select-category="discovery.setCategory($event)"
+          @open-settings="openPreferences"
+        />
         <ConversationChannelSidebar
           v-else-if="ui.destination === 'server' && channelSidebar"
           v-bind="channelSidebar"

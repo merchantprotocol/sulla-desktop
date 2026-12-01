@@ -334,6 +334,9 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:discover': () => import('@pkg/main/ConversationServersCloudClient').ConversationDiscoverServer[];
   'conversation-servers:join': (serverId: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
   'conversation-servers:accept-invite': (token: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
+  // Server presence leases (CLOUD-3): heartbeat while a server is open and focused; release on leave.
+  'conversation-servers:presence-heartbeat': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
+  'conversation-servers:presence-release': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };

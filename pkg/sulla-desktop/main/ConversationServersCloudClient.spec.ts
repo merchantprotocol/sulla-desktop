@@ -82,6 +82,23 @@ describe('ConversationServersCloudClient', () => {
     expect((await client.discover()).map(server => [server.id, server.memberCount])).toEqual([['counted', 4812], ['text', undefined], ['none', undefined]]);
   });
 
+  it('passes the server profile and a present online count through to Discover, and nothing it cannot validate', async() => {
+    // risk: data accuracy; Discover must show Cloud's real profile and presence, and never invent an online count
+    const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [
+      { id: 'full', name: 'Full', visibility: 'public', discovery: 'listed', joined: false, ownerUserId: 'owner-secret', notificationDefault: 'all',
+        description: ' Shop with agents ', category: 'small_business', agentPolicy: 'mention', a2aEnabled: true, memberCount: 2340, onlineCount: 140 },
+      { id: 'zero', name: 'Zero', visibility: 'public', discovery: 'listed', joined: true, onlineCount: 0, a2aEnabled: false },
+      { id: 'legacy', name: 'Legacy', visibility: 'public', discovery: 'listed', joined: false },
+      { id: 'bad', name: 'Bad', visibility: 'public', discovery: 'listed', joined: false, onlineCount: '12', category: 'local', agentPolicy: 'always', a2aEnabled: 1, description: 7 },
+    ] }), { status: 200 }), deviceId, noDelay);
+    const rows = await client.discover();
+    expect(rows[0]).toEqual({ id: 'full', name: 'Full', visibility: 'public', discovery: 'listed', joined: false,
+      description: 'Shop with agents', category: 'small_business', agentPolicy: 'mention', a2aEnabled: true, memberCount: 2340, onlineCount: 140 });
+    expect(rows[1]).toMatchObject({ id: 'zero', onlineCount: 0, a2aEnabled: false });
+    expect(Object.keys(rows[2]).sort()).toEqual(['discovery', 'id', 'joined', 'name', 'visibility']);
+    expect(Object.keys(rows[3]).sort()).toEqual(['discovery', 'id', 'joined', 'name', 'visibility']);
+  });
+
   it('puts nothing on the rail when Cloud ignores scope=joined and omits the joined flag', async() => {
     // risk: membership; an older Cloud answering with its browse list must fail closed, not leak non-members onto the rail
     const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [

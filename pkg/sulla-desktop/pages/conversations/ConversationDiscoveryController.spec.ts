@@ -89,4 +89,32 @@ describe('ConversationDiscoveryController', () => {
     expect(controller.state.loadState).toBe('error');
     expect(controller.props().sections.matched).toBe(0);
   });
+
+  it('narrows Discover to the selected sidebar category and marks that row selected', async () => {
+    // risk: data accuracy; picking a category must filter the grid without another Cloud request
+    const fake = gateway();
+    fake.discover.mockResolvedValue([
+      { ...row('auto'), category: 'automation' },
+      { ...row('a2a'), category: 'agents_a2a' },
+      row('none'),
+    ]);
+    const controller = new ConversationDiscoveryController(fake);
+    await controller.load();
+    expect(controller.categories().map(item => [item.key, item.label, item.icon, item.selected])).toEqual([
+      ['featured', 'Featured', 'compass', true], ['automation', 'Automation', 'hash', false], ['small_business', 'Small business', 'hash', false],
+      ['developers', 'Developers', 'hash', false], ['creators', 'Creators', 'hash', false], ['agents_a2a', 'Agents and a2a', 'link', false],
+      ['support', 'Support', 'hash', false],
+    ]);
+
+    controller.setCategory('agents_a2a');
+    expect(controller.props().category).toBe('agents_a2a');
+    expect(controller.props().groups.flatMap(group => group.cards.map(card => card.id))).toEqual(['a2a']);
+    expect(controller.categories().filter(item => item.selected).map(item => item.key)).toEqual(['agents_a2a']);
+    expect(fake.discover).toHaveBeenCalledTimes(1);
+
+    controller.setCategory('not-a-category');
+    expect(controller.props().category).toBe('featured');
+    expect(controller.props().sections.matched).toBe(3);
+  });
 });
+

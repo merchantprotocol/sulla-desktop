@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { ConversationMemberCountLabel } from './ConversationMemberCountLabel';
-import type { DiscoverySectionGroup, DiscoverySections, DiscoveryServerCard, DiscoveryTone } from './components/ConversationServerDiscovery.types';
+import { DiscoveryCardProfileMapper } from './DiscoveryCardProfileMapper';
+import type {
+  DiscoveryCategoryFilter, DiscoverySectionGroup, DiscoverySections, DiscoveryServerCard, DiscoveryTone,
+} from './components/ConversationServerDiscovery.types';
 
 type Clock = () => number;
 
@@ -11,7 +14,8 @@ type Clock = () => number;
  * Holds the listed public servers Cloud returned for Discover and turns them
  * into the mockup's sections. Untrusted rows are validated here: only public,
  * org-less, listed servers with a known membership state survive. Official
- * comes only from Cloud's staff registry; Popular only from an unexpired rank.
+ * comes only from Cloud's staff registry; Popular only from an unexpired rank. The sidebar's category
+ * narrows every section locally; Featured keeps every listed server.
  */
 export class DiscoveryDirectoryModel {
   private static readonly HERO_TILES = 6;
@@ -21,6 +25,7 @@ export class DiscoveryDirectoryModel {
   constructor(
     private readonly now: Clock = () => Date.now(),
     private readonly memberCounts: ConversationMemberCountLabel = new ConversationMemberCountLabel(),
+    private readonly profiles: DiscoveryCardProfileMapper = new DiscoveryCardProfileMapper(),
   ) {}
 
   /** Replaces the directory with a fresh Cloud response. */
@@ -49,8 +54,8 @@ export class DiscoveryDirectoryModel {
     return this.cards.some(card => card.id === serverId && !card.joined);
   }
 
-  sections(query = ''): DiscoverySections {
-    const matches = this.filter(query);
+  sections(query = '', category: DiscoveryCategoryFilter = 'featured'): DiscoverySections {
+    const matches = this.filter(query, category);
     const official = matches.filter(card => card.official);
     const popular = matches
       .filter(card => !card.official && card.popularityRank !== null)
@@ -64,8 +69,8 @@ export class DiscoveryDirectoryModel {
    * Official or Popular this week with no cards is left out; listed servers with neither flag keep the
    * build-only "All public servers" section (NOT-COVERED #15).
    */
-  groups(query = ''): DiscoverySectionGroup[] {
-    const { official, popular, others } = this.sections(query);
+  groups(query = '', category: DiscoveryCategoryFilter = 'featured'): DiscoverySectionGroup[] {
+    const { official, popular, others } = this.sections(query, category);
     const all: DiscoverySectionGroup[] = [
       { key: 'official', title: 'Official', note: 'Run by the Sulla team', cards: official },
       { key: 'popular', title: 'Popular this week', note: this.serverCount(popular.length), cards: popular },
@@ -83,10 +88,11 @@ export class DiscoveryDirectoryModel {
     return this.cards.length;
   }
 
-  private filter(query: string): DiscoveryServerCard[] {
+  /** Search matches the name or description; a category keeps only servers Cloud filed under it. */
+  private filter(query: string, category: DiscoveryCategoryFilter): DiscoveryServerCard[] {
     const needle = query.trim().replace(/\s+/g, ' ').toLowerCase();
-    if (!needle) return [...this.cards];
-    return this.cards.filter(card => card.name.toLowerCase().includes(needle));
+    return this.cards.filter(card => (category === 'featured' || card.category === category)
+      && (!needle || card.name.toLowerCase().includes(needle) || (card.description ?? '').toLowerCase().includes(needle)));
   }
 
   private toCard(row: unknown): DiscoveryServerCard | null {
@@ -106,6 +112,7 @@ export class DiscoveryDirectoryModel {
       official: metadata.official === true,
       popularityRank: this.popularityRank(metadata.popularity),
       memberCountLabel: this.memberCountLabel(value.memberCount),
+      ...this.profiles.map(value),
     };
   }
 

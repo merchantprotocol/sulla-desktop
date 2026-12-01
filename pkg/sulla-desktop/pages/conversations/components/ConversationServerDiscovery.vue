@@ -10,6 +10,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type {
   ConversationServerDiscoveryEmits,
   ConversationServerDiscoveryProps,
+  DiscoveryCardTag,
   DiscoveryServerCard,
 } from './ConversationServerDiscovery.types';
 
@@ -20,6 +21,8 @@ const searchInput = ref<HTMLInputElement | null>(null);
 const inviteInput = ref('');
 
 const searching = computed(() => props.query.trim().length > 0);
+/** The mockup's pill colours: agent policy = .pill.agent, Public a2a = .pill.acc, category = .pill.idle. */
+const tagClass: Readonly<Record<DiscoveryCardTag['kind'], string>> = { agent: 'agent', a2a: 'acc', category: 'idle' };
 const joinLocked = computed(() => props.pendingServerId !== null || props.inviteBusy);
 
 function onSearch(event: Event): void {
@@ -83,7 +86,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
       </div>
       <template v-else>
         <div v-if="sections.matched === 0" class="card note">
-          {{ searching ? `No public servers match “${ query.trim() }”.` : 'No public servers are listed yet.' }}
+          {{ searching ? `No public servers match “${ query.trim() }”.` : category !== 'featured' ? 'No public servers are listed in this category yet.' : 'No public servers are listed yet.' }}
         </div>
 
         <template v-for="group in props.groups" :key="group.key">
@@ -100,7 +103,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
                       <svg viewBox="0 0 24 24" fill="currentColor" aria-label="Verified"><path d="M12 2l2.4 1.8 3-.2.9 2.9 2.5 1.7-1 2.8 1 2.8-2.5 1.7-.9 2.9-3-.2L12 22l-2.4-1.8-3 .2-.9-2.9-2.5-1.7 1-2.8-1-2.8 2.5-1.7.9-2.9 3 .2z" /><path d="M8.5 12.2l2.4 2.3 4.6-4.8" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" /></svg>
                     </span>
                   </b>
-                  <div v-if="card.memberCountLabel" class="st"><span>{{ card.memberCountLabel }}</span></div>
+                  <p v-if="card.description" class="desc">{{ card.description }}</p>
+                  <div v-if="card.onlineCountLabel || card.memberCountLabel" class="st">
+                    <span v-if="card.onlineCountLabel" class="online"><span class="dot" aria-hidden="true" />{{ card.onlineCountLabel }}</span>
+                    <span v-if="card.memberCountLabel">{{ card.memberCountLabel }}</span>
+                  </div>
+                  <div v-if="card.tags.length" class="tags">
+                    <span v-for="tag in card.tags" :key="tag.kind" class="pill" :class="tagClass[tag.kind]">
+                      <svg v-if="tag.kind === 'a2a'" class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></svg>{{ tag.label }}
+                    </span>
+                  </div>
                 </div>
                 <div class="ft">
                   <span class="sp" />
@@ -167,7 +179,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusSearch));
 .scard .bd{padding:24px 14px 12px;display:grid;gap:6px;flex:1}
 .scard b{font-size:14px;display:flex;align-items:center;gap:6px;min-width:0}
 .scard b .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scard .desc{margin:0;font-size:12px;color:var(--muted);line-height:1.5}
 .scard .st{display:flex;gap:10px;font-size:11.5px;color:var(--muted);align-items:center;flex-wrap:wrap}
+.scard .tags{display:flex;gap:4px;flex-wrap:wrap}
+.dot{display:inline-block;margin-right:5px;vertical-align:1px;width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
 .scard .ft{display:flex;align-items:center;gap:6px;padding:10px 14px;border-top:1px solid var(--line)}
 .sp{flex:1}
 .verified{color:var(--accent);display:inline-grid}
@@ -203,4 +218,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .pill svg.i{width:11px;height:11px}
 .pill.ok{background:var(--ok-soft);color:var(--ok)}
+.pill.idle{background:var(--idle-soft);color:var(--muted)}
+.pill.acc{background:var(--accent-soft);color:var(--accent-2)}
+.pill.agent{background:var(--agent-soft);color:var(--agent)}
 </style>
