@@ -57,6 +57,8 @@ jobs:
         run: |
           specs=(
             pkg/sulla-desktop/agent/tests/Feature/Agents/PostgresAgentInboxRepository.spec.ts
+            pkg/sulla-desktop/agent/tests/Feature/ForYouPersistence.spec.ts
+            pkg/sulla-desktop/agent/tests/Feature/Runtime/ConversationDecisionAnswerAppend.spec.ts
             pkg/sulla-desktop/agent/tests/Unit/Languagemodels/ClaudeSteerAdmission.spec.ts
             pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.parent-input-steer.spec.ts
             pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.remote-a2a.spec.ts
