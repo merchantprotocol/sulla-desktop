@@ -47,7 +47,7 @@ export class OrgConversationsIpcController implements IpcController {
       Logging.background,
     ),
     private readonly channelRefs: ConversationChannelRefValidator = new ConversationChannelRefValidator(),
-    private readonly profiles: Pick<ConversationServerProfileCloudClient, 'create' | 'update' | 'supportsProfiles'> = new ConversationServerProfileCloudClient(),
+    private readonly profiles: Pick<ConversationServerProfileCloudClient, 'create' | 'update' | 'profileSupport'> = new ConversationServerProfileCloudClient(),
     private readonly profileRules: ConversationServerProfileRules = new ConversationServerProfileRules(),
   ) {}
 
@@ -72,7 +72,10 @@ export class OrgConversationsIpcController implements IpcController {
       this.notifyServersChanged();
       return created;
     });
-    this.ipc.handle('conversation-servers:profile-support', async() => ({ supported: await this.profiles.supportsProfiles() }));
+    this.ipc.handle('conversation-servers:profile-support', async() => {
+      const status = await this.profiles.profileSupport();
+      return { supported: status === 'supported', status };
+    });
     this.ipc.handle('conversation-servers:update-profile', async(_event, input: unknown): Promise<ConversationServerProfileUpdateResult> => {
       // Cloud decides owner/admin; the renderer's role check only hides the editor.
       const request = this.profileRules.parseUpdate(input);
