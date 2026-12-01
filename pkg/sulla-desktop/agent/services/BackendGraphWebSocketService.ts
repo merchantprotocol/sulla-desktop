@@ -965,18 +965,19 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
+    const runGuardReserved = context?.runGuardReserved === true;
     if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip)) {
       for (const entry of entries) {
         const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip;
         const receipt = remote
-          ? await this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true)
-          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
+          ? await this.wakeRemoteA2aEntry(target, entry, runGuardReserved)
+          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], runGuardReserved);
         if (receipt === 'accepted') await this.agentInbox.acknowledgeEntries(target, [entry.envelope.ids.messageId]);
         if (receipt !== 'accepted') return receipt;
       }
       return 'accepted';
     }
-    return this.wakeInboxBatch(target, batch, entries);
+    return this.wakeInboxBatch(target, batch, entries, runGuardReserved);
   }
 
   private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxDeliveryReceipt> {
@@ -1023,7 +1024,7 @@ export class BackendGraphWebSocketService {
     );
   }
 
-  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
+  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], runGuardReserved: boolean): Promise<AgentInboxDeliveryReceipt> {
     const human = entries.every(entry => entry.envelope.kind === 'human');
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
@@ -1044,8 +1045,10 @@ export class BackendGraphWebSocketService {
       // callback owns that transition, while Stop falls back to the durable row.
       return 'deferred';
     }
-    if (this.inboxThread(target) || this.inboxRunGuard.isActive(target)
-      || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))) return 'deferred';
+    // A flush may ignore its own reservation, but never a live thread owner.
+    if (activeThreadRun || this.inboxThread(target)
+      || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))
+      || (!runGuardReserved && this.inboxRunGuard.isActive(target))) return 'deferred';
     if (human && threadId) this.deliveringDecisionThreads.add(threadId);
     try {
       let receiverAgentId = target.agentId;
