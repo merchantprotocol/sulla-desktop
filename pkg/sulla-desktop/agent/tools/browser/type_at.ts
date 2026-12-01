@@ -7,6 +7,8 @@ import { BaseTool, ToolResponse } from '../base';
 import { LIVE_VIEW_NOTE, saveScreenshot } from './screenshot_store';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+
 /**
  * Type At Coordinates Tool - Clicks to focus then types text via CDP.
  *
@@ -24,7 +26,7 @@ export class TypeCoordinatesWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { x, y, text } = input;
-    const result = await resolveBridge(input.assetId);
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
     try {
       // Click to focus the target element
