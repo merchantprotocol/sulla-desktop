@@ -137,6 +137,7 @@ dbDescribe('AgentJobRepository', () => {
     // risk: one legacy gap fails the fleet list and startup recovery for every job, not only its own
     const base = Date.now();
     const live = job('list-sparse-live', base);
+    live.tasks[0] = { ...live.tasks[0], threadId: 'list-live-thread' };
     const done = job('list-sparse-done', base - 1_000);
     const healthy = job('list-sparse-healthy', base - 2_000);
     for (const input of [live, done, healthy]) await repository.insertJob(input);
@@ -156,7 +157,9 @@ dbDescribe('AgentJobRepository', () => {
     }
     expect(listed[2].tasks).toEqual([expect.objectContaining({ agentId: 'worker', label: 'lane', status: 'running' })]);
     // Startup recovery and the active-work readers use the same query without finished jobs.
-    expect((await repository.activeJobs()).map(row => row.jobId)).toEqual([live.jobId, healthy.jobId]);
+    const active = await repository.activeJobs();
+    expect(active.map(row => row.jobId)).toEqual([live.jobId, healthy.jobId]);
+    expect(active.find(row => row.jobId === live.jobId)?.tasks[0].threadId).toBe('list-live-thread');
   });
 
   it('loads only the requested thread lineage for the subagent directory', async() => {
