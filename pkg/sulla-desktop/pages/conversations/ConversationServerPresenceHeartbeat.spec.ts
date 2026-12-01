@@ -77,20 +77,21 @@ describe('ConversationServerPresenceHeartbeat', () => {
     expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `PUT srv-a ${ LEASE }`]);
   });
 
-  it('sends nothing while the window is unfocused and resumes at once on focus', async() => {
-    // risk: data accuracy + cost; a background window must not keep the user "online" or poll Cloud
+  it('releases the lease when the page loses the screen, sends nothing while off screen and leases again on focus', async() => {
+    // risk: data accuracy + cost; a blurred window or hidden tab must stop counting the user and stop polling Cloud
     const { timers, ipc, heartbeat } = setup();
     heartbeat.setServer('srv-a');
     heartbeat.setFocused(true);
     await flush();
     heartbeat.setFocused(false);
+    await flush();
     expect(heartbeat.running).toBe(false);
     await timers.advance(5 * 60_000);
-    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`]); // no renewals and no release while unfocused
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `DELETE srv-a ${ LEASE }`]); // one release, no renewals
 
     heartbeat.setFocused(true);
     await flush();
-    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `PUT srv-a ${ LEASE }`]);
+    expect(ipc.calls.slice(2)).toEqual([`PUT srv-a ${ LEASE }`]); // the server stayed open across the blur
   });
 
   it('releases the old server\'s lease on navigation and leases the new one', async() => {
@@ -110,27 +111,64 @@ describe('ConversationServerPresenceHeartbeat', () => {
     expect(heartbeat.running).toBe(false);
   });
 
-  it('stops without a request on sign-out and on page unmount releases and never sends again', async() => {
-    // risk: auth; no presence request may be made for a signed-out session or after the page is gone
+  it('releases once on sign-out and renews nothing until sign-in; on unmount releases and never sends again', async() => {
+    // risk: auth + data accuracy; signing out must stop counting the user, and nothing is sent after the page is gone
     const { timers, ipc, heartbeat } = setup();
     heartbeat.setFocused(true);
     heartbeat.setServer('srv-a');
     await flush();
     heartbeat.setSignedIn(false);
     await timers.advance(60_000);
-    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`]);
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `DELETE srv-a ${ LEASE }`]);
 
     heartbeat.setSignedIn(true);
     await flush();
-    expect(ipc.calls).toHaveLength(2);
+    expect(ipc.calls).toHaveLength(3);
     heartbeat.stop();
     await flush();
-    expect(ipc.calls[2]).toBe(`DELETE srv-a ${ LEASE }`);
+    expect(ipc.calls[3]).toBe(`DELETE srv-a ${ LEASE }`);
     heartbeat.setFocused(false);
     heartbeat.setFocused(true);
     heartbeat.setServer('srv-b');
     await timers.advance(60_000);
-    expect(ipc.calls).toHaveLength(3);
+    expect(ipc.calls).toHaveLength(4);
+  });
+
+  it('recovers from a "signed out" answer on the next Cloud status update while still signed in', async() => {
+    // risk: data accuracy; one stale 401 must not silence presence for the rest of the session
+    const { timers, ipc, heartbeat } = setup();
+    ipc.answer = { ok: false, reason: 'signed_out' };
+    heartbeat.setFocused(true);
+    heartbeat.setServer('srv-a');
+    await flush();
+    await timers.advance(60_000);
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`]); // refused: no hammering
+
+    ipc.answer = { ok: true, renewIntervalSeconds: 30 };
+    heartbeat.setSignedIn(true); // the status update still says signed in: no change on its own
+    heartbeat.retry(); // the page calls retry() on every Cloud status update
+    await flush();
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `PUT srv-a ${ LEASE }`]);
+    expect(heartbeat.running).toBe(true);
+  });
+
+  it('sends the release for the old server only after its in-flight renewal settles', async() => {
+    // risk: data accuracy; a DELETE that overtakes its PUT would leave the user counted in a server they left
+    const { ipc, heartbeat } = setup();
+    let answer!: (value: ConversationServerPresenceOutcome) => void;
+    ipc.answer = () => new Promise(resolve => { answer = resolve; });
+    heartbeat.setFocused(true);
+    heartbeat.setServer('srv-a');
+    await flush();
+    heartbeat.setServer('srv-b');
+    await flush();
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`]); // nothing overtakes the pending PUT
+
+    const settleA = answer;
+    ipc.answer = { ok: true, renewIntervalSeconds: 30 };
+    settleA({ ok: true, renewIntervalSeconds: 30 });
+    await flush();
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `DELETE srv-a ${ LEASE }`, `PUT srv-b ${ LEASE }`]);
   });
 
   it('goes quiet on an older Cloud without the presence route, and tries again on the next visit', async() => {
@@ -194,6 +232,16 @@ describe('ConversationServerPresenceHeartbeat', () => {
     expect(timers.scheduled).toEqual([10_000]);
   });
 
+  it('falls back to 30 s when Cloud sends a non-finite renew interval', async() => {
+    // risk: cost; NaN or Infinity must not become a tight loop or a timer that never fires
+    const { timers, ipc, heartbeat } = setup();
+    ipc.answer = { ok: true, renewIntervalSeconds: Number.NaN };
+    heartbeat.setFocused(true);
+    heartbeat.setServer('srv-a');
+    await flush();
+    expect(timers.scheduled).toEqual([30_000]);
+  });
+
   it('ignores a late answer for a server the user already left', async() => {
     // risk: data accuracy; a slow PUT must not restart renewals for the old server
     const { timers, ipc, heartbeat } = setup();
@@ -201,11 +249,12 @@ describe('ConversationServerPresenceHeartbeat', () => {
     ipc.answer = () => new Promise(resolve => { answer = resolve; });
     heartbeat.setFocused(true);
     heartbeat.setServer('srv-a');
+    await flush();
     heartbeat.setFocused(false);
     answer({ ok: true, renewIntervalSeconds: 30 });
     await flush();
     await timers.advance(60_000);
-    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`]);
+    expect(ipc.calls).toEqual([`PUT srv-a ${ LEASE }`, `DELETE srv-a ${ LEASE }`]);
     expect(heartbeat.running).toBe(false);
   });
 
