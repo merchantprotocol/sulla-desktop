@@ -12,6 +12,7 @@
 
 import { BaseTool, ToolResponse } from '../base';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { tabRegistry, type TabOwner } from '@pkg/main/browserTabs/TabRegistry';
 
 export class BrowserTabWorker extends BaseTool {
@@ -79,7 +80,10 @@ export class BrowserTabWorker extends BaseTool {
     // Only an explicit active:true may take the human's active tab; anything
     // else opens or navigates in the background without relabelling it.
     const active = input.active === true;
-    tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active });
+    // Remember the tab as this caller's own: browser tools called without an
+    // assetId act here, not on whatever the human has in front of them.
+    const caller = TabCaller.fromToolState(this.state, this.owner);
+    tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
     if (active) tabRegistry.requestActivation(assetId, this.owner);
 
     return await this.readPageState(assetId, title, url);
