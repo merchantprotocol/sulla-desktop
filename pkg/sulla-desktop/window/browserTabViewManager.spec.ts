@@ -8,6 +8,8 @@ import { WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
+vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
+vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
@@ -25,6 +27,8 @@ import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
+import { VaultViewManager } from './vaultViewManager';
+import { WindowOverlayLayers } from './WindowOverlayLayers';
 
 const ownerWindow = (id: number) => ({
   id,
@@ -37,6 +41,7 @@ const managerWith = (tabId: string, view: any, owner: any) => {
   const manager = Object.create(BrowserTabViewManager.prototype) as any;
   manager.agentViewports = new AgentViewportPolicy();
   manager.parkedEmulation = new ParkedViewportEmulation();
+  manager.overlays = new WindowOverlayLayers();
   manager.sleepingTabs = new Set();
   manager.views = new Map([[tabId, view]]);
   manager.owners = new Map([[tabId, owner]]);
@@ -721,5 +726,92 @@ describe('parked agent viewport and drawable bounds together', () => {
     } finally {
       manager.beginShutdown();
     }
+  });
+});
+
+/** Records native child order like Electron: re-adding an attached view moves it, the last child is on top. */
+class OrderedContentView {
+  readonly children: unknown[] = [];
+  readonly addChildView = vi.fn((view: unknown, index?: number) => {
+    this.drop(view);
+    if (index === undefined) this.children.push(view);
+    else this.children.splice(index, 0, view);
+  });
+
+  readonly removeChildView = vi.fn((view: unknown) => this.drop(view));
+  top(): unknown { return this.children[this.children.length - 1] }
+  private drop(view: unknown): void {
+    const at = this.children.indexOf(view);
+    if (at >= 0) this.children.splice(at, 1);
+  }
+}
+
+describe('vault popup stays above the page view', () => {
+  const vaultBounds = { x: 400, y: 40, width: 360, height: 420 };
+
+  async function openVaultOverPage() {
+    const contentView = new OrderedContentView();
+    const owner = { ...ownerWindow(141), contentView, setContentProtection: vi.fn(), getBounds: () => ({ x: 0 }) };
+    const page = new CaptureEdge();
+    const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+    ]);
+    (manager as any).views.set('page', page.view);
+    (manager as any).owners.set('page', owner);
+    manager.setBounds('page', pane, owner as any);
+    manager.setFocusedTab('page', undefined, undefined, owner as any);
+
+    const vault = new VaultViewManager() as any;
+    const vaultView = { setBounds: vi.fn(), webContents: {
+      loadURL: vi.fn().mockResolvedValue(undefined), isDestroyed: () => false, close: vi.fn(), on: vi.fn(),
+      insertCSS: vi.fn().mockResolvedValue('k'), removeInsertedCSS: vi.fn().mockResolvedValue(undefined),
+    } };
+    vault.createView = vi.fn().mockResolvedValue({ view: vaultView, session: { clearStorageData: vi.fn(() => Promise.resolve()) } });
+    manager.overlays.add(vault);
+    const reservation = vault.reserve(owner, 'popup-owner');
+    await expect(vault.show(reservation, owner, 'https://vault.test/vault/popup.html', vaultBounds)).resolves.toBe(true);
+    expect(contentView.top()).toBe(vaultView);
+    return { manager, owner, page, vault, vaultView, contentView };
+  }
+
+  it('keeps the open vault view on top when an agent creates a background tab', async() => {
+    // risk: the human's vault popup is hidden behind the page, so it never appears
+    const { manager, owner, page, vaultView, contentView } = await openVaultOverPage();
+    const agentTab = new CaptureEdge();
+    const webContents = { ...agentTab.contents, session: {}, ipc: new EventEmitter(), setWindowOpenHandler: vi.fn(), loadURL: vi.fn(async() => {}) };
+    vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...agentTab.view, webContents }) as unknown as Electron.WebContentsView);
+    vi.spyOn(manager as any, 'ensureSession').mockReturnValue(webContents.session);
+    try {
+      manager.createView('agent-bg', 'about:blank', pane, owner as any, laptop);
+      expect(contentView.children).toContain(page.view);
+      expect(contentView.top()).toBe(vaultView);
+    } finally {
+      manager.beginShutdown();
+    }
+  });
+
+  it('keeps the open vault view on top when the focused page is resized', async() => {
+    // risk: the human's vault popup is hidden behind the page, so it never appears
+    const { manager, owner, vaultView, contentView } = await openVaultOverPage();
+    manager.setBounds('page', { ...pane, width: pane.width + 1 }, owner as any);
+    expect(contentView.top()).toBe(vaultView);
+  });
+
+  it('keeps the open vault view on top after wedge recovery re-attaches the page', async() => {
+    // risk: the human's vault popup is hidden behind the page, so it never appears
+    const { manager, page, vaultView, contentView } = await openVaultOverPage();
+    await (manager as any).recoverWedgedView('page', 'test');
+    expect(contentView.children).toContain(page.view);
+    expect(contentView.top()).toBe(vaultView);
+  });
+
+  it('does not re-attach the vault view after the popup closes', async() => {
+    // risk: a closed vault popup must not reappear over the page
+    const { manager, owner, page, vault, vaultView, contentView } = await openVaultOverPage();
+    expect(vault.hide('popup-owner', owner)).toBe(true);
+    manager.setBounds('page', { ...pane, width: pane.width + 2 }, owner as any);
+    expect(contentView.children).not.toContain(vaultView);
+    expect(contentView.top()).toBe(page.view);
+    vault.destroy();
   });
 });
