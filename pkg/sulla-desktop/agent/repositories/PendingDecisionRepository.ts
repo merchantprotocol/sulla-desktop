@@ -368,17 +368,21 @@ export class PendingDecisionRepository {
       }
 
       const ids = JSON.stringify({ messageId, threadId: settled.conversationId, answerAttempt: attempt, decisionDelivery: 'queued' });
+      // Retry the existing event, not a newly formatted envelope. The notice above
+      // likewise keeps its original text, timestamp and position.
       const { rows: mail } = await tx.query(`INSERT INTO agent_inbox_messages
         (message_id,receiver_channel,receiver_thread_id,sender,kind,body,ids,receiver_agent_id)
         VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
-        ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,
+        ON CONFLICT(message_id) DO UPDATE SET
+          ids=agent_inbox_messages.ids || jsonb_build_object('answerAttempt',EXCLUDED.ids->>'answerAttempt','decisionDelivery','queued'),
           delivered_at=NULL,lease_owner=NULL,lease_expires_at=NULL
-        WHERE agent_inbox_messages.receiver_channel=EXCLUDED.receiver_channel
+        WHERE $9::boolean AND (agent_inbox_messages.ids->>'answerAttempt') IS NOT DISTINCT FROM $10::text
+          AND agent_inbox_messages.receiver_channel=EXCLUDED.receiver_channel
           AND agent_inbox_messages.receiver_thread_id=EXCLUDED.receiver_thread_id
           AND agent_inbox_messages.receiver_agent_id=EXCLUDED.receiver_agent_id
           AND agent_inbox_messages.kind=EXCLUDED.kind AND agent_inbox_messages.delivered_at IS NOT NULL
         RETURNING message_id`, [messageId, settled.channel, settled.conversationId, humanAnswer ? 'you' : 'system:decision',
-        humanAnswer ? 'human' : 'decision', body, ids, receiver]);
+        humanAnswer ? 'human' : 'decision', body, ids, receiver, !!previous, previous?.attempt ?? null]);
       if (!mail.length) throw new Error('Conflicting decision answer inbox message');
       const { rows: [queued] } = await tx.query(`UPDATE human_decisions
         SET record=jsonb_set(record,'{answerAttempt}',to_jsonb($2::text)),updated_at=NOW()

@@ -222,6 +222,40 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers([{ id: old[0].id, attempt: retry.answerAttempt! }], record.conversationId, false);
     expect((await decisions.findById(record.id))?.attention).toBe('active');
   });
+  it('requeues the original inbox envelope and notice under a fresh attempt', async() => {
+    // risk: data accuracy — retry formatting must not change the event already shown in chat.
+    const record = question('immutable-retry', 'immutable-retry-root', { settledAt: 1733000000000 });
+    const answers = [{ question: 'Choose?', selected: ['A'], selection: { choices: ['A'] } }];
+    const id = `decision-answer:${ record.id }`;
+    const originalBody = 'Original answer: A\r\nCafé\n';
+    const originalSender = 'legacy:human';
+    await insert(record);
+    const header = await transcript(record);
+    const first = (await decisions.queueLateAnswer(record, answers, originalBody))!;
+    // Simulate an original envelope written with legacy sender attribution and extra metadata.
+    await db.query(`UPDATE agent_inbox_messages SET sender=$2,
+      ids=ids || '{"originalContext":"preserve me"}'::jsonb WHERE message_id=$1`, [id, originalSender]);
+    const originalNotice = await notices(header, record.id);
+    expect(originalNotice).toEqual([{ position: 0, payload: {
+      id, kind: 'notice', text: 'Answer to "Keep this request": Choose?: A', createdAt: record.settledAt,
+    } }]);
+    const firstInput = [{ id, attempt: first.answerAttempt! }];
+    expect(await decisions.startAnswers(firstInput, record.conversationId)).toEqual([id]);
+    const [interrupted] = await decisions.finishAnswers(firstInput, record.conversationId, false);
+    expect(interrupted).toMatchObject({ answerDelivery: 'interrupted', answerAttempt: first.answerAttempt });
+
+    const retry = await decisions.queueLateAnswer(interrupted, answers, 'Different formatting for the same structured answer');
+    expect(retry).toMatchObject({ answers, answeredBy: first.answeredBy, settledAt: first.settledAt,
+      answerDelivery: 'queued', answerAttempt: expect.any(String) });
+    expect(retry!.answerAttempt).not.toBe(first.answerAttempt);
+    expect(await notices(header, record.id)).toEqual(originalNotice);
+    const claimed = await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'immutable-retry-owner');
+    expect(claimed.entries.map(entry => entry.envelope)).toEqual([{
+      from: originalSender, kind: 'human', body: originalBody,
+      ids: { messageId: id, threadId: record.conversationId, originalContext: 'preserve me',
+        answerAttempt: retry!.answerAttempt, decisionDelivery: 'queued' },
+    }]);
+  });
   it.each(['numbered', 'legacy'] as const)('rejects a delayed %s retry after a newer attempt has also been interrupted', async(previous) => {
     // risk: duplicate delivery — a delayed request must not reopen the mailbox after a newer attempt fails.
     const record = question(`retry-race-${ previous }`, `retry-race-root-${ previous }`);
