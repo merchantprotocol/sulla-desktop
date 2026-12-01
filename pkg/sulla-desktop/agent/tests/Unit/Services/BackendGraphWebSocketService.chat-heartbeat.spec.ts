@@ -23,6 +23,7 @@ const route = async() => ({ channel });
 
 async function fixture(saved: BaseThreadState | null = null) {
   const backend = await import('../../../services/BackendGraphWebSocketService');
+  const { AgentOrchestratorMessageFormatter } = await import('../../../services/AgentOrchestratorMessageFormatter');
   const { ChatHeartbeatServiceProvider } = await import('../../../app/Providers/ChatHeartbeatServiceProvider');
   const { Graph } = await import('../../../nodes/Graph');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
@@ -55,6 +56,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       activeAborts,
+      orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
       readinessWaits: new Map(),
       dispatchedRuns: new Set(),
       activeCompletionConsumptions: new Map(),
@@ -135,7 +137,7 @@ describe('backend chat-heartbeat dispatch', () => {
     const abort = state.metadata.options.abort;
     expect(state.metadata.wsChannel).toBe(owner);
     let releaseSave!: () => void;
-    if (first === 'heartbeat') f.save.mockImplementationOnce(() => new Promise(resolve => {
+    f.save.mockImplementationOnce(() => new Promise(resolve => {
       releaseSave = resolve;
     }));
     try {
@@ -158,15 +160,18 @@ describe('backend chat-heartbeat dispatch', () => {
       expect([...f.activeAborts.keys()]).toEqual([`${ owner }|${ threadId }`]);
     } finally {
       releaseFirst();
-      if (first === 'heartbeat') {
-        try {
-          await vi.advanceTimersByTimeAsync(0);
-          expect(releaseSave).toBeTypeOf('function');
-          expect(f.activeAborts.size).toBe(0);
-          expect(f.execute).toHaveBeenCalledTimes(1);
-        } finally {
-          releaseSave?.();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(releaseSave).toBeTypeOf('function');
+        expect(f.activeAborts.size).toBe(0);
+        if (first === 'human') {
+          // Even after activeAborts is clear, this turn still owns the save.
+          await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Beat during save', 1, { canDispatch: () => true }))
+            .resolves.toBe(false);
         }
+        expect(f.execute).toHaveBeenCalledTimes(1);
+      } finally {
+        releaseSave?.();
       }
     }
     await vi.advanceTimersByTimeAsync(0);
