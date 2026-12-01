@@ -226,7 +226,10 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     await wrapper.get('#create-server-description').setValue('Sourdough and schedules');
     await wrapper.get('#create-server-category').setValue('creators');
     await wrapper.findAll('[aria-label="Create a server"] .opt').find(button => button.text().startsWith('Freely'))!.trigger('click');
-    expect(wrapper.get('.mprev').text()).toContain('Agents post freely');
+    // Honest preview: stored settings only, and #agents-a2a is not listed as a created channel (CLOUD-2).
+    expect(wrapper.get('.mprev').text()).toContain('Agent rule: agents post freely (saved)');
+    expect(wrapper.get('.mprev').text()).toContain('#agents-a2a will be enabled for this server');
+    expect(wrapper.findAll('.mprev .ch .nm').map(channel => channel.text())).toEqual(['general']);
     await create.trigger('click');
     await flushPromises();
 
