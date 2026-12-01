@@ -71,6 +71,7 @@ describe('DesktopVaultIdentityRepository', () => {
       () => ({ isEncryptionAvailable: () => true, decryptString: () => 'service-token' }) as never,
       () => '/app-home',
       async() => Buffer.from('encrypted'),
+      async() => ({ mtimeMs: 1 }),
     );
 
     await expect(repository.loadBrokerIdentity()).resolves.toEqual({ serviceId: 'sulla-tools', serviceToken: 'service-token' });

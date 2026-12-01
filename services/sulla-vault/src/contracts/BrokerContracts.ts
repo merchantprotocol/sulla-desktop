@@ -102,6 +102,19 @@ export interface BrokerIntegrationMetadataResponse {
   }>;
 }
 
+/**
+ * A one-use payload encrypted for a browser renderer. The raw website login is
+ * never part of the broker response; only the page holding the private key can
+ * open the AES-GCM ciphertext.
+ */
+export interface BrokerWebsiteLoginFillAction {
+  version: 1;
+  encryptedKey: string;
+  iv: string;
+  ciphertext: string;
+  accountNameSafe: boolean;
+}
+
 export interface BrokerVaultItemWriteRequest {
   claims: BrokerClaims;
   title: string;
