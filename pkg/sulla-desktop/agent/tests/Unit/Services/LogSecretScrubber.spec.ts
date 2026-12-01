@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { describe, expect, it } from 'vitest';
+import { performance } from 'node:perf_hooks';
 
 import { LogSecretScrubber } from '@pkg/agent/services/LogSecretScrubber';
 
@@ -42,6 +43,75 @@ describe('LogSecretScrubber', () => {
     expect(output).not.toContain(VALUE);
     expect(output).toContain('[REDACTED');
     expect(output).not.toMatch(/\[REDACTED[^\]]*\]\]/);
+  });
+
+  // risk: privacy — common credential aliases and key/DSN assignments must not evade name-based scrubbing.
+  it.each([
+    ['bare pass env var', `DB_PASS=${ VALUE }`],
+    ['SMTP pass env var', `SMTP_PASS=${ VALUE }`],
+    ['pw alias', `pw=${ VALUE }`],
+    ['Azure account key', `AccountKey=azFAKE==;`],
+    ['Sentry DSN username', 'SENTRY_DSN=https://dsnfakekey123@o1.ingest.sentry.io/1'],
+    ['service key', `STRIPE_KEY=plainfake9`],
+    ['spaced API key', `api key=${ VALUE }`],
+    ['bare key', `key=${ VALUE }`],
+  ])('redacts %s', (_name, input) => {
+    const output = scrubber.scrub(input);
+    expect(output).not.toMatch(/(?:Qz7wLm2RtY9pXv4KfN3s|azFAKE|dsnfakekey123|plainfake9)/);
+    expect(output).toContain('[REDACTED]');
+  });
+
+  // risk: data accuracy — identifier-like words and primary-key prose are not credentials.
+  it.each([
+    'keyboard=split',
+    'monkey=banana',
+    'primary_key column names in prose',
+    'primary_key=42',
+  ])('preserves non-secret key-like text %s', input => {
+    expect(scrubber.scrub(input)).toBe(input);
+  });
+
+  // risk: privacy — token-shaped fields are secrets unless they are allowlisted numeric usage counts.
+  it.each(['refresh_tokens', 'access_tokens'])('redacts secret %s values in text and objects', key => {
+    expect(scrubber.scrub(`${ key }=${ VALUE }`)).toBe(`${ key }=[REDACTED]`);
+    expect(scrubber.redact({ [key]: VALUE })).toEqual({ [key]: '[REDACTED]' });
+  });
+
+  // risk: data accuracy — only the explicit numeric usage-count fields remain visible.
+  it.each(['input_tokens', 'output_tokens', 'total_tokens', 'max_tokens', 'cached_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'prompt_tokens', 'completion_tokens', 'reasoning_tokens'])(
+    'preserves numeric usage count %s but redacts nonnumeric values', key => {
+      expect(scrubber.scrub(`${ key }=1234`)).toBe(`${ key }=1234`);
+      expect(scrubber.redact({ [key]: 1234 })).toEqual({ [key]: 1234 });
+      expect(scrubber.scrub(`${ key }=not-a-count`)).toBe(`${ key }=[REDACTED]`);
+      expect(scrubber.redact({ [key]: 'not-a-count' })).toEqual({ [key]: '[REDACTED]' });
+    },
+  );
+
+  // risk: privacy — unquoted YAML and multiword password values must be removed as a unit.
+  it.each([
+    ['multiword password', 'password: correct horse battery staple', 'password: [REDACTED]'],
+    ['indented empty YAML value', 'password:\n  yamlfake13', 'password:\n  [REDACTED]'],
+    ['passphrase line', `passphrase: ${ VALUE } with more words`, 'passphrase: [REDACTED]'],
+  ])('redacts %s', (_name, input, expected) => {
+    expect(scrubber.scrub(input)).toBe(expected);
+  });
+
+  // risk: privacy — alternate CLI/URL/JSON encodings must not expose a partial credential.
+  it.each([
+    ['mysql -p password flag', 'mysql -pFAKEpw5', 'mysql -p[REDACTED]'],
+    ['URL password containing at-sign', 'https://u:pa@ss_fake8@host', 'https://u:[REDACTED]@host'],
+    ['double-escaped JSON key and value', String.raw`{\\"password\\":\\"${ VALUE }\\"}`, String.raw`{\\"password\\":\\"[REDACTED]\\"}`],
+  ])('redacts %s', (_name, input, expected) => {
+    expect(scrubber.scrub(input)).toBe(expected);
+  });
+
+  // risk: availability — hostile repeated candidate names cannot monopolize the Electron main process.
+  it('scrubs a 320KB repeated-name adversarial value in under 500ms', () => {
+    const input = 'password'.repeat(40_000);
+    const started = performance.now();
+    const output = scrubber.scrub(input);
+    expect(output).toBe(input);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   // risk: privacy — provider token shapes with no telling name around them.
