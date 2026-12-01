@@ -10,6 +10,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
 import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
+import { RemoteA2aMessagePolicy } from '../../messages/RemoteA2aMessagePolicy';
 import type { Message, ToolMessage } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 import { BriefReplySelector } from './BriefReplySelector';
@@ -62,7 +63,11 @@ export class TranscriptReporting {
   constructor(
     private readonly agentMessages = new A2aCardMarkup(),
     private readonly briefReplySelector = new BriefReplySelector(),
+    private readonly remoteA2a = new RemoteA2aMessagePolicy(),
   ) {}
+
+  // An agent DM from another Desktop is addressed to this chat: show it at every level.
+  private static readonly remoteA2aCard: Classification = { label: 'Agent message', level: 'fatal', essential: true };
 
   /** Project one active thread, never reorder or change its retained messages. */
   entries(
@@ -211,6 +216,10 @@ export class TranscriptReporting {
     }
     if ((message.kind === 'sulla' || message.kind === 'streaming') &&
       message.text.includes('⟦SULLA_A2A:') && !this.agentMessages.strip(message.text).trim()) return;
+    if (this.remoteA2a.isRemoteA2a(message)) {
+      yield { ...base, ...TranscriptReporting.remoteA2aCard, kind: 'card', message };
+      return;
+    }
     const report = Object.hasOwn(cards, message.kind) ? cards[message.kind] : undefined;
     if (!report) return;
     const label = message.kind === 'user' && message.voiceIdentity ? 'Voice' : report.label;
