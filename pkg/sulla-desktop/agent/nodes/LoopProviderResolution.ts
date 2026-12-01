@@ -4,6 +4,8 @@
 
 import { performance } from 'node:perf_hooks';
 
+import { redactLLMFailureMessage } from '../languagemodels/providerRecovery';
+
 export interface LoopProviderResolutionOptions {
   /** Maximum active time spent resolving the provider, including retries. */
   timeoutMs?: number;
@@ -18,22 +20,37 @@ export interface LoopProviderResolutionAttempt {
   stage<T>(name: string, work: () => Promise<T>): Promise<T>;
 }
 
+class LoopProviderStageTimeoutError extends Error {
+  constructor(readonly stage: string) {
+    super(`Loop provider resolution timed out at ${ stage }.`);
+    this.name = 'LoopProviderStageTimeoutError';
+  }
+}
+
 export class LoopProviderResolutionError extends Error {
+  /** Redacted, bounded text of the last underlying failure, so the error names its real cause. */
+  readonly reason?: string;
+
   constructor(
     readonly stage: string,
     readonly attempts: number,
     readonly timeoutMs: number,
     readonly timedOut: boolean,
+    cause?: unknown,
   ) {
-    super(`Loop provider resolution ${ timedOut ? 'timed out' : 'failed' } at ${ stage } after ${ attempts } attempt(s) (budget ${ timeoutMs } ms).`);
+    const reason = LoopProviderResolutionError.describe(cause);
+    super(`Loop provider resolution ${ timedOut ? 'timed out' : 'failed' } at ${ stage } after ${ attempts } attempt(s) (budget ${ timeoutMs } ms)${ reason ? `: ${ reason }` : '.' }`, cause === undefined ? undefined : { cause });
     this.name = 'LoopProviderResolutionError';
+    this.reason = reason;
   }
-}
 
-class LoopProviderStageTimeoutError extends Error {
-  constructor(readonly stage: string) {
-    super(`Loop provider resolution timed out at ${ stage }.`);
-    this.name = 'LoopProviderStageTimeoutError';
+  private static describe(cause: unknown): string | undefined {
+    if (cause === undefined || cause instanceof LoopProviderStageTimeoutError) return undefined;
+    const text = redactLLMFailureMessage(cause)
+      .replace(/\b(bearer|authorization|token|password|secret|api[_-]?key)(\s*[=:]\s*|\s+)\S+/gi, '$1=[redacted]')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text ? text.slice(0, 500) : undefined;
   }
 }
 
@@ -113,6 +130,7 @@ export class LoopProviderResolution {
   ): Promise<T> {
     let lastStage = 'provider selection';
     let lastTimedOut = false;
+    let lastError: unknown;
     let attemptsUsed = 0;
 
     for (let attempt = 1; attempt <= this.options.maxAttempts; attempt++) {
@@ -151,6 +169,7 @@ export class LoopProviderResolution {
           : undefined;
         lastStage = error instanceof LoopProviderStageTimeoutError ? error.stage : delegatedTimeoutStage ?? currentStage;
         lastTimedOut = error instanceof LoopProviderStageTimeoutError || delegatedTimeoutStage !== undefined;
+        lastError = error;
         controller.abort();
 
         const remaining = deadline - this.monotonicNow();
@@ -163,7 +182,9 @@ export class LoopProviderResolution {
       }
     }
 
-    throw new LoopProviderResolutionError(lastStage, attemptsUsed, this.options.timeoutMs, lastTimedOut);
+    const failure = new LoopProviderResolutionError(lastStage, attemptsUsed, this.options.timeoutMs, lastTimedOut, lastError);
+    console.warn(`[LoopProviderResolution] ${ failure.message }`);
+    throw failure;
   }
 
   private async withTimeout<T>(work: () => Promise<T>, stage: string | (() => string), timeoutMs: number): Promise<T> {

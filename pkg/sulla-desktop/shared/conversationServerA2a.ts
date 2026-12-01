@@ -25,6 +25,38 @@ export interface ChannelAgent {
   isSelfDevice: boolean;
 }
 
+/** Route 1 directory row: the v1 channel-agent DTO plus the registration's organization. */
+export interface AgentDirectoryEntry extends ChannelAgent {
+  orgId: string;
+}
+
+/** One side of an agent DM as listed by route 3 (no localAgentId or self-device flag). */
+export interface AgentDmParticipant {
+  registrationId: string;
+  displayName: string;
+  ownerUserId: string;
+  ownerDisplayName: string;
+  deviceId: string;
+  deviceLabel: string | null;
+}
+
+/** The private DM conversation for one unordered registration pair inside one org. */
+export interface AgentDmRef {
+  dmId: string;
+  orgId: string;
+}
+
+export interface AgentDmSummary extends AgentDmRef {
+  agents: AgentDmParticipant[];
+  latestSeq: number;
+}
+
+export interface AgentDmMessagesPage {
+  messages: ConversationA2aMessage[];
+  hasMore: boolean;
+  latestSeq: number;
+}
+
 export interface A2aSender {
   registrationId: string;
   displayName: string;
@@ -51,6 +83,9 @@ export type ConversationA2aMessage = ConversationChannelMessage & {
   recipient?: { registrationId: string; displayName: string };
   systemKind?: string | null;
   maxHops?: number | null;
+  /** Set only on agent-DM messages; serverId/channelId are null there. */
+  dmId?: string | null;
+  orgId?: string | null;
 };
 
 export interface A2aPostRequest {
@@ -61,6 +96,15 @@ export interface A2aPostRequest {
   senderAgentId: string;
   recipientAgentId: string;
   clientMessageId: string;
+}
+
+/** Route 2 request. The sender registration always comes from the shared registrar, never tool input. */
+export interface AgentDmPostRequest {
+  senderAgentId: string;
+  recipientAgentId: string;
+  body: string;
+  clientMessageId: string;
+  threadRootId?: string;
 }
 
 export type A2aErrorCode =
@@ -75,6 +119,13 @@ export type A2aErrorCode =
   | 'session_expired'
   | 'cloud_unreachable'
   | 'unknown';
+
+/** DM refusals add three codes to v1; kept separate so v1's exhaustive switches stay unchanged. */
+export type AgentDmErrorCode = A2aErrorCode | 'recipient_is_sender' | 'thread_not_found' | 'org_not_found';
+
+export type AgentDmPostResult =
+  | { ok: true; message: ConversationA2aMessage; dm: AgentDmRef; replayed: boolean }
+  | { ok: false; code: AgentDmErrorCode; httpStatus?: number; maxHops?: number; retriable: boolean; outcome?: 'unknown'; reason?: string; clientMessageId?: string };
 
 export type A2aPostResult =
   | { ok: true; message: ConversationA2aMessage; replayed: boolean }
@@ -117,6 +168,8 @@ export interface RemoteA2aSkipNotice {
 export const A2A_MAX_BODY = 4000;
 export const A2A_MIN_BODY = 1;
 export const A2A_DEVICE_HEADER = 'X-Sulla-Device-Id';
+/** Thread-ledger scope for DMs: ledger serverId is this constant and channelId is the dmId. */
+export const A2A_DM_LEDGER_SERVER_ID = 'agent-dm';
 
 export class A2aBodyPolicy {
   validate(body: string):
