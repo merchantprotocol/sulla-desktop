@@ -51,6 +51,8 @@ const onChannelChanged = (_event: unknown, update: { channelId?: string }): void
 const onNetwork = (): void => inbox.setOnline(navigator.onLine);
 const exit = (): void => { window.dispatchEvent(new CustomEvent('sulla:conversations-exit')); };
 const openPreferences = (): void => emit('set-mode', 'preferences');
+// Presence leases run only while this window is focused and visible.
+const onWindowFocus = (): void => page.setWindowFocused(document.hasFocus() && document.visibilityState !== 'hidden');
 
 onMounted(() => {
   inbox.setOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
@@ -58,6 +60,10 @@ onMounted(() => {
   window.addEventListener('sulla:open-conversations-secretary', onOpenSecretary);
   window.addEventListener('online', onNetwork);
   window.addEventListener('offline', onNetwork);
+  window.addEventListener('focus', onWindowFocus);
+  window.addEventListener('blur', onWindowFocus);
+  document.addEventListener('visibilitychange', onWindowFocus);
+  onWindowFocus();
   ipcRenderer.on('sulla-cloud-connection:status-changed', onCloudStatus);
   ipcRenderer.on('conversation-servers:changed', onChannelChanged);
   ipcRenderer.invoke('sulla-cloud-connection:get-status').then(status => inbox.setCloudStatus(status)).catch(() => undefined);
@@ -66,6 +72,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('sulla:open-conversations-secretary', onOpenSecretary);
   window.removeEventListener('online', onNetwork);
   window.removeEventListener('offline', onNetwork);
+  window.removeEventListener('focus', onWindowFocus);
+  window.removeEventListener('blur', onWindowFocus);
+  document.removeEventListener('visibilitychange', onWindowFocus);
   ipcRenderer.removeListener('sulla-cloud-connection:status-changed', onCloudStatus);
   ipcRenderer.removeListener('conversation-servers:changed', onChannelChanged);
   page.unmount();
@@ -80,7 +89,13 @@ onBeforeUnmount(() => {
       </template>
 
       <template #nav>
-        <ConversationDiscoverSidebar v-if="ui.destination === 'discover'" :footer="page.footer.value" @open-settings="openPreferences" />
+        <ConversationDiscoverSidebar
+          v-if="ui.destination === 'discover'"
+          :footer="page.footer.value"
+          :categories="discovery.categories()"
+          @select-category="discovery.setCategory($event)"
+          @open-settings="openPreferences"
+        />
         <ConversationChannelSidebar
           v-else-if="ui.destination === 'server' && channelSidebar"
           v-bind="channelSidebar"
