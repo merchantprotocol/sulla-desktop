@@ -25,7 +25,16 @@ export interface LLMFailureRecovery {
   retryPrimary:    boolean;
   fallbackAllowed: boolean;
   userMessage:     string;
+  /** The provider's own wait (retry-after or usage-limit reset), when it named one. */
+  retryAfterSeconds?: number;
 }
+
+/**
+ * A rate limit whose provider-named wait is longer than this is not retried on
+ * the same model within the turn: BaseNode's same-model retries come seconds
+ * apart, so they could only hit the same 429 again.
+ */
+export const RATE_LIMIT_IMMEDIATE_RETRY_MAX_SECONDS = 30;
 
 /** A local Sulla runtime/setup failure. It is never evidence that a model provider is unhealthy. */
 export class InfrastructureFailure extends Error {
@@ -172,15 +181,18 @@ export function classifyLLMFailure(error: unknown): LLMFailureRecovery {
       retryPrimary:    false,
       fallbackAllowed: true,
       userMessage:     typed.userMessage,
+      ...(typed.retryAfterSeconds !== undefined ? { retryAfterSeconds: typed.retryAfterSeconds } : {}),
     };
   }
 
   if (typed instanceof RateLimited) {
+    const wait = typed.retryAfterSeconds;
     return {
       kind:            'rate_limit',
-      retryPrimary:    true,
+      retryPrimary:    wait === undefined || wait <= RATE_LIMIT_IMMEDIATE_RETRY_MAX_SECONDS,
       fallbackAllowed: true,
       userMessage:     typed.userMessage,
+      ...(wait !== undefined ? { retryAfterSeconds: wait } : {}),
     };
   }
 
