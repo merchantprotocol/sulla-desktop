@@ -101,6 +101,8 @@ export class ConversationsPageController {
     // Presence: only the server actually on screen is leased, and only while signed in.
     watch(() => (this.ui.destination === 'server' ? this.servers.state.selectedServerId || null : null), id => this.presence.setServer(id), { immediate: true, flush: 'sync' });
     watch(() => this.inbox.cloudStatus.value?.signedIn !== false, signedIn => this.presence.setSignedIn(signedIn), { immediate: true, flush: 'sync' });
+    // Any Cloud status update clears a "signed out" refusal, so one stale 401 never silences presence for good.
+    watch(this.inbox.cloudStatus, () => this.presence.retry(), { flush: 'sync' });
     // The open server vanished (deleted, or you were removed): go back to the DM home.
     watch(() => this.servers.state.selectedServerId, id => { if (!id && this.ui.destination === 'server') this.ui.destination = 'home'; });
   }
@@ -207,7 +209,7 @@ export class ConversationsPageController {
     this.inbox.unmount();
   }
 
-  /** The window gained or lost focus (or was hidden); presence is only sent while it is focused. */
+  /** The page gained or lost the screen (window focus, document visibility, its tab shown); presence is only sent while on screen. */
   setWindowFocused(focused: boolean): void { this.presence.setFocused(focused); }
 
   // Navigation
