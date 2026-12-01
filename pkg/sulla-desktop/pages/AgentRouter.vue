@@ -21,7 +21,7 @@
         :bookmarks-open="bookmarksOpen"
         :chat-files-open="chatFilesOpen"
         :rail-apps="railApps"
-        :extensions="railExtensions"
+        :extensions="[...railExtensions, ...pluginSidebar.railItems.value]"
         @set-mode="onModeRailSelect"
         @open-rail-app="openRailApp"
         @open-extension="openExtension"
@@ -41,6 +41,12 @@
         :active-tab="activeTabInfo"
         :reveal-id="bookmarkRevealId"
         @close="toggleBookmarks(false)"
+      />
+      <PluginSidebarPane
+        v-if="openSidebarPlugin"
+        :plugin-id="openSidebarPlugin.pluginId"
+        :title="openSidebarPlugin.contribution.title"
+        @close="pluginSidebar.close()"
       />
 
       <div class="agent-router-content flex flex-col">
@@ -123,6 +129,9 @@ import VaultUnlockScreen from './agent/VaultUnlockScreen.vue';
 import { lazyScreen } from './agent/lazyScreen';
 import { useStartupProgress } from './agent/useStartupProgress';
 import BookmarksPane from './bookmarks/BookmarksPane.vue';
+import PluginSidebarPane from '@pkg/components/plugins/PluginSidebarPane.vue';
+import { PluginSidebarController } from '@pkg/components/plugins/PluginSidebarController';
+import { PluginContributionStore, type PluginContributionIpc } from '@pkg/composables/plugins/PluginContributionStore';
 import ModeRail from './chat/components/chrome/ModeRail.vue';
 import { ConversationShellPolicy } from './conversations/ConversationShellPolicy';
 
@@ -424,8 +433,14 @@ async function refreshRailExtensions(){
 // Permissions come back empty while the database is starting; reload when it is up.
 function onDatabaseAvailable(){ void refreshRailExtensions().catch(err => console.warn('[AgentRouter] extension rail load failed:', err)); }
 function openExtension(item:ExtensionRailItem){ window.dispatchEvent(new CustomEvent('sulla:open-extension-ui',{detail:item})); }
-function openExtensionPermissions(){ openSingleTab('preferences','extensions'); }
+function openExtensionPermissions(item?:ExtensionRailItem){ openSingleTab('preferences', PluginSidebarController.isPluginItem(item) ? 'plugins' : 'extensions'); }
+// Installed plugins: one contribution store for the window, and their sidebar_entry items on the rail.
+const pluginContributions = PluginContributionStore.provide(ipcRenderer as unknown as PluginContributionIpc);
+const pluginSidebar = new PluginSidebarController(pluginContributions, window);
+const openSidebarPlugin = computed(() => pluginSidebar.openPluginId.value ? pluginContributions.find(pluginSidebar.openPluginId.value, 'sidebar_entry') : undefined);
 async function removeExtensionFromRail(item:ExtensionRailItem){
+  // A plugin leaves the rail by being turned off or removed in Settings › Plugins.
+  if (PluginSidebarController.isPluginItem(item)) { openSingleTab('preferences','plugins'); return; }
   await ipcRenderer.invoke('extension-permissions:set-rail-hidden',{extensionId:item.extensionId,hidden:true});
   railExtensions.value=railExtensions.value.filter(candidate=>candidate.extensionId!==item.extensionId);
 }
@@ -452,7 +467,7 @@ function openRailApp(slug: string) {
 // ── Bookmarks pane ──
 const BOOKMARKS_OPEN_KEY = 'sulla:bookmarks-pane-open';
 const bookmarksOpen = ref(localStorage.getItem(BOOKMARKS_OPEN_KEY) === '1');
-const shellOverlayVisible = computed(() => vaultUnlockVisible.value || startupOverlayVisible.value || bookmarksOpen.value || !!permissionPrompt.value || modeRailOverlayOpen.value || noAiBannerVisible.value);
+const shellOverlayVisible = computed(() => vaultUnlockVisible.value || startupOverlayVisible.value || bookmarksOpen.value || !!openSidebarPlugin.value || !!permissionPrompt.value || modeRailOverlayOpen.value || noAiBannerVisible.value);
 watch(shellOverlayVisible, (visible) => {
   const id = /^\/Browser\/(.+)$/.exec(route.path)?.[1];
   if (!id || !internalTabRoute(id)) return;
@@ -804,6 +819,7 @@ const presenceTracker = getHumanPresenceTracker();
 
 onMounted(async() => {
   ownerChatNavigation.start();
+  pluginSidebar.start();
   window.addEventListener('sulla:chrome-ready', onChromeReady, { once: true });
   ipcRenderer.on('app:shutting-down' as any, onAppShuttingDown as any);
   ipcRenderer.on('internal-tab-view:crashed' as any, onInternalTabCrashed as any);
@@ -852,6 +868,7 @@ onMounted(async() => {
 
 onUnmounted(() => {
   ownerChatNavigation.stop();
+  pluginSidebar.stop();
   window.removeEventListener('sulla:chrome-ready', onChromeReady);
   ipcRenderer.removeListener('app:shutting-down' as any, onAppShuttingDown as any);
   window.removeEventListener('sulla:no-ai-banner', onNoAiBannerChange);
