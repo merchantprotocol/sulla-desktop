@@ -337,6 +337,9 @@ export interface IpcMainInvokeEvents {
   // Server presence leases (CLOUD-3): heartbeat while a server is open and focused; release on leave.
   'conversation-servers:presence-heartbeat': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
   'conversation-servers:presence-release': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
+  // Read-only agent DMs (D14): the session's DMs and one DM's messages; the renderer sends only a dmId.
+  'conversation-agent-dms:list': () => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmListOutcome;
+  'conversation-agent-dms:messages': (input: import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesRequest) => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };
@@ -1437,6 +1440,7 @@ export interface IpcRendererEvents {
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
+  'conversation-agent-dms:changed': (event: { dmId: string }) => void;
   'tabs:release': (transferId: string, tabId: string) => void;
   'tabs:release-finalize': (transferId: string, tabId: string) => void;
   'tabs:adopt': (transferId: string, descriptor: import('@pkg/composables/useBrowserTabs').BrowserTab, transient?: Record<string, unknown>, screenX?: number, screenY?: number) => void;

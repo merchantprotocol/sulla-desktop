@@ -6,6 +6,7 @@ import { ConversationChannelAdminGateway } from './ConversationChannelAdminGatew
 import { ConversationChannelInteractionsGateway } from './ConversationChannelInteractionsGateway';
 import { ConversationChannelMessageNormalizer } from './ConversationChannelMessageNormalizer';
 import { ConversationDiscoveryGateway, type ConversationDiscoveryIpcClient } from './ConversationDiscoveryGateway';
+import type { ConversationAgentDmIpc } from './ConversationAgentDmStore';
 import type { ConversationInboxIpc } from './ConversationInboxController';
 import { DesktopConversationServerChannelViewGateway, DesktopConversationServerIpcClient } from './ConversationServerChannelViewGateway';
 import { DesktopConversationServersIpc } from './ConversationServersIpc';
@@ -40,6 +41,26 @@ export class DesktopConversationServerPresenceIpc implements ConversationServerP
   }
 }
 
+/** Read-only agent DMs over Electron's renderer IPC. Only a dmId and seq cursor are sent; main scopes to the session. */
+export class DesktopConversationAgentDmIpc implements ConversationAgentDmIpc {
+  constructor(private readonly ipc: ElectronIpcRenderer) {}
+
+  list(): ReturnType<ConversationAgentDmIpc['list']> {
+    return this.ipc.invoke('conversation-agent-dms:list').catch(() => ({ ok: false as const, reason: 'unavailable' as const }));
+  }
+
+  messages(request: Parameters<ConversationAgentDmIpc['messages']>[0]): ReturnType<ConversationAgentDmIpc['messages']> {
+    const input = request.after === undefined ? { dmId: request.dmId } : { dmId: request.dmId, after: request.after };
+    return this.ipc.invoke('conversation-agent-dms:messages', input).catch(() => ({ ok: false as const, reason: 'unavailable' as const }));
+  }
+
+  onChanged(listener: (dmId: string) => void): () => void {
+    const handler = (_event: unknown, update: { dmId?: unknown }): void => { if (typeof update?.dmId === 'string') listener(update.dmId) };
+    this.ipc.on('conversation-agent-dms:changed', handler);
+    return () => { this.ipc.removeListener('conversation-agent-dms:changed', handler) };
+  }
+}
+
 /** Builds the Conversations page's dependencies on Electron's renderer IPC: the same channels as before. */
 export class ConversationsDesktopDeps {
   constructor(private readonly ipc: ElectronIpcRenderer, private readonly host: Pick<Window, 'setTimeout' | 'clearTimeout'>) {}
@@ -58,6 +79,7 @@ export class ConversationsDesktopDeps {
       channelCreator: new ConversationChannelAdminGateway(channelIpc),
       discovery: new ConversationDiscoveryGateway(new DesktopConversationDiscoveryIpc(ipc)),
       presence: new DesktopConversationServerPresenceIpc(ipc),
+      agentDms: new DesktopConversationAgentDmIpc(ipc),
       profile: async () => {
         const profile = await ipc.invoke('accounts:profile');
         return profile?.id && profile.displayName ? { id: profile.id, displayName: profile.displayName } : null;
