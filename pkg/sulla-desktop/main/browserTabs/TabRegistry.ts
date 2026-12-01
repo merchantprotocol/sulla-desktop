@@ -63,18 +63,25 @@ class TabRegistryImpl {
   private activeAssetId: string | null = null;
   /** TabCaller.key -> the tab that caller most recently opened or navigated. */
   private readonly callerTabs = new Map<string, string>();
+  /** assetId -> every TabCaller.key that opened or navigated that tab while it has been open. */
+  private readonly tabOpeners = new Map<string, Set<string>>();
 
+  /** Anonymous (sessionless) callers share one key, so they are never remembered. */
   private rememberCallerTab(caller: TabCaller | undefined, assetId: string): void {
-    if (caller) this.callerTabs.set(caller.key, assetId);
+    if (!caller || caller.anonymous) return;
+    this.callerTabs.set(caller.key, assetId);
+    const openers = this.tabOpeners.get(assetId) ?? new Set<string>();
+    openers.add(caller.key);
+    this.tabOpeners.set(assetId, openers);
   }
 
-  /** A fallback may never land on another graph's tab or another caller's own tab. */
+  /** A fallback may never land on another graph's tab or any tab another caller opened. */
   private usableAsFallback(assetId: string, caller: TabCaller): boolean {
     const record = this.records.get(assetId);
     if (!record) return false;
     if (record.owner && !this.sameOwner(record.owner, caller.owner)) return false;
-    for (const [key, remembered] of this.callerTabs) {
-      if (remembered === assetId && key !== caller.key) return false;
+    for (const key of this.tabOpeners.get(assetId) ?? []) {
+      if (key !== caller.key) return false;
     }
     return true;
   }
@@ -221,6 +228,7 @@ class TabRegistryImpl {
     BrowserTabViewManager.getInstance().destroyView(assetId);
     this.records.delete(assetId);
     this.owners.delete(assetId);
+    this.tabOpeners.delete(assetId);
     for (const [key, remembered] of this.callerTabs) {
       if (remembered === assetId) this.callerTabs.delete(key);
     }
@@ -260,10 +268,11 @@ class TabRegistryImpl {
    * The tab a browser tool acts on when the caller omits assetId: the tab
    * this caller most recently opened or navigated, while it is still open;
    * otherwise the active tab, or the only open tab, as long as neither
-   * belongs to another graph session or another caller's own tab.
+   * belongs to another graph session or was opened by another caller.
+   * Sessionless callers skip the own-tab lookup.
    */
   defaultTabFor(caller: TabCaller): string | null {
-    const own = this.callerTabs.get(caller.key);
+    const own = caller.anonymous ? undefined : this.callerTabs.get(caller.key);
     if (own) {
       const record = this.records.get(own);
       if (record && this.sameOwner(record.owner, caller.owner)) return own;
