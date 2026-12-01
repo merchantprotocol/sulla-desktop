@@ -53,14 +53,19 @@ export type ConversationServerProfile = {
 export type ConversationServerProfileSaveOutcome = 'saved' | 'not_supported' | 'unconfirmed' | 'not_applicable';
 export type ConversationServerCreateResult = { server: Record<string, unknown>; profile: ConversationServerProfileSaveOutcome };
 
-export type ConversationServerProfileUpdateFailure = 'invalid' | 'forbidden' | 'not_found' | 'unsupported' | 'unconfirmed' | 'session_expired' | 'unavailable';
+export type ConversationServerProfileUpdateFailure =
+  | 'invalid' | 'forbidden' | 'not_found' | 'unsupported' | 'unconfirmed' | 'session_expired' | 'unavailable'
+  | 'conflict' | 'listing_required' | 'invalid_transition' | 'discovery_owner_only';
+
+/** What a capability probe found: only a 200 without the flag means Cloud has no profiles. */
+export type ConversationServerProfileSupportStatus = 'supported' | 'unsupported' | 'unreachable';
 export type ConversationServerProfileUpdateResult =
   | { ok: true; profile: ConversationServerProfile }
   | { ok: false; code: ConversationServerProfileUpdateFailure };
 
 /**
- * One copy of Cloud's profile rules (names 1–80 trimmed characters, descriptions up to 280 code points,
- * listing needs a description and a category). The renderer validator, the IPC boundary and the Cloud client
+ * One copy of Cloud's profile rules (names 1–80 and descriptions up to 280 trimmed Unicode code points, as
+ * Cloud and its DB CHECK count them; entering Listed needs a description and a category). The renderer validator, the IPC boundary and the Cloud client
  * all use it so a payload the renderer accepts is exactly the payload main will send.
  */
 export class ConversationServerProfileRules {
@@ -70,6 +75,11 @@ export class ConversationServerProfileRules {
   private static readonly PROFILE_KEYS = ['description', 'category', 'discovery', 'agentPolicy', 'a2aEnabled'] as const;
 
   descriptionLength(value: string): number {
+    return this.codePoints(value);
+  }
+
+  /** Trimmed length in Unicode code points (an emoji counts once, as in Cloud). */
+  codePoints(value: string): number {
     return Array.from(value.trim()).length;
   }
 
@@ -89,7 +99,7 @@ export class ConversationServerProfileRules {
   name(value: unknown): string | null {
     if (typeof value !== 'string') return null;
     const name = value.trim();
-    return name && name.length <= ConversationServerProfileRules.NAME_LIMIT ? name : null;
+    return name && this.codePoints(name) <= ConversationServerProfileRules.NAME_LIMIT ? name : null;
   }
 
   /** Trimmed description within the limit, or null. */
