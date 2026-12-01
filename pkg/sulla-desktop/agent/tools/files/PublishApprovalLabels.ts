@@ -25,7 +25,15 @@ export class PublishApprovalLabels {
   }
 
   itemName(value: string): string {
-    return this.line(value, PublishApprovalLabels.ITEM_NAME_MAX);
+    const singleLine = String(value ?? '')
+      .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    // Labels can contain URLs; dropping the whole query avoids encoded or newly named secrets.
+    const safeText = singleLine
+      .replace(/<[^>]*(?:>|$)/g, ' ')
+      .replace(/\?(?=[^#\s]*=)[^#\s]*/g, '');
+    return this.line(safeText, PublishApprovalLabels.ITEM_NAME_MAX);
   }
 
   title(value: string): string {
