@@ -117,6 +117,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationViewBuilder.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationProjection.spec.ts',
     'pkg/sulla-desktop/pages/conversations/Conversations.events.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/Conversations.presence.spec.ts',
     'pkg/sulla-desktop/shared/conversationServerProfileContract.spec.ts',
     'pkg/sulla-desktop/main/ConversationServerProfileCloudClient.spec.ts',
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerValidator.spec.ts',
