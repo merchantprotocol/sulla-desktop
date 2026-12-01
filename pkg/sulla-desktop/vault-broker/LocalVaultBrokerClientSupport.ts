@@ -1,0 +1,47 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
+
+import type { BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
+import { VaultBrokerError } from './VaultBrokerError';
+
+/** Shared validation and error mapping for the container-backed broker client. */
+export class LocalVaultBrokerClientSupport {
+  static claimsFromContext(ctx: ToolExecutionContext): BrokerClaims {
+    if (!ctx?.sub || !ctx.agent_id || !ctx.pod_id) {
+      throw new VaultBrokerError('invalid_caller_identity', 'Vault broker calls require verified subject, agent_id, and pod_id claims', 401);
+    }
+    return {
+      sub:                    ctx.sub,
+      agent_id:               ctx.agent_id,
+      pod_id:                 ctx.pod_id,
+      org_id:                 ctx.org_id,
+      thread_id:              ctx.thread_id,
+      job_id:                 ctx.job_id,
+      workflow_execution_id: ctx.workflow_execution_id,
+      credential_scope:       ctx.credential_scope,
+    };
+  }
+
+  static assertEndpoint(endpoint: string): string {
+    const url = new URL(endpoint);
+    if (url.protocol !== 'https:' || !['127.0.0.1', 'sulla_vault'].includes(url.hostname)) {
+      throw new Error('Vault broker endpoint must use HTTPS at the configured Desktop or tools service address');
+    }
+    return url.toString().replace(/\/$/, '');
+  }
+
+  static async errorBody(response: Response): Promise<LocalVaultErrorResponse> {
+    return response.json().catch(() => ({
+      error: 'vault_unavailable', message: `Vault broker request failed (${ response.status })`,
+    })) as Promise<LocalVaultErrorResponse>;
+  }
+
+  static brokerError(body: LocalVaultErrorResponse, status: number): VaultBrokerError {
+    const reason = typeof body.reason === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(body.reason) ? body.reason : undefined;
+    return new VaultBrokerError(body.error, body.message, status, reason, body.retryable === true);
+  }
+}
