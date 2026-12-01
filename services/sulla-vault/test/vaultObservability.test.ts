@@ -101,6 +101,12 @@ interface SyntheticStreamResult {
   status?: number;
 }
 
+interface SyntheticStreamRequest {
+  operation?: BrokerExecuteRequest['operation'];
+  path?: string;
+  accept?: string;
+}
+
 class SyntheticStreamHarness {
   readonly result: SyntheticStreamResult = { output: Buffer.alloc(0) };
   private readonly request = new EventEmitter() as ClientRequest;
@@ -134,8 +140,12 @@ class SyntheticStreamHarness {
     });
   }
 
-  async send(secrets: string[], responseType: 'stream' | 'binary-stream' = 'stream'): Promise<SyntheticStreamResult> {
-    const target = Object.assign(new URL('https://synthetic.example/v1'), {
+  async send(
+    secrets: string[],
+    responseType: 'stream' | 'binary-stream' = 'stream',
+    request: SyntheticStreamRequest = {},
+  ): Promise<SyntheticStreamResult> {
+    const target = Object.assign(new URL(request.path ?? '/v1', 'https://synthetic.example'), {
       pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
     });
     const host = {
@@ -164,7 +174,7 @@ class SyntheticStreamHarness {
     } as unknown as LocalAuthorityHost;
     const prepared = {
       target,
-      headers: { 'accept-encoding': 'gzip' },
+      headers: { 'accept-encoding': 'gzip', ...(request.accept ? { accept: request.accept } : {}) },
       body: undefined,
       secrets,
       generation: 4,
@@ -182,7 +192,7 @@ class SyntheticStreamHarness {
 
     try {
       await new BrokerStreamSender(host).sendStream(prepared, {
-        operation: 'provider.cli', method: 'POST', ref: { integrationId: 'synthetic' }, responseType,
+        operation: request.operation ?? 'provider.cli', method: 'POST', ref: { integrationId: 'synthetic' }, responseType,
       } as BrokerExecuteRequest, sink);
     } catch (error) {
       this.result.destroyError = error as Error;
@@ -291,6 +301,34 @@ describe('vault call observability', () => {
     expect(result.body).toEqual({ nested: { credential: '[REDACTED]' } });
     expect(JSON.stringify(result.body)).not.toContain(marker);
     expect(result.headers['content-length']).toBe(String(Buffer.byteLength(JSON.stringify(result.body))));
+  });
+
+  it.each([204, 200])('returns an empty credential-bearing JSON body with status %s instead of a 502', async(status) => {
+    // risk: availability — an empty body has nothing to echo, so inspecting it as JSON must not fail the call.
+    const marker = 'SYNTHETIC_EMPTY_BODY_CREDENTIAL_82e1';
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: status,
+      headers: { 'content-type': 'application/json', 'content-length': '0' },
+      pause: () => undefined,
+      resume: () => undefined,
+      destroy: () => undefined,
+    }) as unknown as IncomingMessage;
+    const host = {
+      generation: 1,
+      inFlight: new Set<ClientRequest>(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const target = Object.assign(new URL('https://synthetic.example/v1'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const factory = new SyntheticRequestFactory(response, 0, []);
+    const result = await new UpstreamHttpClient(host, undefined, undefined, factory).send(
+      target, 'DELETE', {}, undefined, 'json', [marker], 1,
+    );
+
+    expect(result.status).toBe(status);
+    expect(result.body).toBe('');
   });
 
   it('fails closed on a nested URL-escaped credential in buffered JSON', async() => {
@@ -441,7 +479,7 @@ describe('vault call observability', () => {
     expect(result.upstreamRequestHeaders?.['accept-encoding']).toBe('identity');
     expect(result.responseHeaders).toBeUndefined();
     expect(result.output).toHaveLength(0);
-    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
+    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502, reason: 'upstream_compressed' });
   });
 
   it('scrubs decoded JSON frames in credential-bearing event streams', async() => {
@@ -488,17 +526,86 @@ describe('vault call observability', () => {
     expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
   });
 
-  it('fails closed before output for credential-bearing binary or unknown stream representations', async() => {
-    // risk: credential custody — unsupported response encodings cannot bypass body inspection.
-    const marker = 'SYNTHETIC_UNSUPPORTED_CREDENTIAL_82e1';
-    const binary = await new SyntheticStreamHarness(200, { 'content-type': 'application/octet-stream' }, [Buffer.from(marker)]).send([marker]);
-    const opaque = await new SyntheticStreamHarness(200, { 'content-type': 'application/octet-stream' }, [Buffer.from(marker)]).send([marker], 'binary-stream');
+  it('streams an untyped credential-bearing reply intact instead of rejecting its missing content-type', async() => {
+    // risk: availability of credential-bearing providers — chatgpt.com answers without a content-type.
+    const marker = 'SYNTHETIC_UNTYPED_CREDENTIAL_82e1';
+    const body = 'upstream reply without a media type, nothing secret here';
+    const result = await new SyntheticStreamHarness(200, {}, [Buffer.from(body.slice(0, 20)), Buffer.from(body.slice(20))]).send([marker]);
 
-    for (const result of [binary, opaque]) {
-      expect(result.output).toHaveLength(0);
-      expect(result.responseHeaders).toBeUndefined();
-      expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
-    }
+    expect(result.destroyError).toBeUndefined();
+    expect(result.status).toBe(200);
+    expect(result.output.toString('utf8')).toBe(body);
+  });
+
+  it('frames an untyped Codex /responses stream as SSE so escaped JSON deltas survive', async() => {
+    // risk: availability — raw-text inspection would reject every JSON \\u escape in a model delta.
+    const marker = 'SYNTHETIC_CODEX_CREDENTIAL_82e1';
+    const frames = Buffer.from('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"\\u003cb\\u003e"}\n\n');
+    const result = await new SyntheticStreamHarness(200, {}, [frames.subarray(0, 40), frames.subarray(40)])
+      .send([marker], 'stream', { path: '/backend-api/codex/responses', accept: 'text/event-stream' });
+
+    expect(result.destroyError).toBeUndefined();
+    const data = /data: (.*)/.exec(result.output.toString('utf8'))?.[1];
+    expect(JSON.parse(data ?? 'null')).toEqual({ type: 'response.output_text.delta', delta: '<b>' });
+  });
+
+  it('passes a clean credential-bearing text/event-stream with a utf-8 charset', async() => {
+    // risk: availability — the declared SSE representation must keep streaming.
+    const marker = 'SYNTHETIC_SSE_CREDENTIAL_82e1';
+    const body = 'event: message\ndata: {"ok":true}\n\n';
+    const result = await new SyntheticStreamHarness(200, { 'content-type': 'text/event-stream; charset=utf-8' }, [Buffer.from(body)]).send([marker]);
+
+    expect(result.destroyError).toBeUndefined();
+    expect(result.output.toString('utf8')).toBe(body);
+  });
+
+  it('rejects a credential-bearing binary media type before output and names only the media type', async() => {
+    // risk: credential custody — opaque representations on a textual adapter cannot be inspected.
+    const marker = 'SYNTHETIC_UNSUPPORTED_CREDENTIAL_82e1';
+    const result = await new SyntheticStreamHarness(200, { 'content-type': 'application/octet-stream; name=leak' }, [Buffer.from(marker)]).send([marker]);
+
+    expect(result.output).toHaveLength(0);
+    expect(result.responseHeaders).toBeUndefined();
+    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', status: 502, reason: 'upstream_media_type_unsupported' });
+    expect(result.destroyError?.message).toContain('media type: application/octet-stream)');
+    expect(result.destroyError?.message).not.toContain('leak');
+  });
+
+  it('still blocks a credential echoed in an untyped reply, even split across chunks', async() => {
+    // risk: credential custody — accepting untyped bodies must not let a reflected token through.
+    const marker = 'SYNTHETIC_UNTYPED_ECHO_CREDENTIAL_82e1';
+    const reflected = `error: bad header Bearer ${ marker } rejected`;
+    const split = reflected.indexOf(marker) + 10;
+    const result = await new SyntheticStreamHarness(200, {}, [Buffer.from(reflected.slice(0, split)), Buffer.from(reflected.slice(split))]).send([marker]);
+
+    expect(result.output.toString('utf8')).not.toContain(marker.slice(0, 10));
+    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', message: 'Upstream response echoed a credential', reason: 'upstream_echoed_credential' });
+  });
+
+  it('streams a clean credential-bearing git pack byte-for-byte', async() => {
+    // risk: availability of brokered git fetch/push — binary packs are not UTF-8 and must pass unchanged.
+    const marker = 'SYNTHETIC_GIT_CREDENTIAL_82e1';
+    const pack = Buffer.concat([Buffer.from('0008NAK\nPACK'), Buffer.from([0xff, 0xfe, 0x00, 0x80, 0xc3]), Buffer.alloc(4096, 0x5a)]);
+    const result = await new SyntheticStreamHarness(200, { 'content-type': 'application/x-git-upload-pack-result' }, [
+      pack.subarray(0, 7), pack.subarray(7, 2000), pack.subarray(2000),
+    ]).send([marker], 'binary-stream', { operation: 'github.git', path: '/owner/repo.git/git-upload-pack' });
+
+    expect(result.destroyError).toBeUndefined();
+    expect(result.status).toBe(200);
+    expect(result.output.equals(pack)).toBe(true);
+  });
+
+  it('blocks a git pack that echoes the credential split across chunks', async() => {
+    // risk: credential custody — a reflected token in an opaque stream is caught across chunk boundaries.
+    const marker = 'SYNTHETIC_GIT_ECHO_CREDENTIAL_82e1';
+    const pack = Buffer.concat([Buffer.alloc(300, 0x41), Buffer.from(marker), Buffer.from([0xff, 0x00])]);
+    const split = 300 + 12;
+    const result = await new SyntheticStreamHarness(200, { 'content-type': 'application/x-git-receive-pack-result' }, [
+      pack.subarray(0, split), pack.subarray(split),
+    ]).send([marker], 'binary-stream', { operation: 'github.git', path: '/owner/repo.git/git-receive-pack' });
+
+    expect(result.output.includes(Buffer.from(marker.slice(0, 12)))).toBe(false);
+    expect(result.destroyError).toMatchObject({ code: 'invalid_upstream_response', message: 'Upstream response echoed a credential', reason: 'upstream_echoed_credential' });
   });
 
   it('measures connection-pool wait separately from the query while saturated', async() => {
