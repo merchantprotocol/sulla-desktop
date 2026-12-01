@@ -27,4 +27,4 @@ scope: [tool-github]
 - Don't claim a failure is fixed from a code diff alone. Reproduce it or use the matching CI check as evidence.
 - Don't commit secrets, `.env` files, dependency folders, generated bundles, or unrelated edits.
 - Don't remove a worktree until its status is clean and its exact HEAD is on the remote.
-- Don't delete a remote ref or publish a release without the human's explicit go-ahead. A requested merge is reversible through Git and does not need an invented approval gate; still verify the exact head first.
+- Verify the exact remote ref or release target, task scope, and restore path before deleting or publishing; follow required tool parameters such as `confirm:true`. Never delete a ref that is the head or base of an open PR.

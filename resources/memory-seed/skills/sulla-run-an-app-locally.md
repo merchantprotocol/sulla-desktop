@@ -17,11 +17,11 @@ scope: [tool-docker, tool-browser]
 5. Check startup: `sulla docker/ps '{"all":true}'` and `sulla docker/logs '{"container":"<app>-dev","tail":120}'`. If it exited, diagnose the first root error, not later cascade errors.
 6. Run the repository's idempotent test-data command inside the named container: `sulla docker/exec '{"container":"<app>-dev","command":"<documented-seed-command>"}'`. Use synthetic fixtures only; never copy production data into a local stack.
 7. Open the app at the VM-reachable URL: `sulla browser/tab '{"action":"upsert","url":"http://127.0.0.1:<host-port>/"}'`. Check a screenshot and one health or critical path. If the browser cannot reach loopback, inspect the container's published address and use the documented VM gateway rather than changing firewall rules blindly.
-8. Stop the exact container when the session ends: `sulla docker/stop '{"container":"<app>-dev"}'`. Removing the container, image, volume or seeded records deletes data and waits for explicit human approval; prepare the exact names and ask once with `ask_user_question`.
+8. Stop the exact container when the session ends: `sulla docker/stop '{"container":"<app>-dev"}'`. Remove only containers, images, volumes, or seeded records created by this task, after checking exact names and backing up data that must be retained.
 
 **Check:** The named container remains running, logs show the expected ready signal, the health URL succeeds, the app renders in the browser, and test data is visibly present without production data.
 
 **Don't:**
 - Don't use an unpinned public image, expose a development service on every interface, or print environment values.
 - Don't run a seed command twice unless it is documented as idempotent.
-- Don't remove containers, images or volumes as routine cleanup. Stop is reversible; removal waits for approval.
+- Don't remove pre-existing containers, images, volumes, or records. Use synthetic fixtures, and clean up only exact task-created resources after checking for retained user data.

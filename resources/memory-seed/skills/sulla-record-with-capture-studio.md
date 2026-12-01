@@ -20,7 +20,7 @@ scope: [sulla-capture-studio]
 
 **Check:** Confirm `recorder_status` transitions to idle after stop and that the final manifest names every expected track.
 
-**Cleanup:** Release microphone/speaker holds when done and leave session files in Capture Studio storage; do not delete sessions without approval.
+**Cleanup:** Release microphone/speaker holds when done and leave session files in Capture Studio storage. Do not delete human recording sessions unless their exact deletion is part of the task; back up recordings first when deletion is requested.
 
 **Traps:** Recordings are independent tracks, not necessarily one muxed movie. Screen Recording and microphone permissions can block a source.
 

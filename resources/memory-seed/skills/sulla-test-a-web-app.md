@@ -19,7 +19,7 @@ scope: [tool-browser, tool-vault, sulla-agents]
 7. Test success, validation failure, keyboard use, back/retry, loading, empty and error states that the story requires. Use `sulla browser/press_key '{"key":"Tab","assetId":"<asset-id>"}'` for a basic keyboard pass.
 8. Reproduce every issue once from a known start state. Report: title, severity, environment, precondition, numbered steps, expected, actual, network evidence, screenshot path, and whether it reproduces.
 9. Fix code through `sulla-ship-a-code-change`, deploy the fix to the same test environment, then rerun the exact failed journey plus a nearby regression journey.
-10. Close tabs you opened with `sulla browser/tab '{"action":"remove","assetId":"<asset-id>"}'`. Remove synthetic records only if the test environment has an approved cleanup path; deleting data requires the human's explicit go-ahead.
+10. Close tabs you opened with `sulla browser/tab '{"action":"remove","assetId":"<asset-id>"}'`. Remove only synthetic records created by this test through the environment's documented cleanup path; preserve pre-existing and user data.
 
 **Check:** Every requested story has a pass, fail or blocked result; visual claims have screenshots; request failures have network evidence; and fixed issues were retested in the deployed environment.
 
@@ -27,4 +27,4 @@ scope: [tool-browser, tool-vault, sulla-agents]
 - Don't claim you looked at the app from HTML, logs, snapshots or unit tests alone. Use a screenshot for visual claims.
 - Don't use coordinates until handles fail; if needed, screenshot first and use `click_at` only on the known asset.
 - Don't expose passwords, session cookies, tokens, customer data or private response bodies.
-- Don't submit a real order, payment, email, post or destructive action without explicit human approval.
+- Use sandbox accounts and synthetic data for tests; never execute live orders, payments, emails, posts, or destructive operations as routine test coverage.

@@ -19,6 +19,6 @@ scope: [tool-applescript, sulla-vm]
 
 **Check:** Read the created item or audit log after a write. Never claim success from a command that returned an error.
 
-**Cleanup:** Do not delete app data or close apps unless explicitly approved. AppleScript runs in the background by default; set `foreground:true` only when a UI interaction truly requires it and the human is idle.
+**Cleanup:** Delete app data only when the task names that data and a backup/restore path is in place. Close only apps opened by the task or when closing is part of the requested change; check for active work before quitting. AppleScript runs in the background by default; set `foreground:true` only when a UI interaction truly requires it and the human is idle.
 
 **Traps:** AppleScript cannot control the human's Chrome tabs through Sulla's built-in browser. Do not open Terminal via AppleScript.

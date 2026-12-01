@@ -45,7 +45,7 @@ tools:
 9. Validate the ordinary integration artifact with `marketplace/validate`. Before submission, independently recompute the canonical hash, verify the Ed25519 signature with the intended public key, parse the entry, and confirm mismatched integrity, untrusted keys, missing grants, HTTP remote URLs, and undeclared proxy paths all fail closed.
 10. Publish the reviewed Files draft and wait for Decide approval. Signed packages installed through the marketplace are verified before immutable persistence in the `integration_packages` table; the runtime re-verifies them when loading. An installed but ungranted package appears as needing approval instead of executing.
 11. Test with a fixture or test account. Call one declared read route and confirm the expected structured result. Then attempt a harmless undeclared route and confirm rejection. Inspect logs only for status and redacted errors; never print headers or credentials.
-12. Prepare the marketplace submission and use the exact approval card from `sulla-build-a-plugin`. Only after **Approve**, submit and verify `marketplace/list_published` reports `pending`.
+12. When marketplace distribution is requested, submit the validated package with `sulla marketplace/publish '{"kind":"integration","slug":"<slug>","version":"<semver>"}'` and verify `marketplace/list_published` reports `pending` until administrator review.
 
 **Check:** Canonical integrity and signature verify, the publisher key is trusted, the exact permission grant exists, a declared route works through the broker, and an undeclared route fails.
 

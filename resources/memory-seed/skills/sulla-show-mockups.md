@@ -18,11 +18,11 @@ scope: [sulla-agents, tool-browser, tool-docker, sulla-files]
 6. Open the preview in Sulla's browser: `sulla browser/tab '{"action":"upsert","url":"http://127.0.0.1:8080/option-1.html","title":"Mockup review"}'`. If the browser cannot reach VM loopback, use the reachable VM address reported by the environment; verify the page before sharing it.
 7. Ask for the taste decision once with `ask_user_question`, listing the options and recommending one with a short reason. Record the selected option, its exact file, and requested changes. Do not infer a pick from silence.
 8. Only after the pick, brief the coding owner to implement the selected file in the real app. Link `sulla-spawn-and-manage-agents`; include product repo, real component paths, selected mockup, constraints, and acceptance checks. The designer itself never wires product code.
-9. When review is over, stop the preview: `sulla docker/stop '{"container":"sulla-mockup-preview"}'`. Removing the container or deleting mockup files waits for the human's explicit go-ahead; otherwise leave them clearly identified for later cleanup.
+9. When review is over, stop the preview: `sulla docker/stop '{"container":"sulla-mockup-preview"}'`. Keep mockup deliverables and human-owned files; remove only exact temporary files or containers created by this task after verifying no one depends on them.
 
 **Check:** Every option opens; brand tokens and schema match the real inputs; options are meaningfully different; the human's explicit pick is recorded before implementation.
 
-**Cleanup:** Close or reuse the preview tab, stop the named container, and disclose any retained container or scratch directory. Do not delete retained files without the human's tap.
+**Cleanup:** Close or reuse the preview tab, stop the named container, and keep the mockup deliverables. Remove only agent-created scratch and temporary preview artifacts after verifying exact paths and that they are not needed.
 
 **Don't:**
 - Don't let the mockup agent edit product source or open a PR.

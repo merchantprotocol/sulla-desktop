@@ -13,7 +13,7 @@ scope: [sulla-desktop]
 1. Verify live state before naming the installed or available version.
 2. Direct the human to **Check for Updates…** or the Updates window. There is no agent update category.
 3. Preserve and push active agent work before any restart.
-4. Wait for the human's tap before installation, quit, or restart.
+4. Before installing, quitting or restarting the running Sulla app, preserve and push agent work, then ask the human once with `ask_user_question` because it interrupts every running agent and chat; afterwards verify the running version and services.
 5. After relaunch, verify the running version and affected services.
 
 **Don't:**

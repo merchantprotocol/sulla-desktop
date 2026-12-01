@@ -16,11 +16,11 @@ scope: [tool-browser, tool-calendar, tool-notify, sulla-workflows]
 4. For ongoing recurrence, follow `sulla-build-workflow` and `sulla-schedule-or-trigger-workflow`. Give the workflow a schedule trigger with an IANA timezone and a finite, idempotent action. Validate and dry-run it, import it as a draft, request publication, enable it only after publication, then run `sulla workflow/refresh_schedules '{}'` and verify the returned next fire.
 5. For meeting prep, list the bounded week: `sulla calendar/list '{"startAfter":"<week-start-ISO>","endBefore":"<week-end-ISO>"}'`. For each real meeting, summarize purpose, attendees named in the event, location/link, known context, decisions needed, and preparation tasks. Do not invent attendee roles or agenda.
 6. For a weekly plan, preserve fixed events first. Add realistic focus blocks, travel or transition time, preparation, breaks, and a small buffer. Show conflicts and unscheduled work before changing the calendar.
-7. For personal calendar events the human asked for, show the exact titles and times, create or update them, and verify them, with no second approval. If the change will invite or notify another person, ask once with `ask_user_question` before that outward step.
-8. After an approved notification is due, send only useful, non-sensitive text with `sulla notify/user '{"title":"Reminder","message":"<message>","targets":["desktop"]}'`. Verify failures with `sulla notify/history '{"only_failures":true}'`.
+7. For personal calendar events the human asked for, show the exact titles and times, create or update them, and verify them. Include only attendees the human specified; for events that invite or notify others, verify exact recipients, title, time, and timezone before creation.
+8. When a scheduled notification is due, send only useful, non-sensitive text with `sulla notify/user '{"title":"Reminder","message":"<message>","targets":["desktop"]}'`. Verify failures with `sulla notify/history '{"only_failures":true}'`.
 
 **Check:** Read the alarm, calendar event ids, or workflow next-fire time back from the tool. Report the timezone and whether the reminder survives a restart.
 
-**Cleanup:** Clear an obsolete alarm with `sulla browser/schedule_alarm '{"action":"clear","name":"<unique-name>"}'`. Cancel rather than delete a calendar event when history matters. Deleting any event waits for the human's tap.
+**Cleanup:** Clear an obsolete alarm with `sulla browser/schedule_alarm '{"action":"clear","name":"<unique-name>"}'`. Cancel rather than delete a calendar event when history matters; delete only an exact event included in the task and verify the result.
 
 **Traps:** Do not use cron. Do not claim an in-process alarm is durable. Do not silently create an endless series. Do not expose private calendar details in notifications.

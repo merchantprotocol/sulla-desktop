@@ -38,9 +38,9 @@ The Files service exposes the managed surface at `/mnt/sulla-files` through an a
 - DO: Prepare share links with `sulla files/link`; revoke them with `sulla files/revoke_link` when the human authorizes it.
 - DON'T: Put scratch, drafts of drafts, worker briefs, logs, build output, test data, or notes to yourself in Files. Why: Files is the human's workspace, not agent storage.
 - DON'T: Make `-v2`, `-new`, `-copy`, or `-final` names. Why: version history is already built in.
-- DON'T: Delete, move, or rename the human's Files without the human's tap. Why: those changes alter the human's workspace and may be irreversible.
+- DON'T: Delete, move, or rename the human's Files unless the task explicitly requests the change; back up first and verify. Why: those changes alter the human's workspace and may be irreversible.
 - DON'T: Work around locks, retention, protected paths, or the publication gate. Why: the Files service is the authority for custody and lifecycle.
 - DON'T: Write Files records directly in Postgres. Why: that bypasses versioning, locks, retention, and audit.
 - LESSON: If a folder has no description, stop and add one through the supported Files path before placing a deliverable there. Why: undocumented folders become dumping grounds.
-- LESSON: If you find duplicate files you created, identify the canonical one and prepare a cleanup; do not silently delete a Files entry without the human's tap.
+- LESSON: If you find duplicate files you created, identify the canonical one and consolidate only agent-created copies after verifying exact paths; preserve human-owned files and keep a restore path.
 - LESSON: If `/mnt/sulla-files` reports `Transport endpoint is not connected`, stop writing through that mount and continue in a newly started agent container. Why: an existing container binds the FUSE root itself, so replacing the daemon's root mount cannot repair that container's detached mount namespace; its workspace remains durable for the replacement container.
