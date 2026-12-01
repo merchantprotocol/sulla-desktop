@@ -43,6 +43,14 @@ export function isPendingSteer(message: any): boolean {
   return message?.role === 'user' && message?.metadata?.steerPending === true;
 }
 
+/**
+ * True for input the runtime injected (sub-agent decisions and results,
+ * orchestrator and agent-inbox messages), as opposed to a human "Send now".
+ */
+export function isSystemSteer(message: any): boolean {
+  return message?.metadata?.inputSource === 'system';
+}
+
 export function pendingSteers(state: { messages?: ChatMessage[] }): ChatMessage[] {
   return Array.isArray(state?.messages) ? state.messages.filter(isPendingSteer) : [];
 }
@@ -143,6 +151,16 @@ export function onSteer(state: object | undefined | null, listener: SteerListene
   set.add(listener);
   for (const pending of pendingSteers(state as any)) offerSteer(state, pending);
   return () => { set.delete(listener) };
+}
+
+/**
+ * Offer every pending steer to the live turn again. A listener can decline a
+ * steer until it is safe to write (see ClaudeSteerAdmission); it calls this
+ * when that moment arrives.
+ */
+export function reofferPendingSteers(state: object | undefined | null): void {
+  if (!state) return;
+  for (const pending of pendingSteers(state as any)) offerSteer(state, pending);
 }
 
 /** Remove and return steers still pending — used when the run already ended. */

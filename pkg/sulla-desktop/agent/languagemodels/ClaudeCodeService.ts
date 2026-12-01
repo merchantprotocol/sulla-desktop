@@ -52,7 +52,8 @@ import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeClaudeLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
-import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
+import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
+import { ClaudeSteerAdmission } from './ClaudeSteerAdmission';
 import { UsageRecorder } from './UsageRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -1269,6 +1270,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           onToolStarted: (event) => {
             liveness.toolStarted(event.toolUseId, event.toolName);
             callbacks.onToolStarted?.(event);
+            // A tool is now running: a system input held back while Claude
+            // was writing can be folded in at this tool's boundary.
+            reofferPendingSteers(options.state);
           },
           onToolEvent: (event) => {
             liveness.toolFinished(event.toolUseId);
@@ -1498,11 +1502,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // while the final answer is being written — runs it as a follow-up turn
         // right after. The replay echo marks the moment Claude consumed it; a
         // `result` doesn't end this turn while any steer is still unconsumed.
+        // System inputs are only written while a tool runs (ClaudeSteerAdmission),
+        // so they never become a follow-up turn after the final answer.
         const steersInFlight: { content: string; message: ChatMessage }[] = [];
         let steeringOpen = true;
         let steerGraceTimer: NodeJS.Timeout | null = null;
+        const steerAdmission = new ClaudeSteerAdmission(() => toolEvents.pendingCount);
         const unsubscribeSteer = onSteer(options.state, (message) => {
           if (!steeringOpen || settled || proc.stdin.writableEnded || proc.stdin.destroyed) return false;
+          if (!steerAdmission.admits(message)) return false;
           const content = this.extractLatestUserMessage([message]);
           if (!content.trim()) return false;
           try {
@@ -1510,6 +1518,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           } catch {
             return false;
           }
+          steerAdmission.recordWritten(message);
           steersInFlight.push({ content, message });
           liveness.touch();
           emitActivity('Steering Claude with your message…', 'status');
