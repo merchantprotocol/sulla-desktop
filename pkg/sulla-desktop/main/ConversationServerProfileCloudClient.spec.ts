@@ -51,11 +51,29 @@ describe('ConversationServerProfileCloudClient.create', () => {
     expect(result).toEqual({ server: expect.objectContaining({ id: 'srv-old' }), profile: 'not_supported' });
   });
 
-  it('treats an unreachable capability check as unsupported rather than guessing', async() => {
-    // risk: honest degradation; a failed probe must not send fields an unknown Cloud may reject or silently drop
-    const cloud = new FakeCloud({ 'GET /conversation-servers': () => json({}, 503), 'POST /conversation-servers': echo });
-    expect((await client(cloud).create(publicInput)).profile).toBe('not_supported');
-    expect(cloud.writes()[0].body).toEqual({ name: 'Recipes', visibility: 'public' });
+  it('aborts the create and POSTs nothing when the capability probe answers 503 or 401', async() => {
+    // risk: data accuracy; a failed probe is not "Cloud has no profiles", so no server may be made with dropped settings
+    for (const status of [503, 401, 500]) {
+      const cloud = new FakeCloud({ 'GET /conversation-servers': () => json({ error: 'x' }, status), 'POST /conversation-servers': echo });
+      await expect(client(cloud).create(publicInput)).rejects.toThrow('Sulla Cloud is unreachable. Nothing was created.');
+      expect(cloud.writes()).toEqual([]);
+    }
+  });
+
+  it('aborts the create and POSTs nothing when the capability probe hits a network error or timeout', async() => {
+    // risk: irreversible side effect; an offline probe must not fall through to a stripped-down create
+    const cloud = new FakeCloud({
+      'GET /conversation-servers':  () => { throw new Error('The operation was aborted due to timeout'); },
+      'POST /conversation-servers': echo,
+    });
+    await expect(client(cloud).create(publicInput)).rejects.toThrow('Nothing was created');
+    expect(cloud.writes()).toEqual([]);
+  });
+
+  it('shows an honest owner-only message when Cloud refuses an organization create with organization_owner_required', async() => {
+    // risk: permissions; a non-owner must learn why, not see a generic outage
+    const cloud = new FakeCloud({ 'POST /conversation-servers': () => json({ error: 'organization_owner_required' }, 409) });
+    await expect(client(cloud).create({ name: 'Ops', visibility: 'organization', orgId: 'org-1' })).rejects.toThrow('only an organization owner can create it');
   });
 
   it('reports unconfirmed when Cloud accepts the create but does not echo a requested value', async() => {
@@ -102,6 +120,28 @@ describe('ConversationServerProfileCloudClient.update', () => {
       const cloud = new FakeCloud({ 'GET /conversation-servers': listing(true), 'PATCH /conversation-servers/srv-1': () => json({ error: 'x' }, status) });
       expect(await client(cloud).update({ serverId: 'srv-1', changes: { agentPolicy: 'free' } })).toEqual({ ok: false, code });
     }
+  });
+
+  it('maps Cloud\'s profile error codes: conflict, listing rule, invite-only transition and owner-only discovery', async() => {
+    // risk: permissions/data accuracy; each refusal must reach the UI as the specific reason, never as success
+    const cases = [
+      [409, 'server_profile_conflict', { name: 'X' }, 'conflict'],
+      [400, 'listing_profile_required', { description: '' }, 'listing_required'],
+      [400, 'invalid_discovery_transition', { discovery: 'listed' }, 'invalid_transition'],
+      [403, 'forbidden', { discovery: 'listed' }, 'discovery_owner_only'],
+      [403, 'forbidden', { agentPolicy: 'free' }, 'forbidden'],
+    ] as const;
+    for (const [status, error, changes, code] of cases) {
+      const cloud = new FakeCloud({ 'GET /conversation-servers': listing(true), 'PATCH /conversation-servers/srv-1': () => json({ error }, status) });
+      expect(await client(cloud).update({ serverId: 'srv-1', changes })).toEqual({ ok: false, code });
+    }
+  });
+
+  it('does not PATCH, and reports unavailable rather than unsupported, when the capability probe fails', async() => {
+    // risk: honest degradation; an outage must not be described as "this Cloud does not store profiles"
+    const cloud = new FakeCloud({ 'GET /conversation-servers': () => json({}, 503) });
+    expect(await client(cloud).update({ serverId: 'srv-1', changes: { agentPolicy: 'free' } })).toEqual({ ok: false, code: 'unavailable' });
+    expect(cloud.writes()).toEqual([]);
   });
 
   it('does not PATCH a Cloud without profiles, and refuses an unconfirmed or malformed update', async() => {
