@@ -8,6 +8,7 @@ import '../../Support/TestHomeEnv';
 import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore';
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 import type { BaseThreadState } from '../../../nodes/Graph';
+import type { ParkedAgentIdentity } from '../../../services/ParkedAgentRehydrator';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
@@ -132,7 +133,7 @@ describe('backend chat-heartbeat dispatch', () => {
     if (first === 'human') await f.sendHuman();
     await vi.advanceTimersByTimeAsync(first === 'heartbeat' ? minute : 0);
     expect(f.execute).toHaveBeenCalledTimes(1);
-    const state = f.execute.mock.calls[0][0];
+    const state = f.execute.mock.calls[0][0] as BaseThreadState;
     const owner = first === 'heartbeat' ? channel : humanChannel;
     const abort = state.metadata.options.abort;
     expect(state.metadata.wsChannel).toBe(owner);
@@ -262,7 +263,7 @@ describe('backend chat-heartbeat dispatch', () => {
       agentId: 'sulla-desktop',
       job: { jobId: 'parked-job', tasks: [task] },
       task, taskIndex: 0, modelPrecedence: resolveLaunchModelPrecedence({}),
-    } as NonNullable<Awaited<ReturnType<typeof f.parked>>>);
+    } as ParkedAgentIdentity);
     vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
     const settlement = vi.spyOn(agentJobLifecycle, 'endDormantWakeTurn').mockRejectedValueOnce(new Error('Job store unavailable'));
     // Attach the rejection handler before advancing the clock or awaiting any work.
