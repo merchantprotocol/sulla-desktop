@@ -17,6 +17,7 @@ import type {
 import type {
   RemoteA2aStopEnvelope,
 } from '../../agent/services/AgentInbox';
+import { SilentConversationServersA2aDeliveryObserver, type ConversationServersA2aDeliveryObserver } from './ConversationServersA2aDeliveryObserver';
 import { ConversationServersA2aEchoOnlyPolicy, ConversationServersA2aRegistrarNotReadyError, type ConversationServersA2aOwnDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 
 /** Cloud ChannelMessageDto shape, including fields returned as null on system rows. */
@@ -135,6 +136,8 @@ export interface ConversationServersA2aListenerDependencies {
   /** Defaults to the v1 self-echo rule; the agent-DM listener injects the same-device-recipient rule. */
   ownDevicePolicy?: ConversationServersA2aOwnDevicePolicy;
   scheduler?: ConversationServersA2aScheduler;
+  /** Reports every dispatched or skipped row; the agent-DM listener logs them, channels stay silent. */
+  deliveryObserver?: ConversationServersA2aDeliveryObserver;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
 }
@@ -165,6 +168,7 @@ export class ConversationServersA2aListener {
   private readonly retryScheduler: ConversationServersA2aScheduler;
   private readonly bodyPolicy: A2aBodyPolicy;
   private readonly ownDevicePolicy: ConversationServersA2aOwnDevicePolicy;
+  private readonly delivery: ConversationServersA2aDeliveryObserver;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private watchedChannelsCache?: Map<string, WatchedChannel>;
@@ -177,6 +181,7 @@ export class ConversationServersA2aListener {
     this.retryScheduler = dependencies.scheduler ?? new TimeoutConversationServersA2aScheduler();
     this.bodyPolicy = dependencies.bodyPolicy ?? new DefaultA2aBodyPolicy();
     this.ownDevicePolicy = dependencies.ownDevicePolicy ?? new ConversationServersA2aEchoOnlyPolicy();
+    this.delivery = dependencies.deliveryObserver ?? new SilentConversationServersA2aDeliveryObserver();
     this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
   }
@@ -298,6 +303,7 @@ export class ConversationServersA2aListener {
       const latest = await this.dependencies.messageSource.listAfter(serverId, channelId, 0, { includeReplies: true, limit: 100 });
       this.assertLatestSeq(latest.latestSeq);
       await this.dependencies.cursors.initialize(serverId, channelId, latest.latestSeq);
+      if (latest.latestSeq > 0) this.delivery.skipped({ serverId, channelId, messageId: null, seq: latest.latestSeq, reason: 'history before this device first listed it (cursor started at the latest sequence)' });
       return;
     }
 
@@ -322,15 +328,18 @@ export class ConversationServersA2aListener {
         if (message.seq <= cursor) continue;
         const cloudMessageId = this.validCloudMessageId(message.id);
         if (cloudMessageId && await this.dependencies.dedupe.has(serverId, channelId, cloudMessageId)) {
+          this.delivery.skipped({ serverId, channelId, messageId: cloudMessageId, seq: message.seq, reason: 'already handled on this device (dedupe ledger)' });
           cursor = await this.dependencies.cursors.advance(serverId, channelId, message.seq);
           continue;
         }
 
         try {
           if (!cloudMessageId) throw new PermanentConversationServersA2aMessageError('Cloud message id was missing or oversized.');
-          await this.processMessage(serverId, channelId, message, cloudMessageId);
+          const skipReason = await this.processMessage(serverId, channelId, message, cloudMessageId);
+          if (skipReason) this.delivery.skipped({ serverId, channelId, messageId: cloudMessageId, seq: message.seq, reason: skipReason });
         } catch (error) {
           if (!this.isPermanentMessageError(error)) throw error;
+          this.delivery.skipped({ serverId, channelId, messageId: cloudMessageId ?? null, seq: message.seq, reason: error instanceof Error ? error.message : 'permanent message error' });
           await this.recordPermanentSkip(serverId, channelId, message, cloudMessageId, error);
         }
 
@@ -343,23 +352,25 @@ export class ConversationServersA2aListener {
     }
   }
 
+  /** Returns why the row was not dispatched, or null when it was handed to the inbox. */
   private async processMessage(
     serverId: string,
     channelId: string,
     message: ConversationServersA2aMessage,
     cloudMessageId: string,
-  ): Promise<void> {
-    if (message.kind !== 'a2a' && message.kind !== 'system') return;
+  ): Promise<string | null> {
+    if (message.kind !== 'a2a' && message.kind !== 'system') return `not an agent message (kind ${ String(message.kind).slice(0, 32) })`;
     const threadRootId = this.threadRootId(message, cloudMessageId);
     if (message.kind === 'a2a') {
       // The sender's echo is only bookkeeping; a local recipient executes it once when the policy allows.
       const ownDevice = message.originDeviceId === this.dependencies.deviceId;
       if (ownDevice) await this.rememberOwnEcho(serverId, channelId, threadRootId, message);
-      if (ownDevice && !await this.ownDevicePolicy.deliversOwnDeviceMessage(message)) return;
-      await this.processAddressedMessage(serverId, channelId, threadRootId, cloudMessageId, message);
-      return;
+      if (ownDevice && !await this.ownDevicePolicy.deliversOwnDeviceMessage(message)) return 'sent from this device to a registration that is not a local recipient (own echo)';
+      return this.processAddressedMessage(serverId, channelId, threadRootId, cloudMessageId, message);
     }
-    if (this.isHopLimitStop(message)) await this.processStopNotice(serverId, channelId, threadRootId, cloudMessageId, message);
+    if (!this.isHopLimitStop(message)) return 'system row with no local action';
+    await this.processStopNotice(serverId, channelId, threadRootId, cloudMessageId, message);
+    return null;
   }
 
   private async rememberOwnEcho(
@@ -393,10 +404,10 @@ export class ConversationServersA2aListener {
     threadRootId: string,
     cloudMessageId: string,
     message: ConversationServersA2aMessage,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const recipientRegistrationId = this.requiredCloudText(message.recipientAgentId, 'recipient registration id');
     const lookup = await this.lookupRegistration(recipientRegistrationId);
-    if (lookup.status === 'not_mine') return;
+    if (lookup.status === 'not_mine') return `recipient registration ${ recipientRegistrationId } is not on this device`;
     if (!lookup.localAgentId) {
       throw new PermanentConversationServersA2aMessageError('The local recipient registration has no agent mapping.', 'sulla-desktop', undefined, threadRootId);
     }
@@ -438,6 +449,8 @@ export class ConversationServersA2aListener {
     try {
       const result = await this.dependencies.inboundSink.receiveRemoteA2a(envelope);
       this.assertEnqueued(result);
+      this.delivery.dispatched({ serverId, channelId, messageId: cloudMessageId, seq: message.seq, recipientRegistrationId, localAgentId, result: String(result) });
+      return null;
     } catch (error) {
       if (error instanceof Error && ['AmbiguousAgentInboxTargetError', 'NoAgentInboxTargetError'].includes(error.name)) {
         throw new PermanentConversationServersA2aMessageError('The local agent inbox target could not be resolved.', localAgentId, localThreadId, threadRootId);
