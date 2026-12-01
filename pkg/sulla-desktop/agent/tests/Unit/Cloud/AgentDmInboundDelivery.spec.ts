@@ -110,7 +110,7 @@ class LogCapture {
   warn = (line: string) => { this.warnings.push(line) };
 }
 
-function build(cloud = new FakeDmCloud(), settings = new MemorySettings()) {
+function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), now: () => number = Date.now) {
   const inbox = new RecordingInbox();
   const logs = new LogCapture();
   const cursors = new ConversationAgentDmCursorRepository(settings);
@@ -129,6 +129,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings()) {
     skipNoticeSink: inbox,
     scheduler: new ManualScheduler(),
     deliveryObserver: new ConversationAgentDmDeliveryLog(logs),
+    now,
   });
   const scheduler = new ManualScheduler();
   let live = false;
@@ -269,7 +270,7 @@ class FlakyDmCloud extends FakeDmCloud {
 /** Fires poll ticks on a fake clock: each tick advances `now` by the scheduled delay. */
 class ClockedPoll {
   now = 0;
-  constructor(private readonly scheduler: ManualScheduler) {}
+  scheduler!: ManualScheduler;
   async tick(): Promise<void> {
     const next = this.scheduler.pending().at(-1);
     if (!next) throw new Error('no scheduled poll');
@@ -279,8 +280,9 @@ class ClockedPoll {
 }
 
 function buildClocked(cloud: FlakyDmCloud) {
-  const parts = build(cloud);
-  const clock = new ClockedPoll(parts.scheduler);
+  const clock = new ClockedPoll();
+  const parts = build(cloud, new MemorySettings(), () => clock.now);
+  clock.scheduler = parts.scheduler;
   const poller = new ConversationAgentDmCatchUpPoller({
     reader: cloud, cursors: new ConversationAgentDmCursorRepository(parts.settings), catchUp: dmId => parts.listener.onChannelChanged(dmId),
     scheduler: parts.scheduler, liveConnected: () => false, logger: parts.logs, now: () => clock.now,
@@ -354,19 +356,47 @@ describe('Inbound agent DM catch-up poll under a stuck or flaky Cloud', () => {
     poller.stop();
   });
 
-  it('skips past a Cloud sequence with no readable row, stops re-reading it, and still delivers the next real row', async() => { // risk: data accuracy; never drop a real row, never spin on a phantom one
+  it('delivers a row that becomes readable after Cloud bumped its sequence, instead of skipping it', async() => { // risk: lost DMs; Cloud can bump latestSeq before the row is readable (commit/replication lag)
+    const cloud = new FlakyDmCloud();
+    const { listener, poller, inbox, logs, clock } = buildClocked(cloud);
+    await listener.onConnected();
+    cloud.post('dm-lag', 'real-1');
+    poller.start();
+    await clock.tick();
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['real-1']);
+
+    cloud.hiddenTail.set('dm-lag', 1); // Cloud says seq 2 exists, but the row is not readable yet
+    for (let i = 0; i < 4; i++) await clock.tick(); // ~20 s of empty pages with the sequence ahead
+    cloud.hiddenTail.set('dm-lag', 0);
+    cloud.post('dm-lag', 'late-2'); // the row lands at seq 2 well inside 60 s
+    for (let i = 0; i < 6; i++) await clock.tick();
+
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['real-1', 'late-2']);
+    expect(logs.lines.some(line => line.includes('Cloud sequence ahead of readable rows'))).toBe(false);
+    poller.stop();
+  });
+
+  it('skips a sequence gap only after it persists for 60 s, once, stops re-reading it, and still delivers the next real row', async() => { // risk: data accuracy; never drop a real row, never spin on a phantom one
     const cloud = new FlakyDmCloud();
     const { listener, poller, inbox, logs, settings, clock } = buildClocked(cloud);
     await listener.onConnected();
     cloud.post('dm-gap', 'real-1');
-    cloud.hiddenTail.set('dm-gap', 1); // Cloud says seq 2 exists, but no row 2 is readable
+    cloud.hiddenTail.set('dm-gap', 1); // Cloud says seq 2 exists, but no row 2 is ever readable
     poller.start();
+    const cursor = () => settings.values.get('conversationServersA2aCursor:agent-dm:dm-gap');
+    const skipLines = () => logs.lines.filter(line => line === '[AgentDM] Skipped inbound DM dm=dm-gap msg=- seq=2: Cloud sequence ahead of readable rows (no row to deliver)');
 
-    await clock.tick();
+    await clock.tick(); // delivers real-1
+    await clock.tick(); // first sees the gap
+    const firstSeenAt = clock.now;
+    while (clock.now - firstSeenAt < 55_000) await clock.tick();
     expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['real-1']);
-    await clock.tick();
-    expect(settings.values.get('conversationServersA2aCursor:agent-dm:dm-gap')).toBe(2);
-    expect(logs.lines).toContain('[AgentDM] Skipped inbound DM dm=dm-gap msg=- seq=2: Cloud sequence ahead of readable rows (no row to deliver)');
+    expect(cursor()).toBe(1); // not skipped before 60 s
+    expect(skipLines()).toHaveLength(0);
+
+    while (clock.now - firstSeenAt < 130_000) await clock.tick();
+    expect(cursor()).toBe(2);
+    expect(skipLines()).toHaveLength(1);
 
     const readsAfterSkip = cloud.reads.get('dm-gap');
     for (let i = 0; i < 5; i++) await clock.tick();
@@ -376,6 +406,7 @@ describe('Inbound agent DM catch-up poll under a stuck or flaky Cloud', () => {
     cloud.post('dm-gap', 'real-3', { seq: 3 });
     await clock.tick();
     expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['real-1', 'real-3']);
+    expect(skipLines()).toHaveLength(1);
     poller.stop();
   });
 });
