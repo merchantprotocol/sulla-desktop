@@ -87,6 +87,8 @@ export default {
       'process.client':       JSON.stringify(true),
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'development'),
       'process.env.SULLA_TEST':  JSON.stringify(process.env.SULLA_TEST || ''),
+      __SULLA_BUILD_COMMIT__: JSON.stringify(process.env.SULLA_BUILD_COMMIT || 'unknown'),
+      __SULLA_EXPECTED_VAULT_IMAGE__: JSON.stringify(process.env.SULLA_EXPECTED_VAULT_IMAGE || 'unavailable'),
 
       'process.env.FEATURE_DIAGNOSTICS_FIXES': process.env.SULLA_ENV_DIAGNOSTICS_FIXES === '1',
 
@@ -97,6 +99,7 @@ export default {
 
     config.module.rule('vue').use('vue-loader').tap((options) => {
       _.set(options, 'loaders.ts', 'ts-loader');
+      _.set(options, 'compilerOptions.isCustomElement', (tag) => tag === 'webview');
 
       return options;
     });

@@ -14,10 +14,9 @@
  *      claude-code's inner loop — Claude's native AskUserQuestion is
  *      disallowed so it reciprocates through ours instead.
  *
- * Both normalize the model's input into a `UserQuestion[]`, emit a
- * `tool_question` chat card (which the renderer turns into an interactive
- * ToolQuestion.vue), park a promise in ApprovalService, and format the
- * user's answer back into a deterministic string the model can branch on.
+ * Both normalize the model's input into a `UserQuestion[]` and hand it to
+ * DecisionService.requestQuestion, which saves the Decide row and its one
+ * `tool_question` chat card together. Neither caller emits a card itself.
  */
 
 import type {
@@ -26,13 +25,10 @@ import type {
   UserQuestionResolution,
 } from '@pkg/agent/services/ApprovalService';
 import type { DecisionRecord } from '@pkg/shared/decisions';
-import { getWebSocketClientService } from '@pkg/agent/services/WebSocketClientService';
 
 export const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 export const MIN_TIMEOUT_MS = 5 * 1000;
 export const MAX_TIMEOUT_MS = 30 * 60 * 1000;
-
-const DEFAULT_WS_CHANNEL = 'sulla-desktop';
 
 /** Clamp a caller-supplied timeout into the allowed band, falling back to
  *  the default when absent or non-numeric. */
@@ -89,60 +85,21 @@ export function normalizeQuestions(input: any): { questions: UserQuestion[]; err
     const task = q?.task === true;
     const command = task && typeof q?.command === 'string' && q.command.trim() ? q.command.trim().slice(0, 4000) : undefined;
     if (task && !options.some(o => /^done$/i.test(o.label))) options.unshift({ label: 'Done' });
-    if (options.length === 0) continue;
-    questions.push({ question, header, multiSelect: task ? false : multiSelect, options, ...(task ? { task, ...(command ? { command } : {}) } : {}) });
+    // An open-text question is answered in the human's own words; its options (if any) are suggestions.
+    const freeText = !task && q?.freeText === true;
+    if (options.length === 0 && !freeText) continue;
+    questions.push({
+      question, header, multiSelect: task ? false : multiSelect, options,
+      ...(task ? { task, ...(command ? { command } : {}) } : {}),
+      ...(freeText ? { freeText } : {}),
+    });
   }
 
   if (questions.length === 0) {
-    return { questions: [], error: 'ask_user_question: every question needs `question` text and at least one option.' };
+    return { questions: [], error: 'ask_user_question: every question needs `question` text and at least one option, or `freeText: true` for an open-text answer.' };
   }
 
   return { questions };
-}
-
-/**
- * Emit a `tool_question` chat card directly over the WebSocket bus. Used by
- * the MCP path, which runs in the main process and has a BaseThreadState but
- * not a BaseTool's injected `sendChatMessage`. The in-process tool uses
- * `this.emitMessage(...)` instead (same wire shape).
- */
-export async function emitQuestionCardViaWs(
-  wsChannel:  string | undefined,
-  threadId:   string | undefined,
-  questionId: string,
-  questions:  UserQuestion[],
-): Promise<boolean> {
-  // Prefer the caller's channel, then sulla-desktop (the chat the user is
-  // looking at). Never fall back to "heartbeat" — that channel is invisible
-  // in the chat UI and is the classic "question never showed up" failure.
-  const connectionId = (wsChannel && wsChannel.trim()) || DEFAULT_WS_CHANNEL;
-  try {
-    const ws = getWebSocketClientService();
-    const sent = await ws.send(connectionId, {
-      type: 'assistant_message',
-      data: {
-        content:   '',
-        role:      'assistant',
-        kind:      'tool_question',
-        thread_id: threadId,
-        timestamp: Date.now(),
-        toolQuestion: { questionId, questions },
-      },
-    });
-    if (!sent) {
-      console.warn(
-        `[ask_user_question] emitQuestionCardViaWs failed — channel="${ connectionId }", thread="${ threadId || '(none)' }", questionId="${ questionId }"`,
-      );
-    } else {
-      console.log(
-        `[ask_user_question] question card emitted → channel="${ connectionId }", thread="${ threadId || '(none)' }", questionId="${ questionId }", questions=${ questions.length }`,
-      );
-    }
-    return sent;
-  } catch (err) {
-    console.warn('[ask_user_question] emitQuestionCardViaWs threw:', err);
-    return false;
-  }
 }
 
 /**
@@ -156,7 +113,7 @@ export function formatQuestionResolution(
   timeoutMs:  number,
 ): string {
   if (resolution.status === 'timed_out') {
-    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains in For You. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
+    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains open as a card in this chat and in Decide. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
   }
 
   if (!resolution.answers.length) {
@@ -176,7 +133,7 @@ export function formatQuestionResolution(
 export function formatQuestionReceipt(id: string, answerSaved = false, parked = false, parentMayAnswer = false): string {
   const state = answerSaved
     ? `The answer is already saved and queued (request ${ id }).`
-    : `The question is saved in For You (request ${ id }); it remains open until answered or dismissed.`;
+    : `The question is saved as a card in this chat and in Decide (request ${ id }); it remains open until answered or dismissed.`;
   const answerer = answerSaved
     ? 'The answer identifies who answered.'
     : parentMayAnswer

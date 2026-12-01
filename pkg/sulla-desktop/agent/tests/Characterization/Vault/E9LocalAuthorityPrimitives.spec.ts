@@ -14,6 +14,7 @@ vi.mock('node:dns', async importOriginal => (await import('../../Support/E9Legac
 vi.mock('node:https', async importOriginal => (await import('../../Support/E9Legacy/E9TestDoubles')).E9FakeUpstream.httpsModule(await importOriginal<Record<string, unknown>>()));
 
 import * as current from '../../../../../../services/sulla-vault/src/localAuthority';
+import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields.js';
 import * as legacy from '../../Support/E9Legacy/localAuthority.legacy';
 import { E9_TOKENS, E9_USER_ID, E9BootstrapClient, E9Normalizer, E9RelayManagerDouble } from '../../Support/E9Legacy/E9LocalAuthorityEquivalence';
 import { E9Clock, E9FakeUpstream, E9NodeDeterminism } from '../../Support/E9Legacy/E9TestDoubles';
@@ -167,14 +168,17 @@ describe('E9 localAuthority pure helpers (legacy == current)', () => {
     ]);
   });
 
-  it('redacts streamed secrets identically across chunk boundaries', async() => {
-    // risk: secret disclosure — a secret split across chunks must still be redacted.
+});
+
+describe('broker credential string redaction', () => {
+  it('redacts sensitive credential variants after buffered response chunks are assembled', () => {
+    // risk: secret disclosure — buffered provider responses must redact raw and encoded credential variants.
     const secrets = ['s3cr3t-token', 'a b+c', ''];
     const inputs = [['hello s3cr3t-token world'], ['Bearer s3cr', 't-token tail'], ['xx s3cr3t-tok', 'en yy a%20b%2Bc', ' zz'], ['Token s3cr3t-token'], ['', 'plain'], ['a b+c|Bot s3cr3t-token']];
-    await E9DualRun.same(module => inputs.map(chunks => {
-      const redactor = new module.localAuthorityTestHooks.StreamingRedactor(secrets);
-      return [...chunks.map(chunk => redactor.transform(Buffer.from(chunk)).toString('utf8')), redactor.flush().toString('utf8')];
-    }));
+    const result = inputs.map(chunks => BrokerCredentialFields.redact(chunks.join(''), secrets));
+    expect(result).toEqual([
+      'hello [REDACTED] world', '[REDACTED] tail', 'xx [REDACTED] yy [REDACTED] zz', '[REDACTED]', 'plain', '[REDACTED]|[REDACTED]',
+    ]);
   });
 });
 

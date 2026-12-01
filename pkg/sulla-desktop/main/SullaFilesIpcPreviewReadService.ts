@@ -9,7 +9,7 @@ import { FilesApiError } from './sullaFilesClient';
 import type { SullaFilesIpcApi, SullaFilesIpcRegistrar } from './SullaFilesIpcSupport';
 import { isAgentWindowSender } from '@pkg/window/agentWindowTrust';
 
-export type SullaFilesPreviewKind = 'html' | 'markdown' | 'code' | 'csv' | 'image' | 'pdf';
+export type SullaFilesPreviewKind = 'html' | 'markdown' | 'code' | 'csv' | 'image' | 'pdf' | 'audio' | 'video';
 
 export interface SullaFilesPreviewDocument {
   id:string;
@@ -23,7 +23,7 @@ export interface SullaFilesPreviewDocument {
 export type SullaFilesPreviewReadResult =
   | { state:'ready'; kind:SullaFilesPreviewKind; document:SullaFilesPreviewDocument; content:string | Uint8Array; truncated:boolean }
   | { state:'metadata-only'; kind:'pdf'; document:SullaFilesPreviewDocument }
-  | { state:'too-large'; kind:'image' | 'pdf'; document:SullaFilesPreviewDocument }
+  | { state:'too-large'; kind:'image' | 'pdf'; document:SullaFilesPreviewDocument; maxBytes:number }
   | { state:'unsupported'; reason:'file-type' | 'binary-text'; document:SullaFilesPreviewDocument }
   | { state:'deleted'; document:SullaFilesPreviewDocument }
   | { state:'unavailable'; reason:'not-available' | 'authority-changed' | 'invalid-metadata' | 'invalid-content' }
@@ -39,13 +39,18 @@ export interface SullaFilesPreviewReadCaps {
   pdf:number;
 }
 
+type SullaFilesPreviewClassification =
+  | { kind:'audio' }
+  | { kind:'video' }
+  | { kind:Exclude<SullaFilesPreviewKind, 'audio' | 'video'>; maxBytes:number };
+
 const DEFAULT_PREVIEW_CAPS:SullaFilesPreviewReadCaps = {
   html:     512 * 1024,
   markdown: 256 * 1024,
   code:     256 * 1024,
   csv:      256 * 1024,
   image:    2 * 1024 * 1024,
-  pdf:      4 * 1024 * 1024,
+  pdf:      20 * 1024 * 1024,
 };
 
 interface NormalizedFile extends SullaFilesPreviewDocument {
@@ -59,20 +64,23 @@ interface BoundedBody {
   overflow:boolean;
 }
 
-const IMAGE_MIME = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
-const IMAGE_EXTENSION = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
-const STRUCTURED_TEXT_MIME = new Set(['application/json', 'application/ld+json', 'application/xml', 'application/x-yaml', 'application/yaml']);
-const CODE_EXTENSION = new Set([
-  '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log',
-  '.mjs', '.cjs', '.mdx', '.php', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx',
-  '.vue', '.xml', '.yaml', '.yml',
-]);
+const AUDIO_EXTENSIONS:readonly string[] = Object.freeze(['.aac', '.aif', '.aiff', '.flac', '.m4a', '.m4b', '.mp3', '.oga', '.ogg', '.opus', '.wav', '.wave']);
+const VIDEO_EXTENSIONS:readonly string[] = Object.freeze(['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.mpeg', '.mpg', '.ogv', '.webm', '.wmv']);
 
 /** Classifies only inert read representations; SVG and unknown/binary types stay non-previewable. */
 export class SullaFilesPreviewContentClassifier {
+  private static readonly IMAGE_MIME: ReadonlySet<string> = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
+  private static readonly IMAGE_EXTENSION: ReadonlySet<string> = new Set(['.avif', '.gif', '.jpeg', '.jpg', '.png', '.webp']);
+  private static readonly STRUCTURED_TEXT_MIME: ReadonlySet<string> = new Set(['application/json', 'application/ld+json', 'application/xml', 'application/x-yaml', 'application/yaml']);
+  private static readonly CODE_EXTENSION: ReadonlySet<string> = new Set([
+    '.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.ini', '.java', '.js', '.jsx', '.json', '.log',
+    '.mjs', '.cjs', '.mdx', '.php', '.py', '.rb', '.rs', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx',
+    '.vue', '.xml', '.yaml', '.yml',
+  ]);
+
   constructor(private readonly caps:SullaFilesPreviewReadCaps = DEFAULT_PREVIEW_CAPS) {}
 
-  classify(file:SullaFilesPreviewDocument):{kind:SullaFilesPreviewKind;maxBytes:number} | undefined {
+  classify(file:SullaFilesPreviewDocument):SullaFilesPreviewClassification | undefined {
     const mime = file.mime.split(';', 1)[0].trim().toLowerCase();
     const extension = path.posix.extname(file.path).toLowerCase();
     const generic = mime === 'application/octet-stream' || mime === 'text/plain' || mime === '';
@@ -81,11 +89,13 @@ export class SullaFilesPreviewContentClassifier {
     if (mime === 'text/markdown' || mime === 'text/x-markdown' || (generic && ['.md', '.markdown'].includes(extension))) return { kind:'markdown', maxBytes:this.caps.markdown };
     if (mime === 'text/csv' || mime === 'application/csv' || mime === 'text/tab-separated-values' || (generic && ['.csv', '.tsv'].includes(extension))) return { kind:'csv', maxBytes:this.caps.csv };
     if ((mime === 'application/pdf' && extension === '.pdf') || (generic && extension === '.pdf')) return { kind:'pdf', maxBytes:this.caps.pdf };
-    if (extension !== '.svg' && mime !== 'image/svg+xml' && (IMAGE_MIME.has(mime) || (generic && IMAGE_EXTENSION.has(extension)))) return { kind:'image', maxBytes:this.caps.image };
+    if (extension !== '.svg' && mime !== 'image/svg+xml' && (SullaFilesPreviewContentClassifier.IMAGE_MIME.has(mime) || (generic && SullaFilesPreviewContentClassifier.IMAGE_EXTENSION.has(extension)))) return { kind:'image', maxBytes:this.caps.image };
+    if (mime.startsWith('audio/') || (generic && AUDIO_EXTENSIONS.includes(extension))) return { kind:'audio' };
+    if (mime.startsWith('video/') || (generic && VIDEO_EXTENSIONS.includes(extension))) return { kind:'video' };
 
     if ((mime.startsWith('text/') && !['text/html', 'text/csv', 'text/markdown', 'text/x-markdown', 'text/tab-separated-values'].includes(mime))
-      || STRUCTURED_TEXT_MIME.has(mime)
-      || (generic && CODE_EXTENSION.has(extension))) return { kind:'code', maxBytes:this.caps.code };
+      || SullaFilesPreviewContentClassifier.STRUCTURED_TEXT_MIME.has(mime)
+      || (generic && SullaFilesPreviewContentClassifier.CODE_EXTENSION.has(extension))) return { kind:'code', maxBytes:this.caps.code };
 
     return undefined;
   }
@@ -139,6 +149,8 @@ export class SullaFilesPreviewBoundedBodyReader {
  * capability. The opaque principal snapshot prevents a result crossing an account/principal switch.
  */
 export class SullaFilesIpcPreviewReadService {
+  private readonly activeReadRequests = new Map<string, AbortController>();
+
   constructor(
     private readonly api:SullaFilesIpcApi,
     private readonly classifier = new SullaFilesPreviewContentClassifier(),
@@ -165,6 +177,7 @@ export class SullaFilesIpcPreviewReadService {
     }
     if (signal?.aborted) return { state:'cancelled' };
     const metadataAuthority = await this.authorityState(authorityBefore);
+    if (signal?.aborted) return { state:'cancelled' };
     if (metadataAuthority !== 'same') return metadataAuthority === 'offline' ? { state:'offline' } : { state:'unavailable', reason:'authority-changed' };
 
     const file = this.normalize(raw, id);
@@ -174,17 +187,21 @@ export class SullaFilesIpcPreviewReadService {
 
     const preview = this.classifier.classify(file);
     if (!preview) return { state:'unsupported', reason:'file-type', document:this.publicDocument(file) };
-    // PDFs are rendered by the renderer from metadata only in this epic. Never fetch PDF bytes.
-    if (preview.kind === 'pdf') return { state:'metadata-only', kind:'pdf', document:this.publicDocument(file) };
+    // Media stays behind the existing range-capable Files capability URL; never copy a recording into renderer IPC.
+    if (preview.kind === 'audio' || preview.kind === 'video') {
+      return { state:'ready', kind:preview.kind, document:this.publicDocument(file), content:'', truncated:false };
+    }
+    // PDF.js receives only a bounded, authorized in-memory byte array from the renderer's isolated worker.
+    if (preview.kind === 'pdf' && file.size > preview.maxBytes) return { state:'too-large', kind:'pdf', document:this.publicDocument(file), maxBytes:preview.maxBytes };
     // Binary image previews must be complete; never issue a Range request or return a prefix.
-    if (preview.kind === 'image' && file.size > preview.maxBytes) return { state:'too-large', kind:'image', document:this.publicDocument(file) };
+    if (preview.kind === 'image' && file.size > preview.maxBytes) return { state:'too-large', kind:'image', document:this.publicDocument(file), maxBytes:preview.maxBytes };
     if (file.size === 0) {
-      const content = preview.kind === 'image' ? new Uint8Array() : '';
+      const content = preview.kind === 'image' || preview.kind === 'pdf' ? new Uint8Array() : '';
       return { state:'ready', kind:preview.kind, document:this.publicDocument(file), content, truncated:false };
     }
 
     if (signal?.aborted) return { state:'cancelled' };
-    const textKind = preview.kind !== 'image'; // PDFs returned metadata-only above.
+    const textKind = preview.kind !== 'image' && preview.kind !== 'pdf';
     const rangeRequested = textKind && file.size > preview.maxBytes;
     const headers = rangeRequested ? { range:`bytes=0-${ preview.maxBytes - 1 }` } : undefined;
     const endpoint = `/v1/files/${ encodeURIComponent(id) }/preview?versionId=${ encodeURIComponent(file.currentVersionId) }`;
@@ -209,6 +226,7 @@ export class SullaFilesIpcPreviewReadService {
     if (signal?.aborted) return { state:'cancelled' };
     if (!bounded || (bounded.overflow && file.size <= preview.maxBytes)) return { state:'unavailable', reason:'invalid-content' };
     const bodyAuthority = await this.authorityState(authorityBefore);
+    if (signal?.aborted) return { state:'cancelled' };
     if (bodyAuthority !== 'same') return bodyAuthority === 'offline' ? { state:'offline' } : { state:'unavailable', reason:'authority-changed' };
 
     if (textKind) {
@@ -223,11 +241,39 @@ export class SullaFilesIpcPreviewReadService {
   register(ipc:SullaFilesIpcRegistrar):void {
     ipc.handle('sulla-files:preview-read', async (event, input:unknown) => {
       if (!isAgentWindowSender(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Untrusted preview-read sender');
-      if (!input || typeof input !== 'object' || Object.keys(input).length !== 1 || typeof (input as { fileId?:unknown }).fileId !== 'string') throw new Error('Invalid preview-read input');
-      const fileId = (input as { fileId:string }).fileId;
+      if (!input || typeof input !== 'object' || Object.keys(input).length !== 2
+        || typeof (input as { fileId?:unknown }).fileId !== 'string'
+        || !this.validRequestId((input as { requestId?:unknown }).requestId)) throw new Error('Invalid preview-read input');
+      const { fileId, requestId } = input as { fileId:string; requestId:string };
       if (fileId.length > 200) throw new Error('Invalid preview-read input');
-      return this.read(fileId);
+
+      const key = this.readRequestKey(event.sender.id, requestId);
+      this.activeReadRequests.get(key)?.abort();
+      const controller = new AbortController();
+      this.activeReadRequests.set(key, controller);
+      try { return await this.read(fileId, { signal:controller.signal }); }
+      finally {
+        if (this.activeReadRequests.get(key) === controller) this.activeReadRequests.delete(key);
+      }
     });
+    ipc.handle('sulla-files:preview-read-cancel', (event, input:unknown) => {
+      if (!isAgentWindowSender(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Untrusted preview-read sender');
+      if (!input || typeof input !== 'object' || Object.keys(input).length !== 1
+        || !this.validRequestId((input as { requestId?:unknown }).requestId)) throw new Error('Invalid preview-read cancellation input');
+      const requestId = (input as { requestId:string }).requestId;
+      const controller = this.activeReadRequests.get(this.readRequestKey(event.sender.id, requestId));
+      if (!controller) return { cancelled:false };
+      controller.abort();
+      return { cancelled:true };
+    });
+  }
+
+  private validRequestId(value:unknown):value is string {
+    return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(value);
+  }
+
+  private readRequestKey(senderId:number, requestId:string):string {
+    return `${ senderId }:${ requestId }`;
   }
 
   private normalize(value:unknown, requestedId:string):NormalizedFile | undefined {

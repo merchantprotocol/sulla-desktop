@@ -5,11 +5,10 @@
 
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeAuthorizeUnavailableError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
+import { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeRequestError } from './ProviderBridgeErrors';
 import { ProviderBridgeRevokedError, ProviderCliBridgeTools, ProviderCliBridgeResponsePolicy, ProviderCliBridgeFailurePolicy } from './providerCliBridge';
 import { configuredVaultBrokerProvider } from './VaultBrokerServiceProvider';
 import { vaultHealthMonitor, VaultHealthMonitor } from './vaultHealth';
-import type { ToolExecutionContext } from './index';
 import type { ProviderCliBridgeOptions, ProviderCliBridgeLease, ProviderCliBridgeIdentity, ProviderCliOpaqueConfig } from './providerCliBridge';
 import { providerBridgeActivity } from './ProviderBridgeActivity';
 
@@ -22,6 +21,42 @@ const RETRY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
 const UNAVAILABLE_MESSAGE = 'Sulla provider bridge is temporarily unavailable';
 const MAX_PROVIDER_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_PROVIDER_REASON_CHARS = 240;
+const MAX_SSE_EVENT_CHARS = 64 * 1024;
+
+/** Detects text-bearing SSE events without retaining their payload in logs. */
+class ProviderResponseTextDetector {
+  private readonly decoder = new TextDecoder();
+  private pending = '';
+  private detected = false;
+
+  hasVisibleText(chunk: Uint8Array): boolean {
+    if (this.detected) return false;
+    this.pending += this.decoder.decode(chunk, { stream: true });
+    if (this.pending.length > MAX_SSE_EVENT_CHARS) this.pending = this.pending.slice(-MAX_SSE_EVENT_CHARS);
+    const events = this.pending.split(/\r?\n\r?\n/);
+    this.pending = events.pop() ?? '';
+    this.detected = events.some(event => this.containsText(event));
+    return this.detected;
+  }
+
+  private containsText(event: string): boolean {
+    const lines = event.split(/\r?\n/);
+    const eventName = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+    const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+    if (!data || data === '[DONE]') return false;
+    let parsed: unknown;
+    try { parsed = JSON.parse(data) as unknown } catch { return false }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const payload = parsed as Record<string, any>;
+    const type = typeof payload.type === 'string' ? payload.type : eventName;
+    if (type === 'response.output_text.delta') return typeof payload.delta === 'string' && !!payload.delta.trim();
+    if (type === 'content_block_delta') {
+      return payload.delta?.type === 'text_delta' && typeof payload.delta.text === 'string' && !!payload.delta.text.trim();
+    }
+    const content = payload.choices?.[0]?.delta?.content;
+    return typeof content === 'string' && !!content.trim();
+  }
+}
 
 /**
  * Create one process-scoped HTTP adapter. The returned environment contains
@@ -89,7 +124,7 @@ export class ProviderCliBridgeService {
     accountId: options.accountId,
     authMode:  options.authMode,
   });
-  if (!await ProviderCliBridgeTools.liveContext(options, identity)) throw new Error('Provider CLI bridge identity is not active');
+  const runId = options.runId?.trim() || options.turnTiming?.runId || crypto.randomUUID();
 
   const broker = options.broker ?? this.requireBroker();
   const capability = crypto.randomBytes(32).toString('base64url');
@@ -113,18 +148,29 @@ export class ProviderCliBridgeService {
 
   const server = http.createServer(async(request, response) => {
     const startedAt = performance.now();
+    let requestTimingContext: ReturnType<NonNullable<ProviderCliBridgeOptions['getTimingContext']>>;
+    try { requestTimingContext = options.getTimingContext?.() } catch { requestTimingContext = undefined }
+    const requestRunId = requestTimingContext?.runId?.trim() || runId;
+    const requestTurnTiming = options.getTimingContext ? requestTimingContext?.turnTiming : options.turnTiming;
+    // The CLI may supply an arbitrary correlation header before capability auth.
+    // Generate a fresh trusted id instead; it is forwarded only after this bridge authenticates it.
+    const callId = crypto.randomUUID();
+    requestTurnTiming?.beginProviderRequest(callId);
+    const textDetector = new ProviderResponseTextDetector();
     let bodyBytes = 0;
     let requestBodyReadMs = 0;
-    let liveContextMs = 0;
     let beforeUpstreamMs = 0;
-    let upstreamHeadersMs = 0;
+    let timeToVaultMs = 0;
+    let vaultHeadersMs = 0;
+    let vaultRequestSentAt: number | undefined;
+    let vaultHeadersReceived = false;
     let firstChunkMs = 0;
     let status = 500;
     let retryAfterSeconds: number | undefined;
     let openAIReason: string | undefined;
-    let timingPath = 'unknown';
+    let timingPath: string | undefined;
     let failureNote = '';
-    // Where the request was when it failed; part of the logged reason code.
+    // Internal phase for failure classification and the fixed-code timing diagnostic.
     let stage = 'request';
     response.socket?.setNoDelay(true);
     const requestAbort = new AbortController();
@@ -140,9 +186,11 @@ export class ProviderCliBridgeService {
     response.once('close', () => {
       if (!response.writableEnded) abort();
     });
-    const deny = (code: number, type: string, extra: { message?: string; reason: string; headers?: Record<string, string> }) => {
+    const deny = (code: number, type: string, extra: { message?: string; reason: string; headers?: Record<string, string> }, failureType = type) => {
       status = code;
-      failureNote = ` failure=${ type } reason=${ extra.reason } stage=${ stage }`;
+      const safeType = ProviderCliBridgeFailurePolicy.safeToken(failureType);
+      const safeReason = ProviderCliBridgeFailurePolicy.safeToken(extra.reason);
+      failureNote += ` failure=${ safeType ?? 'provider_bridge_denied' }${ safeReason ? ` reason=${ safeReason }` : '' } stage=${ stage }`;
       ProviderCliBridgeResponsePolicy.sendError(response, code, type, extra);
     };
     // Revoking destroys every in-flight request, including this one; detach it
@@ -151,34 +199,6 @@ export class ProviderCliBridgeService {
       lifetime.signal.removeEventListener('abort', abort);
       revoke();
     };
-    // Live lifecycle check. A check that could not run (Redis blip) is
-    // transient and must not revoke the lease; only a real refusal or
-    // identity mismatch does.
-    const checkLive = async(): Promise<ToolExecutionContext | undefined> => {
-      const checkStartedAt = performance.now();
-      try {
-        const live = await ProviderCliBridgeTools.liveContext(options, identity);
-        if (!live) {
-          deny(403, 'provider_bridge_revoked', { reason: 'authorize_refused' });
-          revokeAfterReply();
-        }
-        return live;
-      } catch (error) {
-        const reason = ProviderCliBridgeFailurePolicy.denialReason(error);
-        // Only the typed "check could not run" error keeps the lease; any other
-        // throw (even one that claims to be retryable) is a refusal.
-        if (error instanceof ProviderBridgeAuthorizeUnavailableError) {
-          deny(503, 'provider_bridge_unavailable', { message: UNAVAILABLE_MESSAGE, reason, headers: { ...RETRY_HEADERS } });
-          return undefined;
-        }
-        deny(403, 'provider_bridge_identity_changed', { reason });
-        revokeAfterReply();
-        return undefined;
-      } finally {
-        liveContextMs += performance.now() - checkStartedAt;
-      }
-    };
-
     try {
       if (lifetime.signal.aborted || !ProviderCliBridgeTools.safeEqual(ProviderCliBridgeTools.requestCapability(request), capability)) {
         deny(401, 'invalid_bridge_capability', { reason: lifetime.signal.aborted ? 'lifecycle_revoked' : 'capability_mismatch' });
@@ -190,8 +210,8 @@ export class ProviderCliBridgeService {
         return;
       }
       const incomingPath = incoming.pathname.slice(scopedPrefix.length);
-      const upstreamPath = definition.routes[incomingPath];
-      timingPath = incomingPath;
+      const isDefinedRoute = Object.prototype.hasOwnProperty.call(definition.routes, incomingPath);
+      const upstreamPath = isDefinedRoute ? definition.routes[incomingPath] : undefined;
       const upstreamSearch = definition.cli === 'claude-code' && incoming.search === '?beta=true'
         ? incoming.search
         : '';
@@ -199,17 +219,15 @@ export class ProviderCliBridgeService {
         deny(404, 'unsupported_provider_route', { reason: upstreamPath ? 'query_not_allowed' : 'route_not_allowed' });
         return;
       }
-      stage = 'authorize';
-      if (!await checkLive()) return;
+      // This value is safe to log only after it has matched the fixed route table.
+      timingPath = incomingPath;
       stage = 'request_body';
       const bodyStartedAt = performance.now();
       const bodyResult = await ProviderCliBridgeTools.readJsonBody(request, requestAbort.signal);
       requestBodyReadMs = performance.now() - bodyStartedAt;
       bodyBytes = bodyResult.bytes;
 
-      stage = 'authorize';
-      const context = await checkLive();
-      if (!context) return;
+      const context = identity.context;
       const headers = ProviderCliBridgeTools.requestHeaders(request.headers);
       const workspaceId = options.workspaceId?.trim();
       if (definition.cli === 'claude-code' && definition.authMode === 'api-key' && workspaceId) {
@@ -229,13 +247,12 @@ export class ProviderCliBridgeService {
         // usually still valid. Failing the request here surfaced as a
         // terminal "request denied" and killed healthy workers. A credential
         // that really expired gets the provider's own 401 instead.
-        failureNote = ' upkeep=credential_upkeep_failed';
+        failureNote += ' upkeep=credential_upkeep_failed';
         console.warn(`[ProviderCliBridge] credential upkeep failed reason=credential_upkeep_failed error=${ ProviderCliBridgeFailurePolicy.safeToken((error as { name?: unknown })?.name) ?? 'Error' }; forwarding with the stored credential`);
       }
       beforeUpstreamMs = performance.now() - upkeepStartedAt;
       stage = 'upstream_headers';
-      const upstreamStartedAt = performance.now();
-      const upstream = await broker.executeStream(broker.requestFor(context, {
+      const vaultRequest = broker.requestFor(context, {
         operation:    'provider.cli',
         ref:          { integrationId: definition.integration, accountId: options.accountId },
         url:          `${ definition.origin }${ upstreamPath }${ upstreamSearch }`,
@@ -244,8 +261,16 @@ export class ProviderCliBridgeService {
         body:         bodyResult.body,
         injections:   [...definition.injections],
         responseType: 'stream',
-      }), requestAbort.signal);
-      upstreamHeadersMs = performance.now() - upstreamStartedAt;
+      });
+      const upstream = await broker.executeProviderStream(vaultRequest, requestAbort.signal, callId, () => {
+        const sentAt = performance.now();
+        vaultRequestSentAt = sentAt;
+        timeToVaultMs = sentAt - startedAt;
+      });
+      if (vaultRequestSentAt !== undefined) {
+        vaultHeadersMs = performance.now() - vaultRequestSentAt;
+        vaultHeadersReceived = true;
+      }
       providerBridgeActivity.mark(identity.context.pod_id);
       status = upstream.status;
       const captureProviderReason = definition.cli === 'codex' && (status === 429 || status === 503);
@@ -284,6 +309,10 @@ export class ProviderCliBridgeService {
               providerErrorBytes += captured.byteLength;
             }
             if (!firstChunkMs) firstChunkMs = performance.now() - startedAt;
+            if (value.byteLength > 0) {
+              requestTurnTiming?.markFirstByte(callId);
+              if (textDetector.hasVisibleText(value)) requestTurnTiming?.markFirstText(callId);
+            }
             if (!response.write(value)) {
               await new Promise<void>(resolve => {
                 const settle = () => { response.off('drain', settle); response.off('close', settle); resolve() };
@@ -309,15 +338,17 @@ export class ProviderCliBridgeService {
       if (requestAbort.signal.aborted) {
         // The CLI hung up or the job's lifecycle ended: a cancellation, not a bridge failure.
         const reason = lifetime.signal.aborted ? 'lifecycle_revoked' : 'client_disconnected';
-        if (!response.headersSent && !response.destroyed) deny(403, 'provider_bridge_revoked', { reason });
+        if (!response.headersSent && !response.destroyed) deny(403, 'provider_bridge_revoked', { reason }, 'provider_bridge_cancelled');
         else {
           status = 499;
+          const safeReason = ProviderCliBridgeFailurePolicy.safeToken(reason);
+          const safeStage = ProviderCliBridgeFailurePolicy.safeToken(stage);
+          failureNote += ` failure=provider_bridge_cancelled${ safeReason ? ` reason=${ safeReason }` : '' } stage=${ safeStage ?? 'bridge' }`;
           // The streamed reply can never finish; end the connection so the CLI
           // sees the cut instead of waiting on an open socket. request.destroy()
           // alone leaves the socket up once the request body was fully read.
           response.destroy();
         }
-        failureNote = ` failure=provider_bridge_cancelled reason=${ reason } stage=${ stage }`;
         console.warn(`[ProviderCliBridge] request cancelled reason=${ reason } stage=${ stage }`);
         return;
       }
@@ -329,7 +360,11 @@ export class ProviderCliBridgeService {
       const brokerStatus = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : undefined;
       const vaultKind = VaultHealthMonitor.failureKind(brokerStatus, failure.errorCode === 'vault_locked' ? 'vault_locked' : failure.reason);
       if (vaultKind) vaultHealthMonitor.record(vaultKind);
-      failureNote = ` failure=${ failure.type }${ failure.errorCode ? `:${ failure.errorCode }` : '' }${ failure.reason ? ` reason=${ failure.reason }` : '' } stage=${ stage }`;
+      const safeType = ProviderCliBridgeFailurePolicy.safeToken(failure.type);
+      const safeCode = ProviderCliBridgeFailurePolicy.safeToken(failure.errorCode);
+      const safeReason = ProviderCliBridgeFailurePolicy.safeToken(failure.reason);
+      const safeStage = ProviderCliBridgeFailurePolicy.safeToken(stage);
+      failureNote += ` failure=${ safeType ?? 'provider_bridge_failed' }${ safeCode ? `:${ safeCode }` : '' }${ safeReason ? ` reason=${ safeReason }` : '' } stage=${ safeStage ?? 'bridge' }`;
       console.error(`[ProviderCliBridge] request failed: ${ failure.errorName }${ failure.errorCode ? ` (${ failure.errorCode })` : '' }` +
         `${ failure.reason ? ` reason=${ failure.reason }` : '' } -> ${ failure.status } ${ failure.type }`);
       if (!response.headersSent) {
@@ -343,8 +378,10 @@ export class ProviderCliBridgeService {
       else abort();
     } finally {
       lifetime.signal.removeEventListener('abort', abort);
+      if (vaultRequestSentAt !== undefined && !vaultHeadersReceived) vaultHeadersMs = performance.now() - vaultRequestSentAt;
+      requestTurnTiming?.endProviderRequest(callId, status, bodyBytes);
       const ms = (value: number) => value.toFixed(1);
-      options.logTiming?.(`[BridgeTiming] provider=${ definition.cli } path=${ timingPath } requestBodyReadMs=${ ms(requestBodyReadMs) } liveContextMs=${ ms(liveContextMs) } beforeUpstreamMs=${ ms(beforeUpstreamMs) } upstreamHeadersMs=${ ms(upstreamHeadersMs) } firstChunkMs=${ ms(firstChunkMs) } totalMs=${ ms(performance.now() - startedAt) } status=${ status } bodyBytes=${ bodyBytes }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }${ openAIReason ? ` openai_reason=${ JSON.stringify(openAIReason) }` : '' }${ failureNote }`);
+      options.logTiming?.(`[BridgeTiming] runId=${ requestRunId } callId=${ callId } provider=${ definition.cli }${ timingPath ? ` path=${ timingPath }` : '' } requestBodyReadMs=${ ms(requestBodyReadMs) } timeToVaultMs=${ ms(timeToVaultMs) } beforeUpstreamMs=${ ms(beforeUpstreamMs) } vaultHeadersMs=${ ms(vaultHeadersMs) } firstChunkMs=${ ms(firstChunkMs) } callerWallMs=${ ms(performance.now() - startedAt) } status=${ status } bodyBytes=${ bodyBytes }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }${ failureNote }`);
     }
   });
   try {
@@ -394,6 +431,7 @@ export class ProviderCliBridgeService {
   return {
     config,
     signal: lifetime.signal,
+    runId,
     podId:  identity.context.pod_id,
     revoke,
     async close() {

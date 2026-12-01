@@ -16,6 +16,43 @@ const parkedJob = (): AgentJob => ({
 });
 
 describe('ParkedAgentRehydrator', () => {
+  it('allows only an exact suspend-wake claim to rehydrate a fresh running hidden task', async() => {
+    // risk: lifecycle — fresh wake recovery must resume its own running task without reopening another generation.
+    const running = parkedJob();
+    running.status = 'running';
+    running.visibility = 'hidden';
+    running.tasks[0].status = 'running';
+    running.tasks[0].visibility = 'hidden';
+    running.tasks[0].generation = 4;
+    const service = new ParkedAgentRehydrator(
+      { findByTaskThread: async() => running },
+      { findBySlug: async() => ({ slug: 'coding-manager-sol', enabled: true, status: 'production' }) },
+      vi.fn(), vi.fn(),
+    );
+
+    expect(await service.resolve('manager-thread')).toBeNull();
+    expect(await service.resolve('manager-thread', false, { jobId: 'manager-job', taskIndex: 0, generation: 4, threadId: 'manager-thread' }))
+      .toMatchObject({ job: { jobId: 'manager-job' }, taskIndex: 0 });
+    expect(await service.resolve('manager-thread', false, { jobId: 'manager-job', taskIndex: 0, generation: 3, threadId: 'manager-thread' })).toBeNull();
+    expect(await service.resolve('manager-thread', false, { jobId: 'manager-job', taskIndex: 1, generation: 4, threadId: 'manager-thread' })).toBeNull();
+  });
+
+  it('preserves restart-claim and decision delivery eligibility for running tasks', async() => {
+    // risk: recovery — adding a suspend-only claim must not block existing claimed restart or decision wakes.
+    const running = parkedJob();
+    running.status = 'running';
+    running.tasks[0].status = 'running';
+    const service = new ParkedAgentRehydrator(
+      { findByTaskThread: async() => running },
+      { findBySlug: async() => ({ slug: 'coding-manager-sol', enabled: true, status: 'production' }) },
+      vi.fn(), vi.fn(),
+    );
+
+    expect(await service.resolve('manager-thread', true)).not.toBeNull();
+    running.restartResumeCount = 1;
+    expect(await service.resolve('manager-thread')).not.toBeNull();
+  });
+
   it('restores exact agent and delegated job context', async() => {
     // risk: wrong persona/model/thread after graph eviction
     const service = new ParkedAgentRehydrator(
@@ -28,7 +65,7 @@ describe('ParkedAgentRehydrator', () => {
     expect(identity).toMatchObject({ agentId: 'coding-manager-sol', taskIndex: 0, job: { jobId: 'manager-job' } });
     const state = { metadata: {} as Record<string, unknown> };
     service.apply(state, identity!);
-    expect(state.metadata).toMatchObject({ isSubAgent: true, delegatedJobId: 'manager-job', subAgentDepth: 1, agent: { provider: 'codex', model: 'gpt-6.1-sol', effort: 'max' } });
+    expect(state.metadata).toMatchObject({ agentId: 'coding-manager-sol', isSubAgent: true, delegatedJobId: 'manager-job', subAgentDepth: 1, agent: { provider: 'codex', model: 'gpt-6.1-sol', effort: 'max' } });
     expect(state.metadata).not.toHaveProperty('workerModelRoute');
   });
 

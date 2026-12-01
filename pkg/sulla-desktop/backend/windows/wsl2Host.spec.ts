@@ -174,7 +174,11 @@ describe('WSL2 host adapter', () => {
 
     host.spawnInDistribution('/usr/bin/dockerd-rootless.sh', [], {}, '1000');
 
-    expect(processSpawner.spawn.mock.calls[0][1]).toEqual(['--distribution', SULLA_WSL_DISTRIBUTION, '--user', '1000', '--exec', '/usr/bin/dockerd-rootless.sh']);
+    expect(processSpawner.spawn).toHaveBeenCalledWith(
+      expect.any(String),
+      ['--distribution', SULLA_WSL_DISTRIBUTION, '--user', '1000', '--exec', '/usr/bin/dockerd-rootless.sh'],
+      expect.anything(),
+    );
   });
 });
 

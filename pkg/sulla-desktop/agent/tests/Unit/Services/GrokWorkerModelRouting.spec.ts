@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import { performance } from 'node:perf_hooks';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { LoopProviderResolution, LoopProviderResolutionError } from '../../../nodes/LoopProviderResolution';
 
 const f = vi.hoisted(() => ({
   definition: { id: 'grok-agent-id', slug: 'grok-reviewer', source_kind: 'local', enabled: false },
@@ -15,6 +19,7 @@ const f = vi.hoisted(() => ({
   lookupCalls: 0,
   nextLookupErrors: [] as unknown[],
   stickyLookupError: null as unknown,
+  hangProviderInfo: false,
 }));
 
 vi.mock('../../../services/AgentDefinitionService', () => ({ agentDefinitionService: { findBySlug: async() => f.definition } }));
@@ -32,6 +37,7 @@ vi.mock('../../../languagemodels/credentials/ClaudeCredentialResolver', () => ({
 vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
   providerInfo: async() => {
     f.providerCalls++;
+    if (f.hangProviderInfo) return new Promise(() => {});
     return f.providerCalls <= f.outageCalls ? f.providers.map((row: any) => ({ ...row, models: [] })) : structuredClone(f.providers);
   },
   getEditableState: async() => structuredClone(f.settings),
@@ -46,6 +52,15 @@ vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
     f.settings.workerBindings[slug] = structuredClone(binding);
     return true;
   },
+  writeFilePublishedBinding: async(slug: string, agentId: string, expected: any, next: any) => {
+    const existing = f.settings.workerBindings[slug];
+    if (expected === null ? existing : existing?.revision !== expected.revision) throw new Error('changed while its file publication was applied');
+    const revision = (expected?.revision ?? 0) + 1;
+    const binding = { ...next, agentId, revision, filePublication: { ...next.filePublication, revision } };
+    f.set({ [slug]: binding });
+    f.settings.workerBindings[slug] = structuredClone(binding);
+    return { editToken: binding.editToken, revision };
+  },
   removeWorkerBindingIfOwned: async(slug: string, agentId: string) => {
     if (f.settings.workerBindings[slug]?.agentId !== agentId) return false;
     const workerBindings = { ...f.settings.workerBindings };
@@ -58,10 +73,12 @@ vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
 vi.mock('../../../nodes/ThreadStateStore', () => ({ saveThreadState: vi.fn() }));
 
 import { VaultBrokerError } from '../../../../vault-broker/VaultBrokerError';
+import { claudeCredentialResolver } from '../../../languagemodels/credentials/ClaudeCredentialResolver';
 import { WorkerCatalogUnavailable } from '../../../languagemodels/workerModelBindings';
 import { WorkerModelRoutingService } from '../../../services/WorkerModelRouting';
 
 const grok = { provider: 'grok', model: 'grok-4.6' };
+const publication = { fileId: 'file-1', versionId: 'version-1' };
 
 beforeEach(() => {
   f.definition = { id: 'grok-agent-id', slug: 'grok-reviewer', source_kind: 'local', enabled: false };
@@ -77,9 +94,27 @@ beforeEach(() => {
   f.lookupCalls = 0;
   f.nextLookupErrors = [];
   f.stickyLookupError = null;
+  f.hangProviderInfo = false;
 });
 
 describe('Grok subscription model mapping', () => {
+  it('honors exact tier requests and enforces the account boundary for any overrides', async() => {
+    const routing = new WorkerModelRoutingService({ budgetMs: 0, pollMs: 1 });
+    const other = { ...grok, model: 'grok-4.5' };
+    const binding = { agentId: f.definition.id, revision: 1, candidates: [grok, other], connections: { grok: 'oauth' },
+      modelTiers: { version: 1, tiers: [{ candidates: [grok] }, { candidates: [other] }], allowLaunchOverride: 'listed' } };
+    f.settings.workerBindings[f.definition.slug] = binding;
+    const exact = await routing.newRoute(f.definition.slug, other);
+    expect(exact).toMatchObject({ selected: 0, candidates: [other], candidateTiers: [2], requestedModel: other });
+    await expect(routing.newRoute(f.definition.slug, { ...grok, model: 'missing' })).rejects.toThrow(/list/);
+    binding.modelTiers.allowLaunchOverride = 'any';
+    await expect(routing.newRoute(f.definition.slug, { provider: 'codex', model: 'gpt-6-luna' })).rejects.toThrow(/approved subscription/);
+    await expect(routing.applyWorkflowRequest(exact!, grok)).rejects.toThrow(/chat/);
+    expect((await routing.applyWorkflowRequest(exact!, other)).candidates).toEqual([other]);
+    f.accounts.grok = 'default';
+    await expect(routing.newRoute(f.definition.slug, other)).rejects.toThrow(/subscription/);
+  });
+
   it('accepts only the connected Grok OAuth subscription and records its exact account id', async() => {
     const routing = new WorkerModelRoutingService();
     expect(await routing.validateSubscriptionCandidates([grok])).toEqual({ grok: 'oauth' });
@@ -101,11 +136,38 @@ describe('Grok subscription model mapping', () => {
     expect(f.set).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a legacy worker list launch-overridable and accepts provider-only requests', async() => {
+    f.providers = [
+      { id: 'codex', connected: true, models: [{ id: 'gpt-6-luna', efforts: [] }] },
+      { id: 'claude-code', connected: true, models: [{ id: 'claude-sonnet-4-5', efforts: [] }, { id: 'claude-opus-5-5', efforts: [] }] },
+      { id: 'grok', connected: true, models: [{ id: 'grok', name: 'Auto', selectionMode: 'automatic', efforts: [] }] },
+    ];
+    f.accounts = { codex: 'codex-subscription', grok: 'oauth' };
+    vi.mocked(claudeCredentialResolver.resolve).mockResolvedValue({ kind: 'oauth-capability', accountId: 'claude-subscription' } as any);
+    const routing = new WorkerModelRoutingService();
+    const legacyList = [
+      { provider: 'codex', model: 'gpt-6-luna' },
+      { provider: 'claude-code', model: 'claude-sonnet-4-5' },
+    ];
+
+    await routing.initializeBindingForDefinition(f.definition.slug, f.definition.id, legacyList);
+    expect(f.settings.workerBindings[f.definition.slug].modelTiers).toMatchObject({ allowLaunchOverride: 'any' });
+    const exact = await routing.newRoute(f.definition.slug, { model: 'claude-opus-5-5' });
+    expect(exact?.requestedModel).toEqual({ provider: 'claude-code', model: 'claude-opus-5-5' });
+    const providerChoice = await routing.newRoute(f.definition.slug, { provider: 'codex' });
+    expect(providerChoice?.requestedModel).toEqual({ provider: 'codex', model: 'gpt-6-luna' });
+
+    // An approved provider with no tier entry uses its advertised automatic alias, never an arbitrary exact model.
+    f.settings.workerBindings[f.definition.slug].connections!.grok = 'oauth';
+    const providerDefault = await routing.newRoute(f.definition.slug, { provider: 'grok' });
+    expect(providerDefault?.requestedModel).toEqual({ provider: 'grok', model: 'grok' });
+  });
+
   it('prepares a published package route before its local definition exists and reports only a newly written mapping', async() => {
     const routing = new WorkerModelRoutingService();
-    const created = await routing.initializeBindingForPublishedPackage('grok-pr-reviewer', 'agent-published-exact-id', [grok]);
-    expect(created).toEqual({ created: true, binding: { editToken: f.settings.workerBindings['grok-pr-reviewer'].editToken, revision: 1 } });
-    expect(f.settings.workerBindings['grok-pr-reviewer']).toMatchObject({ agentId: 'agent-published-exact-id', candidates: [grok] });
+    const created = await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [grok] }, publication);
+    expect(created).toEqual({ outcome: 'written', written: { editToken: f.settings.workerBindings['grok-pr-reviewer'].editToken, revision: 1 } });
+    expect(f.settings.workerBindings['grok-pr-reviewer']).toMatchObject({ agentId: 'agent-published-exact-id', candidates: [grok], connections: { grok: 'oauth' }, filePublication: { ...publication, revision: 1 } });
     expect(f.set).toHaveBeenCalledTimes(1);
   });
 
@@ -115,8 +177,8 @@ describe('Grok subscription model mapping', () => {
     f.providers = [{ id: 'grok', connected: false, models: [] }, { id: 'codex', connected: false, models: [] }];
     f.accounts.grok = 'default';
     const routing = new WorkerModelRoutingService();
-    expect(await routing.initializeBindingForPublishedPackage('grok-pr-reviewer', 'agent-published-exact-id', [grok])).toEqual({ created: false });
-    expect(await routing.initializeBindingForPublishedPackage('grok-pr-reviewer', 'agent-published-exact-id', [{ provider: 'grok', model: 'grok-4.5' }])).toEqual({ created: false });
+    expect(await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [grok] }, publication)).toMatchObject({ outcome: 'conflict', message: expect.stringContaining("owner's model mapping (codex/gpt-6-luna (max)) was kept") });
+    expect(await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [owner.candidates[0]] }, publication)).toEqual({ outcome: 'unchanged' });
     expect(f.settings.workerBindings['grok-pr-reviewer']).toEqual(owner);
     expect(f.set).not.toHaveBeenCalled();
   });
@@ -124,9 +186,9 @@ describe('Grok subscription model mapping', () => {
   it('still requires an exact live subscription model for a new package mapping and refuses another owner before writing', async() => {
     const routing = new WorkerModelRoutingService();
     f.providers = [{ id: 'grok', connected: true, models: [{ id: 'grok-4.5', efforts: [] }] }];
-    await expect(routing.initializeBindingForPublishedPackage('grok-pr-reviewer', 'agent-published-exact-id', [grok])).rejects.toThrow('verified live catalog');
+    await expect(routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [grok] }, publication)).rejects.toThrow('verified catalog');
     f.settings.workerBindings['grok-pr-reviewer'] = { agentId: 'someone-else', revision: 1, candidates: [grok] };
-    await expect(routing.initializeBindingForPublishedPackage('grok-pr-reviewer', 'agent-published-exact-id', [{ provider: 'grok', model: 'grok-4.5' }])).rejects.toThrow('different agent');
+    await expect(routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [{ provider: 'grok', model: 'grok-4.5' }] }, publication)).rejects.toThrow('different agent');
     expect(f.set).not.toHaveBeenCalled();
     expect(f.settings.workerBindings['grok-pr-reviewer'].agentId).toBe('someone-else');
   });
@@ -153,6 +215,46 @@ describe('Grok subscription model mapping', () => {
     expect(await routing.resolveRoute(route)).toEqual([grok]);
     expect(f.providerCalls).toBe(3);
     expect(route.selected).toBe(0);
+  });
+
+  it('bounds a never-settling resolveRouteOnce and retries within the provider-resolution budget', async() => {
+    f.hangProviderInfo = true;
+    const route: any = { version: 1, slug: 'grok-reviewer', agentId: 'grok-agent-id', revision: 2, selected: 0,
+      connections: { grok: 'oauth' }, candidates: [grok] };
+    const routing = new WorkerModelRoutingService({ budgetMs: 5 * 60_000, pollMs: 15_000 }, 15);
+    const resolution = new LoopProviderResolution({ timeoutMs: 200, attemptTimeoutMs: 40, maxAttempts: 3, retryBackoffMs: [1, 1] });
+    const startedAt = performance.now();
+    const failure = await resolution.run(({ signal, stage }) =>
+      stage('workerModelRouting.resolveRoute', () => routing.resolveRoute(route, signal)),
+    ).then(() => null, error => error);
+
+    expect(failure).toBeInstanceOf(LoopProviderResolutionError);
+    expect(failure).toMatchObject({ stage: 'workerModelRouting.resolveRouteOnce', attempts: 3, timedOut: true });
+    expect(f.providerCalls).toBe(3);
+    expect(performance.now() - startedAt).toBeLessThan(250);
+  });
+
+  it('re-arms the resolveRouteOnce deadline when a timer fires after suspend', async() => {
+    vi.useFakeTimers();
+    let activeMs = 0;
+    f.hangProviderInfo = true;
+    const route: any = { version: 1, slug: 'grok-reviewer', agentId: 'grok-agent-id', revision: 2, selected: 0,
+      connections: { grok: 'oauth' }, candidates: [grok] };
+    const routing = new WorkerModelRoutingService({ budgetMs: 5 * 60_000, pollMs: 15_000 }, 40, () => activeMs);
+    const pending = routing.resolveRoute(route).then(() => null, error => error);
+    let settled = false;
+    pending.then(() => { settled = true });
+
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe(false);
+
+      activeMs = 40;
+      await vi.advanceTimersByTimeAsync(40);
+      expect(await pending).toMatchObject({ stage: 'workerModelRouting.resolveRouteOnce' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('waits through an unreadable vault account lookup and returns the original approved route', async() => {

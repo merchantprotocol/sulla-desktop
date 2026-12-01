@@ -9,6 +9,7 @@ import http from 'node:http';
 import { ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
 import type { BrokerInjection, ToolExecutionContext } from './index';
 import type { LocalVaultBrokerClient } from './index';
+import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming';
 
 // This module is also loaded by the minimal sulla-tools image, which deliberately
 // does not ship Desktop's Electron-backed logging stack. Keep bridge diagnostics on
@@ -109,14 +110,14 @@ export interface ProviderCliBridgeIdentity {
 }
 
 export interface ProviderCliBridgeOptions extends ProviderCliBridgeIdentity {
+  /** Opaque correlation id for the accepted agent turn that owns this lease. */
+  runId?: string;
+  /** Runtime-only per-turn sink; never serialized into CLI configuration or graph state. */
+  turnTiming?: TurnTimingProviderRequestSink;
+  /** Refresh correlation for leases that outlive one turn in a reusable container. */
+  getTimingContext?: () => { runId: string; turnTiming?: TurnTimingProviderRequestSink } | undefined;
   /** Non-secret Anthropic account metadata, used only for API-key requests. */
   workspaceId?: string;
-  /**
-   * Called before binding and before every request. It must consult live
-   * lifecycle state. Returning a context renews short-lived caller claims.
-   */
-  authorize(identity: Readonly<ProviderCliBridgeIdentity>):
-    boolean | ToolExecutionContext | Promise<boolean | ToolExecutionContext>;
   /**
    * Optional credential upkeep run once per request before the upstream call
    * (e.g. refreshing an expiring OAuth session inside the vault). It must not
@@ -127,7 +128,7 @@ export interface ProviderCliBridgeOptions extends ProviderCliBridgeIdentity {
   logTiming?(message: string): void;
   /** Abort owned by the job/process lifecycle. Aborting it revokes the lease and active stream. */
   signal?:           AbortSignal;
-  broker?:           Pick<LocalVaultBrokerClient, 'executeStream' | 'requestFor'>;
+  broker?:           Pick<LocalVaultBrokerClient, 'executeProviderStream' | 'requestFor'>;
   listenHost?:       string;
   /** Optional service hostname visible from the provider container. */
   advertisedHost?:   string;
@@ -145,6 +146,7 @@ export interface ProviderCliOpaqueConfig {
 export interface ProviderCliBridgeLease {
   readonly config: ProviderCliOpaqueConfig;
   readonly signal: AbortSignal;
+  readonly runId?: string;
   /** Pod id the bridge records provider activity under (liveness, retry status). */
   readonly podId?: string;
   revoke(): void;
@@ -156,7 +158,7 @@ export class ProviderCliBridgeTools {
   const ctx = input.context;
   const authMode = input.authMode ?? (input.provider === 'claude-code' ? 'api-key' : undefined);
   if (!ctx.sub || !ctx.agent_id || !ctx.pod_id || !ctx.device_id || !ctx.thread_id || !ctx.job_id) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge requires live subject, agent, device, thread, and job identity', 'identity_incomplete');
+    throw new ProviderBridgeIdentityError('Provider CLI bridge requires subject, agent, device, thread, and job identity claims', 'identity_incomplete');
   }
   const definition = PROVIDERS.find(candidate => candidate.cli === input.provider &&
     candidate.integration === ctx.credential_scope?.integration_id && candidate.authMode === authMode);
@@ -167,26 +169,6 @@ export class ProviderCliBridgeTools {
     throw new ProviderBridgeIdentityError('Provider CLI bridge identity has expired', 'identity_expired');
   }
   return definition;
-}
-
-static sameIdentity(left: ToolExecutionContext, right: ToolExecutionContext): boolean {
-  return left.sub === right.sub && left.agent_id === right.agent_id && left.pod_id === right.pod_id &&
-    left.device_id === right.device_id && left.org_id === right.org_id && left.thread_id === right.thread_id &&
-    left.job_id === right.job_id;
-}
-
-static async liveContext(
-  options: ProviderCliBridgeOptions,
-  identity: Readonly<ProviderCliBridgeIdentity>,
-): Promise<ToolExecutionContext | undefined> {
-  const authorized = await options.authorize(identity);
-  if (!authorized) return undefined;
-  const context = authorized === true ? identity.context : authorized;
-  ProviderCliBridgeTools.assertIdentity({ ...identity, context });
-  if (!ProviderCliBridgeTools.sameIdentity(context, identity.context)) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge identity changed during renewal', 'identity_changed');
-  }
-  return context;
 }
 
 static safeEqual(actual: string | undefined, expected: string): boolean {
@@ -305,13 +287,6 @@ export class ProviderCliBridgeFailurePolicy {
   return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(value) ? value : undefined;
 }
 
-/** Reason code for a refused authorization: the typed reason, else the error name. */
-  static denialReason(error: unknown): string {
-    const value = error as { reason?: unknown; name?: unknown } | undefined;
-    return ProviderCliBridgeFailurePolicy.safeToken(value?.reason) ??
-      `authorize_${ ProviderCliBridgeFailurePolicy.safeToken(value?.name) ?? 'Error' }`;
-  }
-
 /**
  * Classify a request failure. Vault egress outages (network change, DNS, VPN)
  * and a briefly unreachable vault are Sulla-side and transient: the CLI gets
@@ -353,4 +328,4 @@ export class ProviderCliBridgeFailurePolicy {
 
 
 export { ProviderCliBridgeService } from './ProviderCliBridgeService';
-export { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeAuthorizeUnavailableError, ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';
+export { PROVIDER_BRIDGE_RETRY_AFTER_SECONDS, ProviderBridgeIdentityError, ProviderBridgeRequestError } from './ProviderBridgeErrors';

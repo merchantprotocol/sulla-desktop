@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import * as current from '../../../../../../services/sulla-vault/src/auth';
 import type { VaultConfig } from '../../../../../../services/sulla-vault/src/config';
-import type { Queryable } from '../../../../../../services/sulla-vault/src/db';
+import type { Database } from '../../../../../../services/sulla-vault/src/db';
 import * as legacy from '../../Support/E9Legacy/auth.legacy';
 
 class Hex {
@@ -93,6 +93,15 @@ class EmbeddedQueryable {
     const result = await this.pglite.query(sql, values) as { rows: unknown[]; affectedRows?: number };
     return { rows: result.rows, rowCount: result.rows.length > 0 ? result.rows.length : result.affectedRows ?? 0 };
   }
+
+  /**
+   * The PGlite double as the pg pool both implementations take. It answers the one
+   * `query(text, values)` form they call; pg's callback overloads are never used here.
+   * Same test-double boundary as Feature/Vault/SullaCloudSessionRevoke.spec.ts.
+   */
+  asDatabase(): Database {
+    return this as unknown as Database;
+  }
 }
 
 /** One migrated PGlite per file: created once, emptied between runs, always closed. */
@@ -134,7 +143,7 @@ class VaultSchema {
   }
 }
 
-type Ensure = (db: Queryable, config: VaultConfig) => Promise<void>;
+type Ensure = (db: Database, config: VaultConfig) => Promise<void>;
 
 class BootstrapScenario {
   static readonly complete: Partial<VaultConfig> = {
@@ -157,8 +166,8 @@ class BootstrapScenario {
     }
     const client = new EmbeddedQueryable(schema.pglite);
     const config = { databaseUrl: 'postgres://unused', ...this.config } as VaultConfig;
-    const first = await ensure(client, config).then(() => null, (error: unknown) => ({ error: (error as Error).constructor.name, message: (error as Error).message }));
-    const second = await ensure(client, config).then(() => null, (error: unknown) => ({ error: (error as Error).constructor.name, message: (error as Error).message }));
+    const first = await ensure(client.asDatabase(), config).then(() => null, (error: unknown) => ({ error: (error as Error).constructor.name, message: (error as Error).message }));
+    const second = await ensure(client.asDatabase(), config).then(() => null, (error: unknown) => ({ error: (error as Error).constructor.name, message: (error as Error).message }));
     const users = await schema.users();
     return { first, second, statements: client.statements, users };
   }

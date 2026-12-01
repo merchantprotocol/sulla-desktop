@@ -9,7 +9,6 @@ vi.mock('../../../tools/toolRuntime', () => ({ toolRuntime:{
   publishApprovalCoordinator:{ start:() => undefined },
   publishApprovalRouter:{
     requester:async() => undefined,
-    cardTarget:async() => ({ kind:'requester_chat' }),
   },
 } }));
 vi.mock('../../../services/DecisionService', () => ({ decisionService:{} }));

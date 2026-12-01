@@ -46,10 +46,23 @@ describe('HumanDecisionRepository', () => {
   });
 
   // risk: data accuracy — the inserted row carries the session and the full record JSON.
-  it('inserts the record under the current session', async() => {
+  it('inserts the record under the current session together with its chat card in one statement', async() => {
+    // risk: data accuracy — a Decide row must never exist without the chat-card outbox entry that shows it in chat.
     const client = new FakeQueryClient();
-    await new HumanDecisionRepository(client).insert(record, 'session-a');
-    expect(client.calls[0].params).toEqual(['d-1', 'session-a', 'pending', JSON.stringify(record)]);
+    const card = { decisionId: 'd-1', channel: 'c', threadId: 't-1', kind: 'tool_approval' as const, card: { toolApproval: { approvalId: 'd-1' } } };
+    await new HumanDecisionRepository(client).insert(record, 'session-a', card);
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0].sql).toMatch(/INSERT INTO human_decisions[\s\S]*INSERT INTO decision_chat_cards/);
+    expect(client.calls[0].params).toEqual(['d-1', 'session-a', 'pending', JSON.stringify(record), 'c', 't-1', 'tool_approval', JSON.stringify(card.card)]);
+  });
+
+  it('refuses to save a decision with another decision\'s card or none', async() => {
+    // risk: data accuracy — the card and the row must share one id so answering either settles both.
+    const client = new FakeQueryClient();
+    const repository = new HumanDecisionRepository(client);
+    await expect(repository.insert(record, 'session-a', { decisionId: 'other', channel: 'c', threadId: 't-1', kind: 'tool_approval', card: {} })).rejects.toThrow(/its own chat card/);
+    await expect(repository.insert(record, 'session-a', undefined as any)).rejects.toThrow(/its own chat card/);
+    expect(client.calls).toHaveLength(0);
   });
 
   // risk: fail closed — rows from another process or past their deadline are expired before listing.
@@ -71,6 +84,24 @@ describe('HumanDecisionRepository', () => {
     expect(client.calls[0].sql).toMatch(/WHERE id = \$1 AND status IN \('pending', 'deferred'\) RETURNING record/);
     expect(client.calls[0].params).toEqual(['d-9']);
     await expect(new HumanDecisionRepository(new FakeQueryClient([])).expirePending('d-9')).resolves.toBeUndefined();
+  });
+
+  // risk: irreversible side effects — transcript reads must expire only unavailable generic approvals, never live waiters or durable Files approvals.
+  it('expires only authorized generic approval IDs without a waiter or current session owner', async() => {
+    const expired = { ...record, status: 'expired' } as DecisionRecord;
+    const client = new FakeQueryClient([{ record: expired }]);
+    const repo = new HumanDecisionRepository(client);
+
+    await expect(repo.expireUnavailableApprovals('session-a', ['d-1', 'd-2'], ['d-2'])).resolves.toEqual([expired]);
+    const sql = client.calls[0].sql.replace(/\s+/g, ' ');
+    expect(sql).toContain('WHERE id = ANY($1::text[]) AND status IN (\'pending\', \'deferred\') AND record->>\'kind\'=\'approval\'');
+    expect(sql).toContain("AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NULL");
+    expect(sql).toContain('AND (session_id <> $2 OR NOT (id = ANY($3::text[])))');
+    expect(client.calls[0].params).toEqual([['d-1', 'd-2'], 'session-a', ['d-2']]);
+
+    const empty = new FakeQueryClient([{ record: expired }]);
+    await expect(new HumanDecisionRepository(empty).expireUnavailableApprovals('session-a', [], [])).resolves.toEqual([]);
+    expect(empty.query).not.toHaveBeenCalled();
   });
 });
 

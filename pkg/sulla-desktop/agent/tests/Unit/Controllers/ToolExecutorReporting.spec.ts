@@ -10,6 +10,28 @@ import { expect, it, vi } from 'vitest';
 import { ToolExecutor, type ToolExecutorContext } from '@pkg/agent/controllers/ToolExecutor';
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 
+/**
+ * A complete thread state whose metadata carries only the routing fields a test sets.
+ * parentWsChannel is written by the delegation path but not declared on the metadata type;
+ * ToolExecutor reads it from the runtime object.
+ */
+class ThreadStateFixture {
+  static create(routing: Partial<BaseThreadState['metadata']> & { parentWsChannel?: string }): BaseThreadState {
+    return {
+      messages: [],
+      metadata:  {
+        action: 'use_tools', threadId: '', wsChannel: '', llmModel: '', llmLocal: false,
+        cycleComplete: false, waitingForUser: false, isSubAgent: false, subAgentDepth: 0, options: {},
+        currentNodeId: '', consecutiveSameNode: 0, iterations: 0, revisionCount: 0, maxIterationsReached: false,
+        memory:   { knowledgeBaseContext: '', chatSummariesContext: '' },
+        subGraph: { state: 'completed', name: 'hierarchical', prompt: '', response: '' },
+        finalSummary: '', finalState: 'running', returnTo: null,
+        ...routing,
+      },
+    };
+  }
+}
+
 // risk: data accuracy — tool outputs must not be replaced by a size-limited preview before the chat event is sent.
 it('sends the complete tool result and error through the WebSocket event', async() => {
   const deliveries: unknown[] = [];
@@ -20,7 +42,7 @@ it('sends the complete tool result and error through the WebSocket event', async
   });
   const output = `FULL_TOOL_OUTPUT:${ 'x'.repeat(60_000) }`;
   const error = 'FULL_TOOL_ERROR';
-  const state = { metadata: { wsChannel: 'fixture', threadId: 'fixture-thread', parentWsChannel: 'fixture-parent', parentConversationId: 'parent-thread' } } as BaseThreadState;
+  const state = ThreadStateFixture.create({ wsChannel: 'fixture', threadId: 'fixture-thread', parentWsChannel: 'fixture-parent', parentConversationId: 'parent-thread' });
 
   await executor.emitToolResultEvent(state, 'fixture-tool-call', false, error, output);
 
@@ -44,7 +66,7 @@ it('sends only the confirmed pointer to the parent once the durable write is ack
     value: async(_channel: string, message: unknown) => { deliveries.push(message); return true; },
   });
   const output = `FULL_TOOL_OUTPUT:${ 'x'.repeat(60_000) }`;
-  const state = { metadata: { wsChannel: 'child', threadId: 'child-thread', parentWsChannel: 'parent', parentConversationId: 'parent-thread' } } as BaseThreadState;
+  const state = ThreadStateFixture.create({ wsChannel: 'child', threadId: 'child-thread', parentWsChannel: 'parent', parentConversationId: 'parent-thread' });
 
   await executor.emitToolResultEvent(state, 'fixture-tool-call', true, undefined, output, 'child-conversation');
 
@@ -59,7 +81,7 @@ it('caps long model-bound tool output at 5,000 characters while chat events rema
     nodeId: 'fixture-node', nodeName: 'Fixture', currentNodeRunContext: null,
     wsChatMessage: async() => true, bumpStateVersion() {},
   });
-  const state = { metadata: { threadId: 'fixture-thread' }, messages: [] } as unknown as BaseThreadState;
+  const state = ThreadStateFixture.create({ threadId: 'fixture-thread' });
   const output = `FULL_PERSISTED_OUTPUT:${ 'x'.repeat(12_000) }:OUTPUT_END`;
 
   await executor.appendToolResultMessage(state, 'fixture_tool', {
@@ -71,7 +93,8 @@ it('caps long model-bound tool output at 5,000 characters while chat events rema
     type: 'tool_result', tool_use_id: 'fixture-call',
     content: `tool: fixture_tool\nresult:\n${ output.slice(0, 5000) }...`,
   })]);
-  expect(saved.content[0].content).not.toContain('OUTPUT_END');
+  const [block] = Array.isArray(saved.content) ? saved.content : [];
+  expect(block?.type === 'tool_result' ? block.content : undefined).not.toContain('OUTPUT_END');
 });
 
 // risk: context cost — screenshots above the 500 KB model cap use text fallback instead of inline image data.
@@ -80,7 +103,7 @@ it('keeps a 600 KB screenshot on the chat path but falls back to the model text 
     nodeId: 'fixture-node', nodeName: 'Fixture', currentNodeRunContext: null,
     wsChatMessage: async() => true, bumpStateVersion() {},
   });
-  const state = { metadata: { threadId: 'fixture-thread' }, messages: [] } as unknown as BaseThreadState;
+  const state = ThreadStateFixture.create({ threadId: 'fixture-thread' });
   const screenshotBase64 = 'FULL_SCREENSHOT:' + 'x'.repeat(600_000);
   const fullResult = { text: 'Screenshot reference: /tmp/fixture-screenshot.png', screenshotBase64, screenshotMediaType: 'image/png' };
   const deliveries: unknown[] = [];
@@ -88,7 +111,7 @@ it('keeps a 600 KB screenshot on the chat path but falls back to the model text 
     configurable: true,
     value: async(_channel: string, message: unknown) => { deliveries.push(message); return true; },
   });
-  const stateWithChannel = { metadata: { wsChannel: 'fixture', threadId: 'fixture-thread' }, messages: [] } as unknown as BaseThreadState;
+  const stateWithChannel = ThreadStateFixture.create({ wsChannel: 'fixture', threadId: 'fixture-thread' });
 
   await executor.emitToolResultEvent(stateWithChannel, 'fixture-screenshot-call', true, undefined, fullResult);
   await executor.appendToolResultMessage(state, 'fixture_screenshot', {

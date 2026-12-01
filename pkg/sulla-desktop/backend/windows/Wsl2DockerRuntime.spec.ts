@@ -53,7 +53,7 @@ function parseGnuEnv(argv: string[]): { options: string[]; env: Record<string, s
   return parsed;
 }
 
-const options: Wsl2DockerRuntimeOptions = {
+const options = {
   daemonCommand: '/usr/bin/dockerd-rootless.sh',
   daemonArgs: ['--host=unix:///run/user/1000/docker.sock'],
   readinessCommand: '/usr/bin/docker',
@@ -62,7 +62,7 @@ const options: Wsl2DockerRuntimeOptions = {
   user: 'sulla',
   pollIntervalMs: 1,
   stopTimeoutMs: 1,
-};
+} satisfies Wsl2DockerRuntimeOptions;
 
 describe('Wsl2DockerRuntime', () => {
   it('starts the daemon as the unprivileged distro user and waits for Docker API readiness', async() => {

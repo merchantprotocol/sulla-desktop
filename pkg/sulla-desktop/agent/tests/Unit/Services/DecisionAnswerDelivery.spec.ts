@@ -226,7 +226,7 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     const logFile = path.join(dir, `conv_${ BACKEND }.jsonl`);
     fs.writeFileSync(logFile, [
       { type: 'message', role: 'user', content: 'Ask me the QA menu question', ts: '2026-11-17T10:00:00Z' },
-      { type: 'message', role: 'assistant', content: 'Saved the question in For You.', ts: '2026-11-17T10:00:05Z' },
+      { type: 'message', role: 'assistant', content: 'Saved the question in this chat and in Decide.', ts: '2026-11-17T10:00:05Z' },
     ].map(line => JSON.stringify(line)).join('\n') + '\n');
     await pg.query(`INSERT INTO conversation_history (id, thread_id, type, channel_id, agent_id, log_file, last_active_at)
       VALUES ($1, $1, 'chat', 'sulla-desktop', 'sulla-desktop', $2, '2026-11-17T10:00:05Z')`, [BACKEND, logFile]);

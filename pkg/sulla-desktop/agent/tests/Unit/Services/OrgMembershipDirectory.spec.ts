@@ -23,4 +23,10 @@ describe('CloudOrgMembershipSource', () => {
     const source = new CloudOrgMembershipSource(async () => new Response('{}', { status: 503 }));
     await expect(source.organizations()).rejects.toThrow('Could not list Sulla Cloud organizations (503)');
   });
+
+  it('throws when the Cloud response does not contain the membership array', async () => {
+    // risk: availability — a contract mismatch must be logged as a failed lookup, not mistaken for no org memberships
+    const source = new CloudOrgMembershipSource(async () => new Response('{}', { status: 200 }));
+    await expect(source.organizations()).rejects.toThrow('Could not list Sulla Cloud organizations (invalid response)');
+  });
 });

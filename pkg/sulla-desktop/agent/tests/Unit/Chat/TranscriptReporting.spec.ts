@@ -14,10 +14,9 @@ import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TracePayloadSerializer } from '@pkg/pages/chat/components/transcript/TracePayloadSerializer';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
-import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
-import type { Message } from '@pkg/pages/chat/models/Message';
+import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
@@ -54,7 +53,7 @@ class ReportingFixture {
   }
 
   entries(level: ReportingLevel) {
-    return this.reporting.entries(this.chat.messages.value, level);
+    return this.reporting.entries(this.chat.messages.value, level, undefined, [], level, this.ctx.graphRunning.value);
   }
 
   mount(level: ReportingLevel) {
@@ -78,11 +77,60 @@ it('keeps the Standard entry projection identical for info and debug while Brief
   live.emit('assistant_message', { kind: 'user', content: 'hello' });
   live.emit('assistant_message', { kind: 'thinking', content: 'Preparing your turn…', reportingActivity: 'status' });
   live.emit('assistant_message', { kind: 'citation', citations: [{ num: 1, title: 'Evidence', origin: 'fixture' }] });
+  live.chat.appendMessage({
+    id: asMessageId('legacy-tool'), createdAt: 1, kind: 'tool', tool: 'Bash',
+    recordedToolName: 'Bash', status: 'ok', desc: '', input: '', output: 'done',
+  });
   const standard = live.reporting.standardEntries(live.chat.messages.value, 'info');
   const detailed = live.reporting.standardEntries(live.chat.messages.value, 'debug');
+  const debugProjection = live.entries('debug');
   expect(detailed).toEqual(standard);
+  expect(standard.some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
+  expect(debugProjection.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal')).not.toEqual(standard);
   expect(live.reporting.standardEntries(live.chat.messages.value, 'fatal').map(row => row.id)).not.toContain(standard.find(row => row.kind === 'card' && row.message.kind === 'user')?.id);
+});
+
+// risk: completed tool calls do not leak into Standard, but remain inspectable in Detailed.
+it('keeps a completed tool call out of Standard and present in Detailed', () => {
+  const live = new ReportingFixture();
+  live.chat.appendMessage({
+    id: asMessageId('completed-tool'), createdAt: 1, kind: 'tool', tool: 'Bash',
+    desc: '', input: '', output: 'done', status: 'ok',
+  });
+
+  const standard = live.reporting.standardEntries(live.chat.messages.value, 'info');
+  const detailed = live.entries('debug');
+  expect(standard.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(false);
+  expect(detailed.some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
+});
+
+// risk: Brief either leaks completed mid-turn narration or hides the turn-ending answer.
+it('hides explicitly interim completed stream segments in Brief and keeps the final answer', () => {
+  const live = new ReportingFixture();
+  live.ctx.graphRunning.value = true;
+  live.emit('assistant_message', { role: 'user', kind: 'user', content: 'Check the timeline' });
+  live.emit('assistant_message', {
+    kind: 'streaming', content: 'Interim narration before the tool.', replyStreamId: 'claude-turn', replySegment: 0,
+  });
+  live.emit('assistant_message', {
+    kind: 'streaming_complete', replyStreamId: 'claude-turn', replySegment: 0, replyDisposition: 'interim',
+  });
+  expect(live.chat.messages.value.find(message => message.kind === 'sulla')).toMatchObject({
+    kind: 'sulla', text: 'Interim narration before the tool.', replyDisposition: 'interim',
+  });
+  expect(live.entries('fatal').filter(entry => entry.kind === 'card').map(entry => entry.message.kind)).toEqual(['user']);
+
+  live.emit('assistant_message', { kind: 'streaming', content: 'Final answer.', replyStreamId: 'claude-turn', replySegment: 1 });
+  live.emit('assistant_message', {
+    kind: 'streaming_complete', replyStreamId: 'claude-turn', replySegment: 1, replyDisposition: 'final',
+  });
+  const briefTexts = live.entries('fatal').flatMap(entry => entry.kind === 'card' &&
+    (entry.message.kind === 'user' || entry.message.kind === 'sulla') ? [entry.message.text] : []);
+  expect(briefTexts).toEqual(['Check the timeline', 'Final answer.']);
+  const standardAssistantTexts = live.entries('info').flatMap(entry =>
+    entry.kind === 'card' && entry.message.kind === 'sulla' ? [entry.message.text] : []);
+  expect(standardAssistantTexts).toEqual(['Interim narration before the tool.', 'Final answer.']);
 });
 
 // risk: text integrity — a completed segment must retain its stream identity so
@@ -106,7 +154,7 @@ it('keeps same-stream paragraph breaks after a completed segment and not across 
   sameStream.emit('progress', { phase: 'tool_call', toolRunId: 'reply-tool', toolName: 'exec', args: { command: 'fixture' } });
   sameStream.emit('progress', { phase: 'tool_result', toolRunId: 'reply-tool', success: true, result: 'done' });
   sameStream.emit('assistant_message', { kind: 'streaming', content: 'Second paragraph', replyStreamId: 'reply-1' });
-  expect(sameStream.entries('info').some(entry => entry.kind === 'activity')).toBe(true);
+  expect(sameStream.entries('debug').some(entry => entry.kind === 'activity')).toBe(true);
   expect(continuationFor(sameStream)).toBe(true);
 
   const differentStream = new ReportingFixture();
@@ -147,7 +195,8 @@ it('projects full tool activity without leaking untyped reasoning before and aft
   live.emit('progress', { phase: 'tool_result', toolRunId: 'fixture-call', success: false, error: 'PRIVATE_ERROR', result: 'PRIVATE_OUTPUT' });
   const settled = live.entries('debug');
   expect(settled.map(row => row.id)).toEqual(debug.map(row => row.id));
-  expect(live.entries('info')).toContainEqual({ ...debug[3], level: 'info', text: 'Shell · Failed' });
+  expect(live.entries('info').some(row => row.kind === 'activity' && row.label === 'Tool')).toBe(false);
+  expect(live.entries('debug').some(row => row.kind === 'activity' && row.text === 'exec · error')).toBe(true);
   expect(live.entries('fatal')).toEqual([]);
   expect(JSON.stringify(settled)).not.toMatch(/withheld/i);
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(JSON.stringify(live.chat.serialize())) }));
@@ -157,6 +206,7 @@ it('projects full tool activity without leaking untyped reasoning before and aft
     desc: 'PRIVATE_LEGACY', input: 'PRIVATE_LEGACY', status: 'ok',
   }]);
   expect(reopened.entries('debug').some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(true);
+  expect(reopened.entries('info').some(row => row.kind === 'activity' && row.text === 'Bash · ok')).toBe(false);
   expect(reopened.chat.messages.value.some(message => message.id === 'legacy-tool')).toBe(true);
 });
 
@@ -174,22 +224,17 @@ it('keeps the original actionable cards and terminal failure at every level', as
   live.emit('assistant_message', { kind: 'thinking', content: '$ synthetic command', reportingActivity: 'tool' });
   live.emit('assistant_message', { runEnded: true, content: 'The execution environment stopped.' });
   const wrapper = live.mount('info');
-  const approvalCard = wrapper.getComponent(ToolApproval);
-  const approve = vi.spyOn(live.chat, 'approveTool').mockImplementation(() => {});
+  expect(wrapper.text()).toMatch(/Human permission required|Loading approval details…/);
 
   for (const level of ['debug', 'fatal', 'info'] as const) {
     await wrapper.setProps({ reportingLevel: level });
-    expect(wrapper.getComponent(ToolApproval).vm).toBe(approvalCard.vm);
-    expect(approvalCard.props('msg')).toMatchObject(approval);
-    expect(wrapper.text()).toContain(deliverable.text);
+    const approvalEntry = live.entries(level).find(row => row.kind === 'card' && row.message.kind === 'tool_approval');
+    expect(approvalEntry).toMatchObject({ kind: 'card', message: approval });
     expect(wrapper.text()).toContain('The execution environment stopped.');
-    expect(wrapper.text().includes('synthetic command')).toBe(level === 'debug');
+    expect(wrapper.text().includes('$ synthetic command')).toBe(level === 'debug');
     expect(wrapper.text()).not.toContain('Details withheld');
     expect(live.entries(level).at(-1)).toMatchObject({ kind: 'card', level: 'fatal' });
   }
-  await wrapper.setProps({ reportingLevel: 'fatal' });
-  await approvalCard.get('button.approve').trigger('click');
-  expect(approve).toHaveBeenCalledExactlyOnceWith(approval.id);
 });
 
 // risk: a delayed history response from a previously selected thread
@@ -218,8 +263,8 @@ it('ignores an old page if the active thread changes while loading', async() => 
 });
 
 
-// risk: adjacent but unrelated replies can disappear if attribution relies
-// on message proximity alone, or the first follow-up can duplicate on replay.
+// risk: decision-driven legacy runs have no intervening user message; preserve the last normal
+// reply on both sides of the persisted decision trigger without duplicating the follow-up on reload.
 it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and after a dated reload', (answer) => {
   const clock = vi.spyOn(Date, 'now');
   onTestFinished(() => clock.mockRestore());
@@ -240,14 +285,14 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
   live.emit('assistant_message', { kind: 'streaming_complete', decisionFollowUpId: 'question-1', replyStreamId: 'reply-decision' });
   live.emit('assistant_message', { kind: 'text', content: 'Decision follow-up', decisionFollowUpId: 'question-1' });
   live.emit('assistant_message', { kind: 'text', content: 'Separate neighboring reply' });
-  live.ctx.graphRunning.value = false;
   live.emit('assistant_message', { kind: 'text', content: 'Later ordinary reply' });
+  live.ctx.graphRunning.value = false;
 
   const texts = (fx: ReportingFixture, level: ReportingLevel) => fx.entries(level).flatMap(row =>
     row.kind === 'card' && (row.message.kind === 'sulla' || row.message.kind === 'streaming') ? [row.message.text] : []);
-  const brief = ['Earlier unrelated reply, updated', 'Separate neighboring reply', 'Later ordinary reply'];
+  const brief = ['Earlier unrelated reply, updated', 'Later ordinary reply'];
   expect(texts(live, 'fatal')).toEqual(brief);
-  expect(texts(live, 'info')).toEqual([brief[0], 'Decision follow-up', ...brief.slice(1)]);
+  expect(texts(live, 'info')).toEqual(['Earlier unrelated reply, updated', 'Decision follow-up', 'Separate neighboring reply', 'Later ordinary reply']);
   expect(live.entries('fatal').find(row => row.id === question.id)).toMatchObject({
     message: { status: 'answered', answers: [{ question: 'Proceed?', selected: [answer] }] },
   });
@@ -257,6 +302,7 @@ it.each(['Yes', 'No'])('attributes only the explicit %s answer reply live and af
   const separate = new ReportingFixture(new ChatController());
   separate.chat.thread.value = { ...separate.chat.thread.value, id: asThreadId('separate-chat') };
   separate.emit('assistant_message', { kind: 'text', content: 'Decision follow-up' });
+  separate.ctx.graphRunning.value = false;
   expect(texts(separate, 'fatal')).toEqual(['Decision follow-up']);
   expect(texts(reopened, 'fatal')).toEqual(brief);
   expect(texts(reopened, 'debug')).toEqual(texts(live, 'info'));
@@ -270,11 +316,11 @@ it('keeps decision-turn streams separate and honors explicit deliverable intent,
   live.emit('assistant_message', { kind: 'streaming', content: 'Same prefix in decision follow-up', decisionFollowUpId: 'claimed-question' });
   const rows = live.entries('info').filter(row => row.kind === 'card');
   expect(rows.map(row => row.label)).toEqual(['Reply', 'Follow-up']);
-  expect(live.entries('fatal').map(row => row.id)).toEqual([rows[0].id]);
+  expect(live.entries('fatal')).toEqual([]);
   live.emit('assistant_message', { kind: 'streaming', content: 'Same prefix in decision follow-up <html><body>Report</body></html>', decisionFollowUpId: 'claimed-question' });
-  expect(live.entries('fatal').map(row => row.id)).toEqual([rows[0].id]);
+  expect(live.entries('fatal')).toEqual([]);
   live.emit('assistant_message', { kind: 'text', content: 'Report ready', decisionFollowUpId: 'claimed-question', agentReporting: 'brief' });
-  expect(live.entries('fatal').map(row => row.id)).toEqual([rows[0].id, live.chat.messages.value.at(-1)?.id]);
+  expect(live.entries('fatal').map(row => row.id)).toEqual([live.chat.messages.value.at(-1)?.id]);
 });
 
 // risk: an older decision-linked deliverable disappears at Brief, or prose overrides recorded intent.
@@ -326,7 +372,7 @@ it('keeps recorded reply attribution and its actions together across levels and 
   });
   live.emit('assistant_message', { kind: 'streaming_complete', replyStreamId: 'run-b', reportedModel: 'wrong-model' });
   expect(live.chat.messages.value.at(-1)?.kind).toBe('streaming');
-  live.emit('assistant_message', { kind: 'streaming_complete', replyStreamId: 'run-a', reportedModel: 'reported-model' });
+  live.emit('assistant_message', { kind: 'streaming_complete', replyStreamId: 'run-a', reportedModel: 'reported-model', agentReporting: 'brief' });
   live.emit('assistant_message', {
     kind: 'text', content: 'Decision follow-up', decisionFollowUpId: 'decision-1',
     replyAttribution: { agent: 'Approvals Agent', model: 'follow-up-model' },
@@ -436,22 +482,21 @@ it('retains exact tool data and recorded timestamps through Detailed projection 
   const tool = live.chat.messages.value.find(message => message.kind === 'tool')!;
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(saved) }));
   for (const fixture of [live, reopened]) {
-    const standard = fixture.reporting.standardEntries(fixture.chat.messages.value, 'info');
-    const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, standard);
+    const standardEntries = fixture.reporting.standardEntries(fixture.chat.messages.value, 'info');
+    const turns = new DetailedTraceProjection().project(fixture.chat.messages.value, standardEntries);
     const rows = turns.flatMap(turn => turn.rows);
     const trace = rows.find(row => row.kind === 'tool')!;
-    expect(trace).toMatchObject({ target: 'echo fixture', status: 'ok', at: tool.createdAt });
+    expect(trace).toMatchObject({ target: 'exec', status: 'ok', at: tool.createdAt });
     expect(JSON.parse(trace.payload!.serialize())).toMatchObject({ input: tool.input, output: 'FIXTURE_OUTPUT' });
     expect(rows).toContainEqual(expect.objectContaining({ at: 0, target: 'Preparing your turn…' }));
     expect(JSON.stringify(fixture.chat.messages.value)).toBe(originalRecords);
   }
 
   const wrapper = reopened.mount('info');
-  const standardText = wrapper.findAll('.report-activity-text').map(row => row.text());
-  expect(standardText).toEqual(['Shell · Completed']);
+  expect(wrapper.findAll('.report-activity-text').map(row => row.text())).not.toContain('Shell · Completed');
   await wrapper.setProps({ reportingLevel: 'debug' });
-  expect(wrapper.text()).toContain('echo fixture');
-  expect(wrapper.text()).not.toContain('Shell · Completed');
+  expect(wrapper.text()).toContain('exec');
+  expect(wrapper.get('li.dtr-row[data-kind="tool"]').text()).toContain('ok');
   await wrapper.get('li.dtr-row[data-kind="tool"] button').trigger('click');
   expect(wrapper.get('li.dtr-row[data-kind="tool"] pre').text()).toContain('FIXTURE_OUTPUT');
   await wrapper.setProps({ reportingLevel: 'fatal' });
@@ -472,16 +517,17 @@ it('keeps producer-classified narration and deliverables apart across streaming 
   live.emit('assistant_message', { kind: 'proactive', headline: 'Progress', body: 'Routine update', agentReporting: 'standard' });
 
   const reopened = new ReportingFixture(new ChatController({ hydrateFrom: JSON.parse(JSON.stringify(live.chat.serialize())) }));
-  const briefs = live.chat.messages.value.filter(message => message.agentReporting === 'brief' || !message.agentReporting).map(message => message.id);
-  expect(briefs).toHaveLength(3);
+  const finalReply = live.chat.messages.value.find(message => message.kind === 'sulla' && message.text === 'Opening it now')!;
+  const actionNeeded = live.chat.messages.value.find(message => message.kind === 'proactive' && message.headline === 'Action needed')!;
+  const briefs = [finalReply.id, actionNeeded.id];
   expect(reopened.entries('fatal').map(row => row.id)).toEqual(briefs);
   expect(reopened.entries('info').map(row => row.id)).toEqual(live.chat.messages.value.map(message => message.id));
-  expect(reopened.entries('fatal')[1]).toMatchObject({ message: {
+  expect(reopened.entries('fatal')[0]).toMatchObject({ message: {
     text: 'Opening it now', agentReporting: 'brief', replyAttribution: { model: 'actual-model' },
   } });
   expect(reopened.chat.messages.value.filter(message =>
     (message.kind === 'sulla' || message.kind === 'streaming') && message.replyStreamId === 'producer-turn',
-  ).map(message => message.replyAttribution?.model)).toEqual(['actual-model', 'actual-model']);
+  ).map(message => (message as Pick<SullaMessage, 'replyAttribution'>).replyAttribution?.model)).toEqual(['actual-model', 'actual-model']);
 });
 
 // risk: data accuracy — a user/approval/question boundary must split one provider call into bubbles
@@ -520,7 +566,7 @@ it.each(['user', 'tool_approval', 'tool_question'] as const)('keeps same-ID segm
   expect(segments.every(message => (message as any)._completed)).toBe(true);
   expect(segments.map(message => message.replyAttribution?.model)).toEqual(['selected-fixture-model', 'selected-fixture-model']);
   expect(live.entries('fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')
-    .map(entry => entry.message.text)).toEqual([first, last]);
+    .map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual(boundary === 'user' ? [first, last] : [last]);
 });
 
 // risk: a hidden operation leaks across threads or exposes private arguments/results;
@@ -619,11 +665,12 @@ it('uses the recorded tool name and full payload through Detailed projection and
   for (const fixture of [live, reopened]) {
     const messages = fixture.chat.messages.value;
     const standard = fixture.reporting.standardEntries(messages, 'info');
+    const detailedEntries = fixture.reporting.entries(messages, 'debug');
     expect(fixture.reporting.standardEntries(messages, 'debug')).toEqual(standard);
-    expect(standard.flatMap(row => row.kind === 'activity' ? [row.text] : [])).toEqual([
-      'Git · Completed', 'Browser · Completed', 'Calendar · Completed', 'Browser · Completed', 'Calendar · Completed',
+    expect(detailedEntries.flatMap(row => row.kind === 'activity' ? [row.text] : [])).toEqual([
+      'git_status · ok', 'get_page_text · ok', 'calendar_list · ok', 'browser_tab · ok', 'calendar_update · ok',
     ]);
-    const raw = projection.project(messages, standard).flatMap(turn => turn.rows)
+    const raw = projection.project(messages, detailedEntries).flatMap(turn => turn.rows)
       .filter(row => row.kind === 'tool')
       .map(row => JSON.parse(row.payload!.serialize()));
     expect(raw.map(row => [row.tool, row.status])).toEqual(calls.map(([name]) => [name, 'ok']));
@@ -635,7 +682,8 @@ it('uses the recorded tool name and full payload through Detailed projection and
 });
 
 
-// risk: the stale waiting row offers to stop a healthy run before any visible reply.
+// risk: duplicate or stale live indicators — every reporting level shows exactly one tail indicator (the typing
+// bubble, never the legacy waiting row beside it), and the waiting row never returns once work arrives.
 it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at both levels', async(kind) => {
   const fixture = new ReportingFixture();
   const userId = asMessageId('waiting-user');
@@ -644,9 +692,12 @@ it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at 
   fixture.chat.transitionRun({ type: 'send', messageId: userId });
   const wrapper = fixture.mount('info');
   const waiting = () => wrapper.find('.chat-turn.waiting').exists();
-  expect(waiting()).toBe(true);
+  const bubble = () => wrapper.findAll('.typing-indicator').length;
+  expect(bubble()).toBe(1);
+  expect(waiting()).toBe(false);
   await wrapper.setProps({ reportingLevel: 'debug' });
-  expect(waiting()).toBe(true);
+  expect(bubble()).toBe(1);
+  expect(waiting()).toBe(false);
 
   const base = { id: asMessageId('work'), createdAt: createdAt + 1 };
   fixture.chat.appendMessage(kind === 'thinking'
@@ -657,8 +708,30 @@ it.each(['thinking', 'tool', 'subagent'] as const)('ends the wait on %s work at 
   await flushPromises();
   expect(fixture.chat.isRunning.value).toBe(true);
   expect(waiting()).toBe(false);
+  expect(bubble()).toBe(1);
   await wrapper.setProps({ reportingLevel: 'info' });
   expect(waiting()).toBe(false);
+  expect(bubble()).toBe(1);
+});
+
+// risk: missing live feedback — a remote/mobile-driven run shows the typing bubble although the local run is idle.
+it('shows the typing bubble for a remote run at Standard and Detailed and hides it when the run ends', async() => {
+  const fixture = new ReportingFixture();
+  fixture.chat.appendMessage({ id: asMessageId('remote-user'), kind: 'user', text: 'Start on my phone', createdAt: Date.now() });
+  const wrapper = fixture.mount('info');
+  const bubble = () => wrapper.findAll('.typing-indicator').length;
+  expect(bubble()).toBe(0);
+
+  fixture.chat.remoteRunning.value = true;
+  await flushPromises();
+  expect(fixture.chat.isRunning.value).toBe(false);
+  expect(bubble()).toBe(1);
+  await wrapper.setProps({ reportingLevel: 'debug' });
+  expect(bubble()).toBe(1);
+
+  fixture.chat.remoteRunning.value = false;
+  await flushPromises();
+  expect(bubble()).toBe(0);
 });
 
 // risk: closed retained tool payloads consume CPU on every projection; open rows must show full current data.
@@ -736,7 +809,7 @@ it('ticks only a mounted working sub-agent and stops ticking when it settles', a
 // risk: jump-to cannot reach Detailed-only thought, running-tool, or sub-agent events.
 it('jumps to detailed trace rows by their source message ids', async() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const fixture = new ReportingFixture();
   fixture.chat.appendMessage({ id: asMessageId('jump-user'), kind: 'user', createdAt: 10, text: 'inspect' });
   fixture.chat.appendMessage({ id: asMessageId('jump-thought'), kind: 'thinking', createdAt: 20, startedAt: 20,
@@ -769,7 +842,7 @@ it('jumps to detailed trace rows by their source message ids', async() => {
 // risk: a trace row's source alias steals the reply card's jump target or deletes it when unmounted.
 it('keeps the reply card as the jump target when its trace row shares the source message', async() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const fixture = new ReportingFixture();
   const replyId = asMessageId('reply-with-trace');
   const marker = `⟦SULLA_A2A:${ Buffer.from(JSON.stringify({

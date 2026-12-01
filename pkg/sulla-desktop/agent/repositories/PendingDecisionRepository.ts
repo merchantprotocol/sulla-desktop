@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
 interface DecisionQueryClient {
   query<T>(sql: string, params?: unknown[]): Promise<T[]>;
@@ -51,10 +52,83 @@ export class PendingDecisionRepository {
     return rows[0]?.record;
   }
 
+  /** Latest decision emitted for one delegated task, including an answered or withdrawn one. */
+  async latestBlockerForTask(jobId: string, taskIndex: number): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'kind'='question' AND record#>>'{payload,blockerDecision}'='true'
+        AND record#>>'{payload,blockerJobId}'=$1 AND record#>>'{payload,blockerTaskIndex}'=$2
+      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, [jobId, String(taskIndex)]);
+    return rows[0]?.record;
+  }
+
+  /** Exact task keys with a currently actionable blocker decision. */
+  async openBlockerTaskKeys(jobIds: string[]): Promise<Set<string>> {
+    if (jobIds.length === 0) return new Set();
+    const rows = await this.client.query<{ job_id: string; task_index: string }>(`SELECT DISTINCT
+        record#>>'{payload,blockerJobId}' AS job_id,
+        record#>>'{payload,blockerTaskIndex}' AS task_index
+      FROM human_decisions
+      WHERE record->>'kind'='question' AND record#>>'{payload,blockerDecision}'='true'
+        AND record#>>'{payload,blockerJobId}'=ANY($1::text[])
+        AND status IN ('pending','deferred')
+        AND COALESCE(record->>'attention','active') NOT IN ('answered','dismissed')`, [jobIds]);
+    return new Set(rows.map(row => `${ row.job_id }#${ row.task_index }`));
+  }
+
+  /** Withdraw only an open blocker decision still owned by this exact task. */
+  async dismissBlockerForTask(id: string, jobId: string, taskIndex: number): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
+      SET record=jsonb_set(record, '{attention}', '"dismissed"'), updated_at=NOW()
+      WHERE id=$1 AND record->>'kind'='question' AND record#>>'{payload,blockerDecision}'='true'
+        AND record#>>'{payload,blockerJobId}'=$2 AND record#>>'{payload,blockerTaskIndex}'=$3
+        AND status IN ('pending','deferred')
+        AND COALESCE(record->>'attention','active') NOT IN ('answered','dismissed')
+      RETURNING record`, [id, jobId, String(taskIndex)]);
+    return rows[0]?.record;
+  }
+
   async findById(id: string): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(
       `SELECT record FROM human_decisions WHERE id=$1 LIMIT 1`, [id],
     );
+    return rows[0]?.record;
+  }
+
+  /**
+   * Files publish decisions for one file that a newer request replaces: open ones, and approved
+   * ones whose publish failed (their Files request is still pending and must never apply later).
+   */
+  async openPublishApprovalsForFile(fileId: string): Promise<DecisionRecord[]> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE (status IN ('pending', 'deferred') OR (status = 'approved' AND record#>>'{payload,publishApprovalStatus}' = 'failed'))
+        AND record->>'kind'='approval'
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,fileId}'=$1
+      ORDER BY (record->>'createdAt')::bigint ASC,id ASC`, [fileId]);
+    return rows.map(row => row.record);
+  }
+
+  /**
+   * Publish decisions whose Files action is still owed after a restart. Only records written by
+   * the publish-approval flow qualify (they carry publishApprovalStatus); older history is left alone.
+   */
+  async publishApprovalsToApply(limit: number): Promise<DecisionRecord[]> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,publishApprovalStatus}' IS NOT NULL
+        AND ((status = 'approved' AND (record#>>'{payload,publishApprovalStatus}' = 'pending'
+              OR (record#>>'{payload,publishApprovalStatus}' = 'failed' AND record#>>'{payload,publishOutcome,retryable}' = 'true')))
+          OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL))
+      ORDER BY (record->>'createdAt')::bigint ASC, id ASC LIMIT $1`, [limit]);
+    return rows.map(row => row.record);
+  }
+
+  /** The newest publish request for the same file created after this one, if any. */
+  async newerPublishApprovalForFile(fileId: string, createdAt: number, excludeId: string): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+        AND record#>>'{payload,fileId}'=$1 AND id <> $3 AND (record->>'createdAt')::bigint > $2
+      ORDER BY (record->>'createdAt')::bigint DESC, id DESC LIMIT 1`, [fileId, createdAt, excludeId]);
     return rows[0]?.record;
   }
 
@@ -84,15 +158,25 @@ export class PendingDecisionRepository {
     return rows.map(row => row.id);
   }
 
+  /** One ancestry step for card placement: whether this delegated thread has its own visible tab, and its parent chat. */
+  async cardHop(threadId: string): Promise<DecisionCardHop | null> {
+    const rows = await this.client.query<DecisionCardHop>(`SELECT j.parent_thread_id AS "parentThreadId", j.parent_channel AS "parentChannel",
+        (j.visibility = 'tab' OR task.value->>'visibility' = 'tab' OR COALESCE((task.value->>'promotedToTab')::boolean, FALSE)) AS visible
+      FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) AS task(value)
+      WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
+    return rows[0] ?? null;
+  }
+
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
     const rows = await this.client.query<AgentJobTaskTarget>(`SELECT j.job_id AS "jobId", j.status AS "jobStatus",
-        task.ordinality - 1 AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
+        (task.ordinality - 1)::int AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
         j.parent_channel AS "parentChannel", j.parent_thread_id AS "parentThreadId",
         j.parent_job_id AS "parentJobId", task.value->>'spawnMode' AS "spawnMode",
         task.value->>'label' AS label, task.value->>'agentId' AS "agentId"
       FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
       WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
-    return rows[0] ?? null;
+    // WITH ORDINALITY is bigint, which the driver returns as a string; routing compares task indexes strictly.
+    return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;
   }
 
   /** Persist expiry transitions and return the authoritative records to every subscribed consumer. */
@@ -187,6 +271,24 @@ export class PendingDecisionRepository {
     return rows.map(row => row.record);
   }
 
+  /** Bounded history for the root transcript: only durable descendants, never a chat-wide inbox dump. */
+  async listDescendantTranscriptHistory(conversationId: string, limit = 1_000): Promise<DecisionRecord[]> {
+    const boundedLimit = Math.max(1, Math.min(1_000, Math.trunc(limit) || 1));
+    const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
+      WHERE record->>'conversationId'<>$1
+        AND COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1
+        AND record->>'kind' IN ('approval','question')
+        AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NULL
+        AND NOT (
+          status NOT IN ('answered','approved','denied')
+          AND COALESCE(record->>'attention','') NOT IN ('dismissed','answered')
+          AND ((record->>'kind'='question' AND (record->>'attention'='active' OR status IN ('pending','deferred')))
+            OR (record->>'kind'='approval' AND status IN ('pending','deferred') AND (record->>'expiresAt')::bigint>$3))
+        )
+      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT $2`, [conversationId, boundedLimit, Date.now()]);
+    return rows.map(row => row.record);
+  }
+
   async dismiss(id: string, conversationId: string): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
       SET record = jsonb_set(record, '{attention}', '"dismissed"'), updated_at = NOW()
@@ -215,7 +317,10 @@ export class PendingDecisionRepository {
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
         AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb))
+          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
+          -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
+          -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
+          OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($8::jsonb->>'kind'='human' OR ($11::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$11 AND record#>>ARRAY['route','chain',$11::text,'threadId']=$13))

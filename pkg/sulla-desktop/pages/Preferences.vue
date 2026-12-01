@@ -11,10 +11,12 @@
 import { computed, nextTick, onBeforeMount, onBeforeUnmount, ref, watch } from 'vue';
 import { useStore } from 'vuex';
 
+import ConfigurationLoadState from '@pkg/components/settings/ConfigurationLoadState.vue';
 import PrefIcon from '@pkg/components/settings/PrefIcon.vue';
 import AccountSection from '@pkg/components/settings/sections/AccountSection.vue';
 import AdvancedSection from '@pkg/components/settings/sections/AdvancedSection.vue';
 import AppearanceSection from '@pkg/components/settings/sections/AppearanceSection.vue';
+import CustomizationsSection from '@pkg/components/settings/sections/CustomizationsSection.vue';
 import DockerSection from '@pkg/components/settings/sections/DockerSection.vue';
 import ExtensionsSection from '@pkg/components/settings/sections/ExtensionsSection.vue';
 import FilesSection from '@pkg/components/settings/sections/FilesSection.vue';
@@ -27,7 +29,9 @@ import ThreatProtectionSection from '@pkg/components/settings/sections/ThreatPro
 import VoiceSection from '@pkg/components/settings/sections/VoiceSection.vue';
 import WorkflowsSection from '@pkg/components/settings/sections/WorkflowsSection.vue';
 import { useEngineSettings } from '@pkg/composables/preferences/useEngineSettings';
+import { useConfigurationLoad } from '@pkg/composables/useConfigurationLoad';
 import { useTheme } from '@pkg/composables/useTheme';
+import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { PREFERENCES_NAV, PreferencesSectionId, resolvePreferencesSection } from '@pkg/utils/preferencesModel';
 
@@ -42,10 +46,12 @@ useTheme();
 
 const store = useStore();
 const engine = useEngineSettings();
+const buildIdentity = new BuildIdentityDisplay();
 
 const SECTIONS: Record<PreferencesSectionId, unknown> = {
   general:     GeneralSection,
   appearance:  AppearanceSection,
+  customizations: CustomizationsSection,
   models:      ModelsSection,
   personality: PersonalitySection,
   heartbeat:   HeartbeatSection,
@@ -64,6 +70,7 @@ const SECTIONS: Record<PreferencesSectionId, unknown> = {
 const KEYWORDS: Record<PreferencesSectionId, string> = {
   general:     'startup login background menu bar icon quit window updates release notes',
   appearance:  'theme color colour dark light mode noir',
+  customizations: 'custom customize optional feature chat drawer side panel',
   models:      'provider model anthropic openai grok ollama backup fallback retries timeout api key',
   personality: 'name instructions soul system prompt user',
   heartbeat:   'heartbeat interval autonomous',
@@ -79,8 +86,6 @@ const KEYWORDS: Record<PreferencesSectionId, string> = {
 };
 
 const STORAGE_KEY = 'sulla.preferences.section';
-const loaded = ref(false);
-const loadFailed = ref(false);
 const query = ref('');
 const current = ref<PreferencesSectionId>(resolvePreferencesSection(localStorage.getItem(STORAGE_KEY)) ?? 'general');
 const version = ref('');
@@ -128,18 +133,17 @@ function onUpdaterState(_event: unknown, state: { currentVersion: string, update
   updateAvailable.value = state.updateAvailable;
 }
 
-async function load() {
-  loaded.value = false;
-  try {
-    await store.dispatch('credentials/fetchCredentials');
-    await store.dispatch('preferences/fetchPreferences');
-    await store.dispatch('preferences/fetchLocked');
-    loadFailed.value = !!store.getters['preferences/hasError'];
-  } catch {
-    loadFailed.value = true;
-  }
-  loaded.value = true;
-}
+const displayVersion = computed(() => buildIdentity.withVersion(version.value));
+
+const { loading, error: loadError, start: load } = useConfigurationLoad(async() => {
+  // These reads use the local command server, not the VM database.
+  await store.dispatch('credentials/fetchCredentials');
+  store.commit('preferences/SET_HAS_ERROR', false);
+  const preferencesStatus = await store.dispatch('preferences/fetchPreferences');
+  const lockedStatus = await store.dispatch('preferences/fetchLocked');
+  if ([preferencesStatus, lockedStatus].some(status => [502, 503, 504].includes(status))) return false;
+  if (store.getters['preferences/hasError']) throw new Error('Couldn’t load preferences.');
+});
 
 onBeforeMount(() => {
   ipcRenderer.on('updater:state', onUpdaterState);
@@ -212,7 +216,7 @@ onBeforeUnmount(() => {
               class="dot"
               :class="{ warn: updateAvailable }"
             />
-            <span>Sulla Desktop <b>{{ version }}</b></span>
+            <span :title="buildIdentity.fullShaTooltip">Sulla Desktop <b>{{ displayVersion }}</b></span>
             <span class="r">{{ updateAvailable ? 'Update ready' : 'Latest' }}</span>
           </div>
         </div>
@@ -224,31 +228,12 @@ onBeforeUnmount(() => {
           class="page"
           :class="{ narrow: current !== 'models' }"
         >
-          <div
-            v-if="!loaded"
-            class="loading"
-          >
-            Loading preferences…
-          </div>
-          <div
-            v-else-if="loadFailed"
-            class="alert"
-          >
-            <PrefIcon name="alert" />
-            <div class="x">
-              <b>Sulla couldn’t load your preferences.</b>
-              <span>The settings service didn’t answer. Try again in a moment.</span>
-            </div>
-            <div class="r">
-              <button
-                type="button"
-                class="btn"
-                @click="load"
-              >
-                Try again
-              </button>
-            </div>
-          </div>
+          <ConfigurationLoadState
+            v-if="loading || loadError"
+            label="Loading preferences…"
+            :error="loadError ? 'Couldn’t load preferences.' : ''"
+            @retry="load"
+          />
           <component
             :is="sectionComponent"
             v-else

@@ -51,6 +51,7 @@ import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking'
 import { agentWindowFromSender, isTrustedStartupSender } from '@pkg/window/agentWindowTrust';
 import { BROWSER_SESSION_PARTITION } from '@pkg/main/browserTabs/browserSession';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
+import { DesktopBuildIdentityStartupLogger } from '@pkg/main/startup/DesktopBuildIdentityStartupLogger';
 
 import { Help } from '@pkg/config/help';
 import * as settings from '@pkg/config/settings';
@@ -103,6 +104,7 @@ import { jsonStringifyWithWhiteSpace } from '@pkg/utils/stringify';
 import { sullaLog } from '@pkg/utils/sullaLog';
 import { RecursivePartial, RecursiveReadonly } from '@pkg/utils/typeUtils';
 import { getVersion } from '@pkg/utils/version';
+import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 import * as window from '@pkg/window';
 import { FirstRunCoordinator } from '@pkg/main/FirstRunCoordinator';
 import { e2eTrace } from '@pkg/main/e2eTrace';
@@ -163,6 +165,7 @@ Electron.app.on('open-url', (event, url) => {
 });
 
 clearLoggingDirectory();
+new DesktopBuildIdentityStartupLogger(console, () => Electron.app.getVersion(), __SULLA_BUILD_COMMIT__, __SULLA_EXPECTED_VAULT_IMAGE__).log();
 
 const SNAPSHOT_OPERATION = 'Snapshot operation in progress';
 
@@ -232,7 +235,7 @@ if (process.platform === 'linux') {
 // Scheme must be registered before the app is ready
 Electron.protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { secure: true, standard: true } },
-  { scheme: 'sulla-files-media', privileges: { secure: true, standard: true, supportFetchAPI: true } },
+  { scheme: 'sulla-files-media', privileges: { secure: true, standard: true, supportFetchAPI: true, stream: true } },
   { scheme: 'sulla-files-preview', privileges: { secure: true, standard: true, supportFetchAPI: true } },
 ]);
 
@@ -908,7 +911,7 @@ async function initUI() {
     // also needs to be updated in electron-builder.yml
     copyright:          'Copyright © 2025-2026 Merchant Protocol LLC',
     applicationName:    `${ Electron.app.name } by Merchant Protocol`,
-    applicationVersion: `Version ${ await getVersion() }`,
+    applicationVersion: `Version ${ new BuildIdentityDisplay().withVersion(await getVersion()) }`,
     iconPath:           path.join(paths.resources, 'icons', 'sulla-app-icon.png'),
   });
 

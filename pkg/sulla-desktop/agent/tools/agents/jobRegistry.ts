@@ -54,12 +54,39 @@ export interface AgentJobResult {
   };
 }
 
+/** Sanitized, durable evidence captured immediately before a CLI stall is terminated. */
+export interface AgentCliStallEvidence {
+  recordedAt: string;
+  provider: 'codex' | 'claude-code';
+  jobId: string;
+  taskIndex: number;
+  threadId: string;
+  events: Array<{ timestamp: string; type: string }>;
+  toolsInFlight: Array<{ name: string; startedAt: string }>;
+  child: { pid: number | null; providerPid: number | null; alive: boolean; exitCode: number | null; signal: NodeJS.Signals | null };
+  stderrTail: string;
+  lastProviderRetry: { status: 429 | 503; timestamp: string } | null;
+  promptLength: number;
+  processRssBytes: number | null;
+  cgroupMemory: { currentBytes: number | null; maxBytes: number | 'max' | null } | null;
+  suspendMarks: { lastSuspendAt: string | null; lastResumeAt: string | null };
+  appStartedAt: string;
+}
+
 export interface AgentJobTask extends ResultTracking {
+  /** Fingerprint of source supplied by Sulla for an independent inline review. */
+  inlineReviewDigest?: string;
+  /** Original implementation and byte fingerprint supplied to an acceptance worker. */
+  inlineAcceptanceSource?: import('../../../shared/agentResults/AgentResultCard').ResultReference & { digest: string };
+  workflowStep?: import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
+  responseModels?: import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue[];
   agentId:    string;
   label:      string;
   prompt:     string;
   /** Per-run routing overrides required to rehydrate this exact agent. */
   workerModelRoute?:      import('../../languagemodels/workerModelBindings').WorkerModelRoute;
+  /** Selection on the original, inherited execution path, preserved for a parked wake. */
+  inheritedModel?: import('../../languagemodels/modelRouter').ModelCandidate;
   /** Exact worker CLI selection captured when this task was created; absent on legacy tasks. */
   providerCliSnapshot?:   import('../../../shared/providerCliSelection').ProviderCliSnapshot;
   provider?: string;
@@ -112,6 +139,8 @@ export interface AgentJobTask extends ResultTracking {
   reopenCount?: number;
   /** Opaque ownership token while a reopened generation is active. */
   reopenLeaseId?: string;
+  /** Why a Codex/Claude CLI stall was declared; never includes tool arguments or prompt content. */
+  cliStallEvidence?: AgentCliStallEvidence;
 }
 
 export interface OrphanedChildNotice {
@@ -164,8 +193,6 @@ export const createJob = (...args: Parameters<typeof agentJobProvider.service.cr
 export const updateJobTask = (...args: Parameters<typeof agentJobProvider.service.updateJobTask>) => agentJobProvider.service.updateJobTask(...args);
 export const getJobsForParentThread = (...args: Parameters<typeof agentJobProvider.service.getJobsForParentThread>) => agentJobProvider.service.getJobsForParentThread(...args);
 export const dismissJobTask = (...args: Parameters<typeof agentJobProvider.service.dismissJobTask>) => agentJobProvider.service.dismissJobTask(...args);
-export const registerJobWatcher = (...args: Parameters<typeof agentJobProvider.service.registerJobWatcher>) => agentJobProvider.service.registerJobWatcher(...args);
-export const releaseJobWatcher = (...args: Parameters<typeof agentJobProvider.service.releaseJobWatcher>) => agentJobProvider.service.releaseJobWatcher(...args);
 export const getTaskAbortSignal = (...args: Parameters<typeof agentJobProvider.service.getTaskAbortSignal>) => agentJobProvider.service.getTaskAbortSignal(...args);
 export const abortJob = (...args: Parameters<typeof agentJobProvider.service.abortJob>) => agentJobProvider.service.abortJob(...args);
 export const stopJobTask = (...args: Parameters<typeof agentJobProvider.service.stopJobTask>) => agentJobProvider.service.stopJobTask(...args);
@@ -180,6 +207,7 @@ export const parkJobTask = (...args: Parameters<typeof agentJobProvider.service.
 export const resumeParkedJob = (...args: Parameters<typeof agentJobProvider.service.resumeParkedJob>) => agentJobProvider.service.resumeParkedJob(...args);
 export const completeJob = (...args: Parameters<typeof agentJobProvider.service.completeJob>) => agentJobProvider.service.completeJob(...args);
 export const recordTaskCompletion = (...args: Parameters<typeof agentJobProvider.service.recordTaskCompletion>) => agentJobProvider.service.recordTaskCompletion(...args);
+export const recordTaskCompletionOnce = (...args: Parameters<typeof agentJobProvider.service.recordTaskCompletionOnce>) => agentJobProvider.service.recordTaskCompletionOnce(...args);
 export const markTaskCompletionDelivered = (...args: Parameters<typeof agentJobProvider.service.markTaskCompletionDelivered>) => agentJobProvider.service.markTaskCompletionDelivered(...args);
 export const markCompletionDelivered = (...args: Parameters<typeof agentJobProvider.service.markCompletionDelivered>) => agentJobProvider.service.markCompletionDelivered(...args);
 export const getPendingCompletions = (...args: Parameters<typeof agentJobProvider.service.getPendingCompletions>) => agentJobProvider.service.getPendingCompletions(...args);

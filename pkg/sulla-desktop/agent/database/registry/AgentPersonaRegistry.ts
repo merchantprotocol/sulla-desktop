@@ -8,20 +8,35 @@ import { computed, reactive } from 'vue';
 
 import type { PersonaEmotion, PersonaStatus, PersonaTemplateId } from '@pkg/agent';
 import { AgentPersonaService } from '@pkg/agent';
+import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+
+/** The only remote A2A metadata the chat transcript is allowed to consume. */
+export interface RemoteA2aMessageMetadata {
+  remoteA2a?: A2aInboundEnvelope;
+  remoteA2aStop?: RemoteA2aStopMetadata;
+}
 
 export interface ChatMessage {
   id:        string;
+  createdAt?: number;
   channelId: string;
   threadId?: string;
   role:      'user' | 'assistant' | 'error' | 'system';
   content:   string;
+  metadata?: RemoteA2aMessageMetadata;
   readinessCleared?: boolean;
   terminalRunError?: boolean;
   decisionFollowUpId?: string;
   chatToolActivity?: import('../../tools/ChatToolReporting').ChatToolActivity;
   agentReporting?: 'brief' | 'standard';
   reportingActivity?: 'status' | 'tool';
+  /** Wire event IDs folded into this thought record, including its first chunk. */
+  thinkingEventIds?: string[];
   replyStreamId?: string;
+  /** Text segment of the reply stream; a closed bubble reopens only for its own segment. */
+  replySegment?: number;
+  /** Whether this closed text segment is a turn-ending answer or interim narration. */
+  replyDisposition?: 'interim' | 'final';
   replyAttribution?: { agent?: string; model?: string };
   modelStatus?:      import('../../../shared/agentState/AgentModelStatus').AgentModelStatusValue;
   voiceIdentity?: { voiceId: string; voiceLabel: string; isOwner: boolean; score: number };
@@ -136,6 +151,10 @@ export interface ChatMessage {
       question:     string;
       header?:      string;
       multiSelect?: boolean;
+      task?:        boolean;
+      command?:     string;
+      /** Open-text question: answered in the human's own words, may have no options. */
+      freeText?:    boolean;
       options:      Array<{ label: string; description?: string }>;
     }>;
   };

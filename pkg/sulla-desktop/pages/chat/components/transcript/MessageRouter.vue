@@ -16,7 +16,9 @@
   v-if ladders and keeps kinds orthogonal.
 -->
 <template>
-  <InlineFileMessage v-if="msg.kind === 'inline_file_reference'" :reference="{ fileId: msg.fileId, collectionId: msg.collectionId, toolCallId: msg.toolCallId, threadId: msg.threadId }" />
+  <A2aMessage      v-if="msg.metadata?.remoteA2a || msg.metadata?.remoteA2aStop" :msg="msg" />
+  <InlineFileMessage v-else-if="msg.kind === 'inline_file_reference'" :reference="{ fileId: msg.fileId, collectionId: msg.collectionId, toolCallId: msg.toolCallId, threadId: msg.threadId }" />
+  <PaneReferenceChip v-else-if="msg.kind === 'pane_reference'" :msg="msg" />
   <TurnUser        v-else-if="msg.kind === 'user'"          :msg="msg" @edit="onEdit" />
   <TurnSulla       v-else-if="msg.kind === 'sulla'"    :msg="msg"
     @regenerate="controller.regenerate(msg.id)"
@@ -37,6 +39,12 @@
     <button v-if="checking && decisions.inlineReadFailed.value" type="button" @click="decisions.refreshInline">Retry loading request</button>
   </div>
   <div v-else-if="decisionId && (mainDecisionTranscript || msg.kind === 'tool_approval') && (!inboxRecord || inlineRecord) && (msg.kind === 'tool_approval' || msg.kind === 'tool_question')">
+    <DecisionRequestContext
+      v-if="descendantContextRecord"
+      :record="descendantContextRecord"
+      :task="msg.kind === 'tool_question' && TaskAsks.isTask(msg)"
+      :now="decisions.now.value"
+    />
     <ToolApproval
       v-if="msg.kind === 'tool_approval'"
       :msg="approvalMessage(msg)" :now="decisions.now.value" :blocked="blocked"
@@ -58,6 +66,8 @@
     />
     <button v-if="checking && decisions.inlineReadFailed.value" type="button" @click="decisions.refreshInline">Retry loading request</button>
   </div>
+  <!-- A publish approval always shows its own card (exact draft, then the ask), never a For You reference. -->
+  <ToolApproval v-else-if="msg.kind === 'tool_approval' && publishInboxRecord" :msg="msg" :decision="publishInboxRecord" :now="decisions.now.value" />
   <DecisionReference v-else-if="inboxRecord && (msg.kind === 'tool_question' || msg.kind === 'tool_approval')" :msg="msg" />
   <ToolApproval v-else-if="msg.kind === 'tool_approval' && !decisionId" :msg="msg" :now="decisions.now.value" />
   <ToolTask v-else-if="TaskAsks.isTask(msg)" :msg="msg" :draft="questionDraft(msg)" />
@@ -80,9 +90,13 @@
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 import DecisionReference from './DecisionReference.vue';
+import DecisionRequestContext from '../tool/DecisionRequestContext.vue';
 import InlineReplyBody from './InlineReplyBody.vue';
 import InlineFileMessage from '../files/InlineFileMessage.vue';
+import PaneReferenceChip from './PaneReferenceChip.vue';
+import A2aMessage      from '../channel/A2aMessage.vue';
 import ErrorCard       from './ErrorCard.vue';
 import NoticeCard      from './NoticeCard.vue';
 import TtsIndicator    from './TtsIndicator.vue';
@@ -113,29 +127,45 @@ const mainDecisionTranscript = inject('chat:main-decision-transcript', ref(false
 const decisionId = computed(() => props.msg.kind === 'tool_question' ? props.msg.questionId :
   props.msg.kind === 'tool_approval' ? props.msg.approvalId : undefined);
 const inboxRecord = computed(() => decisions.decisions.value.find(record => record.id === decisionId.value));
+const publishInboxRecord = computed(() => props.msg.kind === 'tool_approval' && inboxRecord.value &&
+  PublishApprovalViewBuilder.isPublishApproval(inboxRecord.value) ? inboxRecord.value : undefined);
 const inlineRecord = computed(() => {
   const kind = props.msg.kind === 'tool_question' ? 'question' : 'approval';
   const canInline = mainDecisionTranscript.value || props.msg.kind === 'tool_approval';
   const record = canInline && decisionId.value ? decisions.inlineRecord(decisionId.value, kind) : undefined;
   return record?.kind === kind ? record : undefined;
 });
+const descendantContextRecord = computed(() => {
+  if (!mainDecisionTranscript.value || !inlineRecord.value) return undefined;
+  const conversationId = controller.thread.value.backendThreadId ?? controller.thread.value.id;
+  const record = inlineRecord.value;
+  return record.conversationId !== conversationId && record.relatedConversationIds?.includes(conversationId) &&
+    !record.payload?.filesPublishRequestId ? record : undefined;
+});
 const checking = computed(() => !!((mainDecisionTranscript.value || props.msg.kind === 'tool_approval') && decisionId.value && decisions.checkingInline(decisionId.value)));
 const decisionCardKey = computed(() => inlineRecord.value ? 'saved' : checking.value ? 'loading' : 'original');
 const blocked = computed(() => checking.value || !!(inlineRecord.value && decisions.busy(inlineRecord.value.id)));
-const active = computed(() => !!inlineRecord.value && DecisionAttention.active(inlineRecord.value, decisions.now.value));
+const answerable = computed(() => {
+  const record = inlineRecord.value;
+  if (!record) return false;
+  return record.kind === 'question'
+    ? DecisionAttention.acceptsHumanAnswer(record, decisions.now.value)
+    : DecisionAttention.humanActionable(record, decisions.now.value);
+});
 const decisionLabel = computed(() => {
   const record = inlineRecord.value;
   if (!record) return undefined;
+  if (DecisionAttention.heldByAgent(record, decisions.now.value)) return 'Waiting on agent';
   if (record.kind === 'approval' && (record.status === 'expired' || record.expiresAt <= decisions.now.value)) return 'Expired';
   // Keep the original Done/Replied or Answered state for a finished answer.
   if (record.status === 'answered' || record.answerDelivery === 'delivered') return undefined;
-  if (active.value && record.status === 'expired' && !record.answerDelivery) return 'Sulla stopped waiting. Your answer will be queued in this chat.';
-  return !active.value || record.answerDelivery ? DecisionAttention.label(record, decisions.now.value) : undefined;
+  if (answerable.value && record.status === 'expired' && !record.answerDelivery) return 'Sulla stopped waiting. Your answer will be queued in this chat.';
+  return !answerable.value || record.answerDelivery ? DecisionAttention.label(record, decisions.now.value) : undefined;
 });
 function approvalMessage(message: ToolApprovalMessage): ToolApprovalMessage {
   const record = inlineRecord.value;
   if (!record) return message;
-  const decision = record.status === 'approved' || record.status === 'denied' ? record.status : active.value ? 'pending' : 'timed_out';
+  const decision = record.status === 'approved' || record.status === 'denied' ? record.status : answerable.value ? 'pending' : 'timed_out';
   const presentation = record.approvalPresentation;
   return {
     ...message,
@@ -152,12 +182,12 @@ function approvalMessage(message: ToolApprovalMessage): ToolApprovalMessage {
 function questionMessage(message: ToolQuestionMessage): ToolQuestionMessage {
   const record = inlineRecord.value;
   if (!record) return message;
-  const status = active.value ? 'pending' : (record.status === 'answered' || record.attention === 'answered' || record.answers?.length) ? 'answered' : 'timed_out';
+  const status = answerable.value ? 'pending' : (record.status === 'answered' || record.attention === 'answered' || record.answers?.length) ? 'answered' : 'timed_out';
   return {
     ...message,
     status,
     expiresAt: record.expiresAt,
-    answers: active.value ? undefined : record.answers,
+    answers: answerable.value ? undefined : record.answers,
     resolutionError: decisions.actionError(record.id),
     resolutionNote: undefined,
   };

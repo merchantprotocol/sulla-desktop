@@ -4,17 +4,14 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * ask_user_question — pause the agent and ask the user one or more
- * multiple-choice questions. The chat transcript renders an interactive
- * card in For You. The tool returns its saved receipt immediately; the
- * actual answer is delivered later through the existing durable chat inbox.
+ * ask_user_question — save one or more persistent decision questions. The
+ * question shows as an answerable card in this chat and in Decide. Plain questions
+ * from delegated agents route to their parent first; the tool returns a
+ * receipt immediately and the answer arrives later through the durable inbox.
  *
- * This is the single "pause and ask the human" tool. Use it when you need
- * the user to *choose* between concrete options, supply a small piece of
- * information, or give a yes/no go-ahead (offer Approve / Deny options)
- * before you can proceed. It is sent to EVERY model — not the Sulla CLI
- * catalog — so any provider can call it, and claude-code reciprocates its
- * own native AskUserQuestion through the matching MCP tool.
+ * This is the single logical question tool exposed both as an in-process
+ * graph tool and through the Sulla CLI catalog. Its caller identity is the
+ * current graph/session, so a delegated child never asks as its root chat.
  */
 
 import { BaseTool, type InputSchemaDef, type ToolResponse } from '../base';
@@ -28,7 +25,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions in For You and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
+  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -42,6 +39,7 @@ export class AskUserQuestionWorker extends BaseTool {
           multiSelect: { type: 'boolean', description: 'Set true to let the user pick multiple options. Default false (single choice).' },
           task:        { type: 'boolean', description: 'Set true when you need the user to DO something you cannot (run a command on their Mac, set a secret, sign in, approve something outside Sulla). Renders a task card with a Done button; options default to Done.' },
           command:     { type: 'string', description: 'For a task: the exact shell command for the user to run, shown with a Copy button. Never include secret values.' },
+          freeText:    { type: 'boolean', optional: true, description: 'Set true for an open-text question the user answers in their own words. Options become optional suggestions.' },
           options:     {
             type:        'array',
             description: '2–4 distinct options the user can choose from.',
@@ -69,12 +67,12 @@ export class AskUserQuestionWorker extends BaseTool {
       return { successBoolean: false, responseString: error };
     }
 
-    const { record, reused, parked } = await decisionService.requestQuestion({
+    const { record, parked } = await decisionService.requestQuestion({
       title: questions[0].question, questions,
       conversationId: this.state?.metadata?.threadId || '',
       channel: this.state?.metadata?.wsChannel || '',
     }, this.state?.metadata?.options?.abort?.signal);
-    if (!reused) await this.emitMessage('', 'tool_question', { toolQuestion: { questionId: record.id, questions } });
+    // DecisionService saved and delivered this decision's one chat card; the tool returns a receipt only.
     return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), parked, new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }
 }

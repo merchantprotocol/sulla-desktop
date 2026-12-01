@@ -6,9 +6,11 @@
 import { BrowserWindow } from 'electron';
 import { CLOUD_RELAY_BASE } from './cloudEndpoints';
 import { ConversationServersLiveEventBridge } from './ConversationServersLiveEventBridge';
+import { ConversationAgentDmLiveEventBridge } from './ConversationAgentDmLiveEventBridge';
 import { getCurrentAccessToken, getCurrentUserId, isCloudSignedIn } from '../sullaCloudAuth';
 
 export interface LiveEvent { type:string; topic:string; id?:string; orgId?:string }
+export type CloudLiveConnectedListener = () => void | Promise<void>;
 interface SocketPort { addEventListener(type:string, listener:(event:any)=>void):void; send(data:string):void; close():void; readyState?:number }
 interface Deps {
   token:()=>Promise<string|null>; userId:()=>Promise<string>; signedIn:()=>Promise<boolean>;
@@ -21,7 +23,13 @@ interface Deps {
 export class CloudLiveEventsClient {
   private running=false; private socketPort:SocketPort|null=null; private user=''; private attempt=0;
   private reconnectTimer?:ReturnType<typeof setTimeout>; private pingTimer?:ReturnType<typeof setInterval>;
+  private readonly connectedListeners=new Set<CloudLiveConnectedListener>();
   constructor(private readonly deps:Deps) {}
+  onConnected(listener:CloudLiveConnectedListener):()=>void {
+    this.connectedListeners.add(listener);
+    if(this.socketPort?.readyState===1)this.notifyConnected(listener);
+    return ()=>this.connectedListeners.delete(listener);
+  }
   start():void { if(this.running)return; this.running=true; void this.connect() }
   stop():void { this.running=false; this.user=''; if(this.reconnectTimer)this.clearTimeout(this.reconnectTimer); if(this.pingTimer)this.clearInterval(this.pingTimer); this.reconnectTimer=undefined;this.pingTimer=undefined;const ws=this.socketPort;this.socketPort=null;ws?.close() }
   private async connect():Promise<void> {
@@ -33,7 +41,7 @@ export class CloudLiveEventsClient {
       if(this.user&&this.user!==user){this.stop();return}
       this.user=user;
       const ws=this.deps.socket(`${CLOUD_RELAY_BASE}/live/ws?token=${encodeURIComponent(token)}`);this.socketPort=ws;
-      ws.addEventListener('open',()=>{if(!this.running||this.socketPort!==ws)return;this.attempt=0;this.pingTimer=this.setInterval(()=>{try{ws.send(JSON.stringify({type:'ping'}))}catch{this.schedule() }},30_000)});
+      ws.addEventListener('open',()=>{if(!this.running||this.socketPort!==ws)return;this.attempt=0;this.pingTimer=this.setInterval(()=>{try{ws.send(JSON.stringify({type:'ping'}))}catch{this.schedule() }},30_000);this.notifyConnected()});
       ws.addEventListener('message',event=>{if(!this.running||this.socketPort!==ws)return;let payload:unknown;try{payload=JSON.parse(String(event.data))}catch{return}if(!payload||typeof payload!=='object')return;const data=payload as LiveEvent;if(data.type==='connected'||data.type==='pong')return;if(typeof data.topic==='string')this.deps.dispatch(data)});
       ws.addEventListener('close',()=>{if(this.socketPort!==ws)return;this.socketPort=null;if(this.pingTimer)this.clearInterval(this.pingTimer);this.pingTimer=undefined;this.schedule()});
       ws.addEventListener('error',()=>{if(this.socketPort===ws){ws.close()}});
@@ -44,11 +52,16 @@ export class CloudLiveEventsClient {
   private clearTimeout(timer:ReturnType<typeof setTimeout>):void{(this.deps.clearTimeout??clearTimeout)(timer)}
   private setInterval(fn:()=>void,ms:number):ReturnType<typeof setInterval>{return(this.deps.setInterval??setInterval)(fn,ms)}
   private clearInterval(timer:ReturnType<typeof setInterval>):void{(this.deps.clearInterval??clearInterval)(timer)}
+  private notifyConnected(listener?:CloudLiveConnectedListener):void{
+    const listeners=listener?[listener]:[...this.connectedListeners];
+    for(const connected of listeners)try{void Promise.resolve(connected()).catch(error=>console.warn('[CloudLiveEventsClient] connected listener failed:',error instanceof Error?error.message:'unknown error'))}catch(error){console.warn('[CloudLiveEventsClient] connected listener failed:',error instanceof Error?error.message:'unknown error')}
+  }
 }
 
-const conversationEvents = new ConversationServersLiveEventBridge(channelId => {for(const win of BrowserWindow.getAllWindows()){try{win.webContents.send('conversation-servers:changed',{channelId})}catch{/* window gone */}}});
+export const conversationServersLiveEventBridge = new ConversationServersLiveEventBridge(channelId => {for(const win of BrowserWindow.getAllWindows()){try{win.webContents.send('conversation-servers:changed',{channelId})}catch{/* window gone */}}});
+export const conversationAgentDmLiveEventBridge = new ConversationAgentDmLiveEventBridge();
 
 export const CloudLiveEvents = new CloudLiveEventsClient({
   token:getCurrentAccessToken,userId:getCurrentUserId,signedIn:isCloudSignedIn,socket:url=>new WebSocket(url),
-  dispatch:event=>{conversationEvents.dispatch(event);if(event.topic==='files'&&event.id){void import('./filesSyncV1').then(({FilesSyncV1})=>FilesSyncV1.pullSoon(event.id!)).catch(()=>undefined)}else if(event.topic==='conversations'&&event.orgId){void import('@pkg/agent/services/BackendGraphWebSocketService').then(({getBackendGraphWebSocketService})=>getBackendGraphWebSocketService().onOrgLiveEvent(event.topic,event.orgId)).catch(()=>undefined)}}
+  dispatch:event=>{conversationServersLiveEventBridge.dispatch(event);conversationAgentDmLiveEventBridge.dispatch(event);if(event.topic==='files'&&event.id){void import('./filesSyncV1').then(({FilesSyncV1})=>FilesSyncV1.pullSoon(event.id!)).catch(()=>undefined)}else if(event.topic==='conversations'&&event.orgId){void import('@pkg/agent/services/BackendGraphWebSocketService').then(({getBackendGraphWebSocketService})=>getBackendGraphWebSocketService().onOrgLiveEvent(event.topic,event.orgId)).catch(()=>undefined)}}
 });

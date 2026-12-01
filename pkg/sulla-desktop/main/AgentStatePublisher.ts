@@ -6,19 +6,32 @@ import { BrowserWindow, ipcMain } from 'electron';
 
 import type { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
 import type { AgentStateService } from '@pkg/agent/app/Services/AgentStateService';
+import type { ActivityDiagnosticPort } from '@pkg/agent/services/ActivityDiagnosticLogger';
 import { AgentModelStatusRegistry } from '@pkg/agent/services/AgentModelStatusRegistry';
+import { RunActivity } from '@pkg/agent/services/RunActivity';
 import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+
+export interface AgentStateActivitySource {
+  onChange(listener: (keys: readonly string[]) => void): () => void;
+}
 
 /** Coalesces authoritative snapshots and publishes them to every renderer. */
 export class AgentStatePublisher {
+  private static readonly liveStates: ReadonlySet<string> = new Set(['queued', 'working', 'parked', 'quiet', 'blocked']);
   private timer?: ReturnType<typeof setTimeout>;
+  private activityTimer?: ReturnType<typeof setTimeout>;
+  private activityDirty = false;
+  private lastActivityTouchAt = 0;
   private snapshotInFlight?:  Promise<AgentStateSnapshot>;
   private publishing = false;
   private dirty = false;
   private disposed = false;
   private unsubscribe?: () => void;
   private unsubscribeModels?: () => void;
-  constructor(private readonly states: AgentStateService, private readonly projector: AgentStateProjector, private readonly delayMs = 250) {}
+  private unsubscribeActivity?: () => void;
+  constructor(private readonly states: AgentStateService, private readonly projector: AgentStateProjector, private readonly delayMs = 250,
+    private readonly activity: AgentStateActivitySource = RunActivity, private readonly activityIntervalMs = 1_000,
+    private readonly diagnostics: ActivityDiagnosticPort = RunActivity.diagnostics) {}
   register(): void {
     this.disposed = false;
     ipcMain.handle('agents:result-tracking', async(_event, ownerThread: string) => {
@@ -28,6 +41,21 @@ export class AgentStatePublisher {
     ipcMain.handle(AGENT_STATE_SNAPSHOT_CHANNEL, () => this.snapshot());
     this.unsubscribe = this.states.onChange(() => this.schedule());
     this.unsubscribeModels = AgentModelStatusRegistry.onChange(() => this.states.touch());
+    this.unsubscribeActivity = this.activity.onChange(() => this.scheduleActivityTouch());
+  }
+
+  /** Advance snapshot versions at most once a second while activity streams, without losing cumulative counts. */
+  private scheduleActivityTouch(): void {
+    this.activityDirty = true;
+    if (this.disposed || this.activityTimer) return;
+    const delay = Math.max(0, this.lastActivityTouchAt + this.activityIntervalMs - Date.now());
+    this.activityTimer = setTimeout(() => {
+      this.activityTimer = undefined;
+      if (this.disposed || !this.activityDirty) return;
+      this.activityDirty = false;
+      this.lastActivityTouchAt = Date.now();
+      this.states.touch();
+    }, delay);
   }
 
   private schedule(): void {
@@ -55,6 +83,8 @@ export class AgentStatePublisher {
       if (this.disposed) return;
       // An IPC reader may have started before the change that scheduled this publish.
       if (snapshot.version < this.states.version) this.dirty = true;
+      // Finished rows stay in snapshots; only live ones are traced so cleared keys are not re-added.
+      for (const row of snapshot.rows) if (AgentStatePublisher.liveStates.has(row.state)) this.diagnostics.publishRow(`${ row.jobId }#${ row.taskIndex }`, row.actionCount ?? 0, snapshot.version);
       for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send(AGENT_STATE_CHANGED_EVENT, snapshot);
     } finally {
       this.publishing = false;
@@ -66,8 +96,12 @@ export class AgentStatePublisher {
     this.disposed = true;
     this.unsubscribe?.();
     this.unsubscribeModels?.();
+    this.unsubscribeActivity?.();
     if (this.timer) clearTimeout(this.timer);
+    if (this.activityTimer) clearTimeout(this.activityTimer);
     this.timer = undefined;
+    this.activityTimer = undefined;
+    this.activityDirty = false;
     ipcMain.removeHandler(AGENT_STATE_SNAPSHOT_CHANNEL);
     ipcMain.removeHandler('agents:result-tracking');
   }

@@ -4,30 +4,28 @@
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
-<!-- Presentational status roll-up; the chat presenter owns the scoped source data. -->
+<!-- A live-only status line; the chat presenter owns scoped source data and subscription freshness. -->
 <template>
   <div
-    ref="rootElement"
-    v-if="displayItem || trailItems.length || (pinned && historyItems.length)"
+    v-if="isRunActive && (displayItem || ghosts.length || (pinned && historyItems.length))"
     class="status-rollup"
-    :class="{ 'is-pinned': pinned, 'is-reduced-motion': reducedMotion, 'is-document-hidden': !documentVisible }"
-    @mouseenter="hovered = true"
-    @mouseleave="hovered = false"
+    :class="{ 'is-pinned': pinned, 'is-reduced-motion': reducedMotion }"
   >
-    <TransitionGroup v-if="trailItems.length" name="rollup-trail" tag="div" class="status-rollup__trail" aria-hidden="true">
+    <div v-if="ghosts.length" class="status-rollup__ghost-layer" aria-hidden="true">
       <div
-        v-for="(item, index) in trailItems"
-        :key="item.key"
-        class="status-rollup__trail-item"
-        :class="index === 0 ? 'is-older' : 'is-newer'" :style="{ '--rollup-exit-stagger': `${ Math.max(0, trailItems.length - index - 1) * 24 }ms`, '--rollup-exit-drift': `${ index % 2 ? 3 : -3 }px` }"
+        v-for="ghost in ghosts"
+        :key="ghost.id"
+        class="status-rollup__ghost"
+        :style="{ '--rollup-dx': `${ ghost.dx }px`, '--rollup-dy': `${ ghost.dy }px`, '--rollup-duration': `${ ghost.durationMs }ms` }"
+        @animationend="ghostPool.remove(ghost.id)"
       >
-        <span class="status-rollup__dot" :data-role="item.role" />
-        <span class="status-rollup__who">{{ item.agentName }}</span>
-        <span class="status-rollup__kind">{{ item.kind || 'agent' }}</span>
+        <span class="status-rollup__dot" :data-role="ghost.item.role" />
+        <span class="status-rollup__who">{{ ghost.item.agentName }}</span>
+        <span class="status-rollup__kind">{{ ghost.item.kind || 'agent' }}</span>
         <span class="status-rollup__separator">·</span>
-        <span class="status-rollup__text">{{ item.text }}</span>
+        <span class="status-rollup__text">{{ ghost.item.text }}</span>
       </div>
-    </TransitionGroup>
+    </div>
 
     <button
       v-if="displayItem"
@@ -49,7 +47,7 @@
       <span class="status-rollup__who">{{ displayItem.agentName }}</span>
       <span class="status-rollup__kind">{{ displayItem.kind || 'agent' }}</span>
       <span class="status-rollup__separator" aria-hidden="true">·</span>
-      <span class="status-rollup__text" aria-live="polite">{{ typedText }}</span>
+      <span class="status-rollup__text" aria-live="polite">{{ displayItem.text }}</span>
       <span
         v-if="displayItem.urgency === 'needs-you' || displayItem.urgency === 'failed'"
         class="status-rollup__urgency"
@@ -87,17 +85,22 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import { StatusRollupGhostPool } from './StatusRollupGhostPool';
 import { StatusRollupQueue, type StatusRollupItem, type StatusRollupShownEvent } from './StatusRollupQueue';
+import { StatusSubscriptionWindow } from './StatusSubscriptionWindow';
+import { ToolStepClock } from '../transcript/ToolStepClock';
 
 const props = defineProps<{
   /** Active chat-thread identifier; records for any other thread are ignored. */
   threadId: string;
+  /** Hides and clears transient activity when neither this chat's turn nor any of its sub-agents is working. */
+  active: boolean;
+  /** Distinguishes a fresh turn when a stop and restart are batched between renders. */
+  runEpoch: number;
   /** Check-ins already scoped by the presenter to this root and its descendants. */
   checkIns: readonly StatusRollupItem[];
-  /** Current root-agent status shown when no queued check-in is visible. */
-  rootFallback?: StatusRollupItem | null;
 }>();
 
 const emit = defineEmits<{
@@ -107,29 +110,38 @@ const emit = defineEmits<{
   'consumer-detached': [];
 }>();
 
+/** How long a shown status stays before it floats away on its own. */
+const dwellMs = 2_000;
+
 const queue = new StatusRollupQueue();
-const rootElement = ref<HTMLElement | null>(null);
+const subscription = new StatusSubscriptionWindow();
+const ghostPool = new StatusRollupGhostPool();
+const activityContext = inject<{ toolStepClock?: ToolStepClock } | undefined>('chat:activity-context', undefined);
+const toolStepClock = activityContext ? (activityContext.toolStepClock ??= new ToolStepClock()) : new ToolStepClock();
 const currentItem = ref<StatusRollupItem | null>(null);
-const trailItems = ref<StatusRollupItem[]>([]);
+const activeToolStep = ref<StatusRollupItem | null>(null);
+const toolStepNow = ref(toolStepClock.nowMs);
+const ghosts = ghostPool.ghosts;
 const historyItems = ref<readonly StatusRollupItem[]>([]);
-const hovered = ref(false);
 const pinned = ref(false);
-const documentVisible = ref(true);
 const reducedMotion = ref(false);
 const mounted = ref(false);
-const typedText = ref('');
 const dotPopping = ref(false);
 let activeThreadId = '';
-let timer: number | undefined;
-let typingTimer: number | undefined;
+let lastActive = props.active;
+let activeRunEpoch = props.runEpoch;
+let dwellTimer: number | undefined;
 let dotTimer: number | undefined;
 let motionQuery: MediaQueryList | undefined;
 
-const isPaused = computed(() => hovered.value || pinned.value || !documentVisible.value);
-const fallbackItem = computed(() => props.rootFallback
-  ? queue.present({ ...props.rootFallback, role: 'root' }, props.threadId, Date.now())
-  : null);
-const displayItem = computed(() => currentItem.value ?? fallbackItem.value);
+const isRunActive = computed(() => props.active);
+// The tool-step clock only decorates the line already shown; it never pins an older step over newer events.
+const displayItem = computed(() => {
+  const item = currentItem.value;
+  const step = activeToolStep.value;
+  if (!item || !step || !step.correlationId || step.correlationId !== item.correlationId || step.agentId !== item.agentId) return item;
+  return { ...item, text: `${ item.text } · ${ toolStepClock.durationLabel(toolStepClock.elapsed(step, toolStepNow.value)) }` };
+});
 
 const emitShown = (item: StatusRollupItem): void => {
   emit('shown', {
@@ -143,139 +155,153 @@ const emitShown = (item: StatusRollupItem): void => {
   });
 };
 
-const typeText = (item: StatusRollupItem, animate: boolean): void => {
-  if (typingTimer !== undefined) window.clearTimeout(typingTimer);
-  typingTimer = undefined;
-  if (!animate || reducedMotion.value || !documentVisible.value) {
-    typedText.value = item.text;
-    return;
-  }
-  typedText.value = '';
-  const characters = Array.from(item.text);
-  let count = 0;
-  const typeNext = (): void => {
-    count = Math.min(characters.length, count + 1);
-    typedText.value = characters.slice(0, count).join('');
-    if (count < characters.length) typingTimer = window.setTimeout(typeNext, 13);
-    else typingTimer = undefined;
-  };
-  typeNext();
+const clearDwellTimer = (): void => {
+  if (dwellTimer !== undefined) window.clearTimeout(dwellTimer);
+  dwellTimer = undefined;
 };
 
-const showItem = (item: StatusRollupItem | null, fromQueue = false, animateText = fromQueue): void => {
+/** Lets the shown line go: it becomes an independent ghost and is forgotten. */
+const releaseCurrent = (): void => {
+  const shown = currentItem.value;
+  clearDwellTimer();
+  if (!shown) return;
+  currentItem.value = null;
+  queue.clearCurrent(shown.key);
+  ghostPool.add(shown, reducedMotion.value);
+};
+
+const showItem = (item: StatusRollupItem): void => {
   const previous = currentItem.value;
-  if (previous?.key === item?.key) {
-    if (item && previous.text !== item.text) { currentItem.value = item; typeText(item, animateText); }
+  if (previous?.key === item.key) {
+    if (previous.text !== item.text) currentItem.value = item;
     return;
   }
-  if (previous && item) {
-    const newestFirst = [previous, ...trailItems.value.slice().reverse()].slice(0, 2);
-    trailItems.value = newestFirst.reverse();
-  }
+  if (previous) ghostPool.add(previous, reducedMotion.value);
+  clearDwellTimer();
   currentItem.value = item;
-  if (item) {
-    typeText(item, animateText);
-    if (dotTimer !== undefined && typeof window !== 'undefined') window.clearTimeout(dotTimer);
-    dotPopping.value = fromQueue && !reducedMotion.value;
-    if (fromQueue && typeof window !== 'undefined') {
-      dotTimer = window.setTimeout(() => { dotPopping.value = false; dotTimer = undefined; }, 160);
-    } else {
-      dotTimer = undefined;
-    }
-    if (fromQueue) emitShown(item);
-  } else {
-    typedText.value = '';
-    dotPopping.value = false;
-  }
+  queue.markShown(item);
+  if (dotTimer !== undefined) window.clearTimeout(dotTimer);
+  dotPopping.value = !reducedMotion.value;
+  dotTimer = window.setTimeout(() => { dotPopping.value = false; dotTimer = undefined; }, 160);
+  emitShown(item);
+  const shownKey = item.key;
+  dwellTimer = window.setTimeout(() => {
+    dwellTimer = undefined;
+    if (currentItem.value?.key === shownKey) releaseCurrent();
+  }, dwellMs);
 };
 
-const refresh = (): void => {
-  const now = Date.now();
-  const shownItems = queue.pumpDue(now, isPaused.value);
-  const animateText = queue.shouldAnimateTypewriter(shownItems.length);
-  if (shownItems.length) shownItems.forEach(item => showItem(item, true, animateText));
-  else showItem(queue.current ?? fallbackItem.value);
-  historyItems.value = queue.history;
+const clearVisualState = (): void => {
+  clearDwellTimer();
+  if (dotTimer !== undefined && typeof window !== 'undefined') window.clearTimeout(dotTimer);
+  dotTimer = undefined;
+  currentItem.value = null;
+  activeToolStep.value = null;
+  ghostPool.clear();
+  historyItems.value = [];
+  dotPopping.value = false;
+  pinned.value = false;
 };
 
 const syncInput = (): void => {
   const now = Date.now();
-  const threadChanged = activeThreadId !== props.threadId;
-  if (threadChanged) {
+  if (activeThreadId !== props.threadId) {
     activeThreadId = props.threadId;
+    toolStepClock.reset();
     queue.reset(activeThreadId);
-    showItem(null);
-    trailItems.value = [];
-    historyItems.value = [];
-    pinned.value = false;
-    hovered.value = false;
+    clearVisualState();
+    if (mounted.value) subscription.open();
+    else subscription.close();
   }
 
-  const visible = currentItem.value ?? queue.current ?? fallbackItem.value;
-  queue.observe(props.checkIns, props.threadId, now, visible);
-  if (props.checkIns.length) emit('consumed');
-  if (threadChanged && !mounted.value) {
-    const seeded = queue.seed(props.checkIns, props.threadId, now);
-    if (seeded) showItem(seeded);
+  if (props.active && (!lastActive || props.runEpoch !== activeRunEpoch)) {
+    lastActive = true;
+    activeRunEpoch = props.runEpoch;
+    queue.reset(props.threadId);
+    clearVisualState();
+    if (mounted.value) subscription.open();
   }
+
+  if (!props.active) {
+    lastActive = false;
+    // Anything that arrives while nothing is working is forgotten, never replayed by the next run.
+    queue.prime(props.checkIns, props.threadId);
+    if (props.checkIns.length) emit('consumed');
+    queue.endRun();
+    toolStepClock.reset();
+    clearVisualState();
+    return;
+  }
+
+  if (!mounted.value) {
+    queue.prime(props.checkIns, props.threadId);
+    return;
+  }
+
+  toolStepClock.observe(props.checkIns);
+  const item = queue.observe(props.checkIns, props.threadId, now, subscription.liveBoundary);
+  if (props.checkIns.length) emit('consumed');
+  if (item) showItem(item);
   historyItems.value = queue.history;
-  if (mounted.value) refresh();
+  activeToolStep.value = toolStepClock.currentStep(props.threadId);
 };
+
+watch(activeToolStep, (step, _, onCleanup) => {
+  toolStepNow.value = toolStepClock.nowMs;
+  if (step) onCleanup(toolStepClock.subscribe(now => { toolStepNow.value = now; }));
+}, { immediate: true });
+
+watch(toolStepNow, () => {
+  activeToolStep.value = toolStepClock.currentStep(props.threadId);
+});
 
 const togglePinned = (): void => {
   pinned.value = !pinned.value;
-  refresh();
-};
-
-const syncVisibility = (): void => {
-  documentVisible.value = !document.hidden;
-  const root = rootElement.value;
-  const animations = root && typeof root.getAnimations === 'function' ? root.getAnimations({ subtree: true }) : [];
-  for (const animation of animations) {
-    if (documentVisible.value) animation.play();
-    else animation.pause();
-  }
-  refresh();
 };
 
 const syncReducedMotion = (event?: MediaQueryListEvent): void => {
   reducedMotion.value = event?.matches ?? motionQuery?.matches ?? false;
-  if (reducedMotion.value && currentItem.value) {
-    if (typingTimer !== undefined) window.clearTimeout(typingTimer);
-    typingTimer = undefined;
-    typedText.value = currentItem.value.text;
+  if (reducedMotion.value) {
     dotPopping.value = false;
+    ghostPool.reduceMotion();
   }
 };
 
+/** The root turn ended: stop its tool timers and let its line go; working sub-agents keep reporting. */
+const onChatRunEnded = (event: Event): void => {
+  const detail = (event as CustomEvent<{ threadId?: string }>).detail;
+  if (detail?.threadId !== props.threadId) return;
+  toolStepClock.endRootRun(props.threadId);
+  activeToolStep.value = toolStepClock.currentStep(props.threadId);
+  if (currentItem.value?.role === 'root') releaseCurrent();
+};
+
 watch(
-  () => [props.threadId, props.checkIns, props.rootFallback] as const,
+  () => [props.threadId, props.checkIns, props.active, props.runEpoch] as const,
   syncInput,
   { deep: true, immediate: true },
 );
 
 onMounted(() => {
-  emit('consumer-attached');
   mounted.value = true;
-  documentVisible.value = !document.hidden;
-  document.addEventListener('visibilitychange', syncVisibility);
+  subscription.open();
+  emit('consumer-attached');
+  window.addEventListener('sulla:chat-run-ended', onChatRunEnded);
   if (typeof window.matchMedia === 'function') {
     motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     syncReducedMotion();
     motionQuery.addEventListener('change', syncReducedMotion);
   }
-  refresh();
-  timer = window.setInterval(refresh, 100);
 });
 
 onBeforeUnmount(() => {
   emit('consumer-detached');
   mounted.value = false;
-  hovered.value = false;
-  if (timer !== undefined) window.clearInterval(timer);
-  if (typingTimer !== undefined) window.clearTimeout(typingTimer);
+  subscription.close();
+  window.removeEventListener('sulla:chat-run-ended', onChatRunEnded);
+  clearDwellTimer();
   if (dotTimer !== undefined) window.clearTimeout(dotTimer);
-  document.removeEventListener('visibilitychange', syncVisibility);
+  ghostPool.clear();
   motionQuery?.removeEventListener('change', syncReducedMotion);
 });
 </script>
@@ -413,34 +439,45 @@ onBeforeUnmount(() => {
   color: var(--status-error);
 }
 
-.status-rollup__trail {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
+.status-rollup__ghost-layer {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  left: 0;
   width: min(470px, 100%);
-  height: 44px;
-  overflow: hidden;
+  pointer-events: none;
 }
 
-.status-rollup__trail-item {
+.status-rollup__ghost {
+  position: absolute;
+  top: 3px;
+  left: 6px;
   display: flex;
   align-items: center;
-  flex: none;
   gap: 7px;
+  width: calc(100% - 12px);
   height: 22px;
   min-width: 0;
+  overflow: hidden;
   line-height: 22px;
-  font-size: 12.5px;
+  font-size: 12px;
   white-space: nowrap;
+  animation: status-rollup-ghost var(--rollup-duration) cubic-bezier(.3, .2, .2, 1) forwards;
 }
 
-.status-rollup__trail-item.is-older { opacity: .3; }
-.status-rollup__trail-item.is-newer { opacity: .6; }
-.status-rollup__trail-item .status-rollup__who { max-width: 105px; font-size: 12.5px; }
-.status-rollup__trail-item .status-rollup__kind,
-.status-rollup__trail-item .status-rollup__separator { font-size: 11px; }
-.status-rollup__trail-item .status-rollup__text { font-size: 12.5px; }
+.status-rollup__ghost .status-rollup__who { max-width: 105px; }
+
+@keyframes status-rollup-ghost {
+  0% { opacity: .7; transform: translate(0, 0) scale(1); }
+  16% { opacity: .5; transform: translate(calc(var(--rollup-dx) * .12), -27px) scale(.99); }
+  100% { opacity: 0; transform: translate(var(--rollup-dx), calc(-27px - var(--rollup-dy))) scale(.96); }
+}
+
+@keyframes status-rollup-ghost-reduced {
+  from { opacity: .55; transform: none; }
+  to { opacity: 0; transform: none; }
+}
 
 .status-rollup__urgency {
   margin-left: auto;
@@ -507,19 +544,6 @@ onBeforeUnmount(() => {
 .status-rollup__history-text { flex: 1; min-width: 0; overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .status-rollup__history time { flex: none; padding-left: 4px; color: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 
-.rollup-trail-move {
-  transition: transform 420ms cubic-bezier(.22, 1, .36, 1), opacity 700ms cubic-bezier(.22, 1, .36, 1);
-}
-
-.rollup-trail-enter-active,
-.rollup-trail-leave-active {
-  transition: transform 420ms cubic-bezier(.22, 1, .36, 1), opacity 700ms cubic-bezier(.22, 1, .36, 1);
-}
-
-.rollup-trail-enter-from { opacity: 0; transform: translateY(22px); }
-.rollup-trail-leave-to { opacity: 0; transform: translateY(-22px) translateX(var(--rollup-exit-drift, 0px)); }
-.rollup-trail-leave-active { position: absolute; left: 0; right: 0; transition-delay: var(--rollup-exit-stagger, 0ms), 0ms; }
-
 .rollup-history-enter-active,
 .rollup-history-leave-active {
   transition: opacity 160ms ease, transform 160ms ease;
@@ -531,37 +555,27 @@ onBeforeUnmount(() => {
   transform: translateY(5px);
 }
 
-.is-document-hidden .rollup-trail-move,
-.is-document-hidden .rollup-trail-enter-active,
-.is-document-hidden .rollup-trail-leave-active,
-.is-document-hidden .rollup-history-enter-active,
-.is-document-hidden .rollup-history-leave-active {
-  transition: none;
+.is-reduced-motion .status-rollup__ghost {
+  animation-name: status-rollup-ghost-reduced;
 }
 
-.is-reduced-motion .rollup-trail-move,
-.is-reduced-motion .rollup-trail-enter-active,
-.is-reduced-motion .rollup-trail-leave-active,
 .is-reduced-motion .rollup-history-enter-active,
 .is-reduced-motion .rollup-history-leave-active {
   transition: opacity 160ms ease;
 }
 
-.is-reduced-motion .rollup-trail-enter-from,
-.is-reduced-motion .rollup-trail-leave-to,
 .is-reduced-motion .rollup-history-enter-from,
 .is-reduced-motion .rollup-history-leave-to {
   transform: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rollup-trail-move,
-  .rollup-trail-enter-active,
-  .rollup-trail-leave-active,
+  .status-rollup__ghost {
+    animation-name: status-rollup-ghost-reduced;
+    animation-duration: 260ms !important;
+  }
   .rollup-history-enter-active,
   .rollup-history-leave-active { transition: opacity 160ms ease; }
-  .rollup-trail-enter-from,
-  .rollup-trail-leave-to,
   .rollup-history-enter-from,
   .rollup-history-leave-to { transform: none; }
 }

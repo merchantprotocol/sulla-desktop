@@ -65,7 +65,10 @@ describe('ComposerInput initial sizing', () => {
 
     layoutWidth = 240;
     observerCallback?.([
-      { target: input, contentRect: { width: layoutWidth, height: 24 } as DOMRectReadOnly } as ResizeObserverEntry,
+      {
+        target: input, contentRect: { width: layoutWidth, height: 24 } as DOMRectReadOnly,
+        borderBoxSize: [], contentBoxSize: [], devicePixelContentBoxSize: [],
+      },
     ], new ResizeObserverFixture(() => undefined) as unknown as ResizeObserver);
     await nextTick();
 

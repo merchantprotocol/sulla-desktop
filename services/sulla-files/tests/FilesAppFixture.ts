@@ -47,7 +47,8 @@ export class FilesRoutesFixture {
     this.root = await mkdtemp(join(tmpdir(), 'sulla-files-routes-'));
     const filesRoot = join(this.root, 'files'); const chunkRoot = join(this.root, 'chunks');
     await mkdir(filesRoot, { recursive: true }); await mkdir(chunkRoot, { recursive: true });
-    const keyring = { unlocked: true, keys: async() => ({ data: Buffer.alloc(32, 1), dedup: Buffer.alloc(32, 2) }), create: async() => ({ data: {}, dedup: {} }) };
+    const keys = async() => ({ data: Buffer.alloc(32, 1), dedup: Buffer.alloc(32, 2) });
+    const keyring = { unlocked: true, keys, keysFresh: keys, create: async() => ({ data: {}, dedup: {} }) };
     const config:any = { port: 0, databaseUrl, chunkRoot, dataRoot: this.root, filesRoot, caseInsensitiveRoot: false,
       capabilitySigningKey: this.signingKey, mode: 'desktop', deviceId: 'local-device', userId: this.userId, localToken: 'test-local', cloudUrl: '', paused: true, modelDir: this.root,
       fuseExperiment: true, keyring, fileRoots: [{ id: 'default', name: 'Files', path: filesRoot, syncMode: 'local', paused: true, exclusions: [], primary: true }] };
@@ -57,8 +58,8 @@ export class FilesRoutesFixture {
       await this.pool.query(`INSERT INTO collections(id,owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,retention_policy,published,legacy_source,explorer_path)
         VALUES($1,$2,'Files','knowledge','desktop-only','{}','{}','{}',$3,FALSE,$4)`, [id, this.userId, published, `spec-${ id }`]);
     }
-    const manager = new LocalFilesManager(this.pool, config);
-    manager.rootCollections.set('default', this.collectionId);
+    const rootCollections = new Map<string, string>([['default', this.collectionId]]);
+    const manager = new LocalFilesManager(this.pool, config, undefined, undefined, undefined, undefined, undefined, rootCollections);
     this.store = new Store(chunkRoot);
     this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store));
     await new Promise<void>(done => this.server!.listen(0, '127.0.0.1', done));

@@ -642,3 +642,84 @@ describe('native screenshot transactions', () => {
     expect(edge.emulated).toEqual(laptop);
   });
 });
+
+describe('hidden mount bounds ordering', () => {
+  it('preserves drawable geometry when repeated create arrives with zero layout', () => {
+    // risk: hidden renderer initialization overwrites the agent compositor with 0x0
+    const owner = ownerWindow(101);
+    const view = { webContents: { getURL: () => 'https://example.com' }, setBounds: vi.fn() };
+    const manager = managerWith('tab', view, owner);
+    manager.reconcileVisibility = vi.fn();
+    const original = manager.latestBounds.get('tab');
+    manager.awaitingOwnerBounds.add('tab');
+    manager.createView('tab', 'https://example.com', { x: 0, y: 0, width: 0, height: 900 }, owner);
+    expect(manager.latestBounds.get('tab')).toEqual(original);
+    expect(manager.awaitingOwnerBounds.has('tab')).toBe(true);
+    expect(manager.setBounds('tab', { x: 0, y: 0, width: 0, height: 0 }, owner)).toBe(false);
+    expect(manager.awaitingOwnerBounds.has('tab')).toBe(true);
+    expect(view.setBounds).not.toHaveBeenCalled();
+    expect(manager.setBounds('tab', { x: 0, y: 0, width: 900, height: 600 }, owner)).toBe(true);
+    expect(manager.latestBounds.get('tab').width).toBe(900);
+    expect(manager.awaitingOwnerBounds.has('tab')).toBe(false);
+    expect(manager.setBounds('tab', { x: 0, y: 0, width: 0, height: 0 }, owner)).toBe(false);
+    expect(manager.latestBounds.get('tab').width).toBe(900);
+  });
+});
+
+describe('parked agent viewport and drawable bounds together', () => {
+  it('keeps a parked agent tab at its agent viewport when the pane reports zero size', () => {
+    // risk: a hidden pane's 0x0 layout collapses the agent compositor or unlocks a transfer early
+    const { edge, manager, owner, focus } = fixture(false);
+    const parked = { x: -1380, y: 0, ...laptop };
+    expect(edge.rect).toEqual(parked);
+    (manager as any).awaitingOwnerBounds.add('tab');
+    expect(manager.setBounds('tab', { x: 0, y: 0, width: 0, height: 0 }, owner as any)).toBe(false);
+    manager.createView('tab', 'about:blank', { x: 0, y: 0, width: Number.NaN, height: 900 }, owner as any);
+    expect(edge.view.setBounds).not.toHaveBeenCalled();
+    expect(edge.rect).toEqual(parked);
+    expect(edge.emulated).toEqual(laptop);
+    expect((manager as any).awaitingOwnerBounds.has('tab')).toBe(true);
+    expect((manager as any).latestBounds.get('tab')).toEqual(pane);
+    // A real pane releases the gate; the tab stays parked until it is focused.
+    expect(manager.setBounds('tab', pane, owner as any)).toBe(true);
+    expect(edge.rect).toEqual(parked);
+    focus(true);
+    expect(edge.rect).toEqual(pane);
+    expect(edge.emulated).toBeUndefined();
+  });
+
+  it('keeps the last drawable size on the focused tab when the pane reports zero size', () => {
+    // risk: a collapsing layout pass blanks the page the human is looking at
+    const { edge, manager, owner } = fixture(true);
+    expect(edge.rect).toEqual(pane);
+    expect(manager.setBounds('tab', { x: 5, y: 5, width: 0, height: 0 }, owner as any)).toBe(false);
+    manager.createView('tab', 'about:blank', { x: 0, y: 0, width: 300, height: Number.POSITIVE_INFINITY }, owner as any);
+    expect(edge.view.setBounds).not.toHaveBeenCalled();
+    expect(edge.rect).toEqual(pane);
+    const resized = { ...pane, width: 640 };
+    expect(manager.setBounds('tab', resized, owner as any)).toBe(true);
+    expect(edge.rect).toEqual(resized);
+  });
+
+  it('falls back to the tab agent viewport, not a fixed size, when created without layout', () => {
+    // risk: two competing default sizes; a focused never-laid-out tab opens at the wrong geometry
+    const edge = new CaptureEdge();
+    const owner = ownerWindow(7);
+    const webContents = { ...edge.contents, session: {}, ipc: new EventEmitter(), setWindowOpenHandler: vi.fn(),
+      loadURL: vi.fn(async() => {}) };
+    vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
+    const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+    ]);
+    vi.spyOn(manager as any, 'ensureSession').mockReturnValue(webContents.session);
+    try {
+      manager.createView('tab', 'about:blank', { x: 0, y: 0, width: 0, height: 0 }, owner as any, phone);
+      expect(edge.rect).toEqual({ x: -490, y: 0, ...phone });
+      expect((manager as any).latestBounds.get('tab')).toEqual({ x: 0, y: 0, ...phone });
+      manager.setFocusedTab('tab', undefined, undefined, owner as any);
+      expect(edge.rect).toEqual({ x: 0, y: 0, ...phone });
+    } finally {
+      manager.beginShutdown();
+    }
+  });
+});

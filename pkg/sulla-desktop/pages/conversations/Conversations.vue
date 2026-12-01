@@ -246,7 +246,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="cv-root cv-fullscreen">
-    <ConversationServersPanel :org-id="activeOrg" :current-user-id="data.userId" :people="people" @exit="exitConversations">
+    <ConversationServersPanel :org-id="activeOrg" :current-user-id="data.userId" :people="people" @exit="exitConversations" @open-secretary="openSecretaryModal()">
       <div class="app">
         <ConvNav :loading="loading" />
         <ConvList />

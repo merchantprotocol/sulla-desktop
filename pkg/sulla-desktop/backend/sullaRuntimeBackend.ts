@@ -11,6 +11,7 @@ import events from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { performance } from 'node:perf_hooks';
 
 import Electron, { ipcMain } from 'electron';
 import merge from 'lodash/merge';
@@ -48,6 +49,7 @@ import { NamedVolumeMigrator, type NamedVolumeSpec } from './sullaVolumeMigratio
 import { ensureAgentNetworkCommand, provisionStateCommand, threatProxyComposeService } from './threatProxyEgress';
 import { findSullaRuntimeArtifacts, sullaRuntimeSockets } from './sullaRuntime/artifacts';
 import { ensureSullaRuntimeDataDisk } from './sullaRuntime/dataDisk';
+import { GuestClockSyncCoordinator, RuntimeCommandGuestClockPort } from './sullaRuntime/GuestClockSyncCoordinator';
 import { guestUserFor, NativeRuntime, SullaRuntimeShare, SullaRuntimeStartError } from './sullaRuntime/NativeRuntime';
 import { SullaRuntimePortForwarder } from './sullaRuntime/portForwarder';
 import { FilesCloudIdentityProjection } from './sullaRuntime/FilesCloudIdentityProjection';
@@ -74,7 +76,7 @@ import mainEvents from '@pkg/main/mainEvents';
 import { refreshVaultPinnedSessions } from '@pkg/main/vaultTls';
 import { refreshFilesPinnedSessions } from '@pkg/main/sullaFilesTls';
 import {
-  SULLA_FILES_GUEST_MOUNT_PATH, SULLA_FILES_GUEST_PARENT_PATH, SULLA_FILES_GUEST_FUSE_BIND, prepareSullaFilesGuestAnchorDraining,
+  SULLA_FILES_GUEST_MOUNT_PATH, SULLA_FILES_GUEST_PARENT_PATH, SULLA_FILES_GUEST_FUSE_BIND, FilesAnchorPeerGroupNotice, prepareSullaFilesGuestAnchorDraining,
 } from '@pkg/backend/guestMountInfo';
 import { getSullaFilesBackups } from '@pkg/main/sullaFilesBackups';
 import { getSullaFilesMountManager } from '@pkg/main/sullaFilesMountManager';
@@ -174,7 +176,7 @@ function bootFailure(error: unknown): SullaRuntimeBootError {
  * `sulla-runtime exec`.
  */
 /** Bundled image names (packaging/bundled-images.yaml) that Postgres and Redis run from; loaded and started first. */
-const DATABASE_IMAGE_NAMES = new Set(['sulla-postgres', 'redis']);
+const DATABASE_IMAGE_NAMES: readonly string[] = ['sulla-postgres', 'redis'];
 
 export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor {
   constructor(arch: Architecture) {
@@ -225,6 +227,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   #startupBuildCacheGcGeneration?: number;
   /** FUSE adapter services whose dead mount was drained; restart the process in-place. */
   #staleFilesAdapters = new Set<string>();
+  /** Warns once per VM session when the Files anchor still shares the /mnt peer group. */
+  readonly #filesAnchorPeerGroupNotice = new FilesAnchorPeerGroupNotice();
   #lastFilesFuseRestartMs?: number;
   /** Every compose service with a fixed container_name, from the last prepared compose file. */
   #composeTargets: ComposeServiceTarget[] = [];
@@ -297,6 +301,11 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   /** The native Sulla runtime VM. */
   #sullaRuntime?: NativeRuntime;
   #sullaRuntimeForwarder?: SullaRuntimePortForwarder;
+  #guestClockSyncCoordinator?: GuestClockSyncCoordinator;
+  private readonly handleHostResume = () => {
+    if (!this.#sullaRuntime) return;
+    void this.#guestClockSyncCoordinator?.syncNow('host-resume').catch(() => undefined);
+  };
 
   private beginManagedServicesGeneration(): number {
     this.#managedServicesGeneration += 1;
@@ -468,6 +477,55 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
   }
 
+  private async synchronizeGuestClockFromHost(): Promise<void> {
+    if (!this.#sullaRuntime) throw new Error('Sulla runtime is not running');
+    const coordinator = this.#guestClockSyncCoordinator;
+
+    if (!coordinator) throw new Error('Sulla runtime guest clock sync is not ready');
+
+    await coordinator.syncNow('on-demand');
+  }
+
+  /** Start the time loop as soon as the guest runtime is ready; never gate services for more than 10 seconds. */
+  private async startGuestClockSyncCoordinator(): Promise<void> {
+    const coordinator = new GuestClockSyncCoordinator({
+      hostClock: {
+        wallTimeMs:      () => Date.now(),
+        monotonicTimeMs: () => performance.now(),
+      },
+      guestClock: new RuntimeCommandGuestClockPort(args => this.runtimeCommand(args)),
+      scheduler: {
+        setTimeout:  (callback, delayMs) => setTimeout(callback, delayMs),
+        clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout),
+      },
+      logger: {
+        info:  line => console.log(line),
+        error: line => console.warn(line),
+      },
+    });
+
+    this.#guestClockSyncCoordinator?.stop();
+    this.#guestClockSyncCoordinator = coordinator;
+    let timeout: NodeJS.Timeout | undefined;
+
+    try {
+      const outcome = await Promise.race([
+        coordinator.start().then(() => 'complete' as const),
+        new Promise<'timeout'>(resolve => {
+          timeout = setTimeout(() => resolve('timeout'), 10_000);
+        }),
+      ]);
+
+      if (outcome === 'timeout') {
+        console.warn('[sulla-runtime] runtime-ready guest clock sync exceeded 10s; continuing startup while bounded retries continue');
+      }
+    } catch {
+      // The coordinator logs the exhausted attempt with its underlying error; startup remains available.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   spawn(...command: string[]): childProcess.ChildProcess;
   spawn(options: execOptions, ...command: string[]): childProcess.ChildProcess;
   spawn(optionsOrCommand: string | execOptions, ...command: string[]): ChildProcess {
@@ -558,7 +616,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       console.log('[sulla-runtime] Generated new API token during CLI install');
     }
     // Usually 3000; another app on the Mac may hold it (chatCompletionsPort).
-    const { chatCompletionsPort } = await import('@pkg/main/chatCompletionsServer');
+    const { chatCompletionsPort, getChatCompletionsServer } = await import('@pkg/main/chatCompletionsServer');
+    getChatCompletionsServer().setGuestClockSyncHandler(() => this.synchronizeGuestClockFromHost());
     const port = await chatCompletionsPort();
 
     await fs.promises.mkdir(paths.appHome, { recursive: true });
@@ -575,6 +634,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
 
   async start(config_: BackendSettings): Promise<void> {
+    Electron.powerMonitor.removeListener('resume', this.handleHostResume);
+    Electron.powerMonitor.on('resume', this.handleHostResume);
     const config = this.cfg = clone(config_);
     const managedServicesGeneration = this.beginManagedServicesGeneration();
 
@@ -753,6 +814,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
     console.log(`[startup-perf] sulla-runtime spawn -> docker-ready (cold boot or restore): ${ Date.now() - spawnedAt }ms`);
 
+    await this.startGuestClockSyncCoordinator();
+
     // Guest commands go through `paths.sullaRuntime`, which already points at the host binary.
     setSullaRuntimeActive(true, guestUser);
   }
@@ -878,6 +941,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     const runtime = this.#sullaRuntime;
     const wasActive = isSullaRuntimeActive();
 
+    this.#guestClockSyncCoordinator?.stop();
+    this.#guestClockSyncCoordinator = undefined;
     this.#sullaRuntimeForwarder?.stop();
     this.#sullaRuntimeForwarder = undefined;
     this.#sullaRuntime = undefined;
@@ -1020,7 +1085,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
     // The DB images must exist in the guest before Compose is allowed to start
     // these services; otherwise a fresh install can trigger a network pull.
-    await this.loadBundledImages(image => DATABASE_IMAGE_NAMES.has(image.name));
+    await this.loadBundledImages(image => DATABASE_IMAGE_NAMES.includes(image.name));
     this.assertManagedServicesGeneration(generation);
 
     // Start readiness gates early, alongside non-DB image import and proxy
@@ -1033,7 +1098,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     // the agent network/egress setup and compose; agents depend on the proxy.
     await this.progressTracker.action('Loading bundled container images', 40, async() => {
       t = Date.now();
-      await this.loadBundledImages(image => !image.onDemand && !DATABASE_IMAGE_NAMES.has(image.name));
+      await this.loadBundledImages(image => !image.onDemand && !DATABASE_IMAGE_NAMES.includes(image.name));
       this.assertManagedServicesGeneration(generation);
       console.log(`[startup-perf] loadBundledImages: ${ Date.now() - t }ms`);
     });
@@ -1716,7 +1781,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
    */
   private async prepareSullaFilesGuestMount(compose: any): Promise<boolean> {
     try {
-      const { drained } = await prepareSullaFilesGuestAnchorDraining(this);
+      const { drained } = await prepareSullaFilesGuestAnchorDraining(this, SULLA_FILES_GUEST_MOUNT_PATH, this.#filesAnchorPeerGroupNotice);
 
       if (drained > 0) {
         console.warn(`[Sulla] ${ SULLA_FILES_GUEST_MOUNT_PATH } had ${ drained } stale adapter mount(s); detached them`);
@@ -2100,12 +2165,17 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
                 '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}', container,
               ).catch(() => '')).trim(); // a fresh install has no container yet
 
+              const vaultHealthPending = service === 'sulla_vault' && (state === 'running starting' || state === 'running unhealthy');
+
               // Files can legitimately spend minutes applying a first-start
               // schema upgrade. Do not re-run compose against a live starter;
               // let it finish, then replace it only if a newer image exists.
               // Any other service still in its start period is left to finish
               // too: compose's fallback would recreate it mid-migration.
-              if (service === 'sulla_files') {
+              if (vaultHealthPending) {
+                // A slow/failing health check is not a reason to run Compose or config-drift
+                // repair against the live Vault; its health watcher logs the measured check latency.
+              } else if (service === 'sulla_files') {
                 // The image check lets a starter reach healthy and can take
                 // minutes. Do not hold the Compose writer queue during that wait.
                 const needsStart = !state.startsWith('running') || await this.#imageFreshness.isStale(container, service, generation);
@@ -2251,6 +2321,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   }
 
   async stop(): Promise<void> {
+    Electron.powerMonitor.removeListener('resume', this.handleHostResume);
     // When we manually call stop, the subprocess will terminate, which will
     // cause stop to get called again.  Prevent the reentrancy.
     // If we're in the middle of starting, also ignore the call to stop (from

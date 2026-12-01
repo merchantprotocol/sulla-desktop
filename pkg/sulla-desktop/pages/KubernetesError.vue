@@ -19,7 +19,7 @@
           <h2 data-test="k8s-error-header">
             {{ t('app.name') }} Error
           </h2>
-          <h5>{{ versionString }}</h5>
+          <h5 :title="buildIdentity.fullShaTooltip">{{ versionString }}</h5>
         </span>
       </div>
       <div class="k8s-error">
@@ -119,6 +119,7 @@ import os from 'os';
 
 import { defineComponent } from 'vue';
 
+import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 export default defineComponent({
@@ -133,6 +134,7 @@ export default defineComponent({
       lastCommandComment: '',
       lastLogLines:       [] as string[],
       appVersion:         '',
+      buildIdentity:      new BuildIdentityDisplay(),
       reportStatus:       'idle' as 'idle' | 'sending' | 'success' | 'error',
       wantNotification:   false,
       notifyEmail:        '',
@@ -152,7 +154,7 @@ export default defineComponent({
       return arch === 'arm64' ? 'aarch64' : arch;
     },
     versionString(): string {
-      return `Sulla Desktop ${ this.appVersion } - ${ this.platform } (${ this.arch })`;
+      return `Sulla Desktop ${ this.buildIdentity.withVersion(this.appVersion) } - ${ this.platform } (${ this.arch })`;
     },
     reportButtonLabel(): string {
       switch (this.reportStatus) {

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { nextTick, ref, type Ref } from 'vue';
 
@@ -25,10 +25,6 @@ vi.mock('@pkg/composables/useBrowserTabs', () => ({ useBrowserTabs: () => ({ cre
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: vi.fn(async(_key: string, fallback: unknown) => fallback), set: vi.fn() } }));
 vi.mock('@pkg/pages/chat/composables/useArtifactMentions', () => ({ useArtifactMentions: () => ({ prefetch: vi.fn(), list: vi.fn(async() => []) }) }));
 vi.mock('@pkg/pages/chat/composables/useCommandPopover', () => ({ useCommandPopover: vi.fn() }));
-vi.mock('@pkg/pages/chat/composables/useDockPosition', async() => {
-  const { ref } = await import('vue');
-  return { DockPositions: { use: () => ({ position: ref('bottom'), setPosition: vi.fn() }) } };
-});
 vi.mock('@pkg/pages/chat/composables/useSelectionLabel', async() => {
   const { computed } = await import('vue');
   return { useSelectionLabel: () => ({ label: computed(() => 'Fixture model'), title: computed(() => 'Fixture model') }) };
@@ -71,6 +67,23 @@ vi.mock('@pkg/pages/chat/services/VoiceSessionAdapter', async() => {
 vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
   const { ref } = await import('vue');
   class RemoteChatSession {
+    declare remote: Ref<boolean>;
+    declare available: Ref<boolean>;
+    declare running: Ref<boolean>;
+    declare bound: Ref<unknown>;
+    declare selected: Ref<unknown>;
+    declare chosen: Ref<boolean>;
+    declare models: Ref<{ providerId: string; modelId: string }[]>;
+    declare model: Ref<unknown>;
+    declare pickerDevices: Ref<unknown[]>;
+    declare status: Ref<string>;
+    declare note: Ref<string>;
+    declare select: Mock<(selected: unknown) => void>;
+    declare sendDraft: Mock;
+    declare canSend: Mock<() => boolean>;
+    declare refresh: Mock;
+    declare mount: Mock;
+    declare dispose: Mock;
     constructor() {
       const device = { id: 'fixture-device', name: 'Fixture device', online: true, models: [{ providerId: 'openai', modelId: 'gpt-4o-mini' }] };
       this.remote = ref(false);
@@ -84,7 +97,7 @@ vi.mock('@pkg/pages/chat/services/RemoteChatSession', async() => {
       this.pickerDevices = ref([device]);
       this.status = ref('Disconnected');
       this.note = ref('');
-      this.select = vi.fn(selected => { this.selected.value = selected; this.chosen.value = true; });
+      this.select = vi.fn((selected: unknown) => { this.selected.value = selected; this.chosen.value = true; });
       this.sendDraft = vi.fn();
       this.canSend = vi.fn(() => true);
       this.refresh = vi.fn();
@@ -113,6 +126,7 @@ describe('Capsule chat composer', () => {
     threadId: Ref<string | undefined>;
     checkIns: Ref<StatusRollupItem[]>;
     projection: Ref<{ agents: { state: 'working' | 'quiet' | 'done' }[] }>; statusItemShown: ReturnType<typeof vi.fn>;
+    setRunActive: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -126,7 +140,8 @@ describe('Capsule chat composer', () => {
     const statusThreadId = ref<string | undefined>();
     const checkIns = ref<StatusRollupItem[]>([]);
     const statusItemShown = vi.fn(), projection = ref({ agents: [] as { state: 'working' | 'quiet' | 'done' }[] });
-    activityFixture = { threadId: statusThreadId, checkIns, projection, statusItemShown };
+    const setRunActive = vi.fn();
+    activityFixture = { threadId: statusThreadId, checkIns, projection, statusItemShown, setRunActive };
     wrapper = mount(Composer, {
       props: { reportingLevel: 'debug' },
       global: {
@@ -135,11 +150,12 @@ describe('Capsule chat composer', () => {
           [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ rows: [] }) },
           [THREAD_AGENT_ACTIVITY_KEY as symbol]: {
             checkIns, projection,
-            rootFallback: ref<StatusRollupItem | null>(null),
             attachConsumer: vi.fn(),
             detachConsumer: vi.fn(),
             consumeCheckIns: vi.fn(),
             statusItemShown,
+            runEpoch: ref(0),
+            setRunActive,
           },
           'chat:activity-context': { backendThreadId: statusThreadId },
           'chat:is-active': ref(true),
@@ -166,6 +182,13 @@ describe('Capsule chat composer', () => {
     return wrapper;
   }
 
+  /** The halo breathes through its scoped CSS class; the capsule carries one breath half-cycle. */
+  function expectBreathing(duration: string | false): void {
+    expect(capsule().get('.composer-halo--breathing').classes().includes('is-breathing')).toBe(duration !== false);
+    expect((capsule().get('.composer-halo--breathing').element as HTMLElement).style.animation).toBe('');
+    if (duration) expect((capsule().get('.composer-capsule').element as HTMLElement).style.getPropertyValue('--glow-breath-duration')).toBe(duration);
+  }
+
   function textarea(): HTMLTextAreaElement {
     return capsule().get('textarea.input').element as HTMLTextAreaElement;
   }
@@ -185,47 +208,67 @@ describe('Capsule chat composer', () => {
 
     const messageId = controller.messages.value[0]!.id;
     ['search', 'write'].forEach(tool => { controller.transitionRun({ type: 'spawnTool', messageId, tool }); expect(controller.isRunning.value).toBe(true); controller.transitionRun({ type: 'toolDone' }); expect(controller.isRunning.value).toBe(true); });
-    expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('composer-glow-breathe 3.2s ease-in-out infinite');
+    expectBreathing('2.2s');
+    expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(true, true);
 
     const visibilityState = vi.spyOn(document, 'visibilityState', 'get');
     visibilityState.mockReturnValue('hidden');
     document.dispatchEvent(new Event('visibilitychange'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expectBreathing(false);
     visibilityState.mockReturnValue('visible');
     document.dispatchEvent(new Event('visibilitychange'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
+    expectBreathing('2.2s');
     visibilityState.mockRestore();
 
+    // risk: availability (G1) — Sulla visible while another app has focus is still watched; the glow keeps breathing.
     focus?.mockReturnValue(false);
     window.dispatchEvent(new Event('blur'));
     await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
     expect(capsule().get('.composer-capsule').classes()).toContain('is-running');
+    expectBreathing('2.2s');
+
+    // Hidden while unfocused still pauses.
+    const hiddenAgain = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushPromises();
+    expect(capsule().get('.composer-capsule').classes()).toContain('document-hidden');
+    expectBreathing(false);
+    hiddenAgain.mockRestore();
+    document.dispatchEvent(new Event('visibilitychange'));
 
     focus?.mockReturnValue(true);
     window.dispatchEvent(new Event('focus'));
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).not.toContain('document-hidden');
+    expectBreathing('2.2s');
     controller.stop();
     await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('none');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expectBreathing(false);
 
     const remote = fixture.remoteSessions.at(-1);
     activityFixture.projection.value.agents = [{ state: 'working' }]; await flushPromises();
-    expect([capsule().get('.composer-capsule').classes(), capsule().get('.composer-halo--breathing').element.style.animation]).toEqual([expect.arrayContaining(['is-running', 'glow-on']), 'composer-glow-breathe 3.2s ease-in-out infinite']);
+    expect(capsule().get('.composer-capsule').classes()).toEqual(expect.arrayContaining(['is-running', 'glow-on']));
+    expectBreathing('3.8s');
+    // Sub-agents only: the status line stays live (same rule as the glow) while the chart root is idle.
+    expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(true, false);
     activityFixture.projection.value.agents = [{ state: 'quiet' }]; remote.remote.value = true; remote.running.value = true;
     await flushPromises();
     expect(capsule().get('.composer-capsule').classes()).toContain('is-running');
     remote.running.value = false; await flushPromises();
-    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expect(capsule().get('.composer-halo--breathing').element.style.animation).toBe('none');
+    expect(capsule().get('.composer-capsule').classes()).not.toContain('is-running'); expectBreathing(false);
+    expect(activityFixture.setRunActive).toHaveBeenLastCalledWith(false, false);
   });
 
   it('relays a newly shown mounted roll-up item through the shared chat activity path', async() => {
     // risk: missed live feedback — the status line must notify shared chart activity only when it actually shows an item.
     vi.useFakeTimers();
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    activityFixture.projection.value.agents = [{ state: 'working' }];
     activityFixture.threadId.value = 'thread-1';
     const first: StatusRollupItem = {
       key: 'rollup-one', threadId: 'thread-1', agentId: 'agent-one', agentName: 'Worker One',
@@ -254,7 +297,7 @@ describe('Capsule chat composer', () => {
     // risk: availability — live reply text and queued worker activity keep the capsule responsive without the fallback line.
     capsule().unmount();
     const checkIns = ref<StatusRollupItem[]>([]);
-    const activity = { checkIns, rootFallback: ref(null), projection: ref({}), chartRoot: ref(null) };
+    const activity = { checkIns, projection: ref({}), chartRoot: ref(null), runEpoch: ref(0), setRunActive: vi.fn() };
     wrapper = mount(Composer, {
       props: { reportingLevel: 'debug' },
       slots: { 'status-line': '<span class="parent-status">Parent status</span>' },
@@ -375,14 +418,10 @@ describe('Capsule chat composer', () => {
   it('removes visibility listeners when the composer unmounts', () => {
     // risk: resource lifecycle — remounted chats must not retain stale visibility handlers.
     const removeDocumentListener = vi.spyOn(document, 'removeEventListener');
-    const removeWindowListener = vi.spyOn(window, 'removeEventListener');
     capsule().unmount();
     wrapper = undefined;
     expect(removeDocumentListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
-    expect(removeWindowListener).toHaveBeenCalledWith('blur', expect.any(Function));
-    expect(removeWindowListener).toHaveBeenCalledWith('focus', expect.any(Function));
     removeDocumentListener.mockRestore();
-    removeWindowListener.mockRestore();
   });
 
   it('opens attachment controls, toggles mic, sends, and stops through their real components', async() => {

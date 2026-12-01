@@ -7,7 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
 vi.mock('@pkg/agent/services/GraphRegistry', () => ({ GraphRegistry: { get: vi.fn() } }));
-const network = vi.hoisted(() => ({ wake: vi.fn(async() => true), send: vi.fn(async() => true) }));
+// wake mirrors BackendGraphWebSocketService.wakeParkedAgent(channel, threadId, message, agentId, metadata).
+const network = vi.hoisted(() => ({
+  wake: vi.fn(async(_channel: string, _threadId: string, _message: string, _agentId?: string, _metadata?: Record<string, unknown>) => true),
+  send: vi.fn(async() => true),
+}));
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: network.send }) }));
 vi.mock('@pkg/agent/services/AgentWaitServices', () => ({ agentWaitProvider: { repository: { pending: async() => null } } }));
 vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({
@@ -157,6 +161,27 @@ describe('delegated job heartbeat lifecycle', () => {
     expect(network.wake).not.toHaveBeenCalled();
     provider.scheduler().unregister('plain-chat');
     provider.scheduler().unregister('done-thread');
+  });
+
+  it('clears a stale child-job binding before the renderer configures its parent chat', async() => {
+    // risk: the composer shows a chat heartbeat as active while the stale child binding routes beats to a stopped job.
+    const { provider } = harness([
+      job('stopped-child', [task({ threadId: 'child-thread' })], { status: 'stopped', parentThreadId: 'parent-thread' }),
+    ]);
+    const scheduler = provider.scheduler();
+    scheduler.register({
+      threadId: 'parent-thread', channel: 'sulla-desktop', jobId: 'stopped-child', taskIndex: 0,
+      config: { intervalMinutes: null, message: 'Check the chat.', setBy: 'human' },
+    });
+
+    const status = await provider.registrations().configure('parent-thread', { intervalMinutes: 1, message: 'Check the chat.', setBy: 'human' });
+
+    expect(status).toMatchObject({ enabled: true, intervalMinutes: 1 });
+    expect(scheduler.jobTarget('parent-thread')).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(network.send).toHaveBeenCalledTimes(1);
+    expect(network.wake).not.toHaveBeenCalled();
+    scheduler.unregister('parent-thread');
   });
 
   it('clears the heartbeat and its record when the job is stopped through the real stop cascade', async() => {

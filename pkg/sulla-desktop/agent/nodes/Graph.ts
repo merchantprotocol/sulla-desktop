@@ -27,7 +27,6 @@ import type { WorkflowPlaybookState } from '../workflow/types';
 // ============================================================================
 
 const DEFAULT_WS_CHANNEL = 'heartbeat';
-const MAX_CONSECTUIVE_LOOP = 40;
 
 // ============================================================================
 // THREAD STATE INTERFACES
@@ -94,12 +93,19 @@ export interface BaseThreadState {
   metadata: {
     action:                'direct_answer' | 'ask_clarification' | 'use_tools' | 'create_plan' | 'run_again';
     threadId:              string;
+    // Correlation id of the current graph run; set by BackendGraphWebSocketService and spawn_agent.
+    runId?:                string;
     wsChannel:             string;
     /**
      * Stable agent identity set when the graph is created. Unlike wsChannel,
      * this is not rewritten when a turn arrives through another transport.
      */
     agentId?:              string;
+    /** Runtime-reported models that returned output in this conversation. */
+    inheritedResumeModel?: import('../languagemodels/modelRouter').ModelCandidate;
+    workflowResponseModels?: import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue[];
+    /** Set by the canonical delegated launch path after the scope is validated. */
+    productOwnerWorkflowStep?: import('../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
     /** Conversation logger ID — set by workflow agent handler or graph creator */
     conversationId?:       string;
     /** Whether this agent may see other agents and team-operation instructions. */
@@ -200,6 +206,8 @@ export interface BaseThreadState {
 export interface AgentGraphState extends BaseThreadState {
   metadata: BaseThreadState['metadata'] & {
     agent?: {
+      /** From the resolved definition, never from its editable config. */
+      definitionBuiltin?: boolean;
       // Config (loaded at graph creation from config.yaml)
       name?:         string;
       description?:  string;
@@ -271,6 +279,16 @@ export class Graph<TState = BaseThreadState> {
 
   hasUnconfirmedWorkflowWorkers(): boolean {
     return this.playbookController.hasUnconfirmedWorkers();
+  }
+
+  /** True when this thread's running workflow execution is paused on exactly this human decision. */
+  waitsOnWorkflowDecision(state: TState, executionId: string, decisionId: string): boolean {
+    return this.playbookController.waitsOnHumanDecision(state, executionId, decisionId);
+  }
+
+  /** Re-enter this thread's workflow from an answered human decision, without a chat message. */
+  resumeWorkflowFromDecision(state: TState, executionId: string, decisionId: string): boolean {
+    return this.playbookController.resumeFromHumanDecision(state, executionId, decisionId);
   }
 
   /**
@@ -408,11 +426,16 @@ export class Graph<TState = BaseThreadState> {
     const convId = (state as any).metadata.conversationId;
     if (convId && !isReentry) {
       const convLogger = getConversationLogger();
-      const agentName = (state as any).metadata.agent?.name || (state as any).metadata.wsChannel || 'unknown';
-      const parentId = (state as any).metadata.parentConversationId;
+      const meta = (state as AgentGraphState).metadata as AgentGraphState['metadata'] & { delegatedJobId?: string; parentConversationId?: string };
+      const agentName = meta.agent?.name || meta.wsChannel || 'unknown';
+      const parentId = meta.parentConversationId;
       convLogger.logGraphStarted(convId, agentName, {
-        agentId: (state as any).metadata.wsChannel,
-        channel: (state as any).metadata.wsChannel,
+        agentId: meta.wsChannel,
+        channel: meta.wsChannel,
+        graphOrigin: {
+          delegated: Boolean(meta.isSubAgent || meta.delegatedJobId),
+          builtin: meta.agent?.definitionBuiltin,
+        },
         parentId,
       });
       // Log the initial user message if present
@@ -460,23 +483,10 @@ export class Graph<TState = BaseThreadState> {
         await new Promise(r => setTimeout(r, 0));
 
         const currentNodeId = String((state as any).metadata.currentNodeId || '');
-        let nextId = this.resolveNext(currentNodeId, result.decision, state);
+        const nextId = this.resolveNext(currentNodeId, result.decision, state);
 
         if (nextId === currentNodeId) {
           (state as any).metadata.consecutiveSameNode++;
-          const hasActiveWorkflow = !!(state as any).metadata?.activeWorkflow?.status &&
-            (state as any).metadata.activeWorkflow.status === 'running';
-          if (!hasActiveWorkflow && (state as any).metadata.consecutiveSameNode >= MAX_CONSECTUIVE_LOOP) {
-            if (currentNodeId === 'action') {
-              console.warn('Max consecutive loop on action — forcing critic review');
-              (state as any).metadata.consecutiveSameNode = 0;
-              nextId = 'skill_critic';
-            } else {
-              console.warn(`Max consecutive loop — forcing end`);
-              (state as any).metadata.stopReason = 'max_loops';
-              break;
-            }
-          }
         } else {
           (state as any).metadata.consecutiveSameNode = 0;
         }

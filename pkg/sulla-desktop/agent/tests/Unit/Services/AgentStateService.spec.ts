@@ -347,7 +347,7 @@ describe('authoritative live agent state', () => {
     expect(snapshot.rows[0]).toMatchObject({ state: 'quiet', canMessage: true, canStop: true, runtimeAlive: null });
   });
 
-  // risk: right after a restart every running agent read "silent · it may have stopped" because in-memory activity was empty
+  // risk: model accuracy — requested defaults must not hide the model the provider reports it ran
   it('shows requested effort until the selected runtime service reports its setting', async() => {
     const { AgentModelStatusRegistry } = await import('../../../services/AgentModelStatusRegistry');
     const { states } = harness([job('effort-display', [task({ threadId: 'effort-display-thread', taskId: 'explicit-project-task', model: 'gpt-6-luna', provider: 'codex', effort: 'max' })])]);
@@ -356,6 +356,12 @@ describe('authoritative live agent state', () => {
     expect((await projector.snapshot()).rows[0].modelStatus).toMatchObject({ model: 'gpt-6-luna', effort: 'max', source: 'requested' });
     AgentModelStatusRegistry.record('effort-display-thread', { model: 'gpt-6-luna', provider: 'codex', effort: 'max', source: 'resolved' });
     expect((await projector.snapshot()).rows[0].modelStatus).toMatchObject({ model: 'gpt-6-luna', effort: 'max', source: 'resolved' });
+    AgentModelStatusRegistry.recordResponse('effort-display-thread', [{
+      model: 'gpt-6.2-sol', provider: 'codex', effort: 'high', source: 'resolved', modelEvidence: 'provider',
+    }]);
+    expect((await projector.snapshot()).rows[0].modelStatus).toMatchObject({
+      model: 'gpt-6.2-sol', effort: 'high', source: 'resolved', modelEvidence: 'provider',
+    });
   });
 
   it('does not count the time before a restart as silence', async() => {
@@ -376,10 +382,19 @@ describe('authoritative live agent state', () => {
 
   it('keeps snapshot state working when task-scoped model activity is fresh but its check-in is old', async() => {
     // risk: Live Agents snapshot disagrees with fleet/check_agent_jobs during a long model or tool call
-    const { states } = harness([job('active', [task({ startedAt: 100_000 })])]);
-    const activity = new AgentTaskActivityProjector({ lastActivityAt: key => key === 'active#0' ? 990_000 : undefined }, () => 1_000_000);
+    const active = job('active', [task({ startedAt: 100_000 })]);
+    const { states } = harness([active]);
+    const activity = new AgentTaskActivityProjector({
+      lastActivityAt: key => key === 'active#0' ? 990_000 : undefined,
+      actionCount: key => key === 'active#0' ? 8 : 0,
+      lastAction: key => key === 'active#0' ? { kind: 'model', label: 'model call', at: new Date(990_000).toISOString() } : null,
+    }, () => 1_000_000);
+    expect(activity.projectWithActions(active, active.tasks[0], 0)).toMatchObject({ actionCount: 8,
+      lastAction: { kind: 'model', label: 'model call', at: new Date(990_000).toISOString() } });
     const snapshot = await new AgentStateProjector(states, { latest: async() => ({ createdAt: 100_000, summary: 'old', blockers: [] }) }, () => 1_000_000, {}, activity).snapshot();
     expect(snapshot.rows[0].state).toBe('working');
+    expect(snapshot.rows[0]).toMatchObject({ actionCount: 8,
+      lastAction: { kind: 'model', label: 'model call', at: new Date(990_000).toISOString() } });
   });
 
   it('returns the complete descendant set for a root chat', async() => {

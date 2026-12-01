@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
+
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
@@ -44,6 +46,22 @@ describe('PendingDecisionRepository', () => {
 
     await expect(repository.listTranscriptDecisions('root-thread', ['child-approval'])).resolves.toEqual([record]);
     expect(query).toHaveBeenCalledWith(expect.stringContaining("COALESCE(record->'relatedConversationIds'"), ['root-thread', ['child-approval']]);
+  });
+
+  it('loads bounded past descendant decisions by exact root ancestry without changing Files history', async() => {
+    // risk: consent integrity — old descendant outcomes must return after reload without pulling unrelated chats or Files-publish history.
+    const record = { id: 'old-child-decision', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'], kind: 'approval', status: 'approved' } as any;
+    const query = vi.fn(async() => [{ record }]);
+    const repository = new PendingDecisionRepository({ query });
+
+    await expect(repository.listDescendantTranscriptHistory('root-thread', 5_000)).resolves.toEqual([record]);
+    const [sql, params] = query.mock.calls[0];
+    expect(sql).toContain("record->>'conversationId'<>$1");
+    expect(sql).toContain("COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1");
+    expect(sql).toContain("NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NULL");
+    expect(sql).toContain('ORDER BY (record->>\'createdAt\')::bigint DESC,id DESC LIMIT $2');
+    expect(params?.[0]).toBe('root-thread');
+    expect(params?.[1]).toBe(1_000);
   });
 
   it('expires durable Files approvals and returns the changed decision for subscribers', async() => {
@@ -104,6 +122,16 @@ describe('PendingDecisionRepository', () => {
     expect(jobSql).toContain('$5::integer IS NOT NULL');
   });
 
+  it('admits one human retry of an answered row whose delivery was interrupted', async() => {
+    // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
+    const query = vi.fn(async() => []);
+    await new PendingDecisionRepository({ query }).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
+      [{ question: 'Q', selected: ['A'] }], 'retry');
+    const [sql] = query.mock.calls[0] as unknown as [string];
+    expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
+    expect(sql).toContain("jsonb_build_object('attention','answered','answerDelivery','queued'");
+  });
+
   it('marks a successfully sent delegated answer delivered only while queued', async() => {
     // risk: user communication — a successful job-mailbox send must not leave a permanently queued decision receipt.
     const query = vi.fn(async() => [{ id: 'decision-1' }]);
@@ -154,6 +182,33 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     });
   });
 
+  it('re-queues an interrupted answered row exactly once for a human retry', async() => {
+    // risk: data accuracy — a recovered-as-interrupted answer can be retried once; a concurrent second retry must not double-deliver.
+    const id = `interrupted-retry-${ randomUUID() }`;
+    const record: DecisionRecord = {
+      id, conversationId: `interrupted-chat-${ id }`, channel: 'chat', title: 'Which?', kind: 'question', status: 'answered', attention: 'active',
+      answerDelivery: 'interrupted', createdAt: 1, expiresAt: 10, answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
+      payload: { answerRoute: 'inbox' }, questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }],
+      route: { authority: 'any', holderIndex: 0, holderSince: 1, chain: [
+        { threadId: 'parent', channel: 'chat', agentId: 'manager', kind: 'agent' },
+        { threadId: 'root', channel: 'chat', agentId: 'human', kind: 'human' },
+      ], history: [] },
+    };
+    await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [id, 'retry-session', 'answered', JSON.stringify(record)]);
+    const answers = [{ question: 'Which?', selected: ['B'] }];
+
+    const [first, second] = await Promise.all([
+      repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry one'),
+      repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry two'),
+    ]);
+
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
+    const inbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1 AND delivered_at IS NULL', [`decision-answer:${ id }`]);
+    expect(inbox).toHaveLength(1);
+    await expect(repository.queueLateAnswer({ ...record, answeredBy: { kind: 'human' } }, answers, 'retry three')).resolves.toBeUndefined();
+  });
+
   it('recovers only answered routed questions whose mailbox delivery was never queued', async() => {
     // risk: user communication — startup recovery must target the exact crash window and leave already-queued answers alone.
     const id = 'routed-answer-recovery';
@@ -171,5 +226,52 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toEqual([expect.objectContaining({ id })]);
     await database.query("UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','\"queued\"') WHERE id=$1", [id]);
     await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toEqual([]);
+  });
+
+  it('returns only settled descendant history in stable order and preserves Files publish behavior', async() => {
+    // risk: data accuracy — root history must use exact ancestry, omit live actions and Files-publish records, and preserve settled outcomes.
+    const prefix = `descendant-history-${randomUUID()}`;
+    const now = Date.now();
+    const makeRecord = (suffix: string, input: Partial<DecisionRecord> & Pick<DecisionRecord, 'conversationId' | 'kind' | 'status' | 'createdAt'>): DecisionRecord => ({
+      id: `${prefix}-${suffix}`, channel: 'worker', title: suffix, expiresAt: now + 60_000,
+      relatedConversationIds: ['child-thread', 'root-history-thread'],
+      ...input,
+    } as DecisionRecord);
+    const records = [
+      makeRecord('latest-settled', { conversationId: 'child-thread', kind: 'approval', status: 'approved', attention: 'answered', createdAt: 30 }),
+      makeRecord('dismissed-question', { conversationId: 'child-thread', kind: 'question', status: 'pending', attention: 'dismissed', createdAt: 25,
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('task-true-question', { conversationId: 'child-thread', kind: 'question', status: 'answered', attention: 'answered', createdAt: 22,
+        questions: [{ question: 'Finish sign-in?', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }],
+        answers: [{ question: 'Finish sign-in?', selected: ['Done'] }] }),
+      makeRecord('expired-approval', { conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active', createdAt: 20, expiresAt: now - 1 }),
+      makeRecord('answered-question', { conversationId: 'child-thread', kind: 'question', status: 'answered', attention: 'answered', createdAt: 15,
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('active-approval', { conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active', createdAt: 100 }),
+      makeRecord('active-question', { conversationId: 'child-thread', kind: 'question', status: 'pending', attention: 'active', createdAt: 90,
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] }),
+      makeRecord('root-owned', { conversationId: 'root-history-thread', kind: 'approval', status: 'approved', createdAt: 40 }),
+      makeRecord('unrelated', { conversationId: 'other-child', relatedConversationIds: ['other-child', 'other-root'], kind: 'approval', status: 'approved', createdAt: 80 }),
+      makeRecord('files-publish', { conversationId: 'child-thread', kind: 'approval', status: 'approved', createdAt: 70,
+        payload: { filesPublishRequestId: 'files-request' } }),
+    ];
+    const ids = records.map(record => record.id);
+
+    try {
+      for (const record of records) {
+        await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+          [record.id, prefix, record.status, JSON.stringify(record)]);
+      }
+
+      const history = await repository.listDescendantTranscriptHistory('root-history-thread');
+      expect(history.map(record => record.id)).toEqual([
+        `${prefix}-latest-settled`, `${prefix}-dismissed-question`, `${prefix}-task-true-question`, `${prefix}-expired-approval`, `${prefix}-answered-question`,
+      ]);
+      expect(history.find(record => record.id === `${prefix}-task-true-question`)?.questions?.[0].task).toBe(true);
+      const unrelatedRoot = await repository.listDescendantTranscriptHistory('other-root');
+      expect(unrelatedRoot.map(record => record.id)).not.toContain(`${prefix}-task-true-question`);
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
+    }
   });
 });

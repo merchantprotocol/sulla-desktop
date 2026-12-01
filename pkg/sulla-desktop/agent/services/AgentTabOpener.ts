@@ -17,6 +17,7 @@
 import { applyThreadAgentRoute, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { AgentOrchestratorMessageFormatter } from './AgentOrchestratorMessageFormatter';
 import { GraphRegistry } from './GraphRegistry';
+import { RunActivity } from './RunActivity';
 import { getWebSocketClientService } from './WebSocketClientService';
 import { installWorkerRoute } from './WorkerModelRouting';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
@@ -112,6 +113,7 @@ export interface OpenAgentTabInput {
   workerModelRoute?: WorkerModelRoute;
   modelDecision?: ModelDecision;
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
+  workflowStep?: import('../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
   providerCliSnapshot?: import('../../shared/providerCliSelection').ProviderCliSnapshot;
   runOverrides?: { model?: string; provider?: string; effort?: string; runLocation?: 'vm' | 'container' };
 }
@@ -133,8 +135,11 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
   else delete meta.modelOverride;
   meta.modelDecisionTask = { jobId: input.jobId, taskIndex: 0, generation: 1, threadId: input.childThreadId };
   meta.activityKeys = input.activityKeys;
+  const taskActivityKey = `${ input.jobId }#0`;
+  if (input.activityKeys.includes(taskActivityKey)) RunActivity.diagnostics.spawnTaskKey(taskActivityKey);
   meta.delegatedJobId = input.jobId;
   meta.delegatedTaskIndex = 0;
+  meta.productOwnerWorkflowStep = input.workflowStep;
   if (input.providerCliSnapshot) meta.providerCliSnapshot = input.providerCliSnapshot;
   await saveThreadState(state);
 

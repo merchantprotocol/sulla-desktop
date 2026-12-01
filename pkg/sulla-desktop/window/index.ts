@@ -13,6 +13,8 @@ import Electron, {
   BrowserWindow, app, shell, ipcMain, screen, nativeTheme,
 } from 'electron';
 
+import { STARTUP_BACKGROUND } from '@pkg/config/theme';
+
 import { WindowBoundsStore } from './WindowBoundsStore';
 import { AgentWindowPersistence } from './AgentWindowPersistence';
 import { shouldQuitOnAgentWindowClosed } from './agentWindowClose';
@@ -29,6 +31,7 @@ import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 import { isFirstRunTestInstance } from '@pkg/utils/instance';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
+import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
 import { CommandOrControl, Shortcuts } from '@pkg/utils/shortcuts';
 
 const console = Logging[`window_${ process.type || 'unknown' }`];
@@ -222,7 +225,7 @@ function createAgentWindow(name = 'main-agent', windowKey = 'main', requestedBou
       height:          saved?.height ?? defaultHeight,
       resizable:       true,
       icon:            path.join(paths.resources, 'icons', 'sulla-app-icon.png'),
-      backgroundColor: nativeTheme.shouldUseDarkColors ? '#0d1117' : '#f6f7f9',
+      backgroundColor: STARTUP_BACKGROUND,
       // macOS: hide native title bar, keep traffic lights overlaid on content
       ...(os.platform() === 'darwin'
         ? {
@@ -475,11 +478,10 @@ if (process.type === 'browser') {
   void import('./browserTabViewManager').then(({ BrowserTabViewManager }) => {
     new TabTransferService(ipcMain, screen, agentWindowRegistry.agentWindowFor.bind(agentWindowRegistry), agentWindowRegistry.getAgentWindowsByFocusOrder.bind(agentWindowRegistry), openAgentWindow, BrowserTabViewManager.getInstance(), options => new BrowserWindow(options), () => nativeTheme.shouldUseDarkColors, app).install();
   }).catch(error => console.error('[TabTransfer] Could not initialize transfer service', error));
-  ipcMain.handle('chat:run-state', async(event, channelId: string, threadId: string) => {
-    if (!agentWindowRegistry.isAgentWebContents(event.sender) || !channelId || !threadId) return false;
+  new ChatRunStateIpcController(ipcMain, agentWindowRegistry, async() => {
     const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
-    return getBackendGraphWebSocketService().hasActiveRun(channelId, threadId);
-  });
+    return getBackendGraphWebSocketService();
+  }).register();
   ipcMain.on('open-url-in-app', (_event: Electron.IpcMainEvent, url: string) => {
     openUrlInApp(url);
   });

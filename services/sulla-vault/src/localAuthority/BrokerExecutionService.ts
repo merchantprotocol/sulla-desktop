@@ -16,6 +16,7 @@ import type { BrokerStreamSink, ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
+import type { CallTimeline } from '../observability/CallTimeline.js';
 
 /**
  * The broker's HTTP entry points: one-shot and streamed execution, OAuth token mutations
@@ -39,8 +40,11 @@ export class BrokerExecutionService {
     return { approvalId, expiresAt };
   }
 
-  async execute(input: BrokerExecuteRequest, serviceId: string, token: string | undefined): Promise<BrokerExecuteResponse> {
-    this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
+  async execute(
+    input: BrokerExecuteRequest, serviceId: string, token: string | undefined, timeline?: CallTimeline,
+  ): Promise<BrokerExecuteResponse> {
+    if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
+    else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
     try {
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
         throw new LocalVaultError('invalid_operation', 400, 'Use execute-stream for streaming operations');
@@ -49,19 +53,20 @@ export class BrokerExecutionService {
         throw new LocalVaultError('invalid_operation', 400, 'Binary responses are limited to Files sync');
       }
       if (['oauth.exchange', 'oauth.adopt', 'oauth.refresh', 'oauth.revoke', 'oauth.register'].includes(input.operation)) {
-        return await this.executeOAuthMutation(input, serviceId, token);
+        return await this.executeOAuthMutation(input, serviceId, token, timeline);
       }
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token);
+      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId,
+        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
       );
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
       return result;
     } catch (error) {
-      if (error instanceof LocalVaultError) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code === 'invalid_upstream_response' ? `${ error.code }: ${ error.message }` : error.code);
+      timeline?.fail(error);
+      if (error instanceof LocalVaultError) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
       throw error;
     }
   }
@@ -106,35 +111,36 @@ export class BrokerExecutionService {
     serviceId: string,
     token: string | undefined,
     sink: BrokerStreamSink,
+    timeline?: CallTimeline,
   ): Promise<void> {
-    this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
+    if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
+    else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
     const streamInput = {
       ...input,
       responseType: input.responseType === 'binary-stream' ? 'binary-stream' as const : 'stream' as const,
     };
     try {
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token);
-      await this.host.parts.streams.sendStream(prepared, streamInput, sink);
+      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline);
+      await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline);
       if (prepared.item) await this.host.parts.brokerAudit.audit(streamInput, prepared.item, false, null);
     } catch (error) {
+      timeline?.fail(error);
       if (error instanceof LocalVaultError) {
-        // invalid_upstream_response covers two distinct sendStream checks (compressed
-        // encoding, non-textual content-type); fold in the observed header values so
-        // audit_log says which one actually fired instead of just the shared code.
-        const reason = error.code === 'invalid_upstream_response' ? `${ error.code }: ${ error.message }` : error.code;
-        await this.host.parts.brokerAudit.auditBrokerDenial(streamInput, reason);
+        await this.host.parts.brokerAudit.auditBrokerDenial(streamInput, error.code);
       }
       throw error;
     }
   }
 
-  private async executeOAuthMutation(input: BrokerExecuteRequest, serviceId: string, token: string | undefined): Promise<BrokerExecuteResponse> {
+  private async executeOAuthMutation(
+    input: BrokerExecuteRequest, serviceId: string, token: string | undefined, timeline?: CallTimeline,
+  ): Promise<BrokerExecuteResponse> {
     return this.withCredentialQueue(input.ref, async() => {
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token);
+      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType === 'text' ? 'text' : 'json', prepared.secrets, prepared.generation, false,
-        prepared.maxRequestBytes,
+        prepared.maxRequestBytes, brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
       );
       if (result.status < 200 || result.status >= 300) {
         // Status and the standard OAuth error code (e.g. invalid_grant) only, so the audit says why without copying response text.
@@ -161,11 +167,11 @@ export class BrokerExecutionService {
         this.host.requireGeneration(prepared.generation);
         return { ...result, body: this.host.parts.oauthTokens.sanitizeOAuthResult(input.operation, result.body) };
       }));
-    });
+    }, timeline);
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */
-  async withCredentialQueue<T>(ref: BrokerCredentialRef, operation: () => Promise<T>): Promise<T> {
+  async withCredentialQueue<T>(ref: BrokerCredentialRef, operation: () => Promise<T>, timeline?: CallTimeline): Promise<T> {
     const profile = this.host.profileContext;
     const authorityGeneration = this.host.generation;
     const queueKey = `${ profile.profileId }/${ ref.integrationId ?? '' }/${ ref.accountId ?? '' }`;
@@ -183,7 +189,8 @@ export class BrokerExecutionService {
         const warningKey = `${ profile.profileId }/${ profile.generation.value }`;
         if (!this.staleRefreshWarnings.has(warningKey)) {
           this.staleRefreshWarnings.add(warningKey);
-          console.warn('Dropped stale vault OAuth refresh work');
+          if (timeline) console.warn(`[VaultCallWarning] ${ JSON.stringify({ callId: timeline.callId, status: 409 }) }`);
+          else console.warn('Dropped stale vault OAuth refresh work');
         }
         throw error;
       }

@@ -12,6 +12,11 @@ export const CHALLENGE_RATE_LIMIT = 10;
 export const APPROVAL_TTL_MS = 2 * 60_000;
 export const HUMAN_SESSION_TTL_MS = 15 * 60_000;
 export const MAX_RESPONSE_BYTES = 1_048_576;
+export const MAX_CREDENTIAL_RESPONSE_FRAME_BYTES = MAX_RESPONSE_BYTES;
+export const MAX_CREDENTIAL_JSON_DEPTH = 64;
+export const MAX_CREDENTIAL_JSON_NODES = 100_000;
+export const MAX_CREDENTIAL_RESPONSE_SECRETS = 32;
+export const MAX_CREDENTIAL_RESPONSE_GUARD_BYTES = 1_048_576;
 export const MAX_FILES_SYNC_UPLOAD_BYTES = 6 * 1024 * 1024;
 export const MAX_STREAM_BYTES = 25 * 1024 * 1024;
 // Git pack transfers for a full fetch routinely exceed the API stream cap.

@@ -23,6 +23,33 @@ export type DecisionRouteHistoryEntry = {
   at: number;
   note?: string;
 };
+export interface DecisionPayload extends Record<string, unknown> {
+  filesPublishRequestId?: string;
+  fileId?: string;
+  versionId?: string;
+  path?: string;
+  itemName?: string;
+  itemKind?: 'agent' | 'skill' | 'workflow' | 'function' | 'recipe' | null;
+  draftVersionLabel?: string;
+  publishedVersionId?: string | null;
+  publishedVersionLabel?: string | null;
+  reason?: string | null;
+  publishApprovalStatus?: 'pending' | 'published' | 'declined' | 'superseded' | 'expired' | 'failed';
+  /** retryable: Files gave no definitive answer, so a later start may try again. */
+  publishOutcome?: { state: 'published' | 'failed'; at: number; error?: string; retryable?: boolean };
+  /** decisionId is '' when another version was published in Files without a newer decision. */
+  supersededBy?: { decisionId: string; versionId: string; versionLabel: string };
+  supersededAt?: number;
+  /** The outcome the requesting agent was already told, so a restart never repeats it. */
+  outcomeDelivered?: { state: string; at?: number };
+  /** When Files acknowledged rejecting this declined, superseded or expired request. */
+  filesRejectedAt?: number;
+  answerRoute?: string;
+  decisionAuthority?: string;
+  askerJobId?: string;
+  askerTaskIndex?: string;
+  lateAnswerDelivered?: string;
+}
 export interface DecisionRoute {
   authority: DecisionAuthority;
   chain: DecisionRouteEntry[];
@@ -42,6 +69,11 @@ export interface DecisionRecord {
   status:                  'pending' | 'deferred' | 'approved' | 'denied' | 'answered' | 'expired';
   createdAt:               number;
   expiresAt:               number;
+  /** Durable publish approval outcome metadata, when this is a Files publish request. */
+  settledAt?:              number;
+  settledBy?:              string;
+  note?:                   string | null;
+  error?:                  string | null;
   toolName?:               string;
   /** Inbox lifetime is independent of the execution wait/approval lease. */
   attention?:              'active' | 'dismissed' | 'answered';
@@ -51,6 +83,8 @@ export interface DecisionRecord {
   supersededBy?:           string;
   /** Exact durable ancestry; kept after completed worker jobs are pruned. */
   relatedConversationIds?: string[];
+  /** The human-visible chat that shows this decision's one card (nearest visible chat above the asker). Omitted by legacy records. */
+  cardConversationId?:     string;
   /** Durable identity of an agent that requested an approval from a delegated thread. */
   requestedBy?: { agentId?: string; label?: string; jobId?: string; taskIndex?: number };
   /** Trusted card copy persisted with the decision, never recovered from transcript text. */
@@ -59,11 +93,12 @@ export interface DecisionRecord {
   route?: DecisionRoute;
   /** Persisted identity of the actor who completed the decision; omitted by legacy records. */
   answeredBy?: DecisionActor;
-  questions?:              { question: string; header?: string; multiSelect?: boolean; task?: boolean; command?: string; options: { label: string; description?: string }[] }[];
+  /** A question with `freeText` is answered in the human's own words and may have no options. */
+  questions?:              { question: string; header?: string; multiSelect?: boolean; task?: boolean; command?: string; freeText?: boolean; options: { label: string; description?: string }[] }[];
   /** What the user chose, kept so an answer survives even if delivering it fails. */
   answers?:                { question: string; selected: string[] }[];
   /** Opaque, local-only action data consumed by the Desktop main process. */
-  payload?:                Record<string, string>;
+  payload?:                DecisionPayload;
 }
 export interface DecisionResponse {
   id:             string;

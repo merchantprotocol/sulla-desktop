@@ -72,6 +72,8 @@ export interface UserQuestion {
   task?:        boolean;
   /** For a task: the command the user runs, shown with a Copy button. */
   command?:     string;
+  /** Open-text question: answered in the user's own words; may have no options. */
+  freeText?:    boolean;
 }
 
 export interface UserQuestionAnswerItem {

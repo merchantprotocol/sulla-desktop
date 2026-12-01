@@ -17,15 +17,14 @@ class FakeWindow {
   close(event: string) { this.listeners.get(event)?.forEach(fn => fn()); }
 }
 vi.mock('electron', () => ({ BrowserWindow: { fromId: (id: number) => windows.get(id) || null, fromWebContents: () => null } }));
-import { AgentWindowRegistry, initialTabsQuery, setAgentWindowMapping } from './agentWindows';
+import { AgentWindowRegistry, initialTabsQuery } from './agentWindows';
 
 describe('AgentWindowRegistry', () => {
   beforeEach(() => windows.clear());
   it('prefers focused, then most recently focused alive agent window', () => {
-    const registry = new AgentWindowRegistry();
     const mappings: Record<string, number> = {};
-    // The registry receives the shared map through setAgentWindowMapping.
-    setAgentWindowMapping(mappings);
+    // The registry receives the shared name -> window id map through its constructor.
+    const registry = new AgentWindowRegistry(mappings);
     const create = (name: string) => new FakeWindow(windows.size + 1) as any;
     const first = registry.openAgentWindow(create, { windowKey: 'main' }) as any as FakeWindow;
     const second = registry.openAgentWindow(create, { windowKey: 'other' }) as any as FakeWindow;
@@ -38,9 +37,8 @@ describe('AgentWindowRegistry', () => {
   });
 
   it('moves the main-agent alias to the most recently focused remaining window when main closes', () => {
-    const registry = new AgentWindowRegistry();
     const mappings: Record<string, number> = {};
-    setAgentWindowMapping(mappings);
+    const registry = new AgentWindowRegistry(mappings);
     const create = (name: string) => new FakeWindow(windows.size + 1) as any;
     const main = registry.openAgentWindow(create, { windowKey: 'main' }) as any as FakeWindow;
     const second = registry.openAgentWindow(create, { windowKey: 'other' }) as any as FakeWindow;

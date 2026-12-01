@@ -17,24 +17,40 @@ export function initialTabsQuery(initialTabs: AgentWindowOptions['initialTabs'])
   return initialTabs === 'adopt' ? '&adoptPending=1' : '&freshAgentTab=1';
 }
 
+export type AgentWindowCreator = (name: string, windowKey: string, bounds?: AgentWindowOptions['bounds'], initialTabs?: AgentWindowOptions['initialTabs']) => BrowserWindow;
+
 /** Owns agent-window identity and most-recently-focused ordering. */
 export class AgentWindowRegistry {
   private readonly keys = new Map<number, string>();
   private readonly focusOrder: number[] = [];
-  openAgentWindow(create: (name: string, windowKey: string, bounds?: AgentWindowOptions['bounds'], initialTabs?: AgentWindowOptions['initialTabs']) => BrowserWindow, options: AgentWindowOptions = {}): BrowserWindow {
+  private creator?: AgentWindowCreator;
+
+  /** `mappings` is window/index.ts's shared name -> window id map, injected to avoid an import cycle. */
+  constructor(private mappings: Record<string, number> = {}) {}
+
+  useMapping(mappings: Record<string, number>): void { this.mappings = mappings; }
+
+  useCreator(creator: AgentWindowCreator): void { this.creator = creator; }
+
+  requireCreator(): AgentWindowCreator {
+    if (!this.creator) throw new Error('Agent window creator has not been registered');
+    return this.creator;
+  }
+
+  openAgentWindow(create: AgentWindowCreator, options: AgentWindowOptions = {}): BrowserWindow {
     const windowKey = options.windowKey ?? (this.getAgentWindows().length === 0 ? 'main' : `w_${ Math.random().toString(36).slice(2, 10) }`);
     const name = this.getAgentWindows().length === 0 ? 'main-agent' : `agent:${ windowKey }`;
     const window = create(name, windowKey, options.bounds, options.initialTabs ?? (name === 'main-agent' ? 'restore' : 'fresh-chat'));
-    windowMappingRef()[name] = window.id;
+    this.mappings[name] = window.id;
     this.keys.set(window.id, windowKey);
     window.on('focus', () => this.noteFocus(window));
     window.on('closed', () => {
       this.keys.delete(window.id);
-      const mappedName = Object.keys(windowMappingRef()).find(key => windowMappingRef()[key] === window.id);
-      if (mappedName) delete windowMappingRef()[mappedName];
+      const mappedName = Object.keys(this.mappings).find(key => this.mappings[key] === window.id);
+      if (mappedName) delete this.mappings[mappedName];
       if (mappedName === 'main-agent') {
         const fallback = this.focusOrder.map(id => this.getAgentWindows().find(candidate => candidate.id === id)).find((candidate): candidate is BrowserWindow => !!candidate) ?? this.getAgentWindows()[0];
-        if (fallback) windowMappingRef()['main-agent'] = fallback.id;
+        if (fallback) this.mappings['main-agent'] = fallback.id;
       }
       const index = this.focusOrder.indexOf(window.id);
       if (index >= 0) this.focusOrder.splice(index, 1);
@@ -84,24 +100,15 @@ export class AgentWindowRegistry {
 export const agentWindowRegistry = new AgentWindowRegistry();
 
 // Injected by window/index.ts at module initialization, avoiding an import cycle.
-let mappings: Record<string, number> = {};
-export function setAgentWindowMapping(mapping: Record<string, number>): void { mappings = mapping; }
-function windowMappingRef(): Record<string, number> { return mappings; }
-
-let createAgentWindow: ((name: string, windowKey: string, bounds?: AgentWindowOptions['bounds'], initialTabs?: AgentWindowOptions['initialTabs']) => BrowserWindow) | undefined;
+export function setAgentWindowMapping(mapping: Record<string, number>): void { agentWindowRegistry.useMapping(mapping); }
 
 /** Register the BrowserWindow factory without importing window/index.ts here. */
-export function setAgentWindowCreator(creator: typeof createAgentWindow): void { createAgentWindow = creator; }
-
-function requireCreator() {
-  if (!createAgentWindow) throw new Error('Agent window creator has not been registered');
-  return createAgentWindow;
-}
+export function setAgentWindowCreator(creator: AgentWindowCreator): void { agentWindowRegistry.useCreator(creator); }
 
 export function openAgentWindow(options: AgentWindowOptions = {}): BrowserWindow {
-  return agentWindowRegistry.openAgentWindow(requireCreator(), options);
+  return agentWindowRegistry.openAgentWindow(agentWindowRegistry.requireCreator(), options);
 }
-export function ensureAgentWindow(): BrowserWindow { return agentWindowRegistry.ensureAgentWindow(requireCreator()); }
+export function ensureAgentWindow(): BrowserWindow { return agentWindowRegistry.ensureAgentWindow(agentWindowRegistry.requireCreator()); }
 export function getActiveAgentWindow(): BrowserWindow | null { return agentWindowRegistry.getActiveAgentWindow(); }
 export function getAgentWindows(): BrowserWindow[] { return agentWindowRegistry.getAgentWindows(); }
 export function getAgentWindowsByFocusOrder(): BrowserWindow[] { return agentWindowRegistry.getAgentWindowsByFocusOrder(); }

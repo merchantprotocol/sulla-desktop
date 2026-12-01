@@ -16,15 +16,20 @@ import { AgentTeamRollupProjector } from '../../../app/Services/AgentTeamRollupP
 import { SubagentDirectoryBuilder } from '../../../services/SubagentDirectory';
 import { CloudAgentStateProjection } from '../../../tools/agents/cloudProjection';
 import { AgentJobServiceProvider } from '../../../app/Providers/AgentJobServiceProvider';
+import { AgentJobTaskCliStallEvidenceWriter } from '../../../services/CliStallEvidenceRecorder';
+import type { AgentCliStallEvidence } from '../../../tools/agents/jobRegistry';
 
 // The static import chain reaches Electron-only modules; mock the package so
 // the suite never resolves the uninstalled binary (headless CI has no Electron).
 // Lifecycle tests run in Node without an installed Electron application binary.
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
-const { wakeParkedAgent } = vi.hoisted(() => ({ wakeParkedAgent: vi.fn(async() => undefined) }));
+const { wakeParkedAgent, steerOrchestratorMessageIfBusy } = vi.hoisted(() => ({
+  wakeParkedAgent: vi.fn(async() => undefined),
+  steerOrchestratorMessageIfBusy: vi.fn(() => false),
+}));
 vi.mock('../../../services/BackendGraphWebSocketService', () => ({
-  getBackendGraphWebSocketService: () => ({ wakeParkedAgent }),
+  getBackendGraphWebSocketService: () => ({ wakeParkedAgent, steerOrchestratorMessageIfBusy }),
 }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
@@ -69,6 +74,26 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
     expect(await registry.delegationDepthForThread('thread-lifecycle')).toBe(2);
     expect(tab.visibility).toBe('tab');
     expect(registry.MAX_SUBAGENT_DEPTH).toBe(3);
+  });
+
+  it('persists CLI stall evidence on task JSON and exposes it through check_agent_jobs(jobId)', async() => {
+    // risk: a worker stall diagnosis is lost on restart or is not visible to the parent that must explain the death
+    const threadId = `stall-evidence-${ Date.now() }`;
+    const job = await registry.createJob([{ agentId: 'codex-sol-worker', label: 'diagnostic', prompt: 'synthetic task', status: 'running', threadId }]);
+    const evidence: AgentCliStallEvidence = {
+      recordedAt: new Date().toISOString(), provider: 'codex', jobId: job.jobId, taskIndex: 0, threadId,
+      events: [{ timestamp: new Date().toISOString(), type: 'item.started' }], toolsInFlight: [{ name: 'command_execution', startedAt: new Date().toISOString() }],
+      child: { pid: 72, providerPid: 91, alive: true, exitCode: null, signal: null }, stderrTail: 'synthetic provider diagnostic', lastProviderRetry: null,
+      promptLength: 123, processRssBytes: 4096, cgroupMemory: { currentBytes: 8192, maxBytes: 16384 },
+      suspendMarks: { lastSuspendAt: null, lastResumeAt: null }, appStartedAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+
+    await new AgentJobTaskCliStallEvidenceWriter().save(job.jobId, 0, evidence);
+
+    expect((await registry.getJob(job.jobId))?.tasks[0].cliStallEvidence).toEqual(evidence);
+    const check = new CheckAgentJobsHarness();
+    const inspected = await check.call({ jobId: job.jobId });
+    expect(JSON.parse(inspected.responseString).tasks[0].cliStallEvidence).toEqual(evidence);
   });
 
   it('queues messages in order and marks each delivered exactly once', async() => {
@@ -314,5 +339,41 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
     expect(listed).toHaveLength(26);
     expect(listed.some(job => job.jobId === 'active')).toBe(true);
     expect(listed.filter(job => job.status !== 'running')).toHaveLength(25);
+  });
+  it('renames installed built-ins twice without changing parked jobs, settings ownership or custom agents', async() => {
+    const { postgresClient } = await import('../../../database/PostgresClient');
+    const { up } = await import('../../../database/migrations/0174_builtin_agent_identities');
+    const { AgentDefinitionModel } = await import('../../../database/models/AgentDefinitionModel');
+
+    await database.query(`INSERT INTO agent_definitions (id, slug, name, is_builtin, prompt_content, can_call, enabled)
+      VALUES ('quick-row','codex-luna-worker','Codex LUNA Worker',true,'Custom instructions',ARRAY['opus-worker'],false),
+        ('advisor-row','opus-worker','Edited Advisor name',true,'User prompt',ARRAY[]::text[],true),
+        ('old-builder','codex-sol-worker','Codex SOL Worker',true,'Built-in',ARRAY[]::text[],true),
+        ('my-builder','builder','My Builder',false,'Custom builder prompt',ARRAY[]::text[],true)`);
+    await database.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('haiku-worker')");
+    const binding = { agentId: 'quick-row', revision: 2, candidates: [{ provider: 'codex', model: 'saved-model', effort: 'low' }] };
+    await database.query("INSERT INTO sulla_settings (property,value) VALUES ('modelRouting',$1),('productOwnerWorkflow.qa.implementation',$2)",
+      [JSON.stringify({ workerBindings: { 'codex-luna-worker': binding } }), JSON.stringify({ agentSlug: 'codex-luna-worker', agentId: 'quick-row', revision: 'saved-revision' })]);
+    const created = await registry.createJob([{ agentId: 'codex-luna-worker', label: 'Parked original', prompt: 'Keep', status: 'queued', threadId: 'alias-parked' }], 'parent', 'alias-root');
+    await database.query("UPDATE agent_jobs SET status='parked' WHERE job_id=$1", [created.jobId]);
+    const before = await database.query('SELECT * FROM agent_jobs WHERE job_id=$1', [created.jobId]);
+
+    await postgresClient.transaction(up);
+    const rows = await database.query('SELECT * FROM agent_definitions ORDER BY id');
+    await postgresClient.transaction(up);
+    expect(await database.query('SELECT * FROM agent_definitions ORDER BY id')).toEqual(rows);
+    expect(await database.query('SELECT * FROM agent_jobs WHERE job_id=$1', [created.jobId])).toEqual(before);
+    expect(await AgentDefinitionModel.findBySlug('quick-fixer')).toMatchObject({
+      id: 'quick-row', slug: 'quick-fixer', name: 'Quick Fixer', can_call: ['advisor'], enabled: false, prompt_content: 'Custom instructions',
+    });
+    expect(await AgentDefinitionModel.findBySlug('codex-luna-worker')).toMatchObject({ id: 'quick-row', slug: 'quick-fixer' });
+    expect(await AgentDefinitionModel.findBySlug('advisor')).toMatchObject({ name: 'Edited Advisor name', prompt_content: 'User prompt' });
+    expect(await AgentDefinitionModel.findBySlug('builder')).toMatchObject({ id: 'my-builder', name: 'My Builder' });
+    expect(await AgentDefinitionModel.findBySlug('codex-sol-worker')).toMatchObject({ id: 'old-builder', name: 'Builder' });
+    expect(await database.query("SELECT slug FROM agent_builtin_seed_ledger WHERE slug='lookup'")).toEqual([{ slug: 'lookup' }]);
+    const settings = await database.query<{ property: string; value: string }>("SELECT property,value FROM sulla_settings WHERE property IN ('modelRouting','productOwnerWorkflow.qa.implementation') ORDER BY property");
+    expect(JSON.parse(settings[0].value).workerBindings).toEqual({ 'quick-fixer': binding });
+    expect(JSON.parse(settings[1].value)).toEqual({ agentSlug: 'quick-fixer', agentId: 'quick-row', revision: 'saved-revision' });
+    await database.query('DELETE FROM agent_jobs WHERE job_id=$1', [created.jobId]);
   });
 });

@@ -28,12 +28,15 @@ describe('VaultUnreachableRecovery', () => {
   });
 
   // risk: users see a generic provider error instead of the actual vault outage
-  it('preserves the original vault message when the bounded wait times out', async() => {
+  it('surfaces a typed unavailable-vault error when the bounded wait times out', async() => {
     const vault = gate(false);
     const replayPrimary = vi.fn(async() => 'must not run');
     const failure = new VaultUnreachable();
 
-    await expect(new VaultUnreachableRecovery(vault).replayPrimary(failure, replayPrimary)).rejects.toBe(failure);
+    const error = await new VaultUnreachableRecovery(vault).replayPrimary(failure, replayPrimary).catch(error => error);
+
+    expect(error).toBeInstanceOf(VaultUnreachable);
+    expect(error).toMatchObject({ name: 'VaultUnavailableError' });
     expect(replayPrimary).not.toHaveBeenCalled();
   });
 

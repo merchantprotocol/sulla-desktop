@@ -24,7 +24,10 @@ import { providerSessionStore } from './providerSessionStore';
 import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
-import { LONG_TOOL_CEILING_MS, RunLivenessClock, describeHungTool, type RunToolInFlight } from '../services/RunLivenessClock';
+import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
+import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
+import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
+import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { CodexFailureDiagnostics } from './codexFailureDiagnostics';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
@@ -35,7 +38,8 @@ import { normalizeCodexLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } f
 import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecutionAuth';
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
-import { markSteerPending, onSteer } from '../utils/steerChannel';
+import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
+import { UsageRecorder } from './UsageRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
@@ -48,7 +52,7 @@ const log = Logging.background;
 const failureDiagnostics = new CodexFailureDiagnostics(line => log.warn(line));
 const perf = Logging.perf;
 
-/** Bridges Codex's deltas and completed agent_message items into reply segments. */
+/** Bridges Codex's deltas and completed agent_message items into provider message boundaries within one reply. */
 export class CodexAssistantMessageStream {
   private collectedText = '';
   private awaitingCompletedMessage = false;
@@ -149,6 +153,7 @@ const STEER_RESUME_NOTE = '[Steering message] The user sent the message below wh
 export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
+  private readonly usageRecorder = new UsageRecorder(line => perf.log(line));
   override managesOwnLoop(): boolean {
     return true;
   }
@@ -358,7 +363,11 @@ export class CodexService extends BaseLanguageModel {
     return Promise.resolve(true);
   }
 
-  constructor(agentAwarenessPolicy = new AgentAwarenessPolicy()) {
+  constructor(
+    agentAwarenessPolicy = new AgentAwarenessPolicy(),
+    private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
+    private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
+  ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
   }
@@ -550,6 +559,26 @@ export class CodexService extends BaseLanguageModel {
    * twice.
    */
   private serializeFullTranscript(messages: ChatMessage[], stage?: ImageStager): string {
+    const MAX_TOOL_PAYLOAD_BYTES = 16 * 1024;
+    const TOOL_PAYLOAD_HEAD_BYTES = 8 * 1024;
+
+    const pointerFor = (payload: unknown): string | undefined => {
+      const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload ?? '');
+      const pointer = serialized.match(/(?:sulla-file:\/\/|sulla-artifact:\/\/|conversation-log:\/\/)[^\s<>"']+/)?.[0];
+      return pointer && Buffer.byteLength(pointer, 'utf8') <= 1024 ? pointer : undefined;
+    };
+
+    const truncateToolPayload = (payload: string, source: unknown): string => {
+      const payloadBytes = Buffer.from(payload, 'utf8');
+      if (payloadBytes.byteLength <= MAX_TOOL_PAYLOAD_BYTES) return payload;
+
+      let head = payloadBytes.subarray(0, TOOL_PAYLOAD_HEAD_BYTES).toString('utf8');
+      while (Buffer.byteLength(head, 'utf8') > TOOL_PAYLOAD_HEAD_BYTES) head = head.slice(0, -1);
+      const pointer = pointerFor(source);
+      const reference = pointer ? ` reference=${ pointer }` : '';
+      return `${ head }\n[truncated originalBytes=${ payloadBytes.byteLength }${ reference }]`;
+    };
+
     const blockToText = (b: any): string => {
       if (typeof b === 'string') return b;
       if (!b || typeof b !== 'object') return '';
@@ -561,11 +590,14 @@ export class CodexService extends BaseLanguageModel {
       if (b.type === 'tool_use') {
         const name = b.name ?? 'tool';
         const input = b.input ? JSON.stringify(b.input) : '';
-        return `[tool_use ${ name }${ input ? ` ${ input }` : '' }]`;
+        return `[tool_use ${ name }${ input ? ` ${ truncateToolPayload(input, b.input) }` : '' }]`;
       }
       if (b.type === 'tool_result') {
-        if (typeof b.content === 'string') return `[tool_result] ${ b.content }`;
-        if (Array.isArray(b.content)) return `[tool_result] ${ b.content.map(blockToText).filter(Boolean).join('\n') }`;
+        if (typeof b.content === 'string') return `[tool_result] ${ truncateToolPayload(b.content, b) }`;
+        if (Array.isArray(b.content)) {
+          const content = b.content.map(blockToText).filter(Boolean).join('\n');
+          return `[tool_result] ${ truncateToolPayload(content, b) }`;
+        }
       }
       return '';
     };
@@ -701,6 +733,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const mark = (name: string) => { const now = Date.now(); marks[name] = now - lastSetupMark; lastSetupMark = now };
     const convId = options.conversationId ?? '__default__';
     const diagnosticRunId = options.diagnosticRunId ?? crypto.randomUUID();
+    const taskMetadata = options.state?.metadata;
+    const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
+      provider: 'codex', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
+    });
     // Signal immediately, before credential/config/file setup starts.
     try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
@@ -890,6 +927,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       try {
         proc.stdin.write(prompt);
         proc.stdin.end();
+        if (existingSession) {
+          for (let index = messages.length - 1; index >= 0 && messages[index].role === 'user'; index--) {
+            const message = messages[index] as any;
+            if (message.metadata?.steerPending === true && Array.isArray(message.metadata.parentInputWait)) {
+              markSteerDelivered(message, 'codex_resume');
+            }
+          }
+        }
       } catch { /* stdin already closed */ }
 
       const activityReporter = new ProviderToolActivityReporter(callbacks.onActivity);
@@ -917,8 +962,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // Container runs record bridge activity under the runtime pod; VM runs on a
       // bridge lease (vault authority, first-run pending bridge) under the lease's pod.
       const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? executionAuth?.podId;
-      const liveness = new RunLivenessClock(CODEX_STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, () => Date.now(),
-        () => providerBridgeActivity.lastModelOutputAt(providerBridgePodId));
+      const liveness = new RunLivenessClock(CODEX_STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, undefined,
+        () => providerBridgeActivity.lastModelOutputAt(providerBridgePodId), this.livenessClocks.create());
+      const stallRecoveryPolicy = new CliStallRecoveryPolicy();
       let hungTool: RunToolInFlight | undefined;
       let lastBridgeOutputReportedAt = providerBridgeActivity.lastModelOutputAt(providerBridgePodId);
       let sawToolExecution = false;
@@ -928,9 +974,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       unsubscribeProviderBridgeRetryStatus = providerBridgeActivity.subscribeRetryStatus(providerBridgePodId, event => {
         if (settled) return;
         if (event.status === 429) {
-          latestRateLimitReason = event.reason?.trim() || latestRateLimitReason || 'reason unavailable';
+          stallEvidence.providerRetry(429); latestRateLimitReason = event.reason?.trim() || latestRateLimitReason || 'reason unavailable';
           emitActivity('Codex is rate-limited, retrying', 'status');
         } else {
+          if (event.status === 503) stallEvidence.providerRetry(503);
           emitActivity('Codex is busy, retrying', 'status');
         }
       });
@@ -994,8 +1041,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // minutes (2026-11-23), and silence means the WHOLE loop is idle
       // (2026-11-24): no stream byte, no JSONL event, no provider stream chunk
       // and no tool call still running. Provider retry status (429/503) never
-      // counts. A tool running past LONG_TOOL_CEILING_MS is reported as a hung
-      // tool, not a dead agent.
+      // counts (it is recorded as stall evidence only). A tool running past
+      // LONG_TOOL_CEILING_MS is reported as a hung tool, not a dead agent.
       const STALL_CHECK_MS = 30 * 1_000;
       let stalled = false;
       let stallTimer: NodeJS.Timeout | null = null;
@@ -1007,13 +1054,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         unsubscribeProviderBridgeRetryStatus();
         unsubscribeProviderBridgeRetryStatus = () => {};
       };
-      const stallErrorMessage = () => hungTool
-        ? `Codex ${ describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
+      const stallErrorMessage = () => stallEvidence.withEvidencePointer(hungTool
+        ? `Codex ${ liveness.describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
         : latestRateLimitReason
           ? `Codex stalled: no output for 3 minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
-          : 'Codex stalled: no output for 3 minutes';
+          : 'Codex stalled: no output for 3 minutes');
       const startStallWatchdog = () => {
         liveness.start();
+        stallEvidence.event('spawn');
         stallTimer = setInterval(() => {
           // Relayed model output (reasoning) is invisible on stdout; pass it up to the job clock.
           const bridgeOutputAt = providerBridgeActivity.lastModelOutputAt(providerBridgePodId);
@@ -1030,16 +1078,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
           stalled = true;
           stopStallWatchdog();
-          cleanupMcp();
-          log.warn(`[CodexService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing codex (convId=${ convId })`);
-          killSpawn();
-          scheduleForcedSettlement(() => new CliFaultError(
-            'stall',
-            stallErrorMessage(),
-            undefined,
-            false,
-            unresolvedTool,
-          ));
+          // Evidence is captured before the kill, but the write is bounded: teardown always runs.
+          void stallEvidence.recordRunStallWithin({ child: proc, providerPid: codexPid, stderr: stderrBuffer, promptLength: prompt.length, liveness, messages })
+            .then(status => {
+              if (status === 'failed' || status === 'timed_out') log.warn(`[CodexService] CLI stall evidence was not persisted before teardown (${ status })`);
+            })
+            .finally(() => {
+              cleanupMcp();
+              log.warn(`[CodexService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing codex (convId=${ convId })`);
+              killSpawn();
+              scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool));
+            })
+            .catch(error => log.error('[CodexService] Stall teardown failed:', error));
         }, STALL_CHECK_MS);
       };
       proc.once('spawn', startStallWatchdog);
@@ -1150,7 +1200,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         } catch {
           return;
         }
-
+        stallEvidence.event(typeof parsed.type === 'string' ? parsed.type : typeof parsed.msg?.type === 'string' ? parsed.msg.type : 'json_event');
         const limitSnapshot = normalizeCodexLimitSnapshot(parsed);
         if (limitSnapshot) recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
 
@@ -1164,12 +1214,20 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             maybeInterruptForSteer();
             return;
           }
+          if (parsed.type === 'turn.started') callbacks.onModelRequestStart?.();
           if (parsed.type === 'item.started' || parsed.type === 'item.completed') {
             const item = parsed.item ?? {};
             if (!firstContentAt && parsed.type === 'item.started') firstContentAt = Date.now();
             const kind = item.item_type ?? item.type;
             const itemId = typeof item.id === 'string' ? item.id : typeof item.call_id === 'string' ? item.call_id : '';
             const isTool = ['command_execution', 'mcp_tool_call', 'web_search', 'file_change'].includes(kind);
+            if (kind === 'reasoning' && itemId) {
+              const reportReasoning = callbacks.onLiveness as (event?: { type: string; spanId: string }) => void;
+              try {
+                if (parsed.type === 'item.started') reportReasoning?.({ type: 'reasoning_start', spanId: itemId });
+                else reportReasoning?.({ type: 'reasoning_end', spanId: itemId });
+              } catch { /* timing observer */ }
+            }
             if (isTool && itemId) {
               if (parsed.type === 'item.started') {
                 const call = this.toolEventEmitter.started(item);
@@ -1200,9 +1258,17 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             assistantMessages.finishPendingMessage();
             sawTerminalResult = true;
             outcome.recordCompletion();
-            // Recorded once on close — codex can emit several usage events
-            // per run (one per model call) and each carries cumulative totals.
+            // Keep the last snapshot for the usage registry; Codex can emit
+            // several cumulative usage events (one per model call) per run.
             lastUsage = parsed.usage;
+            this.usageRecorder.recordCodex(lastUsage, {
+              runId:      options.state?.metadata?.runId,
+              convId,
+              threadId:   capturedSessionId ?? existingSession,
+              model:      this.launchModel() || this.getModel(),
+              effort:     this.getEffort(),
+              sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
+            });
             return;
           }
           if (parsed.type === 'turn.failed') {
@@ -1278,7 +1344,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
       proc.stdout.on('data', (chunk) => {
         if (settled) return;
-        liveness.touch();
+        stallEvidence.event('stdout_chunk'); liveness.touch();
         try { callbacks.onLiveness?.() } catch { /* liveness reporting is best-effort */ }
         stdoutBuffer += chunk.toString('utf-8');
         const lines = stdoutBuffer.split('\n');
@@ -1288,7 +1354,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
       proc.stderr.on('data', (chunk) => {
         if (settled) return;
-        liveness.touch();
+        stallEvidence.event('stderr_chunk'); liveness.touch();
         let text = chunk.toString('utf-8');
         if (!codexPid && text.includes(CODEX_PID_MARKER)) {
           const m = new RegExp(`${ CODEX_PID_MARKER }(\\d+)\\s*`).exec(text);
@@ -1323,6 +1389,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           stdoutBuffer = '';
         }
         assistantMessages.finishPendingMessage();
+        if (stalled && !terminationPromise) return;
         const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
         stopStallWatchdog();
         options.signal?.removeEventListener('abort', onAbort);
@@ -1381,13 +1448,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // Stall-watchdog kill — surface the exact rule violation instead of
         // falling through to the generic no-output message.
         if (stalled) {
-          const stallError = new CliFaultError(
-            'stall',
-            stallErrorMessage(),
-            undefined,
-            false,
-            unresolvedTool,
-          );
+          const stallError = stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool);
           failureDiagnostics.failure({ error: stallError, fault: 'stall', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           reject(stallError);
           return;
@@ -1499,7 +1560,9 @@ async function recordUsage(usage: any, model: string): Promise<void> {
   await recordCliUsage('codex', {
     input_tokens:        typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined,
     output_tokens:       typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined,
-    cached_input_tokens: typeof usage.cached_input_tokens === 'number' ? usage.cached_input_tokens : undefined,
+    cached_input_tokens: typeof usage.cached_input_tokens === 'number'
+      ? usage.cached_input_tokens
+      : typeof usage.input_tokens_details?.cached_tokens === 'number' ? usage.input_tokens_details.cached_tokens : undefined,
     model,
   });
 }
@@ -1518,8 +1581,9 @@ export function getCodexService(): CodexService {
 }
 
 /** Create a fresh (non-singleton) CodexService with a specific model override. */
-export function createCodexService(model: string, effort?: string): CodexService {
-  const svc = new CodexService();
+export function createCodexService(model: string, effort?: string, stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
+  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory()): CodexService {
+  const svc = new CodexService(undefined, stallEvidenceWriter, livenessClocks);
   svc.setModel(model);
   svc.setEffort(effort);
   return svc;

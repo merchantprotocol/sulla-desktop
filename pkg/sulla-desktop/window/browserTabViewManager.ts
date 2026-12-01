@@ -369,10 +369,11 @@ export class BrowserTabViewManager {
       if (existing.webContents.getURL() !== url) {
         existing.webContents.loadURL(url).catch(() => {});
       }
-      this.latestBounds.set(tabId, bounds);
-      if (this.owners.get(tabId) && this.focusedFor(this.owners.get(tabId)!) === tabId) {
-        this.setBounds(tabId, bounds, ownerWindow ?? undefined);
-      }
+      // setBounds owns the drawable-bounds gate: a 0x0 / non-finite mount
+      // rectangle is dropped (keeping the last drawable pane and any pending
+      // transfer gate), and only the focused view is pushed on-screen — an
+      // unfocused view stays parked at its agent viewport.
+      this.setBounds(tabId, bounds, ownerWindow ?? undefined);
       return;
     }
 
@@ -423,7 +424,10 @@ export class BrowserTabViewManager {
     this.parkedEmulation.apply(view.webContents, parked);
     this.views.set(tabId, view);
     this.owners.set(tabId, mainWindow);
-    this.latestBounds.set(tabId, bounds);
+    // A hidden renderer can mount before it has layout. Never cache a
+    // zero-sized human pane; until the owner supplies real layout, fall back
+    // to this tab's own agent viewport rather than a second default size.
+    this.latestBounds.set(tabId, this.hasDrawableBounds(bounds) ? bounds : this.agentViewports.unplacedPane(view.webContents));
     this.viewHealth.set(tabId, this.newViewHealth());
     this.lastActiveAt.set(tabId, Date.now());
     this.startHealthMonitor();
@@ -646,6 +650,11 @@ export class BrowserTabViewManager {
     }
   }
 
+  /** A pane rectangle the compositor can actually draw: finite and non-empty. */
+  private hasDrawableBounds(bounds: Electron.Rectangle): boolean {
+    return [bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) && bounds.width > 0 && bounds.height > 0;
+  }
+
   /**
    * Cache the renderer's latest layout rectangle for a tab. Bounds are
    * tracked for every tab whether focused or not — the renderer's
@@ -661,6 +670,9 @@ export class BrowserTabViewManager {
       console.debug(`[BrowserTabView] ignored stale bounds from non-owner window=${ ownerWindow.id } tabId=${ tabId }`);
       return false;
     }
+    // Ignore transient hidden/mount rectangles, preserving the last drawable
+    // geometry and the transfer gate until the owner supplies real layout.
+    if (!this.hasDrawableBounds(bounds)) return false;
     this.latestBounds.set(tabId, bounds);
     this.awaitingOwnerBounds.delete(tabId);
     if (owner && this.focusedFor(owner) === tabId) {

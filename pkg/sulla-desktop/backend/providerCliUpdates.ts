@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import { withoutAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { getGuestRuntimeIdentity } from '@pkg/agent/services/GuestRuntimeTransport';
 import { getCliStatus, CLI_PROVIDERS } from '@pkg/agent/tools/models/shared';
 import { runCommand } from '@pkg/agent/tools/util/CommandRunner';
@@ -10,14 +11,32 @@ import {
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
+import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
+
 const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
   'claude-code': '@anthropic-ai/claude-code',
   codex:         '@openai/codex',
 };
 const SETTING = 'approvedProviderCliVersions';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
-const SAFE_IMAGE_COMMANDS = new Set<string>(VERSIONED_PROVIDER_CLI_IDS);
-let updateInFlight = false;
+const SAFE_IMAGE_COMMANDS: readonly string[] = VERSIONED_PROVIDER_CLI_IDS;
+
+/** Allows one provider CLI install at a time for this process. */
+class ProviderCliUpdateGate {
+  private inFlight = false;
+
+  async runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.inFlight) throw new Error('Another provider CLI update is already running.');
+    this.inFlight = true;
+    try {
+      return await operation();
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}
+
+const providerCliUpdateGate = new ProviderCliUpdateGate();
 
 export type ProviderCliUpdateStage =
   | 'prepare'
@@ -129,12 +148,18 @@ async function workerImageRef(): Promise<string> {
 }
 
 function workerImageProvider(provider: string): provider is keyof typeof PACKAGES {
-  return SAFE_IMAGE_COMMANDS.has(provider) && Boolean(CLI_PROVIDERS[provider]);
+  return SAFE_IMAGE_COMMANDS.includes(provider) && Boolean(CLI_PROVIDERS[provider]);
 }
 
-async function workerImageVersion(provider: string, prefix?: string): Promise<string | undefined> {
-  if (!workerImageProvider(provider)) return undefined;
-  const [image, identity] = await Promise.all([workerImageRef(), getGuestRuntimeIdentity()]);
+/**
+ * Run `<cli> --version` in a throwaway worker-image container. This is a
+ * Desktop control-plane check with fixed arguments, so it always runs in the
+ * VM: a graph turn is container-bound, and there the shared command runner
+ * would otherwise execute `docker run` inside the agent container, which has
+ * no Docker, and every CLI version check would read as "not installed".
+ */
+async function runWorkerImageVersion(provider: keyof typeof PACKAGES, image: string, prefix?: string): Promise<WorkerImageCommandResult> {
+  const identity = await getGuestRuntimeIdentity();
   const args = ['run', '--rm', '--pull=never', '--network=none', '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
     '--user', `${ identity.uid }:${ identity.gid }`, '--env', 'HOME=/tmp',
     '--label', 'com.sulla.workload=cli-version-check'];
@@ -145,14 +170,27 @@ async function workerImageVersion(provider: string, prefix?: string): Promise<st
     args.push('--volume', `${ prefix }:${ target }:ro`, '--env', `PATH=${ target }/node_modules/.bin:${ imagePath }`);
   }
   args.push('--entrypoint', CLI_PROVIDERS[provider].command, image, '--version');
-  const result = await runCommand('docker', args, { runInGuest: true, timeoutMs: 15_000, maxOutputChars: 4_000 });
+  return withoutAgentContainerRuntime(() => runCommand('docker', args, { runInGuest: true, timeoutMs: 15_000, maxOutputChars: 4_000 }));
+}
+
+async function workerImageVersion(provider: string, prefix?: string): Promise<string | undefined> {
+  if (!workerImageProvider(provider)) return undefined;
+  const result = await runWorkerImageVersion(provider, await workerImageRef(), prefix);
   if (result.exitCode !== 0) return undefined;
   return (result.stdout || result.stderr).trim() || undefined;
 }
 
-/** Read a version from the actual worker image, never from the host VM helper. */
+// Lives for the whole main process so verified immutable-image versions survive across turns.
+const workerImageCliVersionProbe = new WorkerImageCliVersionProbe({
+  supports:  workerImageProvider,
+  imageRef:  workerImageRef,
+  run:       (provider, image) => runWorkerImageVersion(provider as keyof typeof PACKAGES, image),
+  normalize: normalizedCliVersion,
+});
+
+/** Read a version from the actual worker image, never from the host VM helper. Throws with the reason when it cannot. */
 export async function getWorkerImageCliVersion(provider: string): Promise<string | undefined> {
-  return normalizedCliVersion(await workerImageVersion(provider));
+  return workerImageCliVersionProbe.read(provider);
 }
 
 async function latestVersion(provider: string): Promise<string> {
@@ -292,41 +330,39 @@ export async function installConfirmedProviderCli(provider: string, version: str
   const packageName = supportedPackage(provider);
   if (!packageName || !VERSION.test(version) || !CLI_PROVIDERS[provider]) throw new Error('Unsupported provider CLI update.');
   assertConfirmedCliUpdate();
-  if (updateInFlight) throw new Error('Another provider CLI update is already running.');
-  updateInFlight = true;
-  const typedProvider = provider as keyof typeof PACKAGES;
+  await providerCliUpdateGate.runExclusive(() => installCheckedProviderCli(provider as keyof typeof PACKAGES, version));
+}
+
+async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, version: string): Promise<void> {
+  const provider: string = typedProvider;
   const prefix = providerCliPrefix(typedProvider, version);
+  if (await latestVersion(provider) !== version) throw new Error('The available CLI release changed. Refresh and confirm the new version.');
+  let image: string;
+  let identity: { uid: number; gid: number };
   try {
-    if (await latestVersion(provider) !== version) throw new Error('The available CLI release changed. Refresh and confirm the new version.');
-    let image: string;
-    let identity: { uid: number; gid: number };
-    try {
-      [image, identity] = await Promise.all([workerImageRef(), getGuestRuntimeIdentity()]);
-    } catch {
-      throw new ProviderCliUpdateError('prepare', typedProvider);
-    }
-    const command = buildProviderCliInstallCommand(typedProvider, version, prefix, image, identity.uid, identity.gid);
-    let result: Awaited<ReturnType<typeof runCommand>>;
-    try {
-      result = await runCommand(command, [], { runInGuest: true, timeoutMs: 240_000, maxOutputChars: 4_000 });
-    } catch {
-      throw new ProviderCliUpdateError('unknown', typedProvider);
-    }
-    if (result.exitCode !== 0) {
-      // Only the script's dedicated marker channel (original stderr) names a stage;
-      // child output is on stdout and can neither hide nor forge the marker.
-      const stage = providerCliUpdateStageFromOutput(result.stderr) ?? (result.exitCode === -1 ? 'timeout' : 'unknown');
-      throw new ProviderCliUpdateError(stage, typedProvider);
-    }
-    const saved = await SullaSettingsModel.get(SETTING, {}) as Record<string, string>;
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved provider CLI selections are invalid; the installed release was preserved without changing the active selection.');
-    try {
-      await SullaSettingsModel.set(SETTING, { ...saved, [typedProvider]: version }, 'json');
-    } catch {
-      throw new ProviderCliUpdateError('activation', typedProvider);
-    }
-  } finally {
-    updateInFlight = false;
+    [image, identity] = await Promise.all([workerImageRef(), getGuestRuntimeIdentity()]);
+  } catch {
+    throw new ProviderCliUpdateError('prepare', typedProvider);
+  }
+  const command = buildProviderCliInstallCommand(typedProvider, version, prefix, image, identity.uid, identity.gid);
+  let result: Awaited<ReturnType<typeof runCommand>>;
+  try {
+    result = await runCommand(command, [], { runInGuest: true, timeoutMs: 240_000, maxOutputChars: 4_000 });
+  } catch {
+    throw new ProviderCliUpdateError('unknown', typedProvider);
+  }
+  if (result.exitCode !== 0) {
+    // Only the script's dedicated marker channel (original stderr) names a stage;
+    // child output is on stdout and can neither hide nor forge the marker.
+    const stage = providerCliUpdateStageFromOutput(result.stderr) ?? (result.exitCode === -1 ? 'timeout' : 'unknown');
+    throw new ProviderCliUpdateError(stage, typedProvider);
+  }
+  const saved = await SullaSettingsModel.get(SETTING, {}) as Record<string, string>;
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Saved provider CLI selections are invalid; the installed release was preserved without changing the active selection.');
+  try {
+    await SullaSettingsModel.set(SETTING, { ...saved, [typedProvider]: version }, 'json');
+  } catch {
+    throw new ProviderCliUpdateError('activation', typedProvider);
   }
 }
 

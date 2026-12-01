@@ -77,7 +77,22 @@
         <svg v-else class="decision-route-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 3 4.3v3.6c0 2.7 2 4.8 5 5.6 3-.8 5-2.9 5-5.6V4.3z" /><path d="M8 6v2.5M8 10.4v.1" /></svg>
         <div class="decision-route-main"><b>{{ item.record.title }}</b><small>from <code>{{ item.record.requestedBy?.agentId || item.presentation.requesterLabel }}</code><template v-if="item.presentation.answerSummary"> · {{ item.presentation.answerSummary }}</template></small></div>
         <DecisionHolderLine class="decision-route-holder" :presentation="item.presentation" compact />
-        <button type="button" class="decision-route-action" :class="{ 'decision-primary': item.presentation.turn === 'yours' }" @click="openConversation(item.record)">{{ routeButton(item.record, item.presentation.turn) }}</button>
+        <button
+          type="button"
+          class="decision-route-action"
+          :class="{ 'decision-primary': item.presentation.turn === 'yours' }"
+          :aria-expanded="answerPanel.isOpen(item.record)"
+          :aria-controls="`decision-panel-${item.record.id}`"
+          @click="answerPanel.open(item.record)"
+        >
+          {{ rowButton(item.record) }}
+        </button>
+        <DecideAnswerPanel
+          v-if="answerPanel.isOpen(item.record)"
+          :record="item.record"
+          :panel="answerPanel"
+          :opener="conversationOpener"
+        />
       </li>
       </ul>
       </section>
@@ -86,127 +101,67 @@
         v-for="item in legacyRecords"
         :key="item.id"
         class="decision"
-        :class="`decision-${item.status}`"
+        :class="`decision-${legacyStatus(item)}`"
       >
-        <header><h2>{{ item.title }}</h2><span>{{ item.status }}</span></header>
+        <header><h2>{{ item.title }}</h2><span>{{ legacyStatus(item) }}</span></header>
         <p>Conversation {{ item.conversationId }} · {{ new Date(item.createdAt).toLocaleString() }}</p>
-        <p v-if="item.kind === 'approval'">
-          Review the original tool call before approving. Approval resumes only that waiting call.
-        </p>
-        <template v-if="['pending', 'deferred'].includes(item.status)">
-          <fieldset
-            v-for="(question, index) in item.questions || []"
-            :key="index"
-          >
-            <legend>{{ question.question }}</legend>
-            <label
-              v-for="option in question.options"
-              :key="option.label"
-              class="option"
-            >
-              <input
-                :type="question.multiSelect ? 'checkbox' : 'radio'"
-                :name="`${item.id}-${index}`"
-                :checked="selected(item.id, index).includes(option.label)"
-                @change="select(item.id, index, option.label, !!question.multiSelect)"
-              >
-              {{ option.label }} <small>{{ option.description }}</small>
-            </label>
-            <input
-              :value="other[item.id + ':' + index] || ''"
-              aria-label="Your own answer"
-              placeholder="Your own answer"
-              @input="other[item.id + ':' + index] = ($event.target as HTMLInputElement).value"
-            >
-          </fieldset>
-          <div class="actions">
-            <button
-              v-if="item.kind === 'approval'"
-              type="button"
-              :disabled="!!busy"
-              class="decision-primary"
-              @click="answer(item, 'approved')"
-            >
-              Approve
-            </button>
-            <button
-              v-if="item.kind === 'approval'"
-              type="button"
-              :disabled="!!busy"
-              @click="answer(item, 'denied')"
-            >
-              Deny
-            </button>
-            <button
-              v-if="item.kind === 'question'"
-              type="button"
-              :disabled="!!busy"
-              class="decision-primary"
-              @click="answer(item, 'answered')"
-            >
-              Send answer
-            </button>
-            <button
-              type="button"
-              :disabled="!!busy"
-              @click="answer(item, 'deferred')"
-            >
-              Defer
-            </button>
-          </div>
-          <small>Expires {{ new Date(item.expiresAt).toLocaleTimeString() }}. Deferring keeps the request waiting until then.</small>
-        </template>
         <button
           type="button"
-          @click="openConversation(item)"
+          :class="{ 'decision-primary': answerPanel.canAnswer(item) }"
+          :aria-expanded="answerPanel.isOpen(item)"
+          :aria-controls="`decision-panel-${item.id}`"
+          @click="answerPanel.open(item)"
         >
-          Open original conversation
+          {{ rowButton(item) }}
         </button>
+        <DecideAnswerPanel
+          v-if="answerPanel.isOpen(item)"
+          :record="item"
+          :panel="answerPanel"
+          :opener="conversationOpener"
+        />
       </article>
       </template>
   </section>
 </template>
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { useRouter } from 'vue-router';
 
 import { useDecisions } from '@pkg/composables/useDecisions';
-import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
-import { DecisionConversationTargetResolver } from '@pkg/pages/chat/decisions/DecisionConversationTargetResolver';
+import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
+import DecideAnswerPanel from '@pkg/pages/chat/decisions/DecideAnswerPanel.vue';
+import { DecisionConversationOpener } from '@pkg/pages/chat/decisions/DecisionConversationOpener';
+import { OwnerChatNavigationClient } from '@pkg/pages/chat/decisions/OwnerChatNavigationClient';
 import { useDecisionRoutePresenter } from '@pkg/pages/chat/decisions/useDecisionRoutePresenter';
 import DecisionHolderLine from '@pkg/pages/chat/components/tool/DecisionHolderLine.vue';
-import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
-import type { DecisionRouteTurn } from '@pkg/pages/chat/decisions/DecisionRoutePresenter';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 const { records, pending, error, refresh } = useDecisions();
+const answerPanel = new DecideAnswerPanelController(
+  { invoke: (channel, response) => ipcRenderer.invoke(channel, response) },
+  refresh,
+);
 const routePresenter = useDecisionRoutePresenter({ now: () => Date.now() });
-const conversationTarget = new DecisionConversationTargetResolver();
+const conversationOpener = new DecisionConversationOpener(
+  new OwnerChatNavigationClient((channel, request) => ipcRenderer.invoke(channel, request)),
+);
 const routeGroups = computed(() => routePresenter.group(records.value));
 const routeCount = computed(() => routeGroups.value.yourTurn.length + routeGroups.value.withAgent.length + routeGroups.value.settled.length);
-const routeCounts = computed(() => routePresenter.counts(records.value, legacyPendingCount.value));
+const routeCounts = computed(() => routePresenter.counts(records.value));
 const routeSections = computed(() => [
   { key: 'yours', label: `Your turn · ${routeGroups.value.yourTurn.length}`, items: routeGroups.value.yourTurn },
   { key: 'with-agent', label: `With an agent · ${routeGroups.value.withAgent.length}`, items: routeGroups.value.withAgent },
   { key: 'settled', label: `Settled today · ${routeGroups.value.settled.length}`, items: routeGroups.value.settled },
 ].filter(group => group.items.length));
 const legacyRecords = computed(() => records.value.filter(record => !record.route));
-const legacyPendingCount = computed(() => pending.value.filter(record => !record.route).length);
-const router = useRouter();
 const settings = ref(false);
 const search = ref('');
 const busy = ref('');
 const actionError = ref('');
 interface Policy { name: string; category: string; description: string; required: boolean }
 const policies = ref<Policy[]>([]);
-const choices = ref<Record<string, string[]>>({});
-const other = ref<Record<string, string>>({});
 const filtered = computed(() => policies.value.filter(p => `${ p.category } ${ p.name } ${ p.description }`.toLowerCase().includes(search.value.toLowerCase())));
 const categories = computed(() => [...new Set(filtered.value.map(p => p.category))].sort());
-function selected(id: string, index: number) { return choices.value[id + ':' + index] || [] }
-function select(id: string, index: number, label: string, multiple: boolean) {
-  const previous = selected(id, index);
-  choices.value[id + ':' + index] = multiple ? (previous.includes(label) ? previous.filter(v => v !== label) : [...previous, label]) : [label];
-}
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 async function openSettings() {
   try { policies.value = await ipcRenderer.invoke('decisions:policies'); settings.value = true; actionError.value = '' } catch (e) { actionError.value = `Could not load approval settings: ${ reason(e) }` }
@@ -215,32 +170,11 @@ async function setPolicy(policy: Policy, required: boolean) {
   busy.value = policy.name;
   try { await ipcRenderer.invoke('decisions:set-policy', policy.name, required); policy.required = required; actionError.value = '' } catch (e) { actionError.value = `Policy was not saved: ${ reason(e) }` } finally { busy.value = '' }
 }
-function openConversation(item: DecisionRecord) {
-  const rootConversationId = conversationTarget.resolve(item);
-  const tab = restoreChatFromHistory({ id: rootConversationId, thread_id: rootConversationId, type: 'graph', title: item.title });
-  router.push(`/Browser/${ tab.id }`).catch(() => { actionError.value = 'Could not open the original conversation.' });
+function legacyStatus(record: DecisionRecord): string {
+  return answerPanel.isExpired(record) ? 'expired' : record.status;
 }
-async function answer(item: DecisionRecord, action: DecisionResponse['action']) {
-  busy.value = item.id;
-  try {
-    const result = await ipcRenderer.invoke('decisions:resolve', {
-      id:             item.id,
-      conversationId: item.conversationId,
-      action,
-      answers:        item.questions?.map((q, i) => ({
-        question: q.question,
-        selected: other.value[item.id + ':' + i]?.trim() ? [other.value[item.id + ':' + i].trim()] : selected(item.id, i),
-      })),
-    });
-    if (!result.settled) throw new Error(result.reason || 'Request was not accepted.');
-    actionError.value = '';
-    await refresh();
-    if (action !== 'deferred') openConversation(item);
-  } catch (e) { actionError.value = reason(e) || 'Decision was not accepted.' } finally { busy.value = '' }
-}
-function routeButton(record: DecisionRecord, turn: DecisionRouteTurn): string {
-  if (turn === 'settled') return 'View';
-  if (turn === 'with-agent') return record.kind === 'approval' ? 'Decide now' : 'Answer now';
+function rowButton(record: DecisionRecord): string {
+  if (!answerPanel.canAnswer(record)) return 'View';
   return record.kind === 'approval' ? 'Review' : 'Answer';
 }
 </script>
@@ -355,6 +289,7 @@ small { display: block; margin: 5px 0; } fieldset { margin: 14px 0; padding: 12p
 .decision-route-main code { font: 11.5px var(--font-mono); }
 .decision-route-row .decision-route-action { justify-self: end; height: 28px; padding: 0 12px; margin: 0; border: 1px solid var(--border-default); border-radius: 8px; color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; }
 .decision-route-row .decision-route-action.decision-primary { border-color: var(--accent); background: var(--accent); color: var(--text-on-accent); }
+.decision textarea { box-sizing: border-box; width: 100%; min-height: 72px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: 10px; resize: vertical; background: color-mix(in srgb, var(--bg-page) 66%, transparent); color: var(--text-primary); font: inherit; }
 @keyframes decide-noir-enter { from { opacity: 0; transform: translateY(8px); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
 @media (prefers-reduced-motion: reduce) {
   .decision { animation: none; transition: none; }

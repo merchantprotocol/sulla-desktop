@@ -69,7 +69,7 @@
               </div>
             </div>
           </template>
-          <div v-if="waiting" :key="waiting.since" class="report-entry">
+          <div v-if="waiting && typingIndicator.waitingFallbackVisible" :key="waiting.since" class="report-entry">
             <span class="report-label">Status</span>
             <TurnWaiting
               :since="waiting.since"
@@ -79,6 +79,12 @@
             />
           </div>
         </template>
+        <!-- One tail indicator in every reporting mode; it replaces the waiting row while it renders. -->
+        <TypingBubble
+          v-if="typingIndicator.shouldRender"
+          :state="typingIndicator"
+          @retry="resend"
+        />
       </div>
     </div>
 
@@ -108,6 +114,7 @@ import { DetailedTimelineProjection } from './DetailedTimelineProjection';
 import ScrollPill from './ScrollPill.vue';
 import TimeMarker from './TimeMarker.vue';
 import TurnWaiting from './TurnWaiting.vue';
+import TypingBubble from './TypingBubble.vue';
 import { TranscriptReporting, type TranscriptEntry } from './toolGroups';
 import { useResultActivity } from '../../composables/useResultActivity';
 import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
@@ -119,6 +126,9 @@ import { LineTimeKey, LineTimes } from '../../messages/lineTime';
 import { waitingOn } from '../../messages/waitingStatus';
 import { TranscriptJump } from '../../messages/transcriptJump';
 import type { ReportingLevel } from '../../models/ReportingLevel';
+import type { UserMessage } from '../../models/Message';
+import { TypingIndicatorState } from './TypingIndicatorState';
+import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
@@ -129,6 +139,7 @@ const approvalProjector = new ApprovalTranscriptProjector();
 const traceProjection = new DetailedTraceProjection();
 const timelineProjection = new DetailedTimelineProjection(traceProjection, reporting);
 const citationProjection = new ReplyCitationProjection();
+const mainDecisionTranscript = inject('chat:main-decision-transcript', ref(false));
 const agentState = inject(AGENT_STATE_CLIENT_KEY, undefined);
 const threadAgentActivity = inject(THREAD_AGENT_ACTIVITY_KEY, undefined);
 const { activity: resultActivity } = useResultActivity();
@@ -137,8 +148,20 @@ const transcriptMessages = computed(() => approvalProjector.project(
   controller.messages.value,
   decisions.decisions.value,
   controller.thread.value.backendThreadId ?? controller.thread.value.id,
+  mainDecisionTranscript.value,
 ));
-const transcriptEntries = computed(() => reporting.standardEntries(transcriptMessages.value, props.reportingLevel, item => !!resultActivity(item).decision));
+const transcriptDecisionRecords = computed(() => transcriptMessages.value.flatMap(message => {
+  if (message.kind !== 'tool_question' || !message.questionId) return [];
+  const record = decisions.inlineRecord(message.questionId, 'question');
+  return record ? [record] : [];
+}));
+const transcriptEntries = computed(() => reporting.standardEntries(
+  transcriptMessages.value,
+  props.reportingLevel,
+  item => !!resultActivity(item).decision,
+  transcriptDecisionRecords.value,
+  controller.isRunning.value,
+));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
   if (entry.kind !== 'card') return true;
@@ -206,7 +229,7 @@ const detailedTimeline = computed(() => timelineProjection.project(
   transcriptMessages.value,
   transcriptEntries.value,
   agentState?.snapshot.value.rows,
-  waiting.value,
+  typingIndicator.waitingFallbackVisible ? waiting.value : null,
   threadAgentActivity?.traceHistories.value,
 ));
 function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
@@ -220,10 +243,35 @@ function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
   return entries;
 }
 function resend(): void {
-  const text = waiting.value?.message.text;
-  controller.stop();
-  if (text) controller.send(text);
+  const message = waiting.value?.message ?? latestUserMessage.value;
+  if (!message?.text.trim() || message.attachments?.length) return;
+  if (controller.isRunning.value) controller.stop();
+  controller.send(message.text);
 }
+
+const latestUserMessage = computed(() => [...controller.messages.value].reverse().find((message): message is UserMessage => message.kind === 'user'));
+const canRetryLatestUserMessage = computed(() => {
+  const message = latestUserMessage.value;
+  return Boolean(message?.text.trim() && !message.attachments?.length);
+});
+
+const typingState = new TypingIndicatorState();
+const typingIndicator = typingState.state;
+const typingInputBuilder = new TypingIndicatorInputBuilder(reporting);
+const typingInput = computed(() => typingInputBuilder.build({
+  threadId: controller.thread.value.id,
+  threadUpdatedAt: controller.thread.value.updatedAt,
+  reportingLevel: props.reportingLevel,
+  runState: controller.runState.value,
+  // Remote/mobile-driven runs never touch the local runState; the composer's remote session publishes them here.
+  remoteRunning: controller.remoteRunning.value,
+  messages: controller.messages.value,
+  agents: threadAgentActivity?.projection.value.agents ?? [],
+  waiting: waiting.value !== null,
+  retryAvailable: canRetryLatestUserMessage.value,
+}));
+watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
+onBeforeUnmount(() => typingState.dispose());
 
 const showTodayMarker = computed(() => controller.messages.value.length > 0);
 const todayLabel = computed(() => {

@@ -16,6 +16,8 @@
 // All logic takes an injected Queryable so tests can run it against a real
 // pg client; the exported ConversationThreadStore wraps it in a transaction.
 
+import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentResults/AgentResultCard';
+import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
 import { postgresClient } from '../PostgresClient';
 
 export interface Queryable {
@@ -186,7 +188,8 @@ async function readSavedSnapshotReceipt(threadId: string, snapshot: ChatThreadSt
   // A partial view never equals the full canonical thread; it cannot prove its commit status.
   if (isPartialSnapshot(snapshot)) return null;
   return postgresClient.transaction(async(client) => {
-    const stored = await loadThreadStateWith(client, threadId);
+    // Exact stored bytes (no chip re-validation): the receipt must prove what was written.
+    const stored = await readThreadStateWith(client, threadId, null);
     if (!stored || canonicalJson(stored) !== canonicalJson(snapshot)) return null;
     return await resolveHeaderId(client, threadId);
   });
@@ -229,7 +232,7 @@ async function resolveOrCreateHeader(db: Queryable, threadId: string, title: str
 }
 
 /** Recompute message_count / preview / last_active_at for one header. */
-async function refreshHeader(db: Queryable, headerId: string): Promise<void> {
+export async function refreshHeader(db: Queryable, headerId: string): Promise<void> {
   await db.query(`
     UPDATE conversation_history h
     SET message_count = s.n,
@@ -369,7 +372,17 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   return headerId;
 }
 
-export async function loadThreadStateWith(db: Queryable, idOrThreadId: string): Promise<ChatThreadState | null> {
+/** Stored "Showing in pane" chips are re-validated on every load (older builds saved full URLs). */
+export async function loadThreadStateWith(
+  db: Queryable,
+  idOrThreadId: string,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<ChatThreadState | null> {
+  return readThreadStateWith(db, idOrThreadId, chips);
+}
+
+/** `chips: null` reads the stored payloads exactly (commit receipts only; never for display). */
+async function readThreadStateWith(db: Queryable, idOrThreadId: string, chips: ChatPaneReferenceHydrator | null): Promise<ChatThreadState | null> {
   if (!idOrThreadId) return null;
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId) return null;
@@ -388,21 +401,55 @@ export async function loadThreadStateWith(db: Queryable, idOrThreadId: string): 
   `, [headerId]);
   const row = r.rows[0];
   if (!row) return null;
-  const messages: any[] = Array.isArray(row.messages) ? row.messages : [];
+  const stored: any[] = Array.isArray(row.messages) ? row.messages : [];
+  const messages: any[] = chips ? chips.messages(stored) : stored;
   const base = row.thread_state && typeof row.thread_state === 'object' ? row.thread_state : null;
   if (!base && messages.length === 0) return null;
   const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? { thread: { id: row.thread_id || row.id, title: row.title ?? '', messages: [] } };
   return { ...state, thread: { ...(state.thread ?? {} as any), messages } } as ChatThreadState;
 }
 
-export async function loadMessagesBeforeWith(db: Queryable, idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
+/** Reads report cards only when the requested header is persisted as this thread's conversation. */
+export async function loadReportMessagesForThreadWith(db: Queryable, threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
+  const result = await db.query(`
+    WITH requested_header AS (
+      SELECT h.id
+      FROM conversation_history h
+      WHERE (h.id = $2 OR h.thread_id = $2)
+        AND (h.id = $1 OR h.thread_id = $1
+          OR h.thread_state->'thread'->>'id' = $1
+          OR h.thread_state->'thread'->>'backendThreadId' = $1)
+        AND h.type = 'chat'
+      ORDER BY (h.id = $2) DESC, (h.source IS DISTINCT FROM 'thread-placeholder') DESC,
+               h.last_active_at DESC NULLS LAST
+      LIMIT 1
+    )
+    SELECT m.payload->>'id' AS message_id, m.payload#>'{result,items}' AS items
+    FROM conversation_messages m
+    JOIN requested_header h ON h.id = m.conversation_id
+    WHERE m.kind = 'proactive' AND m.deleted_at IS NULL
+      AND jsonb_typeof(m.payload#>'{result,items}') = 'array'
+    ORDER BY m.position, m.seq
+  `, [threadId, conversationId]);
+  return result.rows.flatMap(row => (row.items as AgentResultItem[])
+    .filter(item => item && typeof item.jobId === 'string' && Number.isInteger(item.taskIndex) && typeof item.report === 'string')
+    .map(item => ({ item, messageId: row.message_id || undefined })));
+}
+
+export async function loadMessagesBeforeWith(
+  db: Queryable,
+  idOrThreadId: string,
+  beforeMessageId: string,
+  limit = 50,
+  chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+): Promise<any[]> {
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId || !beforeMessageId) return [];
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 50));
   const anchor = await db.query(`SELECT position FROM conversation_messages WHERE conversation_id = $1 AND id = $2 AND deleted_at IS NULL`, [headerId, `${idOrThreadId}:${beforeMessageId}`]);
   if (!anchor.rows[0]) return [];
   const result = await db.query(`SELECT payload FROM conversation_messages WHERE conversation_id = $1 AND position < $2 AND deleted_at IS NULL AND payload IS NOT NULL ORDER BY position DESC, seq DESC LIMIT $3`, [headerId, anchor.rows[0].position, safeLimit]);
-  return result.rows.reverse().map(row => row.payload);
+  return chips.messages(result.rows.reverse().map(row => row.payload));
 }
 
 export async function deleteThreadStateWith(db: Queryable, idOrThreadId: string): Promise<void> {
@@ -500,6 +547,10 @@ export class ConversationThreadStore {
     return postgresClient.transaction(client => loadThreadStateWith(client, idOrThreadId));
   }
 
+  static loadReportMessagesForThread(threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
+    return postgresClient.transaction(client => loadReportMessagesForThreadWith(client, threadId, conversationId));
+  }
+
   static loadMessagesBefore(idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
     return postgresClient.transaction(client => loadMessagesBeforeWith(client, idOrThreadId, beforeMessageId, limit));
   }
@@ -520,7 +571,10 @@ export class ConversationThreadStore {
     return postgresClient.transaction(client => adoptThreadMessagesWith(client, tabId, threadId));
   }
 
-  static findSelectedAgent(backendThreadId: string): Promise<string | null> {
+  static async findSelectedAgent(backendThreadId: string, afterPendingChatSave?: string): Promise<string | null> {
+    // The picker saves the renderer chat first. If that snapshot is still in flight, wait for
+    // its receipt, then verify the selected persona against the exact backend thread as usual.
+    if (afterPendingChatSave) await threadStateSaveTails.get(afterPendingChatSave);
     return postgresClient.transaction(client => findSelectedAgentWith(client, backendThreadId));
   }
 }

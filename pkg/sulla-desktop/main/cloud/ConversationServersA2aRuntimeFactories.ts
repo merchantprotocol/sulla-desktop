@@ -1,0 +1,133 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { AgentDefinitionService } from '../../agent/services/AgentDefinitionService';
+import { CloudOrgMembershipSource } from '../../agent/services/OrgMembershipDirectory';
+import {
+  ConversationServerA2aCursorRepository,
+  ConversationServerA2aDedupeRepository,
+  ConversationServerA2aSkipLedgerRepository,
+  ConversationServerA2aThreadLedgerRepository,
+} from '../../agent/services/ConversationServerA2aCursorRepository';
+import type { ConversationServerA2aThreadLedgerProvider } from './ConversationServerA2aThreadLedgerProvider';
+import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
+import { AgentDefinitionRoutableAgentSource, CloudOrgMembershipOrgIdSource } from './ConversationAgentRegistrarSources';
+import { ConversationServersA2aCloudMessageSource } from './ConversationServersA2aCloudMessageSource';
+import { ConversationAgentDmCursorRepository } from '../../agent/services/ConversationAgentDmCursorRepository';
+import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClient';
+import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
+import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
+import { ConversationAgentDmSameDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
+import {
+  ConversationServersA2aListener,
+  TimeoutConversationServersA2aScheduler,
+  type ConversationServersA2aInboundSink,
+  type ConversationServersA2aSkipNoticeSink,
+} from './ConversationServersA2aListener';
+import type { ConversationServersCloudClient } from '../ConversationServersCloudClient';
+
+/** Builds registration only after DB migrations and bundled agent seeding complete. */
+export class ConversationServersA2aRegistrarFactory {
+  constructor(private readonly dependencies: {
+    cloud: ConversationServersCloudClient;
+    ensureDatabaseReady(): Promise<void>;
+    loadAgentDefinitions(): Promise<Pick<AgentDefinitionService, 'list'>>;
+    logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>>;
+  }) {}
+
+  async create(): Promise<ConversationAgentRegistrar> {
+    await this.dependencies.ensureDatabaseReady();
+    const definitions = await this.dependencies.loadAgentDefinitions();
+    return new ConversationAgentRegistrar(
+      this.dependencies.cloud,
+      new AgentDefinitionRoutableAgentSource(definitions),
+      new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource()),
+      this.dependencies.logger,
+    );
+  }
+}
+
+/**
+ * Builds the a2a-channel and agent-DM listeners once and resolves backend websocket services lazily
+ * for every durable delivery. Both share the device id, registrar, dedupe/skip ledgers, the one
+ * main-process thread ledger and the AgentInbox sinks; DM state is keyed under the `agent-dm` scope.
+ * Only the DM listener delivers a same-device message to another local agent; channels keep the v1 echo skip.
+ */
+export class ConversationServersA2aListenerFactory {
+  private threads: ConversationServerA2aThreadLedgerRepository | null = null;
+
+  constructor(private readonly dependencies: {
+    cloud: ConversationServersCloudClient;
+    dmCloud?: ConversationAgentDmReader;
+    deviceId(): Promise<string>;
+    createThreadLedger(): ConversationServerA2aThreadLedgerRepository;
+    threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'set'>;
+    loadBackend(): Promise<ConversationServersA2aInboundSink & ConversationServersA2aSkipNoticeSink>;
+  }) {}
+
+  async create(registrar: ConversationAgentRegistrar): Promise<ConversationServersA2aCompositeListener> {
+    const deviceId = await this.dependencies.deviceId();
+    const threads = this.getThreadLedger();
+    this.dependencies.threadLedgerProvider.set(threads);
+    const shared = {
+      localRegistrations: registrar,
+      deviceId,
+      dedupe: new ConversationServerA2aDedupeRepository(),
+      threads,
+      skips: new ConversationServerA2aSkipLedgerRepository(),
+      inboundSink: {
+        receiveRemoteA2a: async(envelope: Parameters<ConversationServersA2aInboundSink['receiveRemoteA2a']>[0]) => (await this.dependencies.loadBackend()).receiveRemoteA2a(envelope),
+      },
+      skipNoticeSink: {
+        surfaceRemoteA2aSkipNotice: async(notice: Parameters<ConversationServersA2aSkipNoticeSink['surfaceRemoteA2aSkipNotice']>[0]) => (await this.dependencies.loadBackend()).surfaceRemoteA2aSkipNotice(notice),
+      },
+    };
+    const channels = new ConversationServersA2aListener({
+      ...shared,
+      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud),
+      channelSource: this.dependencies.cloud,
+      cursors: new ConversationServerA2aCursorRepository(),
+      scheduler: new TimeoutConversationServersA2aScheduler(),
+    });
+    const dmCloud = this.dependencies.dmCloud ?? new ConversationAgentDmsCloudClient();
+    const dmCursors = new ConversationAgentDmCursorRepository();
+    const dms = new ConversationServersA2aListener({
+      ...shared,
+      messageSource: new ConversationAgentDmMessageSource(dmCloud),
+      channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors),
+      cursors: dmCursors,
+      ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
+      scheduler: new TimeoutConversationServersA2aScheduler(),
+    });
+    return new ConversationServersA2aCompositeListener(channels, dms);
+  }
+
+  private getThreadLedger(): ConversationServerA2aThreadLedgerRepository {
+    if (!this.threads) this.threads = this.dependencies.createThreadLedger();
+    return this.threads;
+  }
+}
+
+/** Adapts the database-backed agent service without requiring it before the runtime's build gate. */
+export class ConversationServersA2aAgentChangeSource {
+  constructor(
+    private readonly loadAgentDefinitions: () => Promise<Pick<AgentDefinitionService, 'onRoutableAgentsChanged'>>,
+    private readonly logger: Pick<Console, 'warn'>,
+  ) {}
+
+  onRoutableAgentsChanged(listener: () => void): () => void {
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+    void this.loadAgentDefinitions().then(definitions => {
+      if (active) unsubscribe = definitions.onRoutableAgentsChanged(listener);
+    }).catch(error => {
+      this.logger.warn('[CloudLifecycle] Could not install A2A local-agent change hook:', error instanceof Error ? error.message : 'unknown error');
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+      unsubscribe = null;
+    };
+  }
+}

@@ -13,6 +13,7 @@ import type { AgentJob, AgentJobTask } from '../tools/agents/jobRegistry';
 import type { LaunchModelPrecedence } from '../languagemodels/modelPrecedence';
 
 export interface ParkedAgentIdentity { job: AgentJob; task: AgentJobTask; taskIndex: number; agentId: string; modelPrecedence: LaunchModelPrecedence; }
+export interface RuntimeWakeRecoveryClaim { jobId: string; taskIndex: number; generation: number; threadId: string }
 export interface ParkedJobReader { findByTaskThread(threadId: string): Promise<AgentJob | undefined>; }
 export interface AgentDefinitionReader { findBySlug(slug: string): Promise<{ enabled?: boolean; status?: string; model_choice?: import('../languagemodels/modelRoutingTypes').AgentModelChoice | null } | null>; }
 
@@ -53,12 +54,16 @@ export class ParkedAgentRehydrator {
    * this task from rehydration (or vice versa — a sibling parking must not
    * stop a still-running task from being recognised as recovered).
    */
-  async resolve(threadId: string): Promise<ParkedAgentIdentity | null> {
+  async resolve(threadId: string, deliveringDecision = false, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<ParkedAgentIdentity | null> {
     const job = await this.jobs.findByTaskThread(threadId);
     if (!job || ['stopped', 'failed', 'completed'].includes(job.status)) return null;
     const taskIndex = job.tasks.findIndex(task => task.threadId === threadId);
     const task = job.tasks[taskIndex];
-    if (!task || (task.status !== 'parked' && !(task.status === 'running' && Number(job.restartResumeCount) > 0))) return null;
+    const matchesWakeClaim = Boolean(wakeClaim && job.status === 'running' && job.visibility !== 'tab' && task &&
+      task.status === 'running' && !task.returnedAt && (task.visibility ?? job.visibility) !== 'tab' &&
+      wakeClaim.jobId === job.jobId && wakeClaim.taskIndex === taskIndex && wakeClaim.threadId === threadId &&
+      wakeClaim.generation === (task.generation ?? 1));
+    if (!task || (task.status !== 'parked' && !(task.status === 'running' && (deliveringDecision || Number(job.restartResumeCount) > 0 || matchesWakeClaim)))) return null;
     const agentId = String(task.agentId || job.parentAgentId || '').trim();
     const definition = agentId ? await this.definitions.findBySlug(agentId) : null;
     if (!agentId || !definition || !definition.enabled || definition.status === 'archive') {
@@ -88,14 +93,26 @@ export class ParkedAgentRehydrator {
   apply(state: any, identity: ParkedAgentIdentity): void {
     const precedence = identity.modelPrecedence;
     installWorkerRoute(state, precedence.workerModelRoute, { jobId: identity.job.jobId, taskIndex: identity.taskIndex, generation: identity.task.generation });
+    // The graph is recreated with the saved persona, but the restored state can
+    // still carry the parent chat channel as its legacy identity. Keep the
+    // durable task identity explicit so container labels, capabilities, Files
+    // actors, and audit records do not silently fall back to `sulla-desktop`.
+    state.metadata.agentId = identity.agentId;
     state.metadata.isSubAgent = true;
     state.metadata.modelSlot = 'primary';
     state.metadata.subAgentDepth = Number(identity.task.depth) || 1;
     state.metadata.delegatedJobId = identity.job.jobId;
+    state.metadata.delegatedTaskIndex = identity.taskIndex;
     state.metadata.modelDecisionTask = { jobId: identity.job.jobId, taskIndex: identity.taskIndex, generation: identity.task.generation ?? 1, threadId: identity.task.threadId };
     state.metadata.modelDecision = identity.task.modelDecision ?? { requested: precedence.requested, ran: null, step: precedence.step, ...(precedence.reason ? { reason: precedence.reason } : {}) };
     if (identity.task.modelOverride) state.metadata.modelOverride = identity.task.modelOverride;
     else delete state.metadata.modelOverride;
+    if (identity.task.inheritedModel && !precedence.workerModelRoute && precedence.step !== 'override') state.metadata.inheritedResumeModel = { ...identity.task.inheritedModel };
+    else delete state.metadata.inheritedResumeModel;
+    state.metadata.agentId = identity.agentId;
+    state.metadata.delegatedGeneration = identity.task.generation ?? 1;
+    state.metadata.delegatedTaskIndex = identity.taskIndex;
+    state.metadata.productOwnerWorkflowStep = identity.task.workflowStep;
     state.metadata.workflowParentChannel = identity.job.parentChannel;
     state.metadata.delegatedRunActive = false;
     const persistenceKey = delegatedContainerPersistenceKey(identity);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { AgentTreeBuilder, type AgentTreeNode } from './AgentTreeBuilder';
 
@@ -7,6 +8,7 @@ export type ThreadAgentUrgency = 'normal' | 'needs-you' | 'failed';
 export type ThreadAgentScope = 'root' | 'child' | 'empty';
 
 export interface ObservedAgentCheckin { at: string; summary: string }
+export interface ObservedAgentActivity { at: number; count: number }
 export interface PresentedThreadAgent {
   row: AgentStateRow;
   agentId: string | null;
@@ -15,14 +17,14 @@ export interface PresentedThreadAgent {
   state: AgentRowState;
   urgency: ThreadAgentUrgency;
   checkins: readonly ObservedAgentCheckin[];
-  activity: readonly string[];
+  activity: readonly ObservedAgentActivity[];
 }
 export interface ThreadAgentActivityNode { agent: PresentedThreadAgent; depth: number; children: ThreadAgentActivityNode[] }
 export interface ThreadAgentActivityProjection {
   threadId?: string;
   scope: ThreadAgentScope;
   decisionIds: readonly string[];
-  pendingDecisionIds: readonly string[];
+  openDecisionIds: readonly string[];
   roots: ThreadAgentActivityNode[];
   agents: readonly PresentedThreadAgent[];
 }
@@ -31,7 +33,8 @@ export interface ThreadAgentActivityProjection {
 export class ThreadAgentActivityPresenter {
   static readonly activityWindowMs = 154_000;
   static readonly maxCheckinsPerAgent = 6;
-  static readonly maxActivityPerAgent = 30;
+  /** Row baselines survive scope switches so returning to a chat never re-bins old counts. */
+  static readonly maxTrackedRows = 1_000;
 
   /** The marker the worker chart draws for an agent; the Detailed trace reuses it so both point at the same agent. */
   static initials(agentId: string | null | undefined, fallback: string): string {
@@ -44,17 +47,20 @@ export class ThreadAgentActivityPresenter {
   private activeThreadId?: string;
   private initialized = false;
   private checkins = new Map<string, ObservedAgentCheckin[]>();
-  private activity = new Map<string, string[]>();
-  private current: ThreadAgentActivityProjection = { scope: 'empty', decisionIds: [], pendingDecisionIds: [], roots: [], agents: [] };
+  private activity = new Map<string, ObservedAgentActivity[]>();
+  private actionCounts = new Map<string, number>();
+  private current: ThreadAgentActivityProjection = { scope: 'empty', decisionIds: [], openDecisionIds: [], roots: [], agents: [] };
 
   project(snapshot: AgentStateSnapshot, threadId: string | undefined, now = Date.now(), decisions: readonly DecisionRecord[] = []): ThreadAgentActivityProjection {
     const threadChanged = !this.initialized || this.activeThreadId !== threadId;
     if (threadChanged) {
       this.initialized = true;
       this.activeThreadId = threadId;
+      // Check-ins are chat content and never cross a thread switch. Count
+      // baselines and timed activity samples are keyed by row and stay bounded,
+      // so switching away and back does not re-trigger first-observation bins.
       this.checkins.clear();
-      this.activity.clear();
-      this.current = { threadId, scope: 'empty', decisionIds: [], pendingDecisionIds: [], roots: [], agents: [] };
+      this.current = { threadId, scope: 'empty', decisionIds: [], openDecisionIds: [], roots: [], agents: [] };
     }
     if (!snapshot || snapshot.version < this.acceptedVersion ||
       (snapshot.version === this.acceptedVersion && !!this.lastSnapshot && snapshot !== this.lastSnapshot)) return this.current;
@@ -69,13 +75,13 @@ export class ThreadAgentActivityPresenter {
 
     const decisionIds = [...new Set(flat.flatMap(node => node.row.decisionIds ?? []))];
     const scopedThreads = new Set(flat.map(node => node.row.threadId).filter((id): id is string => !!id));
-    const pendingDecisions = decisions.filter(decision => ['pending', 'deferred'].includes(decision.status) && decision.expiresAt > now &&
+    const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && decision.conversationId === scoped.ownerThreadId)));
-    const pendingDecisionIds = pendingDecisions.map(decision => decision.id);
-    const pendingByThread = new Set(pendingDecisions.map(decision => decision.conversationId));
-    const pendingByOwner = new Set(pendingDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
-    const needsYouRows = new Set(flat.filter(node => pendingByThread.has(node.row.threadId ?? '') ||
-      (node.row.decisionIds ?? []).some(id => pendingByOwner.has(id))).map(node => node.row.key));
+    const openDecisionIds = openDecisions.map(decision => decision.id);
+    const openByThread = new Set(openDecisions.map(decision => decision.conversationId));
+    const openByOwner = new Set(openDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
+    const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||
+      (node.row.decisionIds ?? []).some(id => openByOwner.has(id))).map(node => node.row.key));
     const agents = flat.map(node => this.present(node.row, needsYouRows.has(node.row.key)));
     const byKey = new Map(agents.map(agent => [agent.row.key, agent]));
     const roots = scoped.roots.map(node => this.presentTree(node, byKey));
@@ -83,7 +89,7 @@ export class ThreadAgentActivityPresenter {
       threadId,
       scope: scoped.scope,
       decisionIds,
-      pendingDecisionIds,
+      openDecisionIds,
       roots,
       agents,
     };
@@ -124,14 +130,30 @@ export class ThreadAgentActivityPresenter {
         this.checkins.set(row.key, history.slice(-ThreadAgentActivityPresenter.maxCheckinsPerAgent));
       }
     }
-    const activityAt = row.lastActivityAt;
-    if (activityAt && this.isRecent(activityAt, now, ThreadAgentActivityPresenter.activityWindowMs)) {
+    const count = Number.isFinite(row.actionCount) ? row.actionCount ?? 0 : 0;
+    const previous = this.actionCounts.get(row.key);
+    // A first snapshot is a cumulative count. Bin it at the row's real
+    // last-action time inside the chart window; otherwise it is a silent
+    // baseline (0) and only later deltas are binned.
+    this.actionCounts.delete(row.key);
+    this.actionCounts.set(row.key, count);
+    const firstObservedAt = previous === undefined ? this.firstObservedActionAt(row, now) : null;
+    const delta = previous === undefined
+      ? firstObservedAt === null ? 0 : count
+      : count >= previous ? count - previous : 0;
+    if (delta > 0) {
       const history = this.activity.get(row.key) ?? [];
-      if (!history.includes(activityAt)) {
-        history.push(activityAt);
-        this.activity.set(row.key, history.slice(-ThreadAgentActivityPresenter.maxActivityPerAgent));
-      }
+      history.push({ at: firstObservedAt ?? now, count: delta });
+      this.activity.set(row.key, history);
     }
+  }
+
+  private firstObservedActionAt(row: AgentStateRow, now: number): number | null {
+    const timestamp = row.lastAction?.at;
+    if (typeof timestamp !== 'string') return null;
+    const at = Date.parse(timestamp);
+    if (!Number.isFinite(at) || at > now || now - at > ThreadAgentActivityPresenter.activityWindowMs) return null;
+    return at;
   }
 
   private prune(now: number, scopedKeys: ReadonlySet<string>): void {
@@ -139,15 +161,24 @@ export class ThreadAgentActivityPresenter {
       const retained = scopedKeys.has(key) ? entries.slice(-ThreadAgentActivityPresenter.maxCheckinsPerAgent) : [];
       if (retained.length) this.checkins.set(key, retained); else this.checkins.delete(key);
     }
+    // Activity is only presented for scoped rows; out-of-scope rows keep their
+    // in-window samples so a scope switch back shows the same bars, not new ones.
     for (const [key, entries] of this.activity) {
-      const retained = scopedKeys.has(key) ? entries.filter(at => this.isRecent(at, now, ThreadAgentActivityPresenter.activityWindowMs)).slice(-ThreadAgentActivityPresenter.maxActivityPerAgent) : [];
+      const retained = entries.filter(sample => now >= sample.at && now - sample.at <= ThreadAgentActivityPresenter.activityWindowMs);
       if (retained.length) this.activity.set(key, retained); else this.activity.delete(key);
+    }
+    for (const key of this.actionCounts.keys()) {
+      if (this.actionCounts.size <= ThreadAgentActivityPresenter.maxTrackedRows) break;
+      if (scopedKeys.has(key)) continue;
+      this.actionCounts.delete(key);
+      this.activity.delete(key);
     }
   }
 
-  private present(row: AgentStateRow, hasPendingDecision: boolean): PresentedThreadAgent {
+  private present(row: AgentStateRow, hasOpenDecision: boolean): PresentedThreadAgent {
     const initials = ThreadAgentActivityPresenter.initials(row.agentId, row.key);
-    const urgency: ThreadAgentUrgency = row.state === 'failed' ? 'failed' : row.state === 'blocked' || hasPendingDecision ? 'needs-you' : 'normal';
+    // Agent blockers are for their parent to resolve; only an active decision is a user-attention badge.
+    const urgency: ThreadAgentUrgency = row.state === 'failed' ? 'failed' : hasOpenDecision ? 'needs-you' : 'normal';
     return {
       row,
       agentId: row.agentId,
@@ -162,11 +193,6 @@ export class ThreadAgentActivityPresenter {
 
   private presentTree(node: AgentTreeNode, byKey: ReadonlyMap<string, PresentedThreadAgent>): ThreadAgentActivityNode {
     return { agent: byKey.get(node.row.key)!, depth: node.depth, children: node.children.map(child => this.presentTree(child, byKey)) };
-  }
-
-  private isRecent(value: string, now: number, windowMs: number): boolean {
-    const timestamp = Date.parse(value);
-    return Number.isFinite(timestamp) && timestamp <= now && now - timestamp <= windowMs;
   }
 
   private isValidNonFuture(value: string, now: number): boolean {
