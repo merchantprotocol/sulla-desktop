@@ -17,6 +17,7 @@ import type { AgentPolicy, VaultItemPlaintext } from '@sulla/vault-crypto';
  * llm_access, otherwise a changed llm_access property sets the policy. The allow-list lives in the
  * agents property (the console has no agent picker and always sends an empty list); a non-empty
  * list in the saved policy replaces it. agentPolicy.agents is then rewritten to that allow-list.
+ * A blank, empty or malformed allow-list fails closed: llm_access none and policy only_me.
  * Human-created website logins are never passed here, so their behaviour is unchanged.
  */
 export class AgentWebsiteLoginPolicySync {
@@ -46,8 +47,15 @@ export class AgentWebsiteLoginPolicySync {
       properties.agents = JSON.stringify(policy.agents);
     }
     const allowList = this.websiteLoginMetadata.agentAllowListFrom(properties.agents);
-    if (Array.isArray(allowList)) policy = { ...policy, agents: [...allowList] };
-    else if (!policy.agents.length) policy = { ...policy, agents: [...(storedPolicy?.agents ?? [])] };
+    if (Array.isArray(allowList) && allowList.length) {
+      policy = { ...policy, agents: [...allowList] };
+    } else {
+      // A blank, empty or malformed allow-list must not widen an agent's login to every agent
+      // (the gate reads an empty list that way): it means no agents, so access is off.
+      properties.agents = '[]';
+      properties.llm_access = 'none';
+      policy = { ...policy, mode: 'only_me', agents: [] };
+    }
 
     return { ...incoming, agentPolicy: policy, integration: { ...incoming.integration!, properties } };
   }
