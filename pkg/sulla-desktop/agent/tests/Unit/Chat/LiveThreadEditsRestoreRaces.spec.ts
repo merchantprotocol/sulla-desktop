@@ -19,6 +19,7 @@ import { asArtifactId, asAttachmentId, asThreadId } from '@pkg/pages/chat/types/
 import type { ChatThreadState } from '@pkg/agent/database/models/ConversationThreadStore';
 import type { Artifact } from '@pkg/pages/chat/models/Artifact';
 import type { Attachment } from '@pkg/pages/chat/models/Attachment';
+import type { Message, UserMessage } from '@pkg/pages/chat/models/Message';
 import type { ThreadState } from '@pkg/pages/chat/models/Thread';
 
 const ID = asThreadId('t-race');
@@ -52,11 +53,12 @@ async function storedAfter(stored: ThreadState, save: ThreadState): Promise<Chat
 class Relay implements RemoteChatTransport {
   readonly sent: Record<string, unknown>[] = [];
   private listener?: (frame: Record<string, unknown>) => void;
-  constructor(private readonly reachable: boolean) {}
+  constructor(public reachable: boolean) {}
   async connect() { return { accountId: 'account-a', workspaceId: 'team-a', deviceId: 'viewer-a', historyOnly: false } }
   async send(frame: Record<string, unknown>) { this.sent.push(frame); return this.reachable || frame.type !== 'chat' }
   listen(listener: (frame: Record<string, unknown>) => void) { this.listener = listener; return () => { this.listener = undefined } }
-  async history() { return { status: 404 } }
+  historyReply: Awaited<ReturnType<RemoteChatTransport['history']>> = { status: 404 };
+  async history() { return this.historyReply }
   emit(frame: Record<string, unknown>) { this.listener?.(frame) }
   chats() { return this.sent.filter(frame => frame.type === 'chat') }
 }
@@ -80,9 +82,14 @@ async function remoteViewer(chat: ChatController, restore: ThreadDbRestore, reac
 
 afterEach(() => { vi.useRealTimers() });
 
+/** The user messages in `state`, as the transcript holds them. */
+function userMessages(messages: readonly Message[]): UserMessage[] {
+  return messages.filter((message): message is UserMessage => message.kind === 'user');
+}
+
 describe('a remote send never overlaps a pending restore', () => {
-  // risk: irreversible side effect — the send reached the device before the thread's stored binding was known.
-  it('holds the draft visibly, unsent and unbound, while the restore is pending', async() => {
+  // risk: irreversible side effect + lost message — the send went out before the binding was known; the text lived only in the composer.
+  it('adds the message to the thread at once, unsent, and sends nothing while the restore is pending', async() => {
     const { chat, restore } = setup(() => new Promise(() => undefined));
     void restore.run();
     const { viewer, transport, cleared } = await remoteViewer(chat, restore, true);
@@ -91,10 +98,41 @@ describe('a remote send never overlaps a pending restore', () => {
       await Promise.resolve();
       expect(transport.chats()).toEqual([]);
       expect(chat.thread.value.remote).toBeUndefined();
-      expect(cleared).toEqual([]);
+      expect(userMessages(chat.messages.value)).toMatchObject([{ text: 'hello', delivery: 'unsent' }]);
+      expect(cleared).toEqual(['hello']);
       expect(viewer.status.value).toBe('Connecting…');
       expect(viewer.canSend()).toBe(false);
     } finally { restore.flush(); viewer.dispose() }
+  });
+
+  // risk: lost message — the tab closed or the app quit before the restore settled and the held text vanished.
+  it.each([
+    ['the tab closes', (viewer: RemoteChatSession, restore: ThreadDbRestore) => { viewer.dispose(); restore.flush() }],
+    ['the app quits', (_viewer: RemoteChatSession, restore: ThreadDbRestore) => { restore.flush() }],
+  ])('keeps the held message, unsent and sendable once, when %s before the restore settles', async(_case, close) => {
+    const first = setup(() => new Promise(() => undefined));
+    void first.restore.run();
+    const before = await remoteViewer(first.chat, first.restore, true);
+    void before.viewer.sendDraft('hello');
+    await Promise.resolve();
+    close(before.viewer, first.restore);
+    await Promise.resolve();
+    before.viewer.dispose();
+    expect(before.transport.chats()).toEqual([]);
+    const saved = first.saves.at(-1)!;
+    expect(userMessages(saved.thread.messages)).toMatchObject([{ text: 'hello', delivery: 'unsent' }]);
+
+    // Reopen: the restore finds what was saved; the message is there and is sent once, by its own id.
+    const { chat, restore } = setup(async() => ({ ...saved, partialHistory: undefined }));
+    await restore.run();
+    const [held] = userMessages(chat.messages.value);
+    expect(held).toMatchObject({ text: 'hello', delivery: 'unsent' });
+    const { viewer, transport } = await remoteViewer(chat, restore, true);
+    try {
+      await viewer.resend(held.id);
+      await viewer.resend(held.id);
+      expect(transport.chats()).toMatchObject([{ text: 'hello', userMessageId: held.id }]);
+    } finally { viewer.dispose() }
   });
 
   // risk: data loss — the failed send's rollback cleared the stored binding the restore found.
@@ -102,30 +140,38 @@ describe('a remote send never overlaps a pending restore', () => {
     let resolveRead!: (state: ThreadState) => void;
     const { saves, chat, restore } = setup(() => new Promise(resolve => { resolveRead = resolve }));
     void restore.run();
-    const { viewer, transport, cleared } = await remoteViewer(chat, restore, false);
+    const { viewer, transport } = await remoteViewer(chat, restore, false);
     try {
       const send = viewer.sendDraft('hello');
       resolveRead(storedThread());
       await send;
       // The settled thread is bound to a device thread this session hasn't joined: nothing is sent.
       expect(transport.chats()).toEqual([]);
-      expect(cleared).toEqual([]);
       expect(chat.thread.value.remote).toEqual(STORED_REMOTE);
       expect(saves.at(-1)?.thread.remote).toEqual(STORED_REMOTE);
+      const [held] = userMessages(chat.messages.value);
+      expect(held).toMatchObject({ text: 'hello', delivery: 'unsent' });
 
+      // The device has never seen the message; its history even reports the id as gone.
+      transport.historyReply = { status: 200, page: { messages: [], removedMessageIds: [held.id], nextCursor: 'c1', hasMore: false } };
       await vi.waitFor(() => expect(transport.sent.some(frame => frame.type === 'relay_subscribe')).toBe(true));
       const subscribe = transport.sent.find(frame => frame.type === 'relay_subscribe')!;
       transport.emit({ type: 'relay_subscribed', subscriptionId: subscribe.subscriptionId, conversationId: STORED_REMOTE.threadId, deviceId: 'mac' });
-      await vi.waitFor(() => expect(viewer.canSend()).toBe(true));
-      await viewer.sendDraft('hello');
-      expect(transport.chats()).toMatchObject([{ conversationId: STORED_REMOTE.threadId, targetDeviceId: 'mac' }]);
-      expect(chat.thread.value.remote).toEqual(STORED_REMOTE);
-      expect(saves.at(-1)?.thread.remote).toEqual(STORED_REMOTE);
+      await vi.waitFor(() => expect(viewer.status.value).toBe('Connected'));
+      // risk: lost message — the history catch-up replaced the transcript and dropped the local-only message.
+      expect(userMessages(chat.messages.value)).toMatchObject([{ id: held.id, delivery: 'unsent' }]);
+      expect(viewer.canSend()).toBe(true);
+      await viewer.resend(held.id);
+      expect(transport.chats()).toMatchObject([{ conversationId: STORED_REMOTE.threadId, targetDeviceId: 'mac', userMessageId: held.id }]);
+      expect(chat.thread.value.remote).toMatchObject(STORED_REMOTE);
+      expect(chat.thread.value.remote?.pending).toBeUndefined();
+      expect(saves.at(-1)?.thread.remote).toMatchObject(STORED_REMOTE);
+      expect(userMessages(chat.messages.value)).toMatchObject([{ id: held.id, delivery: 'failed' }]);
     } finally { viewer.dispose() }
   });
 
-  // risk: lost message — a send held for the restore never went out once the thread was known to be unbound.
-  it('sends once the restore settles and binds the chat to the new device thread', async() => {
+  // risk: duplicate side effect — the held message must reach the device exactly once and then read as sent.
+  it('sends the held message once the restore settles and marks it sent on the device ack', async() => {
     let resolveRead!: (state: ThreadState | null) => void;
     const { saves, chat, restore } = setup(() => new Promise(resolve => { resolveRead = resolve }));
     void restore.run();
@@ -134,15 +180,24 @@ describe('a remote send never overlaps a pending restore', () => {
       const send = viewer.sendDraft('hello');
       resolveRead(null);
       await send;
+      const [held] = userMessages(chat.messages.value);
       const [sent] = transport.chats();
-      expect(sent).toMatchObject({ targetDeviceId: 'mac', text: 'hello' });
-      expect(chat.thread.value.remote).toMatchObject({ threadId: sent.conversationId, deviceId: 'mac', pending: { id: sent.userMessageId } });
-      expect(saves.at(-1)?.thread.remote).toMatchObject({ threadId: sent.conversationId });
+      expect(sent).toMatchObject({ targetDeviceId: 'mac', text: 'hello', userMessageId: held.id });
+      expect(chat.thread.value.remote).toMatchObject({ threadId: sent.conversationId, deviceId: 'mac', pending: { id: held.id } });
+      transport.emit({ type: 'ack', conversationId: sent.conversationId, userMessageId: held.id, deviceId: 'mac' });
+      await vi.waitFor(() => expect(chat.thread.value.remote?.pending).toBeUndefined());
+      const after = userMessages(chat.messages.value);
+      expect(after).toHaveLength(1);
+      expect(after[0].id).toBe(held.id);
+      expect(after[0].delivery).toBeUndefined();
+      expect(userMessages(saves.at(-1)!.thread.messages)[0].delivery).toBeUndefined();
+      await viewer.resend(held.id);
+      expect(transport.chats()).toHaveLength(1);
     } finally { viewer.dispose() }
   });
 
-  // risk: data loss — after a timed-out read, a failed send saved remote:null and the store merge deleted the stored binding.
-  it('keeps the stored binding through a timeout save, a failed send and the store merge', async() => {
+  // risk: data loss + lost message — after a timed-out read a failed send saved remote:null, and the text was gone.
+  it('after a timeout, a failed send keeps the stored binding and leaves the message failed and retryable', async() => {
     vi.useFakeTimers();
     const { saves, chat, restore } = setup(() => new Promise(() => undefined));
     void restore.run();
@@ -157,6 +212,14 @@ describe('a remote send never overlaps a pending restore', () => {
       expect(save.settingsPatch).toBeDefined();
       expect(save.settingsPatch).not.toHaveProperty('remote');
       expect((await storedAfter(storedThread(), save)).thread.remote).toEqual(STORED_REMOTE);
+      const [failed] = userMessages(chat.messages.value);
+      expect(failed).toMatchObject({ text: 'hello', delivery: 'failed' });
+      expect(userMessages(save.thread.messages)).toMatchObject([{ id: failed.id, delivery: 'failed' }]);
+
+      transport.reachable = true;
+      await viewer.resend(failed.id);
+      expect(transport.chats().map(frame => frame.userMessageId)).toEqual([failed.id, failed.id]);
+      expect(chat.thread.value.remote?.pending?.id).toBe(failed.id);
     } finally { viewer.dispose() }
   });
 

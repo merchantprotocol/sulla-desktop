@@ -35,7 +35,8 @@ export interface ThreadDbRestoreOptions {
 export interface PendingThreadRestore {
   readonly id:      ThreadId;
   readonly pending: boolean;
-  settled(): Promise<void>;
+  /** Resolves when the restore ends: true when the open chat now holds the settled thread, false when it closed or moved on. */
+  settled(): Promise<boolean>;
 }
 
 /** ChatPage provides its restore (or null) so the composer's remote session can wait for it. */
@@ -64,8 +65,8 @@ export class ThreadDbRestore implements PendingThreadRestore {
 
   private isSettled = false;
   private deadline: ReturnType<typeof setTimeout> | undefined;
-  private readonly whenSettled: Promise<void>;
-  private release!: () => void;
+  private readonly whenSettled: Promise<boolean>;
+  private release!: (holdsThread: boolean) => void;
   /** The old thread's live state, captured when the tab moved to a new chat during the read. */
   private detached: { live: ThreadState; removed: ReadonlySet<MessageId> } | null = null;
 
@@ -84,11 +85,12 @@ export class ThreadDbRestore implements PendingThreadRestore {
   }
 
   /**
-   * Resolves once the open chat holds this thread's settled state: after the found / missing /
-   * unavailable outcome is merged in, after a flush, or once the chat has moved to another thread
-   * (detach). Never rejects.
+   * Resolves when the restore ends for the open chat: true once the found / missing / unavailable
+   * outcome is merged in (the chat holds the settled thread); false when the tab or app closed
+   * first (flush) or the chat moved to another thread (detach), so a waiting writer must not act.
+   * Never rejects.
    */
-  settled(): Promise<void> {
+  settled(): Promise<boolean> {
     return this.whenSettled;
   }
 
@@ -98,7 +100,7 @@ export class ThreadDbRestore implements PendingThreadRestore {
       this.deadline = setTimeout(() => resolve(UNAVAILABLE), this.opts.deadlineMs ?? ThreadDbRestore.DEADLINE_MS);
     });
     const outcome = await Promise.race([this.read(), deadline]);
-    try { this.finish(outcome) } finally { this.release() }
+    try { this.finish(outcome) } finally { this.release(this.opts.chat.thread.value.id === this.opts.id) }
   }
 
   /** Call BEFORE the chat switches to a new thread: the old thread is saved under its own id when the read settles. */
@@ -107,7 +109,7 @@ export class ThreadDbRestore implements PendingThreadRestore {
     if (this.isSettled || this.detached || chat.thread.value.id !== this.opts.id) return;
     this.detached = { live: chat.serialize(), removed: chat.removalsBeforeMerge() };
     // The open chat leaves this thread: nothing live waits on its stored copy any more.
-    this.release();
+    this.release(false);
   }
 
   /**
@@ -118,7 +120,7 @@ export class ThreadDbRestore implements PendingThreadRestore {
   flush(): void {
     if (this.isSettled) return;
     this.settle();
-    this.release();
+    this.release(false);
     const held = this.opts.holder.release(this.opts.id);
     const live = this.detached?.live ?? (this.opts.chat.thread.value.id === this.opts.id ? this.opts.chat.serialize() : held);
     if (live && (held || this.hasContent(live))) this.opts.store.save({ ...live, partialHistory: true });

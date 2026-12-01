@@ -278,6 +278,8 @@ export class ChatController {
   openRemoteDiscovery?: (threadId: string) => void;
   remoteDraftSelected = false;
   remoteStop?: () => void;
+  /** Set by RemoteChatSession: send a remote message that is still unsent or failed (by its id). */
+  remoteResend?: (id: MessageId) => void;
 
   send(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
     // Voice, queue, and other non-composer entry points must not reach the local graph.

@@ -82,25 +82,25 @@ describe('ThreadDbRestore', () => {
     let resolveRead!: (state: ThreadState) => void;
     const { chat, restore } = setup(() => new Promise(resolve => { resolveRead = resolve }));
     const titles: string[] = [];
-    const waiter = restore.settled().then(() => { titles.push(chat.thread.value.title) });
+    const waiter = restore.settled().then(holdsThread => { titles.push(`${ holdsThread }:${ chat.thread.value.title }`) });
     void restore.run();
     await Promise.resolve();
     expect(titles).toEqual([]);
     resolveRead(storedThread());
     await waiter;
-    expect(titles).toEqual(['Stored title']);
+    expect(titles).toEqual(['true:Stored title']);
   });
 
-  // risk: liveness — a send waiting on a restore hung forever after the tab moved to a new chat.
+  // risk: liveness + wrong thread — a send waiting on a restore hung, or went out, after the tab moved to a new chat.
   it('settles for live writers when the chat moves to another thread mid-read', async() => {
     const { chat, restore } = setup(() => new Promise(() => undefined));
     void restore.run();
-    let settled = false;
-    void restore.settled().then(() => { settled = true });
+    let settled: boolean | undefined;
+    void restore.settled().then(holdsThread => { settled = holdsThread });
     restore.detach();
     chat.newChat();
     await Promise.resolve();
-    expect(settled).toBe(true);
+    expect(settled).toBe(false);
     expect(restore.pending).toBe(true);
     restore.flush();
   });
