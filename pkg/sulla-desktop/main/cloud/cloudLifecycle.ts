@@ -104,7 +104,10 @@ const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
   ),
   isSignedIn: () => signedIn,
   logger: console,
-  onRegistrationsChanged: count => a2aWakeAssertionService.setRegistrationCount(count),
+  onRegistrationsChanged: count => {
+    a2aWakeAssertionService.setRegistrationCount(count);
+    void a2aWakeAssertionService.refreshSetting();
+  },
   beforeQuit: { onBeforeQuit: listener => app.on('before-quit', listener) },
 });
 

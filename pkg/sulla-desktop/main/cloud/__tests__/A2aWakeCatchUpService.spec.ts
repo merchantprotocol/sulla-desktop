@@ -45,53 +45,65 @@ function setup() {
   const service = new A2aWakeCatchUpService(monitor, { wakeCatchUp });
   monitor.start();
   service.start();
-  return { clock, power, monitor, service, wakeCatchUp, setOnline: (value: boolean) => { online = value } };
+  return {
+    clock, power, monitor, service, wakeCatchUp,
+    setOnline: (value: boolean) => { online = value },
+    stop: () => { service.stop(); monitor.stop() },
+  };
 }
 
 describe('A2aWakeCatchUpService', () => {
   it.each(['resume', 'unlock-screen'] as const)('runs one debounced catch-up for %s', (trigger) => { // risk: inbound delivery; resume and screen unlock must promptly drain queued agent messages
-    const { clock, power, wakeCatchUp } = setup();
-    power.emit(trigger);
-    clock.advance(NETWORK_RESUME_DEBOUNCE_MS - 1);
-    expect(wakeCatchUp).not.toHaveBeenCalled();
-    clock.advance(1);
+    const { clock, power, wakeCatchUp, stop } = setup();
+    try {
+      power.emit(trigger);
+      clock.advance(NETWORK_RESUME_DEBOUNCE_MS - 1);
+      expect(wakeCatchUp).not.toHaveBeenCalled();
+      clock.advance(1);
 
-    expect(wakeCatchUp).toHaveBeenCalledTimes(1);
-    expect(wakeCatchUp).toHaveBeenCalledWith(trigger);
+      expect(wakeCatchUp).toHaveBeenCalledTimes(1);
+      expect(wakeCatchUp).toHaveBeenCalledWith(trigger);
+    } finally { stop() }
   });
 
   it('runs one debounced catch-up when connectivity returns', () => { // risk: availability; an agent DM received while offline must be caught up immediately after reconnect
-    const { clock, setOnline, wakeCatchUp } = setup();
-    setOnline(false);
-    clock.advance(NETWORK_POLL_MS);
-    setOnline(true);
-    clock.advance(NETWORK_POLL_MS);
-    clock.advance(NETWORK_RESUME_DEBOUNCE_MS);
+    const { clock, setOnline, wakeCatchUp, stop } = setup();
+    try {
+      setOnline(false);
+      clock.advance(NETWORK_POLL_MS);
+      setOnline(true);
+      clock.advance(NETWORK_POLL_MS);
+      clock.advance(NETWORK_RESUME_DEBOUNCE_MS);
 
-    expect(wakeCatchUp).toHaveBeenCalledTimes(1);
-    expect(wakeCatchUp).toHaveBeenCalledWith('online');
+      expect(wakeCatchUp).toHaveBeenCalledTimes(1);
+      expect(wakeCatchUp).toHaveBeenCalledWith('online');
+    } finally { stop() }
   });
 
   it('coalesces a resume, unlock and resume burst into one catch-up', () => { // risk: availability; a wake storm must not create concurrent Cloud catch-up passes
-    const { clock, power, wakeCatchUp } = setup();
-    power.emit('resume');
-    clock.advance(1_000);
-    power.emit('unlock-screen');
-    clock.advance(1_000);
-    power.emit('resume');
-    clock.advance(NETWORK_RESUME_DEBOUNCE_MS);
+    const { clock, power, wakeCatchUp, stop } = setup();
+    try {
+      power.emit('resume');
+      clock.advance(1_000);
+      power.emit('unlock-screen');
+      clock.advance(1_000);
+      power.emit('resume');
+      clock.advance(NETWORK_RESUME_DEBOUNCE_MS);
 
-    expect(wakeCatchUp).toHaveBeenCalledTimes(1);
-    expect(wakeCatchUp).toHaveBeenCalledWith('resume');
+      expect(wakeCatchUp).toHaveBeenCalledTimes(1);
+      expect(wakeCatchUp).toHaveBeenCalledWith('resume');
+    } finally { stop() }
   });
 
   it('unsubscribes cleanly when stopped', () => {
-    const { clock, power, monitor, service, wakeCatchUp } = setup();
-    service.stop();
-    monitor.stop();
-    power.emit('resume');
-    clock.advance(NETWORK_RESUME_DEBOUNCE_MS + NETWORK_POLL_MS);
+    const { clock, power, service, wakeCatchUp, stop } = setup();
+    try {
+      service.stop();
+      service.stop();
+      power.emit('resume');
+      clock.advance(NETWORK_RESUME_DEBOUNCE_MS + NETWORK_POLL_MS);
 
-    expect(wakeCatchUp).not.toHaveBeenCalled();
+      expect(wakeCatchUp).not.toHaveBeenCalled();
+    } finally { stop() }
   });
 });

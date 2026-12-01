@@ -2,8 +2,6 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
-
 export interface A2aPowerSaveBlockerAdapter {
   start(type: 'prevent-app-suspension'): number;
   isStarted(id: number): boolean;
@@ -13,6 +11,7 @@ export interface A2aPowerSaveBlockerAdapter {
 export interface A2aWakeAssertionSettings {
   read(): Promise<boolean>;
   write(enabled: boolean): Promise<void>;
+  isReady?(): boolean;
 }
 
 export interface A2aWakeAssertionLogger {
@@ -37,21 +36,31 @@ export class ElectronA2aPowerSaveBlockerAdapter implements A2aPowerSaveBlockerAd
 export interface A2aWakeAssertionSettingsModel {
   get(property: string, fallback?: unknown): Promise<unknown>;
   set(property: string, value: unknown, cast?: string): Promise<void>;
+  readonly ready?: boolean;
 }
 
 export class SullaA2aWakeAssertionSettings implements A2aWakeAssertionSettings {
   static readonly KEY = 'cloudA2aKeepAwakeWhileListening';
 
-  constructor(private readonly model: A2aWakeAssertionSettingsModel = SullaSettingsModel) {}
+  constructor(private readonly model?: A2aWakeAssertionSettingsModel) {}
+
+  isReady(): boolean {
+    return this.getModel().ready !== false;
+  }
 
   async read(): Promise<boolean> {
-    const value = await this.model.get(SullaA2aWakeAssertionSettings.KEY, true);
+    const value = await this.getModel().get(SullaA2aWakeAssertionSettings.KEY, true);
     if (value === false || value === 'false' || value === 0 || value === '0') return false;
     return true;
   }
 
   async write(enabled: boolean): Promise<void> {
-    await this.model.set(SullaA2aWakeAssertionSettings.KEY, enabled, 'boolean');
+    await this.getModel().set(SullaA2aWakeAssertionSettings.KEY, enabled, 'boolean');
+  }
+
+  private getModel(): A2aWakeAssertionSettingsModel {
+    if (this.model) return this.model;
+    return (require('@pkg/agent/database/models/SullaSettingsModel') as { SullaSettingsModel: A2aWakeAssertionSettingsModel }).SullaSettingsModel;
   }
 }
 
@@ -64,6 +73,8 @@ export class A2aWakeAssertionService {
   private heldRegistrationCount = 0;
   private blockerId: number | null = null;
   private settingsReadVersion = 0;
+  private settingsWriteVersion = 0;
+  private refreshSettingsWhenReady = false;
 
   constructor(
     private readonly power: A2aPowerSaveBlockerAdapter,
@@ -74,14 +85,16 @@ export class A2aWakeAssertionService {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    const version = ++this.settingsReadVersion;
-    try {
-      const enabled = await this.settings.read();
-      if (version === this.settingsReadVersion) this.enabled = enabled;
-    } catch (error) {
-      this.logger.warn?.('[A2A] Could not read wake assertion setting; keeping the default enabled:', this.errorMessage(error));
-    }
+    this.refreshSettingsWhenReady = !this.settingsReady();
+    await this.readSetting('started');
     this.sync('started');
+  }
+
+  /** Refreshes an early bootstrap-file read after the registrar's database-ready gate opens. */
+  async refreshSetting(): Promise<void> {
+    if (!this.started || !this.refreshSettingsWhenReady || !this.settingsReady()) return;
+    this.refreshSettingsWhenReady = false;
+    await this.readSetting('settings ready');
   }
 
   setRegistrationCount(count: number): void {
@@ -90,8 +103,12 @@ export class A2aWakeAssertionService {
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
-    await this.settings.write(enabled);
+    const version = ++this.settingsWriteVersion;
     this.settingsReadVersion++;
+    await this.settings.write(enabled);
+    if (version !== this.settingsWriteVersion) return;
+    this.settingsReadVersion++;
+    this.refreshSettingsWhenReady = false;
     this.enabled = enabled;
     this.sync(enabled ? 'setting on' : 'setting off');
   }
@@ -139,6 +156,27 @@ export class A2aWakeAssertionService {
     } catch (error) {
       this.logger.warn?.('[A2A] Could not acquire wake assertion:', this.errorMessage(error));
     }
+  }
+
+  private async readSetting(reason: string): Promise<void> {
+    const writeVersion = this.settingsWriteVersion;
+    const version = ++this.settingsReadVersion;
+    try {
+      const enabled = await this.settings.read();
+      if (version === this.settingsReadVersion && writeVersion === this.settingsWriteVersion && this.started) {
+        this.enabled = enabled;
+        this.sync(reason);
+      }
+    } catch (error) {
+      this.logger.warn?.('[A2A] Could not read wake assertion setting; keeping the default enabled:', this.errorMessage(error));
+      if (reason === 'settings ready' && version === this.settingsReadVersion && writeVersion === this.settingsWriteVersion) {
+        this.refreshSettingsWhenReady = true;
+      }
+    }
+  }
+
+  private settingsReady(): boolean {
+    try { return this.settings.isReady?.() !== false } catch { return false }
   }
 
   private errorMessage(error: unknown): string {

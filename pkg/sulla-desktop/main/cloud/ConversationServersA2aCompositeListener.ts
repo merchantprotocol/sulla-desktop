@@ -6,6 +6,7 @@ import type { ConversationServersA2aRuntimeListener } from './ConversationServer
 
 type CatchUpListener = Pick<ConversationServersA2aRuntimeListener, 'start' | 'stop' | 'onConnected' | 'onServersChanged' | 'onChannelChanged'> & {
   getLastCatchUpCount?(): number;
+  getLastCatchUpMessageCount?(): number;
 };
 
 /** The periodic DM catch-up that runs while the listener is started (see ConversationAgentDmCatchUpPoller). */
@@ -42,11 +43,11 @@ export class ConversationServersA2aCompositeListener implements ConversationServ
     return this.settleBoth(() => this.channels.onConnected(), () => this.dms.onConnected());
   }
 
-  async onWakeCatchUp(): Promise<{ channelsChecked: number; dmsChecked: number }> {
+  async onWakeCatchUp(): Promise<{ channelMessagesCaughtUp: number; dmMessagesCaughtUp: number }> {
     await this.onConnected();
     return {
-      channelsChecked: this.channels.getLastCatchUpCount?.() ?? 0,
-      dmsChecked: this.dms.getLastCatchUpCount?.() ?? 0,
+      channelMessagesCaughtUp: this.channels.getLastCatchUpMessageCount?.() ?? 0,
+      dmMessagesCaughtUp: this.dms.getLastCatchUpMessageCount?.() ?? 0,
     };
   }
 
