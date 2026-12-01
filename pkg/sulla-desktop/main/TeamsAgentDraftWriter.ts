@@ -51,8 +51,8 @@ class AgentManifestDraft {
     let changed = false;
     if (changes.enabled !== undefined) {
       const key = [...spec, 'enabled'];
-      // An omitted enabled flag means enabled for a Files-backed agent.
-      if ((doc.hasIn(key) ? doc.getIn(key) : true) !== changes.enabled) {
+      // Activation preserves an existing runtime value when enabled is omitted.
+      if (doc.getIn(key) !== changes.enabled) {
         doc.setIn(key, changes.enabled);
         changed = true;
       }

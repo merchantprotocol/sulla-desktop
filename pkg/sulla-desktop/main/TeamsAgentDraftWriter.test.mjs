@@ -98,6 +98,17 @@ test('legacy YAML preserves its prompt, unknown keys and wildcard semantics', as
   });
 });
 
+test('writes explicit enable intent when a legacy manifest omits enabled', async() => {
+  // risk: silently leaving a disabled runtime agent off
+  const legacy = { slug:'lead', systemPrompt:'Keep this.', custom:{ enabled:false, tags:['keep'] } };
+  const files = new FilesFixture('agent.yml', JSON.stringify(legacy));
+  assert.deepEqual(await files.edit({ enabled:true }), { status:'draft', fileId, versionId:draft });
+  assert.deepEqual(parse(files.versions.get(draft)), { ...legacy, enabled:true });
+  assert.equal(files.row.published_version_id, published);
+  assert.deepEqual(await files.edit({ enabled:true }, { expectedVersionId:draft }), { status:'unchanged' });
+  assert.equal(files.posts.length, 1);
+});
+
 test('declines stale and inactive anchors, malformed intents, and unchanged edits without a write', async() => {
   // risk: creating a replacement manifest or mutating an unrelated agent
   const files = new FilesFixture();
