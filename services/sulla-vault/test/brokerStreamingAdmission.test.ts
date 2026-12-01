@@ -149,10 +149,15 @@ class SyntheticUpstreamRequestFactory implements UpstreamHttpRequestFactory {
   constructor(
     private readonly onFirstBodyChunk: () => void,
     private readonly makeResponse: () => Readable = () => new SyntheticUpstreamResponse(),
+    private readonly connectionError?: Error,
   ) {}
 
   request(_options: HttpsRequestOptions, callback: (response: IncomingMessage) => void): import('node:http').ClientRequest {
     this.lastRequest = new SyntheticUpstreamRequest(callback, this.onFirstBodyChunk, this.makeResponse);
+    if (this.connectionError) {
+      const request = this.lastRequest;
+      setImmediate(() => request.emit('error', this.connectionError));
+    }
     return this.lastRequest as unknown as import('node:http').ClientRequest;
   }
 }
@@ -425,6 +430,64 @@ describe('broker streaming and memory admission', () => {
     expect((await first).status).toBe(200);
     expect((await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })).status).toBe(200);
     expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 1, reservedBytes: 0 });
+  });
+
+  it('releases its reservation when the upstream connection fails before headers', async() => {
+    // risk: permanent load shedding — a failed upstream connect must not strand an admitted call's reservation.
+    const connectionError = Object.assign(new Error('synthetic connect failure'), { code: 'ECONNREFUSED', syscall: 'connect' });
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, undefined, connectionError);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { 'content-type': 'application/octet-stream' },
+      body: undefined,
+      secrets: [],
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const authority = {
+      requireBrokerIdentity: () => undefined,
+      executeStream: async(
+        input: BrokerExecuteRequest,
+        _serviceId: string,
+        _token: string | undefined,
+        sink: BrokerStreamSink,
+        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
+        requestBody: Readable,
+        signal?: AbortSignal,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
+    } as unknown as LocalVaultAuthority;
+    const admission = new AdmissionController({
+      budgetBytes: 10_000,
+      responseWindowBytes: 1_000,
+      chunkedRequestReservationBytes: 1_000,
+      rssBytes: () => 0,
+    });
+    const { app, calls } = vaultApp({ admission });
+    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
+    new VaultErrorHandler(calls).register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const response = await post(server.origin, '/v1/broker/execute-stream', {
+      ...brokerHeaders,
+      'content-type': 'application/vnd.sulla.broker-stream',
+      'x-sulla-broker-request': JSON.stringify(streamMetadata()),
+      'content-length': '0',
+    });
+
+    expect(response.status).toBe(502);
+    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });
   });
 
   it('sheds only new calls while event-loop p99 lag exceeds its threshold, then resumes after lag recovers', async() => {
