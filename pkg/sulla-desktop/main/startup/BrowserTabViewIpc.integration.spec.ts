@@ -91,7 +91,7 @@ class BrowserAttachmentIntegration {
     await invoke('browser-tab-view:create', 'fresh-user', 'https://user.example/', {});
     assert.equal(registry.get('fresh-user').url, 'https://user.example/');
     assert.equal(registry.get('fresh-user').origin, 'user');
-    assert.throws(() => registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' }), /different browser session/);
+    assert.throws(() => registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' }), /Browser tab is not available to this caller\./);
   }
 }
 

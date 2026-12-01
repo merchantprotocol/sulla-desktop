@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { BaseTool, ToolResponse } from '../base';
 import { extractReadableContent } from './readability-extract';
@@ -30,9 +31,10 @@ export class SynthesizeTabsWorker extends BaseTool {
     const maxCharsPerTab = typeof input.max_chars === 'number' ? input.max_chars : 4000;
 
     try {
-      const allTabs = tabRegistry.list();
+      const caller = TabCaller.fromToolState(this.state);
+      const allTabs = tabRegistry.list(caller);
       if (allTabs.length === 0) {
-        return { successBoolean: false, responseString: 'No browser tabs open.' };
+        return { successBoolean: false, responseString: 'No browser tabs are available to this caller.' };
       }
 
       const targetTabs = requestedIds.length > 0
@@ -45,7 +47,7 @@ export class SynthesizeTabsWorker extends BaseTool {
       }
 
       const results = await Promise.all(targetTabs.map(async(asset) => {
-        const bridge = tabRegistry.bridge(asset.assetId);
+        const bridge = tabRegistry.bridge(asset.assetId, caller);
         if (!bridge) return { assetId: asset.assetId, title: asset.title, url: asset.url, content: '' };
         let content = '';
         let title = asset.title;

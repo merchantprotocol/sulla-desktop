@@ -23,6 +23,7 @@ import { EventEmitter } from 'node:events';
 
 import type { AgentViewport } from './AgentViewportPolicy';
 import type { TabCaller } from './TabCaller';
+import { TabAccessPolicy } from './TabAccessPolicy';
 import { GuestBridge } from './GuestBridge';
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -55,7 +56,7 @@ type TabsListener = (tabs: TabRecord[]) => void;
  */
 const MAX_AGENT_TABS = 10;
 
-class TabRegistryImpl {
+export class TabRegistry {
   private readonly records = new Map<string, TabRecord>();
   /** Includes pre-open reservations so ownership checks remain atomic across delegation. */
   private readonly owners = new Map<string, TabOwner>();
@@ -66,10 +67,12 @@ class TabRegistryImpl {
   /** assetId -> every TabCaller.key that opened or navigated that tab while it has been open. */
   private readonly tabOpeners = new Map<string, Set<string>>();
 
-  /** Anonymous (sessionless) callers share one key, so they are never remembered. */
+  constructor(private readonly accessPolicy: TabAccessPolicy = new TabAccessPolicy()) {}
+
+  /** Remember stable callers across calls, and every caller for this call's open bridge. */
   private rememberCallerTab(caller: TabCaller | undefined, assetId: string): void {
-    if (!caller || caller.anonymous) return;
-    this.callerTabs.set(caller.key, assetId);
+    if (!caller) return;
+    if (!caller.anonymous) this.callerTabs.set(caller.key, assetId);
     const openers = this.tabOpeners.get(assetId) ?? new Set<string>();
     openers.add(caller.key);
     this.tabOpeners.set(assetId, openers);
@@ -78,12 +81,7 @@ class TabRegistryImpl {
   /** A fallback may never land on another graph's tab or any tab another caller opened. */
   private usableAsFallback(assetId: string, caller: TabCaller): boolean {
     const record = this.records.get(assetId);
-    if (!record) return false;
-    if (record.owner && !this.sameOwner(record.owner, caller.owner)) return false;
-    for (const key of this.tabOpeners.get(assetId) ?? []) {
-      if (key !== caller.key) return false;
-    }
-    return true;
+    return this.accessPolicy.canAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
   }
 
   private mostRecentUserTab(): string | null {
@@ -111,8 +109,8 @@ class TabRegistryImpl {
     return left?.kind === right?.kind && left?.sessionId === right?.sessionId;
   }
 
-  private ownershipError(assetId: string): Error {
-    return new Error(`Browser tab "${ assetId }" is owned by a different browser session.`);
+  private ownershipError(): Error {
+    return new Error(TabAccessPolicy.refusalMessage);
   }
 
   /**
@@ -123,12 +121,12 @@ class TabRegistryImpl {
   claimOwner(assetId: string, owner: TabOwner): void {
     const existing = this.records.get(assetId);
     if (existing && !this.sameOwner(existing.owner, owner)) {
-      throw this.ownershipError(assetId);
+      throw this.ownershipError();
     }
 
     const reserved = this.owners.get(assetId);
     if (reserved && !this.sameOwner(reserved, owner)) {
-      throw this.ownershipError(assetId);
+      throw this.ownershipError();
     }
 
     this.owners.set(assetId, { ...owner });
@@ -139,7 +137,7 @@ class TabRegistryImpl {
     const existing = this.records.get(assetId);
     const reserved = this.owners.get(assetId);
     if (!existing || !this.sameOwner(existing.owner, owner) || !this.sameOwner(reserved, owner)) {
-      throw this.ownershipError(assetId);
+      throw this.ownershipError();
     }
   }
 
@@ -161,13 +159,20 @@ class TabRegistryImpl {
     const activate = input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
-      throw this.ownershipError(input.assetId);
+      throw this.ownershipError();
     }
 
     const existing = this.records.get(input.assetId);
     if (existing) {
+      if (input.caller) {
+        this.accessPolicy.assertCanAccess(existing, input.caller, this.tabOpeners.get(input.assetId) ?? new Set<string>());
+      } else if (existing.origin === 'agent') {
+        // A registry caller without an agent identity is not an authorization
+        // context. Trusted UI opens are marked origin='user' and remain unchanged.
+        throw new Error(TabAccessPolicy.refusalMessage);
+      }
       if (!this.sameOwner(existing.owner, input.owner)) {
-        throw this.ownershipError(input.assetId);
+        throw this.ownershipError();
       }
       if (input.viewport !== undefined) BrowserTabViewManager.getInstance().setAgentViewport(input.assetId, input.viewport);
       const sameUrl = existing.url === input.url;
@@ -212,10 +217,10 @@ class TabRegistryImpl {
   }
 
   /** Route explicit activation through the owning shell, never native focus gates. */
-  requestActivation(assetId: string, owner?: TabOwner): void {
+  requestActivation(assetId: string, caller: TabCaller): void {
     const record = this.records.get(assetId);
     if (!record) return;
-    if (!this.sameOwner(record.owner, owner)) throw this.ownershipError(assetId);
+    this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
     const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
     if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
     // Carry the record with the request: the coalesced tabs:change broadcast
@@ -223,8 +228,10 @@ class TabRegistryImpl {
     window.webContents.send('tabs:request-activation', { ...record });
   }
 
-  close(assetId: string): boolean {
-    if (!this.records.has(assetId)) return false;
+  close(assetId: string, caller?: TabCaller): boolean {
+    const record = this.records.get(assetId);
+    if (!record) return false;
+    if (caller) this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
     BrowserTabViewManager.getInstance().destroyView(assetId);
     this.records.delete(assetId);
     this.owners.delete(assetId);
@@ -242,7 +249,10 @@ class TabRegistryImpl {
   }
 
   /** Returns a GuestBridge for the given assetId, or null if the tab doesn't exist. */
-  bridge(assetId: string): GuestBridge | null {
+  bridge(assetId: string, caller: TabCaller): GuestBridge | null {
+    const record = this.records.get(assetId);
+    if (!record) return null;
+    this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
     const manager = BrowserTabViewManager.getInstance();
     const wc = manager.getWebContents(assetId);
     if (!wc) return null;
@@ -252,12 +262,23 @@ class TabRegistryImpl {
     return new GuestBridge(wc, assetId, manager.agentScreenshots, once => manager.beginTabCapture(assetId, wc, once));
   }
 
+  /** Guard registry-owned tabs before an agent reaches a secondary browser API path. */
+  assertCanAccess(assetId: string, caller: TabCaller): void {
+    this.accessPolicy.assertCanAccess(
+      this.records.get(assetId),
+      caller,
+      this.tabOpeners.get(assetId) ?? new Set<string>(),
+    );
+  }
+
   get(assetId: string): TabRecord | null {
     return this.records.get(assetId) ?? null;
   }
 
-  list(): TabRecord[] {
-    return [...this.records.values()];
+  list(caller?: TabCaller): TabRecord[] {
+    const all = [...this.records.values()];
+    if (!caller) return all;
+    return all.filter(record => this.accessPolicy.canAccess(record, caller, this.tabOpeners.get(record.assetId) ?? new Set<string>()));
   }
 
   getActiveAssetId(): string | null {
@@ -275,22 +296,23 @@ class TabRegistryImpl {
     const own = caller.anonymous ? undefined : this.callerTabs.get(caller.key);
     if (own) {
       const record = this.records.get(own);
-      if (record && this.sameOwner(record.owner, caller.owner)) return own;
+      if (this.accessPolicy.canAccess(record, caller, this.tabOpeners.get(own) ?? new Set<string>())) return own;
       this.callerTabs.delete(caller.key);
     }
     if (this.activeAssetId && this.usableAsFallback(this.activeAssetId, caller)) return this.activeAssetId;
-    if (this.records.size === 1) {
-      const [only] = this.records.keys();
-      if (this.usableAsFallback(only, caller)) return only;
+    const accessible = this.list(caller);
+    if (accessible.length === 1) {
+      return accessible[0].assetId;
     }
     return null;
   }
 
-  setActive(assetId: string): void {
-    if (!this.records.has(assetId)) return;
+  setActive(assetId: string, caller?: TabCaller): void {
+    const record = this.records.get(assetId);
+    if (!record) return;
+    if (caller) this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
     this.activeAssetId = assetId;
-    const rec = this.records.get(assetId)!;
-    rec.lastAccessedAt = Date.now();
+    record.lastAccessedAt = Date.now();
     this.notify();
   }
 
@@ -328,4 +350,4 @@ class TabRegistryImpl {
   }
 }
 
-export const tabRegistry = new TabRegistryImpl();
+export const tabRegistry = new TabRegistry(new TabAccessPolicy());
