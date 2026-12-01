@@ -6,15 +6,10 @@ import { describe, expect, it } from 'vitest';
 import { PublishApprovalPayloadBuilder } from '../../../tools/files/PublishApprovalPayloadBuilder';
 
 describe('PublishApprovalPayloadBuilder item labels', () => {
-  it('sanitizes the fallback file id before returning an approval payload', async() => {
-    // risk: privacy and UI safety — an untrusted file id must not leak control characters, markup, or token query values into approval cards.
+  it('uses a neutral fallback instead of exposing the raw file id when the path is empty', async() => {
+    // risk: privacy — a missing path must never surface an opaque or attacker-controlled file id in the approval label.
     const builder = new PublishApprovalPayloadBuilder();
-    const fileId = [
-      'bad\u0000id',
-      '<img onerror="alert(1)">',
-      'https://files.example.test/draft?token=fixture-token',
-      'x'.repeat(120),
-    ].join(' ');
+    const fileId = 'raw-id-123';
 
     const payload = await builder.build({
       requestId: 'request-1',
@@ -25,13 +20,8 @@ describe('PublishApprovalPayloadBuilder item labels', () => {
       reason: null,
     });
 
-    expect(payload.itemName).not.toMatch(/[\u0000-\u001f\u007f]/);
-    expect(payload.itemName).not.toContain('<');
-    expect(payload.itemName).not.toContain('onerror');
-    expect(payload.itemName).not.toContain('fixture-token');
-    expect(payload.itemName).toContain('https://files.example.test/draft');
-    expect(payload.itemName.length).toBeLessThanOrEqual(80);
-    expect(payload.itemName).toMatch(/…$/);
+    expect(payload.itemName).toBe('Untitled file');
+    expect(payload.itemName).not.toContain(fileId);
   });
 
   it('uses a neutral label when sanitizing a hostile file name removes it entirely', async() => {
@@ -83,5 +73,43 @@ describe('PublishApprovalPayloadBuilder item labels', () => {
     });
 
     expect(payload.itemName).toBe('Release Notes');
+  });
+
+  it('removes query parameters with encoded or common secret names', async() => {
+    // risk: privacy — encoded token keys and common credential parameters must not leak values into approval labels.
+    const builder = new PublishApprovalPayloadBuilder();
+    const privateValues = [
+      'encoded-token-value', 'client-secret-value', 'refresh-token-value',
+      'access-token-value', 'api-key-value', 'secret-value', 'password-value', 'signature-value', 'sig-value', 'code-value',
+    ];
+
+    const payload = await builder.build({
+      requestId: 'request-5',
+      fileId: 'safe-id',
+      versionId: 'version-5',
+      path: 'drafts/Report?%74oken=encoded-token-value&client_secret=client-secret-value&refresh_token=refresh-token-value&access_token=access-token-value&api_key=api-key-value&secret=secret-value&password=password-value&signature=signature-value&sig=sig-value&code=code-value',
+      publishedVersionId: null,
+      reason: null,
+    });
+
+    expect(payload.itemName).toBe('Report');
+    for (const value of privateValues) expect(payload.itemName).not.toContain(value);
+  });
+
+  it('strips malformed tags that never close', async() => {
+    // risk: UI safety — malformed agent-authored markup cannot survive into approval labels.
+    const builder = new PublishApprovalPayloadBuilder();
+
+    const payload = await builder.build({
+      requestId: 'request-6',
+      fileId: 'safe-id',
+      versionId: 'version-6',
+      path: 'drafts/<img src=x onerror=alert(1).md',
+      publishedVersionId: null,
+      reason: null,
+    });
+
+    expect(payload.itemName).toBe('Untitled file');
+    expect(payload.itemName).not.toContain('onerror');
   });
 });

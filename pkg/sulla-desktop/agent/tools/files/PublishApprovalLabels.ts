@@ -25,9 +25,14 @@ export class PublishApprovalLabels {
   }
 
   itemName(value: string): string {
-    const safeText = String(value ?? '')
-      .replace(/<\/?[A-Za-z][^>]*>/g, ' ')
-      .replace(/([?&])(?:access[_-]?token|token|api[_-]?key|secret|authorization|auth|signature)(?:=|%3D)[^&#\s]*/gi, '');
+    const singleLine = String(value ?? '')
+      .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    // Labels can contain URLs; dropping the whole query avoids encoded or newly named secrets.
+    const safeText = singleLine
+      .replace(/<[^>]*(?:>|$)/g, ' ')
+      .replace(/\?(?=[^#\s]*=)[^#\s]*/g, '');
     return this.line(safeText, PublishApprovalLabels.ITEM_NAME_MAX);
   }
 

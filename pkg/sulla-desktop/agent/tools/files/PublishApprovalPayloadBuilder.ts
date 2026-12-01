@@ -42,7 +42,7 @@ export class PublishApprovalPayloadBuilder {
   async build(input: PublishApprovalPayloadInput): Promise<PublishApprovalPayload> {
     const useCase = /^(?:Sulla\/)?Use Cases\/(agents|skills|workflows|functions|recipes)\/([^/]+)/.exec(input.path);
     const filename = input.path.split('/').filter(Boolean).at(-1) ?? input.path;
-    const rawItemName = useCase?.[2] ?? (filename.replace(/\.[^.]+$/, '') || `file ${ input.fileId }`);
+    const rawItemName = useCase?.[2] ?? filename.replace(/\.[^.]+$/, '');
     const itemName = this.labels.itemName(rawItemName) || PublishApprovalPayloadBuilder.UNTITLED_FILE;
     // Manifest versions are agent-written: only a plain version token reaches the title.
     const draftVersionLabel = this.labels.draftVersion(await this.versionLabel(input.path, input.draftContentBase64));
