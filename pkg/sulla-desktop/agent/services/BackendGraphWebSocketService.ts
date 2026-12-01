@@ -16,6 +16,8 @@ import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionH
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
+import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder } from './A2aVisibleDmThread';
+import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
@@ -144,6 +146,8 @@ export function drainAgentExecution(): Promise<void> {
 export class BackendGraphWebSocketService {
   private readonly orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
   private readonly runLocationResolver = new AgentRunLocationResolver();
+  /** Remembers the default Sulla chat so inbound Agent DMs to Sulla land in a tab the human has open. */
+  private readonly defaultSullaChatRecorder = new DefaultSullaChatThreadRecorder(new A2aVisibleThreadRepository(SullaSettingsModel));
   private readonly wsService = getWebSocketClientService();
   private readonly schedulerService = getSchedulerService();
   private unsubscribes: (() => void)[] = [];
@@ -2165,6 +2169,9 @@ export class BackendGraphWebSocketService {
       }
 
       if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
+      this.defaultSullaChatRecorder?.observe({
+        channelId, threadId, agentId: parkedIdentity?.agentId ?? agentId, humanSend: !!metadata?.humanSend || metadata?.workerMappingNewHumanTurn === true,
+      }).catch(error => console.warn('[BackendGraphWS] Could not remember the default Sulla chat:', error?.message ?? error));
 
       if (newRoute) {
         applyThreadAgentRoute(state, newRoute);

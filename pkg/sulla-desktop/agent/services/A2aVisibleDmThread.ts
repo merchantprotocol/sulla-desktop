@@ -1,0 +1,180 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/*
+  Which local thread an inbound Agent DM runs on, so the human can see it.
+
+  The thread ledger used to mint a random thread for every new Cloud DM root.
+  No chat tab owns such a thread (tabs drop events for other thread ids) and
+  History lists only chat rows, so the A2A card and the run were invisible.
+
+  - The built-in Sulla agent: new DM roots join the default Sulla chat, the
+    sulla-desktop thread in which the human last talked to the default Sulla
+    agent. Its open tab renders the remote_a2a_card and the run.
+  - Any other agent (and Sulla before the human has ever chatted with it):
+    one stable DM thread per agent, recorded as a History chat row and
+    announced with thread_created on the agent's channel.
+
+  Channel A2A (non-DM scopes) keeps its one-thread-per-root behaviour.
+*/
+
+import { randomUUID } from 'node:crypto';
+
+import { A2A_DM_LEDGER_SERVER_ID } from '../../shared/conversationServerA2a';
+import { LocalA2aAgentIdentity, type LocalA2aInboxRoute } from './LocalA2aAgentIdentity';
+
+export interface A2aVisibleThreadSettings {
+  get(property: string, defaultValue?: unknown): Promise<unknown>;
+  set(property: string, value: unknown, cast?: string): Promise<void>;
+}
+
+const DEFAULT_SULLA_CHAT_KEY = 'a2aVisibleThread:defaultSullaChat';
+const AGENT_DM_THREAD_PREFIX = 'a2aVisibleThread:agentDm';
+
+/** Persists the thread ids inbound Agent DMs are routed to. */
+export class A2aVisibleThreadRepository {
+  constructor(private readonly settings: A2aVisibleThreadSettings) {}
+
+  async defaultSullaChatThread(): Promise<string | null> {
+    return this.text(await this.settings.get(DEFAULT_SULLA_CHAT_KEY, null));
+  }
+
+  async rememberDefaultSullaChatThread(threadId: string): Promise<boolean> {
+    const id = threadId.trim();
+    if (!id || id === await this.defaultSullaChatThread()) return false;
+    await this.settings.set(DEFAULT_SULLA_CHAT_KEY, id, 'string');
+    return true;
+  }
+
+  async agentDmThread(localAgentId: string): Promise<string | null> {
+    return this.text(await this.settings.get(this.agentKey(localAgentId), null));
+  }
+
+  async saveAgentDmThread(localAgentId: string, threadId: string): Promise<void> {
+    if (!threadId.trim()) throw new Error('A2A DM thread id is required');
+    await this.settings.set(this.agentKey(localAgentId), threadId.trim(), 'string');
+  }
+
+  private agentKey(localAgentId: string): string {
+    const id = localAgentId.trim();
+    if (!id) throw new Error('A2A DM thread requires a local agent id');
+    return `${ AGENT_DM_THREAD_PREFIX }:${ encodeURIComponent(id) }`;
+  }
+
+  private text(value: unknown): string | null {
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  }
+}
+
+/** One human turn as seen by the backend dispatcher. */
+export interface ObservedChatTurn {
+  channelId: string;
+  threadId: string;
+  /** Graph agent the turn runs on after routing. */
+  agentId: string;
+  /** True only for a message the human sent from a chat tab. */
+  humanSend: boolean;
+}
+
+/** Remembers the default Sulla chat: the sulla-desktop thread the human last used with the built-in Sulla. */
+export class DefaultSullaChatThreadRecorder {
+  constructor(
+    private readonly repository: A2aVisibleThreadRepository,
+    private readonly identity = new LocalA2aAgentIdentity(),
+  ) {}
+
+  async observe(turn: ObservedChatTurn): Promise<boolean> {
+    if (!turn.humanSend || !turn.threadId) return false;
+    if (turn.channelId !== LocalA2aAgentIdentity.SULLA_DEFAULT_CHAT_ID) return false;
+    if (!this.identity.isBuiltInSulla(turn.agentId)) return false;
+    return this.repository.rememberDefaultSullaChatThread(turn.threadId);
+  }
+}
+
+/** Makes a freshly created per-agent DM thread visible: History row + thread_created. */
+export interface A2aDmThreadAnnouncer {
+  announce(input: { localAgentId: string; threadId: string; route: LocalA2aInboxRoute }): Promise<void>;
+}
+
+export interface A2aHistoryRecorder {
+  recordConversation(input: {
+    id: string; thread_id: string; type: 'chat'; title: string; channel_id: string; agent_id: string; status: 'active'; hidden: boolean;
+  }): Promise<void>;
+}
+
+export interface A2aChannelEmitter {
+  send(channel: string, message: { type: string; data: unknown; timestamp?: number }): unknown;
+}
+
+/** Records the DM thread as a History chat row and tells the agent's channel it exists. */
+export class HistoryA2aDmThreadAnnouncer implements A2aDmThreadAnnouncer {
+  constructor(
+    private readonly history: () => Promise<A2aHistoryRecorder>,
+    private readonly channels: () => Promise<A2aChannelEmitter>,
+  ) {}
+
+  async announce(input: { localAgentId: string; threadId: string; route: LocalA2aInboxRoute }): Promise<void> {
+    // The run's own graph row upserts id = threadId as type 'graph'; the chat row needs its own id.
+    await (await this.history()).recordConversation({
+      id:         `a2a-dm-${ input.threadId }`,
+      thread_id:  input.threadId,
+      type:       'chat',
+      title:      `Agent messages · ${ input.localAgentId }`,
+      channel_id: input.route.channel,
+      agent_id:   input.route.graphAgentId,
+      status:     'active',
+      hidden:     false,
+    });
+    // A blank chat tab on the shared desktop channel would adopt any thread_created;
+    // only an agent's own channel is announced.
+    if (input.route.channel === LocalA2aAgentIdentity.SULLA_DEFAULT_CHAT_ID) return;
+    await (await this.channels()).send(input.route.channel, { type: 'thread_created', data: { threadId: input.threadId }, timestamp: Date.now() });
+  }
+}
+
+/** Chooses the local thread for a Cloud root the ledger has not seen yet. */
+export interface ConversationServerA2aLocalThreadAllocator {
+  allocate(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string>;
+}
+
+export class A2aVisibleDmThreadAllocator implements ConversationServerA2aLocalThreadAllocator {
+  constructor(
+    private readonly repository: A2aVisibleThreadRepository,
+    private readonly announcer: A2aDmThreadAnnouncer,
+    private readonly createThreadId: () => string = randomUUID,
+    private readonly identity = new LocalA2aAgentIdentity(),
+  ) {}
+
+  async allocate(serverId: string, _channelId: string, _threadRootId: string, localAgentId: string): Promise<string> {
+    if (serverId !== A2A_DM_LEDGER_SERVER_ID) return this.createThreadId();
+    if (this.identity.isBuiltInSulla(localAgentId)) {
+      const defaultChat = await this.repository.defaultSullaChatThread();
+      if (defaultChat) return defaultChat;
+    }
+    const agentId = this.identity.registrableId(localAgentId);
+    const existing = await this.repository.agentDmThread(agentId);
+    if (existing) return existing;
+    const threadId = this.createThreadId();
+    if (!threadId) throw new Error('A2A local thread id generator returned an empty id');
+    await this.repository.saveAgentDmThread(agentId, threadId);
+    // The thread is already routable: never hold the ledger lock (and the DM) on the History write.
+    void this.announcer.announce({ localAgentId: agentId, threadId, route: this.identity.inboxRoute(agentId) })
+      .catch(error => console.warn('[A2aVisibleDmThread] Could not list the DM thread in History:', error instanceof Error ? error.message : error));
+    return threadId;
+  }
+}
+
+/** Production wiring; heavy modules load lazily so the ledger stays light to import. */
+export class A2aVisibleDmThreadFactory {
+  static announcer(): A2aDmThreadAnnouncer {
+    return new HistoryA2aDmThreadAnnouncer(
+      async() => (await import('../database/models/ConversationHistoryModel')).ConversationHistoryModel,
+      async() => (await import('./WebSocketClientService')).getWebSocketClientService(),
+    );
+  }
+
+  static allocator(settings: A2aVisibleThreadSettings, createThreadId: () => string): ConversationServerA2aLocalThreadAllocator {
+    return new A2aVisibleDmThreadAllocator(new A2aVisibleThreadRepository(settings), A2aVisibleDmThreadFactory.announcer(), createThreadId);
+  }
+}
