@@ -51,19 +51,24 @@ function formatTabLine(t: TabRecord): string {
 }
 
 export async function resolveBridge(assetId: string | undefined, caller: TabCaller): Promise<BridgeResolution | ToolResponse> {
-  const all = tabRegistry.list();
+  const all = tabRegistry.list(caller);
 
   if (all.length === 0) {
     return {
       successBoolean: false,
-      responseString: 'No browser tabs open. Open one first with browser_tab(action: "upsert", assetType: "browser", url: "...").',
+      responseString: 'No browser tabs are available to this caller. Open one with browser_tab(action: "upsert", assetType: "browser", url: "...").',
     };
   }
 
   const requireBridge = (assetId: string): BridgeResolution | ToolResponse => {
-    const bridge = tabRegistry.bridge(assetId);
+    let bridge: GuestBridge | null;
+    try {
+      bridge = tabRegistry.bridge(assetId, caller);
+    } catch {
+      return { successBoolean: false, responseString: 'Browser tab is not available to this caller.' };
+    }
     if (!bridge) {
-      return { successBoolean: false, responseString: `Tab "${ assetId }" exists in registry but its web view is gone. Reopen the tab.` };
+      return { successBoolean: false, responseString: 'Browser tab is unavailable. Reopen it if needed.' };
     }
     return { bridge, assetId };
   };

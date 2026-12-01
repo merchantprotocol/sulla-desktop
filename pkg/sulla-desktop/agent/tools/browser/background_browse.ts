@@ -8,6 +8,8 @@ import { ChatToolReporting } from '../ChatToolReporting';
 import { saveScreenshot } from './screenshot_store';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
+import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 /**
  * Background Browse Tool — open a hidden tab, navigate, read or capture content, close.
@@ -32,6 +34,14 @@ export class BackgroundBrowseWorker extends BaseTool {
 
   private async browse(action: string, input: any): Promise<ToolResponse> {
     try {
+      const caller = TabCaller.fromToolState(this.state);
+      if (input.tabId && ['read', 'navigate', 'screenshot', 'close'].includes(action) && tabRegistry.get(input.tabId)) {
+        // background_browse is intended for hidden service tabs, but ChromeApi
+        // can also resolve a visible TabRegistry id. Apply the same boundary
+        // check before that API gets a chance to read, navigate, activate or close it.
+        tabRegistry.assertCanAccess(input.tabId, caller);
+      }
+
       const chrome = getChromeApi();
       switch (action) {
       case 'open': {
@@ -39,7 +49,7 @@ export class BackgroundBrowseWorker extends BaseTool {
           return { successBoolean: false, responseString: '"url" is required for open action.' };
         }
 
-        const tab = await chrome.tabs.create({ url: input.url, hidden: true, viewport: input.viewport });
+        const tab = await chrome.tabs.create({ url: input.url, hidden: true, viewport: input.viewport }, caller);
 
         // Wait for page to load
         const waitMs = input.waitMs || 3000;
@@ -50,7 +60,7 @@ export class BackgroundBrowseWorker extends BaseTool {
         const results = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           code:   'document.title + "\\n\\n" + document.body.innerText.substring(0, 8000)',
-        });
+        }, caller);
 
         const content = results[0]?.result as string || '';
 
@@ -65,7 +75,7 @@ export class BackgroundBrowseWorker extends BaseTool {
           return { successBoolean: false, responseString: '"tabId" is required for read action.' };
         }
 
-        const tab = await chrome.tabs.get(input.tabId);
+        const tab = await chrome.tabs.get(input.tabId, caller);
 
         if (!tab) {
           return { successBoolean: false, responseString: `Tab ${ input.tabId } not found.` };
@@ -74,7 +84,7 @@ export class BackgroundBrowseWorker extends BaseTool {
         const results = await chrome.scripting.executeScript({
           target: { tabId: input.tabId },
           code:   input.code || 'document.title + "\\n\\n" + document.body.innerText.substring(0, 8000)',
-        });
+        }, caller);
 
         const content = results[0]?.result as string || '';
 
@@ -89,7 +99,7 @@ export class BackgroundBrowseWorker extends BaseTool {
           return { successBoolean: false, responseString: '"tabId" and "url" are required for navigate action.' };
         }
 
-        await chrome.tabs.update(input.tabId, { url: input.url });
+        await chrome.tabs.update(input.tabId, { url: input.url }, caller);
 
         const waitMs = input.waitMs || 3000;
 
@@ -98,7 +108,7 @@ export class BackgroundBrowseWorker extends BaseTool {
         const results = await chrome.scripting.executeScript({
           target: { tabId: input.tabId },
           code:   'document.title + "\\n\\n" + document.body.innerText.substring(0, 8000)',
-        });
+        }, caller);
 
         const content = results[0]?.result as string || '';
 
@@ -115,7 +125,7 @@ export class BackgroundBrowseWorker extends BaseTool {
 
         const screenshot = await chrome.captureHiddenTabScreenshot(input.tabId, {
           viewport: input.viewport, fullPage: input.fullPage, scale: input.scale,
-        });
+        }, caller);
 
         if (!screenshot) {
           return {
@@ -124,7 +134,7 @@ export class BackgroundBrowseWorker extends BaseTool {
           };
         }
 
-        const tab = await chrome.tabs.get(input.tabId);
+        const tab = await chrome.tabs.get(input.tabId, caller);
         const ref = await saveScreenshot(screenshot);
 
         return {
@@ -139,13 +149,13 @@ export class BackgroundBrowseWorker extends BaseTool {
           return { successBoolean: false, responseString: '"tabId" is required for close action.' };
         }
 
-        await chrome.tabs.remove(input.tabId);
+        await chrome.tabs.remove(input.tabId, caller);
 
         return { successBoolean: true, responseString: `Hidden tab ${ input.tabId } closed.` };
       }
 
       case 'list': {
-        const tabs = await chrome.tabs.query({ hidden: true });
+        const tabs = await chrome.tabs.query({ hidden: true }, caller);
 
         if (tabs.length === 0) {
           return { successBoolean: true, responseString: 'No hidden tabs open.' };

@@ -10,6 +10,7 @@ vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { g
 }) } }));
 vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
 import { tabRegistry } from './TabRegistry';
+import { TabCaller } from './TabCaller';
 
 describe('owner-scoped explicit activation', () => {
   beforeEach(() => {
@@ -21,14 +22,14 @@ describe('owner-scoped explicit activation', () => {
     const owner = { kind: 'graph' as const, sessionId: 'one' };
     const record = tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner });
     expect(ports.send).not.toHaveBeenCalled();
-    tabRegistry.requestActivation('owned', owner);
+    tabRegistry.requestActivation('owned', new TabCaller('thread-one', owner));
     expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', record);
   });
   it('refuses another session and an unbound caller', () => {
     // risk: another graph hijacking an owned tab
     tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner: { kind: 'graph', sessionId: 'one' } });
-    expect(() => tabRegistry.requestActivation('owned', { kind: 'graph', sessionId: 'two' })).toThrow('different browser session');
-    expect(() => tabRegistry.requestActivation('owned')).toThrow('different browser session');
+    expect(() => tabRegistry.requestActivation('owned', new TabCaller('thread-two', { kind: 'graph', sessionId: 'two' }))).toThrow('Browser tab is not available to this caller.');
+    expect(() => tabRegistry.requestActivation('owned', TabCaller.fromToolState(undefined))).toThrow('Browser tab is not available to this caller.');
     expect(ports.send).not.toHaveBeenCalled();
   });
 });
