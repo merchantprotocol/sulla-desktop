@@ -18,7 +18,7 @@ export class BrokerItemRoutes {
 
   register(app: express.Express): void {
     const { localAuthority } = this;
-    const { requiredObject, requiredString, serviceIdentity } = this.input;
+    const { requiredString, requiredObject, serviceIdentity } = this.input;
 
     app.post('/v1/broker/approve', (request, response) => {
       const identity = serviceIdentity(request);

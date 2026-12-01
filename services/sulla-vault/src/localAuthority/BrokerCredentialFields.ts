@@ -57,7 +57,7 @@ export class BrokerCredentialFields {
           ((name === 'website_url' || name === 'agents') && integrationId !== 'website')) continue;
       if (name === 'agents') {
         if (typeof value !== 'string') {
-          // Preserve malformed-present so the Desktop policy parser rejects it rather than treating it as absent.
+          // Preserve malformed-present as a value the Desktop policy parser rejects.
           output[name] = 'null';
           continue;
         }

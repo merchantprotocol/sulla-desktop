@@ -119,7 +119,11 @@ export interface BrokerAgentIntegrationMetadataRequest {
   accountId: string;
 }
 
-/** A one-use payload encrypted for the renderer; the broker never returns login plaintext. */
+/**
+ * A one-use payload encrypted for a browser renderer. The raw website login is
+ * never part of the broker response; only the page holding the private key can
+ * open the AES-GCM ciphertext.
+ */
 export interface BrokerWebsiteLoginFillAction {
   version: 1;
   encryptedKey: string;

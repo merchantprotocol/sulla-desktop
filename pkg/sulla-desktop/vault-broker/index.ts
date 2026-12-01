@@ -6,13 +6,13 @@
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import { ProviderCallCorrelation } from './ProviderCallCorrelation';
 import { BrokerStreamResponseHandler } from './BrokerStreamResponseHandler';
+import { LocalVaultBrokerClientSupport } from './LocalVaultBrokerClientSupport';
 import { VaultBrokerError } from './VaultBrokerError';
 export { VaultBrokerError } from './VaultBrokerError';
 
 import type {
   BrokerApprovalResponse,
   BrokerAgentIntegrationMetadataRequest,
-  BrokerClaims,
   BrokerExecuteRequest,
   BrokerExecuteResponse,
   BrokerItemListResponse,
@@ -26,7 +26,6 @@ import type {
   BrokerRelayCreateRequest,
   BrokerRelayCreateResponse,
   BrokerRelaySendRequest,
-  LocalVaultErrorResponse,
   SullaCloudSessionAdoptRequest,
   SullaCloudSessionResponse,
   SullaCloudDesktopRequest,
@@ -92,21 +91,6 @@ export type VaultBrokerFetch = (input: string, init?: RequestInit) => Promise<Re
 export function usesContainerVaultAuthority(): boolean {
   return true;
 }
-/** Accept only short token-like reason codes from the vault; never echo arbitrary text. */
-function safeReason(value: unknown): string | undefined {
-  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(value) ? value : undefined;
-}
-
-function safeRetryAfter(value: string | null): string | undefined {
-  if (!value || !/^\d{1,15}$/.test(value)) return undefined;
-  const seconds = Number(value);
-  return Number.isSafeInteger(seconds) && seconds > 0 ? String(seconds) : undefined;
-}
-
-function brokerError(body: LocalVaultErrorResponse, status: number, retryAfter: string | null = null): VaultBrokerError {
-  return new VaultBrokerError(body.error, body.message, status, safeReason(body.reason), body.retryable === true, safeRetryAfter(retryAfter));
-}
-
 export class VaultApprovalRequiredError extends VaultBrokerError {
   constructor(
     public readonly operationId: string,
@@ -119,38 +103,8 @@ export class VaultApprovalRequiredError extends VaultBrokerError {
   }
 }
 
-function claimsFromContext(ctx: ToolExecutionContext): BrokerClaims {
-  if (!ctx?.sub || !ctx.agent_id || !ctx.pod_id) {
-    throw new VaultBrokerError('invalid_caller_identity', 'Vault broker calls require verified subject, agent_id, and pod_id claims', 401);
-  }
-  return {
-    sub:                    ctx.sub,
-    agent_id:               ctx.agent_id,
-    pod_id:                 ctx.pod_id,
-    org_id:                 ctx.org_id,
-    thread_id:              ctx.thread_id,
-    job_id:                 ctx.job_id,
-    workflow_execution_id: ctx.workflow_execution_id,
-    credential_scope:       ctx.credential_scope,
-  };
-}
-
-function assertEndpoint(endpoint: string): string {
-  const url = new URL(endpoint);
-  if (url.protocol !== 'https:' || !['127.0.0.1', 'sulla_vault'].includes(url.hostname)) {
-    throw new Error('Vault broker endpoint must use HTTPS at the configured Desktop or tools service address');
-  }
-  return url.toString().replace(/\/$/, '');
-}
-
 export { configuredVaultBrokerProvider, VaultBrokerServiceProvider } from './VaultBrokerServiceProvider';
 export type { VaultBrokerIdentityContextInput } from './VaultBrokerServiceProvider';
-
-async function errorBody(response: Response): Promise<LocalVaultErrorResponse> {
-  return response.json().catch(() => ({
-    error: 'vault_unavailable', message: `Vault broker request failed (${ response.status })`,
-  })) as Promise<LocalVaultErrorResponse>;
-}
 
 export class LocalVaultBrokerClient {
   private readonly endpoint: string;
@@ -164,7 +118,7 @@ export class LocalVaultBrokerClient {
     private readonly invalidatePrincipal: () => void = () => {},
     private readonly desktopApprovalIdentity?: VaultBrokerIdentityProvider,
   ) {
-    this.endpoint = assertEndpoint(endpoint);
+    this.endpoint = LocalVaultBrokerClientSupport.assertEndpoint(endpoint);
     if (typeof identity !== 'function' && (!identity.serviceId || !identity.serviceToken)) {
       throw new Error('Vault broker service identity is not configured');
     }
@@ -175,10 +129,7 @@ export class LocalVaultBrokerClient {
   }
 
   requestFor(ctx: ToolExecutionContext, request: Omit<BrokerExecuteRequest, 'claims'>): BrokerExecuteRequest {
-    try {
-      const claims = claimsFromContext(ctx);
-      return { ...request, claims };
-    }
+    try { return { ...request, claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx) }; }
     catch (error) { this.observeError(error); throw error; }
   }
 
@@ -194,26 +145,26 @@ export class LocalVaultBrokerClient {
   }
 
   async listItems(ctx: ToolExecutionContext, signal?: AbortSignal): Promise<BrokerItemListResponse> {
-    const response = await this.request('/v1/broker/items', 'POST', { claims: claimsFromContext(ctx) }, signal);
+    const response = await this.request('/v1/broker/items', 'POST', { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx) }, signal);
     return response.json() as Promise<BrokerItemListResponse>;
   }
 
   async createItem(ctx: ToolExecutionContext, input: Omit<BrokerVaultItemWriteRequest, 'claims'>, signal?: AbortSignal): Promise<BrokerVaultItemWriteResponse> {
-    const response = await this.request('/v1/broker/items/create', 'POST', { ...input, claims: claimsFromContext(ctx) }, signal);
+    const response = await this.request('/v1/broker/items/create', 'POST', { ...input, claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx) }, signal);
     return response.json() as Promise<BrokerVaultItemWriteResponse>;
   }
 
   async updateItem(ctx: ToolExecutionContext, input: Omit<BrokerVaultItemUpdateRequest, 'claims'>, signal?: AbortSignal): Promise<BrokerVaultItemWriteResponse> {
-    const response = await this.request(`/v1/broker/items/${ encodeURIComponent(input.itemId) }`, 'PATCH', { ...input, claims: claimsFromContext(ctx) }, signal);
+    const response = await this.request(`/v1/broker/items/${ encodeURIComponent(input.itemId) }`, 'PATCH', { ...input, claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx) }, signal);
     return response.json() as Promise<BrokerVaultItemWriteResponse>;
   }
 
   async setIntegrationCredential(ctx: ToolExecutionContext, input: Omit<BrokerIntegrationCredentialWriteRequest, 'claims' | 'integrationId'> & { integrationId: string }, signal?: AbortSignal): Promise<BrokerVaultItemWriteResponse> {
-    const response = await this.request(`/v1/broker/integrations/${ encodeURIComponent(input.integrationId) }/credential`, 'PUT', { ...input, claims: claimsFromContext(ctx) }, signal);
+    const response = await this.request(`/v1/broker/integrations/${ encodeURIComponent(input.integrationId) }/credential`, 'PUT', { ...input, claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx) }, signal);
     return response.json() as Promise<BrokerVaultItemWriteResponse>;
   }
 
-  /** Fetch only the renderer-encrypted website-login payload using Desktop's separate approval identity. */
+  /** Fetches a renderer-encrypted website login action; credential plaintext never enters this client. */
   async prepareWebsiteLoginFill(
     accountId: string,
     publicKey: unknown,
@@ -231,7 +182,10 @@ export class LocalVaultBrokerClient {
       throw new VaultBrokerError('invalid_operation', 'Website login fill request is invalid', 400);
     }
     const response = await this.request('/v1/broker/website-login/fill-action', 'POST', {
-      accountId, publicKey, tabOrigin, displayNameCandidate,
+      accountId,
+      publicKey,
+      tabOrigin,
+      displayNameCandidate,
     }, signal, this.transport, this.desktopApprovalIdentity);
     return response.json() as Promise<BrokerWebsiteLoginFillAction>;
   }
@@ -260,7 +214,7 @@ export class LocalVaultBrokerClient {
     if (integrationId !== 'clerk' || accountId !== 'default') {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
     }
-    const input: BrokerAgentIntegrationMetadataRequest = { claims: claimsFromContext(ctx), accountId };
+    const input: BrokerAgentIntegrationMetadataRequest = { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), accountId };
     const response = await this.request(
       `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
       'POST', input, signal,
@@ -301,7 +255,7 @@ export class LocalVaultBrokerClient {
     approvalId?: string,
     params?: BrokerRelayCreateRequest['params'],
   ): Promise<BrokerRelayCreateResponse> {
-    const request: BrokerRelayCreateRequest = { claims: claimsFromContext(ctx), operation, ref };
+    const request: BrokerRelayCreateRequest = { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), operation, ref };
     if (approvalId) (request as BrokerRelayCreateRequest & { approvalId?: string }).approvalId = approvalId;
     if (params) request.params = params;
     const response = await this.request('/v1/broker/relay/session', 'POST', request, signal);
@@ -436,17 +390,17 @@ export class LocalVaultBrokerClient {
   }
 
   private async throwRelayResponse(response: Response): Promise<never> {
-    const error = brokerError(await errorBody(response), response.status);
+    const error = LocalVaultBrokerClientSupport.brokerError(await LocalVaultBrokerClientSupport.errorBody(response), response.status);
     this.observeError(error);
     throw error;
   }
 
   private async throwResponse(response: Response, request: BrokerExecuteRequest): Promise<never> {
-    const body = await errorBody(response);
+    const body = await LocalVaultBrokerClientSupport.errorBody(response);
     if (response.status === 428 && body.error === 'approval_required' && body.operationId) {
       throw new VaultApprovalRequiredError(body.operationId, Object.freeze(structuredClone(request)), body.message, body.approvalContext);
     }
-    const error = brokerError(body, response.status, response.headers.get('retry-after'));
+    const error = LocalVaultBrokerClientSupport.brokerError(body, response.status, response.headers.get('retry-after'));
     this.observeError(error);
     throw error;
   }
@@ -454,4 +408,3 @@ export class LocalVaultBrokerClient {
 
 export { LocalVaultApprovalClient } from './LocalVaultApprovalClient';
 import { LocalVaultApprovalClient } from './LocalVaultApprovalClient';
-

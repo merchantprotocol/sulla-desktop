@@ -12,6 +12,7 @@ import { HumanRecoveryService } from './HumanRecoveryService.js';
 import { VaultEnrollmentService } from './VaultEnrollmentService.js';
 import { AgentItemWriter } from './AgentItemWriter.js';
 import { IntegrationAccountService } from './IntegrationAccountService.js';
+import { WebsiteLoginFillService } from './WebsiteLoginFillService.js';
 import { LegacyMigrationService } from './LegacyMigrationService.js';
 import { SullaCloudService } from './SullaCloudService.js';
 import { BrokerRelayService } from './BrokerRelayService.js';
@@ -45,6 +46,7 @@ export class LocalAuthorityCollaborators {
   readonly enrollment: VaultEnrollmentService;
   readonly agentItems: AgentItemWriter;
   readonly integrations: IntegrationAccountService;
+  readonly websiteLoginFill: WebsiteLoginFillService;
   readonly legacyMigration: LegacyMigrationService;
   readonly sullaCloud: SullaCloudService;
   readonly relays: BrokerRelayService;
@@ -73,6 +75,7 @@ export class LocalAuthorityCollaborators {
     this.enrollment = new VaultEnrollmentService(host);
     this.agentItems = new AgentItemWriter(host);
     this.integrations = new IntegrationAccountService(host);
+    this.websiteLoginFill = new WebsiteLoginFillService(host);
     this.legacyMigration = new LegacyMigrationService(host);
     this.sullaCloud = new SullaCloudService(host);
     this.relays = new BrokerRelayService(host);
