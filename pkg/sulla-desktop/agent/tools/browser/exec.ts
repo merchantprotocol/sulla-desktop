@@ -7,6 +7,8 @@ import { BaseTool, ToolResponse } from '../base';
 import { LIVE_VIEW_NOTE, saveScreenshot } from './screenshot_store';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+
 /**
  * Exec In Page Tool - Execute arbitrary JavaScript in the page context.
  *
@@ -167,7 +169,7 @@ export class ExecInPageWorker extends BaseTool {
       return { successBoolean: false, responseString: 'code parameter is required.' };
     }
 
-    const result = await resolveBridge(input.assetId);
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
 
     // Pre-validate syntax in the main process. A compile error in the page
