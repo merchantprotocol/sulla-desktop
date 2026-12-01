@@ -55,7 +55,13 @@ export interface ChatHeartbeatJobSnapshot extends ChatHeartbeatJobTarget {
 }
 export type ChatHeartbeatDeliveryResult = boolean | { delivered: boolean; terminal?: boolean; skipped?: boolean; queued?: boolean };
 /** `final` marks the auto-off beat, which must be queued rather than dropped when its job task is busy. */
-export interface ChatHeartbeatDeliveryOptions { final?: boolean; }
+export interface ChatHeartbeatDeliveryOptions {
+  final?: boolean;
+  canDispatch?: () => boolean;
+  readinessSignal?: AbortSignal;
+  actor?: ChatHeartbeatStatus['actor'];
+  changedAt?: number;
+}
 export type ChatHeartbeatDeliver = (channel: string, threadId: string, message: string, intervalMinutes: number,
   target?: ChatHeartbeatJobTarget, options?: ChatHeartbeatDeliveryOptions) => Promise<ChatHeartbeatDeliveryResult>;
 

@@ -36,6 +36,7 @@ import { up as up_0172, down as down_0172 } from './0172_agent_awareness_setting
 import { up as up_0173, down as down_0173 } from './0173_agent_job_message_kinds';
 import { up as up_0174, down as down_0174 } from './0174_builtin_agent_identities';
 import { up as up_0175, down as down_0175 } from './0175_decision_chat_card_outbox';
+import { up as up_0177, down as down_0177 } from './0177_chat_heartbeats';
 import { up as up_0176, down as down_0176 } from './0176_subject_memory_item_retire';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
@@ -328,4 +329,5 @@ export const migrationsRegistry = [
   { name: '0174_builtin_agent_identities', up: up_0174, down: down_0174 },
   { name: '0175_decision_chat_card_outbox', up: up_0175, down: down_0175 },
   { name: '0176_subject_memory_item_retire', up: up_0176, down: down_0176 },
+  { name: '0177_chat_heartbeats', up: up_0177, down: down_0177 },
 ] as const;

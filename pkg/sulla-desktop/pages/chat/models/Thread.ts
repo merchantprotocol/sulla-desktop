@@ -115,6 +115,7 @@ export interface ThreadState {
   sidebar:          SidebarState;
   connection:       ConnectionState;
   model:            ModelDescriptor;
+  /** Legacy browser input only; never used as scheduling authority. */
   heartbeat?:       ChatHeartbeatConfig;
   /**
    * Write provenance only: this snapshot came from a tail-only browser-cache view, so it does

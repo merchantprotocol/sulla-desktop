@@ -48,7 +48,7 @@ import type {
   VoiceState,
 } from '../models';
 
-import { defaultChatHeartbeatConfig, normalizeChatHeartbeatConfig, type ChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import { type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 import { newHumanSendId, type HumanSendPath, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
 
 // ─── Defaults ─────────────────────────────────────────────────────
@@ -152,7 +152,7 @@ export class ChatController {
   readonly connection: Ref<ConnectionState>;
   readonly model:      Ref<ModelDescriptor>;
   readonly usage:      Ref<TokenUsage>;
-  readonly heartbeat:  Ref<ChatHeartbeatConfig>;
+  readonly heartbeat:  Ref<ChatHeartbeatStatus | null>;
 
   // Derived views — read-only computed helpers components can consume.
   readonly messages:       ComputedRef<Message[]>;
@@ -211,7 +211,7 @@ export class ChatController {
     this.model = ref(initial.model);
     this.partialHistory = initial.partialHistory === true;
     this.usage = ref(emptyTokenUsage());
-    this.heartbeat = ref(normalizeChatHeartbeatConfig(initial.heartbeat ?? defaultChatHeartbeatConfig()));
+    this.heartbeat = ref(null);
 
     this.messages = computed(() => this.thread.value.messages);
     this.isRunning = computed(() => isRunning(this.runState.value));
@@ -244,7 +244,7 @@ export class ChatController {
     this.artifacts.value = { list: [], activeId: null };
     this.popover.value = blank.popover;
     this.modals.value = blank.modals;
-    this.heartbeat.value = blank.heartbeat ?? defaultChatHeartbeatConfig();
+    this.heartbeat.value = null;
     this.bus.emit({ kind: 'threadHydrated', threadId: this.thread.value.id });
   }
 
@@ -624,21 +624,12 @@ export class ChatController {
     this.persist();
   }
 
-  setHeartbeat(config: ChatHeartbeatConfig): void {
-    this.heartbeat.value = normalizeChatHeartbeatConfig(config);
-    this.persist();
-  }
-
-  /**
-   * Saves a heartbeat exactly as the backend scheduler confirmed it, including the real start
-   * and six-hour deadline. Tab state must never hold an enabled heartbeat without its deadline:
-   * re-registering one after a crash would open a fresh six-hour window.
-   */
-  confirmHeartbeat(status: ChatHeartbeatConfig): void {
-    this.setHeartbeat({
-      intervalMinutes: status.intervalMinutes, message: status.message,
-      startedAt: status.startedAt ?? null, expiresAt: status.expiresAt ?? null, setBy: status.setBy,
-    });
+  confirmHeartbeat(status: ChatHeartbeatStatus): boolean {
+    if (status.threadId !== this.thread.value.backendThreadId) return false;
+    const current = this.heartbeat.value;
+    if (current?.threadId === status.threadId && (current.revision ?? 0) > (status.revision ?? 0)) return false;
+    this.heartbeat.value = status;
+    return true;
   }
 
   setBackendThreadId(threadId: string): void {
@@ -766,7 +757,6 @@ export class ChatController {
       activeArtifactId:  null,
       popover:           popoverClosed(),
       modals:            { which: null },
-      heartbeat:         defaultChatHeartbeatConfig(),
     };
   }
 
@@ -1091,7 +1081,6 @@ export class ChatController {
       sidebar:          this.sidebar.value,
       connection:       this.connection.value,
       model:            this.model.value,
-      heartbeat:        this.heartbeat.value,
       ...(this.partialHistory ? { partialHistory: true } : {}),
     };
     this.bus.emit({ kind: 'threadSerialized', threadId: this.thread.value.id });
@@ -1184,7 +1173,7 @@ export class ChatController {
     this.connection.value = state.connection;
     this.model.value = state.model;
     this.partialHistory = state.partialHistory === true;
-    this.heartbeat.value = normalizeChatHeartbeatConfig(state.heartbeat ?? defaultChatHeartbeatConfig());
+    if (this.heartbeat.value?.threadId !== state.thread.backendThreadId) this.heartbeat.value = null;
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
   }
 
@@ -1251,7 +1240,6 @@ export class ChatController {
       sidebar:          { historyOpen: false },
       connection:       'online',
       model:            DEFAULT_MODEL,
-      heartbeat:        defaultChatHeartbeatConfig(),
     };
   }
 }
