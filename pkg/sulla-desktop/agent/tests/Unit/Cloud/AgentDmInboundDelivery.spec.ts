@@ -243,3 +243,139 @@ describe('Inbound agent DM listener lifecycle', () => {
     expect(poller.isRunning()).toBe(false);
   });
 });
+
+/** Counts message reads per DM and can fail reads or hide rows, like a flaky or inconsistent Cloud. */
+class FlakyDmCloud extends FakeDmCloud {
+  readonly reads = new Map<string, number>();
+  failingDms = new Set<string>();
+  failList = false;
+  /** Cloud reports a sequence this many rows above the readable rows (a deleted or unreadable tail). */
+  readonly hiddenTail = new Map<string, number>();
+
+  async listDms(): Promise<AgentDmSummary[]> {
+    if (this.failList) { this.listCalls++; throw new Error('Cloud 503') }
+    const dms = await super.listDms();
+    return dms.map(dm => ({ ...dm, latestSeq: dm.latestSeq + (this.hiddenTail.get(dm.dmId) ?? 0) }));
+  }
+
+  async dmMessages(dmId: string, options: { after?: number; limit?: number } = {}): Promise<AgentDmMessagesPage> {
+    this.reads.set(dmId, (this.reads.get(dmId) ?? 0) + 1);
+    if (this.failingDms.has(dmId)) throw new Error('Cloud 500 reading dm');
+    const page = await super.dmMessages(dmId, options);
+    return { ...page, latestSeq: page.latestSeq + (this.hiddenTail.get(dmId) ?? 0) };
+  }
+}
+
+/** Fires poll ticks on a fake clock: each tick advances `now` by the scheduled delay. */
+class ClockedPoll {
+  now = 0;
+  constructor(private readonly scheduler: ManualScheduler) {}
+  async tick(): Promise<void> {
+    const next = this.scheduler.pending().at(-1);
+    if (!next) throw new Error('no scheduled poll');
+    this.now += next.delayMs;
+    await this.scheduler.fireNext();
+  }
+}
+
+function buildClocked(cloud: FlakyDmCloud) {
+  const parts = build(cloud);
+  const clock = new ClockedPoll(parts.scheduler);
+  const poller = new ConversationAgentDmCatchUpPoller({
+    reader: cloud, cursors: new ConversationAgentDmCursorRepository(parts.settings), catchUp: dmId => parts.listener.onChannelChanged(dmId),
+    scheduler: parts.scheduler, liveConnected: () => false, logger: parts.logs, now: () => clock.now,
+  });
+  return { ...parts, poller, clock };
+}
+
+describe('Inbound agent DM catch-up poll under a stuck or flaky Cloud', () => {
+  it('backs off a DM whose reads keep failing: bounded reads and log lines over 60 ticks, then delivers once it recovers', async() => { // risk: Cloud load + log spam; a stuck DM was re-read and logged every 5 s forever
+    const cloud = new FlakyDmCloud();
+    const { listener, poller, inbox, logs, clock } = buildClocked(cloud);
+    await listener.onConnected();
+    cloud.post('dm-stuck', 'stuck-1');
+    cloud.failingDms.add('dm-stuck');
+    poller.start();
+
+    for (let i = 0; i < 60; i++) await clock.tick(); // 5 minutes of 5 s ticks
+
+    // 5,10,20,40,60,60,60 s backoff gives about 8 reads in 300 s, not 60 (the listener retries on its own scheduler, not fired here).
+    expect(cloud.reads.get('dm-stuck')).toBeLessThanOrEqual(10);
+    expect(logs.lines.filter(line => line.startsWith('[AgentDM] Catch-up poll ran:')).length).toBeLessThanOrEqual(2);
+    expect(logs.warnings.filter(line => line.includes('dm=dm-stuck'))).toHaveLength(1);
+    expect(inbox.delivered).toHaveLength(0);
+
+    cloud.failingDms.clear();
+    for (let i = 0; i < 13; i++) await clock.tick(); // past the 60 s cap
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['stuck-1']);
+    poller.stop();
+  });
+
+  it('stop() then start() while a tick is in flight leaves exactly one poll timer chain', async() => { // risk: Cloud load; duplicated chains doubled the poll rate on every restart
+    const cloud = new FlakyDmCloud();
+    const { poller, scheduler } = buildClocked(cloud);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve });
+    const listDms = cloud.listDms.bind(cloud);
+    cloud.listDms = async() => { await gate; return listDms() };
+
+    poller.start();
+    const first = scheduler.pending()[0];
+    first.cancelled = true;
+    first.callback(); // tick is now awaiting the gated listDms
+    poller.stop();
+    poller.start();
+    release();
+    await vi.waitFor(() => expect(cloud.listCalls).toBe(1));
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    expect(scheduler.pending()).toHaveLength(1);
+    poller.stop();
+    expect(scheduler.pending()).toHaveLength(0);
+  });
+
+  it('a failed DM listing is retried next tick and the pending DM is delivered exactly once after recovery', async() => { // risk: lost or duplicate DMs across a Cloud outage
+    const cloud = new FlakyDmCloud();
+    const { listener, poller, inbox, logs, clock } = buildClocked(cloud);
+    await listener.onConnected();
+    poller.start();
+    cloud.post('dm-1', 'during-outage');
+    cloud.failList = true;
+    await clock.tick();
+    await clock.tick();
+    expect(inbox.delivered).toHaveLength(0);
+    expect(logs.warnings.filter(line => line.includes('could not list DMs'))).toHaveLength(1);
+
+    cloud.failList = false;
+    await clock.tick();
+    await clock.tick();
+    await clock.tick();
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['during-outage']);
+    poller.stop();
+  });
+
+  it('skips past a Cloud sequence with no readable row, stops re-reading it, and still delivers the next real row', async() => { // risk: data accuracy; never drop a real row, never spin on a phantom one
+    const cloud = new FlakyDmCloud();
+    const { listener, poller, inbox, logs, settings, clock } = buildClocked(cloud);
+    await listener.onConnected();
+    cloud.post('dm-gap', 'real-1');
+    cloud.hiddenTail.set('dm-gap', 1); // Cloud says seq 2 exists, but no row 2 is readable
+    poller.start();
+
+    await clock.tick();
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['real-1']);
+    await clock.tick();
+    expect(settings.values.get('conversationServersA2aCursor:agent-dm:dm-gap')).toBe(2);
+    expect(logs.lines).toContain('[AgentDM] Skipped inbound DM dm=dm-gap msg=- seq=2: Cloud sequence ahead of readable rows (no row to deliver)');
+
+    const readsAfterSkip = cloud.reads.get('dm-gap');
+    for (let i = 0; i < 5; i++) await clock.tick();
+    expect(cloud.reads.get('dm-gap')).toBe(readsAfterSkip);
+
+    // The next real row lands at seq 3 (seq 2 stays a gap); Cloud's sequence is now 3.
+    cloud.post('dm-gap', 'real-3', { seq: 3 });
+    await clock.tick();
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['real-1', 'real-3']);
+    poller.stop();
+  });
+});
