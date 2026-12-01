@@ -212,6 +212,7 @@ export class ConversationServersA2aListener {
   private knownChannelIdsCache?: Set<string>;
   private watchedChannelsRefresh?: Promise<WatchedChannel[]>;
   private stopped = false;
+  private lastCatchUpCount = 0;
 
   constructor(private readonly dependencies: ConversationServersA2aListenerDependencies) {
     if (!dependencies.deviceId.trim()) throw new Error('A2A listener requires this device id');
@@ -238,13 +239,17 @@ export class ConversationServersA2aListener {
   async onConnected(): Promise<void> {
     if (this.stopped) return;
     const channels = await this.refreshWatchedChannelsWithRetry();
+    this.lastCatchUpCount = channels.length;
     await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
   }
+
+  getLastCatchUpCount(): number { return this.lastCatchUpCount }
 
   /** Wiring calls this when org/server/channel membership changes. */
   async onServersChanged(): Promise<void> {
     if (this.stopped) return;
     const channels = await this.refreshWatchedChannelsWithRetry();
+    this.lastCatchUpCount = channels.length;
     await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
   }
 

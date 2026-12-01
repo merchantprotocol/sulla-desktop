@@ -85,6 +85,7 @@ function createRuntime(input: {
   providerSet?: (registrar: ConversationAgentRegistrar) => void;
   listenerBuild?: () => void;
   retryScheduler?: ConversationServersA2aRetryScheduler;
+  onRegistrationsChanged?: (count: number) => void;
   logger?: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>>;
 }) {
   const provider = new ConversationAgentRegistrarProvider();
@@ -104,6 +105,7 @@ function createRuntime(input: {
     isSignedIn: input.signedIn,
     logger: input.logger ?? { warn: vi.fn(), log: vi.fn() },
     retryScheduler: input.retryScheduler,
+    onRegistrationsChanged: input.onRegistrationsChanged,
   });
 }
 
@@ -111,6 +113,7 @@ function fakeListener() {
   return {
     start: vi.fn(), stop: vi.fn(), onConnected: vi.fn(async() => undefined),
     onServersChanged: vi.fn(async() => undefined), onChannelChanged: vi.fn(async() => undefined),
+    onWakeCatchUp: vi.fn(async() => ({ channelsChecked: 3, dmsChecked: 2 })),
   };
 }
 
@@ -255,6 +258,30 @@ describe('ConversationServersA2aRuntime', () => {
     expect(listener.onConnected).toHaveBeenCalledTimes(1);
     signedIn = false;
     await runtime.stop();
+  });
+
+  it('resyncs registrations and catches up DMs and channels on a device wake', async() => { // risk: delivery; messages sent while the Mac slept must be caught up immediately after wake
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const logger = { warn: vi.fn(), log: vi.fn() };
+    const registrationCounts: number[] = [];
+    const registrar = createRegistrar(async(orgId, localAgentId, displayName) => ({
+      registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active',
+    }));
+    const runtime = createRuntime({
+      registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => true,
+      onRegistrationsChanged: count => registrationCounts.push(count), logger,
+    });
+
+    await runtime.start();
+    await runtime.wakeCatchUp('resume');
+
+    expect(registrationCounts).toEqual([2, 2]);
+    expect(listener.onWakeCatchUp).toHaveBeenCalledTimes(1);
+    expect(logger.log).toHaveBeenCalledWith('[A2A] Wake catch-up (resume)');
+    expect(logger.log).toHaveBeenCalledWith('[A2A] Wake catch-up result: 2 DMs, 3 channels checked');
+    await runtime.stop();
+    expect(registrationCounts.at(-1)).toBe(0);
   });
 
   it('caps repeated build retries while signed in', async() => { // risk: reliability; a long outage must not create unbounded retry delay or reject lifecycle callers

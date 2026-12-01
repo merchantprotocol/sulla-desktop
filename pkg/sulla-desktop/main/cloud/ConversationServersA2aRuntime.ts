@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
-export type ConversationServersA2aSyncTrigger = 'servers' | 'connected';
+import type { A2aWakeTrigger } from './A2aWakeCatchUpService';
+export type ConversationServersA2aSyncTrigger = 'servers' | 'connected' | 'wake';
+export interface ConversationServersA2aWakeCatchUpResult { channelsChecked: number; dmsChecked: number }
 
 export interface ConversationServersA2aRuntimeListener {
   start(): void;
@@ -12,6 +14,7 @@ export interface ConversationServersA2aRuntimeListener {
   onServersChanged(): Promise<void>;
   onChannelChanged(channelId: string): Promise<void>;
   onDmChanged?(dmId: string): Promise<void>;
+  onWakeCatchUp?(): Promise<ConversationServersA2aWakeCatchUpResult>;
 }
 
 export interface ConversationServersA2aRegistrarFactory {
@@ -71,6 +74,7 @@ export interface ConversationServersA2aRuntimeDependencies {
   retryScheduler?: ConversationServersA2aRetryScheduler;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
+  onRegistrationsChanged?(count: number): void;
 }
 
 /** Owns the one signed-in lifecycle for cross-Desktop registrations and inbound delivery. */
@@ -88,6 +92,7 @@ export class ConversationServersA2aRuntime {
   private retryTask: ConversationServersA2aRetryTask | null = null;
   private retryAttempt = 0;
   private generation = 0;
+  private wakeTrigger: A2aWakeTrigger = 'resume';
   private readonly retryScheduler: ConversationServersA2aRetryScheduler;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
@@ -113,6 +118,7 @@ export class ConversationServersA2aRuntime {
     this.retryTask?.cancel();
     this.retryTask = null;
     this.retryAttempt = 0;
+    this.dependencies.onRegistrationsChanged?.(0);
 
     if (this.listener) {
       this.listener.stop();
@@ -149,6 +155,11 @@ export class ConversationServersA2aRuntime {
     return current;
   }
 
+  wakeCatchUp(trigger: A2aWakeTrigger): Promise<void> {
+    this.wakeTrigger = trigger;
+    return this.sync('wake');
+  }
+
   private async performSync(trigger: ConversationServersA2aSyncTrigger): Promise<void> {
     const generation = this.generation;
     try {
@@ -165,6 +176,7 @@ export class ConversationServersA2aRuntime {
       }
 
       const active = results.filter(result => result.status === 'registered' || result.status === 'cached').length;
+      this.dependencies.onRegistrationsChanged?.(active);
       if (!this.listenerStarted) {
         listener.start();
         this.listenerStarted = true;
@@ -173,7 +185,8 @@ export class ConversationServersA2aRuntime {
           + `(${ trigger }): ${ active } registration(s); catching up channels and agent DMs now, DM catch-up poll running`);
       }
       this.dependencies.logger.log?.(`[CloudLifecycle] A2A registrar ready: ${ active } active org/agent registration(s)`);
-      if (trigger === 'connected') await listener.onConnected();
+      if (trigger === 'wake') await this.performWakeCatchUp(listener);
+      else if (trigger === 'connected') await listener.onConnected();
       else await listener.onServersChanged();
       if (!this.isCurrent(generation)) return;
       if (trigger === 'connected') this.dependencies.logger.log?.('[CloudLifecycle] A2A listener connected; Cloud catch-up completed');
@@ -181,6 +194,19 @@ export class ConversationServersA2aRuntime {
     } catch (error) {
       this.dependencies.logger.warn('[CloudLifecycle] Cross-Desktop A2A registration/listener sync failed:', this.errorMessage(error));
       this.scheduleRetry(trigger);
+    }
+  }
+
+  private async performWakeCatchUp(listener: ConversationServersA2aRuntimeListener): Promise<void> {
+    const trigger = this.wakeTrigger;
+    let counts: ConversationServersA2aWakeCatchUpResult = { channelsChecked: 0, dmsChecked: 0 };
+    this.dependencies.logger.log?.(`[A2A] Wake catch-up (${ trigger })`);
+    try {
+      if (listener.onWakeCatchUp) counts = await listener.onWakeCatchUp();
+      else await listener.onConnected();
+    } finally {
+      this.dependencies.logger.log?.(`[A2A] Wake catch-up result: ${ counts.dmsChecked } DMs, ${ counts.channelsChecked } channels checked`);
+      if (this.wakeTrigger === trigger) this.wakeTrigger = 'resume';
     }
   }
 
@@ -278,6 +304,7 @@ export class ConversationServersA2aRuntime {
   }
 
   private mergeTriggers(current: ConversationServersA2aSyncTrigger | null, next: ConversationServersA2aSyncTrigger): ConversationServersA2aSyncTrigger {
+    if (current === 'wake' || next === 'wake') return 'wake';
     return current === 'connected' || next === 'connected' ? 'connected' : 'servers';
   }
 
