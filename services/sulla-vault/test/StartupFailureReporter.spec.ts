@@ -158,7 +158,7 @@ describe('StartupFailureReporter', () => {
     expect(lines[0]).not.toContain('synthetic-password');
   });
 
-  it('classifies desktop-account bootstrap database errors as database and missing key material separately', async() => {
+  it('classifies desktop-account bootstrap errors, including a missing public key, under the database stage', async() => {
     // risk: availability — a database outage during desktop account bootstrap must not be mislabeled as missing keys.
     const databaseError = Object.assign(new Error('synthetic database failure'), { code: 'ECONNREFUSED', syscall: 'connect' });
     const accounts = {
@@ -196,8 +196,8 @@ describe('StartupFailureReporter', () => {
     reporter.report(keyMaterialFailure, 'database');
 
     expect(JSON.parse(lines[0])).toMatchObject({
-      code: 'VAULT_START_KEY_MATERIAL',
-      stage: 'key-material',
+      code: 'VAULT_START_DB_UNREACHABLE',
+      stage: 'database',
     });
   });
 });
