@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { VaultTelemetryCollector } from './VaultTelemetryCollector.mjs';
+import { VaultTelemetryCollector } from '../../../../../../services/sulla-vault/scripts/load/VaultTelemetryCollector.mjs';
 
 describe('VaultTelemetryCollector', () => {
   // risk: silently dropping cache metrics can make a cache regression look like a successful load run

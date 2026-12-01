@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { Part2LoadEvidence } from './Part2LoadEvidence.js';
+import { Part2LoadEvidence } from '../../../../../../services/sulla-vault/scripts/load/Part2LoadEvidence.js';
 
 describe('Part 2 load evidence', () => {
   const evidence = new Part2LoadEvidence();
@@ -127,5 +127,32 @@ describe('Part 2 load evidence', () => {
     expect(() => evidence.assertNoSecretLeak({ vault: 'safe timing only', upstream: 'sha256:abc', runner: 'clean' }, 'SYNTHETIC_SECRET_MARKER')).not.toThrow();
     expect(() => evidence.assertNoSecretLeak({ vault: 'clean', upstream: 'SYNTHETIC_SECRET_MARKER leaked' }, 'SYNTHETIC_SECRET_MARKER'))
       .toThrow('Synthetic secret marker found in upstream log');
+  });
+
+  // risk: a base image without admission must be reported as "no 503 seen", never as a harness failure
+  it('degrades gracefully when no 503 is seen and enforces Retry-After and time-to-503 when shedding happens', () => {
+    const none = evidence.summarizeShedding([
+      { status: 200, elapsedMs: 40, retryAfter: null },
+      { status: null, elapsedMs: null, retryAfter: null },
+    ], 100);
+    expect(none).toMatchObject({ state: 'no 503 seen', status503Count: 0, retryAfterPresentForEvery503: true, failures: [] });
+
+    const clean = evidence.summarizeShedding([
+      { status: 503, elapsedMs: 5, retryAfter: '1' },
+      { status: 503, elapsedMs: 9, retryAfter: 'Wed, 21 Oct 2026 07:28:00 GMT' },
+      { status: 200, elapsedMs: 900, retryAfter: null },
+    ], 100);
+    expect(clean).toMatchObject({ state: '503 seen', status503Count: 2, retryAfterPresentForEvery503: true, failures: [] });
+    expect(clean.timeTo503).toMatchObject({ count: 2, p95Ms: 9 });
+
+    const missingHeader = evidence.summarizeShedding([{ status: 503, elapsedMs: 5, retryAfter: null }], 100);
+    expect(missingHeader.retryAfterPresentForEvery503).toBe(false);
+    expect(missingHeader.failures.join('\n')).toMatch(/Retry-After/);
+
+    const garbageHeader = evidence.summarizeShedding([{ status: 503, elapsedMs: 5, retryAfter: 'soon' }], 100);
+    expect(garbageHeader.failures.join('\n')).toMatch(/Retry-After/);
+
+    const slow = evidence.summarizeShedding([{ status: 503, elapsedMs: 250, retryAfter: '2' }], 100);
+    expect(slow.failures.join('\n')).toMatch(/time-to-503 p95 exceeded 100 ms/);
   });
 });
