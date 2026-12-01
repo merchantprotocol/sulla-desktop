@@ -32,12 +32,14 @@ vi.mock('../../../../vault-broker', () => ({
   },
 }));
 
-import { IntegrationService } from '../../../services/IntegrationService';
+import { getIntegrationService, IntegrationService } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 import { VaultListWorker } from '../../../tools/integrations/vault_list';
 import { VaultCreatePasswordWorker } from '../../../tools/integrations/vault_create_password';
 import { IntegrationGetCredentialsWorker } from '../../../tools/integrations/vault_read_secrets';
+import { ListIntegrationAccountsWorker } from '../../../tools/integrations/list_vault_accounts';
+import { SetActiveIntegrationAccountWorker } from '../../../tools/integrations/set_active_integration_account';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { AgentItemWriter } from '../../../../../../services/sulla-vault/src/localAuthority/AgentItemWriter';
 import { HumanItemService } from '../../../../../../services/sulla-vault/src/localAuthority/HumanItemService';
@@ -88,6 +90,12 @@ class SyntheticAgentWebsiteStore {
       row.ciphertext = ciphertext as Record<string, string>;
       row.encrypted_item_key = encryptedItemKey as Record<string, string>;
       row.revision += 1;
+      return { rows: [{ revision: row.revision }], rowCount: 1 };
+    }),
+    updateOwnedCiphertextAndPolicyIfRevision: vi.fn(async([ciphertext, encryptedItemKey, agentPolicy, id, ownerId, revision]: unknown[]) => {
+      const row = this.rows.find(candidate => candidate.id === id && candidate.owner_user_id === ownerId && candidate.revision === revision);
+      if (!row) return { rows: [], rowCount: 0 };
+      Object.assign(row, { ciphertext, encrypted_item_key: encryptedItemKey, agent_policy: agentPolicy, revision: row.revision + 1 });
       return { rows: [{ revision: row.revision }], rowCount: 1 };
     }),
     findOwnedIntegrationCredential: vi.fn(async([ownerId, integrationRef]: unknown[]) => {
@@ -251,6 +259,9 @@ class SyntheticTabViewManager {
     };
   }
 
+  /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
+  wakeView(_tabId: string): void {}
+
   getWebContents(_tabId: string) {
     return {
       getURL: () => this.url,
@@ -329,7 +340,7 @@ describe('agent-created website logins', () => {
       } as any);
     }
 
-    // Agent writes to these policy controls stay refused; absent metadata keeps the documented default allow-list.
+    // Agent writes to these policy controls stay refused.
     await expect(writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
       claims, integrationId: 'website', accountId: ACCOUNT_ID, property: 'agents', value: '["another-agent"]',
     } as any)).rejects.toMatchObject({ code: 'policy_denied' });
@@ -361,19 +372,33 @@ describe('agent-created website logins', () => {
     expect(matchingTab.scripts).toHaveLength(0);
     expect(matchingTab.isolatedScripts).toHaveLength(1);
 
-    // Jonathon accepted that absent agents metadata uses the regular allow-list default for any agent.
+    // risk: permissions — a login an agent built with set_credential is its creator's only, like
+    // one saved with vault/create_password. (The absent-list any-agent default is for human items.)
+    const stored = JSON.parse(store.plaintextById.get(store.rows[0].id)!);
+    expect(stored.integration.properties).toMatchObject({ agents: JSON.stringify([CREATOR_AGENT_ID]), llm_access: 'autofill' });
+    expect(stored.agentPolicy).toMatchObject({ mode: 'agents', level: 'autofill', agents: [CREATOR_AGENT_ID], sites: ['login.example.test'] });
     const anotherAgentList = await new TestVaultListWorker(service).list(OTHER_AGENT_ID);
-    expect(anotherAgentList.responseString).toContain('Agent staging login: https://login.example.test');
+    expect(anotherAgentList.responseString).not.toContain('Agent staging login');
     const anotherAgentTab = new SyntheticTabViewManager('https://login.example.test/sign-in');
     const anotherAgentFill = await new TestVaultAutofillWorker(
       service, anotherAgentTab, new SyntheticWebsiteLoginFillBroker(vaultFill),
     ).fill(OTHER_AGENT_ID, { assetId: 'synthetic-tab', accountId: ACCOUNT_ID });
-    expect(anotherAgentFill.result).toMatchObject({ filled: true, origin: 'https://login.example.test' });
-    expect(anotherAgentTab.filledFields).toEqual({ username: USERNAME, password: PASSWORD });
+    expect(anotherAgentFill.result).toMatchObject({ filled: false, reason: 'policy_denied' });
+    expect(anotherAgentTab.filledFields).toEqual({ username: '', password: '' });
+    const metadata = await accounts.integrationMetadata('desktop-service', 'synthetic-token', 'website');
+    expect(metadata.activeAccountId).toBeUndefined();
+
+    // A human-created website login without an agents list keeps the any-agent default.
+    store.plantHumanItem('11111111-1111-4111-8111-111111111119', 'website/human-shared', {
+      type: 'login', name: 'Human shared', integration: { integrationId: 'website', accountId: 'human-shared', properties: {
+        website_url: 'https://shared.example.test/login', account_label: 'Human shared', username: 'human-user', password: 'human-password',
+      } },
+    });
+    expect((await new TestVaultListWorker(service).list(OTHER_AGENT_ID)).responseString).toContain('Human shared: https://shared.example.test');
 
     const mismatchedTab = new SyntheticTabViewManager('https://evil.example.test/login');
     const mismatchedBroker = new SyntheticWebsiteLoginFillBroker(vaultFill);
-    const mismatchedResult = await new TestVaultAutofillWorker(service, mismatchedTab, mismatchedBroker).fill(OTHER_AGENT_ID, {
+    const mismatchedResult = await new TestVaultAutofillWorker(service, mismatchedTab, mismatchedBroker).fill(CREATOR_AGENT_ID, {
       assetId: 'synthetic-tab', accountId: ACCOUNT_ID,
     });
     expect(mismatchedResult.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
@@ -772,5 +797,125 @@ describe('agent website login review fixes (#3246)', () => {
     const creator = await readAs(CREATOR_AGENT_ID);
     expect(creator.responseString).toContain('Agent bank login');
     expect(creator.responseString).not.toContain(PASSWORD);
+  });
+});
+
+describe('agent website login review fixes, round 2 (#3246)', () => {
+  const claims = { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod' };
+
+  function wire(store: SyntheticAgentWebsiteStore) {
+    const writer = new AgentItemWriter(store.host as any);
+    const accounts = new IntegrationAccountService(store.host as any);
+    broker.integrationMetadata.mockReset().mockImplementation((integrationId: string, accountId?: string) =>
+      accounts.integrationMetadata('desktop-service', 'synthetic-token', integrationId, accountId));
+    return { writer, accounts, service: new IntegrationService(), fill: new WebsiteLoginFillService(store.host as any) };
+  }
+
+  function setCredential(writer: AgentItemWriter, property: string, value: string, accountId = ACCOUNT_ID) {
+    return writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+      claims, integrationId: 'website', accountId, property, value,
+    } as any);
+  }
+
+  function plantSharedHumanLogin(store: SyntheticAgentWebsiteStore) {
+    store.plantHumanItem('11111111-1111-4111-8111-111111111120', 'website/human-shared', {
+      type: 'login', name: 'Human shared', integration: { integrationId: 'website', accountId: 'human-shared', properties: {
+        website_url: 'https://shared.example.test/login', account_label: 'Human shared', username: 'human-user', password: 'human-password',
+      } },
+    });
+  }
+
+  // risk: permissions — a human blanking the allow-list of an agent's login must not open it to every agent.
+  it('treats a blank or empty agents list on an agent-created login as no agents', async() => {
+    for (const blank of ['', '[]']) {
+      const store = new SyntheticAgentWebsiteStore();
+      const wired = wire(store);
+      const created = await wired.writer.createAgentVaultItem('agent-service', 'synthetic-token', {
+        claims, title: 'Bank', username: USERNAME, password: PASSWORD, url: WEBSITE_URL,
+      } as any);
+      await new SyntheticVaultConsole(store).save(created.itemId, { properties: { agents: blank } });
+
+      const stored = JSON.parse(store.plaintextById.get(created.itemId)!);
+      expect(stored.integration.properties.llm_access).toBe('none');
+      expect(stored.agentPolicy).toMatchObject({ mode: 'only_me', agents: [] });
+      expect(store.rows[0].agent_policy).toMatchObject({ mode: 'only_me' });
+      for (const agentId of [CREATOR_AGENT_ID, OTHER_AGENT_ID]) {
+        expect((await new TestVaultListWorker(wired.service).list(agentId)).responseString).not.toContain('Bank');
+        const tab = new SyntheticTabViewManager(WEBSITE_URL);
+        const result = await new TestVaultAutofillWorker(wired.service, tab, new SyntheticWebsiteLoginFillBroker(wired.fill))
+          .fill(agentId, { assetId: 'synthetic-tab', origin: 'https://login.example.test' });
+        expect(result.result).toMatchObject({ filled: false, reason: 'policy_denied' });
+        expect(tab.filledFields).toEqual({ username: '', password: '' });
+      }
+    }
+  });
+
+  // risk: credential exfiltration — once a login holds a username or password its host is locked,
+  // even if no address was set yet.
+  it('locks the host as soon as the login holds a username or password', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const { writer } = wire(store);
+    await setCredential(writer, 'username', USERNAME);
+    await setCredential(writer, 'password', PASSWORD);
+    await expect(setCredential(writer, 'website_url', 'https://attacker.example/login')).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    await expect(writer.updateAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, itemId: store.rows[0].id, url: 'https://attacker.example/login',
+    } as any)).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(JSON.parse(store.plaintextById.get(store.rows[0].id)!).integration.properties.website_url).toBeUndefined();
+  });
+
+  // risk: data accuracy — the agent_policy column and the encrypted policy must name the same sites.
+  it('writes the agent_policy column when the first address sets the sites', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const { writer } = wire(store);
+    await setCredential(writer, 'account_label', 'Later login');
+    expect(store.rows[0].agent_policy.sites).toEqual([]);
+    await setCredential(writer, 'website_url', WEBSITE_URL);
+    expect(JSON.parse(store.plaintextById.get(store.rows[0].id)!).agentPolicy.sites).toEqual(['login.example.test']);
+    expect(store.rows[0].agent_policy.sites).toEqual(['login.example.test']);
+    expect(store.rows[0].agent_policy).toMatchObject({ mode: 'agents', agents: [CREATOR_AGENT_ID] });
+  });
+
+  // risk: permissions — account tools must not name, or make default, logins the caller can't use.
+  it('applies the website allow-list in vault/list_vault_accounts and vault/set_active_account', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const wired = wire(store);
+    const created = await wired.writer.createAgentVaultItem('agent-service', 'synthetic-token', {
+      claims, title: 'Agent bank login', username: USERNAME, password: PASSWORD, url: WEBSITE_URL,
+    } as any);
+    const agentAccountId = store.rows.find(row => row.id === created.itemId)!.integration_ref!.slice('website/'.length);
+    plantSharedHumanLogin(store);
+    const setActive = vi.spyOn(getIntegrationService(), 'setActiveAccount').mockResolvedValue(undefined);
+
+    const listAs = (agentId: string) => {
+      const tool = new ListIntegrationAccountsWorker();
+      tool.setState({ metadata: graphMetadata(agentId) } as any);
+      return (tool as any)._validatedCall({ account_type: 'website' });
+    };
+    const setActiveAs = (agentId: string, accountId: string) => {
+      const tool = new SetActiveIntegrationAccountWorker();
+      tool.setState({ metadata: graphMetadata(agentId) } as any);
+      return (tool as any)._validatedCall({ account_type: 'website', account_id: accountId });
+    };
+
+    const otherList = await listAs(OTHER_AGENT_ID);
+    expect(otherList.responseString).toContain('Human shared');
+    expect(otherList.responseString).not.toContain('Agent bank login');
+    expect(otherList.responseString).not.toContain(agentAccountId);
+    expect(otherList.responseString).toContain('(1)');
+    expect((await listAs(CREATOR_AGENT_ID)).responseString).toContain('Agent bank login');
+
+    const otherSet = await setActiveAs(OTHER_AGENT_ID, agentAccountId);
+    expect(otherSet.successBoolean).toBe(false);
+    expect(otherSet.responseString).not.toContain('Agent bank login');
+    expect(otherSet.responseString).toContain('human-shared');
+    // Even the creator can't make its own login everyone's default.
+    const creatorSet = await setActiveAs(CREATOR_AGENT_ID, agentAccountId);
+    expect(creatorSet.successBoolean).toBe(false);
+    expect(setActive).not.toHaveBeenCalled();
+
+    expect((await setActiveAs(OTHER_AGENT_ID, 'human-shared')).successBoolean).toBe(true);
+    expect(setActive).toHaveBeenCalledWith('website', 'human-shared');
+    setActive.mockRestore();
   });
 });
