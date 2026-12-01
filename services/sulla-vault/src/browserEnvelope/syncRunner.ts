@@ -53,7 +53,6 @@ export interface UnlockedUserKey {
 /** What the runner needs from LocalVaultAuthority (wired in app.ts; see browserEnvelope/README.md). */
 export interface CloudSyncAuthority {
   withUnlockedUserKey<T>(operation: (keys: UnlockedUserKey) => Promise<T>): Promise<T>;
-  /** Invalidate cached broker rows around a sync transaction that may rewrite items or access policy. */
   invalidateCredentialReads?: () => void;
   sullaCloudRequest(input: {
     method: string; path: string; headers?: Record<string, string>; body?: string; bodyEncoding?: 'base64'; responseType?: 'json';
@@ -160,16 +159,6 @@ export class CloudVaultSyncRunner {
     return this.repos.transaction.run(this.db, operation);
   }
 
-  private async transactionWithCredentialInvalidation<T>(operation: (client: pg.PoolClient) => Promise<T>): Promise<T> {
-    this.authority.invalidateCredentialReads?.();
-    try {
-      return await this.transaction(operation);
-    } finally {
-      // Re-bump after COMMIT so a fill started while sync was writing cannot repopulate stale rows.
-      this.authority.invalidateCredentialReads?.();
-    }
-  }
-
   /** Local sync status for Desktop > Profile. Metadata only. */
   async status(): Promise<Record<string, unknown>> {
     await ensureSyncSchema(this.db);
@@ -271,8 +260,8 @@ export class CloudVaultSyncRunner {
         assertCurrent();
         let applied = 0;
         let conflictCopies = 0;
-        const applyTransaction = deltas.length ? this.transactionWithCredentialInvalidation.bind(this) : this.transaction.bind(this);
-        await applyTransaction(async client => {
+        if (deltas.length) this.authority.invalidateCredentialReads?.();
+        try { await this.transaction(async client => {
           if (remoteBundle && remoteBundle.bundleGeneration > num(state.bundle_generation)) {
             // Cloud's bundle is a password-wrapped copy for other devices. This
             // Desktop must retain its locally authoritative user-key wrapping.
@@ -287,7 +276,7 @@ export class CloudVaultSyncRunner {
           }
           await this.repos.state.advancePulledHead(client, userId, head!.seq, head!.mac);
           assertCurrent();
-        });
+        }); } finally { if (deltas.length) this.authority.invalidateCredentialReads?.(); }
         this.stateVersion += 1;
         return { applied, conflictCopies, headSeq: head.seq, syncPaused };
       });
@@ -380,24 +369,18 @@ export class CloudVaultSyncRunner {
     return { ok: true };
   }
 
-  private heldWork<T>(
-    work: (client: Queryable, held: HeldRecordService, ctx: { userId: string; userKey: Uint8Array; vaultId: string }) => Promise<T>,
-    mutatesCredentialRows = false,
-  ): Promise<T> {
+  private heldWork<T>(work: (client: Queryable, held: HeldRecordService, ctx: { userId: string; userKey: Uint8Array; vaultId: string }) => Promise<T>, mutatesCredentialRows = false): Promise<T> {
     return this.exclusive(async() => {
       await ensureSyncSchema(this.db);
       const envelope = await this.env();
       return this.authority.withUnlockedUserKey(async({ userId, userKey, assertCurrent }) => {
         const state = await this.state(userId);
         if (!state) throw new CloudSyncError('sync_not_configured', 409, 'Cloud sync is not turned on');
-        const transaction = mutatesCredentialRows ? this.transactionWithCredentialInvalidation.bind(this) : this.transaction.bind(this);
-        const result = await transaction(async client => {
+        if (mutatesCredentialRows) this.authority.invalidateCredentialReads?.(); try { const result = await this.transaction(async client => {
           const out = await work(client, new HeldRecordService(envelope), { userId, userKey, vaultId: state.vault_id });
           assertCurrent();
           return out;
-        });
-        this.stateVersion += 1;
-        return result;
+        }); this.stateVersion += 1; return result; } finally { if (mutatesCredentialRows) this.authority.invalidateCredentialReads?.(); }
       });
     });
   }
