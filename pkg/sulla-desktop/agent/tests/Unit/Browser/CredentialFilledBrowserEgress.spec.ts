@@ -175,13 +175,15 @@ describe('credential-filled browser tool egress', () => {
     const text = await callWorker(new GetPageTextWorker(), {});
     const html = await bridge.getPageHtml();
     const reader = await bridge.getReaderContent();
+    const runtimeForms = await webContents.executeJavaScript('window.__sulla.forms()');
     const evalJs = await callWorker(new ExecInPageWorker(), { code: "document.querySelector('input[type=password]').value" });
-    const outputs = JSON.stringify({ form, snapshot, dehydrated, text, html, reader, evalJs });
+    const outputs = JSON.stringify({ form, snapshot, dehydrated, text, html, reader, runtimeForms, evalJs });
 
     expect(outputs).not.toContain(SYNTHETIC_PASSWORD);
     expect(outputs).not.toContain(SYNTHETIC_USERNAME);
     expect(form.responseString).toContain('[hidden]');
     expect(html).toContain('value="[hidden]"');
+    expect(JSON.stringify(runtimeForms)).not.toContain(SYNTHETIC_PASSWORD);
     expect(reader?.title).not.toContain(SYNTHETIC_USERNAME);
     expect(evalJs.responseString).toContain('blocked for a document filled by the vault');
     expect(evalJs.successBoolean).toBe(false);

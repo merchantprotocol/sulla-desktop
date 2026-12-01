@@ -27,15 +27,27 @@ export function buildSullaRuntimeScript(): string {
   // Independently retain password-field identity for SullaRuntime form dumps;
   // sites may remove the DOM marker after changing a password input to text.
   var knownPasswordFields = new WeakSet();
+  var knownCredentialFields = new WeakSet();
   function isPasswordField(inp) {
     var type = String(inp.type || inp.getAttribute('type') || 'text').toLowerCase();
     if (type === 'password') knownPasswordFields.add(inp);
     return type === 'password' || knownPasswordFields.has(inp) || inp.hasAttribute('data-sulla-password-field');
   }
+  function isCredentialField(inp) {
+    if (inp.hasAttribute('data-sulla-credential-field')) knownCredentialFields.add(inp);
+    return knownCredentialFields.has(inp);
+  }
   try {
     var passwordFieldObserver = new MutationObserver(function(records) {
       for (var i = 0; i < records.length; i++) {
         var record = records[i];
+        if (record.attributeName === 'data-sulla-credential-field') {
+          if (record.target.hasAttribute('data-sulla-credential-field') || record.oldValue || knownCredentialFields.has(record.target)) {
+            knownCredentialFields.add(record.target);
+            if (!record.target.hasAttribute('data-sulla-credential-field')) record.target.setAttribute('data-sulla-credential-field', '1');
+          }
+          continue;
+        }
         var oldType = String(record.oldValue || '').toLowerCase();
         var currentType = String(record.target.getAttribute('type') || 'text').toLowerCase();
         if (oldType === 'password' || currentType === 'password') {
@@ -46,7 +58,7 @@ export function buildSullaRuntimeScript(): string {
         }
       }
     });
-    passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field'], subtree: true });
+    passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field', 'data-sulla-credential-field'], subtree: true });
   } catch (_) {}
 
   // ── Internal helpers ───────────────────────────────────────
@@ -506,10 +518,11 @@ export function buildSullaRuntimeScript(): string {
         if (!label) label = inp.getAttribute('placeholder') || inp.getAttribute('aria-label') || '';
         var fieldType = String(inp.type || inp.tagName.toLowerCase()).toLowerCase();
         var passwordField = isPasswordField(inp);
+        var credentialField = isCredentialField(inp);
         fields.push({
           name: inp.name || inp.id || '',
           type: fieldType,
-          value: passwordField ? '[hidden]' : (inp.value || ''),
+          value: passwordField || credentialField ? '[hidden]' : (inp.value || ''),
           label: label.substring(0, 100),
           required: inp.required,
           handle: inp.getAttribute('data-sulla-handle') || null

@@ -270,7 +270,9 @@ describe('browser registry access is caller-scoped', () => {
     const b = new AgentProbe('agent-b');
     await a.openTab('agent-a-private', false, 'https://agent-a.test/own');
     await b.openTab('agent-b-private', false, 'https://agent-b-secret.test/private');
-    tabRegistry.updateMeta('agent-b-private', { title: 'Agent B Secret Records' });
+    // The fixture's mock navigation does not emit the normal load-complete event.
+    tabRegistry.updateMeta('agent-a-private', { isLoading: false });
+    tabRegistry.updateMeta('agent-b-private', { title: 'Agent B Secret Records', isLoading: false });
     return { a, b };
   }
 

@@ -96,16 +96,27 @@ export function buildGuestBridgeScript(): string {
   // switch a login input to type="text" after filling it, which must not turn
   // its value into agent-readable page content.
   var knownPasswordFields = new WeakSet();
+  var knownCredentialFields = new WeakSet();
   function rememberPasswordField(el) {
     if (!el || String(el.tagName || '').toUpperCase() !== 'INPUT') return;
     knownPasswordFields.add(el);
     try { el.setAttribute('data-sulla-password-field', '1'); } catch (_) {}
+  }
+  function rememberCredentialField(el) {
+    if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(String(el.tagName || '').toUpperCase())) return;
+    knownCredentialFields.add(el);
+    try { el.setAttribute('data-sulla-credential-field', '1'); } catch (_) {}
   }
   function isPasswordField(el) {
     if (!el || String(el.tagName || '').toUpperCase() !== 'INPUT') return false;
     var type = String(el.type || el.getAttribute('type') || 'text').toLowerCase();
     if (type === 'password') rememberPasswordField(el);
     return type === 'password' || knownPasswordFields.has(el) || el.hasAttribute('data-sulla-password-field');
+  }
+  function isCredentialField(el) {
+    if (!el) return false;
+    if (el.hasAttribute('data-sulla-credential-field')) knownCredentialFields.add(el);
+    return knownCredentialFields.has(el);
   }
   try {
     var passwordFieldObserver = new MutationObserver(function (records) {
@@ -117,13 +128,19 @@ export function buildGuestBridgeScript(): string {
           }
           continue;
         }
+        if (record.attributeName === 'data-sulla-credential-field') {
+          if (record.target.hasAttribute('data-sulla-credential-field') || record.oldValue || knownCredentialFields.has(record.target)) {
+            rememberCredentialField(record.target);
+          }
+          continue;
+        }
         if (record.attributeName !== 'type') continue;
         var oldType = String(record.oldValue || '').toLowerCase();
         var currentType = String(record.target.getAttribute('type') || 'text').toLowerCase();
         if (oldType === 'password' || currentType === 'password') rememberPasswordField(record.target);
       }
     });
-    passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field'], subtree: true });
+    passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field', 'data-sulla-credential-field'], subtree: true });
   } catch (_) {}
 
   function sensitiveFieldValues(redactAllFields) {
@@ -132,7 +149,7 @@ export function buildGuestBridgeScript(): string {
     for (var si = 0; si < fields.length; si++) {
       var field = fields[si];
       var value = String(field.value || '');
-      if (value && (redactAllFields || isPasswordField(field))) values.push(value);
+      if (value && (redactAllFields || isPasswordField(field) || isCredentialField(field))) values.push(value);
     }
     return values.sort(function (a, b) { return b.length - a.length; });
   }
@@ -147,13 +164,20 @@ export function buildGuestBridgeScript(): string {
   }
 
   function safeFieldValue(field, redactAllFields) {
-    return redactAllFields === true || isPasswordField(field) ? '[hidden]' : (field.value || '');
+    return redactAllFields === true || isPasswordField(field) || isCredentialField(field) ? '[hidden]' : (field.value || '');
   }
 
   /* ------------------------------------------------------------------ */
   /*  Public bridge API — window.sullaBridge                            */
   /* ------------------------------------------------------------------ */
   var bridge = {};
+
+  bridge.markCredentialField = function (handle) {
+    var el = findByHandle(handle);
+    if (!el) return false;
+    rememberCredentialField(el);
+    return isCredentialField(el);
+  };
 
   bridge.getPageTitle = function (redactAllFields) {
     return redactSensitiveText(document.title || '', redactAllFields === true);
@@ -586,7 +610,7 @@ export function buildGuestBridgeScript(): string {
     var originals = document.querySelectorAll('input, textarea, select');
     var clones = clone.querySelectorAll('input, textarea, select');
     for (var hi = 0; hi < originals.length && hi < clones.length; hi++) {
-      if (!redactAllFields && !isPasswordField(originals[hi])) continue;
+      if (!redactAllFields && !isPasswordField(originals[hi]) && !isCredentialField(originals[hi])) continue;
       var copy = clones[hi];
       if (String(copy.tagName).toUpperCase() === 'INPUT') {
         copy.value = '[hidden]';

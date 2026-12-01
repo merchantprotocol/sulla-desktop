@@ -362,6 +362,8 @@ export class WebsiteLoginAutofillHandler {
           if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
           var form = bridge.detectLoginForm();
           if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
+          if (typeof bridge.markCredentialField !== 'function' ||
+              !bridge.markCredentialField(form.usernameHandle) || !bridge.markCredentialField(form.passwordHandle)) return false;
           var usernameOk = bridge.setValue(form.usernameHandle, credentials.username);
           var passwordOk = bridge.setValue(form.passwordHandle, credentials.password);
           return Boolean(usernameOk && passwordOk);

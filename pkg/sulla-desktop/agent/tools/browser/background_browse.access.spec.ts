@@ -26,7 +26,12 @@ vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { g
   getWebContents: () => ({ loadURL: () => Promise.resolve() }), getOwnerWindow: () => ports.window,
 }) } }));
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ports.chrome }));
-vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {} }));
+vi.mock('./screenshot_store', () => ({ saveScreenshot: vi.fn() }));
+vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {
+  async getPageTitle() { return 'Synthetic title'; }
+  async getPageText() { return 'Safe synthetic content'; }
+  async getPageUrl() { return 'https://own.test/'; }
+} }));
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
@@ -58,7 +63,7 @@ describe('background_browse cannot use visible tabs outside the caller scope', (
     expect(ports.chrome.tabs.get).not.toHaveBeenCalled();
   });
 
-  it('allows the same caller to use its own visible tab through the legacy browser API path', async() => {
+  it('allows the same caller to read its own tab through the redacting bridge', async() => {
     // risk: a security boundary breaks allowed in-app browser work
     const worker = new BackgroundBrowseProbe();
     worker.setState({ metadata: { threadId: 'agent-a' } });
@@ -66,9 +71,8 @@ describe('background_browse cannot use visible tabs outside the caller scope', (
     const result = await worker.run({ action: 'read', tabId: 'agent-a-own' });
 
     expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toContain('Safe synthetic content');
     expect(ports.chrome.tabs.get).toHaveBeenCalledWith('agent-a-own', expect.any(TabCaller));
-    expect(ports.chrome.scripting.executeScript).toHaveBeenCalledWith(
-      expect.objectContaining({ target: { tabId: 'agent-a-own' } }), expect.any(TabCaller),
-    );
+    expect(ports.chrome.scripting.executeScript).not.toHaveBeenCalled();
   });
 });
