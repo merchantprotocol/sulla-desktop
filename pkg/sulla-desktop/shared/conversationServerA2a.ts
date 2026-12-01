@@ -113,6 +113,8 @@ export type ConversationA2aMessage = ConversationChannelMessage & {
   originDeviceId: string;
   clientMessageId: string;
   a2aHopCount: number;
+  /** Agent-DM list routes distinguish human-authored rows from A2A and system rows. */
+  authorKind?: 'human' | 'agent' | 'system';
   agentCard?: ConversationA2aAgentCard;
   recipient?: { registrationId: string; displayName: string };
   systemKind?: string | null;
@@ -146,6 +148,14 @@ export interface AgentDmPostRequest {
   scope?: Pick<AgentDmScope, 'scopeType' | 'scopeId'>;
 }
 
+/** Human-authored DM route body; the user identity always comes from the Cloud session. */
+export interface AgentDmHumanMessagePostRequest {
+  recipientAgentId: string;
+  body: string;
+  clientMessageId: string;
+  threadRootId?: string;
+}
+
 export type A2aErrorCode =
   | 'invalid_message'
   | 'agent_not_owned'
@@ -161,7 +171,8 @@ export type A2aErrorCode =
 
 /** DM refusals add codes to v1; kept separate so v1's exhaustive switches stay unchanged. */
 export type AgentDmErrorCode = A2aErrorCode | 'recipient_is_sender' | 'thread_not_found' | 'org_not_found'
-  | 'no_shared_scope' | 'scope_required' | 'scope_not_found' | 'dm_not_found';
+  | 'no_shared_scope' | 'scope_required' | 'scope_not_found' | 'dm_not_found' | 'not_owner'
+  | 'not_member' | 'public_scope' | 'invalid_recipient' | 'body_length';
 
 export type AgentDmPostResult =
   | { ok: true; message: ConversationA2aMessage; dm: AgentDmRef; replayed: boolean }
@@ -170,6 +181,13 @@ export type AgentDmPostResult =
     outcome?: 'unknown'; reason?: string; clientMessageId?: string;
     /** Set with scope_required: the orgs/servers both owners share; the agent must name one. */
     candidates?: AgentDmScope[];
+  };
+
+export type AgentDmHumanMessagePostResult =
+  | { ok: true; message: ConversationA2aMessage; replayed: boolean }
+  | {
+    ok: false; code: AgentDmErrorCode; httpStatus?: number; retriable: boolean;
+    outcome?: 'unknown'; reason?: string; clientMessageId?: string;
   };
 
 export type A2aPostResult =

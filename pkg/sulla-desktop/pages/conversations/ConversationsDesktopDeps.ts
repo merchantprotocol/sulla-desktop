@@ -54,6 +54,12 @@ export class DesktopConversationAgentDmIpc implements ConversationAgentDmIpc {
     return this.ipc.invoke('conversation-agent-dms:messages', input).catch(() => ({ ok: false as const, reason: 'unavailable' as const }));
   }
 
+  /** Human send: main validates the shape; Cloud derives the author from the session. */
+  send(request: Parameters<ConversationAgentDmIpc['send']>[0]): ReturnType<ConversationAgentDmIpc['send']> {
+    return this.ipc.invoke('conversation-agent-dms:send', request)
+      .catch(() => ({ ok: false as const, code: 'cloud_unreachable' as const, retriable: true, outcome: 'unknown' as const, clientMessageId: request.clientMessageId }));
+  }
+
   onChanged(listener: (dmId: string) => void): () => void {
     const handler = (_event: unknown, update: { dmId?: unknown }): void => { if (typeof update?.dmId === 'string') listener(update.dmId) };
     this.ipc.on('conversation-agent-dms:changed', handler);
