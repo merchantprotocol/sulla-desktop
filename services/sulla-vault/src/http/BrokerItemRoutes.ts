@@ -5,6 +5,7 @@
 
 import type express from 'express';
 
+import type { BrokerClaims } from '../contracts.js';
 import type { LocalVaultAuthority } from '../localAuthority.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
 
@@ -48,6 +49,17 @@ export class BrokerItemRoutes {
       response.json(await localAuthority.integrationMetadata(
         identity.serviceId, identity.token, requiredString(request.params.integrationId, 'integrationId'),
         typeof request.query.accountId === 'string' ? request.query.accountId : undefined,
+      ));
+    });
+    app.post('/v1/broker/integrations/:integrationId/agent-metadata', async(request, response) => {
+      const identity = serviceIdentity(request);
+      const body = requiredObject(request.body, 'body');
+      response.json(await localAuthority.integrationMetadataForAgent(
+        identity.serviceId,
+        identity.token,
+        requiredObject(body.claims, 'claims') as unknown as BrokerClaims,
+        requiredString(request.params.integrationId, 'integrationId'),
+        requiredString(body.accountId, 'accountId'),
       ));
     });
     app.post('/v1/broker/website-login/fill-action', async(request, response) => {
