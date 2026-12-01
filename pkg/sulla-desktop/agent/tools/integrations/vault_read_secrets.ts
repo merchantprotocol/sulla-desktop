@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { integrations } from '../../integrations/catalog';
 import { getIntegrationService } from '../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
@@ -18,7 +19,14 @@ import { getExtensionService } from '@pkg/agent/services/ExtensionService';
 export class IntegrationGetCredentialsWorker extends BaseTool {
   name = '';
   description = '';
-  private readonly credentialAccess = new AgentCredentialAccess();
+
+  constructor(
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+  ) {
+    super();
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { account_type, include_secrets } = input;
 
@@ -45,8 +53,9 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       await service.initialize();
 
-      // List all accounts for this integration
-      const accounts = await service.getAccounts(account_type);
+      // List all accounts for this integration this agent may know about
+      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
+      const accounts = await this.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
       const catalogProperties = catalogEntry.properties ?? [];
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
 
@@ -65,7 +74,6 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       }
 
       responseString += `Accounts: ${ accounts.length }\n\n`;
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
 
       for (const acct of accounts) {
         const status = await service.getConnectionStatus(account_type, acct.account_id);
@@ -152,5 +160,25 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
         };
       }
     }
+  }
+
+  /**
+   * Website logins carry an agent allow-list: an agent outside it does not learn the login
+   * exists (no label, no id, no default marker), the same check vault/list and vault/autofill use.
+   */
+  private async visibleAccounts<T extends { account_id: string }>(
+    service: ReturnType<typeof getIntegrationService>, accountType: string, accounts: T[], agentId: string,
+  ): Promise<T[]> {
+    if (accountType !== 'website') return accounts;
+    const visible: T[] = [];
+    for (const account of accounts) {
+      const storedValues: Record<string, string> = {};
+      // Strict: only strict website reads carry the agents allow-list; a read failure fails closed.
+      for (const value of await service.getFormValues(accountType, account.account_id, { strict: true })) storedValues[value.property] = value.value;
+      const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
+      const level = this.credentialAccess.levelFor({ storedLevel: agents === null ? 'none' : storedValues['llm_access'], agentId, agents });
+      if (level !== 'none') visible.push(account);
+    }
+    return visible;
   }
 }
