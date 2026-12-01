@@ -67,7 +67,7 @@ export class BrokerRequestPreparer {
     input: BrokerExecuteRequest,
     serviceId: string,
     token: string | undefined,
-    timeline?: CallTimeline,
+    timeline?: CallTimeline, signal?: AbortSignal,
   ): Promise<PreparedBrokerRequest> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.validateBrokerRequestIdentity(input, serviceId, token));
     else this.validateBrokerRequestIdentity(input, serviceId, token);
@@ -78,7 +78,9 @@ export class BrokerRequestPreparer {
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
     if (input.claims.sub !== keys.userId) throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
-    const target = await this.host.parts.upstream.validateTarget(input.url, timeline);
+    signal?.throwIfAborted();
+    const target = await this.host.parts.upstream.validateTarget(input.url, timeline, signal);
+    signal?.throwIfAborted();
     let catalogDecision = null;
     if (['catalog.http', 'mcp.http'].includes(input.operation)) {
       try {
@@ -109,6 +111,7 @@ export class BrokerRequestPreparer {
       };
     }
     const item = await this.loadBrokerItem(input, input.operation.startsWith('oauth.') ? null : target.hostname, false, timeline);
+    signal?.throwIfAborted();
     const encryptedItem = { version: 1 as const, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key };
     const plaintextText = timeline
       ? await timeline.measureAsync('decryptMs', () => this.host.openItemText(
