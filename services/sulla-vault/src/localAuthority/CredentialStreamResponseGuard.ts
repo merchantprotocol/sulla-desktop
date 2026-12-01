@@ -171,7 +171,7 @@ export class CredentialStreamResponseGuard {
   }
 
   private unsupported(message: string): LocalVaultError {
-    return new LocalVaultError('invalid_upstream_response', 502, message);
+    return new LocalVaultError('invalid_upstream_response', 502, message, 'response_uninspectable');
   }
 }
 
@@ -189,12 +189,12 @@ class CredentialTextMatcher {
     const combined = this.pending + value;
     if (rejectUnsupportedEncoding && BrokerCredentialFields.hasUnsupportedTextEncoding(combined)) {
       this.pending = '';
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation', 'response_uninspectable');
     }
     const match = this.firstMatch(combined);
     if (match >= 0) {
       this.pending = '';
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
     }
     const safeLength = Math.max(0, combined.length - this.lookBehind);
     const safe = combined.slice(0, safeLength);
@@ -205,7 +205,7 @@ class CredentialTextMatcher {
   finish(): string {
     if (this.firstMatch(this.pending) >= 0) {
       this.pending = '';
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
     }
     const safe = this.pending;
     this.pending = '';
