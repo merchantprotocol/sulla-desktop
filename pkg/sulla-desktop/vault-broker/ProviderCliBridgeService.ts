@@ -12,6 +12,8 @@ import { vaultHealthMonitor, VaultHealthMonitor } from './vaultHealth';
 import type { ProviderCliBridgeOptions, ProviderCliBridgeLease, ProviderCliBridgeIdentity, ProviderCliOpaqueConfig } from './providerCliBridge';
 import { providerBridgeActivity } from './ProviderBridgeActivity';
 import { ProviderModelAvailability } from './ProviderModelAvailability';
+import { ProviderLimitSignal } from './ProviderLimitSignal';
+import type { ProviderLimitError } from './ProviderLimitSignal';
 
 const console = globalThis.console;
 const RETRY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -77,8 +79,11 @@ export class ProviderCliBridgeService {
     return Math.min(Math.max(Math.ceil((date - Date.now()) / 1000), 0), 24 * 60 * 60);
   }
 
-  /** The bounded provider error body's `error.code` and `error.message` (or top-level `message`). */
-  private openAIError(chunks: readonly Buffer[], byteCount: number): { code?: string; message?: string } | undefined {
+  /**
+   * The bounded provider error body's `error.code`, `error.type`, `error.message`
+   * (or top-level `message`) and, for a Codex usage cap, when it resets.
+   */
+  private openAIError(chunks: readonly Buffer[], byteCount: number): (ProviderLimitError & { message?: string }) | undefined {
     if (byteCount === 0) return undefined;
     let parsed: unknown;
     try {
@@ -93,15 +98,28 @@ export class ProviderCliBridgeService {
       : undefined;
     const message = providerError ? providerError.message : body.message;
     const code = providerError?.code;
+    const type = providerError?.type;
+    const resetsInSeconds = providerError
+      ? ProviderLimitSignal.resetsInSeconds(providerError.resets_in_seconds ?? null, providerError.resets_at ?? null, Date.now())
+      : undefined;
     return {
       ...(typeof code === 'string' && code.trim() ? { code: code.trim() } : {}),
+      ...(typeof type === 'string' && type.trim() ? { type: type.trim() } : {}),
       ...(typeof message === 'string' && message.trim() ? { message } : {}),
+      ...(resetsInSeconds !== undefined ? { resetsInSeconds } : {}),
     };
   }
 
-  private openAIErrorReason(chunks: readonly Buffer[], byteCount: number): string | undefined {
-    const message = this.openAIError(chunks, byteCount)?.message;
-    return message ? this.safeOpenAIReason(message) : undefined;
+  /**
+   * Log-safe diagnostics for a Codex 429/503: only the provider's error code
+   * token (e.g. `rate_limit_exceeded`, `usage_limit_reached`) and reset time,
+   * never its message text.
+   */
+  private limitNote(limit: ReturnType<typeof ProviderLimitSignal.fromProviderError>): string {
+    if (!limit) return '';
+    return `${ limit.code ? ` openai_code=${ limit.code }` : '' }` +
+      `${ limit.usageLimit ? ' failure=usage_limit' : '' }` +
+      `${ limit.resetsInSeconds !== undefined ? ` resets_in=${ limit.resetsInSeconds }s` : '' }`;
   }
 
   private safeOpenAIReason(reason: string): string | undefined {
@@ -348,7 +366,14 @@ export class ProviderCliBridgeService {
           }
         }
         if (captureProviderReason) {
-          openAIReason = this.openAIErrorReason(providerErrorChunks, providerErrorBytes);
+          const providerError = this.openAIError(providerErrorChunks, providerErrorBytes);
+          const limit = ProviderLimitSignal.fromProviderError(providerError);
+          const limitNote = this.limitNote(limit);
+          failureNote += limitNote;
+          console.warn(`[ProviderCliBridge] upstream ${ definition.integration } ${ upstreamPath } returned ${ status }` +
+            `${ limitNote || ' openai_code=unknown' }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }` +
+            `${ limit?.usageLimit ? ' (the connected ChatGPT account hit its plan usage limit)' : '' }`);
+          openAIReason = providerError?.message ? this.safeOpenAIReason(providerError.message) : undefined;
           if (openAIReason) providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
             status: status as 429 | 503,
             reason: openAIReason,
