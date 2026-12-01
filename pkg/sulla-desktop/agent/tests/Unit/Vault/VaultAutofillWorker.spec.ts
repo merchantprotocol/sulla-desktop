@@ -398,11 +398,11 @@ describe('VaultAutofillWorker', () => {
   });
 
   // risk: sign-in — a valid item ID still cannot be used on a different host.
-  it('refuses a valid item ID when the requested host differs from its saved host', async() => {
+  it('refuses a valid item ID when the page host differs from its saved host', async() => {
     const created = await createAgentWebsiteLogin();
-    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture, targetUrl: 'https://other.example.test/sign-in' });
 
-    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId, origin: 'https://other.example.test' });
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId });
 
     expect(result.successBoolean).toBe(false);
     expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
