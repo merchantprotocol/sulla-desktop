@@ -31,6 +31,26 @@ export interface AgentJobMessage {
   deliveredAt?:  number;
 }
 
+/** Captured by trusted question creation; not reconstructed from a delivery request or the current slot. */
+export interface DelegatedDecisionCustody {
+  readonly jobId: string;
+  readonly taskIndex: number;
+  readonly threadId: string;
+  readonly generation: number;
+}
+
+export type DelegatedDecisionMailState = 'pending' | 'claimed' | 'consumed' | 'unavailable';
+
+export interface DelegatedDecisionMessage {
+  readonly id: string;
+  readonly custody: DelegatedDecisionCustody;
+  readonly message: string;
+}
+
+export interface DelegatedDecisionClaim extends DelegatedDecisionMessage {
+  readonly claimId: string;
+}
+
 export interface AgentJobCheckin {
   step:         string;
   summary:      string;
@@ -58,6 +78,12 @@ export class AgentJobMessagingModel {
   static readonly taskForThread = agentJobProvider.messaging.taskForThread.bind(agentJobProvider.messaging);
   static readonly targetsForJob = agentJobProvider.messaging.targetsForJob.bind(agentJobProvider.messaging);
   static readonly queueMessage = agentJobProvider.messaging.queueMessage.bind(agentJobProvider.messaging);
+  static readonly enqueueDecisionMessage = agentJobProvider.messaging.enqueueDecisionMessage.bind(agentJobProvider.messaging);
+  static readonly decisionMessageState = agentJobProvider.messaging.decisionMessageState.bind(agentJobProvider.messaging);
+  static readonly pendingDecisionMessageIds = agentJobProvider.messaging.pendingDecisionMessageIds.bind(agentJobProvider.messaging);
+  static readonly claimDecisionMessage = agentJobProvider.messaging.claimDecisionMessage.bind(agentJobProvider.messaging);
+  static readonly consumeDecisionMessage = agentJobProvider.messaging.consumeDecisionMessage.bind(agentJobProvider.messaging);
+  static readonly releaseUnsubmittedDecisionMessage = agentJobProvider.messaging.releaseUnsubmittedDecisionMessage.bind(agentJobProvider.messaging);
   static readonly pendingMessagesForThread = agentJobProvider.messaging.pendingMessagesForThread.bind(agentJobProvider.messaging);
   static readonly markMessagesDelivered = agentJobProvider.messaging.markMessagesDelivered.bind(agentJobProvider.messaging);
   static readonly appendCheckin = agentJobProvider.messaging.appendCheckin.bind(agentJobProvider.messaging);
