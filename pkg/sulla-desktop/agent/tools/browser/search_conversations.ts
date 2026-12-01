@@ -8,6 +8,8 @@ import readline from 'node:readline';
 
 import { BaseTool, ToolResponse } from '../base';
 
+import { LogSecretScrubber } from '@pkg/agent/services/LogSecretScrubber';
+
 import { ConversationThreadStore } from '@pkg/agent/database/models/ConversationThreadStore';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
@@ -26,11 +28,12 @@ const TOOL_STEP_SUMMARY_CHAR_CAP = 250;
  * plain text. Tool-use / tool-result / image blocks are collapsed to short
  * placeholders — the recall agent wants the dialogue, not tool plumbing.
  */
-function renderMessageText(content: any): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
+function renderMessageText(content: any, secrets: LogSecretScrubber): string {
+  const safeContent = secrets.redact(content);
+  if (typeof safeContent === 'string') return safeContent;
+  if (Array.isArray(safeContent)) {
     const parts: string[] = [];
-    for (const block of content) {
+    for (const block of safeContent) {
       if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
       else if (block?.type === 'tool_use') parts.push(`[tool_use: ${ block.name || 'tool' }]`);
       else if (block?.type === 'tool_result') parts.push('[tool_result]');
@@ -38,8 +41,8 @@ function renderMessageText(content: any): string {
     }
     return parts.join('\n');
   }
-  if (content == null) return '';
-  try { return JSON.stringify(content); } catch { return String(content); }
+  if (safeContent == null) return '';
+  try { return JSON.stringify(safeContent); } catch { return String(safeContent); }
 }
 
 /**
@@ -47,12 +50,12 @@ function renderMessageText(content: any): string {
  * Keeps the most RECENT messages (that's where decisions/outcomes live), caps
  * each turn, and trims from the front to stay under the char budget.
  */
-function buildTranscript(messages: Array<{ role?: string; content?: any }>): string {
+function buildTranscript(messages: Array<{ role?: string; content?: any }>, secrets: LogSecretScrubber): string {
   const recent = messages.slice(-MESSAGES_DEFAULT_LIMIT);
   const lines: string[] = [];
   for (const m of recent) {
-    const role = (m?.role || 'user').toUpperCase();
-    let text = renderMessageText(m?.content).trim();
+    const role = secrets.scrub(String(m?.role || 'user')).toUpperCase();
+    let text = secrets.scrub(renderMessageText(m?.content, secrets)).trim();
     if (!text) continue;
     if (text.length > PER_MESSAGE_CHAR_CAP) text = `${ text.slice(0, PER_MESSAGE_CHAR_CAP) }… [truncated]`;
     lines.push(`${ role }: ${ text }`);
@@ -73,11 +76,12 @@ type LogTranscript = {
 type TranscriptFileSystem = Pick<typeof fs, 'existsSync' | 'createReadStream'>;
 type TranscriptLineReader = Pick<typeof readline, 'createInterface'>;
 
-/** Reads durable conversation events and keeps logged tool redaction markers intact. */
+/** Reads durable conversation events, scrubbing credentials from every message, command, input and result. */
 class ConversationLogTranscriptReader {
   constructor(
     private readonly fileSystem: TranscriptFileSystem = fs,
     private readonly lineReader: TranscriptLineReader = readline,
+    private readonly secrets: LogSecretScrubber = new LogSecretScrubber(),
   ) {}
 
   async readLogTranscript(logFile: string): Promise<LogTranscript> {
@@ -104,7 +108,7 @@ class ConversationLogTranscriptReader {
         }
 
         if (event.type === 'message' && event.role && event.content != null) {
-          messages.push({ role: event.role, content: event.content });
+          messages.push({ role: event.role, content: this.scrubContent(event.content) });
         } else if (event.type === 'tool_call') {
           messages.push({ role: 'assistant', content: this.renderToolCall(event) });
         } else if (event.type === 'graph_completed') {
@@ -126,9 +130,20 @@ class ConversationLogTranscriptReader {
     };
   }
 
+  /** Message text is scrubbed; non-text blocks keep their shape with credential-named fields redacted. */
+  private scrubContent(content: unknown): unknown {
+    if (typeof content === 'string') return this.secrets.scrub(content);
+    if (Array.isArray(content)) {
+      return content.map(block => (block?.type === 'text' && typeof block.text === 'string'
+        ? { ...block, text: this.secrets.scrub(block.text) }
+        : this.secrets.redact(block)));
+    }
+    return this.secrets.redact(content);
+  }
+
   private renderToolCall(event: any): string {
-    const toolName = typeof event.toolName === 'string' && event.toolName.trim() ? event.toolName : 'tool';
-    const args = event.args;
+    const toolName = typeof event.toolName === 'string' && event.toolName.trim() ? this.secrets.scrub(event.toolName) : 'tool';
+    const args = this.secrets.redact(event.args) as any;
     const command = args && typeof args === 'object' && typeof args.command === 'string' ? args.command : undefined;
     const extraArgs = command !== undefined && args && typeof args === 'object'
       ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'command'))
@@ -137,8 +152,8 @@ class ConversationLogTranscriptReader {
     const inputSummary = command !== undefined
       ? `${ toolName === 'command_execution' ? 'Command' : `Command (${ toolName })` }: ${ command }${ extraInput }`
       : `Tool: ${ toolName }${ args == null ? '' : ` · input: ${ this.stringify(args) }` }`;
-    const input = this.truncate(inputSummary);
-    const result = event.result == null ? '' : ` · result: ${ this.truncate(this.stringifyResult(event.result)) }`;
+    const input = this.truncate(this.secrets.scrub(inputSummary));
+    const result = event.result == null ? '' : ` · result: ${ this.truncate(this.secrets.scrub(this.stringifyResult(this.secrets.redact(event.result)))) }`;
     return `${ input }${ result }`;
   }
 
@@ -173,13 +188,27 @@ class ConversationLogTranscriptReader {
 export class SearchConversationsWorker extends BaseTool {
   name = '';
   description = '';
-  private readonly logTranscriptReader = new ConversationLogTranscriptReader();
+  private readonly secrets: LogSecretScrubber;
+  private readonly logTranscriptReader: ConversationLogTranscriptReader;
+
+  constructor(secrets = new LogSecretScrubber()) {
+    super();
+    this.secrets = secrets;
+    this.logTranscriptReader = new ConversationLogTranscriptReader(fs, readline, secrets);
+  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
-      const action = (input.action as string) || 'search';
+      return this.scrubResponse(await this.performAction(input));
+    } catch (error) {
+      return this.scrubResponse({ successBoolean: false, responseString: `Conversation search failed: ${ (error as Error).message }` });
+    }
+  }
 
-      switch (action) {
+  private async performAction(input: any): Promise<ToolResponse> {
+    const action = (input.action as string) || 'search';
+
+    switch (action) {
       case 'search': {
         if (!input.query) {
           return { successBoolean: false, responseString: '"query" is required for search action.' };
@@ -338,7 +367,7 @@ export class SearchConversationsWorker extends BaseTool {
           };
         }
 
-        const transcript = buildTranscript(messages);
+        const transcript = buildTranscript(messages, this.secrets);
         const completeness = logTranscript && !logTranscript.complete
           ? ` INCOMPLETE TRANSCRIPT: ${ logTranscript.incompleteReason }.`
           : '';
@@ -352,9 +381,11 @@ export class SearchConversationsWorker extends BaseTool {
 
       default:
         return { successBoolean: false, responseString: `Unknown action: ${ action }. Use search, recent, get, or messages.` };
-      }
-    } catch (error) {
-      return { successBoolean: false, responseString: `Conversation search failed: ${ (error as Error).message }` };
     }
+  }
+
+  /** Scrub the complete tool response, including metadata added by future action paths. */
+  private scrubResponse(response: ToolResponse): ToolResponse {
+    return this.secrets.redact(response) as ToolResponse;
   }
 }
