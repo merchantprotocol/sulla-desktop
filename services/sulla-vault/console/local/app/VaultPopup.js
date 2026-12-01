@@ -63,17 +63,18 @@ export class VaultPopup {
     const result = await this.api('/v1/human/items');
     this.index = new PopupLoginIndex(result.items || [], this.targetOrigin);
     input.oninput = () => this.renderList(input.value);
-    this.renderList('');
+    // Keep anything typed while the items were loading.
+    this.renderList(input.value);
   }
 
   renderList(query) {
     const { site, others } = this.index.groups(query);
     const searching = !!String(query).trim();
-    const siteHost = this.targetOrigin ? new URL(this.targetOrigin).hostname : 'this page';
+    const siteHost = this.index.siteHost;
     this.list.replaceChildren();
-    const siteHeader = this.heading('lock', 'Logins for '); const host = this.document.createElement('b'); host.textContent = siteHost; siteHeader.append(host);
+    const siteHeader = this.heading('lock', 'Logins for '); const host = this.document.createElement('b'); host.textContent = siteHost || 'this page'; siteHeader.append(host);
     this.list.append(siteHeader);
-    if (!this.targetOrigin) this.list.append(this.notice('Open a web page before choosing a login.', true));
+    if (!siteHost) this.list.append(this.notice('Open a web page before choosing a login.', true));
     else if (!site.length) this.list.append(this.notice(searching ? 'No logins for this site match your search.' : 'No saved logins match this site.'));
     site.forEach((item, index) => this.list.append(this.row(item, index === 0)));
     this.list.append(this.heading('list', 'All logins'));

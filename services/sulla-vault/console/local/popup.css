@@ -4,8 +4,10 @@
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 */
-/* Popup styles live in a file: the console CSP (style-src 'self') blocks inline <style>. */
-  body { width: 380px; height: 770px; overflow: hidden; background: var(--paper); font-size: 13px; }
+/* Popup styles live in a file: the console CSP (style-src 'self') blocks inline <style>.
+   Loaded after local.css (shared tokens and atoms), so these popup rules win.
+   The body fills the host view so the login list scrolls inside it. */
+  body { width: 380px; height: 100vh; overflow: hidden; background: var(--paper); font-size: 13px; }
   .pop { height: 100%; display: flex; flex-direction: column; }
   .ph { display: flex; align-items: center; gap: 10px; padding: 14px 14px 12px; border-bottom: 1px solid var(--hair); background: rgba(255,255,255,.6); }
   .mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; color: #fff; background: linear-gradient(145deg, var(--accent-2), #2f6a87); box-shadow: 0 0 14px rgba(58,127,160,.35); }
@@ -20,6 +22,8 @@
   .site b { color: var(--accent); letter-spacing: .04em; text-transform: none; font-size: 11.5px; }
   .match { display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; border-radius: 14px; border: 1px solid var(--hair); background: rgba(255,255,255,.75); }
   .match.top { border-color: rgba(80,150,179,.4); background: linear-gradient(160deg, rgba(58,127,160,.11), rgba(255,255,255,.8)); }
+  /* local.css styles the console's sticky page header as .top; keep this site's first login in the list flow. */
+  .match.top { position: static; top: auto; z-index: auto; flex: 0 1 auto; backdrop-filter: none; }
   .match .m { flex: 1; min-width: 0; }
   .match .m b { display: flex; align-items: center; gap: 6px; font-size: 13px; }
   .match .m span { display: block; font-size: 11.5px; color: var(--read-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }

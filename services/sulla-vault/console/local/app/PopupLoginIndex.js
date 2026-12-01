@@ -8,15 +8,22 @@
 export class PopupLoginIndex {
   constructor(items, targetOrigin = '') {
     this.items = Array.isArray(items) ? items : [];
-    this.targetOrigin = targetOrigin || '';
+    // Only a real http(s) origin is a site; 'null', opaque or unparsable origins mean "no site".
+    this.targetOrigin = this.webOrigin(targetOrigin);
   }
 
-  /** This site's matches first (unchanged rule: any item with a URI on this origin), then all other logins by name. */
+  /** Hostname of the page's site, or '' when the page has no web origin. */
+  get siteHost() {
+    return this.targetOrigin ? new URL(this.targetOrigin).hostname : '';
+  }
+
+  /** This site's logins first (any login with a URI on this exact origin), then all other logins by name. */
   groups(query = '') {
     const needle = String(query).trim().toLowerCase();
-    const site = this.targetOrigin ? this.items.filter(item => this.matchesSite(item)) : [];
-    const others = this.items
-      .filter(item => item.type === 'login' && !site.includes(item))
+    const logins = this.items.filter(item => item?.type === 'login');
+    const site = this.targetOrigin ? logins.filter(item => this.matchesSite(item)) : [];
+    const others = logins
+      .filter(item => !site.includes(item))
       .sort((a, b) => this.label(a).localeCompare(this.label(b), undefined, { sensitivity: 'base' }));
     const keep = item => !needle || this.searchText(item).includes(needle);
     return { site: site.filter(keep), others: others.filter(keep) };
@@ -38,6 +45,13 @@ export class PopupLoginIndex {
 
   hosts(item) {
     return (item.uris || []).map(entry => this.host(entry?.uri)).filter(Boolean);
+  }
+
+  webOrigin(value) {
+    try {
+      const url = new URL(String(value || ''));
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
+    } catch { return ''; }
   }
 
   origin(uri) {
