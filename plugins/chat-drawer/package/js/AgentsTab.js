@@ -3,10 +3,12 @@
 // Read-only: no message, stop or nudge controls (those stay in the built-in drawer).
 import { TabController } from './TabController.js';
 
-const LIVE = new Set(['running', 'blocked', 'parked']);
 const STATUS_TEXT = { running: 'Running', parked: 'Parked', blocked: 'Blocked', done: 'Done', failed: 'Failed', stopped: 'Stopped' };
 
 export class AgentsTab extends TabController {
+  /** Statuses that still count as in progress (everything else is finished). */
+  static LIVE_STATUSES = Object.freeze(['running', 'blocked', 'parked']);
+
   /** @param forYou { count(): number, open(): void } — the For You tab's open count and a way to show it */
   constructor(options, forYou) {
     super({ ...options, id: 'sulla', label: 'Sulla', topic: 'chat.agents', what: 'the agents' });
@@ -24,9 +26,9 @@ export class AgentsTab extends TabController {
 
   emptyText() { return 'Nothing running in this chat.' }
 
-  live() { return this.data.filter(row => LIVE.has(row.status)) }
+  live() { return this.data.filter(row => AgentsTab.LIVE_STATUSES.includes(row.status)) }
 
-  finished() { return this.data.filter(row => !LIVE.has(row.status)) }
+  finished() { return this.data.filter(row => !AgentsTab.LIVE_STATUSES.includes(row.status)) }
 
   /** "Needs you · 2 running · 1 done" — the one line the built-in drawer leads with. */
   summary() {

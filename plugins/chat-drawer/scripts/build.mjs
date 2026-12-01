@@ -70,10 +70,8 @@ class ChatDrawerBuild {
 
 const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(pluginDir, '..', '..');
-let esbuild;
-try {
-  esbuild = await import('esbuild');
-} catch {
+const esbuild = await import('esbuild').catch(() => null);
+if (!esbuild) {
   console.error('chat-drawer build: esbuild is not installed. Run this from a checkout with the repo dependencies installed.');
   process.exit(2);
 }
