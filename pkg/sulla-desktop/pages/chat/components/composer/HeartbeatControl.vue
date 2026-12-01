@@ -137,6 +137,7 @@ const status = ref<ChatHeartbeatStatus>({
 let clock: ReturnType<typeof setInterval> | null = null;
 const popoverFit = new HeartbeatPopoverFit(window);
 const popoverMaxWidth = ref(360);
+let stopPopoverFitObservation: (() => void) | null = null;
 
 const backendThreadId = computed(() => controller.thread.value.backendThreadId ?? '');
 // The switch follows the chat's saved config so it flips the moment you
@@ -202,8 +203,19 @@ function onBeat(_event: unknown, beat: ChatHeartbeatBeat): void {
   } satisfies HeartbeatMessage);
 }
 
-// Measure on open so the popover fits inside the chat pane, however narrow.
-watch(open, isOpen => { if (isOpen && root.value) popoverMaxWidth.value = popoverFit.maxWidth(root.value); });
+// Keep the popover fitted while the chat pane or viewport is resized.
+function updatePopoverMaxWidth(): void {
+  if (root.value) popoverMaxWidth.value = popoverFit.maxWidth(root.value);
+}
+
+watch(open, isOpen => {
+  stopPopoverFitObservation?.();
+  stopPopoverFitObservation = null;
+  if (!isOpen || !root.value) return;
+
+  updatePopoverMaxWidth();
+  stopPopoverFitObservation = popoverFit.observeResizes(root.value, updatePopoverMaxWidth);
+});
 watch(backendThreadId, threadId => { register(threadId).catch(() => undefined) }, { immediate: true });
 watch(() => controller.isRunning.value, busy => {
   if (registeredThreadId.value) ipcRenderer.invoke('chat-heartbeat:busy', { threadId: registeredThreadId.value, busy }).catch(() => undefined);
@@ -218,6 +230,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopPopoverFitObservation?.();
+  stopPopoverFitObservation = null;
   ipcRenderer.removeListener('chat-heartbeat:status', onStatus);
   ipcRenderer.removeListener('chat-heartbeat:config', onConfig);
   ipcRenderer.removeListener('chat-heartbeat:beat', onBeat);

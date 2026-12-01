@@ -58,4 +58,87 @@ describe('HeartbeatControl popover fit', () => {
       }
     }
   });
+
+  it('recomputes the max width when the open chat pane is narrowed', async() => {
+    // risk: a live ChatPaneDivider resize leaves the popover at its old width and clips Message/Save.
+    const observers: { observed: Set<Element>; trigger: (target: Element) => void; disconnected: () => boolean }[] = [];
+    const originalResizeObserver = window.ResizeObserver;
+    class TestResizeObserver {
+      readonly observed = new Set<Element>();
+      private isDisconnected = false;
+
+      constructor(private readonly callback: ResizeObserverCallback) {
+        observers.push({
+          observed: this.observed,
+          trigger: target => { if (this.observed.has(target)) this.callback([], this as unknown as ResizeObserver) },
+          disconnected: () => this.isDisconnected,
+        });
+      }
+
+      observe(target: Element): void { this.observed.add(target) }
+      unobserve(target: Element): void { this.observed.delete(target) }
+      disconnect(): void { this.isDisconnected = true; this.observed.clear() }
+    }
+
+    Object.defineProperty(window, 'ResizeObserver', { configurable: true, value: TestResizeObserver });
+    const pane = document.createElement('div');
+    let paneBounds = rect(0, 1200);
+    let heartRight = 1110;
+
+    pane.style.overflow = 'hidden';
+    pane.getBoundingClientRect = () => paneBounds;
+    document.body.appendChild(pane);
+    const controller = new ChatController();
+    const wrapper = mount(HeartbeatControl, { attachTo: pane, global: { provide: { [ChatControllerKey as symbol]: controller } } });
+    let didUnmount = false;
+
+    function unmount(): void {
+      if (!didUnmount) {
+        wrapper.unmount();
+        didUnmount = true;
+      }
+    }
+
+    try {
+      const anchor = wrapper.element as HTMLElement;
+
+      anchor.getBoundingClientRect = () => rect(heartRight - 44, heartRight);
+      await wrapper.get('button.heartbeat-heart').trigger('click');
+      await flushPromises();
+
+      const popover = wrapper.get('form.heartbeat-popover').element as HTMLElement;
+
+      expect(parseFloat(popover.style.maxWidth)).toBe(360);
+      expect(observers[0].observed.has(anchor)).toBe(true);
+      expect(observers[0].observed.has(pane)).toBe(true);
+
+      paneBounds = rect(220, 620);
+      heartRight = 530;
+      observers.forEach(observer => observer.trigger(pane));
+      await flushPromises();
+
+      expect(parseFloat(popover.style.maxWidth)).toBe(294);
+
+      paneBounds = rect(400, 700);
+      heartRight = 480;
+      window.dispatchEvent(new Event('resize'));
+      await flushPromises();
+      expect(parseFloat(popover.style.maxWidth)).toBe(64);
+
+      await wrapper.get('button.heartbeat-heart').trigger('click');
+      await flushPromises();
+      expect(observers[0].disconnected()).toBe(true);
+
+      await wrapper.get('button.heartbeat-heart').trigger('click');
+      await flushPromises();
+      expect(observers).toHaveLength(2);
+      unmount();
+      expect(observers[1].disconnected()).toBe(true);
+    } finally {
+      unmount();
+      pane.remove();
+      if (originalResizeObserver) Object.defineProperty(window, 'ResizeObserver', { configurable: true, value: originalResizeObserver });
+      else Reflect.deleteProperty(window, 'ResizeObserver');
+    }
+  });
 });

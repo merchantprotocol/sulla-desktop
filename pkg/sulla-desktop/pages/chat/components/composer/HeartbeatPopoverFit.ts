@@ -9,7 +9,7 @@
 // past either side of the pane.
 export class HeartbeatPopoverFit {
   constructor(
-    private readonly viewport: Window,
+    private readonly viewport: Window & typeof globalThis,
     private readonly preferredWidth = 360,
     private readonly gutter = 16,
   ) {}
@@ -20,6 +20,25 @@ export class HeartbeatPopoverFit {
     const left = clip ? clip.getBoundingClientRect().left : 0;
 
     return Math.max(0, Math.min(this.preferredWidth, right - Math.max(left, 0) - this.gutter));
+  }
+
+  observeResizes(anchor: HTMLElement, onResize: () => void): () => void {
+    const ResizeObserverConstructor = this.viewport.ResizeObserver;
+    const observer = ResizeObserverConstructor ? new ResizeObserverConstructor(() => onResize()) : null;
+    const clippingAncestor = this.clippingAncestor(anchor);
+
+    observer?.observe(anchor);
+    if (clippingAncestor) observer?.observe(clippingAncestor);
+    this.viewport.addEventListener('resize', onResize);
+
+    let active = true;
+
+    return () => {
+      if (!active) return;
+      active = false;
+      observer?.disconnect();
+      this.viewport.removeEventListener('resize', onResize);
+    };
   }
 
   private clippingAncestor(element: HTMLElement): HTMLElement | null {
