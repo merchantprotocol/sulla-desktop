@@ -12,7 +12,7 @@ const server: ConversationServer = { id: 'srv-1', name: 'Recipes', visibility: '
 
 /** Fakes the IPC port and the servers controller; owner/admin is decided by the supplied manager ids. */
 const setup = (result: ConversationServerProfileUpdateResult = { ok: true, profile: { name: 'Recipes', description: '', agentPolicy: 'free', a2aEnabled: true } }, managers = ['owner']) => {
-  const ipc: ConversationServerProfileIpc = { support: vi.fn(async() => true), update: vi.fn(async() => result) };
+  const ipc: ConversationServerProfileIpc = { support: vi.fn(async() => 'supported' as const), update: vi.fn(async() => result) };
   const servers = { server, canManage: (userId: string) => managers.includes(userId), load: vi.fn(async() => undefined) };
   return { ipc, servers, controller: new ConversationServerProfileController(ipc, servers) };
 };
@@ -44,6 +44,40 @@ describe('ConversationServerProfileController', () => {
       expect(controller.state.error).toContain(text);
       expect(servers.load).not.toHaveBeenCalled();
     }
+  });
+
+  it('keeps "who can find it" to the owner: an admin may save other fields but never a discovery change', async() => {
+    // risk: permissions; Cloud lets only the owner list or unlist a server, so an admin's discovery write must never be sent
+    const { ipc, controller } = setup(undefined, ['owner', 'admin-1']);
+    expect([controller.canChangeDiscovery('owner'), controller.canChangeDiscovery('admin-1')]).toEqual([true, false]);
+    expect(await controller.save({ discovery: 'listed', agentPolicy: 'free' }, 'admin-1')).toBe(false);
+    expect(ipc.update).not.toHaveBeenCalled();
+    expect(controller.state.error).toBe('Only the server owner can change who can find it.');
+    expect(await controller.save({ agentPolicy: 'free' }, 'admin-1')).toBe(true);
+    expect(ipc.update).toHaveBeenCalledWith({ serverId: 'srv-1', changes: { agentPolicy: 'free' } });
+  });
+
+  it('shows Cloud\'s specific refusals in plain words', async() => {
+    // risk: data accuracy; a lost race or listing refusal must tell the owner what to do, not a generic failure
+    for (const [code, text] of [
+      ['conflict', 'Someone else changed this server. Reopen settings and try again.'],
+      ['listing_required', 'Add a description and category before listing this server.'],
+      ['invalid_transition', 'An invite-only server can\'t be made joinable by ID.'],
+    ] as const) {
+      const { controller } = setup({ ok: false, code });
+      expect(await controller.save({ agentPolicy: 'free' }, 'owner')).toBe(false);
+      expect(controller.state.error).toBe(text);
+    }
+  });
+
+  it('reports an unreachable support check as unreachable, not as a Cloud without profiles', async() => {
+    // risk: honest degradation; an outage must not be described as missing support
+    const { ipc, controller } = setup();
+    (ipc.support as ReturnType<typeof vi.fn>).mockResolvedValueOnce('unreachable');
+    await controller.checkSupport();
+    expect(controller.state.support).toBe('unreachable');
+    await controller.checkSupport();
+    expect(controller.state.support).toBe('supported');
   });
 
   it('hides editing entirely when the build has no profile IPC and reports support honestly', async() => {
