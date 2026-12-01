@@ -27,6 +27,7 @@ export interface AgentTaskTranscriptOpenedLog {
 /** Opens conversation JSONL logs inside the logs directory for bounded, newest-first paging. */
 export class AgentTaskTranscriptLogReader {
   private static readonly BLOCK_BYTES = 64 * 1024;
+  private static readonly MAX_ENTRY_BYTES = 256 * 1024;
   private readonly files: TranscriptFileSystem;
   private readonly mapper: AgentTaskTranscriptLogEventMapper;
 
@@ -116,7 +117,9 @@ export class AgentTaskTranscriptLogReader {
     const pieces: Buffer[] = [];
     let position = offset;
     while (position < size) {
-      const buffer = Buffer.alloc(Math.min(AgentTaskTranscriptLogReader.BLOCK_BYTES, size - position));
+      const remaining = AgentTaskTranscriptLogReader.MAX_ENTRY_BYTES - (position - offset);
+      if (remaining <= 0) return null;
+      const buffer = Buffer.alloc(Math.min(AgentTaskTranscriptLogReader.BLOCK_BYTES, remaining, size - position));
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
       if (!bytesRead) return null;
       const bytes = buffer.subarray(0, bytesRead);
