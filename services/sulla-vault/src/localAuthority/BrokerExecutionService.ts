@@ -69,17 +69,20 @@ export class BrokerExecutionService {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);
       }
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
+      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline, signal);
+      signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
+        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline, signal,
       );
+      signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
+      signal?.throwIfAborted();
       return result;
     } catch (error) {
       timeline?.fail(error);
-      if (error instanceof LocalVaultError) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
+      if (error instanceof LocalVaultError && error !== signal?.reason) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
       throw error;
     }
   }
