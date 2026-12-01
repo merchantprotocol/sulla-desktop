@@ -318,11 +318,12 @@ export class PendingDecisionRepository {
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
         AND (
-          -- Routed retries replay the exact settlement, even if inbox-backed delivery left its status open.
-          (record ? 'route' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active'
+          -- Interrupted retries replay the exact saved settlement, even if delivery left its status open.
+          (record->>'answerDelivery'='interrupted' AND record->>'attention'='active'
             AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb
             AND (record->>'settledAt')::bigint IS NOT DISTINCT FROM $14::bigint)
-          OR ((NOT (record ? 'route') OR record->>'answerDelivery' IS DISTINCT FROM 'interrupted')
+          OR ((record->>'answerDelivery' IS DISTINCT FROM 'interrupted'
+              OR COALESCE(record->'answers','[]'::jsonb) IN ('[]'::jsonb,'null'::jsonb))
             AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
               OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
               OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))))

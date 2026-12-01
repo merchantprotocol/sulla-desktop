@@ -497,9 +497,9 @@ export class DecisionService {
     if (actor.kind === 'agent' && (!agentHolder || !agentAction || !await this.escalation.authorize(record, actor, agentAction))) {
       return { settled: false, reason: 'Only the authorized holder may take that action.' };
     }
-    // An interrupted routed answer is already recorded. Retry delivery, not the decision.
-    if (!entry && record.kind === 'question' && record.route && record.attention === 'active' &&
-        record.answerDelivery === 'interrupted' && response.action === 'answered') {
+    // An interrupted saved answer is already recorded. Retry delivery, not the decision.
+    if (!entry && record.kind === 'question' && record.attention === 'active' &&
+        record.answerDelivery === 'interrupted' && response.action === 'answered' && (record.route || record.answers?.length)) {
       if (!record.answers?.length || !record.answeredBy) return { settled: false, reason: 'No saved answer is available to retry.' };
       const receipt = await this.lateAnswerHandler.handle(record, { ...response, answers: record.answers });
       const updated = await this.pendingDecisions.findById(record.id);

@@ -59,7 +59,8 @@ export class LateDecisionAnswerHandler {
     // Normal settlement paths supply the verified actor. A legacy settled record
     // without an actor or time is not a new human answer.
     const actor = record.answeredBy ?? { kind: 'human' as const };
-    const settlement = record.settledAt === undefined && record.status !== 'answered' && record.answerDelivery !== 'interrupted'
+    const firstAfterInterruption = record.answerDelivery === 'interrupted' && !record.answers?.length;
+    const settlement = firstAfterInterruption || (record.settledAt === undefined && record.status !== 'answered' && record.answerDelivery !== 'interrupted')
       ? { ...record, settledAt: this.clock() }
       : record;
     const asker = await this.decisions.taskForThread?.(record.conversationId);
