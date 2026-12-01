@@ -25,6 +25,16 @@ suite('PostgresAgentInboxRepository',()=>{
     expect([first.entries.length,second.entries.length].sort()).toEqual([0,1]);
     expect([...first.entries,...second.entries][0].queuedAtMs).toBeGreaterThan(0);
   });
+  it('does not turn claim routing hints into private answer receiver proof',async()=>{ // risk: private content reaches the claim caller's agent
+    const target={channel:'private-receiver-proof',threadId:'thread',agentId:'retry-hint'};
+    const answerId=`decision-answer:proof-${Date.now()}`;
+    const peerId=`peer-proof-${Date.now()}`;
+    await repository.enqueue({target:{channel:target.channel},envelope:{from:'system:decision',kind:'decision',body:'private answer',ids:{messageId:answerId}}});
+    await repository.enqueue({target:{channel:target.channel},envelope:{from:'peer',kind:'peer',body:'ordinary',ids:{messageId:peerId}}});
+    const {entries}=await repository.claim(target,'proof-check');
+    expect(entries.find(entry=>entry.envelope.ids.messageId===answerId)?.target).toEqual({channel:target.channel,threadId:undefined,agentId:undefined});
+    expect(entries.find(entry=>entry.envelope.ids.messageId===peerId)?.target).toEqual(target);
+  });
   it('renews an owned row after its original lease expires so it cannot be reclaimed',async()=>{ // risk: duplicate agent turns during long turns
     const target={channel:'researcher',threadId:'long-turn-thread',agentId:'researcher'};
     const messageId=`renew-${Date.now()}`;

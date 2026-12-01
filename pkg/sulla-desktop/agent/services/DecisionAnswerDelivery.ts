@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
-import type { AgentInboxEntry, AgentInboxTarget } from './AgentInbox';
+import type { AgentInboxEntry, AgentInboxTarget, AgentMessageEnvelope } from './AgentInbox';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 
 export interface DecisionAnswerDeliveryInput {
@@ -8,6 +8,7 @@ export interface DecisionAnswerDeliveryInput {
   attempt: string;
   body: string;
   inputSource: 'keyboard' | 'system';
+  expectedMixedReceiver?: string;
 }
 
 /** Public messages cannot carry receipt authority; only a privately passed mailbox claim can. */
@@ -21,6 +22,10 @@ export class DecisionAnswerDelivery {
     return typeof id === 'string' && id.startsWith('decision-answer:');
   }
 
+  static isAnswerEnvelope({ kind, ids }: AgentMessageEnvelope): boolean {
+    return (kind === 'human' || kind === 'decision') && this.isAnswerId(ids.messageId);
+  }
+
   /** Called only from the private mailbox wake; a reserved ID alone does not identify a decision. */
   static partition(target: AgentInboxTarget, entries: AgentInboxEntry[], render: (entries: AgentInboxEntry[]) => string):
     { answers: DecisionAnswerDeliveryInput[]; ordinary: AgentInboxEntry[]; receiverAgentId?: string } | undefined {
@@ -31,7 +36,7 @@ export class DecisionAnswerDelivery {
     for (const entry of entries) {
       const { envelope } = entry;
       const id = envelope.ids.messageId;
-      if ((envelope.kind !== 'human' && envelope.kind !== 'decision') || !this.isAnswerId(id)) {
+      if (!this.isAnswerEnvelope(envelope)) {
         ordinary.push(entry);
         continue;
       }

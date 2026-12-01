@@ -146,6 +146,72 @@ describe('ordinary inbox answer at graph intake', () => {
     expect(f.start).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('does not steer mismatched peer mail to a live private receiver (remote control: %s)', async(remote) => {
+    // risk: disclosing peer content or dispatching a control to the wrong live agent
+    const f = await answerTurnFixture();
+    f.state.metadata.agentId = f.answer.target.agentId;
+    f.service.hasActiveRun = () => true;
+    f.service.injectActiveParentInput = vi.fn();
+    f.service.wakeRemoteA2aEntry = vi.fn();
+    const answer = { ...f.answer, envelope: { ...f.answer.envelope, kind: 'decision' } };
+    const peer = {
+      target: { ...answer.target, agentId: 'different-agent' },
+      envelope: { kind: 'peer', from: 'reviewer', body: 'Private peer mail',
+        ids: { messageId: 'peer-1', ...(remote ? { remoteA2aStop: {} } : {}) } },
+    };
+    expect(await f.wake([peer, answer])).toBe('deferred');
+    expect(f.service.injectActiveParentInput).not.toHaveBeenCalled();
+    expect(f.service.wakeRemoteA2aEntry).not.toHaveBeenCalled();
+    expect(f.service.dispatchToAgent).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it('defers an idle mixed claim when only a shared transport default is known', async() => {
+    // risk: a named peer or route default is mistaken for the private answer owner
+    const f = await answerTurnFixture();
+    const { ConversationThreadStore } = await import('@pkg/agent/database/models/ConversationThreadStore');
+    const channel = 'sulla-desktop';
+    const target = { channel, threadId: 'thread' };
+    f.state.metadata.agentId = channel;
+    vi.spyOn(ConversationThreadStore, 'findSelectedAgent').mockResolvedValue(channel);
+    const answer = { target, envelope: { ...f.answer.envelope, kind: 'decision' } };
+    const peer = { target: { ...target, agentId: 'different-agent' },
+      envelope: { kind: 'peer', from: 'reviewer', body: 'Private peer mail', ids: { messageId: 'peer-1' } } };
+    f.service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+    expect(await f.service.wakeInbox(target, '', [peer, answer], { runGuardReserved: true })).toBe('deferred');
+    expect(f.service.dispatchToAgent).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it('settles a proven idle answer and releases only the mismatched peer on its original lease', async() => {
+    // risk: a conflicting peer blocks a valid answer or is accidentally acknowledged
+    const f = await answerTurnFixture();
+    const { channel, threadId } = f.answer.target;
+    const answer = { ...f.answer, envelope: { ...f.answer.envelope, kind: 'decision' as const } };
+    const peer = { target: { ...answer.target, agentId: 'different-agent' },
+      envelope: { kind: 'peer' as const, from: 'reviewer', body: 'Private peer mail', ids: { messageId: 'peer-1' } } };
+    const entries = [peer, answer];
+    const acknowledge = vi.fn();
+    const release = vi.fn();
+    const claim = vi.fn(async(target: AgentInboxTarget, owner: string) => ({ target, owner, entries }));
+    const inbox = new AgentInbox({
+      enqueue: vi.fn(), renew: vi.fn(), acknowledge, acknowledgeIds: vi.fn(), release, pendingTargets: vi.fn(),
+      claim,
+    }, {
+      isRunning: () => false,
+      wake: (target, batch, claimed, context) => f.service.wakeInbox(target, batch, claimed, context),
+    }, f.service.inboxRunGuard);
+    f.service.dispatchToAgent = vi.fn((...args: any[]) => f.service.executeReadyTurn(...args));
+    expect(await inbox.flush({ channel, threadId })).toBe(1);
+    expect(claim).toHaveBeenCalledOnce();
+    expect(acknowledge).toHaveBeenCalledExactlyOnceWith({ target: { channel, threadId }, owner: claim.mock.calls[0][1], entries: [answer] });
+    expect(release).toHaveBeenCalledExactlyOnceWith({ target: { channel, threadId }, owner: claim.mock.calls[0][1], entries: [peer] });
+    expect(f.graph.execute).toHaveBeenCalledOnce();
+    expect(DeferredStallInput.actionableMessages(f.state)).toEqual([
+      expect.objectContaining({ id: 'decision-answer:q', content: inbox.render([answer]) }),
+    ]);
+  });
+
   it('does not use ordinary peer entries to override generic inbox routing', async() => {
     const f = await answerTurnFixture();
     const { channel, threadId } = f.answer.target;

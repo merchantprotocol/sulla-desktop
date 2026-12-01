@@ -5,6 +5,8 @@
 import type { PostgresConnection } from '@sulla/foundation/postgres';
 import type { AgentInboxClaim, AgentInboxEntry, AgentInboxRepository, AgentInboxTarget, AgentMessageKind } from '../../services/AgentInbox';
 
+import { DecisionAnswerDelivery } from '../../services/DecisionAnswerDelivery';
+
 const LEASE_SECONDS = 120;
 
 export class PostgresAgentInboxRepository implements AgentInboxRepository {
@@ -70,8 +72,11 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
   }
   private map(row: any, fallback: AgentInboxTarget): AgentInboxEntry {
     const createdAt = row.created_at instanceof Date ? row.created_at.getTime() : Date.parse(String(row.created_at ?? ''));
-    return { target: { channel: row.receiver_channel, threadId: row.receiver_thread_id ?? fallback.threadId, agentId: row.receiver_agent_id ?? (row.kind === 'human' ? undefined : fallback.agentId) },
-      envelope: { from: row.sender, kind: row.kind as AgentMessageKind, body: row.body, ids: row.ids },
+    const envelope = { from: row.sender, kind: row.kind as AgentMessageKind, body: row.body, ids: row.ids };
+    const privateAnswer = DecisionAnswerDelivery.isAnswerEnvelope(envelope);
+    // Claim routing hints are not persisted receiver proof for a private answer.
+    return { target: { channel: row.receiver_channel, threadId: row.receiver_thread_id ?? (privateAnswer ? undefined : fallback.threadId), agentId: row.receiver_agent_id ?? (privateAnswer || row.kind === 'human' ? undefined : fallback.agentId) },
+      envelope,
       ...(Number.isFinite(createdAt) ? { queuedAtMs: createdAt } : {}) };
   }
 }
