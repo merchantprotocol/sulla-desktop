@@ -10,6 +10,7 @@ import type { ConversationChannel, ConversationServer, NotificationLevel } from 
 import type { ConversationServersState } from './ConversationServersController';
 import { MemberRailGrouper } from './MemberRailGrouper';
 import { ConversationRoleNormalizer } from './ConversationRoleNormalizer';
+import { ConversationServerProfileSummary } from './ConversationServerProfileSummary';
 import type { ConversationA2aInfoView } from './components/ConversationA2aInfoPanel.types';
 import type { ConversationChannelSidebarChannelViewModel, ConversationChannelSidebarProps, ConversationSidebarIdentity } from './components/ConversationChannelSidebar.types';
 import type { ConversationMentionCandidate } from './components/ConversationComposer.types';
@@ -34,6 +35,7 @@ export class ConversationServerViewBuilder {
     private readonly grouper: MemberRailGrouper = new MemberRailGrouper(),
     private readonly a2aInfo: ConversationA2aInfoViewBuilder = new ConversationA2aInfoViewBuilder(new MemberRailGrouper()),
     private readonly memberCountLabel: ConversationMemberCountLabel = new ConversationMemberCountLabel(),
+    private readonly profileSummary: ConversationServerProfileSummary = new ConversationServerProfileSummary(),
   ) {}
 
   /** Names for the selected server: org directory first, then the signed-in profile, never a raw id. */
@@ -54,7 +56,7 @@ export class ConversationServerViewBuilder {
   sidebar(
     state: ConversationServersState,
     server: ConversationServer,
-    options: { canManage: boolean; currentUserId: string; relay: RelayState; footer: ConversationSidebarIdentity | null; ui: ConversationSidebarUiState },
+    options: { canManage: boolean; canEditProfile?: boolean; currentUserId: string; relay: RelayState; footer: ConversationSidebarIdentity | null; ui: ConversationSidebarUiState },
   ): ConversationChannelSidebarProps {
     const role = this.roleOf(state, server, options.currentUserId);
     const memberCount = server.visibility === 'organization' ? state.people.length || state.members.length : state.members.length;
@@ -77,6 +79,8 @@ export class ConversationServerViewBuilder {
       selectedChannelId: state.selectedChannelId,
       canCreateChannels: options.canManage,
       serverSettingsOpen: options.ui.serverSettingsOpen,
+      // Owners and admins only (Workers: mayManage); members never see the profile section.
+      serverProfile: options.canManage && options.canEditProfile ? { lines: this.profileSummary.lines(server) } : null,
       footer: options.footer,
     };
   }
