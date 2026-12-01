@@ -168,55 +168,63 @@ export class ConversationHistoryModel {
   }
 
   /**
-   * Insert or upsert a conversation record.
+   * Insert or upsert a conversation record. Best effort: a failed write is logged, never thrown.
    */
   static async recordConversation(meta: RecordConversationInput): Promise<void> {
     try {
-      const hidden = await this.hiddenAtStart(meta);
-      await postgresClient.query(`
-        INSERT INTO ${ ConversationHistoryModel.TABLE }
-          (id, thread_id, session_id, type, title, summary, url, favicon,
-           channel_id, agent_id, tab_id, status, log_file,
-           last_summary, pinned, hidden, created_at, last_active_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW(), NOW())
-        ON CONFLICT (id) DO UPDATE SET
-          thread_id      = COALESCE(EXCLUDED.thread_id, ${ ConversationHistoryModel.TABLE }.thread_id),
-          session_id     = COALESCE(EXCLUDED.session_id, ${ ConversationHistoryModel.TABLE }.session_id),
-          type           = EXCLUDED.type,
-          title          = COALESCE(EXCLUDED.title, ${ ConversationHistoryModel.TABLE }.title),
-          summary        = COALESCE(EXCLUDED.summary, ${ ConversationHistoryModel.TABLE }.summary),
-          url            = COALESCE(EXCLUDED.url, ${ ConversationHistoryModel.TABLE }.url),
-          favicon        = COALESCE(EXCLUDED.favicon, ${ ConversationHistoryModel.TABLE }.favicon),
-          channel_id     = COALESCE(EXCLUDED.channel_id, ${ ConversationHistoryModel.TABLE }.channel_id),
-          agent_id       = COALESCE(EXCLUDED.agent_id, ${ ConversationHistoryModel.TABLE }.agent_id),
-          tab_id         = COALESCE(EXCLUDED.tab_id, ${ ConversationHistoryModel.TABLE }.tab_id),
-          status         = COALESCE(EXCLUDED.status, ${ ConversationHistoryModel.TABLE }.status),
-          log_file       = COALESCE(EXCLUDED.log_file, ${ ConversationHistoryModel.TABLE }.log_file),
-          last_summary   = COALESCE(EXCLUDED.last_summary, ${ ConversationHistoryModel.TABLE }.last_summary),
-          pinned         = COALESCE(EXCLUDED.pinned, ${ ConversationHistoryModel.TABLE }.pinned),
-          hidden         = EXCLUDED.hidden OR ${ ConversationHistoryModel.TABLE }.hidden,
-          last_active_at = NOW()
-      `, [
-        meta.id,
-        meta.thread_id ?? null,
-        meta.session_id ?? null,
-        meta.type,
-        meta.title ?? null,
-        meta.summary ?? null,
-        meta.url ?? null,
-        meta.favicon ?? null,
-        meta.channel_id ?? null,
-        meta.agent_id ?? null,
-        meta.tab_id ?? null,
-        meta.status ?? 'active',
-        meta.log_file ?? null,
-        meta.last_summary ?? null,
-        meta.pinned ?? false,
-        hidden,
-      ]);
+      await this.recordConversationStrict(meta);
     } catch (err) {
       console.error('[ConversationHistoryModel] Failed to record conversation:', err);
     }
+  }
+
+  /** Same upsert, but rejects when the row was not stored, for callers that must retry a failed write. */
+  static async recordConversationStrict(meta: RecordConversationInput): Promise<void> {
+    const hidden = await this.hiddenAtStart(meta);
+    const stored = await postgresClient.query<{ id: string }>(`
+      INSERT INTO ${ ConversationHistoryModel.TABLE }
+        (id, thread_id, session_id, type, title, summary, url, favicon,
+         channel_id, agent_id, tab_id, status, log_file,
+         last_summary, pinned, hidden, created_at, last_active_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW(), NOW())
+      ON CONFLICT (id) DO UPDATE SET
+        thread_id      = COALESCE(EXCLUDED.thread_id, ${ ConversationHistoryModel.TABLE }.thread_id),
+        session_id     = COALESCE(EXCLUDED.session_id, ${ ConversationHistoryModel.TABLE }.session_id),
+        type           = EXCLUDED.type,
+        title          = COALESCE(EXCLUDED.title, ${ ConversationHistoryModel.TABLE }.title),
+        summary        = COALESCE(EXCLUDED.summary, ${ ConversationHistoryModel.TABLE }.summary),
+        url            = COALESCE(EXCLUDED.url, ${ ConversationHistoryModel.TABLE }.url),
+        favicon        = COALESCE(EXCLUDED.favicon, ${ ConversationHistoryModel.TABLE }.favicon),
+        channel_id     = COALESCE(EXCLUDED.channel_id, ${ ConversationHistoryModel.TABLE }.channel_id),
+        agent_id       = COALESCE(EXCLUDED.agent_id, ${ ConversationHistoryModel.TABLE }.agent_id),
+        tab_id         = COALESCE(EXCLUDED.tab_id, ${ ConversationHistoryModel.TABLE }.tab_id),
+        status         = COALESCE(EXCLUDED.status, ${ ConversationHistoryModel.TABLE }.status),
+        log_file       = COALESCE(EXCLUDED.log_file, ${ ConversationHistoryModel.TABLE }.log_file),
+        last_summary   = COALESCE(EXCLUDED.last_summary, ${ ConversationHistoryModel.TABLE }.last_summary),
+        pinned         = COALESCE(EXCLUDED.pinned, ${ ConversationHistoryModel.TABLE }.pinned),
+        hidden         = EXCLUDED.hidden OR ${ ConversationHistoryModel.TABLE }.hidden,
+        last_active_at = NOW()
+      RETURNING id
+    `, [
+      meta.id,
+      meta.thread_id ?? null,
+      meta.session_id ?? null,
+      meta.type,
+      meta.title ?? null,
+      meta.summary ?? null,
+      meta.url ?? null,
+      meta.favicon ?? null,
+      meta.channel_id ?? null,
+      meta.agent_id ?? null,
+      meta.tab_id ?? null,
+      meta.status ?? 'active',
+      meta.log_file ?? null,
+      meta.last_summary ?? null,
+      meta.pinned ?? false,
+      hidden,
+    ]);
+    // RETURNING proves the row was written; a shutting-down client resolves with no rows.
+    if (!stored.length) throw new Error('Conversation history row was not stored');
   }
 
   /**

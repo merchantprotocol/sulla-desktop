@@ -5,7 +5,7 @@
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 
-import type { BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
+import type { BrokerAgentIntegrationMetadataRequest, BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
 import { VaultBrokerError } from './VaultBrokerError';
 
 /** Shared validation and error mapping for the container-backed broker client. */
@@ -26,6 +26,21 @@ export class LocalVaultBrokerClientSupport {
     };
   }
 
+  /** Only the saved default Clerk account may be read by an agent; the vault re-checks the allowlist. */
+  static agentMetadataRequest(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+  ): { path: string; input: BrokerAgentIntegrationMetadataRequest } {
+    if (integrationId !== 'clerk' || accountId !== 'default') {
+      throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
+    }
+    return {
+      path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
+      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), accountId },
+    };
+  }
+
   static assertEndpoint(endpoint: string): string {
     const url = new URL(endpoint);
     if (url.protocol !== 'https:' || !['127.0.0.1', 'sulla_vault'].includes(url.hostname)) {
@@ -40,8 +55,10 @@ export class LocalVaultBrokerClientSupport {
     })) as Promise<LocalVaultErrorResponse>;
   }
 
-  static brokerError(body: LocalVaultErrorResponse, status: number): VaultBrokerError {
+  static brokerError(body: LocalVaultErrorResponse, status: number, retryAfter: string | null = null): VaultBrokerError {
     const reason = typeof body.reason === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(body.reason) ? body.reason : undefined;
-    return new VaultBrokerError(body.error, body.message, status, reason, body.retryable === true);
+    const seconds = retryAfter && /^\d{1,15}$/.test(retryAfter) ? Number(retryAfter) : undefined;
+    const safeRetryAfter = seconds !== undefined && Number.isSafeInteger(seconds) && seconds > 0 ? String(seconds) : undefined;
+    return new VaultBrokerError(body.error, body.message, status, reason, body.retryable === true, safeRetryAfter);
   }
 }

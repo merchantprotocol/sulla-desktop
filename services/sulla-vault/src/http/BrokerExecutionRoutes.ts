@@ -31,7 +31,13 @@ export class BrokerExecutionRoutes {
         if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
         else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
         this.calls.trustAuthenticatedCorrelation(request, response);
-        response.json(await localAuthority.execute(request.body, identity.serviceId, identity.token, timeline));
+        const controller = request.body?.operation === 'clerk.backend' ? new AbortController() : undefined;
+        if (controller) response.once('close', () => {
+          if (!response.writableFinished) controller.abort();
+        });
+        response.json(await localAuthority.execute(
+          request.body, identity.serviceId, identity.token, timeline, controller?.signal,
+        ));
       } catch (error) {
         timeline?.fail(error);
         throw error;

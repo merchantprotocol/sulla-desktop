@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { cloudRequest } from './cloudFetch';
-import { A2A_DEVICE_HEADER } from '../../shared/conversationServerA2a';
+import { A2A_DEVICE_HEADER, AgentDmScopeParser } from '../../shared/conversationServerA2a';
 import type {
-  AgentDirectoryEntry,
+  AgentDirectoryListing,
   AgentDmMessagesPage,
   AgentDmPostRequest,
   AgentDmPostResult,
@@ -15,6 +15,10 @@ import type {
 } from '../../shared/conversationServerA2a';
 import { A2aCloudError } from '../ConversationServersCloudClient';
 import { AgentDmCloudError, AgentDmHttpErrorMapper } from './AgentDmCloudError';
+import { AgentDirectoryListingParser } from './AgentDirectoryListingParser';
+
+/** Narrows route 1 to one org (legacy) or one org/server scope the caller belongs to. */
+export type AgentDirectoryFilter = { orgId?: string; scopeType?: 'org' | 'server'; scopeId?: string };
 
 type CloudRequester = typeof cloudRequest;
 type DeviceIdReader = () => Promise<string>;
@@ -34,14 +38,31 @@ export class ConversationAgentDmsCloudClient {
     private readonly delay: Delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
     private readonly logger: Pick<Console, 'warn'> = console,
     private readonly errors: AgentDmHttpErrorMapper = new AgentDmHttpErrorMapper(),
+    private readonly directoryParser: AgentDirectoryListingParser = new AgentDirectoryListingParser(),
+    private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
   ) {}
 
-  /** Route 1: active agents of current members, in one org or (without orgId) every org the caller belongs to. */
-  async listDirectory(orgId?: string): Promise<AgentDirectoryEntry[]> {
-    const normalizedOrgId = orgId?.trim();
-    const query = normalizedOrgId ? `?${ new URLSearchParams({ orgId: normalizedOrgId }) }` : '';
-    const body = await this.getJson(`/conversation-servers/agents${ query }`);
-    return Array.isArray(body.agents) ? (body.agents as unknown[]).filter(this.isDirectoryEntry) : [];
+  /**
+   * Route 1: active agents grouped by the orgs and servers the caller belongs to (every scope,
+   * or one when filtered). Older Cloud lists only orgs; each becomes an unnamed org group.
+   */
+  async listDirectory(filter: AgentDirectoryFilter = {}): Promise<AgentDirectoryListing> {
+    const query = new URLSearchParams();
+    const orgId = filter.orgId?.trim();
+    const scopeId = filter.scopeId?.trim();
+    if (orgId) query.set('orgId', orgId);
+    if (filter.scopeType && scopeId) {
+      query.set('scopeType', filter.scopeType);
+      query.set('scopeId', scopeId);
+    }
+    const search = query.toString();
+    const body = await this.getJson(`/conversation-servers/agents${ search ? `?${ search }` : '' }`);
+    const listing = this.directoryParser.parse(body);
+    // Older Cloud ignores scopeType/scopeId; never return agents from other scopes for a filtered call.
+    if (!filter.scopeType || !scopeId) return listing;
+    const wanted = { scopeType: filter.scopeType, scopeId };
+    const groups = listing.groups.filter(group => this.scopes.same(group, wanted));
+    return { groups, agents: listing.agents.filter(entry => this.scopes.same(entry, wanted)) };
   }
 
   /** Route 3: DMs where the caller owns one of the two registrations. */
@@ -73,6 +94,7 @@ export class ConversationAgentDmsCloudClient {
       body: request.body,
       clientMessageId: request.clientMessageId,
       ...(request.threadRootId ? { threadRootId: request.threadRootId } : {}),
+      ...(request.scope ? { scopeType: request.scope.scopeType, scopeId: request.scope.scopeId } : {}),
     };
     const delays = ConversationAgentDmsCloudClient.RETRY_DELAYS_MS;
     let unknownOutcomeReason: string | undefined;
@@ -103,6 +125,7 @@ export class ConversationAgentDmsCloudClient {
           code: failure.code,
           ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
           ...(failure.maxHops !== undefined ? { maxHops: failure.maxHops } : {}),
+          ...(failure.candidates.length ? { candidates: failure.candidates } : {}),
           retriable: failure.retriable,
         };
       } catch (error) {
@@ -155,9 +178,9 @@ export class ConversationAgentDmsCloudClient {
   private dmRef(value: unknown): AgentDmRef | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const dm = value as Record<string, unknown>;
-    return typeof dm.dmId === 'string' && dm.dmId && typeof dm.orgId === 'string' && dm.orgId
-      ? { dmId: dm.dmId, orgId: dm.orgId }
-      : null;
+    const scope = this.scopes.fromRecord(dm);
+    if (typeof dm.dmId !== 'string' || !dm.dmId || !scope) return null;
+    return { dmId: dm.dmId, orgId: scope.scopeType === 'org' ? scope.scopeId : null, scope };
   }
 
   private isMessage(value: unknown): boolean {
@@ -166,16 +189,12 @@ export class ConversationAgentDmsCloudClient {
     return typeof message.id === 'string' && typeof message.seq === 'number';
   }
 
-  private isDirectoryEntry(value: unknown): value is AgentDirectoryEntry {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const entry = value as Record<string, unknown>;
-    return typeof entry.registrationId === 'string' && typeof entry.orgId === 'string' && typeof entry.displayName === 'string';
-  }
-
   private isDmSummary(value: unknown): value is AgentDmSummary {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const dm = value as Record<string, unknown>;
-    return typeof dm.dmId === 'string' && typeof dm.orgId === 'string' && Array.isArray(dm.agents) && typeof dm.latestSeq === 'number';
+    // Server-scoped DMs carry orgId null; any scope (or legacy orgId) is enough.
+    return typeof dm.dmId === 'string' && (typeof dm.orgId === 'string' || typeof dm.scopeId === 'string')
+      && Array.isArray(dm.agents) && typeof dm.latestSeq === 'number';
   }
 
   private isNotSignedIn(error: unknown): boolean {

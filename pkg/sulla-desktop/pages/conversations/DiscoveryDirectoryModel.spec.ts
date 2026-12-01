@@ -147,4 +147,49 @@ describe('DiscoveryDirectoryModel', () => {
       ['big', '4,812 members'], ['one', '1 member'], ['none', null], ['text', null], ['neg', null], ['frac', null], ['zero', null],
     ]);
   });
+
+  it('maps the server profile to the card: description, online only when present, and tags in the mockup order', () => {
+    // risk: data accuracy; an absent online count must draw no online text, never a fake 0
+    const model = new DiscoveryDirectoryModel(() => NOW);
+    model.load([
+      listed('full', 'Store Owners', {
+        description: '  Run a shop with agents.  ', category: 'small_business', agentPolicy: 'mention', a2aEnabled: true,
+        memberCount: 2340, onlineCount: 140, discoverMetadata: { official: true },
+      }),
+      listed('quiet', 'Quiet', { description: '', category: 'creators', agentPolicy: 'off', a2aEnabled: false, memberCount: 880, onlineCount: 0 }),
+      listed('legacy', 'Legacy'),
+      listed('garbled', 'Garbled', { description: 42, category: 'local', agentPolicy: 'sometimes', a2aEnabled: 'yes', onlineCount: -3 }),
+      listed('frac', 'Fractional', { onlineCount: 2.5, description: 'x'.repeat(281) }),
+    ]);
+    const card = (id: string) => [...model.sections().official, ...model.sections().others].find(entry => entry.id === id)!;
+
+    expect(card('full')).toMatchObject({
+      description: 'Run a shop with agents.', onlineCountLabel: '140 online', memberCountLabel: '2,340 members', official: true, category: 'small_business',
+      tags: [{ kind: 'agent', label: 'Agents: When @mentioned' }, { kind: 'a2a', label: 'Public a2a' }, { kind: 'category', label: 'Small business' }],
+    });
+    // A real zero from presence is shown; it is not the same as "unknown".
+    expect(card('quiet')).toMatchObject({ description: null, onlineCountLabel: '0 online', tags: [{ kind: 'agent', label: 'Agents: Off' }, { kind: 'category', label: 'Creators' }] });
+    for (const id of ['legacy', 'garbled', 'frac']) {
+      expect(card(id)).toMatchObject({ onlineCountLabel: null, description: null, category: null, tags: [] });
+    }
+  });
+
+  it('filters every section by the selected category and keeps Featured as all listed servers', () => {
+    // risk: data accuracy; a category must show only servers Cloud filed under it, including Official ones
+    const model = new DiscoveryDirectoryModel(() => NOW);
+    model.load([
+      listed('dev-official', 'Sulla Developers', { category: 'developers', discoverMetadata: { official: true } }),
+      listed('dev-popular', 'Dev Popular', { category: 'developers', discoverMetadata: { popularity: { rank: 1, expiresAt: future } } }),
+      listed('creators', 'Video Creators', { category: 'creators', description: 'Editing workflows' }),
+      listed('uncategorised', 'Old Server'),
+    ]);
+    expect(model.sections('', 'featured').matched).toBe(4);
+    const developers = model.sections('', 'developers');
+    expect([ids(developers.official), ids(developers.popular), ids(developers.others)]).toEqual([['dev-official'], ['dev-popular'], []]);
+    expect(model.groups('', 'support')).toEqual([]);
+    expect(model.sections('', 'support').matched).toBe(0);
+    // Search still applies inside a category, and also matches the description.
+    expect(ids(model.sections('editing', 'creators').others)).toEqual(['creators']);
+    expect(model.sections('editing', 'developers').matched).toBe(0);
+  });
 });

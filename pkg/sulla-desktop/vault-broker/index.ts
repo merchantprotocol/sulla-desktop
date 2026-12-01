@@ -32,6 +32,7 @@ import type {
   AccountPasswordRewrapResponse,
   VaultDeviceApprovalWrapRequest, VaultEnrollmentWrapRequest, VaultEnrollmentAdoptRequest,
   RecoveryKeyRotateResponse,
+  LocalVaultErrorResponse,
 } from '../../../services/sulla-vault/src/contracts';
 
 export type {
@@ -95,6 +96,7 @@ export class VaultApprovalRequiredError extends VaultBrokerError {
     public readonly operationId: string,
     public readonly request: Readonly<BrokerExecuteRequest>,
     message = 'Vault approval is required for this operation',
+    public readonly approvalContext?: LocalVaultErrorResponse['approvalContext'],
   ) {
     super('approval_required', message, 428);
     this.name = 'VaultApprovalRequiredError';
@@ -201,6 +203,12 @@ export class LocalVaultBrokerClient {
     if (accountId) url.searchParams.set('accountId', accountId);
     const response = await this.request(`${ url.pathname }${ url.search }`, 'GET', undefined, signal);
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
+  }
+
+  /** Clerk-only, allowlist-guarded metadata read for a verified agent caller. */
+  async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId: string, signal?: AbortSignal) {
+    const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
+    return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
   async setActiveIntegrationAccount(
@@ -379,9 +387,9 @@ export class LocalVaultBrokerClient {
   private async throwResponse(response: Response, request: BrokerExecuteRequest): Promise<never> {
     const body = await LocalVaultBrokerClientSupport.errorBody(response);
     if (response.status === 428 && body.error === 'approval_required' && body.operationId) {
-      throw new VaultApprovalRequiredError(body.operationId, Object.freeze(structuredClone(request)), body.message);
+      throw new VaultApprovalRequiredError(body.operationId, Object.freeze(structuredClone(request)), body.message, body.approvalContext);
     }
-    const error = LocalVaultBrokerClientSupport.brokerError(body, response.status);
+    const error = LocalVaultBrokerClientSupport.brokerError(body, response.status, response.headers.get('retry-after'));
     this.observeError(error);
     throw error;
   }

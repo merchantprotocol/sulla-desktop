@@ -25,6 +25,8 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     const tabViewManager = BrowserTabViewManager.getInstance();
 
     ctx.tabViewManager = tabViewManager;
+    // An open vault popup stays above the page views this manager re-raises.
+    tabViewManager.overlays.add(ctx.vaultViewManager);
     eventLoopLagMonitor.start();
 
     const { tabRegistry } = await import('@pkg/main/browserTabs/TabRegistry');

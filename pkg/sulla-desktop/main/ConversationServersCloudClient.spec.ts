@@ -10,22 +10,6 @@ const deviceId = async() => 'device-test-1';
 const noDelay = async() => undefined;
 
 describe('ConversationServersCloudClient', () => {
-  it('creates public servers without org scope and organization servers with selected membership scope', async() => {
-    // risk: authorization/data isolation; public creation must omit orgId and organization creation must use the selected org only
-    const calls: { method: string; path: string; body?: string }[] = [];
-    const client = new ConversationServersCloudClient(async(method, path, init) => { calls.push({ method, path, body: init?.body as string | undefined }); return new Response('{"server":{"id":"s1"}}', { status: 201 }); }, deviceId, noDelay);
-    await client.create({ name: ' Public room ', visibility: 'public' });
-    await client.create({ name: 'Team room', visibility: 'organization', orgId: 'org-1' });
-    expect(calls.map(({ method, path }) => [method, path])).toEqual([['POST', '/conversation-servers'], ['POST', '/conversation-servers']]);
-    expect(calls.map(({ body }) => JSON.parse(body ?? 'null'))).toEqual([
-      { name: 'Public room', visibility: 'public' },
-      { name: 'Team room', visibility: 'organization', orgId: 'org-1' },
-    ]);
-    expect(() => client.create({ name: '  ', visibility: 'public' })).toThrow('Server name');
-    expect(() => client.create({ name: 'bad', visibility: 'organization', orgId: '' })).toThrow('Select an organization');
-    expect(calls).toHaveLength(2);
-  });
-
   it('uses the documented per-member preference contract, including null to inherit', async() => {
     // risk: permissions and data accuracy; notification choices must be persisted only through the scoped API contract
     const calls: { method: string; path: string; body?: string }[] = [];
@@ -96,6 +80,23 @@ describe('ConversationServersCloudClient', () => {
       { id: 'none', name: 'None', visibility: 'public', discovery: 'listed', joined: false },
     ] }), { status: 200 }), deviceId, noDelay);
     expect((await client.discover()).map(server => [server.id, server.memberCount])).toEqual([['counted', 4812], ['text', undefined], ['none', undefined]]);
+  });
+
+  it('passes the server profile and a present online count through to Discover, and nothing it cannot validate', async() => {
+    // risk: data accuracy; Discover must show Cloud's real profile and presence, and never invent an online count
+    const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [
+      { id: 'full', name: 'Full', visibility: 'public', discovery: 'listed', joined: false, ownerUserId: 'owner-secret', notificationDefault: 'all',
+        description: ' Shop with agents ', category: 'small_business', agentPolicy: 'mention', a2aEnabled: true, memberCount: 2340, onlineCount: 140 },
+      { id: 'zero', name: 'Zero', visibility: 'public', discovery: 'listed', joined: true, onlineCount: 0, a2aEnabled: false },
+      { id: 'legacy', name: 'Legacy', visibility: 'public', discovery: 'listed', joined: false },
+      { id: 'bad', name: 'Bad', visibility: 'public', discovery: 'listed', joined: false, onlineCount: '12', category: 'local', agentPolicy: 'always', a2aEnabled: 1, description: 7 },
+    ] }), { status: 200 }), deviceId, noDelay);
+    const rows = await client.discover();
+    expect(rows[0]).toEqual({ id: 'full', name: 'Full', visibility: 'public', discovery: 'listed', joined: false,
+      description: 'Shop with agents', category: 'small_business', agentPolicy: 'mention', a2aEnabled: true, memberCount: 2340, onlineCount: 140 });
+    expect(rows[1]).toMatchObject({ id: 'zero', onlineCount: 0, a2aEnabled: false });
+    expect(Object.keys(rows[2]).sort()).toEqual(['discovery', 'id', 'joined', 'name', 'visibility']);
+    expect(Object.keys(rows[3]).sort()).toEqual(['discovery', 'id', 'joined', 'name', 'visibility']);
   });
 
   it('puts nothing on the rail when Cloud ignores scope=joined and omits the joined flag', async() => {

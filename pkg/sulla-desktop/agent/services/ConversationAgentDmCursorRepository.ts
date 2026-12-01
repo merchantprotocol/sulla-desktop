@@ -7,6 +7,7 @@ import { A2A_DM_LEDGER_SERVER_ID } from '../../shared/conversationServerA2a';
 import { ConversationServerA2aCursorRepository, type ConversationServerA2aCursorSettings } from './ConversationServerA2aCursorRepository';
 
 const BASELINE_KEY = 'conversationAgentDmCursorBaseline';
+const GONE_PREFIX = 'conversationAgentDmGone';
 
 /**
  * Per-DM sequence cursors (`conversationServersA2aCursor:agent-dm:<dmId>`).
@@ -47,6 +48,21 @@ export class ConversationAgentDmCursorRepository {
     this.assertScope(serverId);
     if (await this.cursors.load(serverId, dmId) === null) await this.cursors.initialize(serverId, dmId, 0);
     return this.cursors.advance(serverId, dmId, seq);
+  }
+
+  /** Tombstones a DM Cloud answered 404 for (an owner left its org/server): it is never caught up again. */
+  async markGone(dmId: string): Promise<void> {
+    await this.settings.set(this.goneKey(dmId), true, 'boolean');
+  }
+
+  async isGone(dmId: string): Promise<boolean> {
+    const value = await this.settings.get(this.goneKey(dmId), false);
+    return value === true || value === 'true';
+  }
+
+  private goneKey(dmId: string): string {
+    if (!dmId) throw new Error('Agent DM tombstone requires a DM id');
+    return `${ GONE_PREFIX }:${ encodeURIComponent(dmId) }`;
   }
 
   private async hasBaseline(): Promise<boolean> {

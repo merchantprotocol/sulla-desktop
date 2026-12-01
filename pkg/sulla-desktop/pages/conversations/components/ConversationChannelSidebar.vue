@@ -16,6 +16,8 @@ const emit = defineEmits<{
   (event: 'set-channel-notification', payload: { channelId: string; level: NotificationLevel | null }): void;
   (event: 'set-channel-default', payload: { channelId: string; level: NotificationLevel | null }): void;
   (event: 'open-settings'): void;
+  (event: 'edit-server-profile'): void;
+  (event: 'select-agent-dm', dmId: string): void;
 }>();
 
 const groups = computed(() => new ConversationChannelSidebarModel(props.channels).groups());
@@ -53,6 +55,11 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
           {{ level.label }}<template v-if="server.defaultNotificationLevel === level.id"> · selected</template>
         </button>
       </div>
+      <template v-if="serverProfile">
+        <b class="srv-section">Server profile</b>
+        <small v-for="line in serverProfile.lines" :key="line">{{ line }}</small>
+        <button class="srv-edit" @click="emit('edit-server-profile')">Edit server profile</button>
+      </template>
     </div>
 
     <div v-if="server.visibility === 'organization' && server.currentUserRole" class="org-note">
@@ -106,6 +113,21 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
             </template>
           </div>
         </span>
+      </div>
+    </div>
+
+    <div v-if="agentDms?.length" class="channel-group">
+      <div class="cat">
+        <svg class="i" viewBox="0 0 24 24"><path d="M8 10l4 4 4-4" /></svg>
+        Agent messages
+      </div>
+      <div v-for="dm in agentDms" :key="dm.id" class="ch" :class="{ on: selectedAgentDmId === dm.id }">
+        <button class="ch-select" :title="dm.preview" :aria-label="`Open agent conversation ${dm.name} in ${server.name}`" :aria-current="selectedAgentDmId === dm.id ? 'page' : undefined" @click="emit('select-agent-dm', dm.id)">
+          <span class="h"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="8" width="7" height="8" rx="2" /><rect x="14" y="8" width="7" height="8" rx="2" /><path d="M10 12h4" /></svg></span>
+          <span class="nm">{{ dm.name }}</span>
+          <span class="lk" title="Read only" aria-label="Read only"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg></span>
+          <span class="tag">a2a</span>
+        </button>
       </div>
     </div>
 
@@ -170,6 +192,8 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
 .srv-notify b{display:block;margin-bottom:5px}.srv-notify small{display:block;color:var(--dim)}
 .srv-notify button{border:0;background:transparent;color:var(--accent-2);padding:4px 6px;border-radius:5px;font-size:11px}
 .srv-notify button:hover,.srv-notify button[aria-checked="true"]{background:var(--accent-soft)}
+.srv-notify .srv-section{margin-top:9px;padding-top:8px;border-top:1px solid var(--line)}
+.srv-notify .srv-edit{margin-top:5px;font-weight:600}
 .syncline{display:flex;align-items:center;gap:7px;padding:8px 10px;font-size:11.5px;color:var(--muted);border-radius:9px;background:var(--card);border:1px solid var(--line);margin-top:10px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:none}.dot.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft)}.dot.off{background:var(--idle);box-shadow:0 0 0 3px var(--idle-soft)}
 .foot{margin-top:auto;padding:10px 6px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px}

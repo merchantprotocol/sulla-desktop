@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { A2aVisibleDmThreadFactory, type ConversationServerA2aLocalThreadAllocator } from './A2aVisibleDmThread';
 
 export interface ConversationServerA2aCursorSettings {
   get(property: string, defaultValue?: unknown): Promise<unknown>;
@@ -121,16 +122,23 @@ export class ConversationServerA2aThreadLedgerRepository {
 
   constructor(
     private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel,
-    private readonly createThreadId: () => string = randomUUID,
+    createThreadId: () => string = randomUUID,
     private readonly maxThreadRootsPerChannel = DEFAULT_MAX_THREAD_ROOTS_PER_CHANNEL,
+    /** New Agent DM roots go to a thread the human can see; channel roots keep a fresh thread each. */
+    private readonly threadAllocator: ConversationServerA2aLocalThreadAllocator = A2aVisibleDmThreadFactory.allocator(settings, createThreadId),
   ) {}
+
+  /** Startup recovery: lists DM threads whose History announcement failed before the last exit. */
+  async resumePendingThreadAnnouncements(): Promise<void> {
+    await this.threadAllocator.resumePending?.();
+  }
 
   async getOrCreateLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string> {
     this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
     return this.withLock(this.channelLockKey(serverId, channelId), async() => {
       const state = await this.load(serverId, channelId, threadRootId);
       const existing = state.localThreadIds[localAgentId];
-      const localThreadId = existing ?? this.createThreadId();
+      const localThreadId = existing ?? await this.threadAllocator.allocate(serverId, channelId, threadRootId, localAgentId);
       if (!localThreadId) throw new Error('A2A local thread id generator returned an empty id');
       if (!existing) {
         state.localThreadIds[localAgentId] = localThreadId;

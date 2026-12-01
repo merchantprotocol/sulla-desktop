@@ -123,7 +123,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), optio
   const scheduler = new ManualScheduler();
   const localRegistrations = new LocalRegistrations();
   const listener = new ConversationServersA2aListener({
-    messageSource: new ConversationAgentDmMessageSource(cloud),
+    messageSource: new ConversationAgentDmMessageSource(cloud, cursors),
     channelSource: new ConversationAgentDmChannelSource(cloud, cursors),
     localRegistrations,
     // Mirrors ConversationServersA2aListenerFactory: the DM listener gets the same-device rule, channels keep the v1 default.
@@ -141,7 +141,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), optio
 }
 
 describe('Agent DM listener (v1 listener over the agent-dm scope)', () => {
-  it('delivers the first message of a DM created after the baseline once, and keeps one local thread per Cloud thread', async() => { // risk: data accuracy; a new DM's opening message must not be swallowed by the join-time cursor
+  it('delivers the first message of a DM created after the baseline once, and keeps every DM root on the agent\'s one visible DM thread', async() => { // risk: data accuracy; a new DM's opening message must not be swallowed by the join-time cursor
     const { cloud, settings, inbox, listener } = build();
     await listener.onConnected();
     expect(settings.values.get('conversationAgentDmCursorBaseline')).toBe(true);
@@ -157,7 +157,8 @@ describe('Agent DM listener (v1 listener over the agent-dm scope)', () => {
     const [root, reply, otherRoot] = [...inbox.rows.values()];
     expect(root.envelope.ids.remoteA2a).toMatchObject({ serverId: 'agent-dm', channelId: 'dm-1', threadRootId: 'root-1', recipientLocalAgentId: 'local-agent' });
     expect(reply.target.threadId).toBe(root.target.threadId);
-    expect(otherRoot.target.threadId).not.toBe(root.target.threadId);
+    // A new root no longer mints an unowned thread: it joins the agent's visible DM thread.
+    expect(otherRoot.target.threadId).toBe(root.target.threadId);
     expect(settings.values.get('conversationServersA2aCursor:agent-dm:dm-1')).toBe(3);
   });
 

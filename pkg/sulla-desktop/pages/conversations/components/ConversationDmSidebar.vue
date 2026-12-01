@@ -7,6 +7,7 @@ defineProps<ConversationDmSidebarProps>();
 const emit = defineEmits<{
   (event: 'select-section', section: ConversationDmSection): void;
   (event: 'select-conversation', conversationId: string): void;
+  (event: 'select-agent-dm', dmId: string): void;
   (event: 'new-message'): void;
   (event: 'open-settings'): void;
 }>();
@@ -49,6 +50,30 @@ const emit = defineEmits<{
       </small></span>
       <span v-if="(conversation.unreadCount ?? 0) > 0" class="badge">{{ conversation.unreadCount }}</span>
     </button>
+    <template v-if="selectedSection === 'agent-threads'">
+      <div v-for="group in agentDmGroups ?? []" :key="group.key" class="agent-dm-group">
+        <div class="cat" :title="group.scopeType === 'server' ? `Server · ${group.name}` : `Organization · ${group.name}`">
+          <svg v-if="group.scopeType === 'org'" class="i" viewBox="0 0 24 24" aria-label="Organization"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M2 21h20" /></svg>
+          <svg v-else class="i" viewBox="0 0 24 24" aria-label="Server"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 3 12 3z" /></svg>
+          <span class="cat-name">{{ group.name }}</span>
+        </div>
+        <button
+          v-for="row in group.rows"
+          :key="row.id"
+          class="dmrow"
+          :class="{ on: selectedAgentDmId === row.id }"
+          :aria-label="`Open agent conversation ${row.name} in ${group.name}`"
+          :aria-current="selectedAgentDmId === row.id ? 'page' : undefined"
+          @click="emit('select-agent-dm', row.id)"
+        >
+          <span class="avatar" :class="row.avatarTone">{{ row.initials }}</span>
+          <span class="tx"><b>{{ row.name }}</b><small>
+            <span v-if="row.contextInitials && row.contextName" class="ochip" :title="row.contextName">{{ row.contextInitials }}</span>
+            {{ row.preview }}
+          </small></span>
+        </button>
+      </div>
+    </template>
     <div v-if="footer" class="foot">
       <span class="avatar" :class="footer.tone">{{ footer.initials }}</span>
       <div><b>{{ footer.displayName }}</b><small>{{ footer.status }}</small></div>
@@ -68,6 +93,7 @@ const emit = defineEmits<{
 .homelink{width:100%;display:flex;align-items:center;gap:10px;padding:7px 8px;border:0;border-radius:9px;background:transparent;text-align:left;color:var(--muted);font-weight:500;font:inherit;cursor:pointer}
 .homelink:hover{background:var(--ink-05);color:var(--text)}.homelink.on{background:var(--accent-soft);color:var(--accent-2);font-weight:600}
 .homelink .cnt{margin-left:auto;font-size:11px;font-weight:600;background:var(--paper-2);color:var(--muted);padding:1px 7px;border-radius:999px}.homelink .cnt.hot{background:var(--accent);color:var(--card-solid)}
+.cat .i{width:12px;height:12px}.cat-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cat{font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);padding:12px 8px 4px;display:flex;align-items:center;gap:4px}.cat button{margin-left:auto;border:0;background:transparent;color:var(--dim);padding:0 2px;font-size:15px;line-height:1}
 .dmrow{width:100%;display:flex;align-items:center;gap:9px;padding:6px 8px;border:0;border-radius:9px;background:transparent;text-align:left;color:var(--text);font:inherit;cursor:pointer}.dmrow:hover{background:var(--ink-05)}.dmrow.on{background:var(--accent-soft)}.dmrow .tx{min-width:0;flex:1}
 .dmrow b{display:block;font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dmrow small{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

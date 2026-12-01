@@ -4,6 +4,7 @@
 
 import {
   A2A_DM_LEDGER_SERVER_ID,
+  AgentDmScopeParser,
   type AgentDmMessagesPage,
   type AgentDmSummary,
   type ConversationA2aMessage,
@@ -14,6 +15,7 @@ import type {
   ConversationServersA2aMessagePage,
   ConversationServersA2aMessageSource,
 } from './ConversationServersA2aListener';
+import { AgentDmCloudError } from './AgentDmCloudError';
 
 /** The read half of ConversationAgentDmsCloudClient (contract routes 3 and 4). */
 export interface ConversationAgentDmReader {
@@ -23,6 +25,13 @@ export interface ConversationAgentDmReader {
 
 export interface ConversationAgentDmBaseline {
   primeBaseline(dms: ReadonlyArray<{ dmId: string; latestSeq: number }>): Promise<void>;
+  isGone(dmId: string): Promise<boolean>;
+}
+
+/** Records DMs Cloud answered 404 for, so they leave catch-up and the watched list for good. */
+export interface ConversationAgentDmTombstones {
+  markGone(dmId: string): Promise<void>;
+  isGone(dmId: string): Promise<boolean>;
 }
 
 /**
@@ -42,19 +51,32 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
   async list(): Promise<Array<{ id: string; visibility?: string }>> {
     const dms = await this.reader.listDms();
     await this.baseline.primeBaseline(dms);
-    this.listed = dms;
+    const live: AgentDmSummary[] = [];
+    for (const dm of dms) if (!(await this.baseline.isGone(dm.dmId))) live.push(dm);
+    this.listed = live;
     return [{ id: A2A_DM_LEDGER_SERVER_ID, visibility: 'organization' }];
   }
 
   async channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>> {
     if (serverId !== A2A_DM_LEDGER_SERVER_ID) return [];
-    return this.listed.map(dm => ({ id: dm.dmId, kind: 'a2a', private: true }));
+    // Re-checked here too: a DM tombstoned since the last listing must not come back from this view.
+    const live: AgentDmSummary[] = [];
+    for (const dm of this.listed) if (!(await this.baseline.isGone(dm.dmId))) live.push(dm);
+    this.listed = live;
+    return live.map(dm => ({ id: dm.dmId, kind: 'a2a', private: true }));
   }
 }
 
-/** Pages one DM (route 4) and addresses its rows to the `agent-dm` scope the listener keys state by. */
+/**
+ * Pages one DM (route 4) and addresses its rows to the `agent-dm` scope the listener keys state by.
+ * The DM's org/server (scope) rides along so the receiving chat's A2A card can name it.
+ */
 export class ConversationAgentDmMessageSource implements ConversationServersA2aMessageSource {
-  constructor(private readonly reader: Pick<ConversationAgentDmReader, 'dmMessages'>) {}
+  constructor(
+    private readonly reader: Pick<ConversationAgentDmReader, 'dmMessages'>,
+    private readonly tombstones: ConversationAgentDmTombstones,
+    private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
+  ) {}
 
   async listAfter(
     serverId: string,
@@ -63,7 +85,20 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
     options: { includeReplies: true; limit: 100 },
   ): Promise<ConversationServersA2aMessagePage> {
     if (serverId !== A2A_DM_LEDGER_SERVER_ID) throw new Error('Agent DM messages are only read for the agent DM scope');
-    const page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
+    // A tombstoned DM is never read again.
+    if (await this.tombstones.isGone(dmId)) return { messages: [], hasMore: false, latestSeq: after, gone: true };
+    let page: AgentDmMessagesPage;
+    try {
+      page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
+    } catch (error) {
+      // 404: the DM is gone (an owner left its org/server). Tombstone it so catch-up and the watched
+      // list drop it for good, and report an empty, caught-up page instead of a retried error.
+      if (this.isGone(error)) {
+        await this.tombstones.markGone(dmId);
+        return { messages: [], hasMore: false, latestSeq: after, gone: true };
+      }
+      throw error;
+    }
     return {
       // A row that names another DM is never delivered under this DM's thread ledger or cursor.
       messages: page.messages
@@ -72,6 +107,10 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
       hasMore: page.hasMore,
       latestSeq: page.latestSeq,
     };
+  }
+
+  private isGone(error: unknown): boolean {
+    return error instanceof AgentDmCloudError && error.httpStatus === 404;
   }
 
   private toListenerMessage(message: ConversationA2aMessage, dmId: string): ConversationServersA2aMessage {
@@ -90,6 +129,7 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
       systemKind: message.systemKind ?? null,
       maxHops: message.maxHops ?? null,
       recipient: message.recipient ?? null,
+      scope: this.scopes.fromRecord(message),
     };
   }
 }

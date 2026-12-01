@@ -18,6 +18,8 @@ export interface DesktopExecuteOptions {
   operationTypes?: readonly string[];
   /** The caller stopped or disconnected: end the call (and any approval wait) now. */
   signal?:         AbortSignal;
+  /** Live agent proof for the private Clerk hop only. Never serialize with the tool arguments. */
+  clerkToolSession?: string;
 }
 
 export interface DesktopExecutor {
@@ -57,7 +59,9 @@ export class HttpDesktopExecutor implements DesktopExecutor {
           'Content-Type':       'application/json',
           Authorization:        `Bearer ${ this.bearerToken }`,
           'X-Sulla-Request-Id': ctx.request_id,
+          ...(category === 'clerk' && opts.clerkToolSession ? { 'X-Sulla-Tool-Session': opts.clerkToolSession } : {}),
         },
+        ...(category === 'clerk' ? { redirect: 'error' as const } : {}),
         body:   JSON.stringify({ ctx, args, deadlineMs: opts.deadlineMs }),
         // Closing this request is how the Desktop learns its caller went away (it ends the approval wait).
         signal: opts.signal ? AbortSignal.any([deadline.signal, opts.signal]) : deadline.signal,

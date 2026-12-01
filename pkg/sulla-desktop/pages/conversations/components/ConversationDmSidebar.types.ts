@@ -19,10 +19,21 @@ export interface ConversationDmRowViewModel {
   contextName?: string;
 }
 
+/** Agent DMs that came through one org or server, under that org/server's name (D14). */
+export interface ConversationAgentDmGroupViewModel {
+  key: string;
+  name: string;
+  scopeType: 'org' | 'server';
+  rows: readonly ConversationDmRowViewModel[];
+}
+
 export interface ConversationDmSidebarProps {
   selectedSection: ConversationDmSection;
   selectedConversationId?: string | null;
   conversations: readonly ConversationDmRowViewModel[];
   counts?: Partial<Record<ConversationDmSection, number | null>>;
   footer?: ConversationSidebarIdentity | null;
+  /** Agent threads section only: read-only agent DMs grouped by the org/server they came through. */
+  agentDmGroups?: readonly ConversationAgentDmGroupViewModel[];
+  selectedAgentDmId?: string | null;
 }

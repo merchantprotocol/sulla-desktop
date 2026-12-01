@@ -306,7 +306,9 @@ export interface IpcMainInvokeEvents {
   'threat-proxy:clear-traffic-log': () => Promise<{ ok: boolean; error?: string }>;
 
   'conversation-servers:list': (orgId?: string) => import('@pkg/main/ConversationServersCloudClient').ConversationServerSummary[];
-  'conversation-servers:create': (input: import('@pkg/main/ConversationServersCloudClient').CreateConversationServerInput) => Record<string, unknown>;
+  'conversation-servers:create': (input: import('@pkg/shared/conversationServerProfileContract').CreateConversationServerProfileInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerCreateResult;
+  'conversation-servers:profile-support': () => { supported: boolean; status?: 'supported' | 'unsupported' | 'unreachable' };
+  'conversation-servers:update-profile': (input: import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateResult;
   'conversation-servers:channels': (serverId: string) => import('@pkg/main/ConversationServersCloudClient').ConversationChannelSummary[];
   'conversation-servers:members': (serverId: string) => { userId: string; role: string }[];
   'conversation-servers:channel-agents': (input: { serverId: string; channelId: string }) => import('@pkg/shared/conversationServerA2a').ChannelAgent[];
@@ -332,6 +334,12 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:discover': () => import('@pkg/main/ConversationServersCloudClient').ConversationDiscoverServer[];
   'conversation-servers:join': (serverId: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
   'conversation-servers:accept-invite': (token: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
+  // Server presence leases (CLOUD-3): heartbeat while a server is open and focused; release on leave.
+  'conversation-servers:presence-heartbeat': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
+  'conversation-servers:presence-release': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
+  // Read-only agent DMs (D14): the session's DMs and one DM's messages; the renderer sends only a dmId.
+  'conversation-agent-dms:list': () => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmListOutcome;
+  'conversation-agent-dms:messages': (input: import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesRequest) => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };
@@ -419,6 +427,9 @@ export interface IpcMainInvokeEvents {
   'first-run-ai:status':    () => { ready: boolean };
   'first-run-ai:connected': (providerId: string) => void;
   'first-run-ai:connect-api-key': (payload: { providerId: 'anthropic' | 'openai' | 'grok'; apiKey: string; workspaceId?: string }) => { success: boolean; error?: string; models?: string[] };
+  'clerk:settings:load':           () => import('@pkg/main/ClerkSettingsService').ClerkSettingsResult;
+  'clerk:settings:save':           (values: import('@pkg/main/ClerkSettingsService').ClerkSettingsSaveInput) => import('@pkg/main/ClerkSettingsService').ClerkSettingsResult;
+  'clerk:settings:disconnect':     () => import('@pkg/main/ClerkSettingsService').ClerkSettingsResult;
   'integration:connect-form': (payload: { integrationId: string; accountId: string; label: string; values: Record<string, string> }) => { success: boolean; error?: string };
   /** Whether the first chat can start right away; never blocks closing the wizard. */
   'first-run:chat-ready-status': () => import('@pkg/main/chatReadiness').ChatReadyStatus;
@@ -1429,6 +1440,7 @@ export interface IpcRendererEvents {
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
+  'conversation-agent-dms:changed': (event: { dmId: string }) => void;
   'tabs:release': (transferId: string, tabId: string) => void;
   'tabs:release-finalize': (transferId: string, tabId: string) => void;
   'tabs:adopt': (transferId: string, descriptor: import('@pkg/composables/useBrowserTabs').BrowserTab, transient?: Record<string, unknown>, screenX?: number, screenY?: number) => void;

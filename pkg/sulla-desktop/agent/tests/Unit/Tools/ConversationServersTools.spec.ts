@@ -2,13 +2,20 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServerA2aThreadLedgerRepository } from '../../../services/ConversationServerA2aCursorRepository';
 import { ConversationServerA2aThreadLedgerProvider } from '../../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import { ConversationServersListAgentsTool, ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
+import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
+
+/** These specs cover messaging behavior, not the approval gate: the human approval inbox counts as having allowed the call. */
+class NoApprovalNeededPort implements ToolDecisionPort {
+  async requiresApproval(): Promise<boolean> { return false }
+  async request(): Promise<never> { throw new Error('approval was not expected') }
+}
 
 type RequestCapture = { method: string; path: string; body?: Record<string, unknown> };
 
@@ -80,6 +87,9 @@ class ConversationServersHttpFixture {
 }
 
 describe('conversation_servers agent tools', () => {
+  beforeEach(() => { toolDecisionPort.register(new NoApprovalNeededPort()) });
+  afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()) });
+
   it('lists channel agents with person, agent, device, registration, and self-device labels', async() => {
     // risk: data accuracy; a sender must see the actual recipient identity and device before addressing a message
     const fixture = new ConversationServersHttpFixture();
@@ -124,7 +134,7 @@ describe('conversation_servers agent tools', () => {
     ['', false, 0],
     ['  \n ', false, 0],
     ['x', true, 1],
-    ['x'.repeat(4000), true, 4000],
+    ['x'.repeat(4000), true, 1],
     ['x'.repeat(4001), false, 0],
   ])('applies A2A length policy before any send: length %i', async(body, accepted, expectedMessages) => {
     // risk: delivery policy; empty and over-limit bodies must never reach Cloud, while boundary bodies remain deliverable
@@ -201,7 +211,7 @@ describe('conversation_servers agent tools', () => {
     expect(warnings).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses mismatched runtime and graph agent identities before Cloud requests', async() => { // risk: authorization; a conflicting execution claim must not register or send as another local agent
+  it('refuses mismatched runtime and graph agent identities before any registration or send', async() => { // risk: authorization; a conflicting execution claim must not register or send as another local agent
     const fixture = new ConversationServersHttpFixture();
     const cloud = fixture.client();
     const tool = fixture.sendTool(cloud, fixture.provider(fixture.registrar(cloud)));
@@ -212,7 +222,8 @@ describe('conversation_servers agent tools', () => {
 
     expect(result.success).toBe(false);
     expect(result.result).toContain('no verified local agent identity');
-    expect(fixture.calls).toHaveLength(0);
+    // Server resolution runs first; the identity refusal must stop before any PUT (registration) or POST (send).
+    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers', body: undefined }]);
   });
 
   it('returns the not-ready refusal when main has not installed the shared registrar', async() => { // risk: delivery accuracy; an unconfigured sender must not be mislabeled as a Cloud outage

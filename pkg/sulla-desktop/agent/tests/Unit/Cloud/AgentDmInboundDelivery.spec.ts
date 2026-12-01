@@ -11,6 +11,7 @@ import {
 } from '../../../../main/cloud/ConversationServersA2aListener';
 import { ConversationAgentDmSameDevicePolicy } from '../../../../main/cloud/ConversationServersA2aOwnDevicePolicy';
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from '../../../../main/cloud/ConversationAgentDmSources';
+import { AgentDmCloudError } from '../../../../main/cloud/AgentDmCloudError';
 import { ConversationAgentDmCatchUpPoller } from '../../../../main/cloud/ConversationAgentDmCatchUpPoller';
 import { ConversationAgentDmDeliveryLog } from '../../../../main/cloud/ConversationServersA2aDeliveryObserver';
 import { ConversationServersA2aCompositeListener } from '../../../../main/cloud/ConversationServersA2aCompositeListener';
@@ -40,6 +41,9 @@ class MemorySettings implements ConversationServerA2aCursorSettings {
 /** Cloud routes 3 and 4 in memory: the only fake is the network boundary. */
 class FakeDmCloud implements ConversationAgentDmReader {
   readonly dms = new Map<string, ConversationA2aMessage[]>();
+  /** DMs Cloud now answers 404 for (an owner left the DM's org/server). */
+  readonly gone = new Set<string>();
+  readonly readLog: string[] = [];
   listCalls = 0;
 
   post(dmId: string, id: string, overrides: Partial<ConversationA2aMessage> = {}): void {
@@ -59,6 +63,8 @@ class FakeDmCloud implements ConversationAgentDmReader {
   }
 
   async dmMessages(dmId: string, options: { after?: number; limit?: number } = {}): Promise<AgentDmMessagesPage> {
+    this.readLog.push(dmId);
+    if (this.gone.has(dmId)) throw new AgentDmCloudError('dm_not_found', 404);
     const all = this.dms.get(dmId) ?? [];
     const newer = all.filter(message => message.seq > (options.after ?? 0));
     const limit = options.limit ?? 50;
@@ -116,7 +122,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), now: 
   const cursors = new ConversationAgentDmCursorRepository(settings);
   const registrations = new LocalRegistrations();
   const listener = new ConversationServersA2aListener({
-    messageSource: new ConversationAgentDmMessageSource(cloud),
+    messageSource: new ConversationAgentDmMessageSource(cloud, cursors),
     channelSource: new ConversationAgentDmChannelSource(cloud, cursors),
     localRegistrations: registrations,
     ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrations),
@@ -190,6 +196,63 @@ describe('Inbound agent DM delivery without a live event', () => {
     expect(scheduler.pending().map(task => task.delayMs)).toEqual([30_000]);
     poller.stop();
     expect(scheduler.pending()).toHaveLength(0);
+  });
+});
+
+describe('Inbound agent DM org/server scope', () => {
+  it('carries the DM\'s server scope from Cloud into the delivered envelope', async() => { // risk: data accuracy; the receiving chat must show which org/server a DM came through (D14)
+    const { cloud, inbox, listener } = build();
+    await listener.onConnected();
+    cloud.post('dm-s', 'msg-s1', { orgId: null, scopeType: 'server', scopeId: 'srv-guild', scopeName: 'Design Guild' } as Partial<ConversationA2aMessage>);
+    await listener.onChannelChanged('dm-s');
+
+    expect(inbox.delivered.map(item => [item.cloudMessageId, item.scope])).toEqual([
+      ['msg-s1', { scopeType: 'server', scopeId: 'srv-guild', scopeName: 'Design Guild' }],
+    ]);
+  });
+
+  it('retires a DM that answers 404 from catch-up for good, even while Cloud still lists it ahead of the cursor', async() => { // risk: runaway retries; a DM whose owner left its org/server must stop being polled
+    const { cloud, inbox, listener, poller } = build();
+    await listener.onConnected();
+    cloud.post('dm-left', 'msg-l1');
+    cloud.post('dm-ok', 'msg-ok1');
+    cloud.gone.add('dm-left');
+
+    expect(await poller.pollOnce()).toBe(2);
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['msg-ok1']);
+    cloud.readLog.length = 0;
+
+    // listDms still reports dm-left at seq 1 above its cursor; it must not be pending or read again.
+    expect(await poller.pollOnce()).toBe(0);
+    await listener.onConnected();
+    expect(cloud.readLog).not.toContain('dm-left');
+  });
+
+  it('drops a DM from the watched list the moment it answers 404, so the next change event does not reread it', async() => { // risk: runaway reads; a gone DM must leave the live view at once, not on the next full refresh
+    const { cloud, inbox, listener } = build();
+    await listener.onConnected();
+    cloud.post('dm-left', 'msg-l1');
+    cloud.post('dm-ok', 'msg-ok1');
+    await listener.onChannelChanged('dm-ok'); // a new DM: refreshes the watched list with both DMs
+    cloud.gone.add('dm-left');
+
+    await listener.onChannelChanged('dm-left');
+    const watched = () => [...((listener as any).watchedChannelsCache as Map<string, { channelId: string }>).values()].map(channel => channel.channelId);
+    expect(watched()).toEqual(['dm-ok']);
+
+    cloud.readLog.length = 0;
+    await listener.onChannelChanged('dm-left');
+    expect(cloud.readLog).toEqual([]);
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['msg-ok1']);
+  });
+
+  it('names the org from orgId when Cloud predates scopes', async() => { // risk: data accuracy; older Cloud must still show the org on the card
+    const { cloud, inbox, listener } = build();
+    await listener.onConnected();
+    cloud.post('dm-o', 'msg-o1');
+    await listener.onChannelChanged('dm-o');
+
+    expect(inbox.delivered[0].scope).toEqual({ scopeType: 'org', scopeId: 'org-1', scopeName: null });
   });
 });
 

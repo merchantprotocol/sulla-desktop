@@ -88,6 +88,18 @@ describe('ConversationServerViewBuilder', () => {
     expect(candidates.map(candidate => candidate.kind)).toEqual(['human']);
   });
 
+  it('shows the Server profile section only to owners and admins who can edit it, with Cloud\'s real values', () => {
+    // risk: permissions; members must not see a profile editor entry, and the summary never invents settings
+    const profiled = { ...server, discovery: 'listed' as const, category: 'developers' as const, agentPolicy: 'mention' as const, a2aEnabled: true };
+    const options = { currentUserId: 'me', relay: 'connected' as const, footer: null, ui: { notifyMenuChannelId: '', serverSettingsOpen: true } };
+    expect(builder.sidebar(state(), profiled, { ...options, canManage: false, canEditProfile: true }).serverProfile).toBeNull();
+    expect(builder.sidebar(state(), profiled, { ...options, canManage: true, canEditProfile: false }).serverProfile).toBeNull();
+    expect(builder.sidebar(state(), profiled, { ...options, canManage: true, canEditProfile: true }).serverProfile).toEqual({
+      lines: ['Listed in Discover · Developers', 'Agents: When @mentioned', '#agents-a2a on'],
+    });
+    expect(builder.sidebar(state(), server, { ...options, canManage: true, canEditProfile: true }).serverProfile).toEqual({ lines: ['Not set'] });
+  });
+
   it('puts the A2A info panel beside an agent-to-agent channel', () => {
     // risk: navigation; agent channels show who posts there, not a generic member list
     const a2a = channel('agents', { kind: 'a2a' });

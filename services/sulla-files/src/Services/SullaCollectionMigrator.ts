@@ -40,18 +40,29 @@ export class SullaCollectionMigrator {
       await this.repository.lockNamespaces(client, [source.id, home.id]);
       const current = await this.repository.lockRow(client, kind, rowId);
       if (current?.collection_id !== source.id) return;
-      const recorded = await this.repository.recordedTarget(client, source.id, current.path);
-      const parents = await this.repository.nearestMigratedParent(client, source.id, current.path);
-      const proposed = recorded ?? (parents ? parents.target_path + current.path.slice(parents.source_path.length) : current.path);
-      const target = recorded ? { path: recorded, collision: recorded !== current.path } : await this.freePath(client, home.id, proposed);
-      if (kind === 'folder') await this.repository.recordTarget(client, source.id, current.path, target.path);
+      const recorded = kind === 'folder' ? await this.repository.recordedTarget(client, source.id, current.path) : undefined;
+      const parent = await this.repository.nearestMigratedParent(client, source.id, current.path);
+      const proposed = parent ? parent.target_path + current.path.slice(parent.source_path.length) : current.path;
+      // If this folder had already moved, the source row would no longer be here. A path
+      // receipt can outlive its source folder, so never treat it as permission to overwrite.
+      const occupiedReceipt = recorded !== undefined && await this.repository.isOccupied(client, home.id, recorded);
+      const target = recorded !== undefined && !occupiedReceipt
+        ? { path: recorded, collision: recorded !== proposed }
+        : await this.freePath(client, home.id, proposed);
+      if (kind === 'folder') {
+        if (recorded !== undefined && recorded !== target.path) {
+          // Old descendant receipts may point back into the previous destination tree.
+          await this.repository.clearDescendantTargets(client, source.id, current.path);
+        }
+        await this.repository.recordTarget(client, source.id, current.path, target.path);
+      }
       await this.repository.moveRow(client, kind, current.id, home.id, target.path);
       if (kind === 'file') {
         await this.repository.journalRename(client, home.id, current.id, current.current_version_id);
         await this.repository.auditMove(client, config.userId, current.id, current.current_version_id, { from: current.path, to: target.path, sourceCollectionId: source.id });
         summary.moved++;
       }
-      if (target.collision) { summary.collisions++; console.warn(`[SullaFiles] Sulla migration collision: ${ current.path } -> ${ target.path }`) }
+      if (occupiedReceipt || target.collision) { summary.collisions++; console.warn(`[SullaFiles] Sulla migration collision: ${ current.path } -> ${ target.path }`) }
     });
   }
 

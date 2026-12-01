@@ -27,6 +27,12 @@ export interface ConversationChannelSidebarServerViewModel {
   connectionStatus?: 'connected' | 'connecting' | 'offline';
 }
 
+/** The cog panel's "Server profile" summary; present only for owners and admins, who may edit it. */
+export interface ConversationChannelSidebarProfileViewModel {
+  /** One short line per setting, e.g. "Listed in Discover · Developers". "Not set" when Cloud sent nothing. */
+  lines: readonly string[];
+}
+
 export interface ConversationChannelSidebarChannelViewModel {
   id: string;
   name: string;
@@ -45,11 +51,23 @@ export interface ConversationChannelSidebarChannelViewModel {
   notificationMenuOpen?: boolean;
 }
 
+/** An agent DM that came through this server; opening it shows the read-only conversation. */
+export interface ConversationChannelSidebarAgentDmViewModel {
+  id: string;
+  name: string;
+  preview: string;
+}
+
 export interface ConversationChannelSidebarProps {
   server: ConversationChannelSidebarServerViewModel;
   channels: readonly ConversationChannelSidebarChannelViewModel[];
   selectedChannelId: string;
   canCreateChannels?: boolean;
   serverSettingsOpen?: boolean;
+  /** Owners/admins only: the Server profile section in the server settings panel. */
+  serverProfile?: ConversationChannelSidebarProfileViewModel | null;
   footer?: ConversationSidebarIdentity | null;
+  /** Agent DMs scoped to this server (the "Agent messages" category); omitted when there are none. */
+  agentDms?: readonly ConversationChannelSidebarAgentDmViewModel[];
+  selectedAgentDmId?: string | null;
 }

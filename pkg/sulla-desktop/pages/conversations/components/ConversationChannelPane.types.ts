@@ -37,7 +37,15 @@ export interface ConversationDirectHeader {
   metIn?: string | null;
 }
 
-export type ConversationPaneHeader = ConversationChannelHeader | ConversationDirectHeader;
+/** A read-only agent-to-agent DM: the two agents and the org/server it came through. */
+export interface ConversationAgentDmHeader {
+  kind: 'agent-dm';
+  name: string;
+  scopeType: 'org' | 'server';
+  scopeName: string;
+}
+
+export type ConversationPaneHeader = ConversationChannelHeader | ConversationDirectHeader | ConversationAgentDmHeader;
 
 /**
  * Header actions. Each renders only when real data backs it (DECIDED: no dead controls).
