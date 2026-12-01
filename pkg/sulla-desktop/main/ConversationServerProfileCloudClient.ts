@@ -8,9 +8,11 @@ import {
   ConversationServerProfileRules,
   type ConversationServerCreateResult,
   type ConversationServerProfileUpdateInput,
+  type ConversationServerProfileSupportStatus,
   type ConversationServerProfileUpdateResult,
   type CreateConversationServerProfileInput,
 } from '../shared/conversationServerProfileContract';
+import { ConversationServerProfileCloudErrors } from './ConversationServerProfileCloudErrors';
 
 type CloudRequester = typeof cloudRequest;
 type DeviceIdReader = () => Promise<string>;
@@ -18,30 +20,38 @@ type DeviceIdReader = () => Promise<string>;
 /**
  * Creates servers and edits their profile (description, category, who can find it, agent policy, A2A) over the
  * brokered Cloud path. Cloud advertises support with `conversationServerProfiles: true` on its server list
- * (sulla-workers #434). Without it, create sends only name and visibility, and nothing is reported as saved
- * unless Cloud's response echoes the value back.
+ * (sulla-workers #434). Only a 200 list without that flag means "no profiles"; a probe that fails (network,
+ * timeout, 401, 5xx) aborts a public create before anything is POSTed, so no server is made with silently
+ * dropped settings. Nothing is reported as saved unless Cloud's response echoes the value back.
  */
 export class ConversationServerProfileCloudClient {
+  static readonly UNREACHABLE_CREATE = 'Sulla Cloud is unreachable. Nothing was created.';
   private supportConfirmed = false;
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyProfileCloudRequester().request(...args),
     private readonly deviceId: DeviceIdReader = async() => (await import('./deviceIdentity')).getDesktopDeviceId(),
     private readonly rules: ConversationServerProfileRules = new ConversationServerProfileRules(),
+    private readonly errors: ConversationServerProfileCloudErrors = new ConversationServerProfileCloudErrors(),
   ) {}
 
-  /** Whether the deployed Cloud stores server profiles. A positive answer is cached; a negative one is re-checked. */
-  async supportsProfiles(): Promise<boolean> {
-    if (this.supportConfirmed) return true;
+  /** Whether the deployed Cloud stores server profiles. A positive answer is cached; anything else is re-checked. */
+  async profileSupport(): Promise<ConversationServerProfileSupportStatus> {
+    if (this.supportConfirmed) return 'supported';
+    let response: Response;
     try {
-      const response = await this.requestRaw('GET', '/conversation-servers?scope=joined');
-      if (!response.ok) return false;
-      const body = await this.readObject(response);
-      this.supportConfirmed = body.conversationServerProfiles === true;
+      response = await this.requestRaw('GET', '/conversation-servers?scope=joined');
     } catch {
-      return false;
+      return 'unreachable';
     }
-    return this.supportConfirmed;
+    if (response.status !== 200) return 'unreachable';
+    const body = await this.readObject(response);
+    this.supportConfirmed = body.conversationServerProfiles === true;
+    return this.supportConfirmed ? 'supported' : 'unsupported';
+  }
+
+  async supportsProfiles(): Promise<boolean> {
+    return (await this.profileSupport()) === 'supported';
   }
 
   async create(input: CreateConversationServerProfileInput): Promise<ConversationServerCreateResult> {
@@ -51,7 +61,9 @@ export class ConversationServerProfileCloudClient {
       return { server: await this.post({ name: request.name, visibility: 'organization', orgId: request.orgId }), profile: 'not_applicable' };
     }
     const { name, visibility, ...profile } = request;
-    if (!(await this.supportsProfiles())) {
+    const support = await this.profileSupport();
+    if (support === 'unreachable') throw new Error(ConversationServerProfileCloudClient.UNREACHABLE_CREATE);
+    if (support === 'unsupported') {
       return { server: await this.post({ name, visibility }), profile: 'not_supported' };
     }
     const server = await this.post({ name, visibility, ...profile });
@@ -61,33 +73,29 @@ export class ConversationServerProfileCloudClient {
   async update(input: ConversationServerProfileUpdateInput): Promise<ConversationServerProfileUpdateResult> {
     const request = this.rules.parseUpdate(input);
     if (!request) return { ok: false, code: 'invalid' };
-    if (!(await this.supportsProfiles())) return { ok: false, code: 'unsupported' };
+    const support = await this.profileSupport();
+    if (support !== 'supported') return { ok: false, code: support === 'unsupported' ? 'unsupported' : 'unavailable' };
     let response: Response;
     try {
       response = await this.requestRaw('PATCH', `/conversation-servers/${ encodeURIComponent(request.serverId) }`, request.changes);
     } catch (error) {
       return { ok: false, code: this.isNotSignedIn(error) ? 'session_expired' : 'unavailable' };
     }
-    if (!response.ok) return { ok: false, code: this.failureFor(response.status) };
+    if (!response.ok) {
+      const body = await this.readObject(response);
+      return { ok: false, code: this.errors.updateFailure(response.status, body.error, request.changes.discovery !== undefined) };
+    }
     const profile = this.rules.readProfile(await this.readObject(response));
     return profile && this.rules.confirms(profile, request.changes) ? { ok: true, profile } : { ok: false, code: 'unconfirmed' };
   }
 
   private async post(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const response = await this.requestRaw('POST', '/conversation-servers', body);
-    if (response.status === 400) throw new Error('Sulla Cloud rejected these server details.');
-    if (!response.ok) throw new Error(`Conversation servers unavailable (${ response.status })`);
-    return this.readObject(response);
-  }
-
-  private failureFor(status: number): Exclude<ConversationServerProfileUpdateResult, { ok: true }>['code'] {
-    switch (status) {
-    case 400: return 'invalid';
-    case 401: return 'session_expired';
-    case 403: return 'forbidden';
-    case 404: return 'not_found';
-    default: return 'unavailable';
+    if (!response.ok) {
+      const { error } = await this.readObject(response);
+      throw new Error(this.errors.createMessage(response.status, error));
     }
+    return this.readObject(response);
   }
 
   private async requestRaw(method: string, path: string, body?: unknown): Promise<Response> {
