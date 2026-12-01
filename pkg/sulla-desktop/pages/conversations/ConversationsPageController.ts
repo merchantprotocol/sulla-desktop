@@ -223,7 +223,14 @@ export class ConversationsPageController {
   reply(body: string): void { void this.session.reply(body, this.inbox.state.online); }
 
   // Joining: from Discover, an invite link, or the locked composer of a public server you haven't joined.
-  async joinFromDiscover(serverId: string): Promise<void> { if (await this.discovery.join(serverId)) await this.servers.load(); }
+  /** A confirmed join reloads the rail (joined servers only) and opens the server there, selected. */
+  async joinFromDiscover(serverId: string): Promise<void> {
+    const joinedId = await this.discovery.join(serverId);
+    if (!joinedId) return;
+    await this.servers.load();
+    if (this.servers.state.servers.some(server => server.id === joinedId)) this.openServer(joinedId);
+  }
+
   async redeemInvite(input: string): Promise<void> {
     const serverId = await this.discovery.redeemInvite(input);
     if (!serverId) return;

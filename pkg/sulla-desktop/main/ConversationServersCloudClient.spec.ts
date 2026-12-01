@@ -58,6 +58,46 @@ describe('ConversationServersCloudClient', () => {
     ]);
   });
 
+  it('lists only joined public servers for the rail, keeps Discover on the browse scope, and adds a server once joined', async() => {
+    // risk: membership/data accuracy; a listed-but-not-joined public server must never appear on the rail as if joined
+    const members = new Set(['joined-srv', 'unlisted-srv']);
+    const rows = [
+      { id: 'listed-srv', name: 'Listed', visibility: 'public', discovery: 'listed' },
+      { id: 'joined-srv', name: 'Joined', visibility: 'public', discovery: 'listed' },
+      { id: 'unlisted-srv', name: 'Invite only', visibility: 'public', discovery: 'unlisted' },
+    ];
+    const paths: string[] = [];
+    // A Cloud fake with the production contract: scope=joined returns memberships, the default scope returns listed rows.
+    const cloud = async(method: string, path: string) => {
+      paths.push(`${method} ${path}`);
+      if (path.endsWith('/join')) { members.add(path.split('/')[2]); return new Response(JSON.stringify({ serverId: path.split('/')[2], joined: true }), { status: 200 }); }
+      if (path.includes('orgId=org-1')) return new Response(JSON.stringify({ servers: [{ id: 'org-srv', name: 'Org', visibility: 'organization', orgId: 'org-1' }] }), { status: 200 });
+      const joinedOnly = path.endsWith('?scope=joined');
+      const servers = rows.filter(row => joinedOnly ? members.has(row.id) : row.discovery === 'listed').map(row => ({ ...row, joined: members.has(row.id) }));
+      return new Response(JSON.stringify({ servers }), { status: 200 });
+    };
+    const client = new ConversationServersCloudClient(cloud, deviceId, noDelay);
+
+    expect((await client.list()).map(server => server.id)).toEqual(['joined-srv', 'unlisted-srv']);
+    expect((await client.discover()).map(server => [server.id, server.joined])).toEqual([['listed-srv', false], ['joined-srv', true]]);
+    expect((await client.list('org-1')).map(server => server.id)).toEqual(['org-srv']);
+    await client.join('listed-srv');
+    expect((await client.list()).map(server => server.id)).toEqual(['listed-srv', 'joined-srv', 'unlisted-srv']);
+    expect(paths).toEqual([
+      'GET /conversation-servers?scope=joined', 'GET /conversation-servers', 'GET /conversation-servers?orgId=org-1',
+      'POST /conversation-servers/listed-srv/join', 'GET /conversation-servers?scope=joined',
+    ]);
+  });
+
+  it('drops rows Cloud marks joined:false from the rail even when an older Cloud ignores scope=joined', async() => {
+    // risk: membership; the browse list returned in place of the joined scope must not leak non-members into the rail
+    const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [
+      { id: 'mine', name: 'Mine', visibility: 'public', discovery: 'listed', joined: true },
+      { id: 'theirs', name: 'Sulla Community', visibility: 'public', discovery: 'listed', joined: false },
+    ] }), { status: 200 }), deviceId, noDelay);
+    expect((await client.list()).map(server => server.id)).toEqual(['mine']);
+  });
+
   it('surfaces failed API reads instead of presenting fabricated empty server data', async() => {
     // risk: data accuracy; a denied/failed Cloud read must not look like an actually empty public server list
     const client = new ConversationServersCloudClient(async() => new Response('{}', { status: 503 }), deviceId, noDelay);

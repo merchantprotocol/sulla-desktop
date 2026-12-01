@@ -94,6 +94,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationInviteTokenParser.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationDiscoveryGateway.spec.ts',
+    'pkg/sulla-desktop/main/ConversationServersCloudClient.spec.ts',
     'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',
     'pkg/sulla-desktop/pages/conversations/MemberRailGrouper.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationA2aInfoViewBuilder.spec.ts',

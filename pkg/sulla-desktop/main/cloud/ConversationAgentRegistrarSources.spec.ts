@@ -27,7 +27,7 @@ describe('AgentDefinitionRoutableAgentSource', () => {
 describe('CloudOrgMembershipOrgIdSource', () => {
   it('derives unique org ids from member organizations instead of public-only server inventory', async() => { // risk: tenant coverage; public server inventory must never cause member orgs to be skipped
     const publicServerInventory = new ConversationServersCloudClient(async(_method, path) => {
-      expect(path).toBe('/conversation-servers');
+      expect(path).toBe('/conversation-servers?scope=joined');
       return new Response(JSON.stringify({ servers: [{
         id: 'public-server', name: 'Public', visibility: 'public', ownerUserId: 'owner', notificationDefault: 'all',
       }] }), { status: 200 });
