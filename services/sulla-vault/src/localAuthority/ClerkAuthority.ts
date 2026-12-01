@@ -11,6 +11,7 @@ import { ClerkEndpointBlocklist } from './ClerkEndpointBlocklist.js';
 import { ClerkKeyFormat } from './ClerkKeyFormat.js';
 import { ClerkRetryPolicy } from './ClerkRetryPolicy.js';
 import { ClerkOperationApproval } from './ClerkOperationApproval.js';
+import { ClerkSettingsVerifier } from './ClerkSettingsVerifier.js';
 import { LocalVaultError } from './LocalVaultError.js';
 
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
@@ -29,25 +30,14 @@ const PATH = /^\/v1(?:\/[A-Za-z0-9._~-]+)+$/;
 const OVERRIDE = /^(?:_?method|x[-_]http[-_]method(?:[-_]override)?|x[-_]method[-_]override)$/i;
 const MAX_RETRY_ATTEMPTS = 3;
 const REQUEST_RETRY_BUDGET_MS = 15_000;
-const SETTINGS_RETRY_BUDGET_MS = 15_000;
 const RETRY_SAFETY_MARGIN_MS = 1_000;
 const REQUEST_FIELDS: readonly string[] = Object.freeze(['claims', 'operation', 'ref', 'url', 'method', 'headers', 'body', 'bodyEncoding', 'injections', 'approvalId', 'clerk', 'responseType']);
 const CLERK_FIELDS: readonly string[] = Object.freeze(['environment', 'confirm', 'operationId', 'deadlineAt', 'action', 'binding']);
 
+export { ClerkSavedPairRejectedError } from './ClerkSettingsVerifier.js';
+
 function invalid(message: string): never {
   throw new LocalVaultError('invalid_operation', 400, message);
-}
-
-export class ClerkSavedPairRejectedError extends LocalVaultError {
-  constructor(public readonly environment: Environment) {
-    const label = environment === 'staging' ? 'Staging' : 'Production';
-    super('invalid_operation', 400, `${ label }: Clerk rejected the saved key pair. This section was disconnected; enter active keys to reconnect.`);
-  }
-}
-
-/** A non-200 status from a settings verification call; only the number is ever shown. */
-class ClerkVerificationStatus extends Error {
-  constructor(public readonly status: number) { super('Clerk verification failed'); }
 }
 
 function object(data: unknown): Record<string, unknown> {
@@ -60,6 +50,7 @@ export class ClerkAuthority {
   private readonly retryPolicy: ClerkRetryPolicy;
   private readonly keyFormat = new ClerkKeyFormat();
   private readonly endpointBlocklist: ClerkEndpointBlocklist;
+  private readonly settings: ClerkSettingsVerifier;
 
   constructor(
     private readonly host: LocalAuthorityHost,
@@ -70,86 +61,13 @@ export class ClerkAuthority {
     this.approval = new ClerkOperationApproval(host, now);
     this.retryPolicy = new ClerkRetryPolicy(this.now);
     this.endpointBlocklist = endpointBlocklist;
+    this.settings = new ClerkSettingsVerifier(
+      { sendWithRetry: (...args) => this.sendWithRetry(...args) }, this.retryPolicy, this.keyFormat, this.now,
+    );
   }
 
   /** Desktop import sends both sections. Omitted sections retain only previously verified values. */
-  async verifySettings(
-    supplied: Record<string, string>,
-    previous: Record<string, string>,
-    generation: number,
-    disconnect: boolean,
-  ): Promise<Record<string, string>> {
-    if (Object.keys(supplied).some(key => !ENVIRONMENTS.some(env => key === `${ env }_publishable_key` || key === `${ env }_secret_key`))) {
-      invalid('Clerk settings contained an unexpected field.');
-    }
-    const settingsDeadlineAt = this.now() + SETTINGS_RETRY_BUDGET_MS;
-    const output: Record<string, string> = {};
-    for (const environment of ENVIRONMENTS) {
-      const pkField = `${ environment }_publishable_key`;
-      const skField = `${ environment }_secret_key`;
-      const idField = `${ environment }_instance_id`;
-      const warningField = `${ environment }_warning`;
-      if (!disconnect && !(pkField in supplied) && !(skField in supplied)) {
-        if (previous[pkField] && previous[skField] && previous[idField]) {
-          for (const field of [pkField, skField, idField, warningField]) if (previous[field]) output[field] = previous[field];
-        }
-        continue;
-      }
-      const publishable = disconnect ? '' : (supplied[pkField] ?? '').trim();
-      const secret = disconnect ? '' : (supplied[skField] ?? '').trim();
-      if (!publishable && !secret) continue;
-      const label = environment === 'staging' ? 'Staging' : 'Production';
-      const pair = this.keyFormat.check(label, publishable, secret);
-      if ('problem' in pair) invalid(pair.problem);
-      const expectedHost = pair.frontendHost;
-      let instance: BrokerExecuteResponse;
-      let domains: BrokerExecuteResponse;
-      try {
-        instance = await this.sendWithRetry(new URL('/v1/instance', ORIGIN), 'GET', undefined, secret, [secret], generation, settingsDeadlineAt);
-        if (instance.status === 429) throw this.retryPolicy.rateLimitError(instance.headers['retry-after']);
-        if (instance.status === 401 && this.isSavedPair(environment, publishable, secret, previous)) {
-          throw new ClerkSavedPairRejectedError(environment);
-        }
-        if (instance.status !== 200) throw new ClerkVerificationStatus(instance.status);
-        domains = await this.sendWithRetry(new URL('/v1/domains', ORIGIN), 'GET', undefined, secret, [secret], generation, settingsDeadlineAt);
-        if (domains.status === 429) throw this.retryPolicy.rateLimitError(domains.headers['retry-after']);
-        if (domains.status === 401 && this.isSavedPair(environment, publishable, secret, previous)) {
-          throw new ClerkSavedPairRejectedError(environment);
-        }
-        if (domains.status !== 200) throw new ClerkVerificationStatus(domains.status);
-      } catch (error) {
-        if (error instanceof ClerkSavedPairRejectedError) throw error;
-        if (error instanceof LocalVaultError && error.status === 429) throw error;
-        if (error instanceof ClerkVerificationStatus && (error.status === 401 || error.status === 403)) {
-          invalid(`${ label }: Clerk rejected the secret key (HTTP ${ error.status }). Check that it is the current, active secret key for this instance.`);
-        }
-        if (error instanceof ClerkVerificationStatus) {
-          invalid(`${ label }: Clerk could not verify the secret key (HTTP ${ error.status }). Try again in a moment.`);
-        }
-        invalid(`${ label }: Clerk could not be reached to verify the keys. Check the connection and try again.`);
-      }
-      const instanceData = object(instance.body);
-      const instanceId = instanceData.id;
-      if (typeof instanceId !== 'string' || !/^ins_[A-Za-z0-9]+$/.test(instanceId) ||
-          instanceData.environment_type !== (pair.kind === 'live' ? 'production' : 'development')) {
-        invalid(`${ label }: Clerk did not return the expected instance type.`);
-      }
-      const entries = object(domains.body).data;
-      if (!Array.isArray(entries) || !entries.some(domain => {
-        const data = object(domain);
-        return typeof data.frontend_api_url === 'string' && this.keyFormat.frontendHost(data.frontend_api_url) === expectedHost;
-      })) {
-        invalid(`${ label }: the publishable key and the secret key are from different Clerk instances. Copy both from the same instance in the Clerk dashboard.`);
-      }
-      output[pkField] = publishable;
-      output[skField] = secret;
-      output[idField] = instanceId;
-      if (pair.kind !== (environment === 'staging' ? 'test' : 'live')) {
-        output[warningField] = `${ label } contains a ${ pair.kind === 'live' ? 'production' : 'development' } Clerk key. Production safeguards still apply.`;
-      }
-    }
-    return output;
-  }
+  verifySettings(...args: Parameters<ClerkSettingsVerifier['verify']>) { return this.settings.verify(...args) }
 
   async execute(input: BrokerExecuteRequest, signal?: AbortSignal): Promise<BrokerExecuteResponse> {
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -277,18 +195,6 @@ export class ClerkAuthority {
 
   private isInvitationCreate(path: string): boolean {
     return path === '/v1/invitations' || /^\/v1\/organizations\/[^/]+\/invitations$/.test(path);
-  }
-
-  private isSavedPair(
-    environment: Environment,
-    publishable: string,
-    secret: string,
-    previous: Record<string, string>,
-  ): boolean {
-    const instanceId = previous[`${ environment }_instance_id`];
-    return previous[`${ environment }_publishable_key`] === publishable &&
-      previous[`${ environment }_secret_key`] === secret &&
-      typeof instanceId === 'string' && /^ins_[A-Za-z0-9]+$/.test(instanceId);
   }
 
   private async credential(input: BrokerExecuteRequest, environment: Environment, generation: number) {

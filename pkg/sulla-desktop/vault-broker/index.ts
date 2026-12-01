@@ -12,7 +12,6 @@ export { VaultBrokerError } from './VaultBrokerError';
 
 import type {
   BrokerApprovalResponse,
-  BrokerAgentIntegrationMetadataRequest,
   BrokerExecuteRequest,
   BrokerExecuteResponse,
   BrokerItemListResponse,
@@ -205,21 +204,10 @@ export class LocalVaultBrokerClient {
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
-  async integrationMetadataForAgent(
-    ctx: ToolExecutionContext,
-    integrationId: string,
-    accountId: string,
-    signal?: AbortSignal,
-  ): Promise<BrokerIntegrationMetadataResponse> {
-    if (integrationId !== 'clerk' || accountId !== 'default') {
-      throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
-    }
-    const input: BrokerAgentIntegrationMetadataRequest = { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), accountId };
-    const response = await this.request(
-      `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
-      'POST', input, signal,
-    );
-    return response.json() as Promise<BrokerIntegrationMetadataResponse>;
+  /** Clerk-only, allowlist-guarded metadata read for a verified agent caller. */
+  async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId: string, signal?: AbortSignal) {
+    const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
+    return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
   async setActiveIntegrationAccount(

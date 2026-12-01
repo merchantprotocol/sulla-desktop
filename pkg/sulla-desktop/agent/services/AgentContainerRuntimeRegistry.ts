@@ -195,6 +195,5 @@ export const probeAgentContainerRuntime = (jobId?: string, threadId?: string, or
 export const snapshotAgentContainerRuntimes = () => agentContainerRuntimeRegistry.snapshot();
 export const currentAgentContainerRuntime = () => agentContainerRuntimeRegistry.current();
 export const registerAgentContainerRuntime = (binding: AgentContainerRuntimeBinding, leases?: ContainerSessionLeases) => agentContainerRuntimeRegistry.register(binding, leases);
-export const requireAgentContainerRuntime = (ctx: ToolExecutionContext) => agentContainerRuntimeRegistry.require(ctx);
 export const containerRuntimeForExecution = (ctx: ToolExecutionContext, target: ToolExecutionTarget | undefined) => agentContainerRuntimeRegistry.forExecution(ctx, target);
 export const containerRuntimeForForwardedExecution = (ctx: ToolExecutionContext | undefined, target: ToolExecutionTarget | undefined) => agentContainerRuntimeRegistry.forForwardedExecution(ctx, target);

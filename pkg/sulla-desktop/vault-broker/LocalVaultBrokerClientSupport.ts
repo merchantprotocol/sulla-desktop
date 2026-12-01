@@ -5,7 +5,7 @@
 
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 
-import type { BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
+import type { BrokerAgentIntegrationMetadataRequest, BrokerClaims, LocalVaultErrorResponse } from '../../../services/sulla-vault/src/contracts';
 import { VaultBrokerError } from './VaultBrokerError';
 
 /** Shared validation and error mapping for the container-backed broker client. */
@@ -23,6 +23,21 @@ export class LocalVaultBrokerClientSupport {
       job_id:                 ctx.job_id,
       workflow_execution_id: ctx.workflow_execution_id,
       credential_scope:       ctx.credential_scope,
+    };
+  }
+
+  /** Only the saved default Clerk account may be read by an agent; the vault re-checks the allowlist. */
+  static agentMetadataRequest(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+  ): { path: string; input: BrokerAgentIntegrationMetadataRequest } {
+    if (integrationId !== 'clerk' || accountId !== 'default') {
+      throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
+    }
+    return {
+      path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
+      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), accountId },
     };
   }
 
