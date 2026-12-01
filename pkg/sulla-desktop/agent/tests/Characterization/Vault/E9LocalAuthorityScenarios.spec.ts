@@ -25,6 +25,7 @@ const SLOW = 180_000;
 
 /** Builders for the scripted scenarios (inputs only; every result comes from the code under test). */
 class E9Scripts {
+  private static readonly GITHUB_FIXTURE_TOKEN = ['synthetic', 'vault', 'github', 'fixture'].join('-');
   static readonly MASTER = Buffer.alloc(32, 0x11);
   static readonly WRONG_MASTER = Buffer.alloc(32, 0x22);
   static readonly NONCE = 'n'.repeat(43);
@@ -54,6 +55,45 @@ class E9Scripts {
       operation: 'github.api', ref: { integrationId: 'github', accountId: 'personal' }, url: 'https://api.github.com/user', method: 'GET',
       headers: { accept: 'application/vnd.github+json' }, injections: [{ field: 'token', target: 'header', name: 'authorization', scheme: 'Bearer' }], ...extra,
     };
+  }
+
+  static largeGitHubJson(): E9Step[] {
+    const s = E9Scripts.step;
+    const path = 'https://api.github.com/repos/fixture/repo/issues';
+    const target = 'GET api.github.com/repos/fixture/repo/issues';
+    const jsonHeaders = { 'content-type': 'application/vnd.github+json; charset=utf-8' };
+    const mib = 1024 * 1024;
+    const wrap = (tail: string, bytes = 2 * mib) => {
+      const prefix = '[ { "description": "café';
+      return prefix + 'x'.repeat(bytes - Buffer.byteLength(prefix + tail)) + tail;
+    };
+    const reply = (context: E9Context, body: string, headers: Record<string, string> = jsonHeaders) => {
+      context.upstream.reply(target, { status: 200, headers, body });
+      return context.authority.execute(E9Scripts.github({ url: path, responseType: 'json' }) as never, 'broker', E9_TOKENS.broker);
+    };
+    return [
+      s('unlock', c => c.bootstrap.unlock(c.authority, E9Scripts.MASTER, E9Scripts.NONCE)),
+      s('configure GitHub', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'github', {
+        accountId: 'personal', values: { token: E9Scripts.GITHUB_FIXTURE_TOKEN },
+      } as never)),
+      ...[2 * mib, 5 * mib].map(bytes => s(`clean ${ bytes }`, async c => {
+        const upstream = wrap('" , "id": 73 } ]', bytes);
+        const expected = JSON.parse(upstream);
+        const result = await reply(c, upstream, { ...jsonHeaders, 'content-length': String(bytes) });
+        const delivered = JSON.stringify(result.body);
+        return { status: result.status, intact: delivered === JSON.stringify(expected), framed: result.headers['content-length'] === String(Buffer.byteLength(delivered)) };
+      })),
+      s('large direct echo', c => reply(c, wrap(`", "nested": {"value": "${ E9Scripts.GITHUB_FIXTURE_TOKEN }"}}]`))),
+      s('large JSON-escaped echo in key', c => {
+        const escaped = [...E9Scripts.GITHUB_FIXTURE_TOKEN].map(char => `\\u${ char.charCodeAt(0).toString(16).padStart(4, '0') }`).join('');
+        return reply(c, wrap(`", "${ escaped }": 1}]`));
+      }),
+      s('one byte over cap', c => reply(c, wrap('"}]', 5 * mib + 1))),
+      s('incomplete frame', c => reply(c, wrap('"}]'), { ...jsonHeaders, 'content-length': String(3 * mib) })),
+      s('malformed JSON', c => reply(c, wrap('"}'))),
+      s('over-depth JSON', c => reply(c, wrap('", "nested": ' + '['.repeat(66) + '0' + ']'.repeat(66) + '}]'))),
+      s('non-JSON retains old cap', c => reply(c, 'x'.repeat(2 * mib), { 'content-type': 'text/plain' })),
+    ];
   }
 
   static grok(operation: string, url: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -182,7 +222,7 @@ class E9Scripts {
       }),
       s('item.http approval is single use', c => E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'B'), { approvalId: c.memory.get('approvalId') }))),
       s('github api', c => {
-        c.upstream.reply('GET api.github.com/user', { status: 200, headers: { 'content-type': 'application/json' }, body: '{"login":"octo","token":"ghp_personal_secret"}' });
+        c.upstream.reply('GET api.github.com/user', { status: 200, headers: { 'content-type': 'application/json' }, body: '{"login":"octo"}' });
         return E9Scripts.execute(c, E9Scripts.github());
       }),
       s('github api redirect denied', c => {
@@ -370,6 +410,26 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
     expect(transcript.upstream.length).toBeGreaterThan(5);
     expect(transcript.relays.length).toBeGreaterThan(0);
     expect(transcript.tables.items.length).toBeGreaterThan(5);
+  }, SLOW);
+
+  it('delivers bounded GitHub JSON intact and blocks unsafe responses before returning a body', async() => {
+    // risk: credential custody and data integrity — new room to buffer must not bypass complete-body inspection.
+    const runner = new E9ScenarioRunner();
+    const transcript = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, E9Scripts.largeGitHubJson());
+    const step = (name: string) => (transcript.steps as Array<{ step: string }>).find(entry => entry.step === name);
+    for (const bytes of [2 * 1024 * 1024, 5 * 1024 * 1024]) {
+      expect(step(`clean ${ bytes }`)).toMatchObject({ ok: true, value: { status: 200, intact: true, framed: true } });
+    }
+    for (const name of ['large direct echo', 'large JSON-escaped echo in key']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { code: 'invalid_upstream_response', status: 502, reason: 'upstream_echoed_credential' } });
+    }
+    for (const name of ['one byte over cap', 'non-JSON retains old cap']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { code: 'response_too_large', status: 502 } });
+    }
+    expect(step('incomplete frame')).toMatchObject({ ok: false, error: { reason: 'upstream_response_incomplete' } });
+    for (const name of ['malformed JSON', 'over-depth JSON']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { reason: 'response_uninspectable' } });
+    }
   }, SLOW);
 
   it('password unlock, cache hand-off, password change, recovery, backup and Cloud ownership behave identically', async() => {
