@@ -92,6 +92,9 @@ export class AgentTaskTranscriptLogSource {
   }
 
   get unreadable(): boolean { return this.failed }
+  get truncated(): boolean { return this.lines.truncated }
+  get hasMore(): boolean { return this.lines.hasMore }
+  get resumeOffset(): number { return this.lines.resumeOffset }
 
   private item(event: any, kind: AgentTaskTranscriptLogKind, offset: number): AgentTaskTranscriptLogItem {
     return {
