@@ -60,7 +60,19 @@ export class ConversationServersCloudClient {
   ) {}
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
-    const query = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
+    return this.fetchServers(orgId ? `?orgId=${encodeURIComponent(orgId)}` : '');
+  }
+
+  /**
+   * The rail's public servers: only those the viewer has joined (Cloud's `scope=joined`). Fail-closed, so a Cloud
+   * that ignores the scope and answers with its browse list (or omits `joined`) never puts a server on the rail.
+   */
+  async listJoined(): Promise<ConversationServerDto[]> {
+    const servers = await this.fetchServers('?scope=joined');
+    return servers.filter(server => server.joined === true && server.visibility === 'public' && !server.orgId);
+  }
+
+  private async fetchServers(query: string): Promise<ConversationServerDto[]> {
     try {
       const response = await this.requestRaw('GET', `/conversation-servers${query}`);
       if (response.status === 401) throw new A2aCloudError('session_expired', 401);

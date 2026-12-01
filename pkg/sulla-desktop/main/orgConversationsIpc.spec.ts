@@ -88,3 +88,23 @@ describe('OrgConversationsIpcController conversation-servers:channel-agents', ()
     expect(requests).toEqual([]);
   });
 });
+
+describe('OrgConversationsIpcController conversation-servers:list', () => {
+  it('fills the rail with joined public servers only, and an organization server by orgId', async () => {
+    // risk: membership; the rail's public section must come from scope=joined, never the Discover browse list
+    const requests: string[] = [];
+    const ipc = register(new ConversationServersCloudClient(
+      async(method, path) => {
+        requests.push(`${method} ${path}`);
+        if (path === '/conversation-servers?orgId=org-1') return new Response(JSON.stringify({ servers: [{ id: 'org-srv', visibility: 'organization', orgId: 'org-1' }] }), { status: 200 });
+        if (path === '/conversation-servers?scope=joined') return new Response(JSON.stringify({ servers: [{ id: 'mine', visibility: 'public', joined: true }] }), { status: 200 });
+        return new Response(JSON.stringify({ servers: [{ id: 'listed', visibility: 'public', joined: false }] }), { status: 200 });
+      },
+      async() => 'desktop-test-device',
+    ));
+
+    expect(((await ipc.invoke('conversation-servers:list', undefined)) as { id: string }[]).map(server => server.id)).toEqual(['mine']);
+    expect(((await ipc.invoke('conversation-servers:list', 'org-1')) as { id: string }[]).map(server => server.id)).toEqual(['org-srv']);
+    expect(requests).toEqual(['GET /conversation-servers?scope=joined', 'GET /conversation-servers?orgId=org-1']);
+  });
+});

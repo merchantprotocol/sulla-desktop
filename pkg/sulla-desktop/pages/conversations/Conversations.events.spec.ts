@@ -21,12 +21,15 @@ const orgServer = { id: 'org-srv', name: 'Acme HQ', visibility: 'organization', 
 const publicServer = { id: 'pub-srv', name: 'Makers', visibility: 'public', ownerUserId: 'someone-else', notificationDefault: 'all' };
 // A public server the viewer owns, where Cloud still reports joined:false, lists no members and refuses the read.
 const ownedPublicServer = { id: 'own-srv', name: 'Community', visibility: 'public', ownerUserId: ME, notificationDefault: 'all', joined: false };
+// Listed in Discover but not joined: it must stay off the rail until the viewer joins it.
+const listedServer = { id: 'garden-srv', name: 'Gardeners', visibility: 'public', ownerUserId: 'someone-else', notificationDefault: 'all', discovery: 'listed' };
 const textChannel = (id: string, serverId: string) => ({ id, serverId, name: id, kind: 'text', private: false, notificationLevel: 'all' });
 
 /** A fake main process: answers every channel the page reads, records every write, and keeps server-side state. */
 class FakeConversationsMain {
   readonly orgChannels = [textChannel('general', 'org-srv')];
   joined = false;
+  gardenJoined = false;
   createdCount = 0;
 
   answer(channel: string, arg?: unknown): Promise<unknown> {
@@ -40,7 +43,9 @@ class FakeConversationsMain {
     case 'org-conversations:invitations': return Promise.resolve({ invitations: [] });
     case 'accounts:profile': return Promise.resolve({ id: ME, displayName: 'Ada Owner' });
     case 'sulla-cloud-connection:get-status': return Promise.resolve({ signedIn: true, channel: { state: 'connected' } });
-    case 'conversation-servers:list': return Promise.resolve(arg === 'org-1' ? [orgServer] : [publicServer, ownedPublicServer]);
+    // The main process answers the rail with joined public servers only (Cloud's scope=joined).
+    case 'conversation-servers:list': return Promise.resolve(arg === 'org-1' ? [orgServer] : [publicServer, ownedPublicServer, ...(this.gardenJoined ? [{ ...listedServer, joined: true }] : [])]);
+    case 'conversation-servers:discover': return Promise.resolve([{ id: listedServer.id, name: listedServer.name, visibility: 'public', discovery: 'listed', joined: this.gardenJoined }]);
     case 'conversation-servers:channels': return Promise.resolve(arg === 'org-srv' ? [...this.orgChannels] : [textChannel('lobby', 'pub-srv')]);
     case 'conversation-servers:members': return Promise.resolve(arg === 'pub-srv' && this.joined ? [{ userId: ME, role: 'member' }] : []);
     case 'conversation-servers:channel-agents': return Promise.resolve([]);
@@ -50,7 +55,7 @@ class FakeConversationsMain {
     case 'conversation-servers:messages-full': return Promise.resolve({ messages: [], hasMore: false, nextBefore: null, latestSeq: 0 });
     // Cloud refuses a non-member's public channel read; the page must offer Join instead of an error.
     case 'conversation-servers:messages': return this.joined && (arg as { serverId?: string } | undefined)?.serverId !== 'own-srv' ? Promise.resolve({ messages: [], hasMore: false }) : Promise.reject(new Error('Conversation server request failed (403)'));
-    case 'conversation-servers:join': this.joined = true; return Promise.resolve({ ok: true, serverId: arg });
+    case 'conversation-servers:join': if (arg === listedServer.id) this.gardenJoined = true; else this.joined = true; return Promise.resolve({ ok: true, serverId: arg });
     case 'conversation-servers:create-channel': return this.createChannel(arg as { serverId: string; name: string; kind: string; private: boolean });
     default: return Promise.resolve(undefined);
     }
@@ -159,5 +164,27 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.findAll('button').some(button => button.text() === 'Join server')).toBe(false);
     expect(wrapper.find('[aria-label="Server settings"]').exists()).toBe(true);
     expect(wrapper.find('button.bell').exists()).toBe(true);
+  });
+
+  it('keeps a listed public server off the rail until it is joined from Discover, then opens it there, selected', async () => {
+    // risk: membership; a listed-but-not-joined server sat on the rail as if joined, with a locked composer
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Makers · Public"]').exists()).toBe(true));
+    expect(wrapper.find('[aria-label="Open Gardeners · Public"]').exists()).toBe(false);
+
+    await wrapper.get('[aria-label="Discover public servers"]').trigger('click');
+    await flushPromises();
+    let join: ReturnType<VueWrapper['findAll']>[number] | undefined;
+    await vi.waitFor(() => {
+      join = wrapper!.findAll('.scard button').find(button => button.text() === 'Join');
+      expect(join).toBeDefined();
+    });
+    await join!.trigger('click');
+    await flushPromises();
+
+    expect(callsTo('conversation-servers:join')).toEqual([['conversation-servers:join', 'garden-srv']]);
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Gardeners · Public"]').attributes('aria-pressed')).toBe('true'));
+    // Organization servers are untouched by the joined-only public scope.
+    expect(wrapper.find('[aria-label="Open Acme HQ · Organization"]').exists()).toBe(true);
   });
 });
