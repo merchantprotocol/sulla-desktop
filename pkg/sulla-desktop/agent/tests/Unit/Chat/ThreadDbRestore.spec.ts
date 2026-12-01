@@ -177,3 +177,47 @@ describe('settings a person changed during the restore read (explicit, never inf
     expect(flushed.saves.at(-1)?.settingsPatch).toEqual({});
   });
 });
+
+describe('everything the live chat deliberately set during the read is kept', () => {
+  const REMOTE = { accountId: 'acc', workspaceId: 'ws', threadId: 'remote_1', deviceId: 'd1', name: 'iMac' };
+
+  // risk: data loss — a run-location-only change during the read was never saved (no held save, empty chat).
+  it('saves a run-location-only change when the read times out or the tab closes', async() => {
+    vi.useFakeTimers();
+    const timedOut = setup(() => new Promise(() => undefined));
+    timedOut.chat.setRunLocationByHuman('container');
+    void timedOut.restore.run();
+    await vi.advanceTimersByTimeAsync(ThreadDbRestore.DEADLINE_MS + 1);
+    expect(timedOut.saves.at(-1)?.settingsPatch).toEqual({ runLocation: 'container' });
+
+    const flushed = setup(() => new Promise(() => undefined));
+    flushed.chat.setRunLocationByHuman('container');
+    void flushed.restore.run();
+    flushed.restore.flush();
+    expect(flushed.saves.at(-1)?.settingsPatch).toEqual({ runLocation: 'container' });
+  });
+
+  // risk: data loss — the remote binding RemoteChatSession set during the read vanished when the tab moved to /new.
+  it('keeps the live remote binding in the detached found merge', async() => {
+    const { saves, chat, restore } = setup(async() => storedThread());
+    chat.bindRemote(REMOTE);
+    restore.detach();
+    chat.newChat();
+    await restore.run();
+    const saved = saves.filter(save => save.thread.id === ID).at(-1)!;
+    expect(saved.thread.remote).toEqual(REMOTE);
+    expect(saved.thread.title).toBe('Stored title');
+  });
+
+  // risk: data loss — the found merge dropped the live remote binding and live artifacts.
+  it('keeps the live remote binding and artifacts when the stored copy is found', async() => {
+    const { saves, chat, restore } = setup(async() => storedThread());
+    chat.bindRemote(REMOTE);
+    const artifact = chat.openArtifact('markdown', { name: 'notes' });
+    await restore.run();
+    expect(chat.thread.value.remote).toEqual(REMOTE);
+    expect(saves.at(-1)?.thread.remote).toEqual(REMOTE);
+    expect(saves.at(-1)?.artifacts.map(a => a.id)).toEqual([artifact]);
+    expect(saves.at(-1)?.thread.title).toBe('Stored title');
+  });
+});

@@ -41,8 +41,8 @@ const UNAVAILABLE: Outcome = { kind: 'unavailable' };
  * saved once. A read that never settles ends as "database unavailable" after
  * a deadline: the id stays, and the live state is saved once as a partial
  * snapshot (append-only in the store, so it can't erase stored history) that
- * carries only the settings a person changed (`settingsPatch`), so the store
- * keeps its stored title, model, provider and agent.
+ * carries what the chat deliberately set (`settingsPatch`), so the store keeps
+ * its stored state and merges only that in (see LiveThreadStateMerge).
  * A new chat started during the read, a closed tab, or an app quit each save
  * the old thread's live state under its own id instead of losing it.
  */
@@ -150,7 +150,9 @@ export class ThreadDbRestore {
     this.opts.store.save(outcome.kind === 'missing' ? complete : { ...live, partialHistory: true });
   }
 
+  /** Anything the chat made live: items, or a setting it deliberately set (a recorded edit is always saved). */
   private hasContent(state: ThreadState): boolean {
-    return state.thread.messages.length > 0 || state.queue.length > 0 || state.staged.length > 0;
+    return state.thread.messages.length > 0 || state.queue.length > 0 || state.staged.length > 0 || state.artifacts.length > 0
+      || Object.keys(state.settingsPatch ?? {}).length > 0;
   }
 }

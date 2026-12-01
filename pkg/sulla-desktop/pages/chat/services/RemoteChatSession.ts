@@ -273,7 +273,7 @@ export class RemoteChatSession {
   }
 
   private updateBinding(remote: RemoteThreadBinding | undefined): void {
-    this.chat.thread.value = { ...this.chat.thread.value, remote };
+    this.chat.bindRemote(remote);
     this.chat.persistThread();
   }
 
@@ -287,7 +287,7 @@ export class RemoteChatSession {
     const thread = this.chat.thread.value;
     if (thread.messages.some(existing => existing.id === message.id) || !thread.remote) return;
     const unconfirmedMessageIds = [...new Set([...(thread.remote.unconfirmedMessageIds ?? []), String(message.id)])];
-    this.chat.thread.value = { ...thread, remote: { ...thread.remote, unconfirmedMessageIds } };
+    this.chat.bindRemote({ ...thread.remote, unconfirmedMessageIds });
     this.chat.appendMessage(message);
     this.chat.persistThread();
   }
@@ -319,10 +319,9 @@ export class RemoteChatSession {
     const stream = this.chat.messages.value.find(message => message.kind === 'streaming');
     if (stream) messages.push(stream);
     const removedFromCache = result.removed.filter(id => !merged.has(id));
-    this.chat.thread.value = { ...this.chat.thread.value, messages,
-      remote: { ...this.bound.value!, cursor: result.cursor, removedFromCache, unconfirmedMessageIds: [...unconfirmed] } };
+    this.chat.bindRemote({ ...this.bound.value!, cursor: result.cursor, removedFromCache, unconfirmedMessageIds: [...unconfirmed] }, messages);
     this.chat.persistThread();
-    this.chat.thread.value = { ...this.chat.thread.value, remote: { ...this.bound.value!, removedFromCache: undefined } };
+    this.chat.bindRemote({ ...this.bound.value!, removedFromCache: undefined });
     this.status.value = 'Connected';
     if (this.historyDirty) void this.catchUp(this.bound.value!);
   }
@@ -356,8 +355,8 @@ export class RemoteChatSession {
         const thread = this.chat.thread.value;
         const accepted: Message = { kind: 'user', id: asMessageId(pending.id), text: pending.text, createdAt: Date.now() };
         const unconfirmedMessageIds = [...new Set([...(binding.unconfirmedMessageIds ?? []), pending.id])];
-        this.chat.thread.value = { ...thread, remote: { ...binding, unconfirmedMessageIds }, messages:
-          thread.messages.some(message => message.id === pending.id) ? thread.messages : [...thread.messages, accepted] };
+        this.chat.bindRemote({ ...binding, unconfirmedMessageIds },
+          thread.messages.some(message => message.id === pending.id) ? thread.messages : [...thread.messages, accepted]);
         this.chat.persistThread();
         if (this.chat.thread.value.title === 'New chat') {
           this.chat.renameThread(pending.text.trim().slice(0, 44));

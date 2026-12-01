@@ -164,3 +164,40 @@ describe('saves from a restore that never read the stored settings (real SQL)', 
     expect(loaded?.model).toEqual(LUNA);
   }, 60_000);
 });
+
+describe('an incomplete save merges live collections and bindings into the stored state (real SQL)', () => {
+  const REMOTE = { accountId: 'acc', workspaceId: 'ws', threadId: 'remote_1', deviceId: 'd1', name: 'iMac' };
+  const queued = (id: string) => ({ id, sendId: `s-${ id }`, text: id, attachments: [], queuedAt: 1, enqueuedAtMs: 1, route: 'new_turn', deliveryStatus: 'pending' });
+
+  // risk: data loss — staged attachments and queued work made during a timed-out restore were dropped by the store.
+  it('stores live queue and staged items by id and keeps live removals removed', async() => {
+    await saveThreadStateWith(db, 'R5', { ...storedThread('R5'), queue: [queued('q-stored')], staged: [{ id: 's-stored', name: 'a', size: '1 KB' }] });
+    const { chat, restore, written } = restoringTab('R5', 5);
+    chat.stageAttachment({ id: 's-live', name: 'b', size: '2 KB' } as any);
+    const q = chat.queueMessage('live work')!;
+    await restore.run();
+    await written();
+    let loaded = await loadThreadStateWith(db, 'R5');
+    expect(loaded?.queue.map((item: any) => item.id)).toEqual(['q-stored', q.id]);
+    expect(loaded?.staged.map((item: any) => item.id)).toEqual(['s-stored', 's-live']);
+    expect(loaded?.thread.title).toBe('T&B Staging Test');
+
+    chat.removeQueuedMessage(q.id);
+    await written();
+    loaded = await loadThreadStateWith(db, 'R5');
+    expect(loaded?.queue.map((item: any) => item.id)).toEqual(['q-stored']);
+  }, 60_000);
+
+  // risk: data integrity — a binding the live chat cleared during the read came back from the stored copy.
+  it('drops a stored remote binding the live chat cleared', async() => {
+    await saveThreadStateWith(db, 'R6', { ...storedThread('R6'), thread: { ...storedThread('R6').thread, remote: REMOTE } });
+    const { chat, restore, written } = restoringTab('R6');
+    chat.bindRemote(undefined);
+    void restore.run();
+    restore.flush();
+    await written();
+    const loaded = await loadThreadStateWith(db, 'R6');
+    expect(loaded?.thread).not.toHaveProperty('remote');
+    expect(loaded?.thread.title).toBe('T&B Staging Test');
+  }, 60_000);
+});

@@ -3,48 +3,41 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { ChatThreadState, Queryable } from './ConversationThreadStore';
+import { LiveThreadStateMerge } from '../../../shared/LiveThreadStateMerge';
 
-/** Thread fields a `settingsPatch` may carry, besides the top-level `model`. */
-const THREAD_FIELDS = ['title', 'providerId', 'agentId', 'runLocation'] as const;
+import type { ChatThreadState, Queryable } from './ConversationThreadStore';
 
 /**
  * Resolves the thread state a save stores in conversation_history.thread_state.
  *
- * A renderer that has not read a thread's stored settings yet (a tab restoring
+ * A renderer that has not read a thread's stored copy yet (a tab restoring
  * from the database whose read is still pending, timed out, or was cut short by
- * a closed tab or /new) only knows placeholder title, model, provider and agent.
- * Its save is marked with `settingsPatch`: the fields a person changed. Such a
- * save must not replace the stored settings, so the stored state is kept and
- * only those fields are written over it. A save without the mark is a complete
- * state and is stored as it is. Runs inside the save's transaction, after the
- * thread's advisory lock, so the read-modify-write is serialised.
+ * a closed tab or /new) only knows placeholder settings. Its save is marked
+ * with `settingsPatch`: what the live chat deliberately set. Such a save must
+ * not replace the stored state, so it is merged by the same rule the renderer's
+ * restore uses (LiveThreadStateMerge): stored settings except the patched
+ * fields; queue, staged and artifacts merged by id. A save without the mark is
+ * a complete state and is stored as it is. Runs inside the save's transaction,
+ * after the thread's advisory lock, so the read-modify-write is serialised.
  */
 export class StoredThreadSettings {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: Queryable, private readonly merge = new LiveThreadStateMerge()) {}
 
   /** The state to store for `headerId` (messages are stripped by the caller). */
   async resolve(headerId: string, state: ChatThreadState): Promise<ChatThreadState> {
-    const { settingsPatch: patch, ...incoming } = state ?? {} as ChatThreadState;
+    const patch = state?.settingsPatch;
+    const { settingsPatch: _patch, ...incoming } = state ?? {} as ChatThreadState;
     if (!patch || typeof patch !== 'object') return incoming as ChatThreadState;
     const existing = await this.stored(headerId);
-    // Nothing stored yet: there are no settings to overwrite.
+    // Nothing stored yet: there is nothing to overwrite.
     if (!existing) return incoming as ChatThreadState;
-    return this.merge(existing, incoming as ChatThreadState, patch);
-  }
-
-  private merge(existing: ChatThreadState, incoming: ChatThreadState, patch: Record<string, unknown>): ChatThreadState {
-    const thread: Record<string, unknown> = { ...existing.thread };
-    for (const key of THREAD_FIELDS) if (key in patch) thread[key] = patch[key];
-    // The backend thread belongs to the live tab; keep the stored one only when the save has none.
-    const backendThreadId = incoming.thread?.backendThreadId ?? existing.thread?.backendThreadId;
-    if (backendThreadId) thread.backendThreadId = backendThreadId;
+    const merged = this.merge.state(existing, state) as ChatThreadState;
     return {
-      ...existing,
-      ...(patch.model && typeof patch.model === 'object' ? { model: patch.model } : {}),
+      ...merged,
       // Partial-history provenance stays with the incoming write (the store strips it).
       ...(incoming.partialHistory === true ? { partialHistory: true } : {}),
-      thread: { ...thread, id: incoming.thread.id, messages: incoming.thread.messages } as ChatThreadState['thread'],
+      // Message rows are written separately; the incoming ones are this save's rows.
+      thread: { ...merged.thread, id: incoming.thread.id, messages: incoming.thread.messages },
     };
   }
 

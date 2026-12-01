@@ -26,9 +26,9 @@ import { EventBus, type ChatEvent, type Unsubscribe, type VoiceCommand } from '.
 import { nextRunState, type RunEvent } from './runStateMachine';
 import { popoverClosed, defaultSlashCommands } from '../models/Command';
 import { idle as runIdle, isRunning } from '../models/RunState';
-import { emptyTokenUsage } from '../models/Thread';
+import { emptyTokenUsage, type RemoteThreadBinding } from '../models/Thread';
 import { RestoredThreadMerger } from '../models/RestoredThreadMerger';
-import { HumanThreadEdits } from '../models/HumanThreadEdits';
+import { LiveThreadEdits, type LiveCollectionIds } from '../models/LiveThreadEdits';
 import { voiceIdle } from '../models/VoiceState';
 import { MessageWindow } from '../messages/MessageWindow';
 import {
@@ -178,8 +178,8 @@ export class ChatController {
   private partialHistory = false;
   /** Message ids removed while the history was partial; an older stored copy must not bring them back. */
   private readonly removedBeforeMerge = new Set<MessageId>();
-  /** Settings a person changed while this thread's stored settings are still unknown. */
-  private readonly humanEdits = new HumanThreadEdits();
+  /** What this chat deliberately set while the thread's stored copy is still unknown. */
+  private readonly liveEdits = new LiveThreadEdits();
   private readonly channelId:  string;
   private readonly tabId?:     string;
   private sendHandler?:        SendHandler;
@@ -223,7 +223,7 @@ export class ChatController {
     this.model = ref(initial.model);
     this.partialHistory = initial.partialHistory === true;
     // Opened empty under an existing id: its stored settings are unknown until restored.
-    if (opts.threadId && !opts.hydrateFrom) this.humanEdits.begin();
+    if (opts.threadId && !opts.hydrateFrom) this.liveEdits.begin();
     this.usage = ref(emptyTokenUsage());
     this.heartbeat = ref(null);
 
@@ -251,7 +251,7 @@ export class ChatController {
     this.olderPagesLoaded = 0;
     this.partialHistory = false;
     this.removedBeforeMerge.clear();
-    this.humanEdits.end();
+    this.liveEdits.end();
     this.thread.value = blank.thread;
     this.runState.value = blank.runState;
     this.queue.value = [];
@@ -1030,14 +1030,25 @@ export class ChatController {
 
   /** A person picked this model / provider / agent for the chat (never call it for system selections). */
   selectForChatByHuman(model: ModelDescriptor, providerId: string | null, agentId: string | null = null): void {
-    this.humanEdits.record({ model, providerId, agentId });
+    this.liveEdits.record({ model, providerId, agentId });
     this.selectForChat(model, providerId, agentId);
   }
 
   /** A person chose where this chat's runs execute. */
   setRunLocationByHuman(runLocation: 'vm' | 'container'): void {
-    this.humanEdits.record({ runLocation });
+    this.liveEdits.record({ runLocation });
     this.thread.value = { ...this.thread.value, runLocation };
+    this.persist();
+  }
+
+  /**
+   * The remote session (re)binds this chat to a device thread, optionally with the messages
+   * that came with it. A deliberate write: a restore keeps it over the stored binding.
+   * The caller persists once its whole update is applied.
+   */
+  bindRemote(remote: RemoteThreadBinding | undefined, messages?: readonly Message[]): void {
+    this.liveEdits.record({ remote: remote ?? null });
+    this.thread.value = { ...this.thread.value, remote, ...(messages ? { messages: [...messages] } : {}) };
   }
 
   // ─── Title ──────────────────────────────────────────────────────
@@ -1049,7 +1060,7 @@ export class ChatController {
 
   /** A person renamed the chat (automatic titles use renameThread). */
   renameByHuman(title: string): void {
-    this.humanEdits.record({ title });
+    this.liveEdits.record({ title });
     this.renameThread(title);
   }
 
@@ -1103,6 +1114,12 @@ export class ChatController {
 
   // ─── Serialization / hydration ──────────────────────────────────
   serialize(): ThreadState {
+    const state = this.snapshot();
+    this.bus.emit({ kind: 'threadSerialized', threadId: this.thread.value.id });
+    return state;
+  }
+
+  private snapshot(): ThreadState {
     const thread = this.thread.value;
     const state: ThreadState = {
       thread:           thread.remote ? { ...thread, messages: thread.messages.filter(message => message.kind !== 'streaming') } : thread,
@@ -1118,10 +1135,14 @@ export class ChatController {
       connection:       this.connection.value,
       model:            this.model.value,
       ...(this.partialHistory ? { partialHistory: true } : {}),
-      ...(this.humanEdits.active ? { settingsPatch: this.humanEdits.patch() } : {}),
+      ...(this.liveEdits.active ? { settingsPatch: this.liveEdits.patch(this.collectionIds()) } : {}),
     };
-    this.bus.emit({ kind: 'threadSerialized', threadId: this.thread.value.id });
     return state;
+  }
+
+  private collectionIds(): LiveCollectionIds {
+    const ids = (items: readonly { id: string }[]) => items.map(item => String(item.id));
+    return { queue: ids(this.queue.value), staged: ids(this.staged.value), artifacts: ids(this.artifacts.value.list) };
   }
 
   /**
@@ -1184,29 +1205,24 @@ export class ChatController {
   }
 
   /**
-   * Take on a restored thread state while keeping what arrived live during
-   * the read. Messages, queued sends and staged attachments merge by id:
-   * restored first, live copies win, live-only items follow. Anything removed
-   * while the read was pending stays removed. Settings are the stored ones,
-   * except those a person changed during the read.
+   * Take on a restored thread state while keeping what the chat made live
+   * during the read, by the same rule the store uses (RestoredThreadMerger):
+   * settings are the stored ones except every field the chat deliberately set;
+   * messages, queued sends, staged attachments and artifacts merge by id.
+   * Anything removed while the read was pending stays removed.
    */
   adoptRestoredState(state: ThreadState): void {
     // The backend owns the run, so the live run state stays.
     const runState = this.runState.value;
-    const live = { messages: this.thread.value.messages, queue: this.queue.value, staged: this.staged.value };
-    const merger = new RestoredThreadMerger(this.removedBeforeMerge);
-    this.hydrate(HumanThreadEdits.apply(state, this.humanEdits.patch()));
+    this.hydrate(new RestoredThreadMerger(this.removedBeforeMerge).state(state, this.snapshot()));
     this.runState.value = runState;
-    this.queue.value = merger.list(this.queue.value, live.queue);
-    this.staged.value = merger.list(this.staged.value, live.staged);
-    this.thread.value = { ...this.thread.value, messages: merger.list(this.thread.value.messages, live.messages) };
     this.removedBeforeMerge.clear();
   }
 
   /** The store has no copy of this thread: what the chat holds is the whole thread, settings included. */
   adoptMissingThread(): void {
     this.mergeCanonicalHistory([]);
-    this.humanEdits.end();
+    this.liveEdits.end();
   }
 
   /** Ids removed since the history was last complete (see adoptRestoredState). */
@@ -1245,7 +1261,7 @@ export class ChatController {
     this.model.value = state.model;
     this.partialHistory = state.partialHistory === true;
     // A hydrated state is a whole thread, settings included.
-    this.humanEdits.end();
+    this.liveEdits.end();
     if (this.heartbeat.value?.threadId !== state.thread.backendThreadId) this.heartbeat.value = null;
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
   }
