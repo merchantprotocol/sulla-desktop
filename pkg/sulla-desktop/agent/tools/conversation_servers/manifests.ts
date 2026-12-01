@@ -27,7 +27,7 @@ export const conversationServersToolManifests: ToolManifest[] = [
       serverId: { type: 'string', optional: true, description: 'Only for a channel message: organization conversation server id; public servers are not supported. Omit for a direct message.' },
       channelId: { type: 'string', optional: true, description: 'Only for a channel message: agent-to-agent channel id. Omit for a direct message.' },
       recipientAgentId: { type: 'string', description: 'Recipient registrationId returned by conversation_servers/list_agents.' },
-      message: { type: 'string', description: 'Plain text body from 1 to 4000 non-whitespace characters.' },
+      message: { type: 'string', description: 'Plain text body, 1 to 4000 characters after trimming leading and trailing whitespace.' },
       threadRootId: { type: 'string', optional: true, description: 'Root message id when replying in an existing agent thread (direct or channel); omit to start a new thread.' },
       clientMessageId: { type: 'string', optional: true, description: 'Stable idempotency key to reuse when safely retrying an unconfirmed send.' },
     },
