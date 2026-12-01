@@ -14,6 +14,8 @@ import { connectDatabase, migrate, untilDatabaseReady } from './db.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { VaultRepositories } from './repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactory.js';
+import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
+import { VaultVitals } from './observability/VaultVitals.js';
 
 // Crash -> non-zero exit -> Docker's restart policy. Postgres outages are waited out
 // (untilDatabaseReady) and /healthz reports them; they never crash the vault.
@@ -26,7 +28,9 @@ const repositories = new VaultRepositories(profileSessions.legacy());
 await untilDatabaseReady('desktop account', () => ensureDesktopAccount(db, config, repositories));
 
 const localAuthority = new LocalVaultAuthority(db, config, undefined, repositories);
-const app = createApp(db, config, { localAuthority });
+const buildCommitSha = process.env.SULLA_VAULT_COMMIT_SHA ?? 'unknown';
+const callInstrumentation = new VaultCallInstrumentation();
+const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha });
 // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
 void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
 if (!config.tlsCertificatePath || !config.tlsPrivateKeyPath) {
@@ -36,12 +40,16 @@ const server = https.createServer({
   cert: await readFile(config.tlsCertificatePath),
   key:  await readFile(config.tlsPrivateKeyPath),
 }, app);
+callInstrumentation.attach(server);
+const vitals = new VaultVitals(db, callInstrumentation.metrics).start();
+console.info(`[VaultBuildIdentity] ${ JSON.stringify({ commitSha: buildCommitSha }) }`);
 server.listen(config.port, '0.0.0.0', () => {
   console.log(`sulla-vault listening on :${ config.port } (${ config.mode } mode)`);
 });
 
 // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
 guard.handleSignals(async() => {
+  vitals.stop();
   server.closeIdleConnections();
   server.close();
   await localAuthority.outboundAuditSink.close();

@@ -16,6 +16,7 @@ vi.mock('../../agent/database/models/SullaSettingsModel', () => ({ SullaSettings
 vi.mock('../../agent/extensions/HookRegistry', () => ({ EXTENSION_HOOKS: { beforeSend: {} }, listExtensionHookAuditEvents: vi.fn(() => []), setExtensionHookGrant: vi.fn() }));
 vi.mock('../../agent/extensions/ExtensionUIRegistry', () => ({ extensionUI: { list: vi.fn(() => []) } }));
 
+import { IpcMessageBus } from '../../agent/services/IpcMessageBus';
 import { AgentTabContractIpcController } from '../agentTabContractIpc';
 import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
@@ -69,7 +70,7 @@ describe('IpcController channel registration', () => {
     ['chat messages', ipc => new ChatMessagesIpcController(ipc, { saveThreadState: vi.fn(), loadThreadState: vi.fn(), loadMessagesBefore: vi.fn(), deleteThreadState: vi.fn(), deleteMessages: vi.fn(), getMessageCount: vi.fn() }, log), ['chat-messages:save', 'chat-messages:load', 'chat-messages:tool-payload', 'chat-messages:load-before', 'chat-messages:delete', 'chat-messages:delete-messages', 'chat-messages:message-count']],
     ['chat artifacts', ipc => new ChatArtifactsIpcController(ipc, { service: () => ({}) as any, readGuard: guard as any, getArtifactById: vi.fn(), getHistoryByThread: vi.fn() }), ['chat-artifacts:list', 'chat-artifacts:get', 'chat-artifacts:open-file', 'chat-artifacts:get-by-id', 'chat-artifacts:save', 'chat-artifacts:close', 'chat-artifacts:focus', 'chat-artifacts:reopen', 'chat-artifacts:retry-files-registration']],
     ['bookmarks', ipc => new BookmarksIpcController(ipc, { bookmarks: {} as any, configureArtifactSync: vi.fn(), listDockerLinks: vi.fn(), isAppWindow: () => true }), ['bookmarks:list', 'bookmarks:create', 'bookmarks:update', 'bookmarks:delete', 'bookmarks:move', 'bookmarks:docker-links']],
-    ['message bus', ipc => new MessageBusIpcController(ipc, { bus: () => ({ dispatch: vi.fn(), send: vi.fn() }), allWebContents: () => [], send: vi.fn(), log: vi.fn() }), ['message-bus:connect']],
+    ['message bus', ipc => new MessageBusIpcController(ipc, { bus: () => ({ dispatch: vi.fn(), setOutboundListener: vi.fn() }), allWebContents: () => [], send: vi.fn(), log: vi.fn() }), ['message-bus:connect']],
     ['usage', ipc => new UsageIpcController(ipc, { summary: vi.fn(), activeContractorId: vi.fn() }), ['usage:summary']],
     ['bundles', ipc => new SullaBundleIpcController(ipc, { install: vi.fn(), publish: vi.fn() }, log), ['bundles-install-from-marketplace', 'bundles-publish', 'bundles-publish-bulk-from-dir']],
     ['patch revert', ipc => new SullaPatchIpcController(ipc, { readFile: vi.fn(), writeFile: vi.fn() }, log), ['patch:revert']],
@@ -269,19 +270,29 @@ describe('IpcController delegation', () => {
 
   it('message bus: subscriptions are per controller and sends are not echoed to the sender', async() => {
     const ipc = new FakeIpc();
-    const bus = { dispatch: vi.fn(), send: vi.fn(async(_channel: string, _content: string) => true) };
+    const bus = new IpcMessageBus();
+    const mainHandler = vi.fn();
+    bus.onMessage('ch', mainHandler);
     const send = vi.fn();
     const wcs = [{ id: 1 }, { id: 2 }];
     new MessageBusIpcController(ipc, { bus: () => bus, allWebContents: () => wcs, send, log: vi.fn() }).register();
     const sender = (id: number) => ({ sender: { id, once: vi.fn() } });
     ipc.invoke('message-bus:connect', sender(1), 'ch');
     ipc.invoke('message-bus:connect', sender(2), 'ch');
-    ipc.listeners.get('message-bus:send')!(sender(1), 'ch', { type: 'x' });
-    expect(bus.dispatch).toHaveBeenCalledWith('ch', { type: 'x' });
-    expect(send.mock.calls).toEqual([[wcs[1], 'message-bus:message', 'ch', { type: 'x' }]]);
+
+    const rendererMessage = { type: 'x', id: 'renderer-event', timestamp: 1, data: null };
+    ipc.listeners.get('message-bus:send')!(sender(1), 'ch', rendererMessage);
+    expect(mainHandler).toHaveBeenCalledExactlyOnceWith(rendererMessage);
+    expect(send.mock.calls).toEqual([[wcs[1], 'message-bus:message', 'ch', rendererMessage]]);
+
+    mainHandler.mockClear();
     send.mockClear();
     await bus.send('ch', 'raw');
-    expect(send).toHaveBeenCalledWith(wcs[0], 'message-bus:message', 'ch', { type: 'message', data: 'raw' });
+    expect(mainHandler).toHaveBeenCalledExactlyOnceWith({
+      type: 'message', data: 'raw', channel: 'ch', id: expect.any(String), timestamp: expect.any(Number),
+    });
+    const envelope = mainHandler.mock.calls[0][0];
+    expect(send.mock.calls).toEqual(wcs.map(wc => [wc, 'message-bus:message', 'ch', envelope]));
   });
 
   it('usage: falls back to the default profile when no contractor is signed in', async() => {

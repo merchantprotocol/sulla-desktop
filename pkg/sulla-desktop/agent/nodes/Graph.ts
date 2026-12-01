@@ -496,7 +496,7 @@ export class Graph<TState = BaseThreadState> {
               (state as any).metadata.consecutiveSameNode = 0;
               nextId = 'skill_critic';
             } else {
-              console.warn(`Max consecutive loop — forcing end`);
+              console.warn('Max consecutive loop — forcing end');
               (state as any).metadata.stopReason = 'max_loops';
               break;
             }

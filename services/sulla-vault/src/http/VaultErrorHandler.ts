@@ -10,15 +10,20 @@ import { isTransientDbError, warnDatabaseUnavailable } from '../db.js';
 import { LocalVaultError } from '../localAuthority.js';
 import { UPSTREAM_RETRY_AFTER_SECONDS, describeUpstreamError, isUpstreamNetworkError, upstreamFailurePhase, upstreamFailureReason } from '../upstreamEgress.js';
 import { VaultHttpError } from './VaultRequestInput.js';
+import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
 
 /**
  * The vault's last middleware: maps vault, request, unique-violation, database and upstream
  * errors to their HTTP status and JSON body; anything else is a logged 500.
  */
 export class VaultErrorHandler {
+  constructor(private readonly calls?: VaultCallInstrumentation) {}
+
   register(app: express.Express): void {
     app.use((error: unknown, request: Request, response: Response, _next: NextFunction) => {
+      const timeline = this.calls?.timelineFor(request);
       if (error instanceof LocalVaultError) {
+        timeline?.fail(error);
         // Egress failures are transient path problems (network change, DNS, VPN), not policy decisions.
         const retryable = error.code === 'upstream_failed' || error.code === 'upstream_timeout';
         if (request.path.startsWith('/v1/broker/')) {
@@ -36,15 +41,18 @@ export class VaultErrorHandler {
         return;
       }
       if (error instanceof VaultHttpError) {
+        timeline?.fail(error);
         response.status(error.status).json({ error: error.message });
         return;
       }
       if (typeof error === 'object' && error && 'code' in error && error.code === '23505') {
+        timeline?.fail({ status: 409 });
         response.status(409).json({ error: 'already_exists' });
         return;
       }
       if (isTransientDbError(error)) {
-        warnDatabaseUnavailable(error);
+        timeline?.fail({ status: 503 });
+        warnDatabaseUnavailable(error, timeline?.callId);
         response.setHeader('Retry-After', '5');
         response.status(503).json({ error: 'database_unavailable' });
         return;
@@ -53,12 +61,17 @@ export class VaultErrorHandler {
         // An outbound fetch (provider, Sulla Cloud) failed; Postgres is fine. Report it as the egress failure it is.
         const detail = describeUpstreamError(error);
         const reason = upstreamFailureReason(upstreamFailurePhase(detail.code, false), detail.code);
-        console.warn(`sulla-vault: upstream request failed (${ reason })`);
+        timeline?.setStatus(502);
+        timeline?.setEndReason('upstream_error');
+        if (timeline) console.warn(`[VaultCallError] ${ JSON.stringify({ callId: timeline.callId, status: 502 }) }`);
+        else console.warn(`sulla-vault: upstream request failed (${ reason })`);
         response.setHeader('Retry-After', String(UPSTREAM_RETRY_AFTER_SECONDS));
         response.status(502).json({ error: 'upstream_failed', message: 'Upstream request failed', reason, retryable: true });
         return;
       }
-      console.error(error);
+      timeline?.fail(error);
+      if (timeline) console.error(`[VaultCallError] ${ JSON.stringify({ callId: timeline.callId, status: 500 }) }`);
+      else console.error(error);
       response.status(500).json({ error: 'internal_error' });
     });
   }

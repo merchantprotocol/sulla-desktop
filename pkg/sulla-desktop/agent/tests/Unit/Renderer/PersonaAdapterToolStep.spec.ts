@@ -32,6 +32,17 @@ describe('PersonaAdapter tool-step mapping', () => {
     expect(mapped).toMatchObject({ kind: 'tool', status: 'ok', meta });
   });
 
+  it('keeps the source timestamp for a streamed reply whose ID has no timestamp', () => {
+    const adapter = Object.create(PersonaAdapter.prototype) as any;
+    adapter.firstSeenAt = new Map();
+    adapter.ci = { graphRunning: ref(true) };
+    const createdAt = Date.now() - 10_000;
+    const source = { id: 'ws_streaming_provider_segment', role: 'assistant', kind: 'streaming', content: 'Ready.', createdAt };
+
+    expect(adapter.mapBackendMessage(source)).toMatchObject({ kind: 'streaming', createdAt, startedAt: createdAt });
+    expect(adapter.mapBackendMessage({ ...source, _completed: true })).toMatchObject({ kind: 'sulla', createdAt });
+  });
+
   it('keeps a restored running tool until a real backend run-end transition', async() => {
     // risk: correctness — renderer mount starts locally idle even while a restored backend tool is still live.
     const controller = new ChatController();
@@ -46,7 +57,7 @@ describe('PersonaAdapter tool-step mapping', () => {
     const ci = {
       messages: ref([]), messagesRevision: ref(0), graphRunning: ref(false), threadId: ref('backend-thread'),
       hasMessages: ref(false), showContinueButton: ref(false), dispose: vi.fn(),
-      onSpeakDispatch: () => () => {}, totalTokensUsed: ref(0), totalPromptTokens: ref(0), totalCompletionTokens: ref(0),
+      onHumanSendReceipt: () => () => {}, onSpeakDispatch: () => () => {}, totalTokensUsed: ref(0), totalPromptTokens: ref(0), totalCompletionTokens: ref(0),
       totalInputCost: ref(0), totalOutputCost: ref(0), totalCost: ref(0), responseCount: ref(0),
       averageResponseTime: ref(0), tokensPerSecond: ref(0),
     };

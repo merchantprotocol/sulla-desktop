@@ -14,7 +14,7 @@ import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
-import { registerAgentContainerRuntime, requireAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
+import { registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
 import { assertWorkspacePath, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
 import { buildContainerProviderKillScript } from './containerProviderKill';
 import {
@@ -41,7 +41,7 @@ import { RunActivity } from './RunActivity';
 import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
 import { getWebSocketClientService } from './WebSocketClientService';
-import { ProviderBridgeAuthorizeUnavailableError, ProviderCliBridgeService, usesContainerVaultAuthority, type ProviderCliAuthMode, type ProviderCliBridgeLease, configuredVaultBrokerProvider } from '../../vault-broker';
+import { ProviderCliBridgeService, usesContainerVaultAuthority, type ProviderCliAuthMode, type ProviderCliBridgeLease, configuredVaultBrokerProvider } from '../../vault-broker';
 import type { TurnTimingProviderRequestSink } from './TurnTiming';
 import { redisClient } from '../database/RedisClient';
 import {
@@ -1728,14 +1728,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           advertisedHost:   mcpUrl.hostname,
           advertisedOrigin: port => `http://${ HOST_RELAY_NAME }:${ HOST_RELAY_PORT }/_sulla/${ port }`,
           signal:         lifecycleAbort.signal,
-          authorize:      async() => {
-            const context = bridgeContext();
-            requireAgentContainerRuntime(context);
-            // A Redis blip is not a revocation: answer 503 and keep the lease (the lifecycle signal still revokes locally).
-            const revoked = await redisClient.get(`sulla:capability:revoked:${ capabilityJti }`).catch((error: unknown) => { throw new ProviderBridgeAuthorizeUnavailableError('revocation_check_unavailable', { cause: error }) });
-            if (revoked) return false;
-            return context;
-          },
           // Codex runs on a ChatGPT OAuth session; refresh it in the vault
           // before it expires instead of letting the upstream call 401.
           logTiming:      message => perf.info(message),

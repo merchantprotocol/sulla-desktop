@@ -112,14 +112,14 @@ describe('built-in memory seed upgrade', () => {
 
   it('installs the bumped seed over an older seed-owned skill and keeps a newer human version', async() => {
     // risk: a Desktop misses updated built-in guidance or overwrites a human-authored skill.
-    expect(MEMORY_SEED_VERSION).toBe(9);
+    expect(MEMORY_SEED_VERSION).toBe(11);
 
     await initialize();
 
     const upgraded = table.skillsFor('sulla-ask-the-human');
-    expect(upgraded.map(row => row.version_ts).sort((a, b) => a - b)).toEqual([8, 9]);
-    expect(upgraded.find(row => row.version_ts === 9)).toMatchObject({ worker: MEMORY_SEED_WORKER, status: 'active' });
-    expect(upgraded.find(row => row.version_ts === 8)?.body).toBe('older seed revision');
+    expect(upgraded.map(row => row.version_ts).sort((a, b) => a - b)).toEqual([10, 11]);
+    expect(upgraded.find(row => row.version_ts === 11)).toMatchObject({ worker: MEMORY_SEED_WORKER, status: 'active' });
+    expect(upgraded.find(row => row.version_ts === 10)?.body).toBe('older seed revision');
 
     expect(table.skillsFor('sulla-decide-approval')).toEqual([
       storedSkill('sulla-decide-approval', 1_800_000_000_000, 'human-authored newer version', 'human'),

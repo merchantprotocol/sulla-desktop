@@ -46,6 +46,7 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 
 import { DecisionService } from '@pkg/agent/services/DecisionService';
 import MessageRouter from '@pkg/pages/chat/components/transcript/MessageRouter.vue';
+import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import ToolQuestion from '@pkg/pages/chat/components/tool/ToolQuestion.vue';
 import { ChatDecisions } from '@pkg/pages/chat/composables/useChatDecisions';
@@ -145,6 +146,24 @@ function mountInlineCard(message: ToolQuestionMessage | ToolApprovalMessage) {
   return { wrapper, controller };
 }
 
+/** The opt-in drawer and the transcript card share ChatPage's one scoped ChatDecisions store. */
+function mountDrawerAndInlineCard(message: ToolQuestionMessage) {
+  const controller = { messages: ref([message]), thread: ref({ id: 'ui-thread', backendThreadId: owner }), send: vi.fn(), answerQuestion: vi.fn(), approveTool: vi.fn(), denyTool: vi.fn() };
+  let store: ReturnType<typeof ChatDecisions.provide> | null = null;
+  const wrapper = mount(defineComponent({
+    setup() {
+      const thread = ref<string | undefined>(owner);
+      store = ChatDecisions.provide(thread, ref([message.questionId!]));
+      provide(ChatControllerKey, controller as unknown as ChatController);
+      provide('chat:main-decision-transcript', ref(true));
+      provide('chat:activity-context', { backendThreadId: thread });
+      return () => h('div', [h(ForYouPanel), h(MessageRouter, { msg: message })]);
+    },
+  }));
+  mounted.push(wrapper);
+  return { wrapper, controller, get store() { return store! } };
+}
+
 /**
  * The Decide surface: the answer panel for the record as Decide lists it (read over the bridge), with its
  * controller wired to ipcRenderer and a list refresh, the same way DecidePage constructs it.
@@ -232,5 +251,51 @@ describe('one answer when the inline card and the Decide answer panel submit the
     expect(decide.get('[role=alert]').text()).not.toBe('');
     expect(nav.push).not.toHaveBeenCalled();
     expect(nav.openChat).not.toHaveBeenCalled();
+  });
+});
+
+describe('For You and the chat card resolve through one decision store', () => {
+  let desk: DecisionDesk;
+  beforeEach(() => {
+    bridge.handlers.clear();
+    desk = new DecisionDesk();
+  });
+  afterEach(() => { for (const wrapper of mounted.splice(0)) wrapper.unmount() });
+
+  it.each(['drawer', 'card'] as const)('shares the answer when %s submits first and refuses the second answer', async(firstSurface) => {
+    // risk: irreversible side effects — one decision must not deliver conflicting answers to a waiting agent.
+    const questions = [{ question: 'Where should it deploy?', options: [{ label: 'Staging' }, { label: 'Production' }] }];
+    const { record, result } = await desk.service.request({ kind: 'question', conversationId: owner, channel: 'sulla-desktop', title: 'Where should it deploy?', questions } as any);
+    const cardMessage: ToolQuestionMessage = { id: asMessageId('drawer-question'), kind: 'tool_question', createdAt: record.createdAt, status: 'pending', questions, questionId: record.id };
+    const fixture = mountDrawerAndInlineCard(cardMessage);
+    await flushPromises();
+
+    const cards = fixture.wrapper.findAllComponents(ToolQuestion);
+    expect(cards).toHaveLength(2);
+    const drawer = cards[0];
+    const transcript = cards[1];
+    const first = firstSurface === 'drawer' ? drawer : transcript;
+    const answer = firstSurface === 'drawer' ? 'Staging' : 'Production';
+    await first.findAll('[role=radio]')[firstSurface === 'drawer' ? 0 : 1].trigger('click');
+    await first.get('button.qc-submit').trigger('click');
+    await flushPromises();
+
+    const expected = [{ question: 'Where should it deploy?', selected: [answer] }];
+    expect(desk.accepted()).toBe(1);
+    expect(desk.table.rows.get(record.id)).toMatchObject({ status: 'answered', answers: expected });
+    if (firstSurface === 'drawer') {
+      expect(transcript.props('msg')).toMatchObject({ status: 'answered', answers: expected });
+    } else {
+      expect(fixture.store.inlineRecord(record.id, 'question')).toMatchObject({ status: 'answered', answers: expected });
+      expect(fixture.store.openCount.value).toBe(0);
+      const settledDrawerRow = fixture.wrapper.findAll('.fy-past-item')
+        .find(item => item.attributes('data-decision-id') === record.id);
+      expect(settledDrawerRow?.text()).toContain(answer);
+    }
+    await expect(result).resolves.toMatchObject({ status: 'answered', answers: expected });
+
+    await expect(fixture.store.resolve(record, 'answered', [{ question: 'Where should it deploy?', selected: ['Production'] }]))
+      .rejects.toThrow(/no longer available|already being saved/i);
+    expect(desk.accepted()).toBe(1);
   });
 });

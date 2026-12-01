@@ -8,6 +8,7 @@
   <aside
     v-if="open"
     class="chat-files-drawer"
+    :class="{ 'chat-files-drawer--embedded': embedded }"
     aria-label="Files in this chat"
   >
     <header>
@@ -166,7 +167,7 @@ interface AttachmentReference {
   agentRunId?:     string;
 }
 
-const props = defineProps<{ open: boolean }>();
+const props = defineProps<{ open: boolean; embedded?: boolean }>();
 defineEmits<{ (e:'close'):void; (e:'open-files'):void }>();
 
 const controller = useChatController();
@@ -290,6 +291,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .chat-files-drawer { position:absolute;inset:0 0 0 auto;z-index:8;width:300px;display:flex;flex-direction:column;border-left:1px solid var(--border-subtle);background:color-mix(in srgb,var(--bg-surface) 86%,transparent);backdrop-filter:blur(18px);color:var(--text-primary) }
+.chat-files-drawer--embedded { position:relative; inset:auto; z-index:auto; width:100%; height:100%; border-left:0; background:var(--bg-surface); backdrop-filter:none; }
 header { height:48px;display:flex;align-items:center;gap:8px;padding:0 10px 0 14px;border-bottom:1px solid var(--border-subtle);flex:none }
 header>svg { width:14px;height:14px;color:var(--text-muted) }
 header b { font:600 12.5px var(--font-body) }
