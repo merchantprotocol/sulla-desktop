@@ -317,6 +317,8 @@ export class PendingDecisionRepository {
         CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' OR record->>'answerDelivery'='interrupted' THEN record->'route' ELSE
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
+        -- A retry only owns the attempt it observed; missing legacy attempts match only missing attempts.
+        AND (record->>'answerAttempt') IS NOT DISTINCT FROM $15::text
         AND (
           -- Interrupted retries replay the exact saved settlement, even if delivery left its status open.
           (record->>'answerDelivery'='interrupted' AND record->>'attention'='active'
@@ -338,7 +340,7 @@ export class PendingDecisionRepository {
         (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
           ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) FROM chosen
       ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=NULL,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id
-      ) SELECT record FROM chosen`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery: 'queued' }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null]);
+      ) SELECT record FROM chosen`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery: 'queued' }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null, record.answerAttempt ?? null]);
     return rows[0]?.record;
   }
 

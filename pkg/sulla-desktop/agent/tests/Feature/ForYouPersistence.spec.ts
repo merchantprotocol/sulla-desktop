@@ -199,6 +199,49 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers([{ id: old[0].id, attempt: retry.answerAttempt! }], record.conversationId, false);
     expect((await decisions.findById(record.id))?.attention).toBe('active');
   });
+  it.each(['numbered', 'legacy'] as const)('rejects a delayed %s retry after a newer attempt has also been interrupted', async(previous) => {
+    // risk: duplicate delivery — a delayed request must not reopen the mailbox after a newer attempt fails.
+    const record = question(`retry-race-${ previous }`, `retry-race-root-${ previous }`);
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const messageId = `decision-answer:${ record.id }`;
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers };
+    let wakes = 0;
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => { wakes++; return true } });
+    await insert(record);
+    await expect(handler.handle(record, response)).resolves.toMatchObject({ settled: true });
+    const first = (await decisions.findById(record.id))!;
+    const initialInputs = [{ id: messageId, attempt: first.answerAttempt! }];
+    expect(await decisions.startAnswers(initialInputs, record.conversationId)).toEqual([messageId]);
+    await decisions.finishAnswers(initialInputs, record.conversationId, false);
+    if (previous === 'legacy') {
+      await db.query("UPDATE human_decisions SET record=record-'answerAttempt' WHERE id=$1", [record.id]);
+    }
+
+    const snapshotA = (await decisions.findById(record.id))!;
+    const snapshotB = (await decisions.findById(record.id))!;
+    expect(snapshotA).toEqual(snapshotB);
+    expect(snapshotB.answerAttempt).toBe(previous === 'legacy' ? undefined : first.answerAttempt);
+    await expect(handler.handle(snapshotA, response)).resolves.toMatchObject({ settled: true });
+    const winner = (await decisions.findById(record.id))!;
+    expect(winner.answerAttempt).toEqual(expect.any(String));
+    expect(winner.answerAttempt).not.toBe(snapshotA.answerAttempt);
+    const winnerInputs = [{ id: messageId, attempt: winner.answerAttempt! }];
+    expect(await decisions.startAnswers(winnerInputs, record.conversationId)).toEqual([messageId]);
+    const [interrupted] = await decisions.finishAnswers(winnerInputs, record.conversationId, false);
+    expect(interrupted).toMatchObject({ answerDelivery: 'interrupted', attention: 'active', answerAttempt: winner.answerAttempt });
+
+    await expect(handler.handle(snapshotB, response)).resolves.toMatchObject({ settled: false });
+    expect(await decisions.findById(record.id)).toEqual(interrupted);
+    expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'delayed-retry')).entries).toEqual([]);
+    expect(wakes).toBe(2);
+    const current = (await decisions.findById(record.id))!;
+    await expect(handler.handle(current, response)).resolves.toMatchObject({ settled: true });
+    const retried = (await decisions.findById(record.id))!;
+    expect(retried).toMatchObject({ answerDelivery: 'queued', answers, answeredBy: first.answeredBy, settledAt: first.settledAt });
+    expect(retried.answerAttempt).not.toBe(winner.answerAttempt);
+    expect(wakes).toBe(3);
+  });
+
   it('keeps ordinary agent messages separate from human answer claims without dropping either', async() => {
     const target = { channel: 'mixed', threadId: 'mixed-thread' };
     for (const kind of ['peer', 'human'] as const) await inbox.enqueue({ target, envelope: { from: 'fixture', kind, body: kind, ids: { messageId: 'mixed-' + kind } } });
