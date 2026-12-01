@@ -376,6 +376,43 @@ describe('AgentTaskTranscriptReader', () => {
     expect(older.entries.map(entry => entry.id).filter(id => newest.entries.some(entry => entry.id === id))).toEqual([]);
   });
 
+  it('caps bytes read by a page and returns a truncated notice with an older cursor', async() => {
+    // risk: availability — entry counts alone must not let one transcript page scan an entire large log.
+    fixture = await TranscriptFixture.create();
+    const lines = Array.from({ length: 1000 }, (_value, index) => ({
+      type: 'message', role: index === 0 ? 'user' : 'assistant',
+      ts: new Date(BASE + index * 1000).toISOString(), content: 'x'.repeat(2000),
+    }));
+    await fixture.writeLines(lines);
+    const counting = new CountingFileSystem();
+    const reader = new AgentTaskTranscriptReader({
+      jobs: fixture.jobs, traceHistory: fixture.history as any, conversations: fixture.conversations, logsDir: () => fixture!.logsDirectory,
+    }, new AgentTaskTranscriptLogReader(() => fixture!.logsDirectory, counting));
+
+    const page = await reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 1000 });
+    expect(counting.bytesRead).toBeLessThan(1_200_000);
+    expect(page.notices.some(notice => notice.kind === 'truncated')).toBe(true);
+    expect(page.olderCursor).not.toBeNull();
+  });
+
+  it('omits an oversized JSONL line and returns a truncated notice while keeping older entries', async() => {
+    // risk: availability — a single hostile line must not be buffered into one unbounded main-process allocation.
+    fixture = await TranscriptFixture.create();
+    await fixture.writeLines([
+      { type: 'message', role: 'user', ts: new Date(BASE).toISOString(), content: 'Older entry remains readable' },
+      { type: 'message', role: 'assistant', ts: new Date(BASE + 1000).toISOString(), content: 'x'.repeat(400_000) },
+    ]);
+    const counting = new CountingFileSystem();
+    const reader = new AgentTaskTranscriptReader({
+      jobs: fixture.jobs, traceHistory: fixture.history as any, conversations: fixture.conversations, logsDir: () => fixture!.logsDirectory,
+    }, new AgentTaskTranscriptLogReader(() => fixture!.logsDirectory, counting));
+
+    const page = await reader.page({ jobId: 'job-transcript-1', taskIndex: 0, limit: 50 });
+    expect(page.entries.some(entry => entry.text === 'Older entry remains readable')).toBe(true);
+    expect(page.notices.some(notice => notice.kind === 'truncated')).toBe(true);
+    expect(counting.bytesRead).toBeLessThan(600_000);
+  });
+
   it('falls back to the retained log by threadId when the job row is pruned or unreadable, without throwing', async() => {
     // risk: data accuracy — a card that still holds jobId must open the retained log, not an IPC error.
     fixture = await TranscriptFixture.create();
