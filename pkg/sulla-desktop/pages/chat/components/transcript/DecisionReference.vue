@@ -87,7 +87,7 @@ const questionMessage = computed(() => {
 function answerQuestion(answers: ToolQuestionAnswerItem[]): Promise<void> {
   const record = routedRecord.value;
   return record
-    ? store.resolve(record, 'answered', answers.map(answer => ({ question: answer.question, selected: [...answer.selected] })))
+    ? store.resolve(record, 'answered', answers.map(answer => ({ ...answer, selected: [...answer.selected] })))
     : Promise.reject(new Error('Request unavailable.'));
 }
 

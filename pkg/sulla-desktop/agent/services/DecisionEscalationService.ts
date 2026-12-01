@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { DecisionAnswerNormalizer } from './DecisionAnswerNormalizer';
 import type { DecisionActor, DecisionAgentAction, DecisionRecord, DecisionResponse, DecisionRouteEntry, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionAuthorityPolicy } from './DecisionAuthorityPolicy';
 import type { DecisionRouteResolver } from './DecisionRouteResolver';
@@ -23,6 +24,7 @@ export interface DecisionResolveAs { (actor: DecisionActor, response: DecisionRe
 
 /** Owns holder transitions; DecisionService remains the single settlement/waiter authority. */
 export class DecisionEscalationService {
+  private readonly answerNormalizer = new DecisionAnswerNormalizer();
   static readonly DELIVERY_WINDOW_MS = 3 * 60_000;
   static readonly LEVEL_CAP_MS = 5 * 60_000;
   private hasReconciled = false;
@@ -70,24 +72,10 @@ export class DecisionEscalationService {
     if (response.action !== 'answered' || record.kind !== 'question' || route?.authority !== 'any' || route.chain[route.holderIndex]?.kind !== 'agent') {
       return { settled: false, reason: 'This question is no longer held by an agent.' };
     }
-    const questions = record.questions ?? [];
-    if (!Array.isArray(response.answers) || response.answers.length !== questions.length) throw new Error('Answer every question');
-    const answers = questions.map((question, index) => {
-      const selected = response.answers![index]?.selected;
-      if (!Array.isArray(selected) || !selected.length || (!question.multiSelect && selected.length !== 1) ||
-        selected.some(value => typeof value !== 'string' || !value.trim() || value.length > 10000)) throw new Error('Answer could not be recorded.');
-      return { question: question.question, selected: selected.map(value => value.trim()) };
-    });
+    const answers = this.answerNormalizer.normalize(record, response.answers);
     const actor: DecisionActor = { kind: 'human' };
-    // Already settled as answered, but its delivery was recovered as interrupted: retry delivery only.
-    // The route stays settled; queueLateAnswer's CAS (attention active + answerDelivery interrupted) admits one retry.
-    if (record.status === 'answered' && record.attention === 'active' && record.answerDelivery === 'interrupted') {
-      const retry: DecisionRecord = { ...record, answeredBy: actor, answers };
-      const receipt = await deliver(retry);
-      return { ...receipt, settled: receipt.settled, conversationId: record.conversationId };
-    }
     const history = this.historyForAction(record, actor, 'answered', response.note);
-    const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers };
+    const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers, settledAt: history[0]?.at };
     if (!await this.records.settleAs(record.id, route.holderIndex, actor, 'answered', patch, history)) {
       return { settled: false, reason: 'This question was already answered or dismissed.' };
     }

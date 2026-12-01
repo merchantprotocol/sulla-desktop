@@ -11,8 +11,14 @@ function fixture() {
 }
 describe('durable late answers', () => {
   it('queues the original decision and answers before signalling the original channel', async() => {
-    const f = fixture(); await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true, late: true, reason: expect.stringContaining('queued') });
-    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(record, response.answers, 'My answers to your earlier question "Pick a color": Color?: Blue');
+    const f = fixture(); const answeredBy = { kind: 'human' as const }; await expect(f.handler.handle({ ...record, answeredBy }, response)).resolves.toMatchObject({ settled: true, late: true, reason: expect.stringContaining('queued') });
+    const [settledRecord, answers, body] = f.decisions.queueLateAnswer.mock.calls[0];
+    expect(answers).toEqual(response.answers);
+    expect(JSON.parse(body.split('\n')[1])).toEqual({
+      decisionId: record.id, title: record.title, answeredBy, settledAt: settledRecord.settledAt,
+      questions: [{ question: 'Color?', options: [{ label: 'Blue' }], selected: ['Blue'] }],
+    });
+    expect(settledRecord.settledAt).toBeGreaterThan(record.expiresAt);
     expect(f.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', { type: 'decision_answer_queued', data: { decisionId: 'question-1' } });
     expect(f.decisions.queueLateAnswer.mock.invocationCallOrder[0]).toBeLessThan(f.send.mock.invocationCallOrder[0]);
   });
@@ -20,7 +26,26 @@ describe('durable late answers', () => {
     const f = fixture();
     const answered = { ...record, answeredBy: { kind: 'agent' as const, agentId: 'worker', label: 'Jonathon' } };
     await f.handler.handle(answered, response);
-    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(answered, response.answers, '[Decision answered by agent Jonathon]\nPick a color\nColor?: Blue');
+    expect(JSON.parse(f.decisions.queueLateAnswer.mock.calls[0][2].split('\n')[1]).answeredBy).toEqual(answered.answeredBy);
+  });
+  it('does not guess a legacy actor, settlement time, or custom-text classification', async() => {
+    // risk: data accuracy — legacy selection strings do not establish how, when, or by whom they were entered.
+    const f = fixture();
+    const legacy = { ...record, status: 'answered' as const };
+    await f.handler.handle(legacy, { ...response, answers: [{ question: 'ignored', selected: ['Blue (perhaps a note)'] }] });
+    expect(JSON.parse(f.decisions.queueLateAnswer.mock.calls[0][2].split('\n')[1])).toMatchObject({
+      answeredBy: null, settledAt: null, questions: [{ question: 'Color?', selected: ['Blue (perhaps a note)'] }],
+    });
+    expect(JSON.parse(f.decisions.queueLateAnswer.mock.calls[0][2].split('\n')[1]).questions[0]).not.toHaveProperty('selection');
+  });
+  it('rejects typed choices forged outside the saved options before recording or waking', async() => {
+    // risk: data accuracy — untrusted renderer metadata cannot reclassify arbitrary text as an offered choice.
+    const f = fixture();
+    await expect(f.handler.handle(record, { ...response, answers: [
+      { question: 'Color?', selected: ['Red'], selection: { choices: ['Red'] } },
+    ] })).rejects.toThrow('Answer could not be recorded.');
+    expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
   });
   it('keeps a committed answer queued if the wake connection fails', async() => {
     const f = fixture(); f.send.mockRejectedValue(new Error('bus unavailable'));
@@ -76,8 +101,8 @@ describe('durable late answers', () => {
     const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn() }, sender, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
-    expect(decisions.recordJobAnswer).toHaveBeenCalledWith(delegated, response.answers);
-    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, '[Decision answered by agent Coding Manager]\nPick a color\nColor?: Blue');
+    expect(decisions.recordJobAnswer).toHaveBeenCalledWith(expect.objectContaining({ ...delegated, settledAt: expect.any(Number) }), response.answers);
+    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, expect.stringContaining('"agentId":"coding-manager"'));
     expect(decisions.markJobAnswerDelivered).toHaveBeenCalledExactlyOnceWith(record.id);
     expect(jobMessages.send.mock.invocationCallOrder[0]).toBeLessThan(decisions.markJobAnswerDelivered.mock.invocationCallOrder[0]);
     expect(sender.send).not.toHaveBeenCalled();

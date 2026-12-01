@@ -3,6 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PostgresAgentInboxRepository } from '../../app/Repositories/PostgresAgentInboxRepository';
 import { HumanDecisionRepository } from '../../app/Repositories/HumanDecisionRepository';
+import { DecisionService } from '../../services/DecisionService';
+import { LateDecisionAnswerHandler } from '../../services/LateDecisionAnswerHandler';
 import { AgentInbox } from '../../services/AgentInbox';
 import { PendingDecisionRepository } from '../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../Support/TestDatabase';
@@ -54,6 +56,129 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers(inputs, 'answer-a', true);
     expect((await decisions.findById('late-a'))?.answerDelivery).toBe('delivered');
   });
+  it('atomically stores the full late answer envelope and the server settlement time', async() => {
+    // risk: data accuracy — options, multi-select and explicit Other text must survive the durable handoff.
+    const options = [{ label: 'B', description: 'Second option' }, { label: 'A', description: 'First option' }];
+    const questions = [{ question: 'What should ship?\nConsider both regions.', header: 'Rollout', options, multiSelect: true }];
+    const record = question('context', 'context-root', { questions });
+    await insert(record);
+    const actor = { kind: 'human' as const };
+    const time = 1733000000000;
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) },
+      { send: async() => true }, undefined, () => time);
+    const text = 'A\n[untrusted text]';
+    const selection = { choices: ['A', 'B'], freeText: text };
+    const answers = [{ question: questions[0].question, selected: ['A', 'B', text], selection }];
+    await expect(handler.handle({ ...record, answeredBy: actor }, {
+      id: record.id, conversationId: record.conversationId, action: 'answered', answers,
+    })).resolves.toMatchObject({ settled: true });
+    const [message] = await db.query("SELECT body FROM agent_inbox_messages WHERE message_id='decision-answer:context'");
+    expect(JSON.parse(message.body.split('\n')[1])).toEqual({
+      decisionId: record.id, title: record.title, settledAt: time, answeredBy: actor,
+      questions: [{ ...questions[0], selected: answers[0].selected, selection }],
+    });
+    expect(await decisions.findById(record.id)).toMatchObject({
+      settledAt: time, answeredBy: actor, answers: [{ ...answers[0], question: questions[0].question }],
+    });
+  });
+  it('rejects swapped structured answers with identical options but accepts legacy positional answers', async() => {
+    // risk: data accuracy — a selection can be valid for the wrong question.
+    const options = [{ label: 'A' }, { label: 'B' }];
+    const questions = [{ question: 'First?', options }, { question: 'Second?', options }];
+    const record = question('answer-binding', 'binding-root', { questions });
+    await insert(record);
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true });
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const };
+    const swapped = [{ question: 'Second?', selected: ['B'], selection: { choices: ['B'] } },
+      { question: 'First?', selected: ['A'], selection: { choices: ['A'] } }];
+    await expect(handler.handle(record, { ...response, answers: swapped })).rejects.toThrow('Answer could not be recorded.');
+    expect(await decisions.findById(record.id)).toMatchObject({ attention: 'active' });
+    expect(await db.query("SELECT body FROM agent_inbox_messages WHERE message_id='decision-answer:answer-binding'")).toEqual([]);
+
+    await expect(handler.handle(record, { ...response, answers: swapped.map(({ question, selected }) => ({ question, selected })) }))
+      .resolves.toMatchObject({ settled: true });
+    expect((await decisions.findById(record.id))?.answers).toEqual([
+      { question: 'First?', selected: ['B'] }, { question: 'Second?', selected: ['A'] },
+    ]);
+  });
+  it.each(['pending', 'answered'] as const)('replays a %s routed answer and its provenance after interrupted delivery', async(status) => {
+    // risk: data accuracy — a retry must not label a new answer with an earlier settlement's time or actor.
+    const actor = { kind: 'agent' as const, threadId: 'retry-holder', agentId: 'retry-agent', label: 'Original holder' };
+    const settledAt = 1733000000000;
+    const answers = [{ question: 'Choose?', selected: ['A'], selection: { choices: ['A'] } }];
+    const route: NonNullable<DecisionRecord['route']> = {
+      authority: 'any', holderIndex: 0, holderSince: 100,
+      chain: [{ ...actor, channel: 'chat' }],
+      history: status === 'answered' ? [{ threadId: actor.threadId, agentId: actor.agentId, action: 'answered', at: settledAt }] : [],
+    };
+    const record = question(`routed-retry-${ status }`, `routed-retry-root-${ status }`, {
+      status, attention: status === 'answered' ? 'answered' : 'active', answeredBy: actor, settledAt, answers, route,
+      payload: { answerRoute: 'inbox' },
+    });
+    await insert(record);
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true });
+    const service = new DecisionService(handler, { pendingDecisions: decisions });
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const };
+    await expect(handler.handle(record, { ...response, answers })).resolves.toMatchObject({ settled: true });
+    const messageId = `decision-answer:${ record.id }`;
+    const [original] = await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
+    const first = (await decisions.findById(record.id))!;
+    const inputs = [{ id: messageId, attempt: first.answerAttempt! }];
+    expect(await decisions.startAnswers(inputs, record.conversationId)).toEqual([messageId]);
+    await decisions.finishAnswers(inputs, record.conversationId, false);
+    expect(await decisions.findById(record.id)).toMatchObject({ attention: 'active', answerDelivery: 'interrupted' });
+
+    await expect(service.resolveAs({ kind: 'human' }, { ...response,
+      answers: [{ question: 'Choose?', selected: ['Changed after settlement'] }],
+    })).resolves.toMatchObject({ settled: true });
+    expect(await decisions.findById(record.id)).toMatchObject({ attention: 'answered', answerDelivery: 'queued', answeredBy: actor, settledAt, answers, route: first.route });
+    expect((await decisions.findById(record.id))?.answerAttempt).not.toBe(first.answerAttempt);
+    expect(await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId])).toEqual([original]);
+  });
+  it('replays the exact saved route-less answer after interrupted delivery', async() => {
+    // risk: data accuracy — the retry must not attach an old settlement time to edited content.
+    const record = question('route-less-retry', 'route-less-root');
+    await insert(record);
+    const settledAt = 1733000000000;
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true }, undefined, () => settledAt);
+    const service = new DecisionService(handler, { pendingDecisions: decisions });
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const };
+    const actor = { kind: 'human' as const };
+    const answers = [{ question: 'Choose?', selected: ['A'], selection: { choices: ['A'] } }];
+    const edited = [{ question: 'Choose?', selected: ['Different answer'] }];
+    await expect(service.resolveAs(actor, { ...response, answers })).resolves.toMatchObject({ settled: true });
+    const first = (await decisions.findById(record.id))!;
+    expect(first).toMatchObject({ answers, answeredBy: actor, settledAt });
+    const messageId = `decision-answer:${ record.id }`;
+    const [original] = await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
+    const inputs = [{ id: messageId, attempt: first.answerAttempt! }];
+    expect(await decisions.startAnswers(inputs, record.conversationId)).toEqual([messageId]);
+    await decisions.finishAnswers(inputs, record.conversationId, false);
+    const interrupted = (await decisions.findById(record.id))!;
+    expect(interrupted).toMatchObject({ attention: 'active', answerDelivery: 'interrupted' });
+    await expect(decisions.queueLateAnswer(interrupted, edited, 'Replacement')).resolves.toBeUndefined();
+
+    await expect(service.resolveAs(actor, { ...response, answers: edited })).resolves.toMatchObject({ settled: true });
+    const replay = await decisions.findById(record.id);
+    expect(replay).toMatchObject({ attention: 'answered', answerDelivery: 'queued', answers, answeredBy: actor, settledAt });
+    expect(replay?.answerAttempt).not.toBe(first.answerAttempt);
+    expect(await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId])).toEqual([original]);
+  });
+
+  it('records a fresh settlement when an interrupted inbox row has no saved answer', async() => {
+    // risk: data accuracy — the first real answer must not inherit incomplete settlement metadata.
+    const record = question('interrupted-no-answer', 'interrupted-no-answer-root', { answerDelivery: 'interrupted', settledAt: 3 });
+    await insert(record);
+    const settledAt = 1733000000000;
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true }, undefined, () => settledAt);
+    const service = new DecisionService(handler, { pendingDecisions: decisions });
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const actor = { kind: 'human' as const };
+    await expect(service.resolveAs(actor, { id: record.id, conversationId: record.conversationId, action: 'answered', answers }))
+      .resolves.toMatchObject({ settled: true });
+    expect(await decisions.findById(record.id)).toMatchObject({ answers, answeredBy: actor, settledAt, answerDelivery: 'queued' });
+  });
+
   it('restores an abandoned answer without replaying it, and fences an explicit retry', async() => {
     const record = question('interrupted', 'interrupted-root'); await insert(record);
     const first = (await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'saved'))!;
@@ -65,7 +190,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await decisions.recoverInterruptedAnswers([record.conversationId])).toEqual([]);
     expect(await decisions.recoverInterruptedAnswers()).toEqual([expect.objectContaining({ attention: 'active', answerDelivery: 'interrupted', answers: first.answers })]);
     expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'new-owner')).entries).toEqual([]);
-    const retry = (await decisions.queueLateAnswer(record, first.answers!, 'explicit retry'))!;
+    const interrupted = (await decisions.findById(record.id))!;
+    const retry = (await decisions.queueLateAnswer(interrupted, first.answers!, 'saved'))!;
     expect(retry.answerAttempt).not.toBe(first.answerAttempt);
     await decisions.startAnswers([{ id: old[0].id, attempt: retry.answerAttempt! }], record.conversationId);
     await decisions.finishAnswers(old, record.conversationId, true);
@@ -73,6 +199,49 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers([{ id: old[0].id, attempt: retry.answerAttempt! }], record.conversationId, false);
     expect((await decisions.findById(record.id))?.attention).toBe('active');
   });
+  it.each(['numbered', 'legacy'] as const)('rejects a delayed %s retry after a newer attempt has also been interrupted', async(previous) => {
+    // risk: duplicate delivery — a delayed request must not reopen the mailbox after a newer attempt fails.
+    const record = question(`retry-race-${ previous }`, `retry-race-root-${ previous }`);
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const messageId = `decision-answer:${ record.id }`;
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers };
+    let wakes = 0;
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => { wakes++; return true } });
+    await insert(record);
+    await expect(handler.handle(record, response)).resolves.toMatchObject({ settled: true });
+    const first = (await decisions.findById(record.id))!;
+    const initialInputs = [{ id: messageId, attempt: first.answerAttempt! }];
+    expect(await decisions.startAnswers(initialInputs, record.conversationId)).toEqual([messageId]);
+    await decisions.finishAnswers(initialInputs, record.conversationId, false);
+    if (previous === 'legacy') {
+      await db.query("UPDATE human_decisions SET record=record-'answerAttempt' WHERE id=$1", [record.id]);
+    }
+
+    const snapshotA = (await decisions.findById(record.id))!;
+    const snapshotB = (await decisions.findById(record.id))!;
+    expect(snapshotA).toEqual(snapshotB);
+    expect(snapshotB.answerAttempt).toBe(previous === 'legacy' ? undefined : first.answerAttempt);
+    await expect(handler.handle(snapshotA, response)).resolves.toMatchObject({ settled: true });
+    const winner = (await decisions.findById(record.id))!;
+    expect(winner.answerAttempt).toEqual(expect.any(String));
+    expect(winner.answerAttempt).not.toBe(snapshotA.answerAttempt);
+    const winnerInputs = [{ id: messageId, attempt: winner.answerAttempt! }];
+    expect(await decisions.startAnswers(winnerInputs, record.conversationId)).toEqual([messageId]);
+    const [interrupted] = await decisions.finishAnswers(winnerInputs, record.conversationId, false);
+    expect(interrupted).toMatchObject({ answerDelivery: 'interrupted', attention: 'active', answerAttempt: winner.answerAttempt });
+
+    await expect(handler.handle(snapshotB, response)).resolves.toMatchObject({ settled: false });
+    expect(await decisions.findById(record.id)).toEqual(interrupted);
+    expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'delayed-retry')).entries).toEqual([]);
+    expect(wakes).toBe(2);
+    const current = (await decisions.findById(record.id))!;
+    await expect(handler.handle(current, response)).resolves.toMatchObject({ settled: true });
+    const retried = (await decisions.findById(record.id))!;
+    expect(retried).toMatchObject({ answerDelivery: 'queued', answers, answeredBy: first.answeredBy, settledAt: first.settledAt });
+    expect(retried.answerAttempt).not.toBe(winner.answerAttempt);
+    expect(wakes).toBe(3);
+  });
+
   it('keeps ordinary agent messages separate from human answer claims without dropping either', async() => {
     const target = { channel: 'mixed', threadId: 'mixed-thread' };
     for (const kind of ['peer', 'human'] as const) await inbox.enqueue({ target, envelope: { from: 'fixture', kind, body: kind, ids: { messageId: 'mixed-' + kind } } });
