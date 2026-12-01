@@ -10,6 +10,7 @@ import type {
   ConversationAgentDmMessagesOutcome,
   ConversationAgentDmMessagesRequest,
 } from '../../shared/conversationAgentDmViewContract';
+import { ConversationAgentDmPaging } from '../../shared/conversationAgentDmViewContract';
 import type { ConversationA2aMessage } from '../../shared/conversationServerA2a';
 
 /** The renderer's read-only agent-DM bridge. It names a dmId at most; main asks Cloud with the session. */
@@ -29,6 +30,12 @@ export interface ConversationAgentDmStoreState {
   messages: Record<string, ConversationA2aMessage[]>;
   messagesLoading: boolean;
   messagesError: string | null;
+  /**
+   * Per dmId, the seq at and below which nothing is loaded yet (the older-history cursor). 0 means the
+   * first message is loaded; above 0 the pane offers "Load older messages".
+   */
+  olderCursor: Record<string, number>;
+  loadingOlder: boolean;
 }
 
 /**
@@ -36,10 +43,8 @@ export interface ConversationAgentDmStoreState {
  * A DM that Cloud stops listing, or answers 404/403 for (an owner left the scope), leaves the view.
  */
 export class ConversationAgentDmStore {
-  /** Pages fetched per open or nudge; 100 messages each. */
-  private static readonly MAX_PAGES = 10;
   readonly state: ConversationAgentDmStoreState = reactive({
-    dms: [], loading: false, error: null, selectedDmId: null, messages: {}, messagesLoading: false, messagesError: null,
+    dms: [], loading: false, error: null, selectedDmId: null, messages: {}, messagesLoading: false, messagesError: null, olderCursor: {}, loadingOlder: false,
   });
 
   private listGeneration = 0;
@@ -55,6 +60,11 @@ export class ConversationAgentDmStore {
 
   messagesFor(dmId: string): readonly ConversationA2aMessage[] {
     return this.state.messages[dmId] ?? [];
+  }
+
+  /** True while older messages than the loaded ones exist (Cloud seqs start at 1). */
+  hasOlder(dmId: string): boolean {
+    return (this.state.olderCursor[dmId] ?? 0) > 0;
   }
 
   start(): Promise<void> {
@@ -92,13 +102,43 @@ export class ConversationAgentDmStore {
     this.replace(outcome.dms);
   }
 
-  /** Opens one DM and reads its messages from the start. */
+  /**
+   * Opens one DM. The first open reads only the newest page: Cloud pages ascending after a seq, so the
+   * window starts one page below the DM's latestSeq and anything under it stays behind the older cursor.
+   */
   async open(dmId: string): Promise<void> {
-    if (!this.state.dms.some(dm => dm.dmId === dmId)) return;
+    const dm = this.state.dms.find(entry => entry.dmId === dmId);
+    if (!dm) return;
     this.state.selectedDmId = dmId;
     this.state.messagesError = null;
-    if (!this.state.messages[dmId]) this.state.messages[dmId] = [];
-    await this.fetch(dmId, this.lastSeq(dmId));
+    if (this.state.messages[dmId]) {
+      await this.fetch(dmId, this.lastSeq(dmId));
+      return;
+    }
+    this.state.messages[dmId] = [];
+    const floor = Math.max(0, Math.floor(dm.latestSeq) - ConversationAgentDmPaging.PAGE_SIZE);
+    this.state.olderCursor[dmId] = floor;
+    await this.fetch(dmId, floor);
+  }
+
+  /** The timeline's "Load older messages": reads the page just below the older cursor. */
+  async loadOlder(): Promise<void> {
+    const dmId = this.state.selectedDmId;
+    if (!this.ipc || !dmId || !this.hasOlder(dmId) || this.state.loadingOlder) return;
+    const floor = this.state.olderCursor[dmId];
+    const after = Math.max(0, floor - ConversationAgentDmPaging.PAGE_SIZE);
+    this.state.loadingOlder = true;
+    try {
+      const outcome = await this.page(dmId, after);
+      if (!outcome.ok) { this.fail(dmId, outcome.reason); return }
+      if (!this.state.dms.some(dm => dm.dmId === dmId)) return;
+      // Only the gap below the cursor is new; anything above it is already loaded and merges by id.
+      this.merge(dmId, outcome.messages.filter(message => message.seq <= floor));
+      this.state.olderCursor[dmId] = after;
+      if (this.state.selectedDmId === dmId) this.state.messagesError = null;
+    } finally {
+      this.state.loadingOlder = false;
+    }
   }
 
   close(): void {
@@ -112,28 +152,20 @@ export class ConversationAgentDmStore {
     if (dmId === this.state.selectedDmId && this.state.dms.some(dm => dm.dmId === dmId)) await this.fetch(dmId, this.lastSeq(dmId));
   }
 
+  /** Reads forward from a cursor to the newest message; stops only when Cloud has no more or the cursor stalls. */
   private async fetch(dmId: string, after: number | undefined): Promise<void> {
     if (!this.ipc) return;
     this.state.messagesLoading = true;
     let cursor = after;
     try {
-      for (let page = 0; page < ConversationAgentDmStore.MAX_PAGES; page += 1) {
-        let outcome: ConversationAgentDmMessagesOutcome;
-        try {
-          outcome = this.messagesOutcome(await this.ipc.messages(cursor === undefined ? { dmId } : { dmId, after: cursor }));
-        } catch {
-          outcome = { ok: false, reason: 'unavailable' };
-        }
-        if (!outcome.ok) {
-          if (outcome.reason === 'gone') this.remove(dmId);
-          else if (this.state.selectedDmId === dmId) this.state.messagesError = this.message(outcome.reason);
-          return;
-        }
+      for (;;) {
+        const outcome = await this.page(dmId, cursor);
+        if (!outcome.ok) { this.fail(dmId, outcome.reason); return }
         if (!this.state.dms.some(dm => dm.dmId === dmId)) return;
         this.merge(dmId, outcome.messages);
         if (this.state.selectedDmId === dmId) this.state.messagesError = null;
         const next = this.lastSeq(dmId);
-        if (!outcome.hasMore || next === undefined || next === cursor) return;
+        if (!outcome.hasMore || next === undefined || (cursor !== undefined && next <= cursor)) return;
         cursor = next;
       }
     } finally {
@@ -141,11 +173,25 @@ export class ConversationAgentDmStore {
     }
   }
 
+  private async page(dmId: string, after: number | undefined): Promise<ConversationAgentDmMessagesOutcome> {
+    try {
+      return this.messagesOutcome(await this.ipc!.messages(after === undefined ? { dmId } : { dmId, after }));
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+  }
+
+  private fail(dmId: string, reason: ConversationAgentDmFailure): void {
+    if (reason === 'gone') this.remove(dmId);
+    else if (this.state.selectedDmId === dmId) this.state.messagesError = this.message(reason);
+  }
+
   private replace(dms: readonly ConversationAgentDmEntry[]): void {
     const unique = new Map<string, ConversationAgentDmEntry>();
     for (const dm of dms) if (!unique.has(dm.dmId)) unique.set(dm.dmId, dm);
     this.state.dms = [...unique.values()];
     for (const dmId of Object.keys(this.state.messages)) if (!unique.has(dmId)) delete this.state.messages[dmId];
+    for (const dmId of Object.keys(this.state.olderCursor)) if (!unique.has(dmId)) delete this.state.olderCursor[dmId];
     if (this.state.selectedDmId && !unique.has(this.state.selectedDmId)) this.close();
   }
 

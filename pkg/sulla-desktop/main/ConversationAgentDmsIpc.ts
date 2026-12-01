@@ -7,6 +7,7 @@ import type { ConversationAgentDmsCloudClient } from './cloud/ConversationAgentD
 import { AgentDmScopeParser, type AgentDmParticipant } from '../shared/conversationServerA2a';
 import {
   ConversationAgentDmIdRule,
+  ConversationAgentDmPaging,
   type ConversationAgentDmEntry,
   type ConversationAgentDmFailure,
   type ConversationAgentDmListOutcome,
@@ -21,8 +22,6 @@ type AgentDmReader = Pick<ConversationAgentDmsCloudClient, 'listDms' | 'dmMessag
  * session may see; nothing here accepts an org or server id, so a renderer cannot widen the listing.
  */
 export class ConversationAgentDmViewService {
-  private static readonly PAGE_SIZE = 100;
-
   constructor(
     private readonly cloud: AgentDmReader,
     private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
@@ -49,7 +48,7 @@ export class ConversationAgentDmViewService {
     if (!this.dmIds.accepts(dmId)) return { ok: false, reason: 'invalid' };
     const cursor = typeof after === 'number' && Number.isInteger(after) && after >= 0 ? after : undefined;
     try {
-      const page = await this.cloud.dmMessages(dmId, { ...(cursor === undefined ? {} : { after: cursor }), limit: ConversationAgentDmViewService.PAGE_SIZE });
+      const page = await this.cloud.dmMessages(dmId, { ...(cursor === undefined ? {} : { after: cursor }), limit: ConversationAgentDmPaging.PAGE_SIZE });
       return { ok: true, dmId, messages: page.messages, hasMore: page.hasMore, latestSeq: page.latestSeq };
     } catch (error) {
       return { ok: false, reason: this.failure(error) };

@@ -39,6 +39,11 @@ export type ConversationAgentDmMessagesOutcome =
   | { ok: true; dmId: string; messages: ConversationA2aMessage[]; hasMore: boolean; latestSeq: number }
   | { ok: false; reason: ConversationAgentDmFailure };
 
+/** One messages page. Main asks Cloud for this many; the renderer sizes its newest/older windows by it. */
+export class ConversationAgentDmPaging {
+  static readonly PAGE_SIZE = 100;
+}
+
 /** Cloud dmIds are opaque, non-empty and short; anything else never reaches Cloud. */
 export class ConversationAgentDmIdRule {
   private static readonly MAX_LENGTH = 256;

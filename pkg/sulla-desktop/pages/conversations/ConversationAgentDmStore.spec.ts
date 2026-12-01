@@ -34,8 +34,16 @@ class FakeMain implements ConversationAgentDmIpc {
 
   dms: ConversationAgentDmEntry[];
 
+  /** When set, answers like Cloud route 4: ascending seq after the cursor, 100 per page. */
+  history: ConversationA2aMessage[] | null = null;
+
   async messages(request: ConversationAgentDmMessagesRequest): Promise<ConversationAgentDmMessagesOutcome> {
     this.requests.push(request);
+    if (this.history) {
+      const after = request.after ?? 0;
+      const rest = this.history.filter(row => row.seq > after);
+      return { ok: true, dmId: request.dmId, messages: rest.slice(0, 100), hasMore: rest.length > 100, latestSeq: this.history.length };
+    }
     return this.pages.get(request.dmId) ?? { ok: false, reason: 'unavailable' };
   }
 
@@ -98,6 +106,42 @@ describe('ConversationAgentDmStore', () => {
 
     expect(main.requests.at(-1)).toEqual({ dmId: 'dm-a', after: 2 });
     expect(store.messagesFor('dm-a').map(row => row.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('opens a long DM on its newest page, offers older history, and loading older reaches the first message', async() => {
+    // risk: data accuracy; no part of a long agent conversation may be silently unreachable
+    const main = new FakeMain([{ ...entry('dm-long'), latestSeq: 250 }]);
+    main.history = Array.from({ length: 250 }, (_, index) => message(`m${ index + 1 }`, index + 1));
+    const store = new ConversationAgentDmStore(main);
+    await store.start();
+
+    await store.open('dm-long');
+    expect(store.messagesFor('dm-long').map(row => row.seq)).toEqual(Array.from({ length: 100 }, (_, index) => index + 151));
+    expect(store.hasOlder('dm-long')).toBe(true);
+
+    await store.loadOlder();
+    await store.loadOlder();
+
+    const seqs = store.messagesFor('dm-long').map(row => row.seq);
+    expect(seqs).toEqual(Array.from({ length: 250 }, (_, index) => index + 1));
+    expect(store.messagesFor('dm-long')[0].id).toBe('m1');
+    expect(store.hasOlder('dm-long')).toBe(false);
+  });
+
+  it('catches up past 1,000 new messages without stopping early', async() => {
+    // risk: data accuracy; live catch-up must not truncate a burst of messages
+    const main = new FakeMain([{ ...entry('dm-burst'), latestSeq: 1 }]);
+    main.history = [message('m1', 1)];
+    const store = new ConversationAgentDmStore(main);
+    await store.start();
+    await store.open('dm-burst');
+
+    main.history = Array.from({ length: 1_501 }, (_, index) => message(`m${ index + 1 }`, index + 1));
+    main.nudge('dm-burst');
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(store.messagesFor('dm-burst').length).toBe(1_501);
+    expect(store.messagesFor('dm-burst').at(-1)?.id).toBe('m1501');
   });
 
   it('keeps the list on a transient failure but clears it when signed out', async() => {

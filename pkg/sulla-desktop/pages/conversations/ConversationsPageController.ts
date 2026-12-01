@@ -165,7 +165,10 @@ export class ConversationsPageController {
     const dm = this.agentDms.selected();
     const group = dm ? this.agentDmGroups.value.find(candidate => candidate.dms.some(entry => entry.dmId === dm.dmId)) : undefined;
     if (!dm || !group) return null;
-    return this.agentDmViews.pane(group, dm, this.agentDms.messagesFor(dm.dmId), { loading: this.agentDms.state.messagesLoading, error: this.agentDms.state.messagesError });
+    return this.agentDmViews.pane(group, dm, this.agentDms.messagesFor(dm.dmId), {
+      loading: this.agentDms.state.messagesLoading, error: this.agentDms.state.messagesError,
+      hasOlder: this.agentDms.hasOlder(dm.dmId), loadingOlder: this.agentDms.state.loadingOlder,
+    });
   });
   readonly people = computed(() => ({ people: this.dmViews.people(this.store), query: this.store.s.query, subtitle: this.store.org().name ? `Everyone in ${ this.store.org().name }` : 'Everyone in your organization' }));
   readonly dmPane = computed(() => {
@@ -260,6 +263,7 @@ export class ConversationsPageController {
     this.showSection('agent-threads');
     void this.agentDms.open(dmId);
   }
+  loadOlderAgentDm(): void { void this.agentDms.loadOlder(); }
   retryAgentDm(): void {
     const dmId = this.agentDms.state.selectedDmId;
     if (dmId) void this.agentDms.open(dmId);

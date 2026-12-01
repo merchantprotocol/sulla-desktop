@@ -16,6 +16,9 @@ import type { ConversationAgentDmGroupViewModel } from './components/Conversatio
 export interface ConversationAgentDmPaneContext {
   loading: boolean;
   error: string | null;
+  /** Older messages exist below the loaded window; the timeline shows "Load older messages". */
+  hasOlder: boolean;
+  loadingOlder: boolean;
 }
 
 /**
@@ -56,7 +59,7 @@ export class ConversationAgentDmViewBuilder {
   pane(group: ConversationAgentDmGroup, dm: ConversationAgentDmEntry, messages: readonly ConversationA2aMessage[], context: ConversationAgentDmPaneContext): ConversationChannelPaneProps {
     return {
       header: { kind: 'agent-dm', name: this.title(dm), scopeType: group.scopeType, scopeName: group.name },
-      timeline: { items: this.items(dm, messages), welcome: null, loading: context.loading, historyError: context.error },
+      timeline: { items: this.items(dm, messages), welcome: null, loading: context.loading, historyError: context.error, hasMore: context.hasOlder, loadingOlder: context.loadingOlder },
       composer: { value: '', placeholder: '', lockedReason: 'Only these two agents post here. You can read along.' },
       actions: {},
       interactionError: null,
