@@ -4,6 +4,7 @@
 // ThreadRegistry, LocalStoragePersister and AgentModelSelectorController run; only IPC is faked.
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
 
 const f = vi.hoisted(() => ({
   pending: new Map<string, Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }>>(),
@@ -19,11 +20,12 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {
   }),
   on: vi.fn(), removeListener: vi.fn(), removeAllListeners: vi.fn(), send: vi.fn(), sendSync: vi.fn(),
 } }));
-vi.mock('@pkg/pages/chat/composables/useChatDrawerSetting', async() => {
+vi.mock('../../../../pages/chat/composables/useChatDrawerSetting', async() => {
   const { ref } = await import('vue');
   return { useChatDrawerSetting: () => ref(false) };
 });
-vi.mock('@pkg/pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
+vi.mock('../../../../pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
+vi.mock('@pkg/main/cloud/byoUsageSync', () => ({ ByoUsageSync: { enqueue: vi.fn(), flush: vi.fn(), start: vi.fn(), stop: vi.fn() } }));
 
 // Transport boundary: the renderer message bus is inert here (no backend run state in these tests).
 vi.mock('@pkg/agent/services/WebSocketClientService', () => {
@@ -36,6 +38,7 @@ vi.mock('@pkg/pages/chat/components/chrome/Canvas.vue', () => ({ default: { name
 import ChatPage from '@pkg/pages/chat/ChatPage.vue';
 import { ThreadRegistry } from '@pkg/pages/chat/controller/ThreadRegistry';
 import { ChatControllerKey, ModelSelectorKey } from '@pkg/pages/chat/controller/useChatController';
+import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 
 import type { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { LocalStoragePersister } from '@pkg/pages/chat/services/LocalStoragePersister';
@@ -62,7 +65,10 @@ function savedChat(tabId: string, options: { keepLocal: boolean }) {
 
 /** Mounts the real page and reads the controller it provides to its descendants. */
 function mountChat(tabId: string) {
-  const wrapper = shallowMount(ChatPage, { props: { tabId } }) as VueWrapper;
+  const wrapper = shallowMount(ChatPage, {
+    props:  { tabId },
+    global: { provide: { [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ version: 1, generatedAt: '', rows: [] }) } } },
+  }) as VueWrapper;
   const provides = (wrapper.vm as unknown as { $: { provides: Record<symbol, unknown> } }).$.provides;
   return {
     wrapper,

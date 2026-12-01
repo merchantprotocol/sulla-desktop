@@ -5,7 +5,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import { transformWithEsbuild, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 
@@ -22,13 +22,18 @@ class VueSfcTestPlugin implements Plugin {
     const { descriptor, errors } = parse(source, { filename: id });
 
     if (errors.length) throw errors[0];
-    if (!descriptor.script && !descriptor.scriptSetup) return null;
-    const compiled = compileScript(descriptor, {
-      id:       `data-v-${ Buffer.from(id).toString('hex').slice(-8) }`,
-      inlineTemplate: true,
-    });
+    const componentId = `data-v-${ Buffer.from(id).toString('hex').slice(-8) }`;
+    const script = descriptor.script || descriptor.scriptSetup
+      ? compileScript(descriptor, { id: componentId, inlineTemplate: true }).content
+      : descriptor.template
+        ? (() => {
+          const compiled = compileTemplate({ source: descriptor.template!.content, filename: id, id: componentId });
+          if (compiled.errors.length) throw compiled.errors[0];
+          return `${ compiled.code }\nexport default { render };`;
+        })()
+        : 'export default {};';
 
-    return transformWithEsbuild(compiled.content, id, { loader: compiled.lang === 'ts' ? 'ts' : 'js' });
+    return transformWithEsbuild(script, id, { loader: descriptor.script?.lang === 'ts' || descriptor.scriptSetup?.lang === 'ts' ? 'ts' : 'js' });
   }
 }
 
