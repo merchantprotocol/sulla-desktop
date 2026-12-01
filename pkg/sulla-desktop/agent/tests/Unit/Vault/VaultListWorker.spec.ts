@@ -60,7 +60,7 @@ class TestVaultListWorker extends VaultListWorker {
   }
 
   list(agentId = 'qa-agent') {
-    this.setState({ metadata: { routedAgentId: agentId } });
+    this.setState({ metadata: { agentId } });
     return this._validatedCall({});
   }
 }
