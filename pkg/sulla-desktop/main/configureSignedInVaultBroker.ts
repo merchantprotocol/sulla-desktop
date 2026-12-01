@@ -14,11 +14,12 @@ import {
   type VaultBrokerIdentityProvider,
   type VaultBrokerServiceProvider,
 } from '@pkg/vault-broker';
-import { desktopVaultFetch, desktopVaultTransport, loadDesktopBrokerIdentity } from '@pkg/vault-broker/desktopTransport';
+import { desktopVaultFetch, desktopVaultTransport, loadDesktopApprovalIdentity, loadDesktopBrokerIdentity } from '@pkg/vault-broker/desktopTransport';
 
 interface SignedInVaultBrokerDependencies {
   provider?: Pick<VaultBrokerServiceProvider, 'configureCredentialBroker'>;
   identity?: VaultBrokerIdentityProvider;
+  desktopApprovalIdentity?: VaultBrokerIdentityProvider;
   transport?: VaultBrokerFetch;
   streamTransport?: VaultBrokerFetch;
   endpoint?: string;
@@ -39,12 +40,19 @@ export class SignedInVaultBrokerConfigurator {
 
       return { serviceId: loaded.serviceId, serviceToken: loaded.serviceToken };
     });
+    const desktopApprovalIdentity = this.dependencies.desktopApprovalIdentity ?? (async() => {
+      const loaded = await loadDesktopApprovalIdentity();
+
+      return { serviceId: loaded.serviceId, serviceToken: loaded.serviceToken };
+    });
 
     (this.dependencies.provider ?? configuredVaultBrokerProvider).configureCredentialBroker(new LocalVaultBrokerClient(
       this.dependencies.endpoint ?? VAULT_HTTPS_ORIGIN,
       identity,
       restoreTransport.fetch,
       restoreTransport.wrap(this.dependencies.streamTransport ?? desktopVaultTransport.fetchStream),
+      undefined,
+      desktopApprovalIdentity,
     ));
   }
 

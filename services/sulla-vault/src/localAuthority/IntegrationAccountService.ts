@@ -73,9 +73,9 @@ export class IntegrationAccountService {
         { itemId: item.id, ownerId: keys.userId },
       )) as VaultItemPlaintext;
       this.host.requireGeneration(generation);
+      const accountId = item.integration_ref.slice(integrationId.length + 1);
       const sourceProperties = plaintext.integration?.properties ?? {};
       const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
-      const accountId = item.integration_ref.slice(integrationId.length + 1);
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)
         .some(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0);
