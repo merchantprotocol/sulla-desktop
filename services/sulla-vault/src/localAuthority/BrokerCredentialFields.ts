@@ -7,7 +7,7 @@ import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import type { BrokerExecuteRequest } from '../contracts.js';
 import {
-  CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES,
+  BROKER_IDENTIFIER_PATTERN, CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES,
   MAX_CREDENTIAL_JSON_DEPTH, MAX_CREDENTIAL_JSON_NODES, MAX_CREDENTIAL_RESPONSE_GUARD_BYTES,
   MAX_CREDENTIAL_RESPONSE_SECRETS, MAX_RESPONSE_BYTES,
 } from './LocalAuthorityLimits.js';
@@ -21,7 +21,7 @@ export class BrokerCredentialFields {
   static readonly SAFE_INTEGRATION_METADATA_FIELDS: ReadonlySet<string> = new Set([
     'account_label', 'connection_status', 'connected_at', 'last_sync_at', 'base_url', 'server_url',
     'gateway_url', 'resource_url', 'project_id', 'provider', 'provider_id', 'model', 'workspace_id', 'region', 'plan', 'llm_access', 'client_id', 'oauth_client_id',
-    'expires_at', 'token_type', 'scope',
+    'expires_at', 'token_type', 'scope', 'website_url', 'agents',
   ]);
 
   static extractBoundedChatgptAccountId(...tokens: unknown[]): string | undefined {
@@ -52,7 +52,38 @@ export class BrokerCredentialFields {
       .map(([, value]) => value as string);
     const output: Record<string, string> = {};
     for (const [name, value] of Object.entries(source)) {
-      if (!BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name) || typeof value !== 'string') continue;
+      if (!BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name)) continue;
+      if ((name === 'website_url' || name === 'agents') && integrationId !== 'website') continue;
+      if (name === 'agents') {
+        if (typeof value !== 'string') {
+          // Preserve malformed-present as a value the Desktop policy parser rejects.
+          output[name] = 'null';
+          continue;
+        }
+        if (value.trim() === '') {
+          output[name] = '';
+          continue;
+        }
+        try {
+          const parsed: unknown = JSON.parse(value);
+          const validList = Array.isArray(parsed) && parsed.every(agentId =>
+            typeof agentId === 'string' && BROKER_IDENTIFIER_PATTERN.test(agentId) && !secrets.includes(agentId),
+          );
+          output[name] = validList ? JSON.stringify(parsed) : 'null';
+        } catch {
+          output[name] = 'null';
+        }
+        continue;
+      }
+      if (typeof value !== 'string') continue;
+      if (name === 'website_url') {
+        try {
+          const parsed = new URL(value);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+          output[name] = parsed.origin;
+        } catch { continue; }
+        continue;
+      }
       if (name === 'base_url' || name === 'server_url' || name === 'gateway_url' || name === 'resource_url') {
         try {
           const parsed = new URL(value);

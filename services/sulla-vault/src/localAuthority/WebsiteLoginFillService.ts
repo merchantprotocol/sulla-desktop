@@ -1,0 +1,118 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { VaultItemPlaintext } from '@sulla/vault-crypto';
+
+import type { BrokerWebsiteLoginFillAction } from '../contracts.js';
+import { MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
+import type { ItemRow } from './LocalAuthorityTypes.js';
+import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
+import { BrokerCredentialFields } from './BrokerCredentialFields.js';
+import { LocalVaultError } from './LocalVaultError.js';
+import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
+import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
+
+export interface WebsiteLoginFillPreparationInput {
+  accountId: string;
+  publicKey: unknown;
+  tabOrigin: string;
+  displayNameCandidate?: string;
+}
+
+/** Opens a website login only long enough to encrypt it for the target renderer. */
+export class WebsiteLoginFillService {
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+  ) {}
+
+  async prepare(
+    callerId: string,
+    token: string | undefined,
+    input: WebsiteLoginFillPreparationInput,
+  ): Promise<BrokerWebsiteLoginFillAction> {
+    return this.host.runSecurityOperation(async() => {
+      // Only Electron main has the approval identity file; the agent/tools
+      // broker identity cannot turn this ciphertext endpoint into secret egress.
+      this.host.requireDesktopIdentity(callerId, token);
+      const accountId = typeof input?.accountId === 'string' ? input.accountId.trim() : '';
+      if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) {
+        throw new LocalVaultError('invalid_operation', 400, 'Website login reference is invalid');
+      }
+
+      const keys = this.host.requireKeys();
+      const generation = this.host.generation;
+      const result = await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([
+        keys.userId,
+        `website/${ accountId }`,
+      ]);
+      const row = result.rows[0];
+      if (!row || row.owner_user_id !== keys.userId || row.collection_id) {
+        throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+      }
+
+      let item: VaultItemPlaintext | undefined;
+      let plaintextText = '';
+      let username = '';
+      let password = '';
+      try {
+        plaintextText = await this.host.openItemText(
+          { version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key },
+          keys.userKey,
+          { itemId: row.id, ownerId: keys.userId },
+        );
+        item = JSON.parse(plaintextText) as VaultItemPlaintext;
+        plaintextText = '';
+
+        if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
+          throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+        }
+        if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
+          throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+        }
+
+        username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
+        password = BrokerCredentialFields.credentialField(item, 'password') ?? '';
+        if (!username || !password || Buffer.byteLength(username) + Buffer.byteLength(password) > MAX_CREDENTIAL_BYTES) {
+          throw new LocalVaultError('credential_field_missing', 400, 'Website login is incomplete');
+        }
+
+        const ciphertext = this.envelopeCipher.prepare(input.publicKey, username, password);
+        this.host.requireGeneration(generation);
+
+        return {
+          ...ciphertext,
+          accountNameSafe: this.isAccountNameSafe(input.displayNameCandidate, accountId, username),
+        };
+      } catch (error) {
+        if (error instanceof LocalVaultError) throw error;
+        throw new LocalVaultError('invalid_operation', 400, 'Website login fill could not be prepared');
+      } finally {
+        this.clearItemCredentials(item);
+        plaintextText = '';
+        username = '';
+        password = '';
+      }
+    });
+  }
+
+  private isAccountNameSafe(candidate: string | undefined, accountId: string, username: string): boolean {
+    const name = typeof candidate === 'string' ? candidate.trim() : '';
+    if (!name || name.toLowerCase() === accountId.toLowerCase()) return false;
+    return !username.trim() || !name.toLowerCase().includes(username.trim().toLowerCase());
+  }
+
+  private clearItemCredentials(item: VaultItemPlaintext | undefined): void {
+    if (!item) return;
+    item.username = '';
+    item.password = '';
+    const properties = item.integration?.properties;
+    if (properties) {
+      if (Object.hasOwn(properties, 'username')) properties.username = '';
+      if (Object.hasOwn(properties, 'password')) properties.password = '';
+    }
+  }
+}

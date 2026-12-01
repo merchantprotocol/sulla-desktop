@@ -13,6 +13,52 @@ describe('LocalVaultBrokerClient stream routing', () => {
     expect(control).not.toHaveBeenCalled();
     expect(stream).toHaveBeenCalledTimes(1);
   });
+
+  it('returns only the encrypted website-login action from the vault operation', async() => {
+    // risk: sign-in and credential egress — the main broker client must never receive a username or password.
+    const action = { version: 1, encryptedKey: 'wrapped-key', iv: 'opaque-iv', ciphertext: 'opaque-ciphertext', accountNameSafe: true };
+    let requestBody: Record<string, unknown> | undefined;
+    let requestHeaders: HeadersInit | undefined;
+    const transport = vi.fn(async(_input: string, init?: RequestInit) => {
+      requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requestHeaders = init?.headers;
+      return Response.json(action);
+    });
+    const client = new LocalVaultBrokerClient(
+      'https://127.0.0.1:30135',
+      { serviceId: 'sulla-tools', serviceToken: 'fixture' },
+      transport,
+      transport,
+      undefined,
+      async() => ({ serviceId: 'sulla-desktop-approval', serviceToken: 'approval-fixture' }),
+    );
+    const publicKey = { kty: 'RSA', alg: 'RSA-OAEP-256', n: 'public-modulus', e: 'AQAB', key_ops: ['encrypt'] };
+
+    const result = await client.prepareWebsiteLoginFill('account-17', publicKey, 'https://login.example.test', 'Personal mail');
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0][0]).toBe('https://127.0.0.1:30135/v1/broker/website-login/fill-action');
+    expect(requestHeaders).toMatchObject({ authorization: 'Bearer approval-fixture', 'x-sulla-service-id': 'sulla-desktop-approval' });
+    expect(requestBody).toEqual({ accountId: 'account-17', publicKey, tabOrigin: 'https://login.example.test', displayNameCandidate: 'Personal mail' });
+    expect(result).toEqual(action);
+    expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'ciphertext', 'encryptedKey', 'iv', 'version']);
+  });
+
+  it('refuses website-login fill from the agent/tools broker identity', async() => {
+    // risk: permissions/RBAC — agent-facing tools must not unwrap renderer payloads with an agent-owned key.
+    const transport = vi.fn(async() => Response.json({}));
+    const client = new LocalVaultBrokerClient(
+      'https://127.0.0.1:30135',
+      { serviceId: 'sulla-tools', serviceToken: 'fixture' },
+      transport,
+    );
+
+    await expect(client.prepareWebsiteLoginFill('account-17', { kty: 'RSA' }, 'https://login.example.test')).rejects.toMatchObject({
+      code: 'vault_unavailable',
+      status: 503,
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
 });
 
 describe('VaultBrokerServiceProvider principal cache', () => {
