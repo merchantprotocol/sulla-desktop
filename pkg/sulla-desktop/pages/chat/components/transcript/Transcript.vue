@@ -160,6 +160,7 @@ const transcriptEntries = computed(() => reporting.standardEntries(
   props.reportingLevel,
   item => !!resultActivity(item).decision,
   transcriptDecisionRecords.value,
+  controller.isRunning.value,
 ));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {

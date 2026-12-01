@@ -4,11 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  AuthExpired, AuthRevoked, CliExhausted, ProviderFailure, QuotaExceeded, RateLimited, VaultLocked, VaultUnreachable,
+  AuthExpired, AuthRevoked, CliExhausted, ProviderFailure, QuotaExceeded, RateLimited,
   legacyProviderFailure,
 } from './failures';
 import { InfrastructureFailure, ProviderBridgeDeniedFailure, isProviderBridgeDenial } from './providerRecovery';
-import { VaultAvailabilityGate, type VaultGate } from './vaultGate';
+import { VaultAvailabilityGate, VaultLockedError, VaultUnavailableError, type VaultGate } from './vaultGate';
 
 export const CLI_RECOVERY_MAX_ATTEMPTS = 2;
 export const CLI_RECOVERY_BACKOFF_MS = 750;
@@ -210,8 +210,7 @@ export async function runWithCliFaultRecovery<T>(
     } catch (error) {
       if (isAbortFailure(error, options.signal)) throw abortError();
       // The CLI only saw failed requests; the bridge recorded that the vault was the cause.
-      // Retrying cannot help until the vault is back, so wait for it once (without spending
-      // an attempt), then report the vault itself if it never returns.
+      // Retry briefly without spending an attempt, then surface a typed Vault failure.
       const vault = vaultGate.failureSince(attemptStartedAt);
       if (vault) {
         if (!vaultWaited && options.canRetry()) {
@@ -223,7 +222,7 @@ export async function runWithCliFaultRecovery<T>(
           }
           if (options.signal?.aborted) throw abortError();
         }
-        throw vault === 'locked' ? new VaultLocked('vault', { status: 423, cause: error }) : new VaultUnreachable('vault', { status: 503, cause: error });
+        throw vault === 'locked' ? new VaultLockedError(error) : new VaultUnavailableError(error);
       }
       if (isContainerLifecycleLost(error)) throw new ContainerLifecycleLostError(error);
       // A denied bridge lease fails identically on every re-run: fail fast, once.

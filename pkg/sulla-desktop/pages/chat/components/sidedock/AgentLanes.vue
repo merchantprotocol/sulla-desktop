@@ -32,7 +32,7 @@
       v-if="decisionStore.openCount.value"
       type="button"
       class="ln-for-you"
-      @click="decisionStore.show()"
+      @click="openForYou"
     >
       {{ decisionStore.openCount.value }} {{ decisionStore.openCount.value === 1 ? 'request' : 'requests' }} in For You
     </button>
@@ -315,6 +315,7 @@ const summary = computed(() => {
   return activity;
 });
 const decisionStore = ChatDecisions.useChatDecisions();
+const emit = defineEmits<{ 'show-for-you': [] }>();
 const needsYou = computed(() => ({ length: decisionStore.openCount.value }));
 
 if (!threadActivity) watch(() => activityRows.value, rows => trail.record(rows, now.value), { immediate: true });
@@ -352,6 +353,10 @@ function resultMessageFor(row: AgentStateRow): string | undefined {
 }
 function jump(messageId: string): void {
   window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId } }));
+}
+function openForYou(): void {
+  decisionStore.show();
+  emit('show-for-you');
 }
 function flash(key: string, text: string): void {
   notice[key] = text;

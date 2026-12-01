@@ -70,6 +70,12 @@ export class AgentContainerRuntimeRegistry {
   }
 
   withRuntime<T>(binding: AgentContainerRuntimeBinding, action: () => T): T { return this.activeRuntime.run(binding, action); }
+  /**
+   * Run Desktop-owned control-plane work (fixed arguments, no agent input) in the VM
+   * even when called from a container-bound graph turn. Agent tool execution must
+   * never use this; it stays confined to its container.
+   */
+  withoutRuntime<T>(action: () => T): T { return this.activeRuntime.exit(action); }
   has(jobId?: string, threadId?: string, origin?: AgentContainerRuntimeBinding['origin']): boolean {
     return Array.from(this.bindings.values()).some(binding => (!jobId || binding.jobId === jobId) &&
       (!threadId || binding.threadId === threadId) && (!origin || (binding.origin ?? 'desktop') === origin));
@@ -81,7 +87,7 @@ export class AgentContainerRuntimeRegistry {
     return () => { if (this.bindings.get(owned.podId) === owned) this.bindings.delete(owned.podId) };
   }
   require(ctx: ToolExecutionContext): AgentContainerRuntimeBinding {
-    // `reason` is a non-secret code the provider bridge logs when it refuses a request.
+    // `reason` is a safe, non-secret code for diagnostics when a binding is refused.
     const binding = this.bindings.get(ctx.pod_id ?? ''); if (!binding) throw Object.assign(new Error('Agent tool context is not bound to a live container'), { reason: 'container_not_registered' });
     if (binding.origin === 'inventory') throw Object.assign(new Error('Agent tool context has no live Desktop capability owner'), { reason: 'container_owner_not_rehydrated' });
     if (ctx.sub !== binding.subject || ctx.org_id !== binding.orgId || ctx.agent_id !== binding.agentId || ctx.job_id !== binding.jobId || ctx.thread_id !== binding.threadId || ctx.device_id !== binding.deviceId) throw Object.assign(new Error('Agent tool context is not bound to this live container job'), { reason: 'container_job_mismatch' });
@@ -104,10 +110,10 @@ export const configureAgentContainerRuntimeSupervisor = (supervisor: AgentContai
 export const rehydrateAgentContainerRuntimes = () => agentContainerRuntimeRegistry.rehydrate();
 export const awaitAgentContainerRuntimeRehydration = () => agentContainerRuntimeRegistry.ready();
 export const withAgentContainerRuntime = <T>(binding: AgentContainerRuntimeBinding, action: () => T) => agentContainerRuntimeRegistry.withRuntime(binding, action);
+export const withoutAgentContainerRuntime = <T>(action: () => T) => agentContainerRuntimeRegistry.withoutRuntime(action);
 export const hasAgentContainerRuntime = (jobId?: string, threadId?: string) => agentContainerRuntimeRegistry.has(jobId, threadId);
 export const probeAgentContainerRuntime = (jobId?: string, threadId?: string, origin?: AgentContainerRuntimeBinding['origin']) => agentContainerRuntimeRegistry.probe(jobId, threadId, origin);
 export const snapshotAgentContainerRuntimes = () => agentContainerRuntimeRegistry.snapshot();
 export const currentAgentContainerRuntime = () => agentContainerRuntimeRegistry.current();
 export const registerAgentContainerRuntime = (binding: AgentContainerRuntimeBinding) => agentContainerRuntimeRegistry.register(binding);
-export const requireAgentContainerRuntime = (ctx: ToolExecutionContext) => agentContainerRuntimeRegistry.require(ctx);
 export const containerRuntimeForExecution = (ctx: ToolExecutionContext, target: ToolExecutionTarget | undefined) => agentContainerRuntimeRegistry.forExecution(ctx, target);

@@ -1501,7 +1501,7 @@ export class BackendGraphWebSocketService {
     });
     const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal), expected);
     this.dispatchedRuns.add(run);
-    return run.then(dispatched => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch(error => {
+    return run.then((dispatched): HiddenWorkerResumeResult => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch((error): HiddenWorkerResumeResult => {
       if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
       return 'stale';
     }).finally(() => this.dispatchedRuns.delete(run));

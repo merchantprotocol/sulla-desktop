@@ -24,6 +24,7 @@ export interface UpstreamErrorDetail {
 }
 
 export interface UpstreamFailureLog {
+  callId?: string;
   operation: string;
   hostname:  string;
   attempt:   number;
@@ -131,7 +132,8 @@ export class UpstreamEgressDiagnostics {
   formatFailureLog(entry: UpstreamFailureLog): string {
     const host = entry.hostname.replace(/[^A-Za-z0-9.:[\]-]/g, '').slice(0, 253);
     const operation = entry.operation.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 80);
-    return `[VaultBroker] upstream_failed op=${ operation } host=${ host } attempt=${ entry.attempt }/${ entry.maxAttempts } ` +
+    const callId = entry.callId?.replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 128);
+    return `[VaultBroker]${ callId ? ` callId=${ callId }` : '' } upstream_failed op=${ operation } host=${ host } attempt=${ entry.attempt }/${ entry.maxAttempts } ` +
       `phase=${ entry.phase } code=${ entry.detail.code }${ entry.detail.syscall ? ` syscall=${ entry.detail.syscall }` : '' } ` +
       `families=${ entry.families }${ entry.detail.attempts.length ? ` tried=${ entry.detail.attempts.join(',') }` : '' } ` +
       `reused=${ entry.reusedSocket } retry=${ entry.willRetry ? 'yes' : 'no' }`;

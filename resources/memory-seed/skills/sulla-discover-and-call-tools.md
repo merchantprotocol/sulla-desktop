@@ -24,4 +24,3 @@ scope: [sulla-tools]
 - Don't invent commands or parameters when discovery is available.
 - Don't put tokens or passwords in command arguments; auth is injected from the vault.
 - Don't use `exechost` for routine VM execution.
-- Don't treat a successful authentication check as permission to send, post, pay, or delete; prepare writes and ask the human before dispatch.

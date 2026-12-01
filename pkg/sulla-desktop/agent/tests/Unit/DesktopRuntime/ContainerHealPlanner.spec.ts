@@ -51,6 +51,18 @@ describe('ContainerHealPlanner', () => {
     expect(planner.plan(files).map(action => action.kind)).toEqual(['restart']);
   });
 
+  // risk: data loss — never restart or recreate a running vault because its health check is slow or failing
+  it('never plans an automatic heal for a running unhealthy vault', () => {
+    const planner = new ContainerHealPlanner();
+    const vault = [...healthyDeps, row({
+      container: 'sulla_vault', service: 'sulla_vault', state: 'running', health: 'unhealthy', runningForMs: STATEFUL_GRACE_MS,
+    })];
+    const actions = Array.from({ length: UNHEALTHY_TICKS_BEFORE_RESTART + MAX_AUTO_RECREATES + 2 }, () => planner.plan(vault)).flat();
+
+    expect(actions).toEqual([]);
+    expect(planner.attempts('sulla_vault')).toBe(0);
+  });
+
   // risk: cascading restarts — dependents are not touched while Postgres or Redis is down
   it('heals only the dependency while postgres is unhealthy', () => {
     const planner = new ContainerHealPlanner();

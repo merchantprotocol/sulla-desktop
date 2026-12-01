@@ -5,6 +5,7 @@
 
 import { lookup } from 'node:dns/promises';
 
+import type { CallTimeline } from '../../src/observability/CallTimeline.js';
 import type { PinnedAddress } from '../../src/pinnedLookup.js';
 import type { LocalAuthorityHost } from '../../src/localAuthority/LocalAuthorityHost.js';
 import { LocalVaultError } from '../../src/localAuthority/LocalVaultError.js';
@@ -29,7 +30,10 @@ export class TestOnlyUpstreamHttpClient extends UpstreamHttpClient {
     this.allowedHostname = parsed.hostname;
   }
 
-  override async validateTarget(raw: string): Promise<URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses: PinnedAddress[] }> {
+  override async validateTarget(
+    raw: string,
+    timeline?: CallTimeline,
+  ): Promise<URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses: PinnedAddress[] }> {
     let target: URL;
     try { target = new URL(raw); } catch {
       throw new LocalVaultError('invalid_destination', 400, 'Destination URL is invalid');
@@ -42,7 +46,8 @@ export class TestOnlyUpstreamHttpClient extends UpstreamHttpClient {
     }
     // Resolve only the OS localhost entry (never api.openai.com or another public hostname). This
     // exercises Node's DNS/libuv path under load while the returned pin remains loopback-only.
-    const resolved = await lookup('localhost', { all: true, family: 4, verbatim: true });
+    const resolve = () => lookup('localhost', { all: true, family: 4, verbatim: true });
+    const resolved = timeline ? await timeline.measureAsync('dnsMs', resolve) : await resolve();
     const loopback = resolved.find(address => address.address === '127.0.0.1' && address.family === 4);
     if (!loopback) throw new LocalVaultError('destination_denied', 403, 'Test resolver did not return IPv4 loopback');
     const pinnedAddresses: PinnedAddress[] = [{ address: loopback.address, family: 4 }];

@@ -19,6 +19,7 @@ export class ArtifactCreateWorker extends ChatArtifactTool {
       author: 'agent',
       focus: input.focus !== false,
       expectedVersion: this.expectedVersion(input),
+      toolCallId: this.toolCallId,
     });
     const created = result.created === true;
     return {

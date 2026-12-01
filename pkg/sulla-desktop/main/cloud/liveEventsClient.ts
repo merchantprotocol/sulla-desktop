@@ -6,6 +6,7 @@
 import { BrowserWindow } from 'electron';
 import { CLOUD_RELAY_BASE } from './cloudEndpoints';
 import { ConversationServersLiveEventBridge } from './ConversationServersLiveEventBridge';
+import { ConversationAgentDmLiveEventBridge } from './ConversationAgentDmLiveEventBridge';
 import { getCurrentAccessToken, getCurrentUserId, isCloudSignedIn } from '../sullaCloudAuth';
 
 export interface LiveEvent { type:string; topic:string; id?:string; orgId?:string }
@@ -58,8 +59,9 @@ export class CloudLiveEventsClient {
 }
 
 export const conversationServersLiveEventBridge = new ConversationServersLiveEventBridge(channelId => {for(const win of BrowserWindow.getAllWindows()){try{win.webContents.send('conversation-servers:changed',{channelId})}catch{/* window gone */}}});
+export const conversationAgentDmLiveEventBridge = new ConversationAgentDmLiveEventBridge();
 
 export const CloudLiveEvents = new CloudLiveEventsClient({
   token:getCurrentAccessToken,userId:getCurrentUserId,signedIn:isCloudSignedIn,socket:url=>new WebSocket(url),
-  dispatch:event=>{conversationServersLiveEventBridge.dispatch(event);if(event.topic==='files'&&event.id){void import('./filesSyncV1').then(({FilesSyncV1})=>FilesSyncV1.pullSoon(event.id!)).catch(()=>undefined)}else if(event.topic==='conversations'&&event.orgId){void import('@pkg/agent/services/BackendGraphWebSocketService').then(({getBackendGraphWebSocketService})=>getBackendGraphWebSocketService().onOrgLiveEvent(event.topic,event.orgId)).catch(()=>undefined)}}
+  dispatch:event=>{conversationServersLiveEventBridge.dispatch(event);conversationAgentDmLiveEventBridge.dispatch(event);if(event.topic==='files'&&event.id){void import('./filesSyncV1').then(({FilesSyncV1})=>FilesSyncV1.pullSoon(event.id!)).catch(()=>undefined)}else if(event.topic==='conversations'&&event.orgId){void import('@pkg/agent/services/BackendGraphWebSocketService').then(({getBackendGraphWebSocketService})=>getBackendGraphWebSocketService().onOrgLiveEvent(event.topic,event.orgId)).catch(()=>undefined)}}
 });

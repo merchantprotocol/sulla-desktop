@@ -8,14 +8,24 @@ import { asMessageId } from '../types/chat';
 import type { Message, ToolApprovalMessage, ToolQuestionMessage } from '../models/Message';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 
-/** Adds transcript cards from the durable decision inbox when no card message survived reload. */
+/**
+ * Adds transcript cards from the durable decision inbox when no card message is
+ * in the transcript: after a reload, when the live card never reached this
+ * chat, or for a hidden sub-agent's request. Each card keeps its decision id,
+ * so answering it settles the same Decide row.
+ */
 export class ApprovalTranscriptProjector {
   /** Cards this transcript already rebuilt stay in place once decided, so the result is shown instead of the card vanishing. */
   private readonly projected = new Set<string>();
   private projectedConversationId?: string;
   private readonly projectedDescendantDecisions = new Map<string, DecisionRecord>();
 
-  project(messages: readonly Message[], decisions: readonly DecisionRecord[], conversationId: string, rootTranscript = false): Message[] {
+  /**
+   * @param decisionTranscript true for a chat the human answers in (the root chat,
+   *   a chat opened with a chosen agent, a visible agent tab). Such a chat also
+   *   rebuilds its own live requests and its hidden sub-agents' requests.
+   */
+  project(messages: readonly Message[], decisions: readonly DecisionRecord[], conversationId: string, decisionTranscript = false): Message[] {
     if (this.projectedConversationId !== conversationId) {
       this.projectedConversationId = conversationId;
       this.projectedDescendantDecisions.clear();
@@ -25,19 +35,24 @@ export class ApprovalTranscriptProjector {
     const existingQuestions = new Set(messages.flatMap(message => message.kind === 'tool_question' && message.questionId ? [message.questionId] : []));
     const fallbacks = decisions.filter(record =>
       record.kind === 'approval' && record.payload?.filesPublishRequestId && (['pending', 'deferred'].includes(record.status) || this.projected.has(record.id)) &&
-      (record.conversationId === conversationId || record.relatedConversationIds?.includes(conversationId)) && !existingApprovals.has(record.id),
+      (record.conversationId === conversationId || record.relatedConversationIds?.includes(conversationId)) && !existingApprovals.has(record.id) &&
+      (!record.cardConversationId || record.cardConversationId === conversationId),
     );
     for (const record of fallbacks) this.projected.add(record.id);
 
-    // Only the human root reconstructs child requests. Exact ancestry was
+    // Only a chat the human answers in reconstructs requests. Exact ancestry was
     // persisted with the decision; a title, agent name, or live job lookup is
     // never used to infer where a request belongs.
-    if (rootTranscript) {
+    if (decisionTranscript) {
       for (const record of decisions) {
-        if (record.conversationId !== conversationId && record.relatedConversationIds?.includes(conversationId) &&
-            !record.payload?.filesPublishRequestId && (record.kind === 'approval' || (record.kind === 'question' && record.questions?.length))) {
-          this.projectedDescendantDecisions.set(record.id, record);
-        }
+        if (record.payload?.filesPublishRequestId || !(record.kind === 'approval' || (record.kind === 'question' && record.questions?.length))) continue;
+        // A decision whose card DecisionService placed in another visible chat (an agent tab below this one) stays there.
+        if (record.cardConversationId && record.cardConversationId !== conversationId) continue;
+        const descendant = record.conversationId !== conversationId && record.relatedConversationIds?.includes(conversationId);
+        // This chat's own request whose live card never arrived (or did not survive reload); settled history stays out.
+        const ownLive = record.conversationId === conversationId &&
+          (this.projectedDescendantDecisions.has(record.id) || DecisionAttention.active(record));
+        if (descendant || ownLive) this.projectedDescendantDecisions.set(record.id, record);
       }
     }
 
@@ -55,7 +70,7 @@ export class ApprovalTranscriptProjector {
       requestedBy: record.requestedBy ? { agentId: record.requestedBy.agentId, label: record.requestedBy.label } : undefined,
     } satisfies ToolApprovalMessage));
 
-    const descendantDecisions = rootTranscript
+    const descendantDecisions = decisionTranscript
       ? [...this.projectedDescendantDecisions.values()].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       : [];
     const descendantCards = descendantDecisions.flatMap<ToolApprovalMessage | ToolQuestionMessage>(record => {

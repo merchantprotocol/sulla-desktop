@@ -62,7 +62,7 @@ function placeholderPayload(kind: Artifact['kind']): WorkflowPayload | HtmlPaylo
 <style scoped>
 /*
   Single scroller for the whole artifact content. The scrollbar sits on
-  the far right of the artifact area (below ArtifactTabs + ArtifactHeader,
+  the far right of the artifact area (below the pane header,
   above the composer). Horizontal scroll is disabled — anything wider
   than the panel just wraps or hides.
 */

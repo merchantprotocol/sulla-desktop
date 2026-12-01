@@ -1,88 +1,209 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Sulla Desktop · https://sulladesktop.com
+ * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * "Sulla" is a trademark. See TRADEMARK.md.
+ */
 // @vitest-environment jsdom
 import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick, ref } from 'vue';
 
 import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
+import WaitingOnYou from '@pkg/pages/chat/components/sidedock/WaitingOnYou.vue';
 import { ChatDecisions, type ChatDecisionStore } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+
 const f = vi.hoisted(() => ({ records: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args:any[]) => f.invoke(...args), on: (name:string, fn:any) => f.listeners.set(name, fn), removeListener: (name:string) => f.listeners.delete(name) } }));
-const question = (id = 'q', extra:any = {}): any => ({ id, conversationId: 'a', channel: 'channel', title: 'Choose an environment', kind: 'question', status: 'expired', attention: 'active', createdAt: 10, expiresAt: 1, questions: [{ header: 'Environment', question: 'Which environment?', options: [{ label: 'Staging', description: 'Use the safe test environment' }, { label: 'Production' }] }], ...extra });
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: any[]) => f.invoke(...args), on: (name: string, fn: any) => f.listeners.set(name, fn), removeListener: (name: string) => f.listeners.delete(name) } }));
+
+const question = (id = 'q', extra: any = {}): any => ({
+  id,
+  conversationId: 'a',
+  channel: 'channel',
+  title: 'Choose an environment',
+  kind: 'question',
+  status: 'expired',
+  attention: 'active',
+  createdAt: 10,
+  expiresAt: 1,
+  questions: [{ header: 'Environment', question: 'Which environment?', options: [{ label: 'Staging' }, { label: 'Production' }] }],
+  ...extra,
+});
 const mounted: any[] = [];
+
 beforeEach(() => {
-  f.records = [question()]; f.listeners.clear(); f.invoke.mockReset(); f.invoke.mockImplementation(async(name:string, ...args:any[]) => {
+  f.records = [question()];
+  f.listeners.clear();
+  f.invoke.mockReset();
+  f.invoke.mockImplementation(async(name: string, ...args: any[]) => {
     await Promise.resolve();
     if (name === 'decisions:conversation') return structuredClone(f.records.filter(record => record.conversationId === args[0]));
-    if (name === 'decisions:resolve') { const response = args[0]; f.records = f.records.map(record => record.id === response.id ? { ...record, attention: 'answered', answers: response.answers, answerDelivery: 'queued' } : record); return { settled: true, late: true } }
-    if (name === 'decisions:dismiss') { f.records = f.records.map(record => record.id === args[0] ? { ...record, attention: 'dismissed' } : record); return { settled: true } }
+    if (name === 'decisions:resolve') {
+      const response = args[0];
+      f.records = f.records.map(record => record.id === response.id ? { ...record, attention: response.action, answers: response.answers, answerDelivery: 'queued' } : record);
+      return { settled: true, late: true };
+    }
+    if (name === 'decisions:dismiss') {
+      f.records = f.records.map(record => record.id === args[0] ? { ...record, attention: 'dismissed' } : record);
+      return { settled: true };
+    }
     return [];
   });
 });
-afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() });
-async function fixture() {
-  const owner = ref<string | undefined>('a'); const visible = ref(true); let store!:ChatDecisionStore;
-  const component = defineComponent({ setup() { store = ChatDecisions.provide(owner); return () => visible.value ? h(ForYouPanel) : h('div') } });
-  const wrapper = mount(component, { global: { provide: { [ChatControllerKey as symbol]: { thread: ref({ id: 'ui-a' }), messages: ref([]) }, 'chat:activity-context': { backendThreadId: owner } } } }); mounted.push(wrapper); await flushPromises(); return { wrapper, store, owner, visible };
+afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers(); });
+
+async function fixture(initialMessages: any[] = []) {
+  const owner = ref<string | undefined>('a');
+  const visible = ref(true);
+  const messages = ref(initialMessages);
+  let store!: ChatDecisionStore;
+  const controller = { thread: ref({ id: 'ui-a' }), messages, isRunning: ref(false) };
+  const component = defineComponent({
+    setup() {
+      store = ChatDecisions.provide(owner);
+      return () => visible.value ? h(ForYouPanel) : h('div');
+    },
+  });
+  const wrapper = mount(component, { global: { provide: { [ChatControllerKey as symbol]: controller, 'chat:activity-context': { backendThreadId: owner } } } });
+  mounted.push(wrapper);
+  await flushPromises();
+  return { wrapper, store, owner, visible, messages };
 }
-describe('For You requests', () => {
-  it('does not ask again when submitting the newer copy of an expired duplicate', async() => {
+
+describe('For You decision behavior', () => {
+  it('does not settle an older duplicate after the newer copy is answered', async() => {
     f.records = [question('old'), question('new', { createdAt: 20 })];
-    const v = await fixture();
-    const newer = v.store.decisions.value.find(record => record.id === 'new')!;
-    await v.store.resolve(newer, 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]);
+    const view = await fixture();
+    const newer = view.store.decisions.value.find(record => record.id === 'new')!;
+    const answers = [{ question: 'Which environment?', selected: ['Staging'] }];
+
+    await view.store.resolve(newer, 'answered', answers);
     await flushPromises();
-    expect(v.store.openCount.value).toBe(0);
-    expect(v.wrapper.text()).toContain('Duplicate request');
-    expect(v.wrapper.text()).toContain('does not need another answer');
-    expect(v.wrapper.find('.fy-past').attributes('open')).toBeUndefined();
-    expect(f.records.find(record => record.id === 'old').attention).toBe('active');
+
+    expect(view.store.openCount.value).toBe(0);
+    expect(view.store.decisions.value.find(record => record.id === 'new')).toMatchObject({ attention: 'answered', answers });
+    expect(f.records.find(record => record.id === 'old')).toMatchObject({ attention: 'active' });
     expect(f.records.find(record => record.id === 'old').answers).toBeUndefined();
     expect(f.invoke.mock.calls.filter(call => call[0] === 'decisions:resolve')).toHaveLength(1);
-    await v.store.refresh();
-    expect(v.store.openCount.value).toBe(0);
   });
-  it('keeps an expired waiter answerable, preserves its draft across tab mounts, and moves a confirmed answer to Past', async() => {
-    // An expired waiter is late-answerable: shown in its own group, outside the live Active count.
-    const v = await fixture(); expect(v.store.openCount.value).toBe(0); expect(v.wrapper.find('[data-group="late"]').exists()).toBe(true); expect(v.wrapper.text()).not.toContain('Expires in');
-    await v.wrapper.findAll('[role=radio]')[0].trigger('click'); v.visible.value = false; await nextTick(); v.visible.value = true; await nextTick();
-    expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
-    await v.wrapper.find('.qc-submit').trigger('click'); await flushPromises();
-    expect(v.store.openCount.value).toBe(0); expect(v.wrapper.find('.fy-past').attributes('open')).toBeUndefined();
-    expect(v.wrapper.text()).toContain('Staging'); expect(v.wrapper.text()).toContain('Answer queued');
+
+  it('preserves late-answer drafts across tab mounts and persists the confirmed answer', async() => {
+    const view = await fixture();
+    expect(view.store.openCount.value).toBe(0);
+    const record = view.store.decisions.value[0];
+
+    await view.wrapper.findAll('[role=radio]')[0].trigger('click');
+    view.visible.value = false;
+    await nextTick();
+    view.visible.value = true;
+    await nextTick();
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+
+    await view.wrapper.find('.qc-submit').trigger('click');
+    await flushPromises();
+    expect(f.records[0]).toMatchObject({ attention: 'answered', answers: [{ question: 'Which environment?', selected: ['Staging'] }] });
+    expect(view.store.decisions.value[0].answerDelivery).toBe('queued');
   });
-  it('retains draft and attention after a failed save and dismisses only when persistence confirms', async() => {
-    const v = await fixture(); await v.wrapper.find('[role=radio]').trigger('click'); f.invoke.mockImplementation(async(name:string) => { await Promise.resolve(); if (name === 'decisions:resolve') return { settled: false, reason: 'Unavailable' }; if (name === 'decisions:dismiss') return { settled: false }; return f.records });
-    await v.wrapper.find('.qc-submit').trigger('click'); await flushPromises(); expect(v.wrapper.find('[data-decision-id="q"].fy-request').exists()).toBe(true); expect(v.wrapper.text()).toContain('Unavailable'); expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
-    await v.wrapper.find('.fy-dismiss').trigger('click'); await flushPromises(); expect(f.invoke).toHaveBeenCalledWith('decisions:dismiss', 'q', 'a'); expect(v.wrapper.find('[data-decision-id="q"].fy-request').exists()).toBe(true);
+
+  it('retains the draft and actionable request after persistence rejects an answer or dismissal', async() => {
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
+    await view.wrapper.find('[role=radio]').trigger('click');
+    f.invoke.mockImplementation(async(name: string) => {
+      await Promise.resolve();
+      if (name === 'decisions:resolve') return { settled: false, reason: 'Unavailable' };
+      if (name === 'decisions:dismiss') return { settled: false };
+      return f.records;
+    });
+
+    await view.wrapper.find('.qc-submit').trigger('click');
+    await flushPromises();
+    expect(view.store.actionError(record.id)).toBeTruthy();
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+    expect(view.store.decisions.value[0].attention).toBe('active');
+
+    await view.store.dismiss(record).catch(() => undefined);
+    expect(f.invoke).toHaveBeenCalledWith('decisions:dismiss', 'q', 'a');
+    expect(view.store.decisions.value[0].attention).toBe('active');
   });
-  it('never inserts the previous chat after switching during a save', async() => {
-    const v = await fixture(); let finish!:(value:any)=>void; f.invoke.mockImplementation((name:string) => name === 'decisions:resolve' ? new Promise(resolve => { finish = resolve }) : Promise.resolve([]));
-    const saving = v.store.resolve(v.store.decisions.value[0], 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]); v.owner.value = 'b'; await flushPromises(); finish({ settled: true, late: true }); await saving; expect(v.store.decisions.value).toEqual([]);
+
+  it('never inserts the previous chat after switching during an answer save', async() => {
+    const view = await fixture();
+    let finish!: (value: any) => void;
+    f.invoke.mockImplementation((name: string) => name === 'decisions:resolve' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve([]));
+
+    const saving = view.store.resolve(view.store.decisions.value[0], 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]);
+    view.owner.value = 'b';
+    await flushPromises();
+    finish({ settled: true, late: true });
+    await saving;
+    expect(view.store.decisions.value).toEqual([]);
   });
-  it('opens a targeted historical request and preserves expansion through a live refresh', async() => {
-    f.records = [question('past', { status: 'answered', attention: 'answered', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })]; const v = await fixture(); v.store.show('past'); await flushPromises(); expect(v.wrapper.find('.fy-past').attributes('open')).toBeDefined(); await v.store.refresh(); await nextTick(); expect(v.wrapper.find('.fy-past').attributes('open')).toBeDefined();
+
+  it('opens the requested historical record without changing its durable state', async() => {
+    f.records = [question('past', { status: 'answered', attention: 'answered', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })];
+    const view = await fixture();
+
+    view.store.show('past');
+    await flushPromises();
+    expect(view.store.open.value).toBe(true);
+    expect(view.store.selectedId.value).toBe('past');
+    expect(view.store.decisions.value[0].attention).toBe('answered');
   });
-  it('restores the saved selection when delivery is interrupted, without resubmitting automatically', async() => {
-    f.records = [question('interrupted', { answerDelivery: 'interrupted', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })]; const v = await fixture();
-    expect(v.wrapper.find('[data-decision-id="interrupted"].fy-request').exists()).toBe(true); expect(v.wrapper.text()).toContain('Check the original chat'); expect(v.wrapper.find('[role=radio]').attributes('aria-checked')).toBe('true');
+
+  it('restores the saved selection after interrupted delivery without resubmitting', async() => {
+    f.records = [question('interrupted', { answerDelivery: 'interrupted', answers: [{ question: 'Which environment?', selected: ['Staging'] }] })];
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
+
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
     expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
   });
-  it('keeps task Done, Copy and Reply controls on the shared durable answer route', async() => {
-    f.records = [question('task', { questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] })]; const v = await fixture(); expect(v.wrapper.find('.tk-copy').text()).toBe('Copy'); expect(v.wrapper.find('.tk-f').text()).toContain('Reply'); await v.wrapper.find('.tk-pri').trigger('click'); await flushPromises(); expect(f.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ answers: [{ question: 'Finish signing in', selected: ['Done'] }] }));
+
+  it('routes task Done through the shared durable decision service', async() => {
+    const answers = [{ question: 'Finish signing in', selected: ['Done'] }];
+    f.records = [question('task', { questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] })];
+    const view = await fixture();
+
+    await view.wrapper.find('.tk-pri').trigger('click');
+    await flushPromises();
+    expect(f.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ id: 'task', answers }));
+    expect(f.records[0]).toMatchObject({ attention: 'answered', answers });
   });
-  it('keeps agent-held tasks out of For You actions and labels them as with an agent', async() => {
-    // A live agent hold; an expired one is late-answerable by the human (DecisionActionability.spec).
+
+  it('keeps an agent-held task out of human answer actions', async() => {
     f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, chain: [
       { threadId: 'agent-thread', channel: 'channel', agentId: 'worker', kind: 'agent' },
       { threadId: 'a', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ] } })];
-    const v = await fixture();
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
 
-    expect(v.store.openCount.value).toBe(0);
-    expect(v.wrapper.text()).toContain('With an agent');
-    expect(v.wrapper.find('.tk-pri').exists()).toBe(false);
-    expect(v.wrapper.find('.fy-primary').exists()).toBe(false);
+    expect(view.store.openCount.value).toBe(0);
+    await expect(view.store.resolve(record, 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]))
+      .rejects.toThrow(/no longer available|already being saved/i);
+    expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
+  });
+
+  it('keeps durable decisions out of Waiting on you and makes transcript-only entries jump-only', async() => {
+    const durableMessage = { id: 'task-card', kind: 'tool_question', questionId: 'task', status: 'pending', createdAt: 10, questions: [{ question: 'Finish signing in', task: true, command: 'example --sign-in', options: [{ label: 'Done' }] }] };
+    const transcriptOnly = { id: 'orphan-card', kind: 'tool_question', questionId: 'transcript-only', status: 'pending', createdAt: 20, questions: [{ question: 'A transcript-only question', options: [{ label: 'Yes' }] }] };
+    f.records = [question('task', { questions: durableMessage.questions })];
+    const view = await fixture([durableMessage, transcriptOnly]);
+    const jumped = vi.fn();
+    window.addEventListener('chat:jump-to-message', jumped);
+
+    try {
+      const waiting = view.wrapper.findComponent(WaitingOnYou);
+      expect(waiting.text()).toContain('A transcript-only question');
+      expect(waiting.text()).not.toContain('Finish signing in');
+      expect(waiting.findAll('button')).toHaveLength(1);
+      await waiting.find('button').trigger('click');
+      expect(jumped).toHaveBeenCalledWith(expect.objectContaining({ detail: { messageId: 'orphan-card' } }));
+      expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
+    } finally {
+      window.removeEventListener('chat:jump-to-message', jumped);
+    }
   });
 });

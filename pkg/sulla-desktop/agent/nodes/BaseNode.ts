@@ -980,13 +980,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    */
   protected injectSubconsciousAssistantContext(state: BaseThreadState): void {
     this.stripInjectedContextBlocks(state);
+    state.messages = state.messages.filter(message => message.metadata?.source !== 'subconscious_context');
 
     const metadata = state.metadata as any;
     let brain = typeof metadata.brainMemoryContext === 'string' ? metadata.brainMemoryContext : '';
-    let latestUserIndex = -1;
-    for (let i = state.messages.length - 1; i >= 0; i--) {
-      if (state.messages[i]?.role === 'user') { latestUserIndex = i; break; }
-    }
+    // Native tool results use the user role for transport. Inserting recall
+    // before one would split the assistant tool call from its result.
+    const latestUserIndex = state.messages.findLastIndex(message => message.role === 'user' &&
+      !(Array.isArray(message.content) && message.content.some(block => block?.type === 'tool_result')));
     const turnMarker = String(metadata.turnId || metadata.requestId || `${ latestUserIndex }:${ state.messages.length }`);
     const measured = measureInjectedMemoryBlocks(brain);
     if (measured > MEMORY_CHAR_BUDGET) {
@@ -1034,15 +1035,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     });
     if (blocks.length === 0) return;
 
-    state.messages = state.messages.filter((message: any) =>
-      message?.metadata?.source !== 'subconscious_context');
-    let insertIdx = state.messages.length;
-    for (let i = state.messages.length - 1; i >= 0; i--) {
-      if (state.messages[i].role === 'user') {
-        insertIdx = i;
-        break;
-      }
-    }
+    const firstConversationMessage = state.messages.findIndex(message => message.role !== 'system');
+    const insertIdx = latestUserIndex >= 0 ? latestUserIndex
+      : firstConversationMessage >= 0 ? firstConversationMessage : state.messages.length;
     state.messages.splice(insertIdx, 0, {
       role:     'assistant',
       content:  blocks.join('\n\n'),
@@ -2019,6 +2014,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       throw error;
     } finally {
       await providerTools.interrupted(); toolActivity.close();
+      // ChannelTagStreamFilter withholds an open candidate until the matching
+      // close tag arrives. If the provider ended (or failed) with malformed,
+      // unclosed syntax, release it literally before closing the UI bubble.
+      const unclassifiedTail = controller.flushStream();
+      if (unclassifiedTail) {
+        displayBuffer += unclassifiedTail;
+        if (!contentBuffer.trim()) contentBuffer = unclassifiedTail;
+      }
       // Close partial output on failure too, before recovery starts another stream.
       // End-of-turn flush. `onActivity` only fires segment boundaries while
       // the model is still producing activity; a stream that ends naturally
@@ -2046,10 +2049,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // the dispatcher applies final reporting/model metadata to all of them.
         // Only a successful terminal response is the final answer (#3102): text
         // left open by a Stop, abort or provider failure completes as interim,
-        // so Brief never shows partial text.
+        // so Brief never shows partial text. Text beside tool calls is
+        // narration, unless it carries DONE/BLOCKED: native API providers
+        // return that outcome with ask_user_question or return_result in the
+        // same call, and it always ends the graph.
+        const endsTurn = !!reply && (!reply.metadata.tool_calls?.length || agentReporting === 'brief');
         if (reply && (streamingWsSent || streamingOpen)) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment: segments.finalSegmentIndex, replyDisposition: 'final', reportedModel, agentReporting,
+            replyStreamId, replySegment: segments.finalSegmentIndex,
+            replyDisposition: endsTurn ? 'final' : 'interim', reportedModel, agentReporting,
           });
           streamingOpen = false;
         } else if (streamingOpen) {
@@ -2225,7 +2233,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     }
 
     // Defence-in-depth: strip agent protocol XML before any user-visible output
-    content = role === 'assistant' && (kind === 'text' || !kind) ? stripProtocolTagsForUi(content) : stripProtocolTags(content);
+    content = role === 'assistant' && (kind === 'text' || kind === 'streaming' || !kind)
+      ? stripProtocolTagsForUi(content)
+      : stripProtocolTags(content);
     // Segment-boundary sentinels (streaming_complete, thinking_complete)
     // and structured-payload kinds (citation) carry meaning in `kind`/
     // `extras` with intentionally empty content. Don't drop them here —

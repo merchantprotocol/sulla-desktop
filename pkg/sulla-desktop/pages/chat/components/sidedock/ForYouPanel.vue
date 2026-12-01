@@ -1,7 +1,13 @@
-<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!--
+  Sulla Desktop · https://sulladesktop.com
+  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  SPDX-License-Identifier: GPL-2.0-or-later
+  "Sulla" is a trademark. See TRADEMARK.md.
+-->
 <template>
   <section ref="root" class="fy" aria-label="For You">
     <header class="fy-head"><h2>For You</h2><button type="button" :disabled="store.loading.value" @click="store.refresh">Refresh</button></header>
+    <WaitingOnYou v-if="waitingItems.length" :items="waitingItems" :now="store.now.value" />
     <p v-if="store.error.value" role="alert">{{ store.error.value }} <button type="button" @click="store.refresh">Retry</button></p>
     <p v-if="store.loading.value && !store.decisions.value.length" role="status">Loading your requests…</p>
     <div v-else-if="!active.length && !late.length && !store.error.value" class="fy-empty"><h3>You’re all caught up</h3><p>No active requests in this chat.</p></div>
@@ -53,11 +59,12 @@
 import { computed, inject, nextTick, ref, watch, type Ref } from 'vue';
 import ToolQuestion from '../tool/ToolQuestion.vue';
 import ToolTask from '../tool/ToolTask.vue';
+import WaitingOnYou from './WaitingOnYou.vue';
 import { AgentResultActions } from '../../composables/useAgentResultActions';
 import { ChatDecisions } from '../../composables/useChatDecisions';
 import { useChatController } from '../../controller/useChatController';
 import { LineTimes } from '../../messages/lineTime';
-import type { ToolQuestionAnswerItem, ToolQuestionMessage } from '../../models/Message';
+import type { ToolApprovalMessage, ToolQuestionAnswerItem, ToolQuestionMessage } from '../../models/Message';
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
@@ -71,6 +78,17 @@ const owner = context.backendThreadId;
 const active = computed(() => actionability.filterHumanActionable(store.decisions.value));
 // Expired questions the main process still accepts stay answerable and dismissible, but never inflate the Active count.
 const late = computed(() => actionability.filterLateAnswerable(store.decisions.value));
+const waitingItems = computed(() => {
+  if (store.loading.value) return [];
+  // Durable decisions are presented only by the Active/Late cards below. This
+  // jump-only list is reserved for transcript requests with no durable record.
+  const durableIds = new Set(store.decisions.value.map(record => record.id));
+  return controller.messages.value.filter((message): message is ToolQuestionMessage | ToolApprovalMessage => {
+    const id = message.kind === 'tool_question' ? message.questionId : message.kind === 'tool_approval' ? message.approvalId : undefined;
+    if (!id || durableIds.has(id)) return false;
+    return message.kind === 'tool_question' ? message.status === 'pending' : message.decision === 'pending';
+  });
+});
 const requestGroups = computed(() => [
   { key: 'active', label: 'Active', records: active.value },
   { key: 'late', label: 'Late answer accepted', records: late.value },

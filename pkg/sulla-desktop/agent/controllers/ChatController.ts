@@ -158,6 +158,15 @@ export class ChatController {
     return chunk;
   }
 
+  /**
+   * Release extractor-held text before the stream bubble is closed. Channel
+   * tags stay buffered until their closing tag; an unfinished candidate is
+   * malformed and is returned as literal text rather than silently lost.
+   */
+  flushStream(): string {
+    return this.channelExtractor.flushStream();
+  }
+
   // ─── Complete Processing ────────────────────────────────────
 
   /**

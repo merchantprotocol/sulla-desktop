@@ -142,6 +142,7 @@ import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandle
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
+import { ChatFilesRailBridge } from '@pkg/pages/chat/services/ChatFilesDrawerState';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
@@ -459,7 +460,9 @@ watch(shellOverlayVisible, (visible) => {
 }, { immediate: true });
 
 const bookmarkRevealId = ref<string | null>(null);
-const chatFilesOpen = ref(false);
+// The File Explorer button toggles the visible chat's Files drawer and shows its state.
+const chatFilesRail = new ChatFilesRailBridge(window);
+const chatFilesOpen = chatFilesRail.open;
 
 watch(bookmarksOpen, (open) => {
   try {
@@ -479,12 +482,7 @@ function toggleBookmarks(open = !bookmarksOpen.value) {
 }
 
 function toggleChatFiles():void {
-  window.dispatchEvent(new CustomEvent('sulla:toggle-chat-files'));
-}
-
-function onChatFilesStateChanged(event:Event):void {
-  const open = (event as CustomEvent<{ open?:boolean }>).detail?.open;
-  if (typeof open === 'boolean') chatFilesOpen.value = open;
+  chatFilesRail.requestToggle();
 }
 
 // The browser toolbar star opens the pane on the bookmark it just saved.
@@ -824,7 +822,7 @@ onMounted(async() => {
   window.addEventListener('sulla:conversations-exit', onConversationsExit);
   window.addEventListener('sulla:navigate-agent-parent', onNavigateAgentParent as EventListener);
   window.addEventListener('sulla:bookmarks-reveal', onRevealBookmark as EventListener);
-  window.addEventListener('sulla:chat-files-state-changed', onChatFilesStateChanged as EventListener);
+  chatFilesRail.start();
   window.addEventListener('keydown', onBookmarksShortcut);
 
   // Ensure at least one tab exists, then navigate to the last-active tab from
@@ -870,7 +868,7 @@ onUnmounted(() => {
   window.removeEventListener('sulla:conversations-exit', onConversationsExit);
   window.removeEventListener('sulla:navigate-agent-parent', onNavigateAgentParent as EventListener);
   window.removeEventListener('sulla:bookmarks-reveal', onRevealBookmark as EventListener);
-  window.removeEventListener('sulla:chat-files-state-changed', onChatFilesStateChanged as EventListener);
+  chatFilesRail.stop();
   window.removeEventListener('keydown', onBookmarksShortcut);
   ipcRenderer.removeListener('route' as any, onRoute);
   ipcRenderer.removeListener('agent-command' as any, onAgentCommand);

@@ -60,8 +60,6 @@ The primary graph for user-facing conversations and sub-agent execution.
 5. If agent status is `continue` or the agent made tool calls -- loop back to `agent`.
 
 The agent loop count is tracked on `state.metadata.agentLoopCount`.
-A safety limit of 40 consecutive same-node executions (`MAX_CONSECUTIVE_LOOP`)
-is enforced by the Graph engine itself.
 
 ### HeartbeatGraph (`createHeartbeatGraph`)
 
@@ -191,7 +189,7 @@ state.metadata.cycleComplete      boolean         When true, graph loop exits.
 state.metadata.waitingForUser     boolean         When true, graph pauses for user input.
 state.metadata.isSubAgent         boolean         True for heartbeat/workflow sub-agents.
 state.metadata.currentNodeId      string          Tracks which node is executing.
-state.metadata.consecutiveSameNode number         Safety counter for loop detection.
+state.metadata.consecutiveSameNode number         Consecutive self-transitions, used to distinguish fresh turns from tool-call continuations.
 state.metadata.iterations         number          Total node executions in this graph run.
 state.metadata.llmModel           string          Which LLM model to use.
 state.metadata.llmLocal           boolean         Whether to use local model.

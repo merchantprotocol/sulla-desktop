@@ -17,6 +17,8 @@ import { migrate } from '../../src/db.js';
 import { LocalVaultAuthority } from '../../src/localAuthority.js';
 import type { LocalAuthorityHost } from '../../src/localAuthority/LocalAuthorityHost.js';
 import { VaultApplication } from '../../src/app.js';
+import { VaultCallInstrumentation } from '../../src/observability/VaultCallInstrumentation.js';
+import { VaultVitals } from '../../src/observability/VaultVitals.js';
 import { VaultRepositories } from '../../src/repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from '../../src/profiles/VaultProfileSessionFactory.js';
 import { TestOnlyUpstreamHttpClient } from './TestOnlyUpstreamHttpClient.js';
@@ -74,7 +76,11 @@ class TestVaultProcess {
       undefined,
       host => new TestOnlyUpstreamHttpClient(host as LocalAuthorityHost, upstreamOrigin, upstreamCa),
     );
-    const routes = new VaultApplication(database as unknown as Database, config, { localAuthority: authority }).build();
+    const callInstrumentation = new VaultCallInstrumentation();
+    const routes = new VaultApplication(database as unknown as Database, config, {
+      localAuthority: authority,
+      callInstrumentation,
+    }).build();
     const app = express();
     let serverMaxConnections: number | 'unlimited' = 'unlimited';
     app.use((request, _response, next) => {
@@ -98,6 +104,8 @@ class TestVaultProcess {
       cert: await readFile(vaultCertificatePath),
       key: await readFile(vaultPrivateKeyPath),
     }, app);
+    callInstrumentation.attach(server);
+    const vitals = new VaultVitals(database as unknown as Database, callInstrumentation.metrics).start();
     serverMaxConnections = server.maxConnections ?? 'unlimited';
 
     await new Promise<void>((resolve, reject) => {
@@ -110,6 +118,7 @@ class TestVaultProcess {
     process.stdout.write(`${ JSON.stringify({ event: 'ready', pid: process.pid, host: TEST_VAULT_HOST, port: TEST_VAULT_PORT }) }\n`);
 
     const close = async() => {
+      vitals.stop();
       server.closeIdleConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await authority.outboundAuditSink.close();
