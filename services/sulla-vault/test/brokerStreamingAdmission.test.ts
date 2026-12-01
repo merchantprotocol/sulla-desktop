@@ -210,7 +210,8 @@ describe('broker streaming and memory admission', () => {
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
         requestBody: Readable,
-      ) => sender.sendStream(prepared, input, sink, timeline, requestBody),
+        signal?: AbortSignal,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
     const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
     new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
@@ -282,7 +283,8 @@ describe('broker streaming and memory admission', () => {
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
         requestBody: Readable,
-      ) => sender.sendStream(prepared, input, sink, timeline, requestBody),
+        signal?: AbortSignal,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
     const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
     new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
@@ -320,6 +322,74 @@ describe('broker streaming and memory admission', () => {
     expect(upstreamResponse.readableEnded).toBe(false);
     upstreamResponse.finish();
     expect((await completed).toString()).toBe('firstsecond');
+  });
+
+  it('aborts upstream request and response streams when the client disconnects', async() => {
+    // risk: resource exhaustion — downstream cancellation must not leave upstream sockets or streams running.
+    const upstreamResponse = new GatedSyntheticUpstreamResponse();
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => upstreamResponse);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { 'content-type': 'application/octet-stream' },
+      body: undefined,
+      secrets: [],
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const authority = {
+      requireBrokerIdentity: () => undefined,
+      executeStream: async(
+        input: BrokerExecuteRequest,
+        _serviceId: string,
+        _token: string | undefined,
+        sink: BrokerStreamSink,
+        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
+        requestBody: Readable,
+        signal?: AbortSignal,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
+    } as unknown as LocalVaultAuthority;
+    const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
+    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
+    new VaultErrorHandler(calls).register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const request = httpRequest(`${ server.origin }/v1/broker/execute-stream`, {
+      method: 'POST',
+      headers: {
+        ...brokerHeaders,
+        'content-type': 'application/vnd.sulla.broker-stream',
+        'x-sulla-broker-request': JSON.stringify(streamMetadata()),
+      },
+    });
+    request.once('error', () => undefined);
+    const firstChunk = new Promise<void>((resolve, reject) => {
+      request.once('response', response => {
+        response.once('error', () => undefined);
+        response.once('data', () => { response.destroy(); resolve(); });
+      });
+      request.once('error', reject);
+    });
+    request.end(Buffer.from('request body'));
+    await firstChunk;
+
+    const upstreamRequest = upstreamFactory.request;
+    expect(upstreamRequest).toBeDefined();
+    if (!upstreamRequest) throw new Error('Synthetic upstream request was not created');
+    if (!upstreamRequest.destroyed) await new Promise<void>(resolve => upstreamRequest.once('close', () => resolve()));
+    expect(upstreamRequest.destroyed).toBe(true);
+    expect(upstreamResponse.destroyed).toBe(true);
   });
 
   it('sheds a new call within 100 ms at the budget, then admits again after the held call finishes', async() => {
