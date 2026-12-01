@@ -378,8 +378,8 @@ try {
 // Tabs saved before the old Agents and Usage screens were removed now
 // open their Studio replacements: Live Agents and Token Usage.
 function migrateLegacyMode<T extends { mode?: string; title?: string; studioSection?: StudioSection }>(tab: T): T {
-  if (tab?.mode === 'agents') return { ...tab, mode: 'marketplace', title: 'Use Cases', studioSection: 'live' } as T;
-  if (tab?.mode === 'usage') return { ...tab, mode: 'marketplace', title: 'Use Cases', studioSection: 'usage' } as T;
+  if (tab?.mode === 'agents') return { ...tab, mode: 'marketplace', title: 'Abilities', studioSection: 'live' } as T;
+  if (tab?.mode === 'usage') return { ...tab, mode: 'marketplace', title: 'Abilities', studioSection: 'usage' } as T;
 
   return tab;
 }
@@ -565,7 +565,7 @@ export function useBrowserTabs() {
     account:           'My Account',
     history:           'History',
     routines:          'Routines',
-    marketplace:       'Use Cases',
+    marketplace:       'Abilities',
     labs:              'Labs',
     'file-editor':     'Editor',
     terminal:          'Terminal',
