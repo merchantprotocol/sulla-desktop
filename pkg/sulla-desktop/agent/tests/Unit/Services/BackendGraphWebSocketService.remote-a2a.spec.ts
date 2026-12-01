@@ -41,6 +41,13 @@ class MemoryInboxRepository implements AgentInboxRepository {
       if (row?.entry.target.channel === target.channel && row.entry.target.threadId === target.threadId) row.delivered = true;
     }
   }
+  async retargetClaimEntries(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void> {
+    for (const entry of entries) {
+      const row = this.rows.get(entry.envelope.ids.messageId);
+      if (!row || row.owner !== claim.owner || row.delivered) throw new Error('Cannot retarget an unclaimed inbox row');
+      row.entry = { ...row.entry, target: entry.target };
+    }
+  }
   async release(claim: AgentInboxClaim): Promise<void> {
     for (const entry of claim.entries) {
       const row = this.rows.get(entry.envelope.ids.messageId);
@@ -282,6 +289,37 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect({ channel, triggerType, threadId, agentId }).toEqual({ channel: 'sulla-desktop', triggerType: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' });
     expect(body).toContain('root-1');
     expect(repository.rows.get('cloud-a2a:dm-to-sulla')?.delivered).toBe(true);
+  });
+
+  it('replays a persisted legacy sulla-channel DM to the default chat without changing its dedupe id', async() => { // risk: an undelivered pre-upgrade DM must survive catch-up dedupe and still reach Sulla
+    const { service, repository, dispatchToAgent } = createIdleDispatchService();
+    const remote = { ...inbound('dm-before-upgrade'), recipientLocalAgentId: 'sulla', localThreadId: 'default-chat-thread' };
+    const messageId = 'cloud-a2a:dm-before-upgrade';
+    await repository.enqueue({
+      target: { channel: 'sulla', threadId: 'default-chat-thread', agentId: 'sulla' },
+      envelope: {
+        from: remote.sender.ownerDisplayName,
+        kind: 'peer',
+        body: remote.body,
+        senderLabel: remote.sender.displayName,
+        ids: { messageId, remoteA2a: remote },
+      },
+    });
+    expect(repository.rows.get(messageId)?.entry.target).toEqual({ channel: 'sulla', threadId: 'default-chat-thread', agentId: 'sulla' });
+    expect(repository.rows.get(messageId)?.delivered).toBe(false);
+
+    expect(await service.receiveRemoteA2a(remote)).toBe('duplicate');
+    expect(await service.agentInbox.replayPending()).toBe(1);
+    expect(await service.receiveRemoteA2a(remote)).toBe('duplicate');
+
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+    expect(dispatchToAgent.mock.calls[0][0]).toBe('sulla-desktop');
+    expect(dispatchToAgent.mock.calls[0][5]).toBe('sulla-desktop');
+    expect(repository.rows.get(messageId)?.entry).toMatchObject({
+      target: { channel: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' },
+      envelope: { ids: { messageId } },
+    });
+    expect(repository.rows.get(messageId)?.delivered).toBe(true);
   });
 
   it('routes stop and skip notices for sulla into the default Sulla chat and leaves other agents on their own channel', async() => {

@@ -46,6 +46,15 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
         AND receiver_thread_id IS NOT DISTINCT FROM $3::text AND delivered_at IS NULL`,
     [messageIds as unknown as string, target.channel, target.threadId ?? null]);
   }
+  async retargetClaimEntries(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void> {
+    for (const entry of entries) {
+      const rows = await this.connection.select<{ message_id: string }>(`UPDATE agent_inbox_messages
+        SET receiver_channel=$3,receiver_thread_id=$4,receiver_agent_id=$5
+        WHERE message_id=$1 AND lease_owner=$2 AND delivered_at IS NULL
+        RETURNING message_id`, [entry.envelope.ids.messageId, claim.owner, entry.target.channel, entry.target.threadId ?? null, entry.target.agentId ?? null]);
+      if (!rows?.length) throw new Error('Could not retarget a claimed remote A2A inbox entry');
+    }
+  }
   async renew(claim: AgentInboxClaim): Promise<void> {
     await this.connection.run(`UPDATE agent_inbox_messages SET lease_expires_at=now()+($3*interval '1 second')
       WHERE message_id=ANY($1::text[]) AND lease_owner=$2 AND delivered_at IS NULL`, [claim.entries.map(e => e.envelope.ids.messageId) as unknown as string, claim.owner, LEASE_SECONDS]);

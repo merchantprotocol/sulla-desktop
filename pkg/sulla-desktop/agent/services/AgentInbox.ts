@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
+import { LegacyRemoteA2aInboxTargetNormalizer } from './LegacyRemoteA2aInboxTargetNormalizer';
 import { A2A_DM_LEDGER_SERVER_ID, type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
@@ -46,6 +47,7 @@ export interface AgentInboxRepository {
   acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void>;
   release(claim: AgentInboxClaim): Promise<void>;
   pendingTargets(): Promise<AgentInboxTarget[]>;
+  retargetClaimEntries?(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void>;
 }
 export interface AgentInboxDeliveryPolicy {
   isRunning(target: AgentInboxTarget): boolean;
@@ -67,6 +69,7 @@ export class AgentInbox {
     private readonly maxDrainTurns = 8,
     private readonly leaseRenewIntervalMs = 30_000,
     private readonly scheduler: AgentInboxScheduler = new ImmediateAgentInboxScheduler(),
+    private readonly legacyRemoteA2aTargetNormalizer = new LegacyRemoteA2aInboxTargetNormalizer(),
   ) {}
 
   async receive(entry: AgentInboxEntry, options: AgentInboxReceiveOptions = {}): Promise<'duplicate' | 'queued' | 'delivered'> {
@@ -112,6 +115,11 @@ export class AgentInbox {
       for (let turn = 0; turn < this.maxDrainTurns; turn++) {
         const claim = await this.repository.claim(target, randomUUID());
         if (!claim.entries.length) break;
+        const preparedEntries = claim.entries.map(entry => {
+          const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
+          return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
+        });
+        const retargetedEntries = preparedEntries.filter((entry, index) => entry !== claim.entries[index]);
         let receipt: AgentInboxDeliveryReceipt = 'failed';
         let renewalFailure: unknown;
         let renewal = Promise.resolve();
@@ -121,7 +129,19 @@ export class AgentInbox {
         const renewalTimer = setInterval(renew, this.leaseRenewIntervalMs);
         renewalTimer.unref?.();
         try {
-          receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
+          if (retargetedEntries.length) {
+            if (!this.repository.retargetClaimEntries) throw new Error('Inbox repository cannot persist a legacy remote A2A target');
+            // Persist before dispatch: active-run acknowledgements use the current route as their target.
+            await this.repository.retargetClaimEntries(claim, retargetedEntries);
+            const groups = this.groupByTarget(preparedEntries);
+            for (const group of groups) {
+              receipt = await this.delivery.wake(group.target, this.render(group.entries), group.entries, { runGuardReserved: true });
+              if (receipt !== 'accepted') break;
+              await this.repository.acknowledgeIds(group.target, group.entries.map(entry => entry.envelope.ids.messageId));
+            }
+          } else {
+            receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
+          }
           clearInterval(renewalTimer);
           await renewal;
           if (renewalFailure) throw renewalFailure;
@@ -156,6 +176,18 @@ export class AgentInbox {
 
   private isSameTarget(left: AgentInboxTarget, right: AgentInboxTarget): boolean {
     return left.channel === right.channel && left.threadId === right.threadId;
+  }
+
+  private groupByTarget(entries: AgentInboxEntry[]): Array<{ target: AgentInboxTarget; entries: AgentInboxEntry[] }> {
+    const groups = new Map<string, { target: AgentInboxTarget; entries: AgentInboxEntry[] }>();
+    for (const entry of entries) {
+      const target = entry.target;
+      const key = JSON.stringify([target.channel, target.threadId, target.agentId, target.jobId, target.label]);
+      const group = groups.get(key) ?? { target, entries: [] };
+      group.entries.push(entry);
+      groups.set(key, group);
+    }
+    return [...groups.values()];
   }
 
   private async deliverEnqueued(entry: AgentInboxEntry): Promise<void> {
