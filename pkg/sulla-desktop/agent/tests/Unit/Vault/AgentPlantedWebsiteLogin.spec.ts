@@ -194,9 +194,39 @@ class SyntheticAgentWebsiteStore {
   };
 }
 
+/** A login form reachable only through the DOM, as seen from a Chromium isolated world. */
+class SyntheticIsolatedLoginForm {
+  constructor(private readonly filledFields: { username: string; password: string }, private readonly pageUrl: string) {}
+
+  run(code: string): unknown {
+    const fields = this.filledFields;
+    const form = { querySelectorAll: () => inputs };
+    class SyntheticInput {
+      constructor(readonly type: string, readonly name: string) {}
+      get value(): string { return this.name === 'email' ? fields.username : fields.password; }
+      set value(next: string) { if (this.name === 'email') fields.username = next; else fields.password = next; }
+      getAttribute(): string { return ''; }
+      closest() { return form; }
+      getClientRects(): unknown[] { return [{}]; }
+      dispatchEvent(): boolean { return true; }
+    }
+    const inputs = [new SyntheticInput('email', 'email'), new SyntheticInput('password', 'password')];
+    const location = new URL(this.pageUrl);
+    return runInNewContext(code, {
+      location: { protocol: location.protocol, hostname: location.hostname, port: location.port },
+      document: form,
+      HTMLInputElement: SyntheticInput,
+      Event: class { constructor(readonly type: string) {} },
+      getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+    });
+  }
+}
+
 class SyntheticTabViewManager {
   readonly scripts: string[] = [];
+  readonly isolatedScripts: string[] = [];
   readonly filledFields = { username: '', password: '' };
+  private readonly isolatedForm: SyntheticIsolatedLoginForm;
   private readonly pageWindow: Record<string, any>;
 
   constructor(
@@ -205,8 +235,10 @@ class SyntheticTabViewManager {
     private readonly pageUrlConstructor: typeof URL = URL,
   ) {
     const location = new URL(pageUrl);
+    this.isolatedForm = new SyntheticIsolatedLoginForm(this.filledFields, pageUrl);
     this.pageWindow = {
-      crypto: webcrypto,
+      // Plain-http pages are not secure contexts and have no crypto.subtle.
+      crypto: location.protocol === 'https:' ? webcrypto : {},
       atob: globalThis.atob,
       URL: this.pageUrlConstructor,
       location: {
@@ -227,7 +259,19 @@ class SyntheticTabViewManager {
     };
   }
 
-  getWebContents(_tabId: string): { getURL: () => string } { return { getURL: () => this.url }; }
+  /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
+  wakeView(_tabId: string): void {}
+
+  getWebContents(_tabId: string) {
+    return {
+      getURL: () => this.url,
+      mainFrame: { origin: new URL(this.url).origin },
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0].code);
+        return this.isolatedForm.run(scripts[0].code);
+      },
+    };
+  }
 
   async executeJavaScript(_tabId: string, script: string): Promise<unknown> {
     this.scripts.push(script);
@@ -324,7 +368,9 @@ describe('agent-created website logins', () => {
     });
     expect(matchingResult.result).toMatchObject({ filled: true, origin: 'https://login.example.test' });
     expect(matchingTab.filledFields).toEqual({ username: USERNAME, password: PASSWORD });
-    expect(matchingTab.scripts).toHaveLength(2);
+    // Plain-http page: filled from the trusted side through an isolated world, no page scripts.
+    expect(matchingTab.scripts).toHaveLength(0);
+    expect(matchingTab.isolatedScripts).toHaveLength(1);
 
     // risk: permissions — a login an agent built with set_credential is its creator's only, like
     // one saved with vault/create_password. (The absent-list any-agent default is for human items.)

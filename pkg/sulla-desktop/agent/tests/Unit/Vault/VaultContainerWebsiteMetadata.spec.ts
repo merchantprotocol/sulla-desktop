@@ -28,6 +28,7 @@ vi.mock('../../../../vault-broker', () => ({
 import { IntegrationService } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
+import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 import { VaultListWorker } from '../../../tools/integrations/vault_list';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields';
@@ -109,13 +110,25 @@ class SyntheticWebsiteMetadataFixture {
 
 class SyntheticTabViewManager {
   readonly scripts: Array<{ tabId: string; script: string }> = [];
-  private readonly webContents: { getURL: () => string };
+  readonly isolatedScripts: string[] = [];
+  private readonly webContents: Record<string, unknown>;
 
   constructor(targetUrl = 'https://login.example.test/sign-in') {
-    this.webContents = { getURL: () => targetUrl };
+    this.webContents = {
+      getURL: () => targetUrl,
+      mainFrame: { origin: new URL(targetUrl).origin },
+      // Plain-http pages are filled from main through an isolated world; this synthetic page reports a fill.
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0].code);
+        return 'filled';
+      },
+    };
   }
 
-  getWebContents(_tabId: string): { getURL: () => string } { return this.webContents; }
+  /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
+  wakeView(_tabId: string): void {}
+
+  getWebContents(_tabId: string): Record<string, unknown> { return this.webContents; }
 
   async executeJavaScript(tabId: string, script: string): Promise<unknown> {
     this.scripts.push({ tabId, script });
@@ -126,13 +139,22 @@ class SyntheticTabViewManager {
 }
 
 class SyntheticWebsiteLoginFillBroker {
-  readonly prepareWebsiteLoginFill = vi.fn(async() => ({
-    version: 1 as const,
-    encryptedKey: 'synthetic-encrypted-key',
-    iv: 'synthetic-iv',
-    ciphertext: 'synthetic-ciphertext',
-    accountNameSafe: true,
-  }));
+  private readonly cipher = new WebsiteLoginFillEnvelopeCipher();
+
+  // A real main-process key gets a real envelope (synthetic values); the synthetic page key gets synthetic ciphertext.
+  readonly prepareWebsiteLoginFill = vi.fn(async(_accountId: string, publicKey: unknown) => {
+    try {
+      return { ...this.cipher.prepare(publicKey, 'synthetic-user', 'synthetic-pass'), accountNameSafe: true };
+    } catch {
+      return {
+        version: 1 as const,
+        encryptedKey: 'synthetic-encrypted-key',
+        iv: 'synthetic-iv',
+        ciphertext: 'synthetic-ciphertext',
+        accountNameSafe: true,
+      };
+    }
+  });
 }
 
 class TestVaultListWorker extends VaultListWorker {
@@ -389,7 +411,9 @@ describe('container-authority website login metadata routing', () => {
 
     expect(result.successBoolean).toBe(true);
     expect(result.result).toMatchObject({ filled: true, origin: new URL(storedUrl).origin });
-    expect(tabs.scripts).toHaveLength(2);
+    // https pages keep the page-key path (two page scripts); http pages are filled once through an isolated world.
+    expect(tabs.scripts).toHaveLength(pageUrl.startsWith('https:') ? 2 : 0);
+    expect(tabs.isolatedScripts).toHaveLength(pageUrl.startsWith('https:') ? 0 : 1);
     expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 
