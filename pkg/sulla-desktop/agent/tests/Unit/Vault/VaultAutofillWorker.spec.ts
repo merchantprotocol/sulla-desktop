@@ -69,6 +69,24 @@ class InMemoryWebsiteLoginService {
   }
 }
 
+/** Reuse one synthetic page key across this spec; RSA key generation is not the behavior under test. */
+class CachedWebsiteLoginPageCrypto {
+  private readonly rsaKeyPair = webcrypto.subtle.generateKey({
+    name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+  }, false, ['encrypt', 'decrypt']) as Promise<CryptoKeyPair>;
+
+  readonly crypto = {
+    subtle: {
+      generateKey: async() => this.rsaKeyPair,
+      exportKey: (format: any, key: any) => webcrypto.subtle.exportKey(format, key),
+      importKey: (...args: any[]) => (webcrypto.subtle.importKey as any)(...args),
+      decrypt: (...args: any[]) => (webcrypto.subtle.decrypt as any)(...args),
+    },
+  };
+}
+
+const cachedWebsiteLoginPageCrypto = new CachedWebsiteLoginPageCrypto();
+
 class FakeTabViewManager {
   readonly scripts: Array<{ tabId: string; script: string }> = [];
   readonly filledFields = { username: '', password: '' };
@@ -84,7 +102,7 @@ class FakeTabViewManager {
     const location = new URL(targetUrl);
     this.pageWindow = {
       // Plain-http pages are not secure contexts, so the page has no WebCrypto.
-      crypto: secureContext ? webcrypto : undefined,
+      crypto: secureContext ? cachedWebsiteLoginPageCrypto.crypto : undefined,
       atob: globalThis.atob,
       location: {
         origin: location.origin,
