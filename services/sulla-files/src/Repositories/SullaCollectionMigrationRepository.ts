@@ -79,7 +79,12 @@ export class SullaCollectionMigrationRepository {
   }
 
   async recordTarget(client:pg.PoolClient, sourceCollectionId:string, sourcePath:string, targetPath:string):Promise<void> {
-    await client.query('INSERT INTO sulla_collection_migration_paths(source_collection_id,source_path,target_path) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [sourceCollectionId, sourcePath, targetPath]);
+    await client.query('INSERT INTO sulla_collection_migration_paths(source_collection_id,source_path,target_path) VALUES($1,$2,$3) ON CONFLICT(source_collection_id,source_path) DO UPDATE SET target_path=EXCLUDED.target_path', [sourceCollectionId, sourcePath, targetPath]);
+  }
+
+  /** Drop stale routes below a remapped source folder; never modify the old destination rows. */
+  async clearDescendantTargets(client:pg.PoolClient, sourceCollectionId:string, sourcePath:string):Promise<void> {
+    await client.query("DELETE FROM sulla_collection_migration_paths WHERE source_collection_id=$1 AND starts_with(source_path,$2||'/')", [sourceCollectionId, sourcePath]);
   }
 
   async moveRow(client:pg.PoolClient, kind:MigratedRowKind, id:string, collectionId:string, path:string):Promise<void> {
