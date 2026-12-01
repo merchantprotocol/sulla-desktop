@@ -18,6 +18,7 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow, UnlockedKeys } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /**
  * Broker-side writes by agents: create/update logins and integration credentials an agent owns,
@@ -25,7 +26,10 @@ import { LocalVaultError } from './LocalVaultError.js';
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class AgentItemWriter {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+  ) {}
 
   private validateAgentWriteClaims(claims: BrokerClaims, callerId: string, token: string | undefined): UnlockedKeys {
     this.host.requireBrokerIdentity(callerId, token);
@@ -36,6 +40,40 @@ export class AgentItemWriter {
     const keys = this.host.requireKeys();
     if (claims.sub !== keys.userId) throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
     return keys;
+  }
+
+  /** Website login account reference for an http(s) URL; other URLs keep the plain-login shape. */
+  private websiteAccountIdFor(url: string | undefined): string | null {
+    const site = this.websiteLoginMetadata.sitePartsFrom(url);
+    if (!site) return null;
+    const host = site.hostname.replace(/[^A-Za-z0-9.-]/g, '-').slice(0, 100) || 'site';
+    return `${ host }-${ randomBytes(6).toString('hex') }`;
+  }
+
+  /** The fill path reads integration properties first, so the login fields live there as well. */
+  private websiteLoginProperties(item: VaultItemPlaintext, creatorAgentId: string): Record<string, string> {
+    const properties: Record<string, string> = {
+      website_url:   String(item.uris?.[0]?.uri ?? ''),
+      account_label: item.name,
+      agents:        JSON.stringify([creatorAgentId]),
+    };
+    if (item.username) properties.username = String(item.username);
+    if (item.password) properties.password = String(item.password);
+    return properties;
+  }
+
+  /** Keeps an agent-created website login's integration fields equal to its edited login fields. */
+  private syncWebsiteLoginProperties(item: VaultItemPlaintext): void {
+    const properties = item.integration?.integrationId === 'website' ? item.integration.properties : undefined;
+    if (!properties) return;
+    const url = item.uris?.[0]?.uri;
+    if (url !== undefined) {
+      if (!this.websiteLoginMetadata.sitePartsFrom(url)) throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
+      properties.website_url = url;
+    }
+    properties.account_label = item.name;
+    if (item.username !== undefined) properties.username = String(item.username);
+    if (item.password !== undefined) properties.password = String(item.password);
   }
 
   private generatedPassword(): string {
@@ -63,10 +101,22 @@ export class AgentItemWriter {
         tags: Array.isArray(input.tags) ? input.tags.map(String).filter(Boolean).slice(0, 50) : undefined,
         agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites, expiresAt: null, askFirst: false, allowServerAgents: false },
       };
+      // A web URL makes this a website login, the same shape vault/set_credential website writes, so
+      // vault/list and vault/autofill can use it. Only the creating agent is on its allow-list.
+      const websiteAccountId = this.websiteAccountIdFor(input.url);
+      if (websiteAccountId) {
+        item.integration = {
+          integrationId: 'website',
+          accountId:     websiteAccountId,
+          properties:    this.websiteLoginProperties(item, input.claims.agent_id),
+        };
+      }
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });
       const generation = this.host.generation;
       const result = await this.host.runTransaction(async client => {
-        const created = await this.host.itemRepository.insertAgentItem<{ revision: number }>([id, keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy], client);
+        const created = websiteAccountId
+          ? await this.host.itemRepository.insertAgentIntegrationItem<{ revision: number }>([id, keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy, `website/${ websiteAccountId }`], client)
+          : await this.host.itemRepository.insertAgentItem<{ revision: number }>([id, keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy], client);
         this.host.requireGeneration(generation);
         await this.host.auditLogRepository.recordAgentCreated([keys.userId, id, input.claims.pod_id, { agentId: input.claims.agent_id }], client);
         return Number(created.rows[0].revision);
@@ -99,6 +149,7 @@ export class AgentItemWriter {
       if (input.notes !== undefined) item.notes = String(input.notes);
       if (input.folder !== undefined) item.folder = String(input.folder);
       if (input.tags !== undefined) item.tags = input.tags.map(String).filter(Boolean).slice(0, 50);
+      this.syncWebsiteLoginProperties(item);
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const generation = this.host.generation;
       const revision = await this.host.runTransaction(async client => {
