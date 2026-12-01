@@ -60,6 +60,14 @@ export interface DecisionRoute {
   history: DecisionRouteHistoryEntry[];
 }
 
+/** Original delegated execution that created a question; never recomputed on settlement. */
+export type DecisionAskerCustody = Readonly<{
+  jobId: string;
+  taskIndex: number;
+  threadId: string;
+  generation: number;
+}>;
+
 /** The original string array remains the compatibility projection for older clients. */
 export interface DecisionAnswerItem {
   question: string;
@@ -94,6 +102,8 @@ export interface DecisionRecord {
   cardConversationId?:     string;
   /** Durable identity of an agent that requested an approval from a delegated thread. */
   requestedBy?: { agentId?: string; label?: string; jobId?: string; taskIndex?: number };
+  /** Verified original execution of the delegated asker, separate from card placement. */
+  askerCustody?: DecisionAskerCustody;
   /** Trusted card copy persisted with the decision, never recovered from transcript text. */
   approvalPresentation?: { reason: string; command: string; origin: { kind: string } };
   /** Parent-first authority snapshot and current holder; omitted by legacy records. */

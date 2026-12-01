@@ -14,6 +14,7 @@
  * current graph/session, so a delegated child never asks as its root chat.
  */
 
+import { QuestionAskerCustodyResolver } from './QuestionAskerCustodyResolver';
 import { BaseTool, type InputSchemaDef, type ToolResponse } from '../base';
 
 import { decisionService } from '@pkg/agent/services/DecisionService';
@@ -67,11 +68,16 @@ export class AskUserQuestionWorker extends BaseTool {
       return { successBoolean: false, responseString: error };
     }
 
+    const metadata = this.state?.metadata;
+    const signal = metadata?.options?.abort?.signal;
+    const conversationId = metadata?.threadId || '';
+    const channel = metadata?.wsChannel || '';
+    const askerCustody = await new QuestionAskerCustodyResolver().capture(metadata);
     const { record, parked } = await decisionService.requestQuestion({
       title: questions[0].question, questions,
-      conversationId: this.state?.metadata?.threadId || '',
-      channel: this.state?.metadata?.wsChannel || '',
-    }, this.state?.metadata?.options?.abort?.signal);
+      conversationId, channel,
+      ...(askerCustody ? { askerCustody } : {}),
+    }, signal);
     // DecisionService saved and delivered this decision's one chat card; the tool returns a receipt only.
     return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), parked, new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }

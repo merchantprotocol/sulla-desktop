@@ -53,6 +53,7 @@ import {
   normalizeQuestions,
   QuestionReceiptPolicy,
 } from '@pkg/agent/tools/meta/askUserQuestionShared';
+import { QuestionAskerCustodyResolver } from '@pkg/agent/tools/meta/QuestionAskerCustodyResolver';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 import { ClerkToolSessionResolver } from './ClerkToolSessionResolver';
 import { buildGraphToolHandler, resolveGraphToolSurface } from './graphToolSurface';
@@ -416,6 +417,7 @@ export class MCPServerHost {
       },
     );
 
+    const questionState = session.state;
     // ask_user_question — the session-bound Sulla decision tool. Claude's own
     // native AskUserQuestion is disabled, but this MCP tool uses the calling
     // graph state and the same parent-first route as the in-process/CLI tool:
@@ -451,7 +453,7 @@ export class MCPServerHost {
         // CLI catalog (including meta/ask_user_question), so an equivalent
         // session-bound MCP invocation is allowed too. Narrow background
         // agents without either capability must fail closed.
-        const allow = (session.state.metadata as any).allowedToolNames;
+        const allow = (questionState.metadata as any).allowedToolNames;
         if (Array.isArray(allow) && allow.length > 0 && !allow.includes('ask_user_question') && !allow.includes('exec')) {
           return {
             content: [{ type: 'text' as const, text: 'ask_user_question is unavailable to this agent — it runs autonomously with no interactive chat attached. Proceed with your best judgment.' }],
@@ -464,12 +466,16 @@ export class MCPServerHost {
           return { content: [{ type: 'text' as const, text: error }], isError: true };
         }
 
+        const metadata = questionState.metadata;
+        const conversationId = metadata.threadId;
+        const channel = metadata.wsChannel || 'sulla-desktop';
+        const stopSignals = [metadata.options?.abort?.signal, extra?.signal].filter((signal): signal is AbortSignal => !!signal);
+        const askerCustody = await new QuestionAskerCustodyResolver().capture(metadata);
         const { decisionService } = await import('@pkg/agent/services/DecisionService');
-        const stopSignals = [session.state.metadata.options?.abort?.signal, extra?.signal].filter((signal): signal is AbortSignal => !!signal);
         const { record, parked } = await decisionService.requestQuestion({
           title: normalized[0].question, questions: normalized,
-          conversationId: session.state.metadata.threadId,
-          channel: session.state.metadata.wsChannel || 'sulla-desktop',
+          conversationId, channel,
+          ...(askerCustody ? { askerCustody } : {}),
         }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined);
         // DecisionService saved and delivers this decision's one chat card; MCP returns the receipt only.
         return {
