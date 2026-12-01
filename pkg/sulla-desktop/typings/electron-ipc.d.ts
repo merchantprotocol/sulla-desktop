@@ -561,6 +561,8 @@ export interface IpcMainInvokeEvents {
   'sulla-cloud-connection:relink-device':     () => import('@pkg/main/devicesCloudApi').DeviceRelinkResult;
   'sulla-cloud-connection:set-preferences':   (patch: Partial<Record<'enabled' | 'usage' | 'memory' | 'conversations' | 'files' | 'vault' | 'remoteAccess', boolean>>) => Record<string, any>;
   'sulla-cloud-connection:enable-recommended': () => Record<string, any>;
+  'sulla-remote-access:get-keep-awake':      () => { enabled: boolean; holding: boolean };
+  'sulla-remote-access:set-keep-awake':      (enabled: boolean) => { enabled: boolean; holding: boolean };
   'sulla-cloud-connection:revoke-client':     (clientId: string) => Record<string, any>;
   'sulla-cloud-vault:list-held':              () => Array<{ id: string; legacy: boolean; currentPolicy: Record<string, unknown> | null; proposedPolicy: Record<string, unknown> | null }>;
   'sulla-cloud-vault:decide-held':            (recordId: string, decision: 'approve' | 'reject') => boolean;

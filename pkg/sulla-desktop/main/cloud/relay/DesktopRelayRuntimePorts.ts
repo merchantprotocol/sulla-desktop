@@ -17,6 +17,7 @@ import { validateChatSelection } from '@pkg/main/chatSelection';
 import { cloudRelayUsesVault, VaultRelaySocket } from '@pkg/main/cloudRelayTransport';
 import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { persistMobileAttachments } from '@pkg/main/mobileRelayContent';
+import { remoteAccessKeepAwake } from '@pkg/main/power/RemoteAccessKeepAwake';
 import { acquireRelayLiveness, releaseRelayLiveness } from '@pkg/main/SleepPreventionService';
 import { getCurrentAccessToken, getCurrentUserId } from '@pkg/main/sullaCloudAuth';
 import { desktopFilesFetch, FILES_HTTPS_ORIGIN } from '@pkg/main/sullaFilesTls';
@@ -74,8 +75,8 @@ export class DesktopRelayRuntimePorts {
         proveRelayDevice: (room, deviceId, nonce) => signDeviceMessageExact('shared-live-relay-v1', [room, 'desktop', deviceId, nonce]),
         accessToken:     () => getCurrentAccessToken(),
         deviceId:        () => getDesktopDeviceId(),
-        acquireLiveness: holder => acquireRelayLiveness(holder),
-        releaseLiveness: holder => releaseRelayLiveness(holder),
+        acquireLiveness: (holder) => { acquireRelayLiveness(holder); remoteAccessKeepAwake.relayConnected(holder) },
+        releaseLiveness: (holder) => { releaseRelayLiveness(holder); remoteAccessKeepAwake.relayDisconnected(holder) },
       },
       pairing: {
         read:  async() => (await SullaSettingsModel.get('pairedMobileUserId', '')) ?? '',
