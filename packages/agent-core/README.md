@@ -33,7 +33,7 @@ If the host's `KeyBroker` has `stream(providerId, request, onChunk, signal)`, tu
 | `src/host.ts` | Host interfaces: `KeyBroker`, `ToolHost` (with optional human `approve`), `Clock`, `Checkpoint` |
 | `src/providers/` | `anthropic-messages` and `openai-chat` (also xAI, OpenRouter, Groq, Together, DeepSeek, Mistral, Ollama via `baseUrl`; `maxTokensField: 'max_completion_tokens'` for OpenAI reasoning models), plus the SSE parser |
 | `src/toolCalls.ts` | Normalizer merged from Cloud `services/mcp/tool-calls.ts`: name cleanup, `exec` meta calls, argument coercion, result truncation, provider-safe wire names |
-| `src/runTurn.ts` | The loop: model call budget (default 40), token budget, abort, approvals, cut-off guard, checkpoint after every step, provider errors reported once and never retried |
+| `src/runTurn.ts` | The loop: model call budget (default 4000), token budget, abort, approvals, cut-off guard, checkpoint after every step, provider errors reported once and never retried |
 
 ## Tests
 

@@ -24,6 +24,7 @@
     <form
       v-if="open"
       class="heartbeat-popover"
+      :style="{ maxWidth: `${popoverMaxWidth}px` }"
       @submit.prevent="save"
     >
       <div class="heartbeat-header">
@@ -97,9 +98,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import { HeartbeatPopoverFit } from './HeartbeatPopoverFit';
+import { HeartbeatControlState } from './useHeartbeatControl';
 import { useChatController } from '../../controller/useChatController';
 import { newMessageId } from '../../types/chat';
-import { HeartbeatControlState } from './useHeartbeatControl';
 
 import {
   DEFAULT_CHAT_HEARTBEAT_MESSAGE,
@@ -133,6 +135,9 @@ const status = ref<ChatHeartbeatStatus>({
   ...defaultChatHeartbeatConfig(),
 });
 let clock: ReturnType<typeof setInterval> | null = null;
+const popoverFit = new HeartbeatPopoverFit(window);
+const popoverMaxWidth = ref(360);
+let stopPopoverFitObservation: (() => void) | null = null;
 
 const backendThreadId = computed(() => controller.thread.value.backendThreadId ?? '');
 // The switch follows the chat's saved config so it flips the moment you
@@ -198,6 +203,19 @@ function onBeat(_event: unknown, beat: ChatHeartbeatBeat): void {
   } satisfies HeartbeatMessage);
 }
 
+// Keep the popover fitted while the chat pane or viewport is resized.
+function updatePopoverMaxWidth(): void {
+  if (root.value) popoverMaxWidth.value = popoverFit.maxWidth(root.value);
+}
+
+watch(open, isOpen => {
+  stopPopoverFitObservation?.();
+  stopPopoverFitObservation = null;
+  if (!isOpen || !root.value) return;
+
+  updatePopoverMaxWidth();
+  stopPopoverFitObservation = popoverFit.observeResizes(root.value, updatePopoverMaxWidth);
+});
 watch(backendThreadId, threadId => { register(threadId).catch(() => undefined) }, { immediate: true });
 watch(() => controller.isRunning.value, busy => {
   if (registeredThreadId.value) ipcRenderer.invoke('chat-heartbeat:busy', { threadId: registeredThreadId.value, busy }).catch(() => undefined);
@@ -212,6 +230,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopPopoverFitObservation?.();
+  stopPopoverFitObservation = null;
   ipcRenderer.removeListener('chat-heartbeat:status', onStatus);
   ipcRenderer.removeListener('chat-heartbeat:config', onConfig);
   ipcRenderer.removeListener('chat-heartbeat:beat', onBeat);
@@ -269,8 +289,9 @@ onBeforeUnmount(() => {
   15% { transform: scale(1.22); }
   28% { transform: scale(1.08); }
 }
+/* The heart sits near the composer's right end, so open leftwards from its right edge. */
 .heartbeat-popover {
-  left: 0; right: auto; bottom: calc(100% + 12px); border-color: var(--border-default);
+  left: auto; right: 0; bottom: calc(100% + 12px); border-color: var(--border-default);
   border-radius: 18px; color: var(--text-secondary); background: var(--accent);
 }
 .heartbeat-popover { background: color-mix(in srgb, var(--bg-surface) 98%, transparent); }
@@ -300,8 +321,8 @@ onBeforeUnmount(() => {
 .heartbeat-switch:focus-visible .track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .heartbeat-error { margin-top: 10px; color: var(--status-warning); }
 .heartbeat-popover {
-  position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30;
-  width: min(360px, 80vw); padding: 14px; border-radius: 12px;
+  position: absolute; left: auto; right: 0; bottom: calc(100% + 8px); z-index: 30;
+  width: min(360px, calc(100vw - 32px)); box-sizing: border-box; padding: 14px; border-radius: 12px;
   /* Tokens every theme defines; --surface-1/--text are missing in Ocean, Nord and Default, which left the popup transparent. */
   background: var(--bg-elevated, var(--bg-surface)); color: var(--text-primary); border: 1px solid var(--border-default);
   box-shadow: var(--elev-float); font-family: var(--font-body); font-size: 12px;

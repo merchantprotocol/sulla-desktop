@@ -4,13 +4,14 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { agentDefinitionService } from './AgentDefinitionService';
+import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
 
 import type { BaseThreadState } from '../nodes/Graph';
 import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 
 /** The built-in Sulla persona. Always available; the last-resort front door. */
-export const SULLA_ROUTE_AGENT_ID = 'sulla';
-export const SULLA_DESKTOP_CHANNEL_ID = 'sulla-desktop';
+export const SULLA_ROUTE_AGENT_ID = LocalA2aAgentIdentity.SULLA_AGENT_ID;
+export const SULLA_DESKTOP_CHANNEL_ID = LocalA2aAgentIdentity.SULLA_DEFAULT_CHAT_ID;
 export const DEFAULT_ROUTE_GRAPH_AGENT_ID = SULLA_DESKTOP_CHANNEL_ID;
 
 export interface RoutableAgent {

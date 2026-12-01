@@ -812,8 +812,11 @@ function getWindowsApplicationMenu(): MenuItem[] {
 /**
  * Cmd+R / Cmd+Shift+R target for the View menu. If a browser tab's
  * WebContentsView currently has focus (the user is looking at a web page),
- * reload that page. Otherwise fall back to reloading the focused window's
- * renderer — the behavior of the built-in 'reload'/'forceReload' roles.
+ * reload that page. Otherwise reload the internal tab (chat, settings, …)
+ * shown in the focused window: each runs in its own WebContentsView, so
+ * reloading the window renderer would only refresh the shell under it.
+ * Only when no internal tab is shown, reload the focused window's renderer,
+ * the behavior of the built-in 'reload'/'forceReload' roles.
  */
 async function reloadFocusedSurface(focusedWindow: Electron.BaseWindow | undefined, force: boolean): Promise<void> {
   try {
@@ -836,6 +839,18 @@ async function reloadFocusedSurface(focusedWindow: Electron.BaseWindow | undefin
   }
 
   const win = (focusedWindow instanceof Electron.BrowserWindow) ? focusedWindow : BrowserWindow.getFocusedWindow();
+
+  if (win && !win.isDestroyed()) {
+    try {
+      const { InternalTabViewManager } = await import('@pkg/window/internalTabViewManager');
+
+      if (InternalTabViewManager.getInstance().reloadVisibleTab(win, force)) {
+        return;
+      }
+    } catch (err) {
+      console.error('[MainMenu] internal tab reload failed, falling back to window reload:', err);
+    }
+  }
 
   if (win && !win.webContents.isDestroyed()) {
     if (force) {

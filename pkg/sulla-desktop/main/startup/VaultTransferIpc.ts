@@ -7,6 +7,10 @@ import Logging from '@pkg/utils/logging';
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
 import { VaultIpcInputPolicy } from './VaultIpcInputPolicy';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { WebsiteLoginAutofillHandler } from './WebsiteLoginAutofillHandler';
+
+export { WebsiteLoginAutofillHandler };
+export type { WebsiteLoginAutofillInput, WebsiteLoginAutofillResult } from './WebsiteLoginAutofillHandler';
 
 const console = Logging.sulla;
 
@@ -95,6 +99,12 @@ export class VaultTransferIpc implements MainProcessIpcStep {
     // ── Vault: credential save & autofill IPC handlers ────────────────────────
     const { getIntegrationService: getIS } = await import('@pkg/agent/services/IntegrationService');
 
+    const websiteLoginAutofill = new WebsiteLoginAutofillHandler(
+      getIS,
+      tabViewManager,
+      () => vaultKey.isUnlocked(),
+    );
+
     ipc.handle('vault:save-credential', async(_event: Electron.IpcMainInvokeEvent, data: { origin: string; username: string; password: string }) => {
       policy.denyLegacyVaultIpc();
       try {
@@ -131,67 +141,7 @@ export class VaultTransferIpc implements MainProcessIpcStep {
 
     ipc.handle('vault:autofill', async(_event: Electron.IpcMainInvokeEvent, data: { tabId?: string; accountId: string }) => {
       policy.denyLegacyVaultIpc();
-      try {
-        const service = getIS();
-        await service.initialize();
-
-        // Get the saved credentials for this account
-        const formValues = await service.getFormValues('website', data.accountId);
-        const storedValues: Record<string, string> = {};
-        for (const fv of formValues) {
-          storedValues[fv.property] = fv.value;
-        }
-
-        const username = storedValues['username'] || '';
-        const password = storedValues['password'] || '';
-
-        if (!username || !password) {
-          console.warn('[Vault] Autofill: missing username or password for account', data.accountId);
-          return { success: false, error: 'Missing credentials' };
-        }
-
-        // Find the active tab to autofill — if tabId provided use it,
-        // otherwise find the first visible browser tab with a matching origin
-        const targetTabId = data.tabId;
-
-        if (!targetTabId) {
-          // Try to find the tab from the main window's rendered browser tabs
-          // For now, we'll need the tabId passed from the renderer
-          console.warn('[Vault] Autofill: no tabId provided');
-          return { success: false, error: 'No target tab specified' };
-        }
-
-        // Execute autofill in the target tab — password goes directly to the
-        // browser tab via executeJavaScript, never enters the LLM context
-        const fillScript = `
-          (function() {
-            var bridge = window.sullaBridge;
-            if (!bridge) return { success: false, error: 'Bridge not available' };
-
-            var loginForm = bridge.detectLoginForm();
-            if (!loginForm || !loginForm.hasLoginForm) return { success: false, error: 'No login form found' };
-
-            var usernameOk = false;
-            var passwordOk = false;
-
-            if (loginForm.usernameHandle) {
-              usernameOk = bridge.setValue(loginForm.usernameHandle, ${ JSON.stringify(username) });
-            }
-            if (loginForm.passwordHandle) {
-              passwordOk = bridge.setValue(loginForm.passwordHandle, ${ JSON.stringify(password) });
-            }
-
-            return { success: usernameOk || passwordOk, usernameOk: usernameOk, passwordOk: passwordOk };
-          })();
-        `;
-
-        const result = await tabViewManager.executeJavaScript(targetTabId, fillScript);
-        console.log(`[Vault] Autofill result for ${ data.accountId }:`, result);
-        return { success: true, ...(result as any) };
-      } catch (err: any) {
-        console.error('[Vault] Autofill failed:', err);
-        return { success: false, error: err.message };
-      }
+      return websiteLoginAutofill.handle({ accountId: data.accountId, tabId: data.tabId });
     });
   }
 }

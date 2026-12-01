@@ -123,6 +123,9 @@ export class AgentItemWriter {
         throw new LocalVaultError('invalid_operation', 400, 'Credential reference is invalid');
       }
       const keys = this.validateAgentWriteClaims(input.claims, callerId, token);
+      if (integrationId === 'website' && (property === 'agents' || property === 'llm_access')) {
+        throw new LocalVaultError('policy_denied', 403, 'Agents may not set website login access metadata');
+      }
       const existing = await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `${ integrationId }/${ accountId }`]);
       if (!existing.rowCount) {
         const result = await this.createAgentIntegrationItem(keys, input, integrationId, accountId, property);

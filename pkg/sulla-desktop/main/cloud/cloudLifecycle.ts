@@ -52,6 +52,7 @@ import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services
 import { getDesktopDeviceId } from '../deviceIdentity';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
+import { RemoteAccessKeepAwakeIpc, remoteAccessKeepAwake } from '@pkg/main/power/RemoteAccessKeepAwake';
 import { openUrlInApp } from '@pkg/window';
 import Logging from '@pkg/utils/logging';
 
@@ -382,6 +383,8 @@ export function initCloudConnectionEvents(): void {
   const ipc = getIpcMainProxy(console);
 
   ipc.handle('sulla-cloud-connection:get-status', async() => getCloudConnectionStatus());
+  new RemoteAccessKeepAwakeIpc(remoteAccessKeepAwake).register(ipc);
+  void remoteAccessKeepAwake.start();
 
   // Registered with the other Cloud handlers (always present), unlike the extension manager's
   // open-external listener, which only exists once the backend has started.

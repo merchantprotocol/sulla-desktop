@@ -63,6 +63,7 @@ import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
 import { budgetWorkerAdmission, countBudgetWorkers } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
+import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
 import { workerModelRouting, installWorkerRoute } from '../../services/WorkerModelRouting';
 import { RunActivity } from '../../services/RunActivity';
@@ -758,17 +759,11 @@ export class SpawnAgentWorker extends BaseTool {
         if (input.turnTiming) {
           const route = input.task.workerModelRoute;
           const selectedRoute = route?.candidates?.[route.selected];
-          const providerName = String(task.provider || selectedRoute?.provider || subState.metadata.agent?.provider || '').trim().toLowerCase();
-          const timingProvider = providerName === 'codex'
-            ? 'codex'
-            : providerName.includes('claude')
-              ? 'claude'
-              : ['openai', 'anthropic', 'api'].includes(providerName) ? 'api' : 'other';
-          const modelChoice = task.model || selectedRoute?.model || subState.metadata.agent?.model || null;
-          const model = timingProvider === 'codex' || timingProvider === 'claude'
-            ? cliPinnedModelId(providerName, modelChoice) ?? null
-            : typeof modelChoice === 'string' && modelChoice.trim() ? modelChoice.trim() : null;
-          input.turnTiming.setProviderModel(timingProvider, model);
+          const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(
+            task.provider || selectedRoute?.provider || subState.metadata.agent?.provider,
+            task.model || selectedRoute?.model || subState.metadata.agent?.model || null,
+          );
+          input.turnTiming.setProviderModel(timingRoute.provider, timingRoute.model);
         }
         if (!input.task.workerModelRoute && (task.model || task.provider)) {
           const { resolveLaunchModelPrecedence } = await import('../../languagemodels/modelPrecedence');
@@ -1106,16 +1101,7 @@ export class SpawnAgentWorker extends BaseTool {
       const label = task.label || taskAgentSelector(task) || `task-${ index }`;
       const route = jobTasks[index].workerModelRoute;
       const selectedRoute = route?.candidates?.[route.selected];
-      const providerName = String(task.provider || selectedRoute?.provider || '').trim().toLowerCase();
-      const timingProvider = providerName === 'codex'
-        ? 'codex'
-        : providerName.includes('claude')
-          ? 'claude'
-          : ['openai', 'anthropic', 'api'].includes(providerName) ? 'api' : 'other';
-      const modelChoice = task.model || selectedRoute?.model || null;
-      const model = timingProvider === 'codex' || timingProvider === 'claude'
-        ? cliPinnedModelId(providerName, modelChoice) ?? null
-        : typeof modelChoice === 'string' && modelChoice.trim() ? modelChoice.trim() : null;
+      const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(task.provider || selectedRoute?.provider, task.model || selectedRoute?.model || null);
       const threadId = `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }`;
       const timingClock = new SystemTurnTimingClock();
       const acceptedAtClockMs = timingClock.now();
@@ -1125,8 +1111,8 @@ export class SpawnAgentWorker extends BaseTool {
         perfLog: Logging.perf,
         runId: randomUUID(),
         surface: 'delegated',
-        provider: timingProvider,
-        model,
+        provider: timingRoute.provider,
+        model: timingRoute.model,
         threadId,
         jobId: activityJobId ?? null,
         taskIndex: index,

@@ -38,7 +38,7 @@ class BrowserAttachmentIntegration {
     const record = registry.open({ assetId: 'graph-tab', url: 'https://graph.example/current', owner: graphOwner });
     const original = JSON.stringify(record);
     const Ipc = this.evaluate(this.source('main/startup/BrowserTabViewIpc.ts').replace(/await import\(/g, 'await ports('), {
-      startEventLoopLagMonitor: () => undefined,
+      eventLoopLagMonitor:   { start: () => undefined },
       agentWindowFromSender: (sender: unknown) => sender,
       ports: async(id: string) => id.includes('TabRegistry') ? { tabRegistry: registry } : { BrowserTabViewManager: { getInstance: () => manager } },
     }, 'BrowserTabViewIpc');

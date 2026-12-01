@@ -42,6 +42,13 @@ const recoveryBusy = ref(false);
 const recoveryNotice = ref('');
 
 const remoteAccess = computed(() => !!connection.value?.preferences?.remoteAccess);
+const keepAwake = ref<{ enabled: boolean; holding: boolean } | null>(null);
+const keepAwakeBusy = ref(false);
+const keepAwakeLine = computed(() => {
+  if (!keepAwake.value?.enabled) return 'Off. Your Mac sleeps normally; phone sends wait until it wakes.';
+
+  return keepAwake.value.holding ? 'On. Keeping this Mac awake now.' : 'On. Active while plugged in and the phone relay is connected.';
+});
 const syncOn = computed(() => !!connection.value?.preferences?.enabled);
 const signedInAs = computed(() => cloudStatus.value.name || cloudStatus.value.phone || cloudStatus.value.userId);
 const cloudLine = computed(() => {
@@ -110,6 +117,18 @@ async function recoveryAction(action: 'save' | 'print' | 'copy') {
   }
 }
 
+async function setKeepAwake(on: boolean) {
+  keepAwakeBusy.value = true;
+  cloudError.value = '';
+  try {
+    keepAwake.value = await ipcRenderer.invoke('sulla-remote-access:set-keep-awake', on);
+  } catch (err) {
+    cloudError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    keepAwakeBusy.value = false;
+  }
+}
+
 async function setRemoteAccess(on: boolean) {
   connectionBusy.value = true;
   cloudError.value = '';
@@ -144,6 +163,7 @@ onMounted(async() => {
   ipcRenderer.on('sulla-cloud-connection:status-changed', onConnectionStatus);
   connection.value = await ipcRenderer.invoke('sulla-cloud-connection:get-status').catch(() => null);
   recoveryStatus.value = await ipcRenderer.invoke('sulla-cloud:recovery-key-status').catch(() => null);
+  keepAwake.value = await ipcRenderer.invoke('sulla-remote-access:get-keep-awake').catch(() => null);
   ipcRenderer.on('sulla-cloud:recovery-key-created', onRecoveryCreated);
 });
 onBeforeUnmount(() => {
@@ -224,6 +244,18 @@ onBeforeUnmount(() => {
             :disabled="connectionBusy || !connection"
             label="Reach this Mac from the web and your phone"
             @update:model-value="setRemoteAccess"
+          />
+        </PrefRow>
+        <PrefRow
+          v-if="remoteAccess"
+          title="Keep this Mac awake for remote access (plugged in only)"
+          :subtitle="keepAwakeLine"
+        >
+          <PrefToggle
+            :model-value="!!keepAwake?.enabled"
+            :disabled="keepAwakeBusy || !keepAwake"
+            label="Keep this Mac awake for remote access (plugged in only)"
+            @update:model-value="setKeepAwake"
           />
         </PrefRow>
         <PrefRow

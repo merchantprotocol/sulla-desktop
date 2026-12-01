@@ -12,6 +12,7 @@ import { conversationAgentRegistrarProvider, type ConversationAgentRegistrarProv
 import type { ConversationAgentRegistrar } from '../../../main/cloud/ConversationAgentRegistrar';
 import { conversationServerA2aThreadLedgerProvider, type ConversationServerA2aThreadLedgerProvider } from '../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import type { ConversationServerA2aThreadLedgerRepository } from '../../services/ConversationServerA2aCursorRepository';
+import { LocalA2aAgentIdentity } from '../../services/LocalA2aAgentIdentity';
 import type { ToolResponse } from '../base';
 import type { AgentDirectoryCache } from './AgentDirectoryCache';
 
@@ -30,6 +31,7 @@ export interface ConversationServersToolDependencies {
   bodyPolicy?: A2aBodyPolicy;
   uuid?: () => string;
   logger?: Pick<Console, 'warn'>;
+  agentIdentity?: LocalA2aAgentIdentity;
 }
 
 type OrgServerResolution = { server?: ConversationServerSummary; refusal?: string };
@@ -43,8 +45,10 @@ export class ConversationServersToolSupport {
   private readonly registrarProvider: Pick<ConversationAgentRegistrarProvider, 'get'>;
   private readonly threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'get'>;
   private readonly logger: Pick<Console, 'warn'>;
+  readonly agentIdentity: LocalA2aAgentIdentity;
 
   constructor(private readonly dependencies: ConversationServersToolDependencies) {
+    this.agentIdentity = dependencies.agentIdentity ?? new LocalA2aAgentIdentity();
     this.cloudClient = dependencies.cloud ?? null;
     this.registrarProvider = dependencies.registrarProvider ?? conversationAgentRegistrarProvider;
     this.threadLedgerProvider = dependencies.threadLedgerProvider ?? conversationServerA2aThreadLedgerProvider;
@@ -69,13 +73,17 @@ export class ConversationServersToolSupport {
     return { server };
   }
 
-  /** The sender identity comes only from the runtime/graph, never from tool arguments. */
+  /**
+   * The sender identity comes only from the runtime/graph, never from tool arguments. It is
+   * returned as the registrable local agent id: the default Sulla chat (`sulla-desktop`) sends as `sulla`.
+   */
   callerIdentity(runtimeAgentIdValue: unknown, metadata: any): CallerIdentity {
     const runtimeAgentId = String(runtimeAgentIdValue ?? '').trim();
-    const localAgentId = String(metadata?.agentId ?? '').trim();
-    if (!localAgentId || (runtimeAgentId && runtimeAgentId !== localAgentId)) {
+    const graphAgentId = String(metadata?.agentId ?? '').trim();
+    if (!graphAgentId || (runtimeAgentId && !this.agentIdentity.sameAgent(runtimeAgentId, graphAgentId))) {
       return { refusal: 'Not sent: the calling agent has no verified local agent identity.' };
     }
+    const localAgentId = this.agentIdentity.registrableId(graphAgentId);
     const localThreadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
     if (!localThreadId) return { refusal: 'Not sent: the calling chat has no verified thread id.' };
     return { localAgentId, localThreadId };
