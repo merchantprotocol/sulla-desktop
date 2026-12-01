@@ -2,7 +2,7 @@
 // Vitest config for the agent-runtime test suite (OOP rebuild plan §4/§11).
 // Tests live under pkg/sulla-desktop/agent/tests/** and run in GitHub CI
 // (.github/workflows/agent-tests.yml) against a real Postgres service.
-import fs from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { compileScript, compileTemplate, parse, registerTS, type SFCScriptCompileOptions } from '@vue/compiler-sfc';
 import { transformWithEsbuild, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
+import yaml from 'yaml';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -51,8 +52,27 @@ class VueSfcTestPlugin implements Plugin {
   }
 }
 
+// Desktop webpack runs .yaml imports through js-yaml-loader. Vite otherwise
+// parses those assets as JavaScript while collecting the related-test graph.
+// Keep the equivalent module conversion scoped to the test config.
+class YamlAssetTestPlugin implements Plugin {
+  readonly name = 'sulla-yaml-asset-tests';
+  readonly enforce = 'pre' as const;
+
+  load(id: string) {
+    const filename = id.split('?', 1)[0];
+
+    if (!['.yaml', '.yml'].includes(path.extname(filename))) return null;
+
+    const documents = yaml.parseAllDocuments(readFileSync(filename, 'utf8')).map(document => document.toJSON());
+    const value = documents.length <= 1 ? documents[0] : documents;
+
+    return `export default ${ JSON.stringify(value) };`;
+  }
+}
+
 const agentTestConfig = defineConfig({
-  plugins: [new VueSfcTestPlugin()],
+  plugins: [new VueSfcTestPlugin(), new YamlAssetTestPlugin()],
   resolve: {
     alias: [
       // Webpack raw-loads scripts by path; Vitest needs Vite's raw-text loader.
