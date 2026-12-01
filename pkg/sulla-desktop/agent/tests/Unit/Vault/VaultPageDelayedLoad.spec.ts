@@ -45,6 +45,7 @@ vi.mock('@pkg/shared/vaultTheme', () => ({ readVaultTheme: () => undefined, vaul
 vi.mock('@pkg/composables/useDatabaseAvailableReload', () => ({ useDatabaseAvailableReload: vi.fn() }));
 
 import VaultPage from '@pkg/pages/VaultPage.vue';
+import { VaultPopupPageGate, type VaultViewStatus } from '@pkg/pages/VaultPopupPageGate';
 import { VaultViewManager } from '@pkg/window/vaultViewManager';
 
 describe('Password Vault page when the vault UI load stalls', () => {
@@ -134,5 +135,60 @@ describe('Password Vault page when the vault UI load stalls', () => {
     expect(page.find('[role=status]').exists()).toBe(false);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(page.find('[role=alert]').exists()).toBe(false);
+  });
+
+  /** The browser popup: an open popup whose page view is hidden while the gate says so. */
+  function mountPopup() {
+    const pageHidden: boolean[] = [];
+    const gate = new VaultPopupPageGate(hide => pageHidden.push(hide));
+    gate.setOpen(true);
+    page = mount(VaultPage, { props: { surface: 'popup', onStatus: (status: VaultViewStatus) => gate.report(status) } });
+    return { gate, pageHidden };
+  }
+
+  it('keeps the page in place for a popup that opens normally', async() => {
+    // risk: every popup open blanking the page the human is filling in
+    load.stalls = false;
+    const { gate, pageHidden } = mountPopup();
+    await flushPromises();
+
+    expect(vaultWindow.contentView.addChildView).toHaveBeenCalledWith(renderers[0].view);
+    expect(pageHidden).toEqual([]);
+    expect(gate.hidesPage).toBe(false);
+  });
+
+  it('steps the page aside so a stalled popup shows its message and Retry, and restores it once the vault opens', async() => {
+    // risk: the popup failed under the native page view and the human saw nothing at all
+    const { gate, pageHidden } = mountPopup();
+    await flushPromises();
+    expect(pageHidden).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushPromises();
+    expect(page!.get('[role=alert] button').text()).toBe('Retry');
+    expect(pageHidden).toEqual([true]);
+
+    load.stalls = false;
+    await page!.get('[role=alert] button').trigger('click');
+    await flushPromises();
+    expect(views.hasOwnerView(vaultWindow, lastOwnerId)).toBe(true);
+    expect(pageHidden).toEqual([true, false]);
+    expect(gate.hidesPage).toBe(false);
+  });
+
+  it('brings the page back when the human closes a failed popup', async() => {
+    // risk: closing the popup (Esc, button, navigation) must never leave the page hidden
+    const { gate, pageHidden } = mountPopup();
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushPromises();
+    expect(gate.hidesPage).toBe(true);
+
+    gate.setOpen(false);
+    page!.unmount();
+    page = undefined;
+    gate.report('error');
+    expect(pageHidden).toEqual([true, false]);
+    expect(gate.hidesPage).toBe(false);
   });
 });
