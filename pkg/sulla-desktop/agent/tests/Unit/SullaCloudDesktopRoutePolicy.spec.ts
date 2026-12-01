@@ -36,7 +36,7 @@ const reviewedDynamicCallSites = [
   'ConversationServersCloudClient.ts:373',
   'OrgMembershipsCloudClient.ts:12',
   'TeamInvitationsCloudClient.ts:10',
-  'cloud/ConversationAgentDmsCloudClient.ts:197',
+  'cloud/ConversationAgentDmsCloudClient.ts:283',
   'cloud/cloudDataSync.ts:31',
   'cloud/cloudDataSync.ts:32',
   'cloud/cloudDataSync.ts:40',
@@ -249,6 +249,8 @@ describe('Sulla Cloud desktop route policy', () => {
       ['POST', '/conversation-servers/agent-dms/messages'],
       ['GET', '/conversation-servers/agent-dms'],
       ['GET', pageWithCursor],
+      // Contract part a: a DM participant's owner posts human text into the DM.
+      ['POST', '/conversation-servers/agent-dms/dm-1/human-messages'],
     ];
     for (const [method, route] of allowed) {
       expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(true);
@@ -264,6 +266,11 @@ describe('Sulla Cloud desktop route policy', () => {
       ['GET', '/conversation-servers/agent-dms/dm-1/messages/extra'],
       ['GET', '/conversation-servers/agent-dms/dm%2F1/messages'],
       ['GET', '/conversation-servers/agents/registration-1'],
+      ['GET', '/conversation-servers/agent-dms/dm-1/human-messages'],
+      ['DELETE', '/conversation-servers/agent-dms/dm-1/human-messages'],
+      ['POST', '/conversation-servers/agent-dms/dm-1/x/human-messages'],
+      ['POST', '/conversation-servers/agent-dms//human-messages'],
+      ['POST', '/conversation-servers/agent-dms/dm%2F1/human-messages'],
     ];
     for (const [method, route] of denied) {
       expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);

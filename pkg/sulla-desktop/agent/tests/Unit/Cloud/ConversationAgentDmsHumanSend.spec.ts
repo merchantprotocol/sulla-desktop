@@ -14,12 +14,12 @@ class ScriptedCloud {
   readonly calls: Array<{ path: string; body: unknown }> = [];
   constructor(private readonly replies: Reply[]) {}
 
-  client(): ConversationAgentDmsCloudClient {
+  client(deviceId = 'device-a'): ConversationAgentDmsCloudClient {
     return new ConversationAgentDmsCloudClient((async(method: string, path: string, init?: { body?: string }) => {
       this.calls.push({ path: `${ method } ${ path }`, body: init?.body ? JSON.parse(init.body) : undefined });
       const reply = this.replies.shift() ?? { status: 500, body: {} };
       return new Response(JSON.stringify(reply.body), { status: reply.status });
-    }) as any, async() => 'device-a', async() => undefined, { warn: () => undefined });
+    }) as any, async() => deviceId, async() => undefined, { warn: () => undefined });
   }
 }
 
@@ -37,7 +37,7 @@ function bridge(cloud: ScriptedCloud, deviceId = 'device-a') {
   const ipc = new FakeIpc();
   new ConversationAgentDmsIpcController(
     ipc,
-    new ConversationAgentDmViewService(cloud.client(), undefined, undefined, undefined, async() => deviceId),
+    new ConversationAgentDmViewService(cloud.client(deviceId)),
     () => () => undefined,
     () => undefined,
   ).register();

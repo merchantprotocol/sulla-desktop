@@ -140,6 +140,11 @@ export class ConversationAgentDmsCloudClient {
     return this.unknownResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
   }
 
+  /** This Desktop's Cloud device id: the same one every DM request carries, so main can mark local participants. */
+  localDeviceId(): Promise<string> {
+    return this.deviceId();
+  }
+
   /** Posts human-authored text into an existing private DM; retries preserve the original idempotency key. */
   async postHumanMessage(dmId: string, request: AgentDmHumanMessagePostRequest): Promise<AgentDmHumanMessagePostResult> {
     const body = {

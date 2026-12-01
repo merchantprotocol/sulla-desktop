@@ -18,8 +18,7 @@ import {
 } from '../shared/conversationAgentDmViewContract';
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 
-type AgentDmReader = Pick<ConversationAgentDmsCloudClient, 'listDms' | 'dmMessages' | 'postHumanMessage'>;
-type DeviceIdReader = () => Promise<string>;
+type AgentDmReader = Pick<ConversationAgentDmsCloudClient, 'listDms' | 'dmMessages' | 'postHumanMessage' | 'localDeviceId'>;
 
 /**
  * Reads and posts the signed-in session's agent DMs for the Conversations screen. Cloud decides which
@@ -31,13 +30,12 @@ export class ConversationAgentDmViewService {
     private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
     private readonly dmIds: ConversationAgentDmIdRule = new ConversationAgentDmIdRule(),
     private readonly sendRequests: ConversationAgentDmHumanMessageRequestRule = new ConversationAgentDmHumanMessageRequestRule(),
-    private readonly deviceId: DeviceIdReader = async() => '',
   ) {}
 
   async list(): Promise<ConversationAgentDmListOutcome> {
     try {
       const summaries = await this.cloud.listDms();
-      const localDeviceId = await this.deviceId().catch(() => '');
+      const localDeviceId = await this.cloud.localDeviceId().catch(() => '');
       const seen = new Set<string>();
       const dms: ConversationAgentDmEntry[] = [];
       for (const summary of summaries) {
