@@ -100,12 +100,12 @@ export class AgentTaskTranscriptReader {
     if (merged.entries.some(entry => entry.tool?.hasMore)) {
       this.addNotice(notices, { kind: 'truncated', text: 'Tool previews are shortened. Open a tool step to read its full redacted payload.' });
     }
-    return {
+    return this.scrubOutput({
       task: transcriptTask,
       entries: merged.entries,
       olderCursor: merged.older ? this.encodeCursor(identity, merged.older) : null,
       notices,
-    };
+    });
   }
 
   async payload(request: AgentTaskTranscriptPayloadRequest): Promise<{ args: string; result: string }> {
@@ -114,7 +114,10 @@ export class AgentTaskTranscriptReader {
     const threadId = task?.threadId || identity.threadId;
     if (!threadId) return { args: '', result: '' };
     const conversation = await this.dependencies.conversations.getByThread(threadId).catch(() => null);
-    return conversation?.log_file ? this.logReader.payload(conversation.log_file, request.entryId) : { args: '', result: '' };
+    const payload = conversation?.log_file
+      ? await this.logReader.payload(conversation.log_file, request.entryId)
+      : { args: '', result: '' };
+    return this.scrubOutput(payload);
   }
 
   /** Never throws: a pruned job or a repository failure falls back to the threadId path. */
@@ -195,12 +198,12 @@ export class AgentTaskTranscriptReader {
         checkin.blockers?.length ? `Blockers: ${ checkin.blockers.join('; ') }` : '',
         typeof checkin.percent === 'number' ? `Progress: ${ checkin.percent }%` : '',
       ].filter(Boolean).join('\n');
-      entries.push({ id: ids.next('checkin', jobId, taskIndex, createdAt, (checkin as unknown as { id?: unknown }).id, text), ts, kind: 'checkin', text: this.secrets.scrub(text) });
+      entries.push({ id: this.secrets.scrub(ids.next('checkin', jobId, taskIndex, createdAt, (checkin as unknown as { id?: unknown }).id, text)), ts, kind: 'checkin', text: this.secrets.scrub(text) });
     }
     for (const message of history.messages ?? []) {
       const createdAt = Number(message.createdAt);
       const ts = this.isoTimestamp(createdAt) ?? new Date(0).toISOString();
-      entries.push({ id: ids.next('steer', jobId, taskIndex, createdAt, message.id, message.message), ts, kind: 'steer', text: this.secrets.scrub(message.message) });
+      entries.push({ id: this.secrets.scrub(ids.next('steer', jobId, taskIndex, createdAt, message.id, message.message)), ts, kind: 'steer', text: this.secrets.scrub(message.message) });
     }
     return entries;
   }
@@ -213,13 +216,14 @@ export class AgentTaskTranscriptReader {
         : task.result === undefined ? '' : this.secrets.stringify(task.result, 2);
     if (!text) return null;
     const ts = this.isoTimestamp(task.returnedAt ?? task.finishedAt ?? job.finishedAt ?? job.createdAt) ?? new Date(0).toISOString();
-    return { id: `result:${ jobId }:${ taskIndex }`, ts, kind: 'result', text: this.secrets.scrub(text) };
+    return { id: this.secrets.scrub(`result:${ jobId }:${ taskIndex }`), ts, kind: 'result', text: this.secrets.scrub(text) };
   }
 
   private encodeCursor(identity: { jobId: string; taskIndex: number; threadId: string }, position: AgentTaskTranscriptMergePosition): string {
     return Buffer.from(JSON.stringify({
-      v: 2, j: identity.jobId, i: identity.taskIndex, h: identity.threadId,
-      o: position.logOffset, t: position.record?.timestamp ?? null, id: position.record?.id ?? null,
+      v: 3, h: this.cursorIdentity(identity), i: identity.taskIndex,
+      o: position.logOffset, t: position.record?.timestamp ?? null,
+      id: position.record ? this.secrets.scrub(position.record.id) : null,
     })).toString('base64url');
   }
 
@@ -227,11 +231,14 @@ export class AgentTaskTranscriptReader {
     try {
       if (typeof cursor !== 'string' || cursor.length > 2048) throw new Error('cursor too long');
       const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-      if (decoded?.v !== 2 || decoded.j !== identity.jobId || decoded.i !== identity.taskIndex || (decoded.h ?? '') !== identity.threadId) throw new Error('invalid cursor');
+      const isCurrentCursor = decoded?.v === 3 && decoded.h === this.cursorIdentity(identity) && decoded.i === identity.taskIndex;
+      // Continue a page created before v3 without returning its embedded identities again.
+      const isLegacyCursor = decoded?.v === 2 && decoded.j === identity.jobId && decoded.i === identity.taskIndex && (decoded.h ?? '') === identity.threadId;
+      if (!isCurrentCursor && !isLegacyCursor) throw new Error('invalid cursor');
       const logOffset = decoded.o === null ? null : Number.isSafeInteger(decoded.o) && decoded.o >= 0 ? decoded.o : undefined;
       const hasRecord = decoded.t !== null || decoded.id !== null;
       if (logOffset === undefined || (hasRecord && (!Number.isFinite(decoded.t) || typeof decoded.id !== 'string'))) throw new Error('invalid cursor');
-      return { logOffset, record: hasRecord ? { timestamp: decoded.t, id: decoded.id } : null };
+      return { logOffset, record: hasRecord ? { timestamp: decoded.t, id: this.secrets.scrub(decoded.id) } : null };
     } catch {
       this.addNotice(notices, { kind: 'truncated', text: 'The transcript page cursor was invalid; showing the newest page again.' });
       return { logOffset: null, record: null };
@@ -246,6 +253,16 @@ export class AgentTaskTranscriptReader {
 
   private addNotice(notices: AgentTaskTranscriptNotice[], notice: AgentTaskTranscriptNotice): void {
     if (!notices.some(existing => existing.kind === notice.kind && existing.text === notice.text)) notices.push(notice);
+  }
+
+  /** Sanitize the complete IPC object, including metadata and future string fields. */
+  private scrubOutput<T>(value: T): T {
+    return this.secrets.redact(value) as T;
+  }
+
+  /** Bind cursors to an identity without serializing the raw job/thread ids into IPC output. */
+  private cursorIdentity(identity: { jobId: string; taskIndex: number; threadId: string }): string {
+    return createHash('sha256').update(JSON.stringify([identity.jobId, identity.taskIndex, identity.threadId])).digest('hex');
   }
 }
 

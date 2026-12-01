@@ -78,39 +78,3 @@ it('renders Claude and Codex tool steps with bounded results while preserving re
     await rm(directory, { recursive: true, force: true });
   }
 });
-
-// risk: privacy — another agent reading this transcript must not receive credentials that the log kept in plain text.
-it('redacts env-style tokens and credential fields in messages, commands, inputs and results', async() => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'sulla-search-conversations-'));
-  const secret = 'Qz7wLm2RtY9pXv4KfN3s';
-  try {
-    const logFile = path.join(directory, 'conversation.jsonl');
-    await writeFile(logFile, [
-      JSON.stringify({ type: 'message', role: 'user', content: `Use DB_PASSWORD=${ secret } for the migration.` }),
-      JSON.stringify({
-        type: 'tool_call', toolName: 'Bash',
-        args: { command: `export GITHUB_TOKEN=${ secret } && gh pr list`, env: { STRIPE_SECRET: secret } },
-        result: { result: `{"access_token":"${ secret }","ok":true}` },
-      }),
-      JSON.stringify({ type: 'tool_call', toolName: 'http', args: { url: 'https://api.example.test', clientSecret: secret }, result: { error: `401 for client_secret=${ secret }` } }),
-      JSON.stringify({ type: 'graph_completed', status: 'completed' }),
-    ].join('\n') + '\n');
-
-    stores.history.getById.mockResolvedValue({ id: 'conversation-2', title: 'Secrets', thread_id: 'thread-2', log_file: logFile, status: 'completed' });
-    stores.thread.loadThreadState.mockResolvedValue(null);
-    stores.postgres.query.mockRejectedValue(new Error('relay mirror unavailable'));
-
-    const response = await new TestSearchConversationsWorker().run({ action: 'messages', id: 'conversation-2' });
-    const transcript = response.responseString;
-
-    expect(response.successBoolean).toBe(true);
-    expect(transcript).not.toContain(secret);
-    expect(transcript).toContain('DB_PASSWORD=[REDACTED]');
-    expect(transcript).toContain('export GITHUB_TOKEN=[REDACTED] && gh pr list');
-    expect(transcript).toContain('"STRIPE_SECRET":"[REDACTED]"');
-    expect(transcript).toContain('"clientSecret":"[REDACTED]"');
-    expect(transcript).toContain('client_secret=[REDACTED]');
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});

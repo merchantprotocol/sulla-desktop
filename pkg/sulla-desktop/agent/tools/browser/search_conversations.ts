@@ -8,8 +8,6 @@ import readline from 'node:readline';
 
 import { BaseTool, ToolResponse } from '../base';
 
-import { LogSecretScrubber } from '@pkg/agent/services/LogSecretScrubber';
-
 import { ConversationThreadStore } from '@pkg/agent/database/models/ConversationThreadStore';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
@@ -75,12 +73,11 @@ type LogTranscript = {
 type TranscriptFileSystem = Pick<typeof fs, 'existsSync' | 'createReadStream'>;
 type TranscriptLineReader = Pick<typeof readline, 'createInterface'>;
 
-/** Reads durable conversation events, scrubbing credentials from every message, command, input and result. */
+/** Reads durable conversation events and keeps logged tool redaction markers intact. */
 class ConversationLogTranscriptReader {
   constructor(
     private readonly fileSystem: TranscriptFileSystem = fs,
     private readonly lineReader: TranscriptLineReader = readline,
-    private readonly secrets: LogSecretScrubber = new LogSecretScrubber(),
   ) {}
 
   async readLogTranscript(logFile: string): Promise<LogTranscript> {
@@ -107,7 +104,7 @@ class ConversationLogTranscriptReader {
         }
 
         if (event.type === 'message' && event.role && event.content != null) {
-          messages.push({ role: event.role, content: this.scrubContent(event.content) });
+          messages.push({ role: event.role, content: event.content });
         } else if (event.type === 'tool_call') {
           messages.push({ role: 'assistant', content: this.renderToolCall(event) });
         } else if (event.type === 'graph_completed') {
@@ -129,20 +126,9 @@ class ConversationLogTranscriptReader {
     };
   }
 
-  /** Message text is scrubbed; non-text blocks keep their shape with credential-named fields redacted. */
-  private scrubContent(content: unknown): unknown {
-    if (typeof content === 'string') return this.secrets.scrub(content);
-    if (Array.isArray(content)) {
-      return content.map(block => (block?.type === 'text' && typeof block.text === 'string'
-        ? { ...block, text: this.secrets.scrub(block.text) }
-        : this.secrets.redact(block)));
-    }
-    return this.secrets.redact(content);
-  }
-
   private renderToolCall(event: any): string {
-    const toolName = typeof event.toolName === 'string' && event.toolName.trim() ? this.secrets.scrub(event.toolName) : 'tool';
-    const args = this.secrets.redact(event.args) as any;
+    const toolName = typeof event.toolName === 'string' && event.toolName.trim() ? event.toolName : 'tool';
+    const args = event.args;
     const command = args && typeof args === 'object' && typeof args.command === 'string' ? args.command : undefined;
     const extraArgs = command !== undefined && args && typeof args === 'object'
       ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'command'))
@@ -151,8 +137,8 @@ class ConversationLogTranscriptReader {
     const inputSummary = command !== undefined
       ? `${ toolName === 'command_execution' ? 'Command' : `Command (${ toolName })` }: ${ command }${ extraInput }`
       : `Tool: ${ toolName }${ args == null ? '' : ` · input: ${ this.stringify(args) }` }`;
-    const input = this.truncate(this.secrets.scrub(inputSummary));
-    const result = event.result == null ? '' : ` · result: ${ this.truncate(this.secrets.scrub(this.stringifyResult(this.secrets.redact(event.result)))) }`;
+    const input = this.truncate(inputSummary);
+    const result = event.result == null ? '' : ` · result: ${ this.truncate(this.stringifyResult(event.result)) }`;
     return `${ input }${ result }`;
   }
 

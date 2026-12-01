@@ -202,6 +202,60 @@ describe('AgentTaskTranscriptReader', () => {
     expect(JSON.stringify({ page, payload })).not.toContain(anthropicToken);
   });
 
+  it('scrubs every returned string and keeps raw identities out of paging cursors', async() => {
+    // risk: privacy — metadata, saved history, ids, and the opaque cursor are all transcript IPC output.
+    fixture = await TranscriptFixture.create();
+    const token = `ghp_${ 'A'.repeat(36) }`;
+    const jobId = `job-${ token }`;
+    fixture.job.parentJobId = `parent-${ token }`;
+    fixture.job.tasks[0].agentId = `agent-${ token }`;
+    fixture.job.tasks[0].label = `Worker ${ token }`;
+    fixture.job.tasks[0].finishedAt = `GITHUB_TOKEN=${ token }`;
+    fixture.job.tasks[0].completion.output = `DB_PASSWORD=${ token }`;
+    fixture.history.get.mockResolvedValue({
+      checkins: [{ step: `Step ${ token }`, summary: `API_KEY=${ token }`, filesTouched: [`file-${ token }`], blockers: [], createdAt: BASE + 250 }],
+      messages: [{ message: `Bearer ${ token }`, createdAt: BASE + 300 }],
+    });
+    await fixture.writeLines([{
+      type: 'tool_call', ts: new Date(BASE + 500).toISOString(), toolName: `tool-${ token }`,
+      args: { command: `echo ${ token }`, clientSecret: token }, result: { result: `Authorization: Bearer ${ token }` },
+    }]);
+
+    const newest = await fixture.reader.page({ jobId, taskIndex: 0, limit: 1 });
+    expect(newest.olderCursor).toBeTruthy();
+    const cursorText = Buffer.from(newest.olderCursor!, 'base64url').toString('utf8');
+    expect(cursorText).not.toContain(jobId);
+    expect(cursorText).not.toContain(token);
+
+    const older = await fixture.reader.page({ jobId, taskIndex: 0, before: newest.olderCursor!, limit: 20 });
+    const olderTool = older.entries.find(entry => entry.kind === 'tool');
+    expect(olderTool).toBeTruthy();
+    const payload = await fixture.reader.payload({ jobId, taskIndex: 0, entryId: olderTool!.id });
+    expect(JSON.stringify({ newest, older, payload })).not.toContain(token);
+    expect(newest.task.label).toContain('[REDACTED TOKEN]');
+    expect(newest.task.parentJobId).toContain('[REDACTED TOKEN]');
+    expect(payload.args).toContain('[REDACTED TOKEN]');
+  });
+
+  it('redacts a token before truncating when the token prefix straddles the preview boundary', async() => {
+    // risk: privacy — truncating first can leave an unrecognizable prefix of a secret token.
+    fixture = await TranscriptFixture.create();
+    const token = `ghp_${ 'B'.repeat(36) }`;
+    const previewBytes = 4 * 1024;
+    const valueStart = JSON.stringify({ command: '' }, null, 2).indexOf('""') + 1;
+    const tokenStart = previewBytes - 16;
+    const command = `${ 'x'.repeat(tokenStart - valueStart - 1) } ${ token }`;
+    await fixture.writeLines([{
+      type: 'tool_call', ts: new Date(BASE).toISOString(), toolName: 'shell', args: { command }, result: 'ok',
+    }]);
+
+    const page = await fixture.reader.page({ jobId: 'job-transcript-1', taskIndex: 0 });
+    const argsPreview = page.entries.find(entry => entry.kind === 'tool')?.tool?.argsPreview ?? '';
+    expect(argsPreview).toContain('[REDACTED TOKEN]');
+    expect(argsPreview).not.toContain('ghp_B');
+    expect(argsPreview).not.toContain(token);
+  });
+
   it('reads a retained log by threadId when its job row has expired, including older pages and tool payloads', async() => {
     // risk: data accuracy — pruning a job must not make its retained conversation inaccessible.
     fixture = await TranscriptFixture.create();
@@ -211,17 +265,23 @@ describe('AgentTaskTranscriptReader', () => {
       { type: 'tool_call', ts: new Date(BASE + 1000).toISOString(), toolName: 'read_file', args: { path: 'README.md' }, result: 'available' },
     ]);
     fixture.jobs.job.mockResolvedValue(undefined);
+    const token = `ghp_${ 'C'.repeat(36) }`;
+    const threadId = `worker-thread-${ token }`;
 
-    const newest = await fixture.reader.page({ threadId: 'worker-thread', limit: 1 });
-    expect(newest.task).toMatchObject({ status: 'unknown', live: false, threadId: 'worker-thread' });
+    const newest = await fixture.reader.page({ threadId, limit: 1 });
+    expect(newest.task).toMatchObject({ status: 'unknown', live: false });
+    expect(newest.task.threadId).toContain('[REDACTED TOKEN]');
+    expect(JSON.stringify(newest)).not.toContain(token);
+    expect(Buffer.from(newest.olderCursor!, 'base64url').toString('utf8')).not.toContain(token);
     expect(newest.entries).toHaveLength(1);
     expect(newest.entries[0].kind).toBe('tool');
     expect(newest.notices).toContainEqual({ kind: 'partial-log', text: 'Job record expired: check-ins and result are not available.' });
-    const payload = await fixture.reader.payload({ threadId: 'worker-thread', entryId: newest.entries[0].id });
+    const payload = await fixture.reader.payload({ threadId, entryId: newest.entries[0].id });
     expect(payload).toEqual({ args: '{\n  "path": "README.md"\n}', result: 'available' });
 
-    const middle = await fixture.reader.page({ threadId: 'worker-thread', before: newest.olderCursor!, limit: 1 });
-    const oldest = await fixture.reader.page({ threadId: 'worker-thread', before: middle.olderCursor!, limit: 1 });
+    const middle = await fixture.reader.page({ threadId, before: newest.olderCursor!, limit: 1 });
+    const oldest = await fixture.reader.page({ threadId, before: middle.olderCursor!, limit: 1 });
+    expect(JSON.stringify({ newest, middle, oldest, payload })).not.toContain(token);
     expect(middle.entries[0].text).toBe('Assistant response');
     expect(oldest.entries[0].kind).toBe('brief');
     expect(new Set([...newest.entries, ...middle.entries, ...oldest.entries].map(entry => entry.id)).size).toBe(3);
