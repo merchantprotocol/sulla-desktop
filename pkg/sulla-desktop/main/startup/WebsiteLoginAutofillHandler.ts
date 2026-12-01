@@ -35,7 +35,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'insecure_page' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable';
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -131,7 +131,9 @@ export class WebsiteLoginAutofillHandler {
       let keyConsumed = false;
       try {
         const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedSiteParts));
-        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, this.isInsecurePage(targetUrl) ? 'insecure_page' : 'fill_failed');
+        // Non-loopback http pages never reach this path (filled from the trusted side above),
+        // so a missing page key here is a fill failure, not an insecure page.
+        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
         if (!tabOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
