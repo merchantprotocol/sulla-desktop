@@ -14,6 +14,7 @@ import { Graph, createHeartbeatGraph, createAgentGraph, createSubconsciousGraph,
 import { saveThreadState, loadThreadState } from '../nodes/ThreadStateStore';
 import { ApprovalService } from './ApprovalService';
 import { ThreadGraphCache } from './ThreadGraphCache';
+import { GraphStateAgentIdentity } from './GraphStateAgentIdentity';
 // Side-effect: ensure tool manifests are registered before any graph runs
 import '../tools/manifests';
 import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
@@ -32,6 +33,7 @@ const registry = new ThreadGraphCache(
   state => approvalService.pendingCount() > 0 || approvalService.pendingQuestionCount() > 0
     || Boolean((state.metadata as any)?.waitingForUser),
 );
+const stateIdentity = new GraphStateAgentIdentity();
 
 // ============================================================================
 // SUBCONSCIOUS MIDDLEWARE — TOOL ASSIGNMENTS
@@ -330,8 +332,9 @@ export const GraphRegistry = {
   }> {
     if (registry.has(threadId)) {
       const cached = registry.get(threadId)!;
-      if (String((cached.state.metadata as any).agentId || cached.state.metadata.wsChannel) === wsChannel) {
+      if (stateIdentity.belongsTo(cached.state, wsChannel)) {
         console.log(`[GraphRegistry] getOrCreate() — cache HIT for threadId="${ threadId }"`);
+        stateIdentity.adopt(cached.state, wsChannel);
         return Promise.resolve(cached as { graph: Graph<AgentGraphState>; state: AgentGraphState });
       }
       console.log(`[GraphRegistry] getOrCreate() — agent changed for threadId="${ threadId }"; rebuilding prompt state`);
@@ -346,8 +349,7 @@ export const GraphRegistry = {
     // Try to restore from ThreadStateStore (Redis / in-memory fallback)
     const saved = await loadThreadState(threadId);
     if (saved) {
-      const savedAgentId = String((saved.metadata as any).agentId || saved.metadata.wsChannel);
-      if (savedAgentId !== wsChannel) {
+      if (!stateIdentity.belongsTo(saved, wsChannel)) {
         const graph = createAgentGraph();
         const state = await buildAgentState(wsChannel, threadId, options);
         state.messages = [...saved.messages] as any;
@@ -357,8 +359,8 @@ export const GraphRegistry = {
       }
       console.log(`[GraphRegistry] getOrCreate() — restored from ThreadStateStore for threadId="${ threadId }", messages=${ saved.messages.length }`);
       const graph = createAgentGraph();
-      // Ensure wsChannel is current (may have changed)
-      saved.metadata.wsChannel = wsChannel;
+      // A log-rebuilt state has no agentId; tools that verify the caller need it.
+      stateIdentity.adopt(saved, wsChannel);
       registry.set(threadId, { graph, state: saved });
       return { graph, state: saved as AgentGraphState };
     }

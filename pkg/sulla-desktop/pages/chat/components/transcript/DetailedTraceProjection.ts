@@ -5,6 +5,7 @@
 
 import type { Message, ToolMessage, ThinkingMessage, MemoryMessage, HeartbeatMessage, ToolApprovalMessage, CitationMessage, SullaMessage } from '../../models/Message';
 import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
+import { RemoteA2aMessagePolicy } from '../../messages/RemoteA2aMessagePolicy';
 import { TranscriptReporting, type TranscriptEntry } from './toolGroups';
 import { SubAgentTraceProjection, type SubAgentTraceInput } from './SubAgentTraceProjection';
 import { TracePayload, TracePayloadSerializer } from './TracePayloadSerializer';
@@ -24,6 +25,7 @@ export class DetailedTraceProjection {
     private readonly toolPayloads = new ToolPayloadRepository(),
     private readonly agentMessages = new A2aCardMarkup(),
     private readonly toolSteps = new ToolStepClock(),
+    private readonly remoteA2a = new RemoteA2aMessagePolicy(),
   ) {}
 
   project(messages: readonly Message[], standardEntries: readonly TranscriptEntry[], subagentInput: SubAgentTraceInput = {}): TraceTurn[] {
@@ -129,6 +131,9 @@ export class DetailedTraceProjection {
   }
 
   private rowsForChannel(message: Extract<Message, { kind: 'channel' }>, anchor: string): TraceRow[] {
+    // A remote agent DM keeps its body in metadata and renders as its own card;
+    // an empty "Received" row would replace that card in Detailed.
+    if (this.remoteA2a.isRemoteA2a(message)) return [];
     const target = `${message.agent} · #${message.channel}`;
     return [{ ...this.row(message.id, 'activity', 'Received', target, 'ok', anchor, message.createdAt), note: message.text }];
   }
