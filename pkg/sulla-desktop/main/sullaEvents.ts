@@ -879,7 +879,7 @@ export function initSullaEvents(): void {
   ipcMainProxy.on('send-hop:log' as any, (_event: unknown, rawPayload: unknown) => {
     const payload = rawPayload as { threadId?: unknown; messageCount?: unknown; route?: unknown; marks?: unknown } | undefined;
     if (typeof payload?.threadId !== 'string' || typeof payload.messageCount !== 'number' || !payload.marks || typeof payload.marks !== 'object') return;
-    const allowedMarks = ['keydown', 'controllerSend', 'adapterStart', 'connectionStatusResolved', 'userBubblePushed', 'userBubblePainted', 'ipcSendIssued', 'thinkingShown', 'firstTokenPainted'];
+    const allowedMarks = ['keydown', 'controllerSend', 'adapterStart', 'connectionStatusResolved', 'userBubblePushed', 'userBubblePainted', 'paintGateTimedOut', 'ipcSendIssued', 'thinkingShown', 'firstTokenPainted'];
     const marks = Object.fromEntries(allowedMarks.filter(key => typeof (payload.marks as any)[key] === 'number').map(key => [key, (payload.marks as any)[key]]));
     const route = payload.route === 'injected' || payload.route === 'queued' || payload.route === 'sent_fresh' ? payload.route as HumanSendPath : undefined;
     Logging.perf.info(`[SendHop] ${ JSON.stringify({ threadId: payload.threadId.slice(0, 100), messageCount: Math.max(0, payload.messageCount), ...(route ? { route } : {}), marks }) }`);

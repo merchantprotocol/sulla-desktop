@@ -116,7 +116,7 @@ export class AgentDmToolService {
       registrationId: entry.registrationId,
       orgId: entry.orgId,
       isSelfDevice: entry.isSelfDevice,
-      isMe: entry.isSelfDevice && !!callerLocalAgentId && entry.localAgentId === callerLocalAgentId,
+      isMe: entry.isSelfDevice && this.support.agentIdentity.sameAgent(entry.localAgentId, callerLocalAgentId),
     };
   }
 

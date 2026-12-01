@@ -25,6 +25,7 @@ import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
+import { PaintOrTimeoutGate } from './PaintOrTimeoutGate';
 import { VoiceAgentRouting } from './VoiceAgentRouting';
 import { VoiceTranscriptTagger } from './VoiceTranscriptTagger';
 import { ChatInterface, type ChatMessage as BackendMessage } from '../../agent/ChatInterface';
@@ -62,6 +63,8 @@ export class PersonaAdapter {
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
+  // Lets the optimistic bubble paint first, but a send never waits on paint.
+  private readonly paintGate = new PaintOrTimeoutGate();
   private supportOptions: PersonaAdapterOptions;
   private ci:           ChatInterface;
   private readonly tabId?: string;
@@ -433,7 +436,8 @@ export class PersonaAdapter {
     hopMarks.thinkingShown = performance.now() - hopOrigin;
     const statusPromise = ipcRenderer.invoke('first-run-ai:connection-status' as any)
       .catch(() => ({ connected: false, loading: true }));
-    await new Promise<void>(resolve => requestAnimationFrame(() => { hopMarks.userBubblePainted = performance.now() - hopOrigin; resolve(); }));
+    const paintOutcome = await this.paintGate.wait();
+    hopMarks[paintOutcome === 'painted' ? 'userBubblePainted' : 'paintGateTimedOut'] = performance.now() - hopOrigin;
     const aiStatus = await statusPromise;
     hopMarks.connectionStatusResolved = performance.now() - hopOrigin;
     if (!aiStatus.loading && !aiStatus.connected) {
