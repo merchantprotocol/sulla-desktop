@@ -77,7 +77,8 @@ import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
 import Logging from '@pkg/utils/logging';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle } from './TurnTiming';
-import type { TurnTimingOutcome, TurnTimingProvider } from './TurnTiming';
+import { TurnTimingRouteLabel } from './TurnTimingRouteLabel';
+import type { TurnTimingOutcome } from './TurnTiming';
 import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
@@ -2408,16 +2409,8 @@ export class BackendGraphWebSocketService {
         : this.resolveRunLocation(state, channelId);
       const tracedProvider = String(state.metadata.agent?.provider || '').trim();
       firstRunTrace('chat', 'chat started', { providerId: tracedProvider || 'primary', runLocation, channelId });
-      const normalizedProvider = tracedProvider.toLowerCase();
-      const timingProvider: TurnTimingProvider = normalizedProvider === 'codex'
-        ? 'codex'
-        : normalizedProvider.includes('claude')
-          ? 'claude'
-          : ['openai', 'anthropic', 'api'].includes(normalizedProvider) ? 'api' : 'other';
-      const selectedModel = state.metadata.agent?.model;
-      const model = timingProvider === 'codex' || timingProvider === 'claude'
-        ? cliPinnedModelId(normalizedProvider, selectedModel) ?? null
-        : typeof selectedModel === 'string' && selectedModel.trim() ? selectedModel.trim() : null;
+      // Dispatch-time guess; BaseNode replaces it with the route the model call actually runs on.
+      const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(tracedProvider, state.metadata.agent?.model);
       const runId = randomUUID();
       const timingContext = new TurnTimingDispatchContext(state.metadata as any, channelId, triggerType, HEARTBEAT_CHANNEL_ID);
       turnTiming = new TurnTiming({
@@ -2425,8 +2418,8 @@ export class BackendGraphWebSocketService {
         perfLog: Logging.perf,
         runId,
         surface: timingContext.surface,
-        provider: timingProvider,
-        model,
+        provider: timingRoute.provider,
+        model: timingRoute.model,
         threadId,
         jobId: timingContext.jobId,
         taskIndex: timingContext.taskIndex,
