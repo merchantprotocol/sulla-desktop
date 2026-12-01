@@ -5,10 +5,12 @@
 import {
   constants,
   createDecipheriv,
-  generateKeyPairSync,
+  generateKeyPair,
   privateDecrypt,
   type KeyObject,
 } from 'node:crypto';
+
+import { promisify } from 'node:util';
 
 import type { BrokerWebsiteLoginFillAction } from '@pkg/vault-broker';
 
@@ -25,16 +27,24 @@ const GCM_TAG_BYTES = 16;
  * Plain-http pages are not secure contexts, so they cannot create the page key
  * the encrypted fill uses. For those pages the main process receives the same
  * vault envelope instead and opens it here. The private key never leaves this
- * object; it is dropped after one open attempt.
+ * object; it is dropped after one open attempt. The pair is generated off the
+ * main thread (libuv pool) so the Electron UI never blocks on RSA keygen.
  */
 export class MainProcessFillKey {
   private privateKey: KeyObject | null;
   private readonly publicKey: KeyObject;
 
-  constructor() {
-    const pair = generateKeyPairSync('rsa', { modulusLength: 2048, publicExponent: 0x10001 });
-    this.privateKey = pair.privateKey;
-    this.publicKey = pair.publicKey;
+  private static readonly generateRsaPair = promisify(generateKeyPair);
+
+  /** Creates a fresh key pair without blocking the calling thread. */
+  static async create(): Promise<MainProcessFillKey> {
+    const pair = await MainProcessFillKey.generateRsaPair('rsa', { modulusLength: 2048, publicExponent: 0x10001 });
+    return new MainProcessFillKey(pair.privateKey, pair.publicKey);
+  }
+
+  private constructor(privateKey: KeyObject, publicKey: KeyObject) {
+    this.privateKey = privateKey;
+    this.publicKey = publicKey;
   }
 
   /** The public half in the JWK shape the vault's envelope cipher accepts. */
