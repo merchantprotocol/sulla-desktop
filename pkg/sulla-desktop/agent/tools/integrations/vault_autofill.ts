@@ -12,6 +12,7 @@ import { getVaultKeyService } from '../../services/VaultKeyService';
 import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
+import { VaultAutofillRefusalText } from './VaultAutofillRefusalText';
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getIntegrationValue'>;
 type AutofillHandlerFactory = (service: WebsiteLoginService, access: AgentCredentialAccess) => WebsiteLoginAutofillHandler;
@@ -23,9 +24,14 @@ interface WebsiteLoginTarget {
   displayNameCandidate: string;
 }
 
+/** BaseTool spreads extra response fields into the ToolResult, so a refusal's readable text rides as `error`. */
+interface VaultAutofillToolResponse extends ToolResponse {
+  error?: string;
+}
+
 interface WebsiteLoginTargetLookup {
   target: WebsiteLoginTarget | null;
-  reason?: 'missing_url' | 'origin_mismatch' | 'not_found';
+  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied';
 }
 
 /**
@@ -46,6 +52,7 @@ export class VaultAutofillWorker extends BaseTool {
     handlerFactory?: AutofillHandlerFactory,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly refusalText: VaultAutofillRefusalText = new VaultAutofillRefusalText(),
   ) {
     super();
     this.serviceProvider = serviceProvider;
@@ -66,10 +73,10 @@ export class VaultAutofillWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const { target, reason } = await this.findTarget(service, input);
+      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
+      const { target, reason } = await this.findTarget(service, input, agentId);
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
         accountId:            target.accountId,
         tabId:                assetId,
@@ -86,7 +93,7 @@ export class VaultAutofillWorker extends BaseTool {
     }
   }
 
-  private async findTarget(service: WebsiteLoginService, input: any): Promise<WebsiteLoginTargetLookup> {
+  private async findTarget(service: WebsiteLoginService, input: any, agentId: string): Promise<WebsiteLoginTargetLookup> {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
@@ -98,6 +105,7 @@ export class VaultAutofillWorker extends BaseTool {
     const accounts = await service.getAccounts('website', { strict: true });
     let missingUrl = false;
     let originMismatch = false;
+    let notAllowed = false;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
@@ -112,6 +120,12 @@ export class VaultAutofillWorker extends BaseTool {
         originMismatch = true;
         continue;
       }
+      // Choosing for the agent: skip logins it may not autofill. A named account still
+      // reaches the handler, which refuses it with policy_denied.
+      if (!requestedAccountId && !await this.mayAutofill(service, account.account_id, agentId)) {
+        notAllowed = true;
+        continue;
+      }
 
       const candidate = typeof account.label === 'string' ? account.label.trim() : '';
       return {
@@ -124,7 +138,20 @@ export class VaultAutofillWorker extends BaseTool {
       };
     }
 
-    return { target: null, reason: originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
+    return { target: null, reason: notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
+  }
+
+  /** Same metadata rule the fill handler enforces; a read failure propagates and fails closed. */
+  private async mayAutofill(service: WebsiteLoginService, accountId: string, agentId: string): Promise<boolean> {
+    const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
+    const agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
+    const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
+    const level = this.credentialAccess.levelFor({
+      storedLevel: agents === null ? 'none' : access?.value,
+      agentId,
+      agents:      agents === null ? undefined : agents,
+    });
+    return level === 'autofill' || level === 'full';
   }
 
   private displayNameFrom(candidate: string): string {
@@ -137,13 +164,15 @@ export class VaultAutofillWorker extends BaseTool {
     accountName: string,
     origin: string,
     reason?: string,
-  ): ToolResponse {
+  ): VaultAutofillToolResponse {
     const result = { filled, accountName, origin };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
     return {
       successBoolean: filled,
       responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }`,
       result: reason ? { ...result, reason } : result,
+      // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
+      ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin) }),
     };
   }
 }

@@ -3,7 +3,7 @@ import { runInNewContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 
@@ -16,6 +16,8 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
 import type { IntegrationAccount, IntegrationValue } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
+import { integrationsToolManifests } from '../../../tools/integrations/manifests';
+import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 
@@ -26,36 +28,35 @@ interface LoginFixture {
 }
 
 class InMemoryWebsiteLoginService {
-  private readonly account: IntegrationAccount;
-  private readonly values: Record<string, string>;
+  private readonly fixtures: LoginFixture[];
 
-  constructor(fixture: LoginFixture) {
-    this.account = {
-      integration_id: 'website',
-      account_id: fixture.accountId,
-      label: fixture.label,
-      active: false,
-      connected: true,
-    };
-    this.values = fixture.values;
+  constructor(...fixtures: LoginFixture[]) {
+    this.fixtures = fixtures;
   }
 
   async initialize(): Promise<void> {}
 
   async getAccounts(_integrationId: string): Promise<IntegrationAccount[]> {
-    return [this.account];
+    return this.fixtures.map(fixture => ({
+      integration_id: 'website',
+      account_id: fixture.accountId,
+      label: fixture.label,
+      active: false,
+      connected: true,
+    }));
   }
 
-  async getIntegrationValue(_integrationId: string, property: string, _accountId?: string): Promise<IntegrationValue | null> {
-    const value = this.values[property];
-    return value === undefined ? null : this.value(property, value);
+  async getIntegrationValue(_integrationId: string, property: string, accountId?: string): Promise<IntegrationValue | null> {
+    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId) ?? this.fixtures[0];
+    const value = fixture?.values[property];
+    return value === undefined ? null : this.value(fixture.accountId, property, value);
   }
 
-  private value(property: string, value: string): IntegrationValue {
+  private value(accountId: string, property: string, value: string): IntegrationValue {
     return {
       value_id: -1,
       integration_id: 'website',
-      account_id: this.account.account_id,
+      account_id: accountId,
       property,
       value,
       is_default: false,
@@ -72,10 +73,15 @@ class FakeTabViewManager {
   private executionCount = 0;
   private readonly pageWindow: Record<string, any>;
 
-  constructor(public targetUrl = 'https://login.example.test/sign-in', private readonly availableAssetId = 'tab-one') {
+  constructor(
+    public targetUrl = 'https://login.example.test/sign-in',
+    private readonly availableAssetId = 'tab-one',
+    secureContext = true,
+  ) {
     const location = new URL(targetUrl);
     this.pageWindow = {
-      crypto: webcrypto,
+      // Plain-http pages are not secure contexts, so the page has no WebCrypto.
+      crypto: secureContext ? webcrypto : undefined,
       atob: globalThis.atob,
       location: {
         origin: location.origin,
@@ -122,10 +128,20 @@ class InMemoryWebsiteLoginFillBroker {
   }
 }
 
+const autofillManifest = integrationsToolManifests.find(manifest => manifest.name === 'vault_autofill')!;
+
 class TestVaultAutofillWorker extends VaultAutofillWorker {
   async fill(input: unknown, agentId = 'qa-agent') {
-    this.setState({ metadata: { routedAgentId: agentId } } as any);
+    this.setState({ metadata: { agentId } } as any);
     return this._validatedCall(input);
+  }
+
+  /** The real BaseTool entry point ToolExecutor and the relay tunnel call. */
+  async invokeAs(input: unknown, agentId = 'qa-agent') {
+    this.name = autofillManifest.name;
+    this.schemaDef = autofillManifest.schemaDef ?? {};
+    this.metadata = { category: 'vault', operationTypes: autofillManifest.operationTypes };
+    return this.invoke(input, { metadata: { agentId } } as any);
   }
 }
 
@@ -140,6 +156,8 @@ function createWorker(options: {
   targetUrl?: string;
   unlocked?: boolean;
   executeResult?: unknown;
+  secureContext?: boolean;
+  extraLogins?: LoginFixture[];
 } = {}) {
   const service = new InMemoryWebsiteLoginService({
     accountId: 'account-17',
@@ -152,7 +170,10 @@ function createWorker(options: {
       password,
     },
   });
-  const tabs = new FakeTabViewManager(options.targetUrl);
+  const loginService = options.extraLogins
+    ? new InMemoryWebsiteLoginService(...options.extraLogins, ...(service as any).fixtures)
+    : service;
+  const tabs = new FakeTabViewManager(options.targetUrl, 'tab-one', options.secureContext ?? true);
   if (options.executeResult !== undefined) tabs.executeResult = options.executeResult;
   const access = new AgentCredentialAccess();
   const broker = new InMemoryWebsiteLoginFillBroker();
@@ -163,9 +184,9 @@ function createWorker(options: {
     credentialAccess,
     () => broker,
   );
-  const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, access);
+  const worker = new TestVaultAutofillWorker(() => loginService as any, handlerFactory, access);
 
-  return { worker, service, tabs, broker };
+  return { worker, service: loginService, tabs, broker };
 }
 
 describe('VaultAutofillWorker', () => {
@@ -173,6 +194,12 @@ describe('VaultAutofillWorker', () => {
     loggingMock.log.mockClear();
     loggingMock.warn.mockClear();
     loggingMock.error.mockClear();
+    // The human already allowed vault/autofill; these tests cover what the tool returns after that.
+    toolDecisionPort.register({ requiresApproval: async() => false, request: async() => { throw new Error('not expected in this test') } } as any);
+  });
+
+  afterEach(() => {
+    toolDecisionPort.register(new UnavailableToolDecisionPort());
   });
 
   // risk: sign-in and credential egress
@@ -380,5 +407,69 @@ describe('VaultAutofillWorker', () => {
       if (oldMode === undefined) delete process.env.SULLA_VAULT_MODE;
       else process.env.SULLA_VAULT_MODE = oldMode;
     }
+  });
+  // risk: sign-in — every refusal must tell the calling agent why, not a generic tool failure (F1).
+  it.each([
+    ['not allowed', { access: 'none' }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Not allowed: /],
+    ['not allowed for a named login', { access: 'metadata' }, { assetId: 'tab-one', account_id: 'account-17' }, /^Not allowed: /],
+    ['no matching login', {}, { assetId: 'tab-one', account_id: 'missing-account' }, /^No matching login: /],
+    ['wrong site', { targetUrl: 'https://sub.login.example.test/sign-in' }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Wrong site: /],
+    ['page not secure', { targetUrl: 'http://login.example.test/sign-in', secureContext: false }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Page not secure: /],
+    ['fill failed', { executeResult: false }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Fill failed: /],
+  ] as const)('returns readable refusal text through BaseTool for %s', async(_label, options, input, expected) => {
+    const { worker, tabs } = createWorker(options as any);
+
+    const result = await worker.invokeAs(input);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(expected);
+    expect(result.error).not.toBe('Desktop tool failed');
+    for (const secretOrId of [username, password, 'account-17']) {
+      expect(result.error).not.toContain(secretOrId);
+      expect(JSON.stringify(result)).not.toContain(username);
+      expect(JSON.stringify(result)).not.toContain(password);
+    }
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+  });
+
+  // risk: sign-in — a successful fill keeps its structured result and adds no error text.
+  it('returns the structured fill result without error text when the fill succeeds', async() => {
+    const { worker } = createWorker();
+
+    const result = await worker.invokeAs({ assetId: 'tab-one', origin: 'https://login.example.test' });
+
+    expect(result.success).toBe(true);
+    expect(result.error).toBeUndefined();
+    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+  });
+
+  // risk: permissions/RBAC — choosing a login must skip ones this agent may not autofill (findTarget).
+  it('skips metadata-only and no-access logins for the host and fills the one this agent may autofill', async() => {
+    const restricted = (accountId: string, access: string): LoginFixture => ({
+      accountId,
+      label: `Restricted ${ access }`,
+      values: { website_url: 'https://login.example.test/', llm_access: access, agents: JSON.stringify(['qa-agent']), username, password },
+    });
+    const { worker, tabs, broker } = createWorker({ extraLogins: [restricted('metadata-login', 'metadata'), restricted('none-login', 'none')] });
+
+    const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
+
+    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(broker.requests.map(request => request.accountId)).toEqual(['account-17']);
+    expect(tabs.filledFields).toEqual({ username, password });
+  });
+
+  // risk: permissions/RBAC — skipping must not turn a refused login into someone else's, and the agent learns why.
+  it('refuses with not allowed when every login for the host is closed to this agent', async() => {
+    const { worker, tabs, broker } = createWorker({ agents: JSON.stringify(['other-agent']), extraLogins: [{
+      accountId: 'metadata-login', label: 'Restricted', values: { website_url: 'https://login.example.test/', llm_access: 'metadata', username, password },
+    }] });
+
+    const result = await worker.invokeAs({ assetId: 'tab-one', origin: 'https://login.example.test' });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/^Not allowed: /);
+    expect(broker.requests).toHaveLength(0);
+    expect(tabs.scripts).toHaveLength(0);
   });
 });

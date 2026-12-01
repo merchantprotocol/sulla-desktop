@@ -30,7 +30,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'invalid_request' | 'unavailable';
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'insecure_page' | 'invalid_request' | 'unavailable';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -109,7 +109,7 @@ export class WebsiteLoginAutofillHandler {
       let keyConsumed = false;
       try {
         const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedSiteParts));
-        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
+        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, this.isInsecurePage(targetUrl) ? 'insecure_page' : 'fill_failed');
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
         if (!tabOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
@@ -156,6 +156,14 @@ export class WebsiteLoginAutofillHandler {
     }
 
     return { allowed, filled, accountNameSafe, ...(reason ? { reason } : {}) };
+  }
+
+  /** Plain-http pages outside loopback are not secure contexts, so the page key cannot be created. */
+  private isInsecurePage(url: string): boolean {
+    const site = this.websiteLoginMetadata.sitePartsFrom(url);
+    if (!site || site.protocol !== 'http:') return false;
+    const host = site.hostname.toLowerCase();
+    return !(host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(\.\d{1,3}){3}$/.test(host));
   }
 
   private isPublicKey(value: unknown): boolean {

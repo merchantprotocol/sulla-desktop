@@ -80,6 +80,12 @@ export class PostgresVaultItemRepository {
          WHERE owner_user_id=$1 AND integration_ref=$2 AND deleted_at IS NULL LIMIT 1`, values);
   }
 
+  /** Agent update that also moves agent_policy (only its sites change) with the ciphertext, atomically. */
+  updateOwnedCiphertextAndPolicyIfRevision<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
+    return client.query<T>(`UPDATE items SET ciphertext=$1,encrypted_item_key=$2,agent_policy=$3,revision=revision+1,updated_at=now()
+           WHERE id=$4 AND owner_user_id=$5 AND revision=$6 AND deleted_at IS NULL RETURNING revision`, values);
+  }
+
   updateCiphertextIfRevision<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`UPDATE items SET ciphertext=$1,encrypted_item_key=$2,revision=revision+1,updated_at=now() WHERE id=$3 AND revision=$4 RETURNING revision`, values);
   }
@@ -194,6 +200,11 @@ export class PostgresVaultAuditLogRepository {
   recordAgentCreated<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`INSERT INTO audit_log(actor_user_id,item_id,action,pod_id,metadata,blocked)
            VALUES ($1,$2,'agent_vault_item_created',$3,$4,false)`, values);
+  }
+
+  /** Any agent created this item (its audit trail starts with an agent write, not a human one). */
+  wasCreatedByAnyAgent<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
+    return client.query<T>(`SELECT 1 FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_created' LIMIT 1`, values);
   }
 
   wasCreatedByAgentForUpdate<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {

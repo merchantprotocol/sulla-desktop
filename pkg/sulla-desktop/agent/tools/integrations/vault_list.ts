@@ -33,7 +33,7 @@ export class VaultListWorker extends BaseTool {
       await service.initialize();
 
       const accounts = await service.getAccounts('website', { strict: true });
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
+      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
       const visibleAccounts: Array<{ name: string; origin: string }> = [];
 
       for (const acct of accounts) {
