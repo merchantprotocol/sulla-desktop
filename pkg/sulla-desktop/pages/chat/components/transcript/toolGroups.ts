@@ -13,6 +13,7 @@ import { A2aCardMarkup } from '../../messages/a2aCardMarkup';
 import type { Message, ToolMessage } from '../../models/Message';
 import type { ReportingLevel } from '../../models/ReportingLevel';
 import { BriefReplySelector } from './BriefReplySelector';
+import { RestatedReplyFilter } from './RestatedReplyFilter';
 
 export type CardMessage = Exclude<Message, { kind: 'thinking' | 'tool' }>;
 type Classification = { label: string; level: ReportingLevel; essential?: true };
@@ -62,6 +63,7 @@ export class TranscriptReporting {
   constructor(
     private readonly agentMessages = new A2aCardMarkup(),
     private readonly briefReplySelector = new BriefReplySelector(),
+    private readonly restatedReplyFilter = new RestatedReplyFilter(),
   ) {}
 
   /** Project one active thread, never reorder or change its retained messages. */
@@ -77,9 +79,13 @@ export class TranscriptReporting {
     const seen = new Set<string>();
     const decisionsById = new Map(decisionRecords.map(record => [record.id, record]));
     const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages, runIsLive) : undefined;
+    // Standard/Detailed show every streamed segment, so an interim bubble the
+    // model restated in its final answer would read as a duplicate reply.
+    const restatedIds = this.showsStreamingText(level) ? this.restatedReplyFilter.hiddenIds(messages) : undefined;
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
+      if (restatedIds?.has(message.id)) continue;
       for (const entry of this.project(message, level, needsHumanDecision, viewLevel)) {
         if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById, legacyFinalReplyIds)) entries.push(entry);
       }
