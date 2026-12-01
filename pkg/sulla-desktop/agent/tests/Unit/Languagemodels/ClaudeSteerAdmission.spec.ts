@@ -20,6 +20,7 @@ import { injectSteer, onSteer, pendingSteers, reofferPendingSteers, requeuePendi
  */
 class LiveClaudeTurn {
   readonly stdin: string[] = [];
+  failNextWrite = false;
   readonly tools = new ClaudeToolEventTracker({ onToolStarted: () => reofferPendingSteers(this.state) });
   private readonly admission = new ClaudeSteerAdmission(() => this.tools.pendingCount);
   private readonly unsubscribe: () => void;
@@ -27,7 +28,12 @@ class LiveClaudeTurn {
   constructor(readonly state: { messages: ChatMessage[]; metadata: Record<string, any> }) {
     this.unsubscribe = onSteer(state, (message) => {
       if (!this.admission.admits(message)) return false;
+      if (this.failNextWrite) {
+        this.failNextWrite = false;
+        return false;
+      }
       this.stdin.push(String(message.content));
+      this.admission.recordWritten(message);
       return true;
     });
   }
@@ -37,6 +43,18 @@ class LiveClaudeTurn {
 
 function thread() {
   return { messages: [{ role: 'user', content: 'What is the status of the epic?' }] as ChatMessage[], metadata: {} };
+}
+
+function subAgentCompletion(): ChatMessage {
+  return {
+    role:     'user',
+    content:  '[Sub-agent result helper-job-1] Worker finished',
+    metadata: {
+      source:          'sub_agent_completion',
+      inputSource:     'system',
+      parentInputWait: [{ kind: 'completion', threadId: 'parent-thread', inputId: 'completion:helper-job-1:0', queuedAtMs: 100, deferredAtMs: 200 }],
+    },
+  } as ChatMessage;
 }
 
 function decisionNotice(): ChatMessage {
@@ -113,5 +131,66 @@ describe('ClaudeSteerAdmission — system input never becomes a follow-up turn a
     expect(turn.stdin).toEqual(['Also check the iOS build']);
     expect(pendingSteers(state)).toHaveLength(0);
     turn.end();
+  });
+
+  // risk: duplicate delivery — a sub-agent completion stays pending after its stdin write until
+  // the provider confirms the boundary; the next tool start must not write it to Claude again.
+  it('writes a parent-input-wait completion exactly once across later tool starts', () => {
+    const state = thread();
+    const turn = new LiveClaudeTurn(state);
+    turn.tools.noteStart('toolu_1', 'Bash', { command: 'git status' });
+
+    injectSteer(state, subAgentCompletion());
+    expect(turn.stdin).toHaveLength(1);
+    expect(pendingSteers(state)).toHaveLength(1);
+
+    turn.tools.noteStart('toolu_2', 'Bash', { command: 'ls' });
+    turn.tools.noteStart('toolu_3', 'Read', { file_path: 'README.md' });
+
+    expect(turn.stdin).toHaveLength(1);
+    expect(turn.stdin[0]).toContain('helper-job-1');
+    turn.end();
+  });
+
+  // risk: duplicate delivery — a completion held back while Claude writes is written once at the
+  // first tool start, never again at later ones.
+  it('writes a held completion once at the first tool start and not at the next', () => {
+    const state = thread();
+    const turn = new LiveClaudeTurn(state);
+    injectSteer(state, subAgentCompletion());
+    expect(turn.stdin).toEqual([]);
+
+    turn.tools.noteStart('toolu_1', 'Bash', {});
+    turn.tools.noteStart('toolu_2', 'Bash', {});
+
+    expect(turn.stdin).toHaveLength(1);
+    turn.end();
+  });
+
+  // risk: lost input — a steer whose stdin write failed was never delivered and must be retried.
+  it('retries a steer whose stdin write failed at the next tool start', () => {
+    const state = thread();
+    const turn = new LiveClaudeTurn(state);
+    turn.failNextWrite = true;
+    turn.tools.noteStart('toolu_1', 'Bash', {});
+    injectSteer(state, subAgentCompletion());
+    expect(turn.stdin).toEqual([]);
+
+    turn.tools.noteStart('toolu_2', 'Bash', {});
+
+    expect(turn.stdin).toHaveLength(1);
+    turn.end();
+  });
+
+  // risk: duplicate delivery — the same completion re-read as a copied message object
+  // (same parent-input id) is still the input already written this turn.
+  it('does not write a copy of an already-written completion again', () => {
+    const admission = new ClaudeSteerAdmission(() => 1);
+    const written = subAgentCompletion();
+    admission.recordWritten(written);
+
+    expect(admission.admits(written)).toBe(false);
+    expect(admission.admits(structuredClone(written))).toBe(false);
+    expect(admission.admits(decisionNotice())).toBe(true);
   });
 });

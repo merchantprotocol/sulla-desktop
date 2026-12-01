@@ -1518,6 +1518,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           } catch {
             return false;
           }
+          steerAdmission.recordWritten(message);
           steersInFlight.push({ content, message });
           liveness.touch();
           emitActivity('Steering Claude with your message…', 'status');
