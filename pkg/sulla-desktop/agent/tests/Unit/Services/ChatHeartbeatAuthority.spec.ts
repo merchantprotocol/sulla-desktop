@@ -65,13 +65,18 @@ describe('durable chat heartbeat', () => {
     const [legacyOn] = await f.store.all();
     f.legacy.mockResolvedValue([legacyOn]);
     await vi.advanceTimersByTimeAsync(4 * MINUTE);
+    // Vitest resets the fake clock with its timers; a process restart does not reset wall time.
+    const restartedAt = Date.now();
     vi.clearAllTimers();
+    vi.setSystemTime(restartedAt);
     f.service = f.restart();
     expect(await f.service.read('a')).toMatchObject({ nextAt: initial.nextAt, expiresAt: initial.expiresAt });
     await vi.advanceTimersByTimeAsync(6 * MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
     await f.write('human', null);
+    const offRestartedAt = Date.now();
     vi.clearAllTimers();
+    vi.setSystemTime(offRestartedAt);
     f.service = f.restart();
     expect(await f.service.read('a')).toMatchObject({ enabled: false, actor: 'human' });
     await vi.advanceTimersByTimeAsync(20 * MINUTE);
