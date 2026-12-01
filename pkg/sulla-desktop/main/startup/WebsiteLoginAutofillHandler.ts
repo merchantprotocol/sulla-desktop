@@ -6,7 +6,9 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import Logging from '@pkg/utils/logging';
 
-import type { IntegrationService } from '@pkg/agent/services/IntegrationService';
+import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
+import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
@@ -28,6 +30,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'invalid_request' | 'unavailable';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -36,8 +39,8 @@ type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'ex
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
- * in-process agent tool. Metadata policy and origin validation stay in the
- * main process; the vault prepares a page-encrypted action for the final fill.
+ * in-process agent tool. Metadata policy stays in the main process; Desktop
+ * and Vault both recheck the shared site matcher before a page-encrypted fill.
  */
 export class WebsiteLoginAutofillHandler {
   constructor(
@@ -46,43 +49,58 @@ export class WebsiteLoginAutofillHandler {
     private readonly vaultIsUnlocked: () => boolean,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly brokerProvider: () => WebsiteLoginFillBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
     const accountId = typeof input?.accountId === 'string' ? input.accountId.trim() : '';
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
-    if (!accountId || !tabId) return this.finish(accountId, true, false);
+    if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
     try {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId);
-      const savedOrigin = this.originFrom(websiteUrl?.value);
-      if (!savedOrigin) return this.finish(accountId, true, false);
+      let websiteUrl: IntegrationValue | null;
+      try {
+        websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { strict: true });
+      } catch {
+        return this.finish(accountId, false, false, false, 'metadata_unavailable');
+      }
+      const savedSite = websiteUrl?.value;
+      const savedOrigin = this.websiteLoginMetadata.originFrom(savedSite);
+      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
+      if (!savedOrigin || !savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
 
       if (input.origin !== undefined) {
-        const requestedOrigin = this.originFrom(input.origin);
-        if (!requestedOrigin || requestedOrigin !== savedOrigin) return this.finish(accountId, true, false);
+        if (!this.websiteLoginMetadata.matchesSite(savedSite, input.origin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
       }
 
-      const accessValue = await service.getIntegrationValue('website', 'llm_access', accountId);
-      const agentsValue = await service.getIntegrationValue('website', 'agents', accountId);
-      const agents = this.agentAllowListFrom(agentsValue?.value);
+      let accessValue: IntegrationValue | null;
+      let agentsValue: IntegrationValue | null;
+      try {
+        accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
+        agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
+      } catch {
+        // A metadata read failure must not be confused with a legacy absent allow-list.
+        return this.finish(accountId, false, false, false, 'metadata_unavailable');
+      }
+      const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
       const level = this.credentialAccess.levelFor({
         storedLevel: agents === null ? 'none' : accessValue?.value,
         agentId:     input.agentId?.trim() || 'sulla',
         agents:      agents === null ? undefined : agents,
       });
-      if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false);
-      if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false);
+      if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false, false, 'policy_denied');
+      if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false, false, 'vault_locked');
 
       // The supplied assetId must identify an existing tab exactly. No active-tab or fuzzy fallback.
       const webContents = this.tabViewManager.getWebContents(tabId);
-      if (!webContents) return this.finish(accountId, true, false);
+      if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
 
-      const targetOrigin = this.originFrom(webContents.getURL());
-      if (!targetOrigin || targetOrigin !== savedOrigin) return this.finish(accountId, true, false);
+      const targetUrl = webContents.getURL();
+      const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
+      if (!targetOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, targetUrl)) return this.finish(accountId, false, false, false, 'origin_mismatch');
 
       // The renderer creates the private half and only returns its public JWK.
       // The vault encrypts the credential for that key; the main process relays
@@ -90,65 +108,54 @@ export class WebsiteLoginAutofillHandler {
       const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
       let keyConsumed = false;
       try {
-        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedOrigin));
-        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false);
+        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedSiteParts));
+        if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
 
+        const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
+        if (!tabOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
         const action = await this.brokerProvider().prepareWebsiteLoginFill(
           accountId,
           publicKey,
+          tabOrigin,
           input.displayNameCandidate,
         );
-        if (!this.isPreparedAction(action)) return this.finish(accountId, true, false);
+        if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
-        if (this.originFrom(webContents.getURL()) !== savedOrigin) return this.finish(accountId, true, false);
+        if (!this.websiteLoginMetadata.matchesSite(savedSite, webContents.getURL())) return this.finish(accountId, false, false, false, 'origin_mismatch');
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
-          this.buildFillScript(keySlot, savedOrigin, action),
+          this.buildFillScript(keySlot, savedSiteParts, action),
         );
         keyConsumed = true;
 
-        return this.finish(accountId, true, executionResult === true, action.accountNameSafe);
+        const filled = executionResult === true;
+        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
       } finally {
         if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
       }
     } catch {
       // Neither exception messages nor the raw page result are safe to log or return.
-      return this.finish(accountId, true, false);
+      return this.finish(accountId, true, false, false, 'unavailable');
     }
   }
 
-  private finish(accountId: string, allowed: boolean, filled: boolean, accountNameSafe = false): WebsiteLoginAutofillResult {
+  private finish(
+    accountId: string,
+    allowed: boolean,
+    filled: boolean,
+    accountNameSafe = false,
+    reason?: WebsiteLoginAutofillResult['reason'],
+  ): WebsiteLoginAutofillResult {
     if (accountId) {
       // Legacy account IDs can encode usernames; keep the audit reference opaque.
       const accountRef = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
       console.log(`[Vault] Autofill ${ filled ? 'succeeded' : 'failed' } for account ${ accountRef }`);
     }
 
-    return { allowed, filled, accountNameSafe };
-  }
-
-  /** Parse only; AgentCredentialAccess remains the single allow-list policy gate. */
-  private agentAllowListFrom(value: string | undefined): readonly string[] | null | undefined {
-    if (value === undefined || value.trim() === '') return undefined;
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return Array.isArray(parsed) && parsed.every(agentId => typeof agentId === 'string') ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private originFrom(value: string | undefined): string | null {
-    if (!value) return null;
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-    } catch {
-      return null;
-    }
+    return { allowed, filled, accountNameSafe, ...(reason ? { reason } : {}) };
   }
 
   private isPublicKey(value: unknown): boolean {
@@ -175,13 +182,20 @@ export class WebsiteLoginAutofillHandler {
   }
 
   /** Returns a public JWK only; the private key never crosses the renderer boundary. */
-  private buildKeySetupScript(keySlot: string, origin: string): string {
+  private buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts): string {
+    const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     return `
       (async function() {
         var keySlot = ${ JSON.stringify(keySlot) };
+        var matchesSite = ${ matchesSiteSource };
+        var savedSite = ${ JSON.stringify(savedSite) };
         try {
           var bridge = window.sullaBridge;
-          if (window.location.origin !== ${ JSON.stringify(origin) } || !window.crypto || !window.crypto.subtle ||
+          if (!matchesSite(savedSite, {
+            protocol: window.location.protocol,
+            hostname: window.location.hostname,
+            port: window.location.port
+          }) || !window.crypto || !window.crypto.subtle ||
               !bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return null;
           var form = bridge.detectLoginForm();
           if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return null;
@@ -203,7 +217,8 @@ export class WebsiteLoginAutofillHandler {
   }
 
   /** Decrypts only inside the target page and returns the bridge's boolean. */
-  private buildFillScript(keySlot: string, origin: string, action: BrokerWebsiteLoginFillAction): string {
+  private buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction): string {
+    const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const encryptedAction = JSON.stringify({
       version: action.version,
       encryptedKey: action.encryptedKey,
@@ -214,6 +229,8 @@ export class WebsiteLoginAutofillHandler {
       (async function() {
         var keySlot = ${ JSON.stringify(keySlot) };
         var privateKey = window[keySlot];
+        var matchesSite = ${ matchesSiteSource };
+        var savedSite = ${ JSON.stringify(savedSite) };
         try { delete window[keySlot]; } catch {}
         var aesKey = null;
         var wrappedKey = null;
@@ -223,7 +240,11 @@ export class WebsiteLoginAutofillHandler {
         var plaintext = '';
         var credentials = null;
         try {
-          if (!privateKey || !window.crypto || !window.crypto.subtle || window.location.origin !== ${ JSON.stringify(origin) }) return false;
+          if (!privateKey || !window.crypto || !window.crypto.subtle || !matchesSite(savedSite, {
+            protocol: window.location.protocol,
+            hostname: window.location.hostname,
+            port: window.location.port
+          })) return false;
           var action = ${ encryptedAction };
           var decode = function(value) {
             var binary = window.atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));

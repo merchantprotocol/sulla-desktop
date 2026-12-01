@@ -134,6 +134,7 @@ export class LocalVaultBrokerClient {
   async prepareWebsiteLoginFill(
     accountId: string,
     publicKey: unknown,
+    tabOrigin: string,
     displayNameCandidate?: string,
     signal?: AbortSignal,
   ): Promise<BrokerWebsiteLoginFillAction> {
@@ -142,12 +143,14 @@ export class LocalVaultBrokerClient {
     }
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId) ||
         !publicKey || typeof publicKey !== 'object' || Array.isArray(publicKey) ||
+        typeof tabOrigin !== 'string' || !tabOrigin.trim() ||
         (displayNameCandidate !== undefined && typeof displayNameCandidate !== 'string')) {
       throw new VaultBrokerError('invalid_operation', 'Website login fill request is invalid', 400);
     }
     const response = await this.request('/v1/broker/website-login/fill-action', 'POST', {
       accountId,
       publicKey,
+      tabOrigin,
       displayNameCandidate,
     }, signal, this.transport, this.desktopApprovalIdentity);
     return response.json() as Promise<BrokerWebsiteLoginFillAction>;

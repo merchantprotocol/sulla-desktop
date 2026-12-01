@@ -34,12 +34,12 @@ describe('LocalVaultBrokerClient stream routing', () => {
     );
     const publicKey = { kty: 'RSA', alg: 'RSA-OAEP-256', n: 'public-modulus', e: 'AQAB', key_ops: ['encrypt'] };
 
-    const result = await client.prepareWebsiteLoginFill('account-17', publicKey, 'Personal mail');
+    const result = await client.prepareWebsiteLoginFill('account-17', publicKey, 'https://login.example.test', 'Personal mail');
 
     expect(transport).toHaveBeenCalledTimes(1);
     expect(transport.mock.calls[0][0]).toBe('https://127.0.0.1:30135/v1/broker/website-login/fill-action');
     expect(requestHeaders).toMatchObject({ authorization: 'Bearer approval-fixture', 'x-sulla-service-id': 'sulla-desktop-approval' });
-    expect(requestBody).toEqual({ accountId: 'account-17', publicKey, displayNameCandidate: 'Personal mail' });
+    expect(requestBody).toEqual({ accountId: 'account-17', publicKey, tabOrigin: 'https://login.example.test', displayNameCandidate: 'Personal mail' });
     expect(result).toEqual(action);
     expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'ciphertext', 'encryptedKey', 'iv', 'version']);
   });
@@ -53,7 +53,7 @@ describe('LocalVaultBrokerClient stream routing', () => {
       transport,
     );
 
-    await expect(client.prepareWebsiteLoginFill('account-17', { kty: 'RSA' })).rejects.toMatchObject({
+    await expect(client.prepareWebsiteLoginFill('account-17', { kty: 'RSA' }, 'https://login.example.test')).rejects.toMatchObject({
       code: 'vault_unavailable',
       status: 503,
     });

@@ -5,6 +5,7 @@
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
+import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
@@ -21,6 +22,7 @@ export class VaultListWorker extends BaseTool {
   constructor(
     private readonly serviceProvider: () => VaultListIntegrationService = getIntegrationService,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {
     super();
   }
@@ -30,18 +32,22 @@ export class VaultListWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const accounts = await service.getAccounts('website');
+      const accounts = await service.getAccounts('website', { strict: true });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
       const visibleAccounts: Array<{ name: string; origin: string }> = [];
 
       for (const acct of accounts) {
-        const formValues = await service.getFormValues('website', acct.account_id);
+        const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
           storedValues[fv.property] = fv.value;
         }
 
-        const agents = this.agentAllowListFrom(storedValues['agents']);
+        const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
+        const websiteUrl = storedValues['website_url'];
+        const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
+        if (!origin) continue;
+
         const llmAccess = this.credentialAccess.levelFor({
           storedLevel: agents === null ? 'none' : storedValues['llm_access'],
           agentId,
@@ -54,7 +60,7 @@ export class VaultListWorker extends BaseTool {
 
         visibleAccounts.push({
           name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
-          origin: this.originFrom(storedValues['website_url']),
+          origin,
         });
       }
 
@@ -76,32 +82,6 @@ export class VaultListWorker extends BaseTool {
         successBoolean: false,
         responseString: 'Unable to list website credentials.',
       };
-    }
-  }
-
-  /** A missing allow-list keeps legacy accounts available; malformed lists fail closed. */
-  private agentAllowListFrom(value: string | undefined): readonly string[] | null | undefined {
-    if (value === undefined || value.trim() === '') return undefined;
-
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return Array.isArray(parsed) && parsed.every(agentId => typeof agentId === 'string')
-        ? parsed
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Expose only a web origin, never URL userinfo, path, query, or fragment. */
-  private originFrom(value: string | undefined): string {
-    if (!value) return 'unknown';
-
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : 'unknown';
-    } catch {
-      return 'unknown';
     }
   }
 

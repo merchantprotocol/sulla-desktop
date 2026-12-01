@@ -12,10 +12,12 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
+import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 export interface WebsiteLoginFillPreparationInput {
   accountId: string;
   publicKey: unknown;
+  tabOrigin: string;
   displayNameCandidate?: string;
 }
 
@@ -24,6 +26,7 @@ export class WebsiteLoginFillService {
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {}
 
   async prepare(
@@ -66,6 +69,9 @@ export class WebsiteLoginFillService {
 
         if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
           throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+        }
+        if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
+          throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
         }
 
         username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
