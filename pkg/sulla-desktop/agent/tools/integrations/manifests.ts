@@ -51,7 +51,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:        'vault_set_credential',
-    description: 'Store or update a credential for an integration account. The value is encrypted in the vault and never appears in conversation after this call. Use this to save API keys, bearer tokens, base URLs, or custom account types not present in the integration catalog. In container-vault mode writes are ingress-only. Cannot change llm_access (user-only); overwriting an existing secret requires confirm:true.',
+    description: 'Store or update a credential for an integration account. The value is encrypted in the vault and never appears in conversation after this call. Use this to save API keys, bearer tokens, base URLs, or custom account types not present in the integration catalog. In container-vault mode writes are ingress-only. Cannot change llm_access or agents (user-only); overwriting an existing secret requires confirm:true. To save a website login you can reuse with vault/autofill, prefer vault/create_password with an https url; with account_type "website" set website_url, account_label, username and password on one account_id.',
     category:    'vault',
     schemaDef:   {
       account_type: { type: 'string', description: "The slug identifier of the integration (e.g. 'twenty', 'slack', 'github')" },
@@ -65,11 +65,11 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name: 'vault_create_password',
-    description: 'Create a password item in the human Passwords/Vault UI. This is ingress-only: the password is encrypted by Vault, never echoed in the result, logs, or tool card. Use vault/generate_password instead when the agent must not see the password.',
+    description: 'Create a password item in the human Passwords/Vault UI. This is ingress-only: the password is encrypted by Vault, never echoed in the result, logs, or tool card. To save a website login you can reuse, pass url (the http/https sign-in page) and username: the item is saved as a website login that you, the creating agent, can find with vault/list and fill with vault/autofill on that site\'s host. Other agents can use it only after the human adds them to its allow-list. Use vault/generate_password instead when the agent must not see the password.',
     category: 'vault', schemaDef: {
       title: { type: 'string', description: 'Name shown in the Passwords UI' },
       username: { type: 'string', optional: true, description: 'Optional login username' },
-      url: { type: 'string', optional: true, description: 'Optional website URL' },
+      url: { type: 'string', optional: true, description: 'Website sign-in URL (http or https). Makes this a website login you can autofill on that host; include username too.' },
       notes: { type: 'string', optional: true, description: 'Optional encrypted notes' },
       folder: { type: 'string', optional: true, description: 'Optional folder name' },
       tags: { type: 'array', items: { type: 'string' }, optional: true, description: 'Optional tags' },
@@ -78,7 +78,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name: 'vault_generate_password',
-    description: 'Generate a strong password inside Vault and store it in the human Passwords UI without exposing it to the agent. Returns only the vault item id/reference.',
+    description: 'Generate a strong password inside Vault and store it in the human Passwords UI without exposing it to the agent. Returns only the vault item id/reference. With an http/https url (and username) it is saved as a website login the creating agent can list with vault/list and fill with vault/autofill on that host.',
     category: 'vault', schemaDef: {
       title: { type: 'string', description: 'Name shown in the Passwords UI' },
       username: { type: 'string', optional: true, description: 'Optional login username' },
@@ -105,7 +105,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:           'vault_list',
-    description:    'List all saved website credentials in the vault. Shows website URLs and usernames for accounts where AI access is permitted. Passwords are never included in the response. For API key items, use vault/list_api_keys and vault/request.',
+    description:    'List the saved website logins this agent may autofill: name and site origin only (no usernames, passwords or account ids). Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
     category:       'vault',
     schemaDef:      {},
     operationTypes: ['read'],
@@ -132,7 +132,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:        'vault_autofill',
-    description: 'Autofill a login form on the active browser tab, or an explicitly requested background tab, with saved vault credentials. Success is returned only after the target tab proves the expected fields are non-empty. The password is injected directly into the browser — it never appears in this conversation. Requires the credential to have AI access set to "autofill" or "full".',
+    description: 'Autofill a login form in a browser tab (assetId) with a saved website login. Matching is by host name (http and https match). Without account_id it picks the first saved login for that host this agent may autofill, including logins this agent saved with vault/create_password and a url. Success is returned only after the tab proves the expected fields are non-empty. The password is injected directly into the browser and never appears in this conversation. On refusal the error says why: not allowed, no matching login, wrong site, page not secure (plain http), or fill failed.',
     category:    'vault',
     schemaDef:   {
       origin:     { type: 'string', optional: true, description: 'The website origin to match (e.g. "https://github.com"). If omitted, uses account_id directly.' },
