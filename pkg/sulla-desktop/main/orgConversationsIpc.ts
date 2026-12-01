@@ -38,7 +38,7 @@ export class OrgConversationsIpcController implements IpcController {
     private readonly backend: () => OrgConversationsBackend,
     private readonly memberships: Pick<OrgMembershipsCloudClient, 'list'> = new OrgMembershipsCloudClient(),
     private readonly invitations: Pick<TeamInvitationsCloudClient, 'listPending'> = new TeamInvitationsCloudClient(),
-    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread' | 'listChannelAgents'> = new ConversationServersCloudClient(),
+    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'listJoined' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread' | 'listChannelAgents'> = new ConversationServersCloudClient(),
     private readonly interactions: Pick<ConversationChannelInteractionsCloudClient, 'capabilities' | 'messagesFull' | 'listThread' | 'postReply' | 'addReaction' | 'removeReaction' | 'pin' | 'unpin'> = new ConversationChannelInteractionsCloudClient(),
     private readonly channelAdmin: Pick<ConversationChannelAdminCloudClient, 'createChannel'> = new ConversationChannelAdminCloudClient(
       undefined,
@@ -54,7 +54,8 @@ export class OrgConversationsIpcController implements IpcController {
   }
 
   register(): void {
-    this.ipc.handle('conversation-servers:list', (_event, orgId?: string) => this.servers.list(orgId));
+    // The rail: an organization's server with orgId, otherwise only the public servers the viewer has joined.
+    this.ipc.handle('conversation-servers:list', (_event, orgId?: string) => orgId ? this.servers.list(orgId) : this.servers.listJoined());
     this.ipc.handle('conversation-servers:create', async(_event, input: CreateConversationServerInput) => {
       const created = await this.servers.create(input);
       void import('./cloud/liveEventsClient').then(({ conversationServersLiveEventBridge }) => conversationServersLiveEventBridge.notifyServersChanged()).catch(() => undefined);

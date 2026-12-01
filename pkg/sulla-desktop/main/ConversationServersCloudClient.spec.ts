@@ -58,7 +58,7 @@ describe('ConversationServersCloudClient', () => {
     ]);
   });
 
-  it('lists only joined public servers for the rail, keeps Discover on the browse scope, and adds a server once joined', async() => {
+  it('gives the rail only joined public servers, leaves list() and Discover on the browse scope, and adds a server once joined', async() => {
     // risk: membership/data accuracy; a listed-but-not-joined public server must never appear on the rail as if joined
     const members = new Set(['joined-srv', 'unlisted-srv']);
     const rows = [
@@ -71,31 +71,41 @@ describe('ConversationServersCloudClient', () => {
     const cloud = async(method: string, path: string) => {
       paths.push(`${method} ${path}`);
       if (path.endsWith('/join')) { members.add(path.split('/')[2]); return new Response(JSON.stringify({ serverId: path.split('/')[2], joined: true }), { status: 200 }); }
-      if (path.includes('orgId=org-1')) return new Response(JSON.stringify({ servers: [{ id: 'org-srv', name: 'Org', visibility: 'organization', orgId: 'org-1' }] }), { status: 200 });
       const joinedOnly = path.endsWith('?scope=joined');
       const servers = rows.filter(row => joinedOnly ? members.has(row.id) : row.discovery === 'listed').map(row => ({ ...row, joined: members.has(row.id) }));
       return new Response(JSON.stringify({ servers }), { status: 200 });
     };
     const client = new ConversationServersCloudClient(cloud, deviceId, noDelay);
 
-    expect((await client.list()).map(server => server.id)).toEqual(['joined-srv', 'unlisted-srv']);
+    expect((await client.listJoined()).map(server => server.id)).toEqual(['joined-srv', 'unlisted-srv']);
+    expect((await client.list()).map(server => server.id)).toEqual(['listed-srv', 'joined-srv']);
     expect((await client.discover()).map(server => [server.id, server.joined])).toEqual([['listed-srv', false], ['joined-srv', true]]);
-    expect((await client.list('org-1')).map(server => server.id)).toEqual(['org-srv']);
     await client.join('listed-srv');
-    expect((await client.list()).map(server => server.id)).toEqual(['listed-srv', 'joined-srv', 'unlisted-srv']);
+    expect((await client.listJoined()).map(server => server.id)).toEqual(['listed-srv', 'joined-srv', 'unlisted-srv']);
     expect(paths).toEqual([
-      'GET /conversation-servers?scope=joined', 'GET /conversation-servers', 'GET /conversation-servers?orgId=org-1',
+      'GET /conversation-servers?scope=joined', 'GET /conversation-servers', 'GET /conversation-servers',
       'POST /conversation-servers/listed-srv/join', 'GET /conversation-servers?scope=joined',
     ]);
   });
 
-  it('drops rows Cloud marks joined:false from the rail even when an older Cloud ignores scope=joined', async() => {
-    // risk: membership; the browse list returned in place of the joined scope must not leak non-members into the rail
+  it('puts nothing on the rail when Cloud ignores scope=joined and omits the joined flag', async() => {
+    // risk: membership; an older Cloud answering with its browse list must fail closed, not leak non-members onto the rail
     const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [
-      { id: 'mine', name: 'Mine', visibility: 'public', discovery: 'listed', joined: true },
-      { id: 'theirs', name: 'Sulla Community', visibility: 'public', discovery: 'listed', joined: false },
+      { id: 'community', name: 'Sulla Community', visibility: 'public', discovery: 'listed' },
+      { id: 'makers', name: 'Makers', visibility: 'public', discovery: 'listed' },
     ] }), { status: 200 }), deviceId, noDelay);
-    expect((await client.list()).map(server => server.id)).toEqual(['mine']);
+    expect(await client.listJoined()).toEqual([]);
+  });
+
+  it('keeps only joined, public, non-organization rows on the rail', async() => {
+    // risk: membership/tenant isolation; joined:false, organization and org-scoped rows never enter the public rail
+    const client = new ConversationServersCloudClient(async() => new Response(JSON.stringify({ servers: [
+      { id: 'mine', name: 'Mine', visibility: 'public', joined: true },
+      { id: 'theirs', name: 'Theirs', visibility: 'public', joined: false },
+      { id: 'org-row', name: 'Org', visibility: 'organization', orgId: 'org-1', joined: true },
+      { id: 'scoped', name: 'Scoped', visibility: 'public', orgId: 'org-1', joined: true },
+    ] }), { status: 200 }), deviceId, noDelay);
+    expect((await client.listJoined()).map(server => server.id)).toEqual(['mine']);
   });
 
   it('surfaces failed API reads instead of presenting fabricated empty server data', async() => {

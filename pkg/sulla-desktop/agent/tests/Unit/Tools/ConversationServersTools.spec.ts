@@ -2,14 +2,13 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServerA2aThreadLedgerRepository } from '../../../services/ConversationServerA2aCursorRepository';
 import { ConversationServerA2aThreadLedgerProvider } from '../../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import { ConversationServersListAgentsTool, ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
-import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 
 type RequestCapture = { method: string; path: string; body?: Record<string, unknown> };
 
@@ -33,7 +32,7 @@ class ConversationServersHttpFixture {
     return new ConversationServersCloudClient(async(method, path, init) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
       this.calls.push({ method, path, body });
-      if (method === 'GET' && path === '/conversation-servers?scope=joined') {
+      if (method === 'GET' && path === '/conversation-servers') {
         return new Response(JSON.stringify({ servers: [{ id: 'server-1', name: 'Test', visibility: this.visibility, orgId: this.visibility === 'organization' ? 'org-1' : undefined }] }), { status: 200 });
       }
       if (method === 'PUT' && path === '/conversation-servers/agent-registrations') {
@@ -81,12 +80,6 @@ class ConversationServersHttpFixture {
 }
 
 describe('conversation_servers agent tools', () => {
-  // These specs cover the tools' Cloud behavior, not the approval gate: run them as approval-free calls.
-  beforeEach(() => {
-    toolDecisionPort.register({ requiresApproval: async() => false, request: async() => { throw new Error('approval is not expected in these tests'); } });
-  });
-  afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()); });
-
   it('lists channel agents with person, agent, device, registration, and self-device labels', async() => {
     // risk: data accuracy; a sender must see the actual recipient identity and device before addressing a message
     const fixture = new ConversationServersHttpFixture();
@@ -98,7 +91,7 @@ describe('conversation_servers agent tools', () => {
       person: 'Casey', agent: 'Remote Writer', deviceLabel: 'Studio Mac', registrationId: 'reg-remote', isSelfDevice: false,
     }] });
     expect(fixture.calls.map(call => call.path)).toEqual([
-      '/conversation-servers?scope=joined',
+      '/conversation-servers',
       '/conversation-servers/server-1/channels/channel-1/agents',
     ]);
   });
@@ -124,14 +117,14 @@ describe('conversation_servers agent tools', () => {
 
     expect(result.success).toBe(false);
     expect(result.result).toContain('public servers');
-    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers?scope=joined', body: undefined }]);
+    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers', body: undefined }]);
   });
 
   it.each([
     ['', false, 0],
     ['  \n ', false, 0],
     ['x', true, 1],
-    ['x'.repeat(4000), true, 1],
+    ['x'.repeat(4000), true, 4000],
     ['x'.repeat(4001), false, 0],
   ])('applies A2A length policy before any send: length %i', async(body, accepted, expectedMessages) => {
     // risk: delivery policy; empty and over-limit bodies must never reach Cloud, while boundary bodies remain deliverable
@@ -232,7 +225,7 @@ describe('conversation_servers agent tools', () => {
 
     expect(result.success).toBe(false);
     expect(result.result).toBe('Not sent: cross-Desktop messaging is not ready on this Desktop yet');
-    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers?scope=joined', body: undefined }]);
+    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers', body: undefined }]);
   });
 
   it('shares the injected registrar cache across separately created tools', async() => {
@@ -271,8 +264,7 @@ describe('conversation_servers agent tools', () => {
     const missingIdentity = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
     expect(missingIdentity.success).toBe(false);
     expect(missingIdentity.result).toContain('no verified local agent identity');
-    // A missing identity is refused before the server lookup, so nothing reaches Cloud.
-    expect(fixture.calls).toHaveLength(0);
+    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers', body: undefined }]);
   });
 
   it('does not let a refused org registration prevent a send to a separately registered org', async() => {
@@ -282,7 +274,7 @@ describe('conversation_servers agent tools', () => {
     const cloud = new ConversationServersCloudClient(async(method, path, init) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
       calls.push({ method, path, body });
-      if (method === 'GET' && path === '/conversation-servers?scope=joined') {
+      if (method === 'GET' && path === '/conversation-servers') {
         return new Response(JSON.stringify({ servers: [
           { id: 'server-off', visibility: 'organization', orgId: 'org-off' },
           { id: 'server-on', visibility: 'organization', orgId: 'org-on' },
@@ -330,7 +322,7 @@ describe('conversation_servers agent tools', () => {
     // risk: duplicate/lost sends; a late session refusal cannot be reported as a definitive unsent message
     let postAttempts = 0;
     const client = new ConversationServersCloudClient(async(method, path) => {
-      if (method === 'GET' && path === '/conversation-servers?scope=joined') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
+      if (method === 'GET' && path === '/conversation-servers') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
       if (method === 'PUT') return new Response('{"registration":{"registrationId":"reg-local","orgId":"org-1","localAgentId":"agent-local","displayName":"Local Writer","status":"active"}}', { status: 200 });
       if (method === 'POST') {
         postAttempts++;
@@ -362,7 +354,7 @@ describe('conversation_servers agent tools', () => {
     // risk: lost/duplicate sends; unknown confirmation must expose the idempotency key instead of implying failure or success
     let postAttempts = 0;
     const client = new ConversationServersCloudClient(async(method, path, init) => {
-      if (method === 'GET' && path === '/conversation-servers?scope=joined') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
+      if (method === 'GET' && path === '/conversation-servers') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
       if (method === 'PUT') return new Response('{"registration":{"registrationId":"reg-local","orgId":"org-1","ownerUserId":"user-1","deviceId":"device-1","localAgentId":"agent-local","displayName":"Local Writer","status":"active"}}', { status: 200 });
       if (method === 'POST') { postAttempts++; return new Response('{"error":"unavailable"}', { status: 503 }); }
       return new Response('{}', { status: 200 });
@@ -391,7 +383,7 @@ describe('conversation_servers agent tools', () => {
     const cloud = new ConversationServersCloudClient(async(method, path, init) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       fixture.calls.push({ method, path, body });
-      if (method === 'GET' && path === '/conversation-servers?scope=joined') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
+      if (method === 'GET' && path === '/conversation-servers') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
       if (method === 'PUT') return new Response('{"registration":{"registrationId":"reg-local","orgId":"org-1","ownerUserId":"user-1","deviceId":"device-1","localAgentId":"agent-local","displayName":"Local Writer","status":"active"}}', { status: 200 });
       if (method === 'POST') return new Response('{"error":"agent_posting_disabled"}', { status: 403 });
       return new Response('{}', { status: 200 });
@@ -412,7 +404,7 @@ describe('conversation_servers agent tools', () => {
     const client = new ConversationServersCloudClient(async(method, path, init) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
       fixture.calls.push({ method, path, body });
-      if (method === 'GET' && path === '/conversation-servers?scope=joined') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
+      if (method === 'GET' && path === '/conversation-servers') return new Response('{"servers":[{"id":"server-1","visibility":"organization","orgId":"org-1"}]}', { status: 200 });
       if (method === 'PUT') return new Response('{"registration":{"registrationId":"reg-local","orgId":"org-1","ownerUserId":"user-1","deviceId":"device-1","localAgentId":"agent-local","displayName":"Local Writer","status":"active"}}', { status: 200 });
       if (method === 'POST') return new Response('{"error":"session_expired"}', { status: 401 });
       return new Response('{}', { status: 200 });

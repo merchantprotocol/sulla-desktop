@@ -59,29 +59,17 @@ export class ConversationServersCloudClient {
     private readonly logger: Pick<Console, 'warn'> = console,
   ) {}
 
-  /**
-   * The servers that belong on the rail: one organization's server with `orgId`, otherwise only the public
-   * servers the viewer has joined (Cloud's `scope=joined`). Listed-but-not-joined servers live in Discover only;
-   * a row Cloud marks `joined: false` is dropped too, so an older Cloud that ignores the scope can't leak one in.
-   */
   async list(orgId?: string): Promise<ConversationServerDto[]> {
-    if (orgId) return this.fetchServers(`?orgId=${encodeURIComponent(orgId)}`);
-    return (await this.fetchServers('?scope=joined')).filter(server => server.joined !== false);
+    return this.fetchServers(orgId ? `?orgId=${encodeURIComponent(orgId)}` : '');
   }
 
-  /** Listed public servers (Cloud's default browse scope), projected to display fields only. */
-  async discover(): Promise<ConversationDiscoverServer[]> {
-    const servers = await this.fetchServers('');
-    return servers
-      .filter(server => server.visibility === 'public' && !server.orgId && server.discovery === 'listed' && typeof server.joined === 'boolean')
-      .map(server => ({
-        id: server.id,
-        name: server.name,
-        visibility: 'public' as const,
-        discovery: server.discovery,
-        joined: server.joined,
-        ...(server.discoverMetadata ? { discoverMetadata: server.discoverMetadata } : {}),
-      }));
+  /**
+   * The rail's public servers: only those the viewer has joined (Cloud's `scope=joined`). Fail-closed, so a Cloud
+   * that ignores the scope and answers with its browse list (or omits `joined`) never puts a server on the rail.
+   */
+  async listJoined(): Promise<ConversationServerDto[]> {
+    const servers = await this.fetchServers('?scope=joined');
+    return servers.filter(server => server.joined === true && server.visibility === 'public' && !server.orgId);
   }
 
   private async fetchServers(query: string): Promise<ConversationServerDto[]> {
@@ -96,6 +84,21 @@ export class ConversationServersCloudClient {
       if (this.isNotSignedIn(error)) throw new A2aCloudError('session_expired');
       throw error;
     }
+  }
+
+  /** Listed public servers (Cloud's default browse scope), projected to display fields only. */
+  async discover(): Promise<ConversationDiscoverServer[]> {
+    const servers = await this.list();
+    return servers
+      .filter(server => server.visibility === 'public' && !server.orgId && server.discovery === 'listed' && typeof server.joined === 'boolean')
+      .map(server => ({
+        id: server.id,
+        name: server.name,
+        visibility: 'public' as const,
+        discovery: server.discovery,
+        joined: server.joined,
+        ...(server.discoverMetadata ? { discoverMetadata: server.discoverMetadata } : {}),
+      }));
   }
 
   /** Self-join a listed public server. Cloud answers 404 for anything the caller may not join. */
