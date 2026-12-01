@@ -294,7 +294,7 @@ function getFileMenu(): MenuItem {
         click:       () => sendAgentCommand('open-tab', { mode: 'vault' }),
       },
       {
-        label:       'Open Use Cases',
+        label:       'Open Abilities',
         accelerator: 'CmdOrCtrl+4',
         click:       () => sendAgentCommand('open-tab', { mode: 'marketplace' }),
       },
@@ -774,7 +774,7 @@ function getWindowsApplicationMenu(): MenuItem[] {
           click: () => sendAgentCommand('open-tab', { mode: 'vault' }),
         },
         {
-          label: 'Open Use Cases',
+          label: 'Open Abilities',
           click: () => sendAgentCommand('open-tab', { mode: 'marketplace' }),
         },
         { type: 'separator' },

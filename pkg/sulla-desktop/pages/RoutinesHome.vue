@@ -84,14 +84,14 @@
               v-else-if="routinesController.routines.value.length === 0"
               kicker="No workflows yet"
               title="Your stage is empty."
-              message="You haven't built a workflow yet. Get one from Use Cases, or compose one from scratch on the canvas."
+              message="You haven't built a workflow yet. Get one from Abilities, or compose one from scratch on the canvas."
             >
               <button
                 type="button"
                 class="btn pri"
                 @click="section = 'browse'"
               >
-                Browse Use Cases →
+                Browse Abilities →
               </button>
               <button
                 type="button"
