@@ -4,7 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { getIntegrationService } from '../../services/IntegrationService';
+import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
+import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
 
 /**
  * List Integration Accounts Tool
@@ -14,6 +16,13 @@ import { BaseTool, ToolResponse } from '../base';
 export class ListIntegrationAccountsWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteAccounts: WebsiteAccountVisibility = new WebsiteAccountVisibility(credentialAccess),
+  ) {
+    super();
+  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { account_type } = input;
@@ -29,7 +38,8 @@ export class ListIntegrationAccountsWorker extends BaseTool {
       const service = getIntegrationService();
       await service.initialize();
 
-      const accounts = await service.getAccounts(account_type);
+      const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
 
       if (accounts.length === 0) {
         return {
