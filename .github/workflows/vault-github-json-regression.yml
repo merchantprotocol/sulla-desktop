@@ -54,3 +54,55 @@ jobs:
           if (checks.length !== 1) throw new Error('The named broker regression did not pass exactly once');
           appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Passed: ' + checks[0].title + '\n\nPR head: ' + process.env.PR_HEAD_SHA + '\n');
           JS
+
+  legacy-e9-base-control:
+    name: Legacy Vault equivalence — pinned base control
+    if: github.head_ref == 'fix/vault-json-guard-scan' && github.base_ref == 'epic/vault-json-guard'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 03dd38996c759d7789f68d154589931049a1de3b
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install test dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Reproduce the two legacy-equivalence assertions on the unchanged epic base
+        run: |
+          test "$(git rev-parse HEAD)" = '03dd38996c759d7789f68d154589931049a1de3b'
+          yarn vitest run --config vitest.agent.config.mts \
+            pkg/sulla-desktop/agent/tests/Characterization/Vault/E9LocalAuthorityScenarios.spec.ts \
+            --testNamePattern 'behave identically' --reporter=json \
+            --outputFile.json="$RUNNER_TEMP/vault-legacy-base-result.json" || status=$?
+          test "${status:-0}" -eq 1
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          const results = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/vault-legacy-base-result.json', 'utf8'));
+          const comparisons = results.testResults.flatMap(file => file.assertionResults).filter(test =>
+            test.title.endsWith('behave identically'));
+          if (comparisons.length !== 2 || comparisons.some(test => test.status !== 'failed' ||
+              !test.failureMessages.some(message => message.includes('AssertionError: expected')))) {
+            throw new Error('Baseline did not reproduce both reported legacy equivalence assertions');
+          }
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Pinned epic base reproduced both legacy equivalence assertions.\n' +
+            comparisons.map(test => '- ' + test.title).join('\n') + '\n');
+          JS
