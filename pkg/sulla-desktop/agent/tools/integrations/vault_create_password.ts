@@ -5,16 +5,22 @@
 
 import { configuredVaultBrokerProvider } from '../../../vault-broker';
 import { BaseTool, ToolResponse } from '../base';
+import { VaultWebsiteLoginReceipt } from './VaultWebsiteLoginReceipt';
 
 export class VaultCreatePasswordWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(private readonly receipt: VaultWebsiteLoginReceipt = new VaultWebsiteLoginReceipt()) {
+    super();
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     if (!this.executionContext) throw new Error('Vault writes require a verified execution context');
     const result = await configuredVaultBrokerProvider.requireConfiguredCredentialBroker().createItem(this.executionContext, {
       title: input.title, username: input.username, password: input.password, url: input.url,
       notes: input.notes, folder: input.folder, tags: input.tags,
     });
-    return { successBoolean: true, responseString: `Password saved in the vault as item ${ result.itemId }. The secret was not returned.` };
+    return { successBoolean: true, responseString: `Password saved in the vault as item ${ result.itemId }. The secret was not returned.${ this.receipt.reuseHint(input.url) }` };
   }
 }
