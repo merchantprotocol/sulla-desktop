@@ -4,64 +4,98 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { getIntegrationService } from '../../services/IntegrationService';
+import type { IntegrationService } from '../../services/IntegrationService';
+import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 
+type VaultListIntegrationService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getFormValues'>;
+
 /**
- * Vault List Tool — lists saved website credentials, respecting LLM access levels.
- * Passwords are NEVER returned. Only origin, username, and access level.
+ * Vault List Tool — lists website logins the caller may know about by name and origin.
+ * Credential values and identifying account IDs are NEVER returned.
  */
 export class VaultListWorker extends BaseTool {
   name = '';
   description = '';
-  private readonly credentialAccess = new AgentCredentialAccess();
+
+  constructor(
+    private readonly serviceProvider: () => VaultListIntegrationService = getIntegrationService,
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+  ) {
+    super();
+  }
+
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
     try {
-      const service = getIntegrationService();
+      const service = this.serviceProvider();
       await service.initialize();
 
-      const accounts = await service.getAccounts('website');
+      const accounts = await service.getAccounts('website', { strict: true });
+      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
+      const visibleAccounts: Array<{ name: string; origin: string }> = [];
 
-      if (accounts.length === 0) {
+      for (const acct of accounts) {
+        const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
+        const storedValues: Record<string, string> = {};
+        for (const fv of formValues) {
+          storedValues[fv.property] = fv.value;
+        }
+
+        const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
+        const websiteUrl = storedValues['website_url'];
+        const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
+        if (!origin) continue;
+
+        const llmAccess = this.credentialAccess.levelFor({
+          storedLevel: agents === null ? 'none' : storedValues['llm_access'],
+          agentId,
+          agents,
+        });
+
+        if (llmAccess !== 'autofill' && llmAccess !== 'full') {
+          continue;
+        }
+
+        visibleAccounts.push({
+          name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
+          origin,
+        });
+      }
+
+      if (visibleAccounts.length === 0) {
         return {
           successBoolean: true,
           responseString: 'No saved website credentials found in the vault.',
         };
       }
 
-      let responseString = `Saved website credentials: ${ accounts.length }\n\n`;
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
-
-      for (const acct of accounts) {
-        const formValues = await service.getFormValues('website', acct.account_id);
-        const storedValues: Record<string, string> = {};
-        for (const fv of formValues) {
-          storedValues[fv.property] = fv.value;
-        }
-
-        const llmAccess = this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId });
-
-        if (llmAccess === 'none') {
-          responseString += `- ${ acct.label } (${ acct.account_id }): [VAULT PROTECTED]\n`;
-          continue;
-        }
-
-        const url = storedValues['website_url'] || 'unknown';
-        const username = storedValues['username'] || 'unknown';
-        responseString += `- ${ acct.label } (${ acct.account_id }): ${ url } — ${ username } [AI access: ${ llmAccess }]\n`;
-      }
-
-      responseString += `\nUse vault/autofill to fill login forms on websites where AI access is "autofill" or "full".`;
+      const lines = visibleAccounts.map(({ name, origin }) => `- ${ name }: ${ origin }`);
 
       return {
         successBoolean: true,
-        responseString,
+        responseString: `Saved website credentials:\n\n${ lines.join('\n') }`,
       };
-    } catch (error) {
+    } catch {
       return {
         successBoolean: false,
-        responseString: `Error listing vault credentials: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        responseString: 'Unable to list website credentials.',
       };
     }
+  }
+
+  /** Account metadata can fall back to an ID; never echo an ID or username as the name. */
+  private accountNameFrom(label: string, accountId: string, username: string | undefined): string {
+    const name = label.trim();
+    const normalizedName = name.toLowerCase();
+    const normalizedAccountId = accountId.toLowerCase();
+    const normalizedUsername = username?.trim().toLowerCase();
+
+    if (!name || normalizedName === normalizedAccountId || (normalizedUsername && normalizedName.includes(normalizedUsername))) {
+      return 'Website login';
+    }
+
+    return name;
   }
 }
