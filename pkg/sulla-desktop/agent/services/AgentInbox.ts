@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
+import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
 import { LegacyRemoteA2aInboxTargetNormalizer } from './LegacyRemoteA2aInboxTargetNormalizer';
 import { A2A_DM_LEDGER_SERVER_ID, type A2aInboundEnvelope, type AgentDmScope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
 
@@ -49,9 +50,15 @@ export interface AgentInboxRepository {
   pendingTargets(): Promise<AgentInboxTarget[]>;
   retargetClaimEntries?(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void>;
 }
+export interface AgentInboxWakeContext {
+  runGuardReserved: boolean;
+  /** On an accepted wake, settle only this subset of the current lease. */
+  retainUndelivered?: (entries: AgentInboxEntry[]) => void;
+}
+
 export interface AgentInboxDeliveryPolicy {
   isRunning(target: AgentInboxTarget): boolean;
-  wake(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt>;
+  wake(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: AgentInboxWakeContext): Promise<AgentInboxDeliveryReceipt>;
 }
 export interface AgentInboxScheduler { schedule(callback: () => void): void }
 export interface AgentInboxReceiveOptions { returnAfterDurableEnqueue?: boolean }
@@ -116,12 +123,16 @@ export class AgentInbox {
       for (let turn = 0; turn < this.maxDrainTurns; turn++) {
         const claim = await this.repository.claim(target, randomUUID());
         if (!claim.entries.length) break;
-        const preparedEntries = claim.entries.map(entry => {
+        // A legacy remote retarget must not split a private batch before its
+        // receiver fence runs. Withheld remote rows can retarget on a later retry.
+        const hasPrivateAnswer = claim.entries.some(entry => DecisionAnswerDelivery.isAnswerEnvelope(entry.envelope));
+        const preparedEntries = hasPrivateAnswer ? claim.entries : claim.entries.map(entry => {
           const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
           return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
         });
         const retargetedEntries = preparedEntries.filter((entry, index) => entry !== claim.entries[index]);
         let receipt: AgentInboxDeliveryReceipt = 'failed';
+        let withheld: AgentInboxEntry[] = [];
         let renewalFailure: unknown;
         let renewal = Promise.resolve();
         const renew = () => {
@@ -144,14 +155,19 @@ export class AgentInbox {
               await this.repository.acknowledge({ ...claim, entries: group.entries });
             }
           } else {
-            receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
+            receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true, retainUndelivered: entries => { withheld = entries; } });
           }
           clearInterval(renewalTimer);
           await renewal;
           if (renewalFailure) throw renewalFailure;
           if (receipt === 'accepted') {
-            await this.repository.acknowledge(claim);
-            delivered += claim.entries.length;
+            const accepted = withheld.length ? claim.entries.filter(entry => !withheld.includes(entry)) : claim.entries;
+            await this.repository.acknowledge(withheld.length ? { ...claim, entries: accepted } : claim);
+            delivered += accepted.length;
+            if (withheld.length) {
+              await this.repository.release({ ...claim, entries: withheld });
+              break; // Don't reclassify withheld rows as ordinary-only within this flush.
+            }
             hitCap = turn + 1 === this.maxDrainTurns;
           } else await this.repository.release(claim);
         } catch (error) {
