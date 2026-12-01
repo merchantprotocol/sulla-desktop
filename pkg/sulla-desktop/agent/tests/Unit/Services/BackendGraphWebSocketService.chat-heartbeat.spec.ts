@@ -40,7 +40,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunStarted').mockImplementation(() => {});
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunEnded').mockImplementation(() => {});
   vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
-  vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
+  const parked = vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
   const { agentExecutionReadiness } = await import('../../../services/AgentExecutionReadiness');
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
   vi.spyOn(agentExecutionReadiness, 'wait').mockResolvedValue(undefined);
@@ -74,7 +74,10 @@ async function fixture(saved: BaseThreadState | null = null) {
     type: 'user_message',
     data: { content: 'Keep this human input', threadId, humanSend: { sendId: 'cross-channel-human' } },
   });
-  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness, sendHuman, service, save, firstDelivered, delivered };
+  const stop = (target: string) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
+    type: 'stop_run', data: { threadId },
+  });
+  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked };
 }
 
 describe('backend chat-heartbeat dispatch', () => {
@@ -146,7 +149,7 @@ describe('backend chat-heartbeat dispatch', () => {
       } else {
         // Use the real backend entry point with its instance-level ownership
         // fence while the ordinary graph really is in flight on another channel.
-        await expect(f.wake(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(false);
+        await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(false);
         expect(f.execute).toHaveBeenCalledTimes(1);
       }
       expect(state.metadata.wsChannel).toBe(owner);
@@ -189,7 +192,7 @@ describe('backend chat-heartbeat dispatch', () => {
       type: 'user_message', data: { content: 'Queued input', threadId, metadata: { inputSource: 'system' } },
     }));
     (f.service as any).agentInbox = { flush: vi.fn().mockImplementationOnce(inboxDelivery).mockResolvedValue(undefined) };
-    const wake = f.wake(channel, threadId, 'Check progress', 1, { canDispatch: () => true });
+    const wake = f.service.wakeChatHeartbeat(channel, threadId, 'Check progress', 1, { canDispatch: () => true });
     await vi.advanceTimersByTimeAsync(0);
     await expect(wake).resolves.toBe(true);
     expect(inboxDelivery).toHaveBeenCalledTimes(1);
@@ -198,7 +201,80 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.execute.mock.calls[1][0].messages.at(-1)?.content).toBe('Queued input');
   });
 
-  it.each(['OFF', 'expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
+  it('stops a heartbeat before it registers its graph abort handle', async() => {
+    // risk: a stopped automatic turn launches once its pending setup returns.
+    const f = await fixture();
+    let releaseDefinition!: () => void;
+    f.definition.mockImplementationOnce(() => new Promise(resolve => {
+      releaseDefinition = () => resolve(null);
+    }));
+    const wake = f.service.wakeChatHeartbeat(channel, threadId, 'Check progress', 1, { canDispatch: () => true });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(releaseDefinition).toBeTypeOf('function');
+      expect(f.activeAborts.size).toBe(0);
+      await f.stop(channel);
+    } finally {
+      releaseDefinition?.();
+    }
+    await expect(wake).resolves.toBe(false);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
+  it('cancels a waiting human turn without aborting the heartbeat on the other channel', async() => {
+    // risk: Stop affects the wrong owner or a cancelled send executes after Stop.
+    const f = await fixture();
+    let releaseHeartbeat!: () => void;
+    const heartbeatSettles = new Promise<void>(resolve => { releaseHeartbeat = resolve });
+    f.execute.mockImplementationOnce(async state => { await heartbeatSettles; return state });
+    const wake = f.service.wakeChatHeartbeat(channel, threadId, 'Check progress', 1, { canDispatch: () => true });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.execute).toHaveBeenCalledTimes(1);
+      await f.sendHuman();
+      await vi.advanceTimersByTimeAsync(0);
+      await f.stop(humanChannel);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.execute.mock.calls[0][0].metadata.options.abort?.signal.aborted).toBe(false);
+      expect((f.service as any).wsService.send).toHaveBeenCalledWith(humanChannel, expect.objectContaining({
+        type: 'human_send_receipt',
+        data: expect.objectContaining({ sendId: 'cross-channel-human', status: 'rejected' }),
+      }));
+    } finally {
+      releaseHeartbeat();
+    }
+    await expect(wake).resolves.toBe(true);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases backend ownership when the dormant heartbeat cannot settle its job', async() => {
+    // risk: persistent stale abort ownership blocks subsequent heartbeats and misroutes human sends.
+    const f = await fixture();
+    const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
+    const { resolveLaunchModelPrecedence } = await import('../../../languagemodels/modelPrecedence');
+    const task = { threadId, status: 'parked' };
+    f.parked.mockResolvedValue({
+      agentId: 'sulla-desktop',
+      job: { jobId: 'parked-job', tasks: [task] },
+      task, taskIndex: 0, modelPrecedence: resolveLaunchModelPrecedence({}),
+    } as NonNullable<Awaited<ReturnType<typeof f.parked>>>);
+    vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
+    const settlement = vi.spyOn(agentJobLifecycle, 'endDormantWakeTurn').mockRejectedValueOnce(new Error('Job store unavailable'));
+    // Attach the rejection handler before advancing the clock or awaiting any work.
+    await expect(f.service.wakeParkedAgent(channel, threadId, 'Check progress', 'sulla-desktop', {
+      delegatedJobId: 'parked-job', delegatedTaskIndex: 0,
+    }, { canDispatch: () => true, readinessSignal: new AbortController().signal })).rejects.toThrow('Job store unavailable');
+    expect(settlement).toHaveBeenCalledExactlyOnceWith('parked-job', 0);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    expect(f.activeAborts.size).toBe(0);
+    f.parked.mockResolvedValue(null);
+    await f.sendHuman();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.execute).toHaveBeenCalledTimes(2);
+    expect(f.execute.mock.calls[1][0].metadata.wsChannel).toBe(humanChannel);
+  });
+
+  it.each(['OFF', 'revision change', 'expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
     const f = await fixture();
@@ -220,6 +296,10 @@ describe('backend chat-heartbeat dispatch', () => {
         const off = await authority.configure(threadId, { intervalMinutes: 0 }, route);
         expect(off.enabled).toBe(false);
         expect(off.revision).toBeGreaterThan(enabled.revision ?? 0);
+      } else if (winner === 'revision change') {
+        const updated = await authority.configure(threadId, { intervalMinutes: 2 }, route);
+        expect(updated.enabled).toBe(true);
+        expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
         expect(enabled.expiresAt).toBeGreaterThan(Date.now());
         // Advance wall time with setup still in flight; don't run intervening beats.

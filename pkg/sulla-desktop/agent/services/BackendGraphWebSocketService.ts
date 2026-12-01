@@ -2135,7 +2135,11 @@ export class BackendGraphWebSocketService {
             if (metadata?.humanSend && this.cancelledHumanSend(channelId, threadId, metadata.humanSend)) return 'deferred';
           }
         }
-        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, heartbeat);
+        const guardedHeartbeat = heartbeat && {
+          ...heartbeat,
+          canDispatch: () => !controller.signal.aborted && !agentExecutionReadiness.draining && heartbeat.canDispatch?.() === true,
+        };
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
@@ -2234,8 +2238,9 @@ export class BackendGraphWebSocketService {
 
     const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
     const assertDecisionOwner = () => {
-      if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))) {
-        const interrupted = new Error('Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
+      if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))
+        || (heartbeat && runAbort?.signal.aborted)) {
+        const interrupted = new Error(heartbeat ? 'Heartbeat interrupted' : 'Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
       }
     };
 
@@ -2641,59 +2646,65 @@ export class BackendGraphWebSocketService {
       }
       await (async() => {
         if (isCurrentRun()) {
-          if (state) await awaitSteerAcknowledgements(state as any);
-          if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
-          if (turnConsumedInput) {
-          // An orchestrator job message (send_job_message waking a parked
-          // manager) is acked only now, after the turn it was handed to
-          // actually ran — not when wakeParkedAgent was first called. A turn
-          // that never reached graph.execute leaves the message pending so
-          // it is redelivered rather than lost.
-            const boundaryAcknowledgedIds = new Set((Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait : [])
-              .filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator')
-              .map((wait: ParentInputWaitRecord) => wait.inputId));
-            const jobMessageIds = [
-              ...(typeof metadata?.jobMessageId === 'string' && !boundaryAcknowledgedIds.has(metadata.jobMessageId) ? [metadata.jobMessageId] : []),
-              ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string' && !boundaryAcknowledgedIds.has(id)) : []),
-            ];
-            const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
-            if (jobMessageIds.length && jobMessageThreadId) {
-              await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
+          let released = false;
+          try {
+            if (state) await awaitSteerAcknowledgements(state as any);
+            if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
+            if (turnConsumedInput) {
+              // Acknowledge durable orchestrator input only after the turn
+              // consumed it, not when wakeParkedAgent was first called.
+              const boundaryAcknowledgedIds = new Set((Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait : [])
+                .filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator')
+                .map((wait: ParentInputWaitRecord) => wait.inputId));
+              const jobMessageIds = [
+                ...(typeof metadata?.jobMessageId === 'string' && !boundaryAcknowledgedIds.has(metadata.jobMessageId) ? [metadata.jobMessageId] : []),
+                ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string' && !boundaryAcknowledgedIds.has(id)) : []),
+              ];
+              const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
+              if (jobMessageIds.length && jobMessageThreadId) {
+                await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
+              }
+            } else {
+              completionConsumption.confirmAnswered(state?.messages ?? []);
+              if (!runAbort?.signal.aborted) {
+                const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
+                  message?.metadata?.steerPending === true
+                    && Array.isArray(message?.metadata?.parentInputWait)
+                    && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'completion')
+                    ? message.metadata.completionEntries ?? []
+                    : []);
+                completionConsumption.handoff(handedCompletions);
+              }
+              await completionConsumption.releaseOnAbort(async entry => {
+                if (runAbort?.signal.aborted) requeueAgentCompletionQuietly(channelId, threadId, entry);
+                else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+                await agentJobProvider.completionAcknowledgements.release(entry);
+              });
+              for (const message of state?.messages ?? []) {
+                if (message.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
+              }
             }
-          } else {
-            completionConsumption.confirmAnswered(state?.messages ?? []);
-            if (!runAbort?.signal.aborted) {
-              const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
-                message?.metadata?.steerPending === true
-                  && Array.isArray(message?.metadata?.parentInputWait)
-                  && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'completion')
-                  ? message.metadata.completionEntries ?? []
-                  : []);
-              completionConsumption.handoff(handedCompletions);
-            }
-            await completionConsumption.releaseOnAbort(async entry => {
-              if (runAbort?.signal.aborted) requeueAgentCompletionQuietly(channelId, threadId, entry);
-              else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
-              await agentJobProvider.completionAcknowledgements.release(entry);
-            });
-            for (const message of state?.messages ?? []) {
-              if (message.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
+            // Truthful status: a dormant parked job this turn woke is re-parked
+            // now unless the turn itself completed/failed/stopped it (parkTask
+            // only acts while the job is still 'running', so this is a no-op then).
+            // A return_result made during the turn is settled and delivered here
+            // instead: no spawn_agent runner is left to hand it to the parent.
+            if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
+          } finally {
+            // Settlement can fail, and ordinary turns can be superseded
+            // during its awaits. Only release this turn's own bookkeeping.
+            if (isCurrentRun()) {
+              this.activeAborts.delete(abortKey);
+              chatHeartbeatProvider.scheduler().activity(threadId, false);
+              agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
+              if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
+              this.resumeContexts.delete(abortKey);
+              releaseChatActivity(`graph:${ abortKey }`);
+              inboundWakeHold.release(abortKey);
+              released = true;
             }
           }
-          // Truthful status: a dormant parked job this turn woke is re-parked
-          // now unless the turn itself completed/failed/stopped it (parkTask
-          // only acts while the job is still 'running', so this is a no-op then).
-          // A return_result made during the turn is settled and delivered here
-          // instead: no spawn_agent runner is left to hand it to the parent.
-          if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
-          if (decisionTurn && !isCurrentRun()) return;
-          this.activeAborts.delete(abortKey);
-          chatHeartbeatProvider.scheduler().activity(threadId, false);
-          agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
-          if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
-          this.resumeContexts.delete(abortKey);
-          releaseChatActivity(`graph:${ abortKey }`);
-          inboundWakeHold.release(abortKey);
+          if (!released) return;
 
           // An unconsumed active inbox steer is carried into the explicit
           // continuation below. Flushing its durable row here would launch a
