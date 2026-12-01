@@ -415,8 +415,8 @@ describe('VaultAutofillWorker', () => {
       const result = await handler.handle({ accountId, tabId: 'tab-one', agentId: 'qa-agent', origin: 'https://login.example.test' });
       expect(result.filled).toBe(false);
     }
-    expect(tabs.scripts).toHaveLength(2);
-    expect(broker.requests).toEqual([{ accountId: 'missing-account', tabOrigin: 'https://login.example.test', displayNameCandidate: undefined }]);
+    expect(tabs.scripts).toHaveLength(0);
+    expect(broker.requests).toEqual([]);
   });
 
   // risk: duplicate sign-in and credential egress

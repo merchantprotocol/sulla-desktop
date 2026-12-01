@@ -72,7 +72,7 @@ describe('VaultListWorker', () => {
     const password = 'private-password-marker';
     const worker = new TestVaultListWorker(new InMemoryWebsiteIntegrationService([
       {
-        accountId: '5a7b8d2a-41c3-4b9e-9dc9-77f742d8aa01',
+        accountId: username,
         label: 'Personal mail',
         values: {
           llm_access: 'autofill',
@@ -83,7 +83,7 @@ describe('VaultListWorker', () => {
         },
       },
       {
-        accountId: '37de2e15-5fbf-4b6e-b55a-2a99af28a291',
+        accountId: 'full-account-id',
         label: 'Work dashboard',
         values: {
           llm_access: 'full',
@@ -94,7 +94,7 @@ describe('VaultListWorker', () => {
         },
       },
       {
-        accountId: 'f562a9e4-2f6d-4d8b-9f04-4c818cba80ac',
+        accountId: 'backup-login-id',
         label: 'backup-user@example.test',
         values: {
           llm_access: 'full',
@@ -112,9 +112,7 @@ describe('VaultListWorker', () => {
     expect(result.responseString).toContain('Personal mail: https://login.example.test');
     expect(result.responseString).toContain('Work dashboard: https://dashboard.example.test');
     expect(result.responseString).toContain('Website login: https://backup.example.test');
-    expect(result.responseString).toContain('(account_id: 5a7b8d2a-41c3-4b9e-9dc9-77f742d8aa01)');
-    expect(result.responseString).toContain('(account_id: 37de2e15-5fbf-4b6e-b55a-2a99af28a291)');
-    expect(result.responseString).toContain('(account_id: f562a9e4-2f6d-4d8b-9f04-4c818cba80ac)');
+    expect(result.responseString).not.toContain('account_id:');
     expect(result.responseString).not.toContain('No saved website credentials found');
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
@@ -123,6 +121,8 @@ describe('VaultListWorker', () => {
     expect(result.responseString).not.toContain('full-login-password-marker');
     expect(result.responseString).not.toContain('backup-user@example.test');
     expect(result.responseString).not.toContain('backup-password-marker');
+    expect(result.responseString).not.toContain('full-account-id');
+    expect(result.responseString).not.toContain('backup-login-id');
     expect(result.responseString).not.toContain('/sign-in');
     expect(result.responseString).not.toContain('session=private');
     expect(result.responseString).not.toContain('[AI access:');
@@ -135,6 +135,7 @@ describe('VaultListWorker', () => {
     const result = await worker.list();
 
     expect(created.successBoolean).toBe(true);
+    expect(created.itemId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     expect(created.integrationAccountId).toBe(created.itemId);
     expect(result.responseString).toContain(`(account_id: ${ created.itemId })`);
     expect(result.responseString).not.toContain(created.fixture.values.username);

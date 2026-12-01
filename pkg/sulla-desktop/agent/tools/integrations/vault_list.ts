@@ -34,7 +34,7 @@ export class VaultListWorker extends BaseTool {
 
       const accounts = await service.getAccounts('website', { strict: true });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const visibleAccounts: Array<{ id: string; name: string; origin: string }> = [];
+      const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
 
       for (const acct of accounts) {
         const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
@@ -59,7 +59,7 @@ export class VaultListWorker extends BaseTool {
         }
 
         visibleAccounts.push({
-          id:     acct.account_id,
+          accountId: this.safeAccountIdFrom(acct.account_id),
           name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
           origin,
         });
@@ -72,7 +72,8 @@ export class VaultListWorker extends BaseTool {
         };
       }
 
-      const lines = visibleAccounts.map(({ id, name, origin }) => `- ${ name }: ${ origin } (account_id: ${ id })`);
+      const lines = visibleAccounts.map(({ accountId, name, origin }) =>
+        `- ${ name }: ${ origin }${ accountId ? ` (account_id: ${ accountId })` : '' }`);
 
       return {
         successBoolean: true,
@@ -98,5 +99,12 @@ export class VaultListWorker extends BaseTool {
     }
 
     return name;
+  }
+
+  /** Only UUID handles are safe to echo; legacy IDs may contain usernames or email addresses. */
+  private safeAccountIdFrom(accountId: string): string | undefined {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(accountId)
+      ? accountId
+      : undefined;
   }
 }
