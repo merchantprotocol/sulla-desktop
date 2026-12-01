@@ -9,6 +9,7 @@ import { ConversationDiscoveryGateway, type ConversationDiscoveryIpcClient } fro
 import type { ConversationInboxIpc } from './ConversationInboxController';
 import { DesktopConversationServerChannelViewGateway, DesktopConversationServerIpcClient } from './ConversationServerChannelViewGateway';
 import { DesktopConversationServersIpc } from './ConversationServersIpc';
+import { DesktopConversationServerProfileIpc } from './ConversationServerProfileGateway';
 import type { ConversationsPageDeps } from './ConversationsPageController';
 import type { OrgConversationsGateway } from './OrgConversationsData';
 
@@ -38,6 +39,7 @@ export class ConversationsDesktopDeps {
       inboxGateway: this.inboxGateway(),
       inboxIpc: this.inboxIpc(),
       serversIpc: new DesktopConversationServersIpc(ipc),
+      serverProfiles: new DesktopConversationServerProfileIpc(ipc),
       channelGateway: refreshUnread => new DesktopConversationServerChannelViewGateway(channelIpc, interactions, normalizer, refreshUnread),
       channelCreator: new ConversationChannelAdminGateway(channelIpc),
       discovery: new ConversationDiscoveryGateway(new DesktopConversationDiscoveryIpc(ipc)),
