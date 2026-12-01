@@ -9,6 +9,8 @@ import { decisionService } from '@pkg/agent/services/DecisionService';
 import { toolRegistry } from '@pkg/agent/tools';
 import { toolRuntime } from '@pkg/agent/tools/toolRuntime';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+import { FilesPublishBatch } from './FilesPublishBatch';
+import { getSullaFilesClient } from './sullaFilesClient';
 import { FilesPublishDecisionApplier } from './FilesPublishDecisionApplier';
 /**
  * Sulla approval IPC handlers.
@@ -41,6 +43,7 @@ export function initSullaApprovalEvents(): void {
   });
   // Agent file publish requests: once the human decides in Decide or chat,
   // apply that same decision to Files as the human (agents cannot publish).
+  const batches = new FilesPublishBatch(decisionService, getSullaFilesClient());
   const filePublishApplier = new FilesPublishDecisionApplier(
     decisionService,
     async() => {
@@ -48,6 +51,7 @@ export function initSullaApprovalEvents(): void {
       return getSullaFilesClient();
     },
     (message, error) => error === undefined ? console.error(message) : console.error(message, error),
+    undefined, batches,
   );
   filePublishApplier.start();
   // Both listeners must be subscribed before the first sweep: an approval that expired while the
@@ -63,7 +67,20 @@ export function initSullaApprovalEvents(): void {
   ipcMainProxy.handle('decisions:transcript', (event, conversationId, ids) => { trusted(event); return decisionService.listTranscriptDecisions(conversationId, ids); });
   ipcMainProxy.handle('decisions:transcript-history', (event, conversationId) => { trusted(event); return decisionService.listTranscriptHistory(conversationId); });
   ipcMainProxy.handle('decisions:dismiss', async(event, id, conversationId) => { trusted(event); return decisionService.dismiss(id, conversationId) });
-  ipcMainProxy.handle('decisions:resolve', async(event, response) => { trusted(event); return decisionService.resolve(response, { kind: 'human' }) });
+  ipcMainProxy.handle('decisions:resolve', async(event, response) => {
+    trusted(event);
+    if (typeof response?.id === 'string' && response.id.startsWith('teams-publish:')) await batches.authorize(response.id);
+    return decisionService.resolve(response, { kind: 'human' });
+  });
+  ipcMainProxy.handle('decisions:request-publish-batch', (event, items) => {
+    trusted(event);
+    return batches.request(items);
+  });
+  ipcMainProxy.handle('decisions:retry-publish-batch', async(event, id) => {
+    trusted(event);
+    if (typeof id !== 'string' || !/^teams-publish:[a-f0-9]{64}$/.test(id)) throw new Error('A Teams publish decision is required.');
+    await batches.apply(id, true);
+  });
   ipcMainProxy.handle('decisions:policies', async(event) => {
     trusted(event);
     const required = new Set(await decisionService.policies());

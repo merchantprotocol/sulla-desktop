@@ -23,7 +23,7 @@ export type RequestWithIdentity = express.Request<Record<string, string>> & { fi
 
 export interface DocumentLifecycleDeps {
   identity(request:RequestWithIdentity):FilesIdentity;
-  requireFile(request:RequestWithIdentity, fileId:string, right:Right):Promise<any>;
+  requireFile(request:RequestWithIdentity, fileId:string, right:Right, client?:pg.PoolClient):Promise<any>;
   audit(request:RequestWithIdentity, action:string, file?:any, details?:Record<string, unknown>):Promise<void>;
   deleteChunk:DeleteChunk;
   disposeTrashReceipt?:DisposeTrashReceipt;
@@ -103,6 +103,8 @@ export class DocumentLifecycleRoutes {
       const reason = request.body?.reason == null ? null : String(request.body.reason).slice(0, 2000);
       const row = await this.publication.requestPublication(request.params.id, request.params.versionId, actor, reason);
       await deps.audit(request, 'publish-request', {id:request.params.id,current_version_id:request.params.versionId}, {requestId:row.id,reason});
+      // Older Files builds ignore the reviewed-version precondition; Desktop must not send approval to them.
+      if (request.get('x-sulla-publish-review') === 'locked-v1') response.set('x-sulla-publish-review', 'locked-v1');
       response.status(202).json(row);
     }));
     app.get('/v1/files/publish-requests', this.route(async(request, response) => {
@@ -112,7 +114,19 @@ export class DocumentLifecycleRoutes {
     }));
     for (const decision of ['approve','reject'] as const) app.post(`/v1/files/publish-requests/:requestId/${decision}`, this.route(async(request, response) => {
       const actor = this.human(request);
-      const result = await this.publication.decide(request.params.requestId, decision, actor, request.body?.comment ?? null, fileId => { request.params.id = fileId });
+      const expected = request.body?.expectedReview;
+      if (expected !== undefined) {
+        if (decision !== 'approve' || !expected || typeof expected.fileId !== 'string' || typeof expected.versionId !== 'string'
+          || typeof expected.path !== 'string' || !(expected.publishedVersionId === null || typeof expected.publishedVersionId === 'string')) {
+          throw LifecycleHttpError.of(400, 'invalid expected review');
+        }
+      }
+      const review = expected === undefined ? undefined : {
+        expected,
+        authorize: (client:pg.PoolClient, fileId:string) => deps.requireFile(request, fileId, 'manage', client),
+      };
+      const result = await this.publication.decide(request.params.requestId, decision, actor,
+        request.body?.comment ?? null, fileId => { request.params.id = fileId }, review);
       if (decision === 'approve') await deps.audit(request, 'publish', {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});
       await deps.audit(request, decision === 'approve' ? 'publish-request-approve' : 'publish-request-reject',
         {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});

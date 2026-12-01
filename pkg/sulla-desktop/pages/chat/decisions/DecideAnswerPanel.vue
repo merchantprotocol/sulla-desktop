@@ -31,7 +31,8 @@
     <p v-if="panel.confirmationFor(record)" role="status">{{ panel.confirmationFor(record) }}</p>
     <template v-if="panel.canAnswer(record)">
       <template v-if="record.kind === 'approval'">
-        <p>Review the original tool call before approving. Approval resumes only that waiting call.</p>
+        <p v-if="record.payload?.publishBatch">Approval publishes only the selected versions. A changed draft needs a new approval.</p>
+        <p v-else>Review the original tool call before approving. Approval resumes only that waiting call.</p>
         <p v-if="record.approvalPresentation?.reason">{{ record.approvalPresentation.reason }}</p>
         <pre v-if="record.approvalPresentation?.command">{{ record.approvalPresentation.command }}</pre>
       </template>
@@ -102,7 +103,7 @@
       <p v-else-if="record.kind === 'question'">No question details were recorded.</p>
     </template>
     <div class="actions">
-      <button type="button" :disabled="opener.isOpening(record)" @click="opener.open(record)">Open original conversation</button>
+      <button v-if="!record.payload?.publishBatch" type="button" :disabled="opener.isOpening(record)" @click="opener.open(record)">Open original conversation</button>
     </div>
     <p v-if="opener.errorFor(record)" class="decision-route-error" role="alert">
       {{ opener.errorFor(record) }}<template v-if="panel.canAnswer(record)"> You can still answer it here.</template>

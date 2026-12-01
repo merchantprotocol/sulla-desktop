@@ -874,6 +874,8 @@ export interface IpcMainInvokeEvents {
   'decisions:transcript-history': (conversationId: string) => import('@pkg/shared/decisions').DecisionRecord[];
   'decisions:dismiss':      (id: string, conversationId: string) => { settled: boolean };
   'decisions:list': () => import('@pkg/shared/decisions').DecisionRecord[];
+  'decisions:request-publish-batch': (items: import('@pkg/shared/publishBatch').PublishBatchSelection[]) => { decisionId: string; status: import('@pkg/shared/decisions').DecisionRecord['status'] };
+  'decisions:retry-publish-batch': (id: string) => void;
   'decisions:resolve': (response: import('@pkg/shared/decisions').DecisionResponse) => { settled: boolean; conversationId?: string; reason?: string; late?: boolean; closed?: boolean };
   'decisions:policies': () => { name: string; category: string; description: string; required: boolean }[];
   'decisions:set-policy':   (name: string, required: boolean) => { saved: boolean };

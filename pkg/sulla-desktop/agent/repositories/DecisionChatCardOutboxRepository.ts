@@ -17,7 +17,7 @@ interface OutboxRow { decision_id: string; channel: string; thread_id: string; k
  * answerable one) or an approval that is pending and not past its deadline.
  * Settled, dismissed and expired-approval history is never put back in chat.
  */
-const LIVE_DECISION = `d.status NOT IN ('answered','approved','denied') AND COALESCE(d.record->>'attention','') NOT IN ('dismissed','answered') AND
+const LIVE_DECISION = `d.record#>'{payload,publishBatch}' IS NULL AND d.status NOT IN ('answered','approved','denied') AND COALESCE(d.record->>'attention','') NOT IN ('dismissed','answered') AND
   ((d.record->>'kind'='question' AND (d.record->>'attention'='active' OR d.status IN ('pending','deferred'))) OR
    (d.record->>'kind'='approval' AND d.status IN ('pending','deferred') AND COALESCE((d.record->>'expiresAt')::bigint, 0) > $1))`;
 
