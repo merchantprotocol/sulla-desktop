@@ -114,11 +114,14 @@ export class PendingDecisionRepository {
    */
   async publishApprovalsToApply(limit: number): Promise<DecisionRecord[]> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
-      WHERE record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+      WHERE record->>'kind'='approval' AND ((NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
         AND record#>>'{payload,publishApprovalStatus}' IS NOT NULL
         AND ((status = 'approved' AND (record#>>'{payload,publishApprovalStatus}' = 'pending'
               OR (record#>>'{payload,publishApprovalStatus}' = 'failed' AND record#>>'{payload,publishOutcome,retryable}' = 'true')))
-          OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL))
+          OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL)))
+        OR (status = 'approved' AND record#>>'{answeredBy,kind}' = 'human' AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(record#>'{payload,publishBatch,items}') item
+          WHERE record#>'{payload,publishBatch,results}'->(item->>'fileId') IS NULL)))
       ORDER BY (record->>'createdAt')::bigint ASC, id ASC LIMIT $1`, [limit]);
     return rows.map(row => row.record);
   }
@@ -184,8 +187,8 @@ export class PendingDecisionRepository {
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status = 'expired',
       record = jsonb_set(CASE WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb ELSE record END, '{status}', '"expired"'), updated_at = NOW()
       WHERE status IN ('pending', 'deferred') AND NOT (record->>'kind'='question' AND COALESCE(record#>>'{payload,answerRoute}','')='inbox')
-        AND ((record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL AND (record->>'expiresAt')::bigint <= $2)
-          OR (NOT (record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL)
+        AND ((record->>'kind'='approval' AND (NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL OR record#>'{payload,publishBatch}' IS NOT NULL) AND (record->>'expiresAt')::bigint <= $2)
+          OR (NOT (record->>'kind'='approval' AND (NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL OR record#>'{payload,publishBatch}' IS NOT NULL))
             AND (session_id <> $1 OR (record->>'expiresAt')::bigint <= $2)))
       RETURNING record`, [sessionId, now]);
     return rows.map(row => row.record);
