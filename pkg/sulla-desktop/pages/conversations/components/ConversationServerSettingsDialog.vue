@@ -18,16 +18,18 @@ import ConversationServerProfileFields from './ConversationServerProfileFields.v
 const props = withDefaults(defineProps<{
   server: ConversationServer;
   support: ConversationServerProfileSupport;
+  /** The owner only; admins see "Who can find it" read-only and never send discovery. */
+  canChangeDiscovery?: boolean;
   busy?: boolean;
   error?: string;
-}>(), { busy: false, error: '' });
+}>(), { canChangeDiscovery: false, busy: false, error: '' });
 
 const emit = defineEmits<{
   (event: 'close'): void;
   (event: 'save', changes: ConversationServerProfileChanges): void;
 }>();
 
-const editor = reactive(new ConversationServerProfileEditor(props.server));
+const editor = reactive(new ConversationServerProfileEditor(props.server, props.canChangeDiscovery));
 const submitted = ref(false);
 const result = computed(() => editor.validate());
 const fieldError = computed(() => (submitted.value && !result.value.valid ? result.value : null));
@@ -52,6 +54,7 @@ function save(): void {
         </div>
         <p v-if="support === 'checking' || support === 'unknown'" class="preview-note">Checking what Sulla Cloud can store…</p>
         <p v-else-if="support === 'unsupported'" class="preview-note" role="status">This Sulla Cloud does not store server profiles yet, so these settings can't be changed here.</p>
+        <p v-else-if="support === 'unreachable'" class="preview-note" role="status">Sulla Cloud is unreachable right now, so these settings can't be changed. Close and reopen settings to try again.</p>
 
         <div class="fld">
           <label for="server-profile-name">Server name</label>
@@ -68,6 +71,7 @@ function save(): void {
           :agent-posting="editor.agentPosting"
           :a2a-enabled="editor.a2aEnabled"
           :a2a-locked="editor.a2aLocked"
+          :discovery-read-only="editor.discoveryReadOnly"
           :disabled="locked"
           :description-error="fieldError?.field === 'description' ? fieldError.message : ''"
           :category-error="fieldError?.field === 'category' ? fieldError.message : ''"
