@@ -314,7 +314,7 @@ describe('DecisionService', () => {
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
     };
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { send: vi.fn() }, jobMessages);
     const service = new DecisionService(handler, { pendingDecisions: pendingDecisions as any, decisions: { listRecent: vi.fn() } as any });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));

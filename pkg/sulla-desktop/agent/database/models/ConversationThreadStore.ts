@@ -402,6 +402,7 @@ export async function appendDecisionAnswerWith(
   db: Queryable,
   threadId: string,
   entry: DecisionAnswerTranscriptEntry,
+  acceptRecipient?: (agentId: string, channelId: string | null) => boolean,
 ): Promise<DecisionAnswerTranscriptAppend> {
   if (!threadId || !entry.decisionId || !Number.isSafeInteger(entry.createdAt) ||
       (entry.kind !== 'user' && entry.kind !== 'notice') || typeof entry.text !== 'string') {
@@ -411,6 +412,13 @@ export async function appendDecisionAnswerWith(
   const header = await TranscriptBinding.lock(db, threadId);
   if (!header || header === 'blocked' || !TranscriptBinding.isLive(header) ||
       (header.backend_id && header.backend_id !== threadId)) return 'unavailable';
+  // Authorize mailbox delivery against the same locked header used for the
+  // display event, not a separate lookup that can choose an alias or replacement.
+  if (acceptRecipient) {
+    if (!header.backend_id && header.thread_id && header.thread_id !== threadId) return 'unavailable';
+    const { rows: [recipient] } = await db.query('SELECT agent_id, channel_id FROM conversation_history WHERE id = $1', [header.id]);
+    if (!recipient?.agent_id || !acceptRecipient(recipient.agent_id, recipient.channel_id)) return 'unavailable';
+  }
 
   // A bare header without durable state/history is indistinguishable from a
   // cleared thread. A uniquely linked placeholder can hold the initial save.

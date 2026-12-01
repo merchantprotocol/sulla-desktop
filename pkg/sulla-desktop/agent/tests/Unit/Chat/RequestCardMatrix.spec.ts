@@ -202,7 +202,7 @@ class Desktop {
     const writer = new DecisionChatCardWriter(this.db.outbox, async() => ({
       send: async(channel: string, message: unknown) => { this.sent.push({ channel, message }); return true },
     }));
-    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true },
+    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { send: async() => true },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,

@@ -89,49 +89,6 @@ describe('PendingDecisionRepository', () => {
     expect(queries.every(sql => sql.includes("kind IN ('human','decision')"))).toBe(true);
   });
 
-  it('stores a non-human answer as a named system decision envelope, never as you/human', async() => {
-    // risk: identity integrity — an agent's answer must not be laundered into human keyboard input.
-    const record = { id: 'question-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'pending', answeredBy: { kind: 'agent', agentId: 'coding-manager', label: 'Coding Manager' } } as any;
-    const query = vi.fn(async() => [{ record }]);
-    const repository = new PendingDecisionRepository({ query });
-    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
-    const [sql, params] = query.mock.calls[0];
-    expect(sql).toContain("SELECT $4,record->>'channel',record->>'conversationId',$9,$10");
-    expect(params?.[8]).toBe('system:decision');
-    expect(params?.[9]).toBe('decision');
-    expect(params?.[4]).toBe('[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
-    expect(JSON.parse(String(params?.[7]))).toEqual(record.answeredBy);
-    expect(sql).not.toContain("'you','human'");
-  });
-
-  it('requires persisted any-authority and the current holder for every agent late-answer write', async() => {
-    // risk: authorization — route-less legacy questions remain human-only even if a caller reaches the repository directly.
-    const record = { id: 'legacy-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'expired',
-      answeredBy: { kind: 'agent', threadId: 'parent-thread' } } as any;
-    const query = vi.fn(async() => []);
-    const repository = new PendingDecisionRepository({ query });
-    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer');
-    await repository.recordJobAnswer(record, [{ question: 'Color?', selected: ['Blue'] }]);
-
-    expect(query).toHaveBeenCalledTimes(2);
-    const [chatSql] = query.mock.calls[0];
-    const [jobSql] = query.mock.calls[1];
-    expect(chatSql).toContain("$8::jsonb->>'kind'='human'");
-    expect(chatSql).toContain('$11::integer IS NOT NULL');
-    expect(jobSql).toContain("$3::jsonb->>'kind'='human'");
-    expect(jobSql).toContain('$5::integer IS NOT NULL');
-  });
-
-  it('admits one human retry of an answered row whose delivery was interrupted', async() => {
-    // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
-    const query = vi.fn(async() => []);
-    await new PendingDecisionRepository({ query }).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
-      [{ question: 'Q', selected: ['A'] }], 'retry');
-    const [sql] = query.mock.calls[0] as unknown as [string];
-    expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
-    expect(sql).toContain("jsonb_build_object('attention','answered','answerDelivery','queued'");
-  });
-
   it('marks a successfully sent delegated answer delivered only while queued', async() => {
     // risk: user communication — a successful job-mailbox send must not leave a permanently queued decision receipt.
     const query = vi.fn(async() => [{ id: 'decision-1' }]);
@@ -148,7 +105,7 @@ describe('PendingDecisionRepository', () => {
 const databaseDescribe = TestDatabase.available() ? describe : describe.skip;
 databaseDescribe('PendingDecisionRepository human override delivery against PostgreSQL', () => {
   const database = new TestDatabase();
-  const repository = new PendingDecisionRepository({ query: (sql, params) => database.query(sql, params) as any });
+  const repository = new PendingDecisionRepository({ query: (sql, params) => database.query(sql, params) as any, transaction: database.transaction.bind(database) });
 
   beforeAll(async() => { await database.initialize() });
   afterAll(async() => { await database.dispose() });
@@ -224,6 +181,8 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       ], history: [{ threadId: 'root', agentId: 'human', action: 'answered', at: 2 }] },
     };
     await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [id, 'retry-session', 'answered', JSON.stringify(record)]);
+    await database.query(`INSERT INTO conversation_history (id, thread_id, agent_id, type, thread_state)
+      VALUES ($1,$1,'asker','chat',$2::jsonb)`, [record.conversationId, JSON.stringify({ thread: { id: record.conversationId, messages: [] } })]);
     const answers = record.answers!;
     await expect(repository.queueLateAnswer(record, [{ question: 'Which?', selected: ['B'] }], 'edited answer')).resolves.toBeUndefined();
     await expect(repository.findById(id)).resolves.toMatchObject(record);

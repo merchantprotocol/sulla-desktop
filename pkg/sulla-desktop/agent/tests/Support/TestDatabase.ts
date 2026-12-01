@@ -53,6 +53,20 @@ export class TestDatabase {
     return (await this.pool.query<T>(sql, values)).rows;
   }
 
+  async transaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T> {
+    if (!this.pool) throw new Error('TestDatabase is not initialized');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await callback(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release() }
+  }
+
   /** URL used by the real PostgresClient initialize path, isolated to this schema. */
   appUrl(): string {
     const url = new URL(this.url);

@@ -2,19 +2,22 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { randomUUID } from 'node:crypto';
-
-import type { DecisionAskerCustody, DecisionRecord } from '@pkg/shared/decisions';
+import type { DecisionAnswerItem, DecisionAskerCustody, DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import { LateDecisionAnswerRepository, type DecisionTransactionClient } from './LateDecisionAnswerRepository';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
-interface DecisionQueryClient {
+interface DecisionQueryClient extends DecisionTransactionClient {
   query<T>(sql: string, params?: unknown[]): Promise<T[]>;
 }
 
 export class PendingDecisionRepository {
-  constructor(private readonly client: DecisionQueryClient, private readonly transitions = new DecisionRouteTransitionSqlBuilder()) {}
+  constructor(
+    private readonly client: DecisionQueryClient,
+    private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
+    private readonly lateAnswers = new LateDecisionAnswerRepository(client),
+  ) {}
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
     const query = this.transitions.claimHolder('question', id, expectedHolderIndex, actor, routePatch);
@@ -218,11 +221,6 @@ export class PendingDecisionRepository {
       FROM family WHERE decision.record->>'conversationId'=family.id AND NOT COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, [conversationId]);
   }
 
-  async findConversation(conversationId: string): Promise<{ id: string } | null> {
-    const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history WHERE (thread_id=$1 OR id=$1) AND deleted_at IS NULL LIMIT 1`, [conversationId]);
-    return rows[0] ?? null;
-  }
-
   async pendingAnswerTargets(): Promise<{ channel: string; threadId: string }[]> {
     return this.client.query(`SELECT DISTINCT receiver_channel AS channel,receiver_thread_id AS "threadId" FROM agent_inbox_messages
       WHERE kind IN ('human','decision') AND message_id LIKE 'decision-answer:%' AND delivered_at IS NULL AND receiver_thread_id IS NOT NULL`);
@@ -314,50 +312,8 @@ export class PendingDecisionRepository {
     return rows[0]?.record;
   }
 
-  /** The answer and its existing durable inbox message commit together. No send/claim crash gap. */
-  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string): Promise<DecisionRecord | undefined> {
-    const messageId = `decision-answer:${ record.id }`;
-    const attempt = randomUUID();
-    const actor = record.answeredBy ?? { kind: 'human' as const };
-    const humanAnswer = actor.kind === 'human';
-    const history = [{
-      threadId: actor.kind === 'agent' ? actor.threadId : record.route?.chain.at(-1)?.threadId ?? record.conversationId,
-      agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human',
-      action: 'answered', at: Date.now(),
-      ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
-    }];
-    const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
-    const rows = await this.client.query<{ record: DecisionRecord }>(`WITH chosen AS (
-      UPDATE human_decisions SET record=record || jsonb_build_object('attention','answered','answerDelivery','queued','answers',$3::jsonb,'answerAttempt',$7::text,'answeredBy',$8::jsonb) ||
-        CASE WHEN $14::bigint IS NOT NULL THEN jsonb_build_object('settledAt',$14::bigint) ELSE '{}'::jsonb END ||
-        CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' OR record->>'answerDelivery'='interrupted' THEN record->'route' ELSE
-          COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
-      WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
-        -- A retry only owns the attempt it observed; missing legacy attempts match only missing attempts.
-        AND (record->>'answerAttempt') IS NOT DISTINCT FROM $15::text
-        AND (
-          -- Interrupted retries replay the exact saved settlement, even if delivery left its status open.
-          (record->>'answerDelivery'='interrupted' AND record->>'attention'='active'
-            AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb
-            AND (record->>'settledAt')::bigint IS NOT DISTINCT FROM $14::bigint)
-          OR ((record->>'answerDelivery' IS DISTINCT FROM 'interrupted'
-              OR COALESCE(record->'answers','[]'::jsonb) IN ('[]'::jsonb,'null'::jsonb))
-            AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-              OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
-              OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))))
-        AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
-        AND ($8::jsonb->>'kind'='human' OR ($11::integer IS NOT NULL AND record#>>'{route,authority}'='any'
-          AND (record#>>'{route,holderIndex}')::integer=$11 AND record#>>ARRAY['route','chain',$11::text,'threadId']=$13))
-        AND COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'
-      RETURNING record
-    ), queued AS (
-      INSERT INTO agent_inbox_messages(message_id,receiver_channel,receiver_thread_id,sender,kind,body,ids,receiver_agent_id)
-      SELECT $4,record->>'channel',record->>'conversationId',$9,$10,$5,$6::jsonb,
-        (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
-          ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) FROM chosen
-      ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=NULL,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id
-      ) SELECT record FROM chosen`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery: 'queued' }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null, record.answerAttempt ?? null]);
-    return rows[0]?.record;
+  queueLateAnswer(record: DecisionRecord, answers: DecisionAnswerItem[], body: string): Promise<DecisionRecord | undefined> {
+    return this.lateAnswers.queueLateAnswer(record, answers, body);
   }
 
   /** A job answer is saved before the mailbox is touched, so a stopped asker never loses the decision. */

@@ -196,7 +196,7 @@ describe('persistent questions', () => {
       markJobAnswerDelivered: vi.fn(async() => true),
       markJobAnswerUnavailable: vi.fn(async() => undefined),
     };
-    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const handler = new LateDecisionAnswerHandler(repository as any, { send: vi.fn() }, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
       askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
     const request = await service.requestQuestion({ ...input, askerCustody: custody });

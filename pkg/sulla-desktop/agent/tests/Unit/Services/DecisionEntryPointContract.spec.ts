@@ -333,7 +333,7 @@ class DecisionStore {
   }));
 
   /** Real mailbox handler for durable (inbox) question answers; the wake signal is local. */
-  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true });
+  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { send: async() => true });
 
   readonly service = new DecisionService(this.lateAnswers, {
     decisions:         this.repository as any,
