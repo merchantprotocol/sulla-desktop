@@ -51,7 +51,8 @@ import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 
 import type { BaseThreadState, NodeResult } from './Graph';
 import type { ModelDecision } from '../languagemodels/modelPrecedence';
-import { SafeToolLabel, TurnTimingRouteLabel, type TurnTiming } from '../services/TurnTiming';
+import { SafeToolLabel, type TurnTiming } from '../services/TurnTiming';
+import { TurnTimingRouteLabel } from '../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import type { StreamContext } from '../controllers/Extractor';
 import { turnAgentDefinitionMemo } from './turnAgentDefinitionMemo';

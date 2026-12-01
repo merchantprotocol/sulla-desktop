@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { cliPinnedModelId } from '../../../languagemodels/ModelTierResolver';
 import { BaseNode } from '../../../nodes/BaseNode';
-import { TurnTiming, TurnTimingRouteLabel } from '../../../services/TurnTiming';
+import { TurnTiming } from '../../../services/TurnTiming';
+import { TurnTimingRouteLabel } from '../../../services/TurnTimingRouteLabel';
 
 import type { BaseThreadState, NodeResult } from '../../../nodes/Graph';
 

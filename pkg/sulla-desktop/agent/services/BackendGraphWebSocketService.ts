@@ -76,7 +76,8 @@ import { PostgresOrgMessagingStateRepository } from '../app/Repositories/Postgre
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
 import Logging from '@pkg/utils/logging';
-import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle, TurnTimingRouteLabel } from './TurnTiming';
+import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle } from './TurnTiming';
+import { TurnTimingRouteLabel } from './TurnTimingRouteLabel';
 import type { TurnTimingOutcome } from './TurnTiming';
 import type { ModelCandidate } from '../languagemodels/modelRouter';
 
