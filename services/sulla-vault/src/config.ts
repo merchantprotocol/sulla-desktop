@@ -38,6 +38,12 @@ export interface VaultConfig {
   tlsCertificatePath?:          string;
   tlsPrivateKeyPath?:           string;
   profileProvisioningEnabled?:  boolean;
+  /** Optional broker-memory budget; defaults to 75% of the cgroup limit (768 MiB fallback). */
+  brokerMemoryBudgetBytes?:    number;
+  /** Shed new broker calls when sampled event-loop p99 delay exceeds this threshold. */
+  brokerEventLoopLagThresholdMs?: number;
+  /** Maximum JSON request envelope size. Raw execute-stream payloads use the operation stream cap. */
+  maxRequestBodyBytes?:        number;
 }
 
 function jsonEnvironment(name: string): unknown | undefined {
@@ -54,6 +60,9 @@ export function loadConfig(): VaultConfig {
   if (!databaseUrl) {
     throw new Error('SULLA_VAULT_DATABASE_URL is required');
   }
+  const configuredMemoryBudget = Number(process.env.SULLA_VAULT_MEMORY_BUDGET_BYTES);
+  const configuredEventLoopLagThreshold = Number(process.env.SULLA_VAULT_EVENT_LOOP_LAG_THRESHOLD_MS);
+  const configuredMaxBodyBytes = Number(process.env.SULLA_VAULT_MAX_BODY_BYTES);
   return {
     mode,
     port:                       Number(process.env.SULLA_VAULT_PORT ?? 8787),
@@ -83,5 +92,9 @@ export function loadConfig(): VaultConfig {
     tlsPrivateKeyPath:          process.env.SULLA_VAULT_TLS_PRIVATE_KEY_PATH,
     // Explicitly dark by default; account/profile routing remains on the legacy single DB.
     profileProvisioningEnabled: process.env.SULLA_VAULT_PROFILE_PROVISIONING === 'enabled',
+    brokerMemoryBudgetBytes:    Number.isSafeInteger(configuredMemoryBudget) && configuredMemoryBudget > 0 ? configuredMemoryBudget : undefined,
+    brokerEventLoopLagThresholdMs: Number.isSafeInteger(configuredEventLoopLagThreshold) && configuredEventLoopLagThreshold > 0
+      ? configuredEventLoopLagThreshold : undefined,
+    maxRequestBodyBytes:        Number.isSafeInteger(configuredMaxBodyBytes) && configuredMaxBodyBytes > 0 ? configuredMaxBodyBytes : undefined,
   };
 }

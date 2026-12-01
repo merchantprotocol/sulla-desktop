@@ -30,6 +30,7 @@ import { VaultRepositories } from './repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactory.js';
 import type { VaultProfileSession } from './profiles/VaultProfileSession.js';
 import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
+import { AdmissionController, type BrokerAdmissionController } from './http/AdmissionController.js';
 
 import type { VaultConfig } from './config.js';
 import type { Database } from './db.js';
@@ -38,6 +39,7 @@ export interface VaultApplicationOptions {
   localAuthority?: LocalVaultAuthority;
   profileSession?: VaultProfileSession;
   callInstrumentation?: VaultCallInstrumentation;
+  admissionController?: BrokerAdmissionController;
   buildCommitSha?: string;
 }
 
@@ -68,6 +70,10 @@ export class VaultApplication {
     const { db, config } = this;
     const app = express();
     const callInstrumentation = this.options.callInstrumentation ?? new VaultCallInstrumentation();
+    const admissionController = this.options.admissionController ?? new AdmissionController({
+      budgetBytes: config.brokerMemoryBudgetBytes,
+      eventLoopLagThresholdMs: config.brokerEventLoopLagThresholdMs,
+    });
     const domainSyncCodec = new DomainVaultSyncCodecProvider();
     const repositories = this.options.localAuthority?.vaultRepositories ?? new VaultRepositories(
       this.options.profileSession ?? new VaultProfileSessionFactory(db, config.profileProvisioningEnabled ?? false).legacy(),
@@ -78,7 +84,7 @@ export class VaultApplication {
     const requests = new VaultRequestInput(config);
 
     callInstrumentation.register(app);
-    new VaultRequestPipeline(config, callInstrumentation).register(app);
+    new VaultRequestPipeline(config, callInstrumentation, admissionController).register(app);
     new DesktopControlRoutes(
       config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests,
       this.options.buildCommitSha ?? 'unknown',

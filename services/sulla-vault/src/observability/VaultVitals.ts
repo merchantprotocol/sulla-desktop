@@ -4,11 +4,12 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { Socket } from 'node:net';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
 
 import type pg from 'pg';
 
 import type { VaultCallMetrics } from './CallTimeline.js';
+import type { BrokerAdmissionController } from '../http/AdmissionController.js';
+import { EventLoopLagMonitor } from './EventLoopLagMonitor.js';
 
 interface PoolVitals {
   totalCount?: number;
@@ -18,7 +19,7 @@ interface PoolVitals {
 
 /** Periodic, bounded-cost health sampler. Its timer is deliberately unref'd. */
 export class VaultVitals {
-  private readonly loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  private readonly loopDelay: EventLoopLagMonitor;
   private timer?: ReturnType<typeof setInterval>;
   private previousCpu = process.cpuUsage();
 
@@ -27,11 +28,15 @@ export class VaultVitals {
     private readonly calls: VaultCallMetrics,
     private readonly writeLog: (line: string) => void = line => console.info(line),
     private readonly intervalMs = 10_000,
-  ) {}
+    private readonly admission?: Pick<BrokerAdmissionController, 'snapshot'>,
+    loopDelay?: EventLoopLagMonitor,
+  ) {
+    this.loopDelay = loopDelay ?? new EventLoopLagMonitor();
+  }
 
   start(): this {
     if (this.timer) return this;
-    this.loopDelay.enable();
+    this.loopDelay.start();
     this.previousCpu = process.cpuUsage();
     this.timer = setInterval(() => this.emit(), this.intervalMs);
     this.timer.unref?.();
@@ -41,7 +46,7 @@ export class VaultVitals {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-    this.loopDelay.disable();
+    this.loopDelay.stop();
   }
 
   private emit(): void {
@@ -51,28 +56,31 @@ export class VaultVitals {
     const processWithHandles = process as NodeJS.Process & { _getActiveHandles(): unknown[] };
     const handles = processWithHandles._getActiveHandles();
     const metrics = this.calls.snapshot();
+    const admission = this.admission?.snapshot();
+    const loopDelay = this.loopDelay.snapshotAndReset();
     const line = {
-      eventLoopLagP50Ms: this.toMilliseconds(this.loopDelay.percentile(50)),
-      eventLoopLagP99Ms: this.toMilliseconds(this.loopDelay.percentile(99)),
-      eventLoopLagMaxMs: this.toMilliseconds(this.loopDelay.max),
+      eventLoopLagP50Ms: loopDelay.p50Ms,
+      eventLoopLagP99Ms: loopDelay.p99Ms,
+      eventLoopLagMaxMs: loopDelay.maxMs,
       inFlightCalls: metrics.inFlightCalls,
       inFlightStreams: metrics.inFlightStreams,
+      memoryBudgetBytes: admission?.memoryBudgetBytes ?? null,
+      reservedBytes: admission?.reservedBytes ?? 0,
+      admissionInFlightCount: admission?.inFlightCount ?? 0,
+      admissionRejectedCount: admission?.rejectedCount ?? 0,
+      admissionEventLoopLagP99Ms: admission?.eventLoopLagP99Ms ?? loopDelay.p99Ms,
+      admissionEventLoopLagThresholdMs: admission?.eventLoopLagThresholdMs ?? null,
       pgPoolTotal: this.pool.totalCount ?? null,
       pgPoolIdle: this.pool.idleCount ?? null,
       pgPoolWaiting: this.pool.waitingCount ?? null,
       cpuUserMs: this.round(cpu.user / 1000),
       cpuSystemMs: this.round(cpu.system / 1000),
-      rssBytes: memory.rss,
+      rssBytes: admission?.rssBytes ?? memory.rss,
       heapUsedBytes: memory.heapUsed,
       openSockets: handles.filter(handle => handle instanceof Socket && !handle.destroyed).length,
       activeHandles: handles.length,
     };
-    try { this.writeLog(`[VaultVitals] ${ JSON.stringify(line) }`); }
-    finally { this.loopDelay.reset(); }
-  }
-
-  private toMilliseconds(nanoseconds: number): number {
-    return this.round(nanoseconds / 1_000_000);
+    this.writeLog(`[VaultVitals] ${ JSON.stringify(line) }`);
   }
 
   private round(value: number): number {
