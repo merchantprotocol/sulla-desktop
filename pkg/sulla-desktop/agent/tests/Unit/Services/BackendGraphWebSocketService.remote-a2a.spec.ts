@@ -132,7 +132,7 @@ describe('BackendGraphWebSocketService inbox wake reservation', () => {
     envelope: { from: 'human', kind: 'human', body: 'Proceed with option B', ids: { messageId: 'decision-answer:q1', answerAttempt: 'attempt-1' } as AgentInboxEntry['envelope']['ids'] },
   };
 
-  it.each([false, true])('wakes and acknowledges an idle answer exactly once (mixed remote batch: %s)', async(mixed) => {
+  it.each([false, true])('wakes the idle asker once and drains any remote row separately (mixed remote batch: %s)', async(mixed) => {
     // risk: a saved answer never wakes its asker, or wakes a different agent on the same channel
     const { service, repository, guard, dispatchToAgent } = createIdleDispatchService();
     const remote = inbound('mixed-remote');
@@ -144,15 +144,29 @@ describe('BackendGraphWebSocketService inbox wake reservation', () => {
     }
     await repository.enqueue(answer);
 
-    expect(await service.agentInbox.flush(target)).toBe(mixed ? 2 : 1);
+    expect(await service.agentInbox.flush(target)).toBe(1);
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+    const answerDispatch = dispatchToAgent.mock.calls[0];
+    expect(answerDispatch[0]).toBe(target.channel);
+    expect(answerDispatch[2]).toBe('');
+    expect(answerDispatch[8]).toEqual([expect.objectContaining({ id: 'decision-answer:q1', body: expect.stringContaining(answer.envelope.body) })]);
+    expect(answerDispatch[3]).toBe(target.threadId);
+    expect(answerDispatch[5]).toBe(answer.target.agentId);
+    expect(await repository.pendingTargets()).toEqual(mixed ? [target] : []);
+    expect(guard.isActive(target)).toBe(false);
+
+    if (mixed) {
+      expect(await service.agentInbox.flush(target)).toBe(1);
+      const remoteDispatch = dispatchToAgent.mock.calls[1];
+      expect(remoteDispatch[2]).toContain(remote.body);
+      expect(remoteDispatch[2]).not.toContain(answer.envelope.body);
+      expect(remoteDispatch[3]).toBe(target.threadId);
+      expect(remoteDispatch[5]).toBe(target.agentId);
+      expect(remoteDispatch[7]).toMatchObject({ remoteA2a: remote, inboxMessageIds: ['cloud-a2a:mixed-remote'] });
+      expect(remoteDispatch[8]).toBeUndefined();
+    }
     expect(await service.agentInbox.flush(target)).toBe(0);
     expect(dispatchToAgent).toHaveBeenCalledTimes(mixed ? 2 : 1);
-    const lastDispatch = dispatchToAgent.mock.calls.at(-1)!;
-    expect(lastDispatch[0]).toBe(target.channel);
-    expect(lastDispatch[2]).toBe('');
-    expect(lastDispatch[8]).toEqual([expect.objectContaining({ id: 'decision-answer:q1', body: expect.stringContaining(answer.envelope.body) })]);
-    expect(lastDispatch[3]).toBe(target.threadId);
-    expect(lastDispatch[5]).toBe(answer.target.agentId);
     expect(await repository.pendingTargets()).toEqual([]);
     expect(guard.isActive(target)).toBe(false);
   });
