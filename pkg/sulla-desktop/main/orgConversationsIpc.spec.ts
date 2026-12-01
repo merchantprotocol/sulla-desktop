@@ -113,9 +113,9 @@ describe('OrgConversationsIpcController server profile channels', () => {
   const profileIpc = () => {
     const calls: Array<{ kind: 'create' | 'update'; input: unknown }> = [];
     const profiles = {
-      supportsProfiles: async() => true,
-      create:           async(input: unknown) => { calls.push({ kind: 'create', input }); return { server: { id: 'srv' }, profile: 'saved' as const }; },
-      update:           async(input: unknown) => { calls.push({ kind: 'update', input }); return { ok: true as const, profile: { name: 'R', description: '', agentPolicy: 'off' as const, a2aEnabled: true } }; },
+      profileSupport: async() => 'supported' as const,
+      create:         async(input: unknown) => { calls.push({ kind: 'create', input }); return { server: { id: 'srv' }, profile: 'saved' as const }; },
+      update:         async(input: unknown) => { calls.push({ kind: 'update', input }); return { ok: true as const, profile: { name: 'R', description: '', agentPolicy: 'off' as const, a2aEnabled: true } }; },
     };
     const ipc = new InMemoryIpc();
     new OrgConversationsIpcController(ipc, () => ({} as OrgConversationsBackend), undefined, undefined, undefined, undefined, undefined, undefined, profiles).register();
@@ -142,6 +142,6 @@ describe('OrgConversationsIpcController server profile channels', () => {
 
     await expect(ipc.invoke('conversation-servers:update-profile', { serverId: 'srv-1', changes: { agentPolicy: 'free' } })).resolves.toMatchObject({ ok: true });
     expect(calls).toEqual([{ kind: 'update', input: { serverId: 'srv-1', changes: { agentPolicy: 'free' } } }]);
-    await expect(ipc.invoke('conversation-servers:profile-support', undefined)).resolves.toEqual({ supported: true });
+    await expect(ipc.invoke('conversation-servers:profile-support', undefined)).resolves.toEqual({ supported: true, status: 'supported' });
   });
 });
