@@ -33,6 +33,13 @@ describe('Vault database pool configuration', () => {
     expect(config.credentialReadCacheEnabled).toBe(false);
   });
 
+  it('uses a conservative 15-connection pool default when no override is set', () => {
+    // risk: availability — do not amplify CPU-bound Postgres backend pressure on a busy Vault.
+    vi.stubEnv('SULLA_VAULT_DATABASE_URL', 'postgres://synthetic/test');
+    vi.stubEnv('SULLA_VAULT_DATABASE_POOL_MAX', '');
+    expect(loadConfig().databasePoolMax).toBe(15);
+  });
+
   it('uses configured acquire timeout and max while keeping a bounded production default', async() => {
     // risk: availability — a starved request must fail clearly without expanding the shared Postgres pool beyond the bundled server default.
     const pool = new SyntheticPingPool();
@@ -51,6 +58,6 @@ describe('Vault database pool configuration', () => {
       value => { options = value; return pool as unknown as pg.Pool; },
     );
     await defaultConnector.connect({ databaseUrl: 'postgres://synthetic/test' } as VaultConfig);
-    expect(options?.max).toBe(30);
+    expect(options?.max).toBe(15);
   });
 });
