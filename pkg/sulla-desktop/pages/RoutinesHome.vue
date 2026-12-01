@@ -126,7 +126,7 @@
         <!-- ═══════ SAVED SKILLS / CUSTOM AGENTS / RECIPES ═══════ -->
         <StudioSkillsPage v-else-if="current === 'skills'" />
         <StudioAgentsPage v-else-if="current === 'agents'" />
-        <StudioTeamsPage v-else-if="current === 'teams'" @open-agent="openTeamsAgent" @edit-intent="emit('teams-edit-intent', $event)" />
+        <StudioTeamsPage v-else-if="current === 'teams'" @open-agent="openTeamsAgent" />
         <StudioRecipesPage v-else-if="current === 'recipes'" />
 
         <!-- ═══════ LIVE AGENTS / TOKEN USAGE ═══════ -->
@@ -150,7 +150,6 @@ import StudioLivePage from '@pkg/components/studio/StudioLivePage.vue';
 import StudioRecipesPage from '@pkg/components/studio/StudioRecipesPage.vue';
 import StudioSkillsPage from '@pkg/components/studio/StudioSkillsPage.vue';
 import StudioTeamsPage from '@pkg/components/studio/StudioTeamsPage.vue';
-import type { TeamsEditIntent } from '@pkg/components/studio/teams/TeamsPageIndex';
 import { openWorkspaceTab } from '@pkg/composables/useBrowserTabs';
 import { agentTryTabPayload } from '@pkg/shared/agentEditor';
 import StudioTopbar from '@pkg/components/studio/StudioTopbar.vue';
@@ -169,7 +168,6 @@ const emit = defineEmits<{
   (e: 'open-workflow', id: string, mode?: 'edit' | 'run', runId?: string): void
   (e: 'new-blank'): void
   (e: 'restore-routine', id: string): void
-  (e: 'teams-edit-intent', intent: TeamsEditIntent): void
   (e: 'update:section', section: StudioSection): void
 }>();
 

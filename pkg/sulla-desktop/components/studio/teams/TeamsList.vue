@@ -16,7 +16,7 @@
         <span class="status" :class="status(team.leadSlug)">{{ status(team.leadSlug) }}</span>
         <span v-if="editingLead === team.leadSlug" class="editing-label">Editing</span>
         <button
-          v-else-if="!editor.isUnrestricted(team)"
+          v-else-if="!editsLocked && editor.agent(team.leadSlug)?.editVersionId && !editor.isUnrestricted(team)"
           type="button"
           :aria-label="'Edit team ' + team.leadSlug"
           @click="setEditing(team.leadSlug)"
@@ -52,7 +52,7 @@
           <span class="status" :class="status(slug)">{{ status(slug) }}</span>
           <span v-if="editor.agent(slug)?.costTier" class="cost">{{ editor.agent(slug)?.costTier }}</span>
           <select
-            v-if="editingLead === team.leadSlug && editor.agent(slug) && editor.models(slug).length"
+            v-if="editingLead === team.leadSlug && editor.agent(slug)?.editVersionId && editor.models(slug).length"
             class="model-picker"
             :aria-label="'Model for ' + slug"
             :value="editor.agent(slug)?.modelId || ''"
@@ -87,7 +87,7 @@
           </div>
         </li>
       </ol>
-      <p v-else-if="!editor.isUnrestricted(team)" class="empty-members">No listed members.</p>
+      <p v-else-if="!editsLocked && editor.agent(team.leadSlug)?.editVersionId && !editor.isUnrestricted(team)" class="empty-members">No listed members.</p>
       <footer v-if="editingLead === team.leadSlug && !editor.isUnrestricted(team)" class="team-footer">
         <select
           v-if="addingMember && editor.candidates(team).length"
@@ -115,12 +115,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 
 import { TeamsListEditor } from './TeamsListEditor';
 import type { TeamsListAgent, TeamsListModel, TeamsListTeam } from './TeamsListEditor';
 
 const props = defineProps<{
+  editsLocked?: boolean;
   teams: readonly TeamsListTeam[];
   agents: readonly TeamsListAgent[];
   modelsByAgent: Readonly<Record<string, readonly TeamsListModel[]>>;
@@ -139,6 +140,8 @@ const addingMember = ref(false);
 const addPicker = ref<HTMLSelectElement[]>();
 const drag = ref<{ leadSlug: string; slug: string } | null>(null);
 const dropTarget = ref<string | null>(null);
+
+watch(() => props.editsLocked, locked => { if (locked) setEditing(null); });
 
 function status(slug: string): 'On' | 'Off' | 'Missing' {
   const agent = editor.value.agent(slug);
@@ -168,7 +171,9 @@ function addMember(event: Event, team: TeamsListTeam) {
 }
 
 function changeModel(event: Event, slug: string) {
-  const modelId = (event.target as HTMLSelectElement).value;
+  const select = event.target as HTMLSelectElement;
+  const modelId = select.value;
+  select.value = editor.value.agent(slug)?.modelId ?? '';
 
   if (editor.value.canSetModel(slug, modelId)) emit('update-model', { agentSlug: slug, modelId });
 }

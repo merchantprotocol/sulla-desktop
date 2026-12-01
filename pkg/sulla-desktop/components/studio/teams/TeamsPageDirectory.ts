@@ -31,6 +31,7 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
         id: `${provider.id}/${model.id}`,
         label: `${provider.name} · ${model.label || model.id}`,
         model: model.id,
+        provider: provider.id,
       })),
     );
     const agents = entries.map(entry => {
@@ -42,6 +43,7 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
 
       return {
         slug: entry.slug,
+        editVersionId: entry.editVersionId,
         name: entry.name,
         enabled: entry.enabled,
         canCall: entry.canCall,

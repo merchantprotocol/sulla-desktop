@@ -8,7 +8,11 @@ import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import { toolRegistry } from '@pkg/agent/tools';
 import { toolRuntime } from '@pkg/agent/tools/toolRuntime';
+import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+import { TeamsAgentDraftError, TeamsAgentDraftWriter } from './TeamsAgentDraftWriter';
+import { TeamsDraftWriteFlow } from './TeamsDraftWriteFlow';
+import { getSullaFilesWatcher } from './sullaFilesWatcher';
 import { FilesPublishBatch } from './FilesPublishBatch';
 import { getSullaFilesClient } from './sullaFilesClient';
 import { FilesPublishDecisionApplier } from './FilesPublishDecisionApplier';
@@ -43,7 +47,21 @@ export function initSullaApprovalEvents(): void {
   });
   // Agent file publish requests: once the human decides in Decide or chat,
   // apply that same decision to Files as the human (agents cannot publish).
-  const batches = new FilesPublishBatch(decisionService, getSullaFilesClient());
+  const files = getSullaFilesClient();
+  const batches = new FilesPublishBatch(decisionService, files);
+  const teamsDrafts = new TeamsDraftWriteFlow(
+    async slug => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService.findBySlug(slug),
+    async fileId => {
+      const file = await files.json<{ access?: { role?: string } }>(`/v1/files/${ encodeURIComponent(fileId) }`);
+      return file.access?.role === 'manage';
+    },
+    new TeamsAgentDraftWriter(files, endpoint => getSullaFilesWatcher().requestNativeFiles(endpoint)),
+    error => ({
+      status: 'failed',
+      message: error instanceof TeamsAgentDraftError ? error.message : 'Could not confirm the Teams draft. Retry the same edit.',
+      retryable: !(error instanceof TeamsAgentDraftError) || error.code === 'files-unavailable',
+    }),
+  );
   const filePublishApplier = new FilesPublishDecisionApplier(
     decisionService,
     async() => {
@@ -72,8 +90,19 @@ export function initSullaApprovalEvents(): void {
     if (typeof response?.id === 'string' && response.id.startsWith('teams-publish:')) await batches.authorize(response.id);
     return decisionService.resolve(response, { kind: 'human' });
   });
+  const trustedTeams = (event: Electron.IpcMainInvokeEvent) => {
+    const url = new URL(event.senderFrame?.url || 'about:blank');
+    if (event.senderFrame !== event.sender.mainFrame || !agentWindowFromSender(event.sender)
+        || url.protocol !== 'app:' || url.host !== '.' || url.pathname !== '/agent.html') {
+      throw new Error('Only the local Desktop application can edit Teams.');
+    }
+  };
+  ipcMainProxy.handle('teams:write-draft', (event, input) => {
+    trustedTeams(event);
+    return teamsDrafts.write(input);
+  });
   ipcMainProxy.handle('decisions:request-publish-batch', (event, items) => {
-    trusted(event);
+    trustedTeams(event);
     return batches.request(items);
   });
   ipcMainProxy.handle('decisions:retry-publish-batch', async(event, id) => {

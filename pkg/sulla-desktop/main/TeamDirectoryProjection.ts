@@ -33,6 +33,8 @@ export class TeamDirectoryProjection {
         whenToCall: row.when_to_call,
         type: typeof row.config?.type === 'string' ? row.config.type : null,
         modelSummary,
+        ...(row.use_case_file_id && row.use_case_version_id && row.source_kind === 'local'
+          ? { editVersionId: row.use_case_version_id } : {}),
       };
     }));
   }

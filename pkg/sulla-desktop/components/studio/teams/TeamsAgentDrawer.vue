@@ -13,13 +13,14 @@
         <strong>Delegation</strong>
         <div class="row">
           <span :class="agent.enabled ? 'on' : 'off'">{{ agent.enabled ? 'On' : 'Off' }}</span>
-          <button v-if="!agent.enabled" type="button" @click="emit('enable', slug)">Turn on</button>
+          <button v-if="!agent.enabled && !enablePending && !editsLocked" type="button" @click="emit('enable', slug)">Turn on</button>
+          <small v-if="enablePending">Turn-on pending</small>
         </div>
       </section>
       <section>
         <label for="teams-agent-model">Default model</label>
         <select
-          v-if="options.length"
+          v-if="options.length && !editsLocked"
           id="teams-agent-model"
           :value="agent.modelId || ''"
           @change="changeModel"
@@ -75,7 +76,7 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { TeamsListEditor, type TeamsListModel } from './TeamsListEditor';
 import type { TeamsPageIndex } from './TeamsPageIndex';
 
-const props = defineProps<{ slug: string; index: TeamsPageIndex; models: readonly TeamsListModel[] }>();
+const props = defineProps<{ slug: string; index: TeamsPageIndex; models: readonly TeamsListModel[]; editsLocked?: boolean; enablePending?: boolean }>();
 const emit = defineEmits<{
   close: [];
   focus: [slug: string];

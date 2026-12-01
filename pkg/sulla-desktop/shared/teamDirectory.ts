@@ -17,4 +17,6 @@ export interface TeamDirectoryEntry {
   whenToCall: string;
   type: string | null;
   modelSummary: TeamModelSummary;
+  /** Indexed published version only; Teams never adopts an unrelated Files draft. */
+  editVersionId?: string;
 }
