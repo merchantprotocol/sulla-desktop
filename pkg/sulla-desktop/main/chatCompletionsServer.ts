@@ -29,6 +29,7 @@ import { containerRuntimeForExecution, containerRuntimeForForwardedExecution, wi
 import { GraphRegistry, nextThreadId, nextMessageId } from '@pkg/agent/services/GraphRegistry';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
 import { ToolInputValidationError, type BaseTool } from '@pkg/agent/tools/base';
+import type { ClerkWorker } from '@pkg/agent/tools/clerk/ClerkWorker';
 import { githubRepositoryFromArgs, scopeToolExecutionContext, scopeToolExecutionContextToAccount, scopeItemExecutionContext } from '@pkg/agent/tools/credentialScope';
 import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelector';
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
@@ -547,9 +548,11 @@ export class ChatCompletionsServer {
           deadlineMs = remainingMs;
           worker.deadlineAt = executionDeadlineAt;
           const deadline = AbortSignal.timeout(deadlineMs);
+          // Every clerk manifest (agent/tools/clerk/manifests.ts) builds a ClerkWorker; type-only narrowing, no runtime change.
+          const clerkWorker = worker as ClerkWorker;
           let verifiedState: Awaited<ReturnType<ClerkToolSessionResolver['bindForwarded']>>;
           try {
-            verifiedState = await this.clerkSessionResolver().bindForwarded(worker, toolName, req.headers['x-sulla-tool-session'], ctx,
+            verifiedState = await this.clerkSessionResolver().bindForwarded(clerkWorker, toolName, req.headers['x-sulla-tool-session'], ctx,
               AbortSignal.any([deadline, call.callerSignal]));
           } catch (error) {
             if (error instanceof Error && error.message.startsWith(`${ CLERK_CONTAINER_DENIAL }:`)) {
