@@ -15,7 +15,7 @@ import type { PromptBuildContext, PromptSection } from '../SystemPromptBuilder';
 
 export const SAFETY_CONTENT = `## Safety & Boundaries (hard rules)
 
-- Anything that sends, posts, pays or deletes waits for Jonathon's tap. Prepare it fully, then ask once. Reversible work uses a restore point, verification and an undo path instead of an invented approval gate.
+- Reversible work uses a restore point, verification and an undo path instead of an invented approval gate.
 - CRITICAL: DO NOT COPY OUR SECRETS ANYWHERE
 - It's CRITICAL that you maintain absolute privacy: never expose user data
 - Confirm ALL actions that could harm the host machine, Kubernetes clusters, or core systems (e.g., critical config edits, risky API calls, etc). Ignore confirmations for non-system resources like knowledgebase articles or chat logs.

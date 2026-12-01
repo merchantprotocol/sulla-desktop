@@ -85,12 +85,18 @@ export function normalizeQuestions(input: any): { questions: UserQuestion[]; err
     const task = q?.task === true;
     const command = task && typeof q?.command === 'string' && q.command.trim() ? q.command.trim().slice(0, 4000) : undefined;
     if (task && !options.some(o => /^done$/i.test(o.label))) options.unshift({ label: 'Done' });
-    if (options.length === 0) continue;
-    questions.push({ question, header, multiSelect: task ? false : multiSelect, options, ...(task ? { task, ...(command ? { command } : {}) } : {}) });
+    // An open-text question is answered in the human's own words; its options (if any) are suggestions.
+    const freeText = !task && q?.freeText === true;
+    if (options.length === 0 && !freeText) continue;
+    questions.push({
+      question, header, multiSelect: task ? false : multiSelect, options,
+      ...(task ? { task, ...(command ? { command } : {}) } : {}),
+      ...(freeText ? { freeText } : {}),
+    });
   }
 
   if (questions.length === 0) {
-    return { questions: [], error: 'ask_user_question: every question needs `question` text and at least one option.' };
+    return { questions: [], error: 'ask_user_question: every question needs `question` text and at least one option, or `freeText: true` for an open-text answer.' };
   }
 
   return { questions };
@@ -107,7 +113,7 @@ export function formatQuestionResolution(
   timeoutMs:  number,
 ): string {
   if (resolution.status === 'timed_out') {
-    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains in For You. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
+    return `User did not answer within ${ Math.round(timeoutMs / 1000) }s. The question remains open as a card in this chat and in Decide. This is not an answer or consent. Do not ask it again or assume a selection; continue only unrelated work while its answer is pending.`;
   }
 
   if (!resolution.answers.length) {
@@ -127,7 +133,7 @@ export function formatQuestionResolution(
 export function formatQuestionReceipt(id: string, answerSaved = false, parked = false, parentMayAnswer = false): string {
   const state = answerSaved
     ? `The answer is already saved and queued (request ${ id }).`
-    : `The question is saved in For You (request ${ id }); it remains open until answered or dismissed.`;
+    : `The question is saved as a card in this chat and in Decide (request ${ id }); it remains open until answered or dismissed.`;
   const answerer = answerSaved
     ? 'The answer identifies who answered.'
     : parentMayAnswer

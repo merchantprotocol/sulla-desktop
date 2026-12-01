@@ -33,6 +33,8 @@ import { asArtifactId, asMessageId, newAttachmentId, newMessageId, type Artifact
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import { A2aCardMarkup } from '../messages/a2aCardMarkup';
+import { CHAT_PANE_REFERENCE_CHANNEL } from '@pkg/shared/chatPaneReference';
+import { ChatPaneReferenceIntake } from './ChatPaneReferenceIntake';
 
 import type { ChatController, SendOptions } from '../controller/ChatController';
 import type {
@@ -158,6 +160,18 @@ export class PersonaAdapter {
     };
     ipcRenderer.on('chat-artifacts:changed', onArtifactChanged);
     this.stopWatchers.push(() => ipcRenderer.removeListener('chat-artifacts:changed', onArtifactChanged));
+    // "Showing in pane" chips: main sends them only to the tabs showing their chat; the intake re-checks the thread.
+    const paneReferences = new ChatPaneReferenceIntake({
+      backendThreadId:  () => this.ci.threadId.value,
+      has:              id => this.controller.thread.value.messages.some(message => message.id === id),
+      appendAndPersist: (message) => {
+        this.controller.appendMessage(message);
+        this.controller.persistThread();
+      },
+    });
+    const onPaneReference = (_event: unknown, payload: unknown) => { paneReferences.accept(payload) };
+    ipcRenderer.on(CHAT_PANE_REFERENCE_CHANNEL, onPaneReference);
+    this.stopWatchers.push(() => ipcRenderer.removeListener(CHAT_PANE_REFERENCE_CHANNEL, onPaneReference));
     // The list came back "not ready" while the database was starting; load it now.
     const onDatabaseAvailable = () => {
       this.loadPersistentArtifacts(this.ci.threadId.value ?? '').catch(err =>
@@ -919,7 +933,7 @@ export class PersonaAdapter {
   // ─── Mapping ───────────────────────────────────────────────────────
   private mapBackendMessage(b: BackendMessage): Message | null {
     const id = asMessageId(b.id);
-    const createdAt = this.stableCreatedAt(b.id);
+    const createdAt = this.stableCreatedAt(b.id, b.createdAt);
 
     if (b.metadata?.remoteA2a) {
       const envelope = b.metadata.remoteA2a;
@@ -1348,14 +1362,13 @@ export class PersonaAdapter {
   }
 
   // ─── Stable timestamps ────────────────────────────────────────────
-  private stableCreatedAt(backendId: string): number {
+  private stableCreatedAt(backendId: string, createdAt?: number): number {
     const existing = this.firstSeenAt.get(backendId);
     if (existing !== undefined) return existing;
-    // Backend ids start with their creation time (`1794753730205_ws_thinking`), and
-    // user turns are minted as `user_<Date.now()>_<random>`. Use it so a replay after a
-    // restart keeps the real time, not the replay time.
+    // Older backend and user-turn IDs embed their creation time. Use it when
+    // an event doesn't carry a separate timestamp so restored history keeps its time.
     const now = Date.now();
-    const minted = Number(/^(?:user_)?(\d{13})_/.exec(backendId)?.[1]);
+    const minted = createdAt ?? Number(/^(?:user_)?(\d{13})_/.exec(backendId)?.[1]);
     const at = minted > 1_500_000_000_000 && minted <= now + 60_000 ? minted : now;
     this.firstSeenAt.set(backendId, at);
     return at;

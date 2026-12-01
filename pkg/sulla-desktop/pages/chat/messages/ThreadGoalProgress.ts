@@ -1,9 +1,15 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Sulla Desktop · https://sulladesktop.com
+ * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * "Sulla" is a trademark. See TRADEMARK.md.
+ */
 
 import type { AgentResultItem, ResultActivityRecord } from '@pkg/shared/agentResults/AgentResultCard';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 import type { ResultEntry } from './sideDock';
+import { ResultOutcome } from './resultOutcome';
 
 export interface ThreadMilestone {
   key:        string;
@@ -75,6 +81,17 @@ export class ThreadGoalProgress {
       steps.sort((a, b) => Number(this.active(b.row)) - Number(this.active(a.row)) || at(a) - at(b) || a.key.localeCompare(b.key));
       return { key, title: nodes.get(key)!.title, steps, current: steps.some(step => this.active(step.row)), at: Math.max(...steps.map(at)) };
     }).sort((a, b) => Number(b.current) - Number(a.current) || b.at - a.at || a.key.localeCompare(b.key));
+  }
+
+  /** The Results tab shows only this chat's returned reports, newest report first. */
+  static reportedResults(threadId: string | undefined, rows: readonly AgentStateRow[], entries: readonly ResultEntry[], records: readonly ResultActivityRecord[] = []): ThreadWorkstream[] {
+    return this.build(threadId, rows, entries, records)
+      .filter(group => group.steps.some(step => step.report))
+      .sort((a, b) => this.reportTime(b) - this.reportTime(a));
+  }
+
+  private static reportTime(group: ThreadWorkstream): number {
+    return Math.max(...group.steps.map(step => step.report ? ResultOutcome.time(step.report) : 0));
   }
 
   static label(step: ThreadMilestone): string {

@@ -98,7 +98,6 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'pages/chat/services/PersonaAdapter.ts', scope: 'PersonaAdapter.mapBackendMessage', signal: 'card:tool_approval', why: 'Renderer maps a delivered card.' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_question', why: 'Renderer projects an existing row it does not already show (same id).' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_approval', why: 'Renderer projects an existing row it does not already show (same id).' },
-  { file: 'pages/chat/components/sidedock/ForYouPanel.vue', scope: 'questionMessage', signal: 'card:tool_question', why: 'Renderer view model of an existing record.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_question', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_approval', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
 ];
@@ -282,6 +281,10 @@ class DecisionStore {
     findOpenQuestion: vi.fn(async() => undefined),
     findById: vi.fn(async(id: string) => this.rows.get(id)),
     findApproval: vi.fn(async() => undefined),
+    openPublishApprovalsForFile: vi.fn(async(fileId: string) => [...this.rows.values()]
+      .filter(row => ['pending', 'deferred'].includes(row.status) && row.kind === 'approval'
+        && !!row.payload?.filesPublishRequestId && row.payload?.fileId === fileId)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))),
     latestBlockerForTask: vi.fn(async() => undefined),
     findConversation: vi.fn(async(id: string) => ({ id })),
     queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {

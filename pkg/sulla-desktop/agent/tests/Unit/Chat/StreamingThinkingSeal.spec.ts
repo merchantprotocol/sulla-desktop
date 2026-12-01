@@ -45,8 +45,10 @@ class ThreadFixture {
       .map(message => message.content);
   }
 
-  private assistant(agentId: string, data: Record<string, unknown>): void {
-    this.dispatcher.dispatch(this.context as any, agentId, this.threadId, { type: 'assistant_message', data: { ...data, thread_id: this.threadId } } as any);
+  assistant(agentId: string, data: Record<string, unknown>, event?: { id: string; timestamp: number }): void {
+    this.dispatcher.dispatch(this.context as any, agentId, this.threadId, {
+      type: 'assistant_message', data: { ...data, thread_id: this.threadId }, ...event,
+    } as any);
   }
 }
 
@@ -75,5 +77,83 @@ describe('MessageDispatcher: text resuming after thinking', () => {
     thread.chunk('Working on it, nearly there', 0);
 
     expect(thread.openThinking()).toEqual(['Worker thought']);
+  });
+});
+
+describe('MessageDispatcher: event identity', () => {
+  const timestamp = 1796000000000;
+
+  it('ignores a redelivered reply or thought and keeps the same words from distinct events', () => {
+    const thread = new ThreadFixture();
+    const firstThought = { id: 'thought-1', timestamp };
+    const secondThought = { id: 'thought-2', timestamp };
+    const firstReply = { id: 'reply-1', timestamp: timestamp + 1 };
+    const thought = { kind: 'thinking', content: 'Checking the file' };
+    const reply = { kind: 'text', content: 'Ready.' };
+
+    thread.assistant('root', thought, firstThought);
+    thread.assistant('root', thought, secondThought);
+    thread.assistant('root', thought, secondThought);
+    thread.assistant('root', reply, firstReply);
+    thread.assistant('root', thought, firstThought);
+    thread.assistant('root', reply, firstReply);
+    thread.assistant('root', reply, { id: 'reply-2', timestamp: timestamp + 2 });
+
+    expect(thread.context.messages.map(({ kind, content }) => ({ kind, content }))).toEqual([
+      { kind: 'thinking', content: 'Checking the file\n\nChecking the file' },
+      reply,
+      reply,
+    ]);
+  });
+
+  it('rejects replayed text and thought chunks after a renderer restores its raw chat buffer', () => {
+    const beforeReload = new ThreadFixture();
+    const firstThought = { id: 'first-thought', timestamp };
+    const laterThought = { id: 'later-thought', timestamp: timestamp + 1 };
+    const text = { id: 'text', timestamp: timestamp + 2 };
+    const reply = { kind: 'text', content: 'Done.' };
+    const thought = { kind: 'thinking', content: 'Still working.' };
+
+    beforeReload.assistant('root', { kind: 'thinking', content: 'Starting.' }, firstThought);
+    beforeReload.assistant('root', thought, laterThought);
+    beforeReload.assistant('root', reply, text);
+
+    const afterReload = new ThreadFixture();
+    afterReload.context.messages.push(...JSON.parse(JSON.stringify(beforeReload.context.messages)));
+    afterReload.assistant('root', thought, { ...laterThought, timestamp: timestamp + 2000 });
+    afterReload.assistant('root', reply, { ...text, timestamp: timestamp + 2001 });
+
+    expect(afterReload.context.messages).toEqual(beforeReload.context.messages);
+    expect(afterReload.context.messages).toHaveLength(2);
+  });
+
+  it('gives two renderers the same saved IDs even if one joins mid-stream', () => {
+    const first = new ThreadFixture();
+    const second = new ThreadFixture();
+    const thought = { kind: 'thinking', content: 'Working', reportingActivity: 'status' };
+    const stream = { kind: 'streaming', replyStreamId: 'shared-reply', replySegment: 0 };
+    const reply = { kind: 'text', content: 'Files are ready.', standaloneReply: true };
+    const replyEvent = { id: 'text', timestamp: timestamp + 3 };
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(timestamp);
+      first.assistant('root', thought, { id: 'thought', timestamp });
+      first.assistant('root', { ...stream, content: 'Files are' }, { id: 'first-packet', timestamp });
+      first.assistant('root', { ...stream, content: 'Files are ready.' }, { id: 'second-packet', timestamp: timestamp + 2 });
+      first.assistant('root', reply, replyEvent);
+
+      vi.setSystemTime(timestamp + 1000);
+      second.assistant('root', thought, { id: 'thought', timestamp });
+      second.assistant('root', { ...stream, content: 'Files are ready.' }, { id: 'second-packet', timestamp: timestamp + 2 });
+      second.assistant('root', reply, replyEvent);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(first.context.messages.map(message => message.id)).toEqual(second.context.messages.map(message => message.id));
+    expect(first.context.messages.map(message => message.id)).toHaveLength(3);
+    expect(first.context.messages[1].createdAt).toBe(timestamp);
+    expect(second.context.messages[1].createdAt).toBe(timestamp + 2);
   });
 });

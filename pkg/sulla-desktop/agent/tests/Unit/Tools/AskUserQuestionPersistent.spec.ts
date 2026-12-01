@@ -7,7 +7,8 @@ vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { reque
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: vi.fn() }));
 
 import { AskUserQuestionWorker } from '@pkg/agent/tools/meta/ask_user_question';
-import { QuestionReceiptPolicy } from '@pkg/agent/tools/meta/askUserQuestionShared';
+import { formatQuestionResolution, QuestionReceiptPolicy } from '@pkg/agent/tools/meta/askUserQuestionShared';
+import { metaToolManifests } from '@pkg/agent/tools/meta/manifests';
 const questions = [{ question: 'Choose?', options: [{ label: 'A' }, { label: 'B' }] }];
 function worker(): any { const value = new AskUserQuestionWorker() as any; value.state = { metadata: { threadId: 'tool-thread', wsChannel: 'sulla-desktop' } }; value.emitMessage = f.emit; return value }
 beforeEach(() => { vi.clearAllMocks(); f.requestQuestion.mockResolvedValue({ record: { id: 'tool-question' }, reused: false }); f.emit.mockResolvedValue(true) });
@@ -33,8 +34,27 @@ describe('the in-process question tool', () => {
     await worker()._validatedCall({ questions }); expect(f.emit).not.toHaveBeenCalled();
   });
   it('keeps the saved receipt if transcript notification fails', async() => {
+    // risk: user guidance — the agent must point the human at the chat card and Decide, never the removed For You dock.
     f.emit.mockResolvedValue(false);
-    expect((await worker()._validatedCall({ questions })).responseString).toContain('For You');
+    const receipt = (await worker()._validatedCall({ questions })).responseString;
+    expect(receipt).toContain('tool-question');
+    expect(receipt).toContain('in this chat and in Decide');
+    expect(receipt).not.toMatch(/for you/i);
+  });
+  it('tells the agent an unanswered question stays open in the chat and Decide, never that it was answered', () => {
+    // risk: consent — a timeout must not read as an answer, and must not send the human to the removed For You dock.
+    const text = formatQuestionResolution(questions, { status: 'timed_out' } as any, 5000);
+    expect(text).toContain('in this chat and in Decide');
+    expect(text).toContain('not an answer or consent');
+    expect(text).not.toMatch(/for you/i);
+  });
+  it('advertises the question tool as saving cards in the chat and Decide', () => {
+    // risk: user guidance — every surface the model reads to choose this tool names where the request lives.
+    const manifest = metaToolManifests.find(item => item.name === 'ask_user_question');
+    for (const description of [manifest?.description ?? '', new AskUserQuestionWorker().description]) {
+      expect(description).toContain('in this chat and in Decide');
+      expect(description).not.toMatch(/for you/i);
+    }
   });
   it('rejects malformed questions before creating a durable record', async() => {
     expect((await worker()._validatedCall({ questions: [] })).successBoolean).toBe(false);

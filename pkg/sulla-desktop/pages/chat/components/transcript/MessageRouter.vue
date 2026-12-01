@@ -18,6 +18,7 @@
 <template>
   <A2aMessage      v-if="msg.metadata?.remoteA2a || msg.metadata?.remoteA2aStop" :msg="msg" />
   <InlineFileMessage v-else-if="msg.kind === 'inline_file_reference'" :reference="{ fileId: msg.fileId, collectionId: msg.collectionId, toolCallId: msg.toolCallId, threadId: msg.threadId }" />
+  <PaneReferenceChip v-else-if="msg.kind === 'pane_reference'" :msg="msg" />
   <TurnUser        v-else-if="msg.kind === 'user'"          :msg="msg" @edit="onEdit" />
   <TurnSulla       v-else-if="msg.kind === 'sulla'"    :msg="msg"
     @regenerate="controller.regenerate(msg.id)"
@@ -65,6 +66,8 @@
     />
     <button v-if="checking && decisions.inlineReadFailed.value" type="button" @click="decisions.refreshInline">Retry loading request</button>
   </div>
+  <!-- A publish approval always shows its own card (exact draft, then the ask), never a For You reference. -->
+  <ToolApproval v-else-if="msg.kind === 'tool_approval' && publishInboxRecord" :msg="msg" :decision="publishInboxRecord" :now="decisions.now.value" />
   <DecisionReference v-else-if="inboxRecord && (msg.kind === 'tool_question' || msg.kind === 'tool_approval')" :msg="msg" />
   <ToolApproval v-else-if="msg.kind === 'tool_approval' && !decisionId" :msg="msg" :now="decisions.now.value" />
   <ToolTask v-else-if="TaskAsks.isTask(msg)" :msg="msg" :draft="questionDraft(msg)" />
@@ -87,10 +90,12 @@
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
+import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 import DecisionReference from './DecisionReference.vue';
 import DecisionRequestContext from '../tool/DecisionRequestContext.vue';
 import InlineReplyBody from './InlineReplyBody.vue';
 import InlineFileMessage from '../files/InlineFileMessage.vue';
+import PaneReferenceChip from './PaneReferenceChip.vue';
 import A2aMessage      from '../channel/A2aMessage.vue';
 import ErrorCard       from './ErrorCard.vue';
 import NoticeCard      from './NoticeCard.vue';
@@ -122,6 +127,8 @@ const mainDecisionTranscript = inject('chat:main-decision-transcript', ref(false
 const decisionId = computed(() => props.msg.kind === 'tool_question' ? props.msg.questionId :
   props.msg.kind === 'tool_approval' ? props.msg.approvalId : undefined);
 const inboxRecord = computed(() => decisions.decisions.value.find(record => record.id === decisionId.value));
+const publishInboxRecord = computed(() => props.msg.kind === 'tool_approval' && inboxRecord.value &&
+  PublishApprovalViewBuilder.isPublishApproval(inboxRecord.value) ? inboxRecord.value : undefined);
 const inlineRecord = computed(() => {
   const kind = props.msg.kind === 'tool_question' ? 'question' : 'approval';
   const canInline = mainDecisionTranscript.value || props.msg.kind === 'tool_approval';

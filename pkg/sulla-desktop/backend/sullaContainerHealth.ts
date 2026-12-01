@@ -15,6 +15,9 @@
  *   run long first-start migrations (Postgres, Files, Vault, Accounts, Redis) get a much
  *   longer grace period so a slow migration is never interrupted. The grace is measured
  *   from the container's last start, so it applies again after every heal.
+ * - A present Vault is never automatically restarted or recreated from health status: a
+ *   slow/unhealthy check does not prove its live process is safe to discard. Missing or
+ *   exited Vault containers return to normal `compose up -d --no-deps` reconciliation.
  * - While Postgres or Redis is not healthy, only they are healed: everything that depends
  *   on them is unhealthy because of them, and restarting dependents would not help.
  * - Every incident is capped. A container that stays healthy for HEALTHY_RESET_MS starts
@@ -31,6 +34,10 @@ export interface ManagedContainerRow {
   health: string;
   /** Milliseconds since the container last (re)started. */
   runningForMs: number;
+  /** Duration of the most recent completed Docker health check, when one was recorded. */
+  healthCheckLatencyMs?: number;
+  /** End timestamp of the most recent completed Docker health check, for log de-duplication. */
+  healthCheckEndedAt?: string;
   /** 'compose' for services in the sulla compose project, 'docker' for containers Desktop runs directly. */
   managedBy?: 'compose' | 'docker';
 }
@@ -114,6 +121,10 @@ export class ContainerHealPlanner {
     const dependencyDown = rows.some(row => DEPENDENCY_SERVICES.includes(row.service) && !this.isHealthyDependency(row));
 
     for (const row of rows) {
+      // A health check cannot prove the live Vault process is safe to discard. Its
+      // missing/exited recovery uses the normal Compose start path, never this planner.
+      if (row.container === 'sulla_vault' || row.service === 'sulla_vault') continue;
+
       const history = this.#history.get(row.container);
 
       if (history && row.health === 'healthy' && row.state === 'running' && row.runningForMs >= HEALTHY_RESET_MS) {

@@ -68,12 +68,10 @@ describe('revoked bridge lifecycle', () => {
     // risk: an ended job's lease being retried 3x per model candidate
     const lifecycle = new AbortController();
     lifecycle.abort();
-    const authorize = vi.fn(() => true);
     const error = await new ProviderCliBridgeService().create({
-      context, provider: 'codex', accountId: 'acct-1', authorize, signal: lifecycle.signal,
+      context, provider: 'codex', accountId: 'acct-1', signal: lifecycle.signal,
     }).catch(e => e);
     expect(error).toBeInstanceOf(ProviderBridgeRevokedError);
-    expect(authorize).not.toHaveBeenCalled();
     const recovery = classifyLLMFailure(error);
     expect(recovery.kind).toBe('infrastructure');
     expect(policy.additionalAttempts(recovery)).toBe(0);

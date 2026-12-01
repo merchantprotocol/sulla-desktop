@@ -7,12 +7,15 @@ import type express from 'express';
 
 import type { LocalVaultAuthority } from '../localAuthority.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
+import type { CallTimeline } from '../observability/CallTimeline.js';
+import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
 
 /** Brokered execution: buffered and streamed requests, and relay sessions (create, NDJSON events, send, close). */
 export class BrokerExecutionRoutes {
   constructor(
     private readonly localAuthority: LocalVaultAuthority,
     private readonly input: VaultRequestInput,
+    private readonly calls: VaultCallInstrumentation,
   ) {}
 
   register(app: express.Express): void {
@@ -20,19 +23,52 @@ export class BrokerExecutionRoutes {
     const { requiredString, serviceIdentity } = this.input;
 
     app.post('/v1/broker/execute', async(request, response) => {
-      const identity = serviceIdentity(request);
-      response.json(await localAuthority.execute(request.body, identity.serviceId, identity.token));
+      const timeline = this.timeline(request);
+      try {
+        const identity = timeline
+          ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
+          : serviceIdentity(request);
+        if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
+        else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
+        this.calls.trustAuthenticatedCorrelation(request, response);
+        response.json(await localAuthority.execute(request.body, identity.serviceId, identity.token, timeline));
+      } catch (error) {
+        timeline?.fail(error);
+        throw error;
+      }
     });
     app.post('/v1/broker/execute-stream', async(request, response) => {
-      const identity = serviceIdentity(request);
-      await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
-        start: (status, headers) => { response.status(status); for (const [name, value] of Object.entries(headers)) response.setHeader(name, value); response.flushHeaders(); },
-        write: chunk => response.write(chunk),
-        onceDrain: callback => response.once('drain', callback),
-        end: () => response.end(),
-        destroy: error => response.destroy(error),
-        onAbort: callback => response.once('close', callback),
-      });
+      const timeline = this.timeline(request);
+      try {
+        const identity = timeline
+          ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
+          : serviceIdentity(request);
+        if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
+        else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
+        this.calls.trustAuthenticatedCorrelation(request, response);
+        await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
+          start: (status, headers) => {
+            timeline?.setStatus(status);
+            response.status(status);
+            for (const [name, value] of Object.entries(headers)) {
+              if (['x-sulla-call-id', 'x-sulla-bridge-call-id'].includes(name.toLowerCase())) continue;
+              response.setHeader(name, value);
+            }
+            response.flushHeaders();
+          },
+          write: chunk => response.write(chunk),
+          onceDrain: callback => response.once('drain', callback),
+          end: () => response.end(),
+          destroy: error => { timeline?.fail(error); response.destroy(error); },
+          onAbort: callback => response.once('close', () => {
+            if (!response.writableFinished) timeline?.markClientAbort();
+            callback();
+          }),
+        }, timeline);
+      } catch (error) {
+        timeline?.fail(error);
+        throw error;
+      }
     });
     app.post('/v1/broker/relay/session', async(request, response) => {
       const identity = serviceIdentity(request);
@@ -68,5 +104,9 @@ export class BrokerExecutionRoutes {
       localAuthority.closeRelay(requiredString(request.params.relayId, 'relayId'), identity.serviceId, identity.token);
       response.status(204).end();
     });
+  }
+
+  private timeline(request: express.Request): CallTimeline | undefined {
+    return this.calls.timelineFor(request);
   }
 }

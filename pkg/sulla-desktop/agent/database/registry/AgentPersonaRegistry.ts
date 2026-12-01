@@ -18,6 +18,7 @@ export interface RemoteA2aMessageMetadata {
 
 export interface ChatMessage {
   id:        string;
+  createdAt?: number;
   channelId: string;
   threadId?: string;
   role:      'user' | 'assistant' | 'error' | 'system';
@@ -29,6 +30,8 @@ export interface ChatMessage {
   chatToolActivity?: import('../../tools/ChatToolReporting').ChatToolActivity;
   agentReporting?: 'brief' | 'standard';
   reportingActivity?: 'status' | 'tool';
+  /** Wire event IDs folded into this thought record, including its first chunk. */
+  thinkingEventIds?: string[];
   replyStreamId?: string;
   /** Text segment of the reply stream; a closed bubble reopens only for its own segment. */
   replySegment?: number;

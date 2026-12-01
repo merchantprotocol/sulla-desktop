@@ -11,6 +11,7 @@ export interface ConversationServersA2aRuntimeListener {
   onConnected(): Promise<void>;
   onServersChanged(): Promise<void>;
   onChannelChanged(channelId: string): Promise<void>;
+  onDmChanged?(dmId: string): Promise<void>;
 }
 
 export interface ConversationServersA2aRegistrarFactory {
@@ -29,6 +30,10 @@ export interface ConversationServersA2aBridgeSource {
   onChannelChanged(listener: (channelId: string) => void | Promise<void>): () => void;
   onServersChanged(listener: () => void | Promise<void>): () => void;
   notifyServersChanged(): void;
+}
+
+export interface ConversationServersA2aDmChangeSource {
+  onDmChanged(listener: (dmId: string) => void | Promise<void>): () => void;
 }
 
 export interface ConversationServersA2aConnectedSource {
@@ -59,6 +64,7 @@ export interface ConversationServersA2aRuntimeDependencies {
   bridge: ConversationServersA2aBridgeSource;
   connected: ConversationServersA2aConnectedSource;
   agentChanges: ConversationServersA2aAgentChangeSource;
+  dmChanges?: ConversationServersA2aDmChangeSource;
   isSignedIn: () => boolean;
   logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>>;
   beforeQuit?: { onBeforeQuit(listener: () => void): void };
@@ -178,6 +184,7 @@ export class ConversationServersA2aRuntime {
     if (this.hooksInstalled) return;
     this.hooksInstalled = true;
     this.dependencies.bridge.onChannelChanged(channelId => this.onChannelChanged(channelId));
+    this.dependencies.dmChanges?.onDmChanged(dmId => this.onDmChanged(dmId));
     this.dependencies.bridge.onServersChanged(() => this.sync('servers'));
     this.dependencies.connected.onConnected(() => this.sync('connected'));
     this.dependencies.agentChanges.onRoutableAgentsChanged(() => this.dependencies.bridge.notifyServersChanged());
@@ -191,6 +198,17 @@ export class ConversationServersA2aRuntime {
       await this.listener.onChannelChanged(channelId);
     } catch (error) {
       this.dependencies.logger.warn('[CloudLifecycle] Cross-Desktop A2A channel catch-up failed:', this.errorMessage(error));
+      if (this.isCurrent(generation)) this.scheduleRetry('connected');
+    }
+  }
+
+  private async onDmChanged(dmId: string): Promise<void> {
+    if (!this.canRun() || !this.listener?.onDmChanged || !this.listenerStarted) return;
+    const generation = this.generation;
+    try {
+      await this.listener.onDmChanged(dmId);
+    } catch (error) {
+      this.dependencies.logger.warn('[CloudLifecycle] Agent DM catch-up failed:', this.errorMessage(error));
       if (this.isCurrent(generation)) this.scheduleRetry('connected');
     }
   }

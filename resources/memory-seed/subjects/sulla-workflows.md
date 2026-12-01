@@ -30,7 +30,7 @@ Sulla Workflows are YAML graphs of triggers, work nodes, decisions, flow control
 - DO: Give every loop a finite `maxIterations`, even when it has a stop condition. Why: the ceiling prevents runaway token use.
 - DO: Put deterministic checks in functions and use their result to control a loop. Why: code is cheaper and more reliable than repeated model judgment.
 - DO: Use `sourceHandle: route-N` for routers and the exact condition and loop handles. Why: handles select graph traversal.
-- DO: Put `user-input` before an externally consequential step. Why: sends, posts, payments, and deletes require the human's tap. The decision appears in chat and on Decide and resumes the workflow when answered in either place.
+- DO: Put `user-input` before a step that needs the human's decision. Why: The decision appears in chat and on Decide and resumes the workflow when answered in either place.
 - DON'T: Use legacy trigger subtypes for new workflows. Use `manual` or `schedule`. Why: legacy subtypes remain only for saved-workflow compatibility.
 - DON'T: Treat a dry run as a successful live run. Why: it executes no node and causes no side effects.
 - DON'T: Guess a workflow slug. Why: `execute_workflow` accepts only an exact registered workflow id.

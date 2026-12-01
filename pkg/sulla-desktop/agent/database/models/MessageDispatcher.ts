@@ -31,7 +31,8 @@ import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conv
 import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata } from '../registry/AgentPersonaRegistry';
 import type { Ref } from 'vue';
 
-const MAX_THINKING_CHARS    = 10_000;
+const MAX_THINKING_CHARS = 10_000;
+const RECENT_CHAT_EVENT_LIMIT = 4_096;
 
 function uniqueMessageId(ctx: DispatchContext, baseId: string): string {
   let id = baseId;
@@ -39,15 +40,28 @@ function uniqueMessageId(ctx: DispatchContext, baseId: string): string {
   return id;
 }
 
-function appendThinkingMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, content: string, reportingActivity?: 'status' | 'tool'): void {
+/** All views derive the same persisted row key from the producer's event envelope. */
+function chatEventMessageId(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage, kind = msg.type): string {
+  if (!msg.id) return uniqueMessageId(ctx, `${ Date.now() }_ws_${ kind }`);
+  return `ws_${ kind }_${ encodeURIComponent(JSON.stringify([agentId, threadId, msg.id])) }`;
+}
+
+function appendThinkingMessage(
+  ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage, content: string, reportingActivity?: 'status' | 'tool',
+): void {
   const last = ctx.messages[ctx.messages.length - 1] as (ChatMessage & { _completed?: boolean }) | undefined;
+  const sourceId = msg.id ? chatEventMessageId(ctx, agentId, msgThreadId, msg) : undefined;
   // Only adjacent events in the same open segment may share a source
   // record. Otherwise a later status can jump ahead of a decision or evidence.
   if (!reportingActivity && !last?.reportingActivity && !last?.chatToolActivity && last?.kind === 'thinking' && last.role === 'assistant' && last.channelId === agentId
     && last.threadId === msgThreadId && !last._completed) {
     const combined = `${ last.content }\n\n${ content }`;
     if (combined.length <= MAX_THINKING_CHARS) {
-      ctx.messages[ctx.messages.length - 1] = { ...last, content: combined };
+      ctx.messages[ctx.messages.length - 1] = {
+        ...last,
+        content: combined,
+        ...(sourceId ? { thinkingEventIds: [...last.thinkingEventIds ?? [], sourceId] } : {}),
+      };
       return;
     }
     // The cap bounds each accumulated bubble, not the history: seal it and
@@ -55,8 +69,12 @@ function appendThinkingMessage(ctx: DispatchContext, agentId: string, msgThreadI
     last._completed = true;
   }
 
-  const id = uniqueMessageId(ctx, `${ Date.now() }_ws_thinking`);
-  ctx.messages.push({ id, channelId: agentId, threadId: msgThreadId, role: 'assistant', kind: 'thinking', content, reportingActivity });
+  const id = chatEventMessageId(ctx, agentId, msgThreadId, msg, 'thinking');
+  ctx.messages.push({
+    id, channelId: agentId, threadId: msgThreadId, role: 'assistant', kind: 'thinking', content, reportingActivity,
+    ...(sourceId ? { thinkingEventIds: [sourceId] } : {}),
+    ...(Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {}),
+  });
 }
 
 function contentToString(content: any): string {
@@ -180,6 +198,8 @@ class RemoteA2aMetadataReader {
 
 export class MessageDispatcher {
   private readonly handlers = new Map<string, MessageHandler>();
+  private readonly recentChatEvents = new Set<string>();
+  private restoredChatEvents = false;
 
   constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
 
@@ -200,6 +220,7 @@ export class MessageDispatcher {
 
     const handler = this.handlers.get(msg.type);
     if (handler) {
+      if (handler === handleChatMessage && msg.id && this.isRepeatedChatEvent(ctx, agentId, threadId, msg)) return;
       handler(ctx, agentId, threadId, msg);
       const data = msg.data as any;
       if (data?.modelStatus && typeof data.modelStatus.model === 'string' && !data.readinessWaitId) {
@@ -210,6 +231,32 @@ export class MessageDispatcher {
       }
     } else {
       console.log('[MessageDispatcher] Unhandled message type:', msg.type);
+    }
+  }
+
+  private isRepeatedChatEvent(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage): boolean {
+    if (!this.restoredChatEvents) {
+      this.restoredChatEvents = true;
+      for (const message of ctx.messages) {
+        this.rememberChatEvent(message.id);
+        // A thought can be appended to another event's row. Retain its own
+        // event ID in that saved row so a new dispatcher can reject a replay.
+        for (const id of message.thinkingEventIds ?? []) this.rememberChatEvent(id);
+      }
+    }
+
+    const id = chatEventMessageId(ctx, agentId, threadId, msg);
+    if (this.recentChatEvents.has(id)) return true;
+
+    this.rememberChatEvent(id);
+    return false;
+  }
+
+  private rememberChatEvent(id: string): void {
+    this.recentChatEvents.add(id);
+    if (this.recentChatEvents.size > RECENT_CHAT_EVENT_LIMIT) {
+      const oldest = this.recentChatEvents.values().next().value;
+      if (oldest !== undefined) this.recentChatEvents.delete(oldest);
     }
   }
 
@@ -280,6 +327,7 @@ function reconcileStreamSegments(segments: string[], final: string, oneStream: b
 
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
   if (msg.data && typeof msg.data === 'object' && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, msg.data as Record<string, unknown>)) return;
+  const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
   const activity = msg.data as { kind?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity'] } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;
   if ((msg.data as any)?.kind === 'inline_file_reference') {
@@ -351,7 +399,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       return;
     }
     const message: ChatMessage = {
-      id:        uniqueMessageId(ctx, `${ Date.now() }_ws_${ msg.type }`),
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      msg.type === 'system_message' ? 'system' : 'assistant',
@@ -407,9 +456,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       // Final turn intent may arrive after the provider already closed this
       // segment; apply it by ID to the completed bubble as well as the live one.
       const targetSegment = Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+      const lastReply = replyMessages.at(-1);
       const closing = (agentReporting || replyDisposition) ? (targetSegment === undefined
-        ? replyMessages.at(-1)
-        : replyMessages.findLast(message => message.replySegment === targetSegment) ?? replyMessages.at(-1)) : undefined;
+        ? (replyDisposition === 'final' && lastReply?.replyDisposition === 'interim' ? undefined : lastReply)
+        : replyMessages.findLast(message => message.replySegment === targetSegment) ??
+          (replyDisposition === 'final' ? undefined : lastReply)) : undefined;
       if (closing && agentReporting) closing.agentReporting = agentReporting;
       if (closing && replyDisposition) closing.replyDisposition = replyDisposition;
       for (const message of ctx.messages) {
@@ -460,7 +511,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     // Replays of the same structured event keep its original message ID.
     // Distinct replies are allowed to cite the same documents again.
     const id = typeof data.citationId === 'string' && /^\d{13}_ws_citation_[a-f0-9-]{36}$/.test(data.citationId)
-      ? data.citationId : uniqueMessageId(ctx, `${ Date.now() }_ws_citation`);
+      ? data.citationId : chatEventMessageId(ctx, agentId, msgThreadId, msg, 'citation');
     if (ctx.messages.some(message => message.id === id)) return;
     ctx.messages.push({
       id,
@@ -470,6 +521,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       kind:      'citation',
       content:   '',
       citations,
+      ...creationTime,
     });
     return;
   }
@@ -564,7 +616,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const result = readAgentResultCard(data?.result);
 
     ctx.messages.push({
-      id:        uniqueMessageId(ctx, `${ Date.now() }_ws_proactive`),
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'proactive'),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -797,9 +850,14 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
         break;
       }
     }
-    const id = uniqueMessageId(ctx, `${ Date.now() }_ws_streaming`);
+    // A fresh view may first see a later chunk, so numbered segments derive
+    // their row ID from the producer's segment identity, not its first packet.
+    const id = replySegment === undefined
+      ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
+      : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
     ctx.messages.push({
       id,
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role,
@@ -845,7 +903,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
 
   // ── Thinking: accumulate into a single growing bubble ──
   if (kind === 'thinking' && role === 'assistant') {
-    appendThinkingMessage(ctx, agentId, msgThreadId, finalContent,
+    appendThinkingMessage(ctx, agentId, msgThreadId, msg, finalContent,
       msg.type === 'assistant_message' && (data?.reportingActivity === 'tool' || data?.reportingActivity === 'status')
         ? data.reportingActivity : undefined);
     return;
@@ -911,7 +969,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
 
   const message: ChatMessage = {
-    id:        uniqueMessageId(ctx, `${ Date.now() }_ws_${ msg.type }`),
+    id:        chatEventMessageId(ctx, agentId, msgThreadId, msg),
+    ...creationTime,
     channelId: agentId,
     threadId:  msgThreadId,
     role,

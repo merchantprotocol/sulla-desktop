@@ -524,7 +524,7 @@ describe('DecisionEscalationService', () => {
 
     await expect(harness.decisions.resolve({ id: requested.record.id, conversationId: 'asker', action: 'answered',
       answers: [{ question: 'Which?', selected: ['A'] }] }, { kind: 'human' }))
-      .resolves.toMatchObject({ settled: false, reason: 'This request changed. Refresh For You before answering.' });
+      .resolves.toMatchObject({ settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' });
     expect((await harness.store.findById(requested.record.id))?.status).toBe('answered');
     expect(harness.askerMessages).toHaveLength(0);
   });

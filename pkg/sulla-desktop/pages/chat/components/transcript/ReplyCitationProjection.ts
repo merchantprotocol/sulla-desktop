@@ -38,6 +38,7 @@ export class ReplyCitationProjection {
           break;
         case 'tts':
         case 'inline_file_reference':
+        case 'pane_reference':
           break;
         default:
           previousReply = undefined;

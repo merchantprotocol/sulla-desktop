@@ -1,0 +1,96 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { IncomingMessage } from 'node:http';
+import { TextDecoder } from 'node:util';
+
+import type { BrokerExecuteResponse } from '../contracts.js';
+import { LocalVaultError } from './LocalVaultError.js';
+import { BrokerCredentialFields } from './BrokerCredentialFields.js';
+
+export type BufferedResponseType = 'json' | 'text' | 'base64';
+
+export interface CredentialSafeBufferedBody {
+  headers: Record<string, string>;
+  body: BrokerExecuteResponse['body'];
+}
+
+/** Validates and sanitizes bounded response bodies before the broker can return them. */
+export class CredentialBufferedResponseHandler {
+  process(
+    bytes: Buffer,
+    response: IncomingMessage,
+    responseType: BufferedResponseType,
+    secrets: readonly string[],
+    redactResponseBody: boolean,
+    maxResponseBytes: number,
+  ): CredentialSafeBufferedBody {
+    if (responseType === 'base64') {
+      if (redactResponseBody && secrets.length > 0) {
+        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely');
+      }
+      if (secrets.some(secret => secret && bytes.includes(Buffer.from(secret)))) {
+        throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential');
+      }
+      const headers: Record<string, string> = {};
+      for (const name of ['content-type', 'content-length', 'x-content-sha256']) {
+        const value = response.headers[name];
+        if (typeof value === 'string') headers[name] = value;
+      }
+      return { headers, body: bytes.toString('base64') };
+    }
+
+    const contentType = String(response.headers['content-type'] ?? '');
+    const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
+    const declaredJson = /^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/.test(mediaType);
+    const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"']+)/i.exec(contentType)?.[1]?.trim().toLowerCase();
+    if (redactResponseBody && secrets.length > 0 && charset && !['utf-8', 'utf8'].includes(charset)) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response charset cannot be inspected safely');
+    }
+    let upstream: string;
+    try { upstream = redactResponseBody && secrets.length > 0 ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : bytes.toString('utf8'); }
+    catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response is not valid UTF-8'); }
+
+    const responseSucceeded = (response.statusCode ?? 502) >= 200 && (response.statusCode ?? 502) < 300;
+    const looksLikeJson = BrokerCredentialFields.looksLikeJsonResponse(upstream);
+    const shouldInspectJson = redactResponseBody && secrets.length > 0 &&
+      (declaredJson || looksLikeJson || responseType === 'json' && responseSucceeded);
+    let raw: string;
+    let scrubbedJson = false;
+    try {
+      raw = shouldInspectJson
+        ? BrokerCredentialFields.scrubJsonResponse(upstream, secrets, maxResponseBytes)
+        : redactResponseBody ? BrokerCredentialFields.redact(upstream, [...secrets]) : upstream;
+      scrubbedJson = shouldInspectJson;
+    } catch {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing JSON response could not be inspected safely');
+    }
+    if (redactResponseBody && secrets.length > 0 && !scrubbedJson && !['text/plain', ''].includes(mediaType)) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response representation is unsupported');
+    }
+    if (redactResponseBody && secrets.length > 0 && !scrubbedJson && BrokerCredentialFields.hasUnsupportedTextEncoding(upstream)) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation');
+    }
+
+    const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(response.headers)) {
+      if (blockedResponseHeaders.test(name) || typeof value !== 'string' || BrokerCredentialFields.redact(name, [...secrets]) !== name) continue;
+      if (redactResponseBody && secrets.length > 0 && BrokerCredentialFields.hasUnsupportedTextEncoding(value)) continue;
+      headers[name] = BrokerCredentialFields.redact(value, [...secrets]);
+    }
+    if (redactResponseBody && secrets.length > 0 && typeof response.headers['content-length'] === 'string') {
+      headers['content-length'] = String(Buffer.byteLength(raw, 'utf8'));
+    }
+
+    let body: unknown = raw;
+    if (responseType === 'json' && raw) {
+      try { body = JSON.parse(raw); } catch {
+        if (responseSucceeded || declaredJson) throw new LocalVaultError('invalid_upstream_response', 502, 'Expected a JSON response');
+      }
+    }
+    return { headers, body };
+  }
+}
