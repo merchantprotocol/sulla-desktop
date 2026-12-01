@@ -166,7 +166,7 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.find('button.bell').exists()).toBe(true);
   });
 
-  it('keeps a listed public server off the rail until it is joined from Discover, then opens it there, selected', async () => {
+  it('keeps a listed public server off the rail until it is joined from Discover, then stays on Discover with the toast', async () => {
     // risk: membership; a listed-but-not-joined server sat on the rail as if joined, with a locked composer
     wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
     await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Makers · Public"]').exists()).toBe(true));
@@ -179,12 +179,25 @@ describe('Conversations page wiring (component events → controllers → IPC)',
       join = wrapper!.findAll('.scard button').find(button => button.text() === 'Join');
       expect(join).toBeDefined();
     });
+    expect(wrapper.find('.toast').exists()).toBe(false);
     await join!.trigger('click');
     await flushPromises();
 
     expect(callsTo('conversation-servers:join')).toEqual([['conversation-servers:join', 'garden-srv']]);
-    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Gardeners · Public"]').attributes('aria-pressed')).toBe('true'));
+    // As in the mockup: the rail gains the server, Discover stays open, the card flips and the toast confirms it.
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Gardeners · Public"]').exists()).toBe(true));
+    expect(wrapper.find('[aria-label="Open Gardeners · Public"]').attributes('aria-pressed')).toBe('false');
+    expect(wrapper.find('.scard .pill.ok').text()).toBe('Joined');
+    expect(wrapper.get('.toast').text()).toBe('Joined Gardeners · it\'s on your rail');
     // Organization servers are untouched by the joined-only public scope.
     expect(wrapper.find('[aria-label="Open Acme HQ · Organization"]').exists()).toBe(true);
+
+    // Only Open (or the rail) opens it; the click also clears the toast, as in the mockup.
+    const open = wrapper.findAll('.scard button').find(button => button.text() === 'Open');
+    await open!.trigger('pointerdown');
+    await open!.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.toast').exists()).toBe(false);
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Gardeners · Public"]').attributes('aria-pressed')).toBe('true'));
   });
 });

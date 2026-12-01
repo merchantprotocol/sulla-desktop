@@ -28,6 +28,7 @@ export class ConversationDiscoveryController {
     return {
       state: this.state.loadState,
       sections: this.directory.sections(this.state.query),
+      groups: this.directory.groups(this.state.query),
       heroTiles: this.directory.heroTiles(),
       query: this.state.query,
       pendingServerId: this.state.pendingServerId,

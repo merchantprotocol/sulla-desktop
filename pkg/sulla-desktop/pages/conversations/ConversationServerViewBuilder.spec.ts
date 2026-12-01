@@ -41,6 +41,17 @@ describe('ConversationServerViewBuilder', () => {
     expect(builder.sidebar(state(), server, { ...options, canManage: true }).server.defaultNotificationLevel).toBe('all');
   });
 
+  it('shows the verified badge only for a public server Cloud marks official', () => {
+    // risk: data accuracy/trust; a verified badge must come only from Cloud's staff registry, never be guessed
+    const options = { canManage: false, currentUserId: 'me', relay: 'unknown' as const, footer: null, ui: { notifyMenuChannelId: '', serverSettingsOpen: false } };
+    const verified = (target: ConversationServer) => builder.sidebar(state({ servers: [target] }), target, options).server.verified;
+    expect(verified({ ...server, discoverMetadata: { official: true } })).toBe(true);
+    expect(verified(server)).toBeUndefined();
+    expect(verified({ ...server, discoverMetadata: {} })).toBeUndefined();
+    expect(verified({ ...server, discoverMetadata: { official: 'yes' as unknown as boolean } })).toBeUndefined();
+    expect(verified({ ...server, visibility: 'organization', orgId: 'org-1', discoverMetadata: { official: true } })).toBeUndefined();
+  });
+
   it('never shows a raw user id as a member name', () => {
     // risk: privacy/data accuracy; ids leaked into the member rail and footer before this rewrite
     const current = state({ members: [{ userId: ID, role: 'member' }, { userId: 'named', role: 'member' }], people: [{ userId: 'named', displayName: 'Ada Lovelace' }] });

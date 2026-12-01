@@ -11,6 +11,7 @@ import { ConversationDiscoveryController } from './ConversationDiscoveryControll
 import type { ConversationDiscoveryGateway } from './ConversationDiscoveryGateway';
 import { ConversationDmViewBuilder } from './ConversationDmViewBuilder';
 import { ConversationInboxController, type ConversationInboxIpc, type ConversationTimers } from './ConversationInboxController';
+import { ConversationJoinNotice } from './ConversationJoinNotice';
 import { ConversationScreenStore } from './ConversationScreenStore';
 import type { ConversationServerChannelViewGateway } from './ConversationServerChannelViewController';
 import type { NotificationLevel } from './ConversationServersData';
@@ -50,6 +51,8 @@ export class ConversationsPageController {
   readonly servers: ConversationServersController;
   readonly session: ConversationChannelSession;
   readonly discovery: ConversationDiscoveryController;
+  /** The mockup's "Joined <name> · it's on your rail" toast. */
+  readonly notice = new ConversationJoinNotice();
   readonly ui = reactive({
     destination: 'home' as ConversationsDestination, section: 'dms' as ConversationDmSection, notifyMenuChannelId: '', serverSettingsOpen: false,
     membersOpen: true, dialog: null as 'server' | 'channel' | null, profile: null as { id: string; displayName: string } | null, dmDraftVersion: 0,
@@ -223,18 +226,25 @@ export class ConversationsPageController {
   reply(body: string): void { void this.session.reply(body, this.inbox.state.online); }
 
   // Joining: from Discover, an invite link, or the locked composer of a public server you haven't joined.
-  /** A confirmed join reloads the rail (joined servers only) and opens the server there, selected. */
+  /**
+   * As in the approved mockup, a confirmed join from Discover keeps you on Discover: the rail reloads (the
+   * server appears there), the card flips to Joined + Open and the toast says so. Open or the rail opens it.
+   */
   async joinFromDiscover(serverId: string): Promise<void> {
+    this.notice.dismiss();
     const joinedId = await this.discovery.join(serverId);
     if (!joinedId) return;
     await this.servers.load();
-    if (this.servers.state.servers.some(server => server.id === joinedId)) this.openServer(joinedId);
+    this.notice.confirmJoin(joinedId, this.servers.state.servers);
   }
 
+  /** An invite link joins and opens the server, with the same toast once the rail lists it. */
   async redeemInvite(input: string): Promise<void> {
+    this.notice.dismiss();
     const serverId = await this.discovery.redeemInvite(input);
     if (!serverId) return;
     await this.servers.load();
+    this.notice.confirmJoin(serverId, this.servers.state.servers);
     this.openServer(serverId);
   }
 

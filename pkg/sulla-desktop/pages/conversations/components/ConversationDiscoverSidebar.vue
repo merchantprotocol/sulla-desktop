@@ -1,5 +1,5 @@
 <!-- Sulla Desktop · https://sulladesktop.com · SPDX-License-Identifier: GPL-2.0-or-later -->
-<!-- The approved mockup's Discover sidebar (discoverSidebar). Cloud supplies no categories, so only the header, explainer and footer render. -->
+<!-- The approved mockup's Discover sidebar (discoverSidebar). Cloud supplies no categories yet, so only the header, explainer and footer render, the footer right under the explainer. -->
 <script setup lang="ts">
 import type { ConversationSidebarIdentity } from './ConversationChannelSidebar.types';
 
@@ -22,7 +22,7 @@ const emit = defineEmits<{ (event: 'open-settings'): void }>();
 </template>
 
 <style scoped>
-/* From the approved mockup: .nav, .shead, .card, .foot, .avatar, .btn.ghost. */
+/* From the approved mockup: .nav, .shead, .card, .foot, .avatar, .btn.ghost. footHtml() sets margin-top:12px inline, overriding .nav .foot's auto. */
 .nav{position:relative;min-height:0;height:100%;overflow-y:auto;padding:0 10px 12px;border-right:1px solid var(--line);background:var(--nav-bg);backdrop-filter:blur(14px);display:flex;flex-direction:column;gap:2px}
 .shead{margin:0 -10px 8px;padding:14px 14px 12px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:9px;position:sticky;top:0;background:rgba(255,255,255,.88);backdrop-filter:blur(10px);z-index:2}
 .shead .nm2{min-width:0;flex:1}
@@ -30,7 +30,7 @@ const emit = defineEmits<{ (event: 'open-settings'): void }>();
 .shead small{display:block;font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card{margin-top:12px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow-sm);padding:11px 12px;font-size:11.5px;color:var(--muted)}
 .card b{color:var(--text)}
-.foot{margin-top:auto;padding:10px 6px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.foot{margin-top:12px;padding:10px 6px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px}
 .foot b{display:block;font-size:12px}
 .foot small{display:block;color:var(--dim);font-size:11px}
 .foot .btn{margin-left:auto}

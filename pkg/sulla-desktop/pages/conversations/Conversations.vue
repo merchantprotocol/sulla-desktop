@@ -72,7 +72,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="conversations-page">
+  <div class="conversations-page" @pointerdown.capture="page.notice.dismiss()">
     <ConversationShell :layout="layout">
       <template #rail>
         <ConversationServerRail v-bind="rail" @select-home="page.showHome()" @select-server="page.openServer($event)" @discover="page.openDiscover()" @create-or-join="page.openDialog('server')" @exit="exit" />
@@ -180,6 +180,10 @@ onBeforeUnmount(() => {
       </template>
     </ConversationShell>
 
+    <div v-if="page.notice.state.text" class="conv-app toast" role="status">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>{{ page.notice.state.text }}
+    </div>
+
     <div v-show="secretaryOpen" class="conv-app secretary-scrim" @click.self="secretaryOpen = false">
       <div class="secretary-modal" role="dialog" aria-modal="true" aria-label="Secretary Mode">
         <div class="mh"><h2>Secretary Mode</h2><button class="btn sm ghost" type="button" aria-label="Close Secretary Mode" @click="secretaryOpen = false">×</button></div>
@@ -193,6 +197,9 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .conversations-page{position:relative;display:flex;width:100%;height:100%;min-height:0;overflow:auto}
+/* The mockup's join toast (.toast): centred 12px under the top of the app, above the shell. Any click clears it (the mockup's S.toast=''). */
+.toast{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:96;display:flex;gap:8px;align-items:center;padding:8px 14px;border-radius:10px;background:#1a2332;color:#fff;font-family:var(--sans);font-size:12.5px;box-shadow:var(--shadow-lg);white-space:nowrap}
+.toast svg{width:14px;height:14px;flex:none;color:#7fd3a3;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 /* Secretary Mode sits over the page in the mockup's modal primitives (.scrim/.modal/.mh). */
 .secretary-scrim{position:absolute;inset:0;z-index:90;display:grid;place-items:center;padding:20px;background:rgba(26,35,50,.32);backdrop-filter:blur(2px)}
 .secretary-modal{display:flex;flex-direction:column;width:min(860px,100%);height:min(720px,100%);overflow:hidden;background:var(--card-solid);border-radius:16px;box-shadow:var(--shadow-lg);font-family:var(--sans);font-size:13px;color:var(--text)}
