@@ -4,10 +4,10 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
-import type { ChatHeartbeatScheduler } from './ChatHeartbeatScheduler';
+import type { ChatHeartbeatAuthority } from './ChatHeartbeatAuthority';
 
 /** @deprecated Use chatHeartbeatProvider.scheduler() from app/Providers/ChatHeartbeatServiceProvider. */
-export function getChatHeartbeatService(): ChatHeartbeatScheduler {
+export function getChatHeartbeatService(): ChatHeartbeatAuthority {
   return chatHeartbeatProvider.scheduler();
 }
 

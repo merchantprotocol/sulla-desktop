@@ -3,16 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ChatHeartbeatScheduler } from '../../services/ChatHeartbeatScheduler';
+
+import { ChatHeartbeatAuthority, type ChatHeartbeatRoute } from '../../services/ChatHeartbeatAuthority';
 import { ChatHeartbeatDeliveryService } from '../../services/ChatHeartbeatDeliveryService';
 import { HeartbeatNoticeBuilder } from '../../services/HeartbeatNoticeBuilder';
-import { ChatHeartbeatRegistrationService, type ChatHeartbeatThreadTask } from '../../services/ChatHeartbeatRegistrationService';
-import { ChatHeartbeatJobRepository, type ChatHeartbeatJobRecord, type ChatHeartbeatJobRecordStore } from '../Repositories/ChatHeartbeatJobRepository';
+import type { ChatHeartbeatThreadTask } from '../../services/ChatHeartbeatRegistrationService';
+import { ChatHeartbeatJobRepository, type ChatHeartbeatJobRecordStore } from '../Repositories/ChatHeartbeatJobRepository';
+import { ChatHeartbeatRepository, type ChatHeartbeatRecord, type ChatHeartbeatRecordStore } from '../Repositories/ChatHeartbeatRepository';
 import { GraphRegistry } from '../../services/GraphRegistry';
 import { getWebSocketClientService } from '../../services/WebSocketClientService';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { postgresClient } from '../../database/PostgresClient';
-import { normalizeChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import {
+  CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES, CHAT_HEARTBEAT_MAX_DURATION_MS, normalizeChatHeartbeatConfig,
+} from '@pkg/shared/chatHeartbeat';
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
 interface AgentJobChangeSource {
@@ -22,189 +26,136 @@ interface AgentJobChangeSource {
 interface ChatHeartbeatProviderDependencies {
   jobChanges?: AgentJobChangeSource;
   jobHeartbeats?: ChatHeartbeatJobRecordStore;
+  records?: ChatHeartbeatRecordStore;
   getJob?: (jobId: string) => Promise<AgentJob | undefined>;
   hasRunningChildren?: (jobId: string, taskIndex: number) => Promise<boolean>;
   taskForThread?: (threadId: string) => Promise<ChatHeartbeatThreadTask | null>;
-  queueJobMessage?: (target: { jobId: string; taskIndex: number }, threadId: string, message: string) => Promise<{ id: string }>;
   noticeBuilder?: HeartbeatNoticeBuilder;
   now?: () => number;
 }
 
-/** Owns the one chat-heartbeat scheduler; built on first use so importing has no side effects. */
+/** Desktop main's composition root for the shared chat and delegated-task authority. */
 export class ChatHeartbeatServiceProvider {
-  private instance: ChatHeartbeatScheduler | null = null;
-  private registrationService: ChatHeartbeatRegistrationService | null = null;
-  private subscribedToJobLifecycle = false;
-  private subscriptionStart: Promise<void> | null = null;
+  private readonly authority: ChatHeartbeatAuthority;
   private readonly jobHeartbeats: ChatHeartbeatJobRecordStore;
   private readonly getJob: (jobId: string) => Promise<AgentJob | undefined>;
-  private readonly hasRunningChildren: (jobId: string, taskIndex: number) => Promise<boolean>;
   private readonly taskForThread: (threadId: string) => Promise<ChatHeartbeatThreadTask | null>;
-  private readonly queueJobMessage: (target: { jobId: string; taskIndex: number }, threadId: string, message: string) => Promise<{ id: string }>;
-  private readonly noticeBuilder: HeartbeatNoticeBuilder;
   private readonly now: () => number;
+  private subscription?: Promise<void>;
 
-  constructor(private readonly dependencies: ChatHeartbeatProviderDependencies = {}) {
-    this.jobHeartbeats = dependencies.jobHeartbeats ?? new ChatHeartbeatJobRepository(postgresClient);
-    this.getJob = dependencies.getJob ?? (async(jobId) => {
-      const { getJob } = await import('../../tools/agents/jobRegistry');
-      return getJob(jobId);
-    });
-    this.hasRunningChildren = dependencies.hasRunningChildren ?? (async(jobId, taskIndex) => {
-      const { agentJobProvider } = await import('./AgentJobServiceProvider');
-      return agentJobProvider.children.hasRunningChildren(jobId, taskIndex);
-    });
-    this.taskForThread = dependencies.taskForThread ?? (async(threadId) => {
-      const { agentJobProvider } = await import('./AgentJobServiceProvider');
-      return agentJobProvider.messaging.taskForThread(threadId);
-    });
-    this.queueJobMessage = dependencies.queueJobMessage ?? (async(target, threadId, message) => {
-      const { agentJobProvider } = await import('./AgentJobServiceProvider');
-      return agentJobProvider.messaging.queueMessage({ ...target, threadId, jobStatus: 'running', taskStatus: 'running' }, message);
-    });
-    this.noticeBuilder = dependencies.noticeBuilder ?? new HeartbeatNoticeBuilder();
-    this.now = dependencies.now ?? Date.now;
-  }
-
-  /** Heartbeats set from the composer or IPC go through here so a job thread is treated as a job. */
-  registrations(): ChatHeartbeatRegistrationService {
-    this.registrationService ??= new ChatHeartbeatRegistrationService(this.scheduler(), {
-      taskForThread: threadId => this.taskForThread(threadId),
-      persistJobHeartbeat: threadId => this.persistJobHeartbeat(threadId),
-    });
-    return this.registrationService;
-  }
-
-  scheduler(): ChatHeartbeatScheduler {
-    if (this.instance) return this.instance;
+  constructor(private readonly deps: ChatHeartbeatProviderDependencies = {}) {
+    this.jobHeartbeats = deps.jobHeartbeats ?? new ChatHeartbeatJobRepository(postgresClient);
+    this.getJob = deps.getJob ?? (async(jobId) => (await import('../../tools/agents/jobRegistry')).getJob(jobId));
+    this.taskForThread = deps.taskForThread ?? (async(threadId) =>
+      (await import('./AgentJobServiceProvider')).agentJobProvider.messaging.taskForThread(threadId));
+    this.now = deps.now ?? Date.now;
     const delivery = new ChatHeartbeatDeliveryService({
-      getJob: jobId => this.getJob(jobId),
-      hasRunningChildren: (jobId, taskIndex) => this.hasRunningChildren(jobId, taskIndex),
-      wakeParkedAgent: async(channel, threadId, message, agentId, metadata) => {
+      getJob: this.getJob,
+      hasRunningChildren: deps.hasRunningChildren ?? (async(jobId, taskIndex) =>
+        (await import('./AgentJobServiceProvider')).agentJobProvider.children.hasRunningChildren(jobId, taskIndex)),
+      wakeParkedAgent: async(channel, threadId, message, agentId, metadata, options) => {
         const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
-        return getBackendGraphWebSocketService().wakeParkedAgent(channel, threadId, message, agentId, metadata);
+        return getBackendGraphWebSocketService().wakeParkedAgent(channel, threadId, message, agentId, metadata, options);
       },
-      queueJobMessage: (target, threadId, message) => this.queueJobMessage(target, threadId, message),
+      wakeChat: async(channel, threadId, message, intervalMinutes, options) => {
+        const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
+        return getBackendGraphWebSocketService().wakeChatHeartbeat(channel, threadId, message, intervalMinutes, options);
+      },
       send: (channel, message) => getWebSocketClientService().send(channel, message),
       now: this.now,
     });
-    this.instance = new ChatHeartbeatScheduler({
+    this.authority = new ChatHeartbeatAuthority(deps.records ?? new ChatHeartbeatRepository(postgresClient), {
       now: this.now,
-      setActive: (threadId, active) => {
-        const key = `chat-heartbeat:${ threadId }`;
-        if (active) acquireChatActivity(key);
-        else releaseChatActivity(key);
+      setActive: (id, active) => {
+        if (active) acquireChatActivity(`chat-heartbeat:${ id }`);
+        else releaseChatActivity(`chat-heartbeat:${ id }`);
       },
-      isGraphBusy: (threadId) => {
-        const record = GraphRegistry.get(threadId);
+      isBusy: (id) => {
+        const record = GraphRegistry.get(id);
         return !!record && record.state?.metadata?.cycleComplete !== true;
       },
-      deliver: (channel, threadId, message, intervalMinutes, target, options) => delivery.deliver(channel, threadId, message, intervalMinutes, target, options),
-      // Set, switched off or auto-expired: the durable record follows straight away.
-      jobHeartbeatChanged: threadId => void this.persistJobHeartbeat(threadId)
-        .catch(error => console.warn(`[ChatHeartbeat] job heartbeat record update failed for thread ${ threadId }:`, error)),
-      hasPendingWait: async({ jobId, taskIndex }) => {
-        const { agentWaitProvider } = await import('../../services/AgentWaitServices');
-        return Boolean(await agentWaitProvider.repository.pending(jobId, taskIndex));
-      },
-    });
-    void this.ensureJobLifecycleSubscription().catch(error => console.warn('[ChatHeartbeat] job lifecycle subscription failed:', error));
-    return this.instance;
+      deliver: delivery.deliver.bind(delivery),
+      pendingWait: async({ jobId, taskIndex }) =>
+        Boolean(await (await import('../../services/AgentWaitServices')).agentWaitProvider.repository.pending(jobId, taskIndex)),
+      legacy: () => this.legacyRecords(),
+    }, deps.noticeBuilder);
+  }
+
+  scheduler(): ChatHeartbeatAuthority {
+    return this.authority;
+  }
+
+  async route(threadId: string, channel: string): Promise<ChatHeartbeatRoute> {
+    const task = await this.taskForThread(threadId);
+    if (!task || !this.isOpen(task.jobStatus) || !this.isOpen(task.taskStatus)) return { channel };
+    const job = await this.getJob(task.jobId);
+    if (!job || job.tasks[task.taskIndex]?.threadId !== threadId
+        || !this.isOpen(job.status) || !this.isOpen(job.tasks[task.taskIndex]?.status)) {
+      throw new Error('This delegated task is no longer open.');
+    }
+    return { channel: job.parentChannel || channel, target: { jobId: task.jobId, taskIndex: task.taskIndex } };
   }
 
   async ensureJobLifecycleSubscription(): Promise<void> {
-    if (this.subscribedToJobLifecycle) return;
-    if (this.subscriptionStart) return this.subscriptionStart;
-    this.subscriptionStart = (async() => {
-      const source = this.dependencies.jobChanges ?? (await import('./AgentJobServiceProvider')).agentJobProvider.states;
-      // The job store emits synchronously; own the promise here so a failed delete never rejects unhandled.
-      source.onJobChange((previous, next) => this.clearSettledJobHeartbeats(previous, next)
-        .catch(error => console.warn(`[ChatHeartbeat] job heartbeat cleanup failed for ${ next.jobId }:`, error)));
-      this.subscribedToJobLifecycle = true;
-    })().finally(() => { this.subscriptionStart = null });
-    return this.subscriptionStart;
+    this.subscription ??= (async() => {
+      const source = this.deps.jobChanges ?? (await import('./AgentJobServiceProvider')).agentJobProvider.states;
+      source.onJobChange((before, after) => this.settleTasks(before, after)
+        .catch(error => console.warn('[ChatHeartbeat] could not settle task heartbeat:', error)));
+    })().catch(error => { this.subscription = undefined; throw error });
+    return this.subscription;
   }
 
-  private async clearSettledJobHeartbeats(previous: AgentJob, next: AgentJob): Promise<void> {
-    const settledIndexes = new Set<number>();
-    for (let index = 0; index < previous.tasks.length; index++) {
-      const before = previous.tasks[index];
-      const after = next.tasks[index];
-      if (this.isOpenTask(before) && !this.isOpenTask(after)) settledIndexes.add(index);
-    }
-    if (!['running', 'parked'].includes(next.status)) {
-      for (let index = 0; index < next.tasks.length; index++) settledIndexes.add(index);
-    }
-    for (const index of settledIndexes) this.instance?.unregisterJobTask(next.jobId, index);
-    await Promise.all([...settledIndexes].map(index => this.jobHeartbeats.delete(next.jobId, index)));
-  }
-
-  async persistJobHeartbeat(threadId: string): Promise<void> {
-    const scheduler = this.scheduler();
-    const target = scheduler.jobTarget(threadId);
-    if (!target) return;
-    const record = scheduler.jobHeartbeatRecord(threadId);
-    if (!record) {
-      await this.jobHeartbeats.delete(target.jobId, target.taskIndex);
-      return;
-    }
-    await this.jobHeartbeats.save({ ...record, setBy: record.config.setBy ?? 'agent' });
-  }
-
-  /**
-   * Startup recovery. Never throws: one unreadable row, or the table itself being unreachable,
-   * must not fail the runtime recovery that redelivers completions and inbox messages after it.
-   */
   async rehydrateJobHeartbeats(): Promise<void> {
-    let records: ChatHeartbeatJobRecord[];
     try {
       await this.ensureJobLifecycleSubscription();
-      records = await this.jobHeartbeats.all();
+      await this.authority.hydrate();
     } catch (error) {
-      console.warn('[ChatHeartbeat] could not load job heartbeats for recovery:', error);
-      return;
-    }
-    for (const record of records) {
-      try {
-        await this.rehydrateJobHeartbeat(record);
-      } catch (error) {
-        console.warn(`[ChatHeartbeat] could not restore the heartbeat for job ${ record.jobId } task ${ record.taskIndex }:`, error);
-      }
+      console.warn('[ChatHeartbeat] could not recover schedules:', error);
     }
   }
 
-  private async rehydrateJobHeartbeat(record: ChatHeartbeatJobRecord): Promise<void> {
-    const job = await this.getJob(record.jobId);
-    const task = job?.tasks[record.taskIndex];
-    if (!job || !task || task.threadId !== record.threadId || !['running', 'parked'].includes(job.status)
-        || !this.isOpenTask(task)) {
-      await this.jobHeartbeats.delete(record.jobId, record.taskIndex);
-      return;
-    }
-    const status = this.scheduler().register({
-      threadId: record.threadId,
-      channel: job.parentChannel || record.channel || 'sulla-desktop',
-      jobId: record.jobId,
-      taskIndex: record.taskIndex,
-      config: normalizeChatHeartbeatConfig({ ...record.config, startedAt: record.startedAt, expiresAt: record.expiresAt, setBy: record.setBy }),
-    });
-    if (!status.enabled) {
-      if (record.expiresAt <= this.now() && record.config.intervalMinutes !== null) {
-        const message = this.noticeBuilder.buildMessage({
-          message: record.config.message, intervalMinutes: record.config.intervalMinutes,
-          startedAt: record.startedAt, expiresAt: record.expiresAt, setBy: record.setBy, autoOff: true,
-        });
-        await this.queueJobMessage({ jobId: record.jobId, taskIndex: record.taskIndex }, record.threadId, message);
-      }
-      // Keep a failed queue attempt recoverable: delete only after its final notice is durable.
-      await this.jobHeartbeats.delete(record.jobId, record.taskIndex);
-    }
+  private async settleTasks(before: AgentJob, after: AgentJob): Promise<void> {
+    await Promise.all(before.tasks.map(async(task, index) => {
+      if (!task.threadId || !this.isOpen(task.status)) return;
+      if (this.isOpen(after.status) && this.isOpen(after.tasks[index]?.status)
+          && after.tasks[index]?.threadId === task.threadId) return;
+      await this.authority.settle(task.threadId, { jobId: before.jobId, taskIndex: index });
+    }));
   }
 
-  private isOpenTask(task: import('../../tools/agents/jobRegistry').AgentJobTask | undefined): boolean {
-    if (!task) return false;
-    return ['queued', 'running', 'parked'].includes(task.status)
-      || (task.status === 'blocked' && !task.returnedAt && !task.finishedAt);
+  private async legacyRecords(): Promise<ChatHeartbeatRecord[]> {
+    await this.ensureJobLifecycleSubscription();
+    const records: ChatHeartbeatRecord[] = [];
+    const byThread = new Map<string, number>();
+    const legacy = await this.jobHeartbeats.all();
+    for (const row of legacy) byThread.set(row.threadId, (byThread.get(row.threadId) ?? 0) + 1);
+    // Only a durable, unambiguous, exact task snapshot is trusted. Browser
+    // caches have no authoritative history and cannot distinguish stale ON.
+    for (const row of legacy) {
+      if (byThread.get(row.threadId) !== 1 || !Number.isFinite(row.startedAt)
+          || !Number.isFinite(row.expiresAt) || row.startedAt > this.now() || row.expiresAt <= this.now()
+          || row.expiresAt !== row.startedAt + CHAT_HEARTBEAT_MAX_DURATION_MS) continue;
+      const job = await this.getJob(row.jobId).catch(error => {
+        console.warn('[ChatHeartbeat] legacy task lookup failed:', error);
+        return undefined;
+      });
+      if (!job || job.tasks[row.taskIndex]?.threadId !== row.threadId
+          || !this.isOpen(job.status) || !this.isOpen(job.tasks[row.taskIndex]?.status)) continue;
+      const config = normalizeChatHeartbeatConfig({ ...row.config, setBy: row.setBy });
+      if (config.intervalMinutes === null) continue;
+      const intervalMinutes = Math.max(config.intervalMinutes, CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES);
+      records.push({
+        ...config, threadId: row.threadId, channel: job.parentChannel || row.channel || 'sulla-desktop',
+        target: { jobId: row.jobId, taskIndex: row.taskIndex }, enabled: true, intervalMinutes,
+        startedAt: row.startedAt, expiresAt: row.expiresAt, nextAt: this.now() + intervalMinutes * 60_000,
+        pending: false, revision: 1, actor: row.setBy, changedAt: row.startedAt,
+      });
+    }
+    return records;
+  }
+
+  private isOpen(status?: string): boolean {
+    return status === 'running' || status === 'parked';
   }
 }
 export const chatHeartbeatProvider = new ChatHeartbeatServiceProvider();

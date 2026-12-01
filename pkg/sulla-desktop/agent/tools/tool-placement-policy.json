@@ -172,6 +172,7 @@
       "chat/launch_agent_tab",
       "chat/message_tab",
       "chat/return_contract",
+      "chat/get_heartbeat",
       "chat/set_heartbeat",
       "desktop/act",
       "desktop/app",

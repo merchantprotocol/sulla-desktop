@@ -12,7 +12,7 @@
     <button
       type="button"
       class="heartbeat-heart"
-      :class="{ enabled: isOn, paused: isOn && (status.paused || controller.isRunning.value) }"
+      :class="{ enabled: isOn, paused: isOn && status.paused }"
       :data-tip="open ? undefined : `Chat heartbeat: ${label}`"
       :aria-label="`Chat heartbeat: ${label}`"
       :aria-expanded="open"
@@ -122,7 +122,7 @@ const now = ref(Date.now());
 const choice = ref(String(DEFAULT_MINUTES));
 const error = ref('');
 // Interval the switch restores when turned back on.
-const lastMinutes = ref(controller.heartbeat.value.intervalMinutes ?? DEFAULT_MINUTES);
+const lastMinutes = ref(controller.heartbeat.value?.intervalMinutes ?? DEFAULT_MINUTES);
 const customMinutes = ref(5);
 const draftMessage = ref(DEFAULT_CHAT_HEARTBEAT_MESSAGE);
 const status = ref<ChatHeartbeatStatus>({
@@ -140,17 +140,14 @@ const popoverMaxWidth = ref(360);
 let stopPopoverFitObservation: (() => void) | null = null;
 
 const backendThreadId = computed(() => controller.thread.value.backendThreadId ?? '');
-// The switch follows the chat's saved config so it flips the moment you
-// click; the label shows what the scheduler in main is actually doing.
-const isOn = computed(() => controller.heartbeat.value.intervalMinutes !== null);
+const isOn = computed(() => status.value.threadId === backendThreadId.value && status.value.enabled);
 const label = computed(() => {
+  if (error.value) return 'unavailable';
   if (!isOn.value) return 'off';
-  if (error.value) return 'not running';
-  if (!status.value.enabled) return 'starting…';
   return countdown.value;
 });
 const countdown = computed(() => {
-  if (status.value.paused || controller.isRunning.value) return 'paused while running';
+  if (status.value.paused) return 'paused while running';
   if (status.value.pending) return 'retrying';
   if (!status.value.nextAt) return 'on';
   const seconds = Math.max(0, Math.ceil((status.value.nextAt - now.value) / 1_000));
@@ -164,7 +161,7 @@ const heartbeatControl = new HeartbeatControlState(
 const registeredThreadId = heartbeatControl.registeredThreadId;
 const register = heartbeatControl.register.bind(heartbeatControl);
 const apply = heartbeatControl.apply.bind(heartbeatControl);
-const { onStatus, onConfig } = heartbeatControl;
+const { onStatus } = heartbeatControl;
 
 function draftMinutes(): number {
   return choice.value === 'custom' ? Number(customMinutes.value) : Number(choice.value);
@@ -193,7 +190,7 @@ function onPointerDown(event: PointerEvent): void {
 }
 
 function onBeat(_event: unknown, beat: ChatHeartbeatBeat): void {
-  if (beat?.threadId !== registeredThreadId.value) return;
+  if (beat?.threadId !== backendThreadId.value || beat.threadId !== registeredThreadId.value) return;
   controller.appendHeartbeat({
     id:              newMessageId(),
     kind:            'heartbeat',
@@ -216,15 +213,10 @@ watch(open, isOpen => {
   updatePopoverMaxWidth();
   stopPopoverFitObservation = popoverFit.observeResizes(root.value, updatePopoverMaxWidth);
 });
-watch(backendThreadId, threadId => { register(threadId).catch(() => undefined) }, { immediate: true });
-watch(() => controller.isRunning.value, busy => {
-  if (registeredThreadId.value) ipcRenderer.invoke('chat-heartbeat:busy', { threadId: registeredThreadId.value, busy }).catch(() => undefined);
-});
-
 onMounted(() => {
   ipcRenderer.on('chat-heartbeat:status', onStatus);
-  ipcRenderer.on('chat-heartbeat:config', onConfig);
   ipcRenderer.on('chat-heartbeat:beat', onBeat);
+  watch(backendThreadId, threadId => { void register(threadId) }, { immediate: true });
   document.addEventListener('pointerdown', onPointerDown);
   clock = setInterval(() => { now.value = Date.now() }, 1_000);
 });
@@ -233,11 +225,10 @@ onBeforeUnmount(() => {
   stopPopoverFitObservation?.();
   stopPopoverFitObservation = null;
   ipcRenderer.removeListener('chat-heartbeat:status', onStatus);
-  ipcRenderer.removeListener('chat-heartbeat:config', onConfig);
   ipcRenderer.removeListener('chat-heartbeat:beat', onBeat);
   document.removeEventListener('pointerdown', onPointerDown);
   if (clock) clearInterval(clock);
-  if (registeredThreadId.value) ipcRenderer.invoke('chat-heartbeat:unregister', registeredThreadId.value).catch(() => undefined);
+  heartbeatControl.detach();
 });
 </script>
 

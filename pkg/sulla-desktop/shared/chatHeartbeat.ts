@@ -31,6 +31,9 @@ export interface ChatHeartbeatStatus extends ChatHeartbeatConfig {
   expiresAt: number | null;
   // True while the target graph is running — no regular countdown beat.
   paused?:  boolean;
+  revision?: number;
+  actor?: ChatHeartbeatSetBy | 'system' | null;
+  changedAt?: number | null;
 }
 
 export interface ChatHeartbeatBeat {

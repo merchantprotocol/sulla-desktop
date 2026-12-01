@@ -14,7 +14,7 @@ import { AgentJobMessagingModel } from '@pkg/agent/database/models/AgentJobMessa
 import { getActiveAgentsRegistry } from '@pkg/agent/services/ActiveAgentsRegistry';
 import { getHeartbeatService } from '@pkg/agent/services/HeartbeatService';
 import { getChatHeartbeatService } from '@pkg/agent/services/ChatHeartbeatService';
-import { defaultChatHeartbeatConfig, normalizeChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
+import { normalizeChatHeartbeatConfig } from '@pkg/shared/chatHeartbeat';
 import { getModelProviderService } from '@pkg/agent/services/ModelProviderService';
 import { sendJobMessage } from '@pkg/agent/tools/agents/send_job_message';
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
@@ -113,16 +113,8 @@ async function companionConversationId(value: unknown): Promise<string> {
   return conversationId;
 }
 
-function companionHeartbeatState(conversationId: string) {
-  const service = getChatHeartbeatService();
-  let status = service.status(conversationId);
-  if (!status) {
-    status = service.register({
-      threadId: conversationId,
-      channel: 'sulla-desktop',
-      config: defaultChatHeartbeatConfig(),
-    });
-  }
+async function companionHeartbeatState(conversationId: string) {
+  const status = await getChatHeartbeatService().read(conversationId);
   return {
     conversationId,
     enabled: status.enabled,
@@ -403,12 +395,10 @@ export async function mobileCompanionRequest(method: string, params: Record<stri
       throw new Error('message must be 1-4000 characters');
     }
     const service = getChatHeartbeatService();
-    if (!service.has(conversationId)) companionHeartbeatState(conversationId);
-    const updated = service.configure(conversationId, normalizeChatHeartbeatConfig({
+    await service.configure(conversationId, normalizeChatHeartbeatConfig({
       intervalMinutes: params.enabled ? intervalMinutes : null,
       message: params.message,
-    }));
-    if (!updated) throw new Error('Chat heartbeat is not registered');
+    }), async() => ({ channel: 'sulla-desktop', minimumMinutes: 0.1 }));
     return companionHeartbeatState(conversationId);
   }
   case 'heartbeat.read':

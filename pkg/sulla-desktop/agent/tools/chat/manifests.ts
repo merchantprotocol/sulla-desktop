@@ -69,8 +69,16 @@ export const chatToolManifests: ToolManifest[] = [
     loader:         () => import('./list_tab_contracts'),
   },
   {
+    name:        'get_heartbeat',
+    description: 'Read the current chat or delegated task heartbeat. Reports whether it is on, its interval, next scheduled time, pause state, and who changed it and when (timestamps are Unix milliseconds). Does not change the schedule.',
+    category:    'chat',
+    schemaDef:   {},
+    operationTypes: ['read'],
+    loader:         () => import('./get_heartbeat'),
+  },
+  {
     name:        'set_heartbeat',
-    description: 'Set a heartbeat for the current chat or delegated agent task. The minimum interval is 1 minute for chats and 5 minutes for delegated tasks. Every beat appends a system notice with its interval, set time, automatic shutoff time, and how to turn it off. It switches off automatically after 6 hours and sends one final beat; set intervalMinutes=0 to turn it off sooner. While a graph runs, regular beats wait until it is idle.',
+    description: 'Set a heartbeat for the current chat or delegated agent task. The minimum interval is 1 minute for chats and 5 minutes for delegated tasks. Every beat appends a system notice with its interval, set time, automatic shutoff time, and how to turn it off. It switches off automatically after 6 hours; set intervalMinutes=0 to turn it off sooner. While a graph runs, regular beats wait until it is idle.',
     category:    'chat',
     schemaDef:   {
       intervalMinutes: { type: 'number', description: 'Minutes between beats (minimum 1 minute for chats, 5 minutes for delegated tasks). Use 0 to turn this heartbeat off.' },
