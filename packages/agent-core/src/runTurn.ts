@@ -27,7 +27,6 @@ import type { ProviderAdapter } from './providers/types.js';
 import type { ResolvedCall } from './toolCalls.js';
 import type { ChatMessage, ContentBlock, NormalizedResponse, StreamEvent, ToolCall, ToolSpec, TurnStatus, Usage } from './types.js';
 
-/** Matches Desktop's `MAX_CONSECTUIVE_LOOP` in `agent/nodes/Graph.ts`. */
 export const DEFAULT_MAX_ITERATIONS = 4000;
 
 export interface TurnBudget {

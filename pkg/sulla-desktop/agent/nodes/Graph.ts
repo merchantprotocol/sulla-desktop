@@ -27,7 +27,6 @@ import type { WorkflowPlaybookState } from '../workflow/types';
 // ============================================================================
 
 const DEFAULT_WS_CHANNEL = 'heartbeat';
-const MAX_CONSECTUIVE_LOOP = 4000;
 
 // ============================================================================
 // THREAD STATE INTERFACES
@@ -484,23 +483,10 @@ export class Graph<TState = BaseThreadState> {
         await new Promise(r => setTimeout(r, 0));
 
         const currentNodeId = String((state as any).metadata.currentNodeId || '');
-        let nextId = this.resolveNext(currentNodeId, result.decision, state);
+        const nextId = this.resolveNext(currentNodeId, result.decision, state);
 
         if (nextId === currentNodeId) {
           (state as any).metadata.consecutiveSameNode++;
-          const hasActiveWorkflow = !!(state as any).metadata?.activeWorkflow?.status &&
-            (state as any).metadata.activeWorkflow.status === 'running';
-          if (!hasActiveWorkflow && (state as any).metadata.consecutiveSameNode >= MAX_CONSECTUIVE_LOOP) {
-            if (currentNodeId === 'action') {
-              console.warn('Max consecutive loop on action — forcing critic review');
-              (state as any).metadata.consecutiveSameNode = 0;
-              nextId = 'skill_critic';
-            } else {
-              console.warn('Max consecutive loop — forcing end');
-              (state as any).metadata.stopReason = 'max_loops';
-              break;
-            }
-          }
         } else {
           (state as any).metadata.consecutiveSameNode = 0;
         }
