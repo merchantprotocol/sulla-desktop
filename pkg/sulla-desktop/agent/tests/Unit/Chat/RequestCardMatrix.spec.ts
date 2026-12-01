@@ -132,6 +132,12 @@ class InMemoryDecisionDatabase {
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
+    /** Mirrors PendingDecisionRepository.openPublishApprovalsForFile: open (or failed-approved) Files publish approvals for one file. */
+    openPublishApprovalsForFile: async(fileId: string) => [...this.rows.values()]
+      .filter(row => row.kind === 'approval' && !!row.payload?.filesPublishRequestId && row.payload?.fileId === fileId &&
+        (['pending', 'deferred'].includes(row.status) || (row.status === 'approved' && row.payload?.publishApprovalStatus === 'failed')))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(row => structuredClone(row)),
     findConversation: async(id: string) => ({ id }),
     preserveAncestry: async() => undefined,
     expireOpenDecisions: async() => [],
