@@ -14,6 +14,11 @@ import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
 import type { BrokerWebsiteLoginFillAction, LocalVaultBrokerClient } from '@pkg/vault-broker';
 
+import { IsolatedWorldLoginFiller } from './IsolatedWorldLoginFiller';
+import type { IsolatedWorldFillTarget } from './IsolatedWorldLoginFiller';
+import { MainProcessFillKey } from './MainProcessFillKey';
+import { TabFillSingleFlight } from './TabFillSingleFlight';
+
 
 const console = Logging.sulla;
 
@@ -30,7 +35,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'insecure_page' | 'invalid_request' | 'unavailable';
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'insecure_page' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -50,6 +55,9 @@ export class WebsiteLoginAutofillHandler {
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly brokerProvider: () => WebsiteLoginFillBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly singleFlight: TabFillSingleFlight<WebsiteLoginAutofillResult> = TabFillSingleFlight.processWide(),
+    private readonly isolatedFiller: IsolatedWorldLoginFiller = new IsolatedWorldLoginFiller(websiteLoginMetadata),
+    private readonly fillKeyFactory: () => MainProcessFillKey = () => new MainProcessFillKey(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -57,6 +65,14 @@ export class WebsiteLoginAutofillHandler {
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
+    // One fill per tab at a time: a duplicate concurrent request shares the running fill.
+    const requestKey = JSON.stringify([accountId, input.agentId?.trim() || 'sulla', input.origin ?? null]);
+    const outcome = await this.singleFlight.run(tabId, requestKey, () => this.fillOnce(input, accountId, tabId));
+    if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
+    return outcome.result;
+  }
+
+  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string): Promise<WebsiteLoginAutofillResult> {
     try {
       const service = this.serviceProvider();
       await service.initialize();
@@ -102,6 +118,12 @@ export class WebsiteLoginAutofillHandler {
       const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
       if (!targetOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, targetUrl)) return this.finish(accountId, false, false, false, 'origin_mismatch');
 
+      // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
+      // Those pages are filled from the trusted side instead; https keeps the page-key path.
+      if (this.isInsecurePage(targetUrl)) {
+        return await this.fillFromTrustedSide(webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin, input.displayNameCandidate);
+      }
+
       // The renderer creates the private half and only returns its public JWK.
       // The vault encrypts the credential for that key; the main process relays
       // only ciphertext into the page and receives a boolean from the fill.
@@ -139,6 +161,45 @@ export class WebsiteLoginAutofillHandler {
     } catch {
       // Neither exception messages nor the raw page result are safe to log or return.
       return this.finish(accountId, true, false, false, 'unavailable');
+    }
+  }
+
+  /**
+   * Main holds a one-shot key, the vault encrypts for it exactly as for a page
+   * key, main opens the envelope and writes the fields through an isolated world
+   * bound to the verified site. Only booleans and a reason code come back.
+   */
+  private async fillFromTrustedSide(
+    target: IsolatedWorldFillTarget,
+    accountId: string,
+    savedSite: string | undefined,
+    savedSiteParts: WebsiteLoginSiteParts,
+    tabOrigin: string,
+    displayNameCandidate: string | undefined,
+  ): Promise<WebsiteLoginAutofillResult> {
+    const fillKey = this.fillKeyFactory();
+    let credentials: { username: string; password: string } | null = null;
+    try {
+      const action = await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate);
+      if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
+
+      // Navigation while the vault prepared the envelope: drop it unopened.
+      if (!this.websiteLoginMetadata.matchesSite(savedSite, target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
+
+      credentials = fillKey.open(action);
+      if (!credentials) return this.finish(accountId, true, false, false, 'fill_failed');
+
+      const outcome = await this.isolatedFiller.fill(target, savedSiteParts, credentials);
+      if (outcome === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
+      const filled = outcome === 'filled';
+      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
+    } finally {
+      fillKey.dispose();
+      if (credentials) {
+        credentials.username = '';
+        credentials.password = '';
+      }
+      credentials = null;
     }
   }
 
