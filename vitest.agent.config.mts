@@ -122,6 +122,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerValidator.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationServerProfileEditor.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationServerProfileController.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationServersData.spec.ts',
   ];
 }
 
