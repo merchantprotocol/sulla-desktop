@@ -307,6 +307,8 @@ export class ConversationServersA2aListener {
       return;
     }
 
+    // Cloud sequence seen on an empty, final page; the next empty page confirms no row is still in flight.
+    let emptyAheadSeq: number | null = null;
     while (!this.stopped) {
       const page = await this.dependencies.messageSource.listAfter(
         serverId,
@@ -318,8 +320,19 @@ export class ConversationServersA2aListener {
       if (!Array.isArray(page.messages)) throw new Error('Invalid A2A Cloud message page');
       if (!page.messages.length) {
         if (page.hasMore) throw new Error('A2A Cloud page made no progress while reporting more messages');
+        if (page.latestSeq <= cursor) return;
+        if (emptyAheadSeq === null) {
+          emptyAheadSeq = page.latestSeq;
+          continue;
+        }
+        // Two reads found no row after the cursor although Cloud's sequence is ahead (a deleted or unreadable
+        // row). Move past it so the gap is not re-read forever; only sequences both reads proved empty are skipped.
+        const skipTo = Math.min(emptyAheadSeq, page.latestSeq);
+        cursor = await this.dependencies.cursors.advance(serverId, channelId, skipTo);
+        this.delivery.skipped({ serverId, channelId, messageId: null, seq: skipTo, reason: 'Cloud sequence ahead of readable rows (no row to deliver)' });
         return;
       }
+      emptyAheadSeq = null;
 
       const beforePageSeq = cursor;
       const messages = [...page.messages].sort((left, right) => Number(left?.seq) - Number(right?.seq));
