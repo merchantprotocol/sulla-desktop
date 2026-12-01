@@ -5,6 +5,8 @@ name: decision-answer-focused
 on:
   pull_request:
     branches: [epic/decision-answer-delivery]
+  push:
+    branches: [epic/decision-answer-delivery]
 
 permissions:
   contents: read
@@ -24,17 +26,22 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U sulla -d sulla_test"
           --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      # PRs verify the proposed head; pushes verify the exact integrated commit.
+      TEST_SHA: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.sha) || (github.event_name == 'push' && github.sha) }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ env.TEST_SHA }}
           persist-credentials: false
-      - name: Record exact PR head
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Verify and record exact checkout SHA
         run: |
-          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
-          printf 'Tested PR head: `%s`\n' "$PR_HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+          actual_sha=$(git rev-parse HEAD)
+          if [[ "$actual_sha" != "$TEST_SHA" ]]; then
+            printf '::error::Checkout SHA mismatch: expected %s, got %s\n' "$TEST_SHA" "$actual_sha"
+            exit 1
+          fi
+          printf 'Tested %s commit: `%s`\n' "$GITHUB_EVENT_NAME" "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.0
