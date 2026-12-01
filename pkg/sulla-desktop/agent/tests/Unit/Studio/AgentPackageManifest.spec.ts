@@ -1,8 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import type { AgentDefinition } from '@pkg/agent/database/models/AgentDefinitionModel';
+import { AgentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { describe, expect, it } from 'vitest';
 import { agentPackageModels, explicitAgentPackageModel, readAgentPackage, withAgentPackageModels } from '@pkg/main/marketplace/agentPackageManifest';
 
 describe('chat-created agent packages use the existing activation pipeline', () => {
+  it('exports enabled and disabled definitions as explicit manifest booleans', () => {
+    // risk: omitting false on export would default an imported publication to enabled.
+    const service = new AgentDefinitionService();
+    for (const enabled of [false, true]) {
+      const definition = { slug: 'review', name: 'Review', prompt_content: 'Review changes.', enabled } as AgentDefinition;
+      const exported = JSON.stringify(service.toManifest(definition));
+      expect(readAgentPackage({ 'agent.json': exported }, definition.slug).manifest.spec.enabled).toBe(enabled);
+    }
+  });
+
+  it('accepts both boolean values and keeps unknown fields and the canonical anchor intact', () => {
+    // risk: false must survive serialization without losing unrelated agent fields.
+    for (const enabled of [false, true]) {
+      const manifest = { spec: { prompt: 'Review', enabled, futureSetting: { keep: true } } };
+      expect(readAgentPackage({ 'agent.json': JSON.stringify(manifest) }, 'review')).toEqual({ anchor: 'agent.json', manifest });
+      const legacy = `slug: review\nname: Review\nsystemPrompt: Review\nenabled: ${ enabled }\n`;
+      expect(readAgentPackage({ 'agent.yml': legacy }, 'review')).toMatchObject({ anchor: 'agent.yml', manifest: { spec: { enabled } } });
+    }
+  });
+
+  it.each([null, 'false', 0, {}])('rejects non-boolean enabled (%j)', enabled => {
+    // risk: coercion of invalid values can accidentally enable an agent.
+    const raw = JSON.stringify({ spec: { prompt: 'Review', enabled } });
+    expect(() => readAgentPackage({ 'agent.json': raw }, 'review')).toThrow('spec.enabled must be a boolean');
+    const yaml = `apiVersion: sulla/v3\nspec:\n  prompt: Review\n  enabled: ${ JSON.stringify(enabled) }\n`;
+    expect(() => readAgentPackage({ 'agent.yaml': yaml }, 'review')).toThrow('spec.enabled must be a boolean');
+  });
+
   it('normalizes the legacy YAML that chat creates without dropping its directory and provider fields', () => {
     const result = readAgentPackage({ 'agent.yaml': `slug: grok-pr-reviewer
 name: Grok PR Reviewer

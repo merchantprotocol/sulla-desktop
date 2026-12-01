@@ -26,6 +26,7 @@ import { DecisionChatCardWriter } from './DecisionChatCardWriter';
 import { DecisionCardBackfill, type DecisionCardBackfillStore } from './DecisionCardBackfill';
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
 import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type PublishOutcomeReport } from './PublishApprovalSettlement';
+import type { PublishBatch, PublishBatchResult } from '@pkg/shared/publishBatch';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
 
@@ -357,7 +358,7 @@ export class DecisionService {
   }
 
   private async reconcileVisibleApprovals(records: DecisionRecord[]): Promise<DecisionRecord[]> {
-    const approvals = records.filter(record => record.kind === 'approval' && !record.payload?.filesPublishRequestId &&
+    const approvals = records.filter(record => record.kind === 'approval' && !this.publishApprovals.isPublishApproval(record) &&
       ['pending', 'deferred'].includes(record.status));
     if (approvals.length === 0) return records;
     return this.withApprovalLifecycle(async() => {
@@ -413,6 +414,34 @@ export class DecisionService {
 
   async pendingApprovalForPayload(key: string, value: string): Promise<DecisionRecord | undefined> {
     return this.pendingDecisions.findApproval(this.session, key, value, Date.now());
+  }
+
+  /** The trusted Desktop Teams flow creates an inbox-only approval, without fabricating a chat. */
+  async requestPublishBatch(id: string, batch: PublishBatch): Promise<DecisionRecord> {
+    const now = Date.now();
+    const record: DecisionRecord = {
+      id, kind: 'approval', status: 'pending', attention: 'active', channel: 'sulla-desktop',
+      conversationId: id, createdAt: now, expiresAt: now + 7 * 24 * 60 * 60_000,
+      title: `Publish ${ batch.items.length } Teams agent ${ batch.items.length === 1 ? 'draft' : 'drafts' }?`,
+      payload: { publishBatch: batch },
+    };
+    if (await this.decisions.insertPublishBatch(record, this.session)) {
+      this.changed(record);
+      return record;
+    }
+    const existing = await this.pendingDecisions.findById(id);
+    if (existing?.payload?.publishBatch?.authorityId !== batch.authorityId) throw new Error('Could not reuse the Teams publish approval.');
+    return existing;
+  }
+
+  async expirePublishBatch(id: string, now: number): Promise<void> {
+    const record = await this.decisions.expirePublishBatch(id, now);
+    if (record) this.changed(record);
+  }
+
+  async recordPublishBatchItem(id: string, fileId: string, result: PublishBatchResult): Promise<void> {
+    const record = await this.decisions.updatePublishBatchItem(id, fileId, result);
+    if (record) this.changed(record);
   }
 
   /** Create a durable publish approval and supersede older unpublished drafts for that file. */
