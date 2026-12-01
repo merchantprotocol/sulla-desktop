@@ -34,7 +34,7 @@ const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
 
 const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
 const { store, inbox, servers, session, discovery, ui } = page;
-const { layout, rail, dmSidebar, people, dmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog, profileDialog } = page;
+const { layout, rail, dmSidebar, people, dmPane, agentDmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog, profileDialog } = page;
 const secretaryOpen = ref(false);
 
 function openSecretary(start = false): void {
@@ -116,9 +116,10 @@ onBeforeUnmount(() => {
           @set-channel-notification="page.setChannelNotification($event)"
           @set-channel-default="page.setChannelDefault($event)"
           @edit-server-profile="page.openProfileEditor()"
+          @select-agent-dm="page.openAgentDm($event)"
           @open-settings="openPreferences"
         />
-        <ConversationDmSidebar v-else v-bind="dmSidebar" @select-section="page.showSection($event)" @select-conversation="page.openConversation($event)" @new-message="page.showSection('people')" @open-settings="openPreferences" />
+        <ConversationDmSidebar v-else v-bind="dmSidebar" @select-section="page.showSection($event)" @select-conversation="page.openConversation($event)" @select-agent-dm="page.openAgentDm($event)" @new-message="page.showSection('people')" @open-settings="openPreferences" />
       </template>
 
       <template #main>
@@ -156,6 +157,7 @@ onBeforeUnmount(() => {
           />
         </template>
         <ConversationPeoplePane v-else-if="ui.section === 'people'" v-bind="people" @update:query="store.setQuery($event)" @message="page.messagePerson($event)" />
+        <ConversationChannelPane v-else-if="agentDmPane" :key="`agent-dm:${page.agentDms.state.selectedDmId}`" v-bind="agentDmPane" @load-older="page.loadOlderAgentDm()" @retry="page.retryAgentDm()" />
         <ConversationChannelPane v-else-if="dmPane" v-bind="dmPane" @update:draft="page.updateDmDraft($event)" @send="page.sendDm($event)" />
         <ConversationEmptyPane
           v-else

@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { A2aSender } from '@pkg/shared/conversationServerA2a';
+import { AgentDmScopeParser, type A2aSender, type AgentDmScope } from '@pkg/shared/conversationServerA2a';
 
 const MARKER = /⟦SULLA_A2A:([A-Za-z0-9_-]+)⟧/g;
 
@@ -70,8 +70,8 @@ export class A2aCardMarkup {
     });
   }
 
-  /** Render inbound remote text with the same card frame as local A2A, plus its sender provenance. */
-  renderRemote(body: string, sender?: A2aSender): string {
+  /** Render inbound remote text with the same card frame as local A2A, plus its sender and org/server provenance. */
+  renderRemote(body: string, sender?: A2aSender, scope?: AgentDmScope | null): string {
     const senderLabel = sender ? [
       escapeHtml(sender.ownerDisplayName || 'Unknown person'),
       escapeHtml(sender.displayName || 'Agent'),
@@ -80,8 +80,9 @@ export class A2aCardMarkup {
     const senderLine = senderLabel
       ? `<div class="a2a-inline-head"><span>${senderLabel}</span></div>`
       : '';
+    const scopeLine = scope ? `<span>via ${escapeHtml(new AgentDmScopeParser().label(scope))}</span>` : '';
 
-    return `<div class="a2a-inline-card"><div class="a2a-inline-head"><b>Agent message</b></div>${senderLine}<div class="a2a-inline-body">${escapeHtml(body)}</div></div>`;
+    return `<div class="a2a-inline-card"><div class="a2a-inline-head"><b>Agent message</b>${scopeLine}</div>${senderLine}<div class="a2a-inline-body">${escapeHtml(body)}</div></div>`;
   }
 
   updateStatus(text: string, update: { messageId: string; status: 'sent' | 'delivered' | 'failed'; reason?: string }): string {

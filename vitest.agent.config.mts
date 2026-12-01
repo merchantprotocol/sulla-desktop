@@ -146,6 +146,8 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationServersData.spec.ts',
     'pkg/sulla-desktop/main/ConversationServerPresenceClient.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationServerPresenceHeartbeat.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationAgentDmGrouper.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationAgentDmStore.spec.ts',
   ];
 }
 

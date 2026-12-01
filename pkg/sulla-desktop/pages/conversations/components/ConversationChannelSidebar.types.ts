@@ -51,6 +51,13 @@ export interface ConversationChannelSidebarChannelViewModel {
   notificationMenuOpen?: boolean;
 }
 
+/** An agent DM that came through this server; opening it shows the read-only conversation. */
+export interface ConversationChannelSidebarAgentDmViewModel {
+  id: string;
+  name: string;
+  preview: string;
+}
+
 export interface ConversationChannelSidebarProps {
   server: ConversationChannelSidebarServerViewModel;
   channels: readonly ConversationChannelSidebarChannelViewModel[];
@@ -60,4 +67,7 @@ export interface ConversationChannelSidebarProps {
   /** Owners/admins only: the Server profile section in the server settings panel. */
   serverProfile?: ConversationChannelSidebarProfileViewModel | null;
   footer?: ConversationSidebarIdentity | null;
+  /** Agent DMs scoped to this server (the "Agent messages" category); omitted when there are none. */
+  agentDms?: readonly ConversationChannelSidebarAgentDmViewModel[];
+  selectedAgentDmId?: string | null;
 }

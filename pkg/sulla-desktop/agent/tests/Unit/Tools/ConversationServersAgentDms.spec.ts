@@ -26,10 +26,13 @@ describe('conversation_servers agent DMs without a channel', () => {
     const result = await harness.listTool().call({});
 
     expect(result.success).toBe(true);
-    const agents = (result.result as { agents: Array<Record<string, unknown>> }).agents;
+    // An older Cloud lists only orgs: they still come back grouped, as unnamed org scopes.
+    const groups = (result.result as { groups: Array<{ scopeType: string; scopeId: string; scopeName: string | null; agents: Array<Record<string, unknown>> }> }).groups;
+    expect(groups.map(group => [group.scopeType, group.scopeId, group.scopeName])).toEqual([['org', 'org-1', null]]);
+    const agents = groups.flatMap(group => group.agents);
     expect(agents).toEqual(expect.arrayContaining([
-      { person: 'Bob', agent: 'Bob Sulla', deviceLabel: 'iMac', registrationId: 'reg-bob', orgId: 'org-1', isSelfDevice: false, isMe: false },
-      { person: 'Alex', agent: 'Alex Writer', deviceLabel: 'MacBook', registrationId: 'reg-org-1-agent-local', orgId: 'org-1', isSelfDevice: true, isMe: true },
+      { person: 'Bob', agent: 'Bob Sulla', deviceLabel: 'iMac', registrationId: 'reg-bob', isSelfDevice: false, isMe: false },
+      { person: 'Alex', agent: 'Alex Writer', deviceLabel: 'MacBook', registrationId: 'reg-org-1-agent-local', isSelfDevice: true, isMe: true },
     ]));
     expect(agents.map(agent => agent.registrationId)).not.toContain('reg-carol');
     for (const agent of agents) expect(Object.keys(agent)).not.toEqual(expect.arrayContaining(['localAgentId']));
@@ -58,7 +61,10 @@ describe('conversation_servers agent DMs without a channel', () => {
     });
 
     expect(result.success).toBe(true);
-    expect(result.result).toEqual({ messageId: 'msg-1', seq: 1, dmId: 'dm-1', orgId: 'org-1', threadRootId: 'msg-1', replayed: false });
+    expect(result.result).toEqual({
+      messageId: 'msg-1', seq: 1, dmId: 'dm-1', orgId: 'org-1', scopeType: 'org', scopeId: 'org-1', scopeName: null, via: 'organization org-1',
+      threadRootId: 'msg-1', replayed: false,
+    });
     expect(harness.cloud.posts()).toHaveLength(1);
     expect(harness.cloud.posts()[0]).toMatchObject({
       path: '/conversation-servers/agent-dms/messages',
@@ -114,7 +120,7 @@ describe('conversation_servers agent DMs without a channel', () => {
     expect(result.success).toBe(false);
     expect(result.result).toContain('the recipient agent is not an active agent in your organization');
     expect(harness.cloud.messages).toHaveLength(0);
-    expect(harness.directoryCache.find('reg-bob')).toBeNull();
+    expect(harness.directoryCache.find('reg-bob')).toEqual([]);
   });
 
   it('refuses a DM to the calling agent itself before posting', async() => {
@@ -236,5 +242,108 @@ describe('conversation_servers agent DMs without a channel', () => {
     const result = await tool.call({ recipientAgentId: 'reg-bob', message: 'hi' });
     expect(result.result).toBe('Not sent: the calling agent has no verified local agent identity.');
     expect(harness.cloud.calls).toHaveLength(0);
+  });
+
+  describe('org/server scope (Jonathon 2026-12-01: every DM goes through an org or server both owners share)', () => {
+    /** Alex (caller, orgs 1+2) and Bob (org 1) also share the public server "Design Guild"; Dana shares only that server. */
+    function scopedHarness(): AgentDmToolHarness {
+      const harness = new AgentDmToolHarness();
+      harness.cloud.scopeAware = true;
+      harness.cloud.memberships.set('user-d', new Set(['org-4']));
+      harness.cloud.servers.set('srv-guild', { name: 'Design Guild', members: new Set(['user-a', 'user-b', 'user-d']) });
+      harness.cloud.addRemote({ registrationId: 'reg-dana', orgId: 'org-4', ownerUserId: 'user-d', ownerDisplayName: 'Dana', deviceId: 'device-d', deviceLabel: null, localAgentId: 'sulla', displayName: 'Dana Sulla' });
+      return harness;
+    }
+
+    it('refuses with the shared org and server names when Cloud needs a scope, and stores nothing', async() => {
+      // risk: tenant isolation; with two shared scopes Desktop must not guess, the agent has to name one
+      const harness = scopedHarness();
+      const result = await harness.sendTool().call({ recipientAgentId: 'reg-bob', message: 'hello' });
+
+      expect(result.success).toBe(false);
+      expect(result.result).toContain('share more than one organization or server');
+      expect(result.result).toContain('organization "Acme" (scopeType org, scopeId org-1)');
+      expect(result.result).toContain('server "Design Guild" (scopeType server, scopeId srv-guild)');
+      expect(harness.cloud.posts()[0].body).not.toHaveProperty('scopeType');
+      expect(harness.cloud.messages).toHaveLength(0);
+    });
+
+    it('sends in the scope the agent names and shows that scope in the sender\'s result', async() => {
+      // risk: data accuracy; the named server must be the one Cloud stores the DM in, and the sender sees it
+      const harness = scopedHarness();
+      const result = await harness.sendTool().call({ recipientAgentId: 'reg-bob', message: 'hello', scope: 'design guild' });
+
+      expect(result.success).toBe(true);
+      expect(harness.cloud.posts()[0].body).toMatchObject({ scopeType: 'server', scopeId: 'srv-guild', agentId: 'reg-org-1-agent-local' });
+      expect(result.result).toMatchObject({ scopeType: 'server', scopeId: 'srv-guild', scopeName: 'Design Guild', via: 'server "Design Guild"', orgId: null });
+      expect(harness.cloud.messages[0]).toMatchObject({ scopeType: 'server', scopeId: 'srv-guild' });
+    });
+
+    it('passes an explicit scopeType and scopeId through unchanged', async() => {
+      // risk: data accuracy; an exact scope must reach Cloud as given
+      const harness = scopedHarness();
+      const result = await harness.sendTool().call({ recipientAgentId: 'reg-bob', message: 'hello', scopeType: 'org', scopeId: 'org-1' });
+
+      expect(result.success).toBe(true);
+      expect(harness.cloud.posts()[0].body).toMatchObject({ scopeType: 'org', scopeId: 'org-1' });
+      expect(result.result).toMatchObject({ scopeType: 'org', scopeId: 'org-1', scopeName: 'Acme', via: 'organization "Acme"' });
+    });
+
+    it('refuses a scope name the recipient is not listed under, without posting', async() => {
+      // risk: tenant isolation; an unknown scope name must not fall back to some other org or server
+      const harness = scopedHarness();
+      const result = await harness.sendTool().call({ recipientAgentId: 'reg-bob', message: 'hello', scope: 'Gamma' });
+
+      expect(result.success).toBe(false);
+      expect(result.result).toContain('"Gamma" is not an organization or server this agent is listed in');
+      expect(harness.cloud.posts()).toHaveLength(0);
+    });
+
+    it('refuses clearly when the owners share no organization or server', async() => {
+      // risk: tenant isolation; a DM outside any shared org/server must be refused (Jonathon 2026-12-01)
+      const harness = scopedHarness();
+      await harness.listTool().call({}); // Desktop still has Dana cached under the server
+      // Dana's only link to Alex was the server; once Dana leaves it, Cloud finds no shared scope.
+      harness.cloud.servers.get('srv-guild')!.members.delete('user-d');
+
+      const result = await harness.sendTool().call({ recipientAgentId: 'reg-dana', message: 'hello', scope: 'Design Guild' });
+      expect(result.success).toBe(false);
+      expect(result.result).toContain('that organization or server is not one both agents\' owners belong to');
+
+      const unscoped = await harness.sendTool().call({ recipientAgentId: 'reg-dana', message: 'hello' });
+      expect(unscoped.success).toBe(false);
+      expect(unscoped.result).toContain('both agents\' owners must share an organization or server');
+      expect(harness.cloud.messages).toHaveLength(0);
+    });
+
+    it('auto-sends through the only shared server, registering the sender in its own org', async() => {
+      // risk: availability; a recipient reachable only through a shared server must still get the DM, with no scope guessed by Desktop
+      const harness = scopedHarness();
+      const result = await harness.sendTool().call({ recipientAgentId: 'reg-dana', message: 'hello Dana' });
+
+      expect(result.success).toBe(true);
+      expect(harness.cloud.posts()[0].body).not.toHaveProperty('scopeType');
+      expect(harness.cloud.posts()[0].body).toMatchObject({ agentId: 'reg-org-1-agent-local', recipientAgentId: 'reg-dana' });
+      expect(result.result).toMatchObject({ scopeType: 'server', scopeId: 'srv-guild', via: 'server "Design Guild"' });
+    });
+
+    it('lists agents grouped by org and server, with names', async() => {
+      // risk: data accuracy; the agent must see which org/server each agent is reachable in to name a scope
+      const harness = scopedHarness();
+      const result = await harness.listTool().call({});
+
+      expect(result.success).toBe(true);
+      const groups = (result.result as { groups: Array<{ label: string; scopeType: string; scopeId: string; agents: Array<{ registrationId: string }> }> }).groups;
+      expect(groups.map(group => [group.label, group.agents.map(agent => agent.registrationId)])).toEqual([
+        ['organization "Acme"', ['reg-bob']],
+        ['organization "Beta Labs"', []],
+        ['server "Design Guild"', ['reg-bob', 'reg-dana']],
+      ]);
+
+      harness.cloud.calls.length = 0;
+      const one = await harness.listTool().call({ scopeType: 'server', scopeId: 'srv-guild' });
+      expect(harness.cloud.calls[0].path).toBe('/conversation-servers/agents?scopeType=server&scopeId=srv-guild');
+      expect((one.result as { groups: unknown[] }).groups).toHaveLength(1);
+    });
   });
 });

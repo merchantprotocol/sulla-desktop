@@ -134,3 +134,30 @@ describe('human message acceptance during an active run', () => {
     expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => item.msg.data.sendId)).toEqual(['hs-voice-one', 'hs-voice-two']);
   });
 });
+
+describe('a steer into a running Sulla chat moves where inbound Agent DMs land', () => {
+  it('makes an older, still-running Sulla chat the default once the human steers into it', async() => { // risk: lost inbound DMs — a DM landed in a chat the human had left
+    const { A2aVisibleDmThreadAllocator, A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence } = await import('../../../services/A2aVisibleDmThread');
+    const values = new Map<string, unknown>();
+    const settings = {
+      get: async(key: string, fallback: unknown = null) => values.has(key) ? values.get(key) : fallback,
+      set: async(key: string, value: unknown) => { values.set(key, value) },
+    };
+    const repository = new A2aVisibleThreadRepository(settings);
+    const { service, state, handle } = await createIntakeHarness();
+    (state.metadata as any).agentId = 'sulla-desktop';
+    service.humanTurnSequence = new HumanTurnSequence();
+    service.defaultSullaChatRecorder = new DefaultSullaChatThreadRecorder(repository);
+
+    // The human last started a fresh turn in a newer Sulla chat...
+    await service.defaultSullaChatRecorder.observe({ channelId, threadId: 'newer-chat', agentId: 'sulla-desktop', humanSend: true, acceptedSeq: service.humanTurnSequence.next() });
+    // ...then switched back and steered the older chat, whose run is still going.
+    await handle('inject_message', { content: 'back here', threadId, metadata: {}, humanSend: { sendId: 'hs-back', route: 'steer', enqueuedAtMs: 300 } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    expect(state.messages.map(item => item.content)).toEqual(['back here']);
+    expect(await repository.defaultSullaChatThread()).toBe(threadId);
+    const allocator = new A2aVisibleDmThreadAllocator(repository, { announce: async() => undefined }, () => 'minted');
+    expect(await allocator.allocate('agent-dm', 'dm-1', 'root-1', 'sulla')).toBe(threadId);
+  });
+});

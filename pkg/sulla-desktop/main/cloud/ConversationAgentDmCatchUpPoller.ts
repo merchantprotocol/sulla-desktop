@@ -8,6 +8,8 @@ import type { ConversationServersA2aScheduledTask, ConversationServersA2aSchedul
 export interface ConversationAgentDmPollCursors {
   primeBaseline(dms: ReadonlyArray<{ dmId: string; latestSeq: number }>): Promise<void>;
   load(serverId: string, dmId: string): Promise<number | null>;
+  /** True for a DM tombstoned after a 404 read; it is never polled again. */
+  isGone(dmId: string): Promise<boolean>;
 }
 
 export interface ConversationAgentDmCatchUpPollerDependencies {
@@ -134,6 +136,7 @@ export class ConversationAgentDmCatchUpPoller {
     await this.dependencies.cursors.primeBaseline(dms);
     const pending: Array<{ dm: AgentDmSummary; cursor: number }> = [];
     for (const dm of dms) {
+      if (await this.dependencies.cursors.isGone(dm.dmId)) continue;
       const cursor = (await this.dependencies.cursors.load(A2A_DM_LEDGER_SERVER_ID, dm.dmId)) ?? 0;
       if (dm.latestSeq > cursor) pending.push({ dm, cursor });
     }
@@ -151,7 +154,7 @@ export class ConversationAgentDmCatchUpPoller {
     try {
       await this.dependencies.catchUp(dm.dmId);
       const after = (await this.dependencies.cursors.load(A2A_DM_LEDGER_SERVER_ID, dm.dmId)) ?? 0;
-      if (after > before || after >= dm.latestSeq) {
+      if (after > before || after >= dm.latestSeq || await this.dependencies.cursors.isGone(dm.dmId)) {
         this.backoff.succeed(dm.dmId);
         return;
       }

@@ -128,6 +128,11 @@ export class ConversationServerA2aThreadLedgerRepository {
     private readonly threadAllocator: ConversationServerA2aLocalThreadAllocator = A2aVisibleDmThreadFactory.allocator(settings, createThreadId),
   ) {}
 
+  /** Startup recovery: lists DM threads whose History announcement failed before the last exit. */
+  async resumePendingThreadAnnouncements(): Promise<void> {
+    await this.threadAllocator.resumePending?.();
+  }
+
   async getOrCreateLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string> {
     this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
     return this.withLock(this.channelLockKey(serverId, channelId), async() => {

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { A2A_DM_LEDGER_SERVER_ID, type A2aPostRequest } from '../../../shared/conversationServerA2a';
+import { A2A_DM_LEDGER_SERVER_ID, type A2aPostRequest, type AgentDmScopeType } from '../../../shared/conversationServerA2a';
 import { BaseTool, type ToolResponse } from '../base';
 import { AgentDmToolService } from './AgentDmToolService';
 import { ConversationServersToolSupport, type ConversationAgentRegistrationLookup, type ConversationServersToolDependencies } from './ConversationServersToolSupport';
@@ -38,9 +38,11 @@ abstract class ConversationServersBaseTool extends BaseTool {
 
 export class ConversationServersListAgentsTool extends ConversationServersBaseTool {
   name = 'list_agents';
-  description = `List agents you can message. With no serverId/channelId, lists every active agent in your organizations (optionally one orgId) so you can direct-message any of them without a channel; your own entry has isMe=true. With serverId and channelId, lists the agents in that agent-to-agent channel. ${ CROSS_DESKTOP_SAFETY }`;
+  description = `List agents you can message. With no serverId/channelId, lists every active agent grouped by the organization or conversation server you share with its owner (optionally one scope), so you can direct-message any of them without a channel; your own entry has isMe=true. With serverId and channelId, lists the agents in that agent-to-agent channel. ${ CROSS_DESKTOP_SAFETY }`;
   schemaDef = {
-    orgId: { type: 'string' as const, optional: true, description: 'Only for the org-wide list: limit it to one organization you belong to.' },
+    orgId: { type: 'string' as const, optional: true, description: 'Only for the directory list: limit it to one organization you belong to.' },
+    scopeType: { type: 'string' as const, optional: true, description: 'Only for the directory list, with scopeId: "org" or "server" to list one group.' },
+    scopeId: { type: 'string' as const, optional: true, description: 'Only for the directory list, with scopeType: the organization or server id of one group.' },
     serverId: { type: 'string' as const, optional: true, description: 'Organization conversation server id; only with channelId, for a channel\'s agents.' },
     channelId: { type: 'string' as const, optional: true, description: 'Agent-to-agent channel id; only with serverId.' },
   };
@@ -51,8 +53,14 @@ export class ConversationServersListAgentsTool extends ConversationServersBaseTo
       return this.support.failure('Could not list agents: give both serverId and channelId for a channel, or neither to list every agent in your organizations.');
     }
     if (target.kind === 'dm') {
-      const orgId = typeof input.orgId === 'string' && input.orgId.trim() ? input.orgId.trim() : undefined;
-      return this.dms.listOrgAgents(orgId, String((this.state as any)?.metadata?.agentId ?? '').trim());
+      const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
+      const requestedType = text(input.scopeType);
+      if (requestedType !== undefined && requestedType !== 'org' && requestedType !== 'server') return this.support.failure('Could not list agents: scopeType must be "org" or "server".');
+      const scopeType = requestedType as AgentDmScopeType | undefined;
+      return this.dms.listAgents(
+        { orgId: text(input.orgId), ...(scopeType ? { scopeType, scopeId: text(input.scopeId) } : {}) },
+        String((this.state as any)?.metadata?.agentId ?? '').trim(),
+      );
     }
     try {
       const resolution = await this.support.organizationServer(target.serverId);
@@ -67,7 +75,7 @@ export class ConversationServersListAgentsTool extends ConversationServersBaseTo
 
 export class ConversationServersSendAgentMessageTool extends ConversationServersBaseTool {
   name = 'send_agent_message';
-  description = `Send a message to another Sulla agent. Direct message: give only recipientAgentId (a registrationId from conversation_servers/list_agents) and message; no channel is needed. To reply in an existing thread, also pass the threadRootId you were given. Channel message: also give serverId and channelId of an organization agent-to-agent channel. ${ CROSS_DESKTOP_SAFETY }`;
+  description = `Send a message to another Sulla agent. Direct message: give recipientAgentId (a registrationId from conversation_servers/list_agents) and message; no channel is needed. Every direct message belongs to an organization or server both owners share: when you share more than one, name it with scope (its name) or scopeType+scopeId from list_agents. To reply in an existing thread, also pass the threadRootId you were given. Channel message: also give serverId and channelId of an organization agent-to-agent channel. ${ CROSS_DESKTOP_SAFETY }`;
   schemaDef = {
     serverId: { type: 'string' as const, optional: true, description: 'Only for a channel message: organization conversation server id; public servers are not supported. Omit for a direct message.' },
     channelId: { type: 'string' as const, optional: true, description: 'Only for a channel message: agent-to-agent channel id. Omit for a direct message.' },
@@ -75,6 +83,9 @@ export class ConversationServersSendAgentMessageTool extends ConversationServers
     message: { type: 'string' as const, description: 'Plain text body, 1 to 4000 characters after trimming leading and trailing whitespace.' },
     threadRootId: { type: 'string' as const, optional: true, description: 'Root message id when replying in an existing agent thread (direct or channel); omit to start a new thread.' },
     clientMessageId: { type: 'string' as const, optional: true, description: 'Stable idempotency key to reuse when safely retrying an unconfirmed send.' },
+    scope: { type: 'string' as const, optional: true, description: 'Direct message only: name (or id) of the shared organization or server this message belongs to.' },
+    scopeType: { type: 'string' as const, optional: true, description: 'Direct message only, with scopeId: "org" or "server".' },
+    scopeId: { type: 'string' as const, optional: true, description: 'Direct message only, with scopeType: the shared organization or server id from list_agents.' },
   };
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
@@ -96,7 +107,8 @@ export class ConversationServersSendAgentMessageTool extends ConversationServers
     if (target.kind === 'dm') {
       const caller = this.support.callerIdentity(this.executionContext?.agent_id, (this.state as any)?.metadata);
       if ('refusal' in caller) return this.support.failure(caller.refusal);
-      return this.dms.send({ recipientAgentId, body: validation.body, clientMessageId, threadRootId, ...caller });
+      const scope = { scope: input.scope, scopeType: input.scopeType, scopeId: input.scopeId };
+      return this.dms.send({ recipientAgentId, body: validation.body, clientMessageId, threadRootId, scope, ...caller });
     }
 
     const { serverId, channelId } = target;

@@ -101,7 +101,7 @@ export class ConversationServersA2aListenerFactory {
     const dmCursors = new ConversationAgentDmCursorRepository();
     const dms = new ConversationServersA2aListener({
       ...shared,
-      messageSource: new ConversationAgentDmMessageSource(dmCloud),
+      messageSource: new ConversationAgentDmMessageSource(dmCloud, dmCursors),
       channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors),
       cursors: dmCursors,
       ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
@@ -121,7 +121,13 @@ export class ConversationServersA2aListenerFactory {
   }
 
   private getThreadLedger(): ConversationServerA2aThreadLedgerRepository {
-    if (!this.threads) this.threads = this.dependencies.createThreadLedger();
+    if (!this.threads) {
+      this.threads = this.dependencies.createThreadLedger();
+      // A DM thread whose History row failed to save before the last exit is listed now.
+      const threads = this.threads;
+      void Promise.resolve().then(() => threads.resumePendingThreadAnnouncements())
+        .catch(error => (this.dependencies.logger ?? console).warn('[ConversationServersA2a] Could not list pending DM threads in History:', error instanceof Error ? error.message : error));
+    }
     return this.threads;
   }
 }

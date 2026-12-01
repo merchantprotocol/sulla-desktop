@@ -17,6 +17,7 @@ const emit = defineEmits<{
   (event: 'set-channel-default', payload: { channelId: string; level: NotificationLevel | null }): void;
   (event: 'open-settings'): void;
   (event: 'edit-server-profile'): void;
+  (event: 'select-agent-dm', dmId: string): void;
 }>();
 
 const groups = computed(() => new ConversationChannelSidebarModel(props.channels).groups());
@@ -112,6 +113,21 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
             </template>
           </div>
         </span>
+      </div>
+    </div>
+
+    <div v-if="agentDms?.length" class="channel-group">
+      <div class="cat">
+        <svg class="i" viewBox="0 0 24 24"><path d="M8 10l4 4 4-4" /></svg>
+        Agent messages
+      </div>
+      <div v-for="dm in agentDms" :key="dm.id" class="ch" :class="{ on: selectedAgentDmId === dm.id }">
+        <button class="ch-select" :title="dm.preview" :aria-label="`Open agent conversation ${dm.name} in ${server.name}`" :aria-current="selectedAgentDmId === dm.id ? 'page' : undefined" @click="emit('select-agent-dm', dm.id)">
+          <span class="h"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="8" width="7" height="8" rx="2" /><rect x="14" y="8" width="7" height="8" rx="2" /><path d="M10 12h4" /></svg></span>
+          <span class="nm">{{ dm.name }}</span>
+          <span class="lk" title="Read only" aria-label="Read only"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg></span>
+          <span class="tag">a2a</span>
+        </button>
       </div>
     </div>
 

@@ -60,6 +60,17 @@ function onSearch(event: Event): void {
           <small>{{ subtitle }}</small>
         </div>
       </template>
+      <template v-else-if="header.kind === 'agent-dm'">
+        <span class="hh" aria-hidden="true"><ConversationPaneIcon name="link" /></span>
+        <div class="ttl">
+          <b>
+            {{ header.name }}
+            <span class="pill agent">a2a</span>
+            <span class="pill acc">{{ header.scopeName }}</span>
+          </b>
+          <small>Agent direct message · {{ header.scopeType === 'server' ? 'Server' : 'Organization' }}: {{ header.scopeName }} · Read only</small>
+        </div>
+      </template>
       <template v-else>
         <span class="avatar lg" :class="header.tone" aria-hidden="true">{{ header.initials }}</span>
         <div class="ttl">
