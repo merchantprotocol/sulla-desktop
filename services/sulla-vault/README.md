@@ -42,6 +42,22 @@ docker compose \
 
 The service creates only the `sulla_vault` database through the admin connection, runs its migrations there, and listens on `127.0.0.1:30135`.
 
+## Startup failures and Docker logs
+
+Fatal startup failures write one JSON line to stdout before exiting with status 1. Docker captures
+that line in `docker logs`. The `code` is stable and the `stage` identifies where startup stopped;
+messages are deliberately generic and never include raw exceptions, configuration values,
+connection strings, or key material.
+
+| Code | Stage | Meaning |
+| --- | --- | --- |
+| `VAULT_START_CONFIG_INVALID` | `config` | Configuration is missing or invalid. |
+| `VAULT_START_DB_UNREACHABLE` | `database` | The startup database connection failed. |
+| `VAULT_START_MIGRATION_FAILED` | `migrations` | Database migrations failed. |
+| `VAULT_START_KEY_MATERIAL` | `key-material` | Required key or TLS material is missing or invalid. |
+| `VAULT_START_PORT_IN_USE` | `listen` | Another process owns the configured port. |
+| `VAULT_START_UNCAUGHT` | `startup` or `listen` | An unexpected startup failure occurred. |
+
 ## Server mode moved to Sulla Server
 
 This service runs only in Desktop mode. `loadConfig()` accepts `SULLA_VAULT_MODE=desktop` (the
