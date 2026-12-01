@@ -132,7 +132,7 @@ const shownLabel = computed(() => {
 });
 const unsupportedLabel = computed(() => {
   if (props.draft?.state !== 'unsupported') return '';
-  if (props.draft.reason === 'outside-use-cases') return 'This file is outside Use Cases, so it isn\'t shown inline.';
+  if (props.draft.reason === 'outside-use-cases') return 'This file is outside Abilities, so it isn\'t shown inline.';
   if (props.draft.reason === 'too-large') return 'This file is too large to show inline.';
   return 'This file type can\'t be shown inline.';
 });

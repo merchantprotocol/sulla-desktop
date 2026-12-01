@@ -161,7 +161,7 @@ const blockedReason = computed(() => {
   if (status.value !== 'pending' || display.value !== 'pending') return '';
   const draft = content.state.draft;
   if (draft?.state === 'unavailable') return draft.reason === 'missing' ? 'Can\'t publish: the draft is missing.' : 'Approve unlocks once the draft loads.';
-  if (draft?.state === 'unsupported' && draft.reason === 'outside-use-cases') return 'Can\'t publish from here: only files in Use Cases can be checked and published in this card.';
+  if (draft?.state === 'unsupported' && draft.reason === 'outside-use-cases') return 'Can\'t publish from here: only files in Abilities can be checked and published in this card.';
   if (!draft) return 'Approve unlocks once the draft loads.';
   return '';
 });

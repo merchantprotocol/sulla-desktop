@@ -43,7 +43,7 @@ import ChatFixture from './ChatFixture.vue';
 const pages = [
   { id:'chat', label:'Chat' }, { id:'appearance', label:'Preferences / Appearance' },
   { id:'account', label:'Account / Profile' }, { id:'vault', label:'Vault' },
-  { id:'use-cases', label:'Use Cases' }, { id:'history', label:'History' },
+  { id:'use-cases', label:'Abilities' }, { id:'history', label:'History' },
   { id:'decide', label:'Decide' }, { id:'first-run', label:'First Run Welcome' },
   { id:'files', label:'Files' }, { id:'updates', label:'Updates' },
 ] as const;
