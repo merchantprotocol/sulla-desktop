@@ -25,7 +25,8 @@ class VaultStartup {
   async start(): Promise<void> {
     const guard = new ProcessGuard({
       name: 'sulla-vault',
-      onFatal: (_reason, error) => this.failureReporter.report(error, 'startup'),
+      // Startup stage codes until listen succeeds, then VAULT_RUNTIME_FATAL with name + stack frames.
+      onFatal: (reason, error) => this.failureReporter.reportFatal(reason, error),
     }).catchCrashes();
     let startupStage: StartupFailureStage = 'config';
 
@@ -36,7 +37,8 @@ class VaultStartup {
       startupStage = 'migrations';
       await untilDatabaseReady('migrations', () => migrate(db));
 
-      startupStage = 'key-material';
+      // Desktop account bootstrap is a database operation; TLS files below are the key material.
+      startupStage = 'database';
       const profileSessions = new VaultProfileSessionFactory(db, config.profileProvisioningEnabled ?? false);
       const repositories = new VaultRepositories(profileSessions.legacy());
       await untilDatabaseReady('desktop account', () => ensureDesktopAccount(db, config, repositories));
@@ -74,6 +76,7 @@ class VaultStartup {
           resolve();
         });
       });
+      this.failureReporter.markStarted();
       console.log(`sulla-vault listening on :${ config.port } (${ config.mode } mode)`);
 
       // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
