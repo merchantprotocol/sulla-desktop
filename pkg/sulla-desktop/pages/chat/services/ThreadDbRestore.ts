@@ -5,6 +5,8 @@
 
 import { RestoredThreadMerger } from '../models/RestoredThreadMerger';
 
+import type { InjectionKey }             from 'vue';
+
 import type { ChatController }           from '../controller/ChatController';
 import type { ThreadState }              from '../models/Thread';
 import type { MessageId, ThreadId }      from '../types/chat';
@@ -29,6 +31,16 @@ export interface ThreadDbRestoreOptions {
   attempts?:   number;
 }
 
+/** What a live writer needs to wait for a pending restore of its thread before writing over it. */
+export interface PendingThreadRestore {
+  readonly id:      ThreadId;
+  readonly pending: boolean;
+  settled(): Promise<void>;
+}
+
+/** ChatPage provides its restore (or null) so the composer's remote session can wait for it. */
+export const PENDING_THREAD_RESTORE: InjectionKey<PendingThreadRestore | null> = Symbol('chat:pending-thread-restore');
+
 type Outcome = { kind: 'found'; state: ThreadState } | { kind: 'missing' } | { kind: 'unavailable' };
 
 const UNAVAILABLE: Outcome = { kind: 'unavailable' };
@@ -46,17 +58,20 @@ const UNAVAILABLE: Outcome = { kind: 'unavailable' };
  * A new chat started during the read, a closed tab, or an app quit each save
  * the old thread's live state under its own id instead of losing it.
  */
-export class ThreadDbRestore {
+export class ThreadDbRestore implements PendingThreadRestore {
   static readonly DEADLINE_MS = 30_000;
   static readonly ATTEMPTS = 5;
 
-  private settled = false;
+  private isSettled = false;
   private deadline: ReturnType<typeof setTimeout> | undefined;
+  private readonly whenSettled: Promise<void>;
+  private release!: () => void;
   /** The old thread's live state, captured when the tab moved to a new chat during the read. */
   private detached: { live: ThreadState; removed: ReadonlySet<MessageId> } | null = null;
 
   constructor(private readonly opts: ThreadDbRestoreOptions) {
     opts.holder.hold(opts.id);
+    this.whenSettled = new Promise(resolve => { this.release = resolve });
   }
 
   get id(): ThreadId {
@@ -65,7 +80,16 @@ export class ThreadDbRestore {
 
   /** True until the read settles, times out, or the restore is flushed. */
   get pending(): boolean {
-    return !this.settled;
+    return !this.isSettled;
+  }
+
+  /**
+   * Resolves once the open chat holds this thread's settled state: after the found / missing /
+   * unavailable outcome is merged in, after a flush, or once the chat has moved to another thread
+   * (detach). Never rejects.
+   */
+  settled(): Promise<void> {
+    return this.whenSettled;
   }
 
   /** Read the stored copy and finish the restore. */
@@ -73,14 +97,17 @@ export class ThreadDbRestore {
     const deadline = new Promise<Outcome>(resolve => {
       this.deadline = setTimeout(() => resolve(UNAVAILABLE), this.opts.deadlineMs ?? ThreadDbRestore.DEADLINE_MS);
     });
-    this.finish(await Promise.race([this.read(), deadline]));
+    const outcome = await Promise.race([this.read(), deadline]);
+    try { this.finish(outcome) } finally { this.release() }
   }
 
   /** Call BEFORE the chat switches to a new thread: the old thread is saved under its own id when the read settles. */
   detach(): void {
     const { chat } = this.opts;
-    if (this.settled || this.detached || chat.thread.value.id !== this.opts.id) return;
+    if (this.isSettled || this.detached || chat.thread.value.id !== this.opts.id) return;
     this.detached = { live: chat.serialize(), removed: chat.removalsBeforeMerge() };
+    // The open chat leaves this thread: nothing live waits on its stored copy any more.
+    this.release();
   }
 
   /**
@@ -89,8 +116,9 @@ export class ThreadDbRestore {
    * so the store only appends it, and end the restore.
    */
   flush(): void {
-    if (this.settled) return;
+    if (this.isSettled) return;
     this.settle();
+    this.release();
     const held = this.opts.holder.release(this.opts.id);
     const live = this.detached?.live ?? (this.opts.chat.thread.value.id === this.opts.id ? this.opts.chat.serialize() : held);
     if (live && (held || this.hasContent(live))) this.opts.store.save({ ...live, partialHistory: true });
@@ -99,7 +127,7 @@ export class ThreadDbRestore {
   private async read(): Promise<Outcome> {
     const attempts = this.opts.attempts ?? ThreadDbRestore.ATTEMPTS;
     // Restored tabs mount at app start, often before Postgres is reachable: retry a failure instead of treating it as "not found".
-    for (let attempt = 0; attempt < attempts && !this.settled; attempt++) {
+    for (let attempt = 0; attempt < attempts && !this.isSettled; attempt++) {
       try {
         const state = await this.opts.store.loadAsync(this.opts.id);
         return state ? { kind: 'found', state } : { kind: 'missing' };
@@ -112,7 +140,7 @@ export class ThreadDbRestore {
   }
 
   private finish(outcome: Outcome): void {
-    if (this.settled) return;
+    if (this.isSettled) return;
     this.settle();
     if (this.detached) return this.saveDetached(outcome, this.opts.holder.release(this.opts.id));
     const { chat } = this.opts;
@@ -137,7 +165,7 @@ export class ThreadDbRestore {
   }
 
   private settle(): void {
-    this.settled = true;
+    this.isSettled = true;
     clearTimeout(this.deadline);
   }
 

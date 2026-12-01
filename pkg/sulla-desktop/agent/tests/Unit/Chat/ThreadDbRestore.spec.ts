@@ -76,6 +76,34 @@ describe('ThreadDbRestore', () => {
     expect(vi.getTimerCount()).toBe(before);
     expect(restore.pending).toBe(false);
   });
+
+  // risk: data integrity — a live writer waiting on settled() ran before the stored copy was merged in.
+  it('settles only after the found copy is merged into the open chat', async() => {
+    let resolveRead!: (state: ThreadState) => void;
+    const { chat, restore } = setup(() => new Promise(resolve => { resolveRead = resolve }));
+    const titles: string[] = [];
+    const waiter = restore.settled().then(() => { titles.push(chat.thread.value.title) });
+    void restore.run();
+    await Promise.resolve();
+    expect(titles).toEqual([]);
+    resolveRead(storedThread());
+    await waiter;
+    expect(titles).toEqual(['Stored title']);
+  });
+
+  // risk: liveness — a send waiting on a restore hung forever after the tab moved to a new chat.
+  it('settles for live writers when the chat moves to another thread mid-read', async() => {
+    const { chat, restore } = setup(() => new Promise(() => undefined));
+    void restore.run();
+    let settled = false;
+    void restore.settled().then(() => { settled = true });
+    restore.detach();
+    chat.newChat();
+    await Promise.resolve();
+    expect(settled).toBe(true);
+    expect(restore.pending).toBe(true);
+    restore.flush();
+  });
 });
 
 describe('settings a person changed during the restore read (explicit, never inferred)', () => {

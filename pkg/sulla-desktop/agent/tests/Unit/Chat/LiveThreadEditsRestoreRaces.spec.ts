@@ -48,21 +48,24 @@ async function storedAfter(stored: ThreadState, save: ThreadState): Promise<Chat
   return new StoredThreadSettings(db).resolve('header-1', save as unknown as ChatThreadState);
 }
 
-/** A relay whose chat sends never reach the device. */
-class UnreachableDevice implements RemoteChatTransport {
+/** A relay whose chat sends reach the device only when `reachable`. */
+class Relay implements RemoteChatTransport {
   readonly sent: Record<string, unknown>[] = [];
   private listener?: (frame: Record<string, unknown>) => void;
+  constructor(private readonly reachable: boolean) {}
   async connect() { return { accountId: 'account-a', workspaceId: 'team-a', deviceId: 'viewer-a', historyOnly: false } }
-  async send(frame: Record<string, unknown>) { this.sent.push(frame); return frame.type !== 'chat' }
+  async send(frame: Record<string, unknown>) { this.sent.push(frame); return this.reachable || frame.type !== 'chat' }
   listen(listener: (frame: Record<string, unknown>) => void) { this.listener = listener; return () => { this.listener = undefined } }
   async history() { return { status: 404 } }
   emit(frame: Record<string, unknown>) { this.listener?.(frame) }
+  chats() { return this.sent.filter(frame => frame.type === 'chat') }
 }
 
-/** A person sends to a device while the restore is pending, and the send fails. */
-async function failedRemoteSend(chat: ChatController): Promise<() => void> {
-  const transport = new UnreachableDevice();
-  const viewer = new RemoteChatSession(chat, transport, () => undefined, () => true);
+/** A remote session (wired to `restore` the way ChatPage provides it) with the Mac picked and ready to send. */
+async function remoteViewer(chat: ChatController, restore: ThreadDbRestore, reachable: boolean) {
+  const transport = new Relay(reachable);
+  const cleared: string[] = [];
+  const viewer = new RemoteChatSession(chat, transport, text => { cleared.push(text) }, () => true, restore);
   viewer.mount();
   await viewer.refresh();
   const model = { modelId: 'm', providerId: 'p' };
@@ -72,39 +75,89 @@ async function failedRemoteSend(chat: ChatController): Promise<() => void> {
   transport.emit({ type: 'relay_inventory_complete', requestId });
   viewer.select(mac);
   viewer.model.value = model;
-  await viewer.sendDraft('hello');
-  expect(transport.sent.some(frame => frame.type === 'chat')).toBe(true);
-  expect(chat.thread.value.remote).toBeUndefined();
-  return () => viewer.dispose();
+  return { viewer, transport, cleared };
 }
 
 afterEach(() => { vi.useRealTimers() });
 
-describe('a failed remote send during the restore read is not a deliberate unbind', () => {
-  // risk: data loss — the rollback recorded remote:null and the found merge deleted the stored device binding.
-  it('keeps the stored binding when the stored copy is found', async() => {
-    const { saves, chat, restore } = setup(async() => storedThread());
-    const dispose = await failedRemoteSend(chat);
+describe('a remote send never overlaps a pending restore', () => {
+  // risk: irreversible side effect — the send reached the device before the thread's stored binding was known.
+  it('holds the draft visibly, unsent and unbound, while the restore is pending', async() => {
+    const { chat, restore } = setup(() => new Promise(() => undefined));
+    void restore.run();
+    const { viewer, transport, cleared } = await remoteViewer(chat, restore, true);
     try {
-      await restore.run();
-      expect(chat.thread.value.remote).toEqual(STORED_REMOTE);
-      expect(saves.at(-1)?.thread.remote).toEqual(STORED_REMOTE);
-    } finally { dispose() }
+      void viewer.sendDraft('hello');
+      await Promise.resolve();
+      expect(transport.chats()).toEqual([]);
+      expect(chat.thread.value.remote).toBeUndefined();
+      expect(cleared).toEqual([]);
+      expect(viewer.status.value).toBe('Connecting…');
+      expect(viewer.canSend()).toBe(false);
+    } finally { restore.flush(); viewer.dispose() }
   });
 
-  // risk: data loss — the timeout save carried remote:null and the store merge deleted the stored binding.
-  it('keeps the stored binding through a timeout save and the store merge', async() => {
+  // risk: data loss — the failed send's rollback cleared the stored binding the restore found.
+  it('keeps the stored binding the restore finds, and a later failed send rolls back to it', async() => {
+    let resolveRead!: (state: ThreadState) => void;
+    const { saves, chat, restore } = setup(() => new Promise(resolve => { resolveRead = resolve }));
+    void restore.run();
+    const { viewer, transport, cleared } = await remoteViewer(chat, restore, false);
+    try {
+      const send = viewer.sendDraft('hello');
+      resolveRead(storedThread());
+      await send;
+      // The settled thread is bound to a device thread this session hasn't joined: nothing is sent.
+      expect(transport.chats()).toEqual([]);
+      expect(cleared).toEqual([]);
+      expect(chat.thread.value.remote).toEqual(STORED_REMOTE);
+      expect(saves.at(-1)?.thread.remote).toEqual(STORED_REMOTE);
+
+      await vi.waitFor(() => expect(transport.sent.some(frame => frame.type === 'relay_subscribe')).toBe(true));
+      const subscribe = transport.sent.find(frame => frame.type === 'relay_subscribe')!;
+      transport.emit({ type: 'relay_subscribed', subscriptionId: subscribe.subscriptionId, conversationId: STORED_REMOTE.threadId, deviceId: 'mac' });
+      await vi.waitFor(() => expect(viewer.canSend()).toBe(true));
+      await viewer.sendDraft('hello');
+      expect(transport.chats()).toMatchObject([{ conversationId: STORED_REMOTE.threadId, targetDeviceId: 'mac' }]);
+      expect(chat.thread.value.remote).toEqual(STORED_REMOTE);
+      expect(saves.at(-1)?.thread.remote).toEqual(STORED_REMOTE);
+    } finally { viewer.dispose() }
+  });
+
+  // risk: lost message — a send held for the restore never went out once the thread was known to be unbound.
+  it('sends once the restore settles and binds the chat to the new device thread', async() => {
+    let resolveRead!: (state: ThreadState | null) => void;
+    const { saves, chat, restore } = setup(() => new Promise(resolve => { resolveRead = resolve }));
+    void restore.run();
+    const { viewer, transport } = await remoteViewer(chat, restore, true);
+    try {
+      const send = viewer.sendDraft('hello');
+      resolveRead(null);
+      await send;
+      const [sent] = transport.chats();
+      expect(sent).toMatchObject({ targetDeviceId: 'mac', text: 'hello' });
+      expect(chat.thread.value.remote).toMatchObject({ threadId: sent.conversationId, deviceId: 'mac', pending: { id: sent.userMessageId } });
+      expect(saves.at(-1)?.thread.remote).toMatchObject({ threadId: sent.conversationId });
+    } finally { viewer.dispose() }
+  });
+
+  // risk: data loss — after a timed-out read, a failed send saved remote:null and the store merge deleted the stored binding.
+  it('keeps the stored binding through a timeout save, a failed send and the store merge', async() => {
     vi.useFakeTimers();
     const { saves, chat, restore } = setup(() => new Promise(() => undefined));
     void restore.run();
-    const dispose = await failedRemoteSend(chat);
+    const { viewer, transport } = await remoteViewer(chat, restore, false);
     try {
+      const send = viewer.sendDraft('hello');
       await vi.advanceTimersByTimeAsync(ThreadDbRestore.DEADLINE_MS + 1);
+      await send;
+      expect(transport.chats()).toHaveLength(1);
+      expect(chat.thread.value.remote).toBeUndefined();
       const save = saves.at(-1)!;
       expect(save.settingsPatch).toBeDefined();
       expect(save.settingsPatch).not.toHaveProperty('remote');
       expect((await storedAfter(storedThread(), save)).thread.remote).toEqual(STORED_REMOTE);
-    } finally { dispose() }
+    } finally { viewer.dispose() }
   });
 
   // risk: data integrity — a deliberate unbind during the read must still clear the stored binding.

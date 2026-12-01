@@ -11,6 +11,7 @@ import type { RecordedField } from '../models/LiveThreadEdits';
 import type { RemoteThreadBinding } from '../models/Thread';
 import { asMessageId } from '../types/chat';
 import { RemoteChatHistory } from './RemoteChatHistory';
+import type { PendingThreadRestore } from './ThreadDbRestore';
 
 type Frame = Record<string, unknown>;
 type Scope = { accountId: string; workspaceId: string; deviceId?: string; historyOnly?: boolean };
@@ -64,7 +65,8 @@ export class RemoteChatSession {
   private tentative?: { pendingId: string; prior: RecordedField<'remote'> };
 
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
-    private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean) {
+    private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean,
+    private readonly restore: PendingThreadRestore | null = null) {
     this.history = new RemoteChatHistory((...args) => transport.history(...args));
     this.running = chat.remoteRunning;
   }
@@ -257,15 +259,19 @@ export class RemoteChatSession {
     if (!text.trim() || !this.canSend() || !this.scope) return;
     this.note.value = '';
     const selectedThread = this.chat.thread.value.id;
+    if (this.restore?.pending && this.restore.id === selectedThread && !await this.afterRestore(selectedThread)) return;
+    // Read after any wait: the restore may have changed the binding (and with it the device).
+    const target = this.chosen.value, chosenModel = this.model.value, scope = this.scope;
+    if (!target || !chosenModel || !scope) return;
     const previous = this.bound.value;
     const pending = { id: crypto.randomUUID(), text };
-    const binding = { ...(previous ?? { accountId: this.scope.accountId, workspaceId: this.scope.workspaceId, threadId: `remote_${ crypto.randomUUID() }`, deviceId: device.id, name: device.name }), pending };
+    const binding = { ...(previous ?? { accountId: scope.accountId, workspaceId: scope.workspaceId, threadId: `remote_${ crypto.randomUUID() }`, deviceId: target.id, name: target.name }), pending };
     // The bind is tentative until the device takes the send: a failure undoes it exactly.
     this.tentative = { pendingId: pending.id, prior: this.chat.recordedRemote() };
     this.updateBinding(binding);
     this.routing = true;
     this.status.value = 'Connecting…';
-    const sent = await this.send(this.command('chat', binding, { ...model, text, userMessageId: pending.id }));
+    const sent = await this.send(this.command('chat', binding, { ...chosenModel, text, userMessageId: pending.id }));
     if (this.disposed || this.chat.thread.value.id !== selectedThread || this.bound.value?.pending?.id !== pending.id) return;
     if (!sent) {
       this.routing = false;
@@ -275,6 +281,26 @@ export class RemoteChatSession {
       return;
     }
     this.sendTimer = setTimeout(() => { this.routing = false; this.checkReceipt() }, 8000);
+  }
+
+  /**
+   * The chat's stored copy is still being read: its binding is unknown, so nothing may bind or
+   * send yet. The draft stays visible in the composer, locked as "Connecting…", until the restore
+   * settles; then the send runs against the settled binding. False when it can't go ahead (the
+   * chat moved on, or the settled binding isn't ready for this send): the draft stays, unsent.
+   */
+  private async afterRestore(threadId: string): Promise<boolean> {
+    this.routing = true;
+    this.status.value = 'Connecting…';
+    await this.restore!.settled();
+    if (this.disposed || this.chat.thread.value.id !== threadId) return false;
+    this.routing = false;
+    if (this.canSend() && this.chosen.value) return true;
+    // e.g. the stored copy was bound to a device thread this session hasn't subscribed to yet.
+    this.status.value = this.subscribed ? 'Connected' : 'Offline';
+    this.note.value = 'This chat was still loading. Your draft stays here.';
+    void this.refresh();
+    return false;
   }
 
   private updateBinding(remote: RemoteThreadBinding | undefined): void {

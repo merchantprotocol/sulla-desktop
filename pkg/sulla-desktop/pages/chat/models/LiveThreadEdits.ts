@@ -62,8 +62,10 @@ export class LiveThreadEdits {
   /** Undo a tentative change: `key` goes back to exactly what `prior` held (un-recorded if nothing was). */
   restore<K extends keyof ThreadSettingsPatch>(key: K, prior: RecordedField<K>): void {
     if (!this.recording) return;
-    const { [key]: _tentative, ...rest } = this.fields;
-    this.fields = prior.recorded ? { ...rest, [key]: prior.value } : rest;
+    const fields: ThreadSettingsPatch = { ...this.fields };
+    delete fields[key];
+    if (prior.recorded) fields[key] = prior.value;
+    this.fields = fields;
   }
 
   /** The chat replaced `collection`'s items `before` with `after`: every id it dropped was removed live. */

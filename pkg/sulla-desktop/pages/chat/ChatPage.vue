@@ -186,7 +186,7 @@ import {
 import { findModel }             from './services/ModelRegistry';
 
 import { RestoringThreadPersister } from './services/RestoringThreadPersister';
-import { ThreadDbRestore }          from './services/ThreadDbRestore';
+import { PENDING_THREAD_RESTORE, ThreadDbRestore } from './services/ThreadDbRestore';
 import { LocalStoragePersister } from './services/LocalStoragePersister';
 import { PersonaAdapter }        from './services/PersonaAdapter';
 
@@ -447,6 +447,8 @@ watch(
 // Provide so every descendant can call `useChatController()`.
 const reportingLevel = ref<ReportingLevel>('info');
 provide(ChatControllerKey, controller);
+// The composer's remote session waits for this restore before it binds or sends.
+provide(PENDING_THREAD_RESTORE, restore);
 provide(ThreadRegistryKey, registry);
 provide(ModelSelectorKey,  modelSelector);
 const traceDisclosure = new TraceDisclosureController();
