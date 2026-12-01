@@ -23,9 +23,51 @@ export interface ConversationAgentDmCatchUpPollerDependencies {
   fallbackIntervalMs?: number;
   /** Safety-net interval while live events are up. Default 30 s. */
   liveIntervalMs?: number;
-  /** An idle poll logs at most this often. Default 5 min. */
+  /** An unchanged poll result (idle or the same unread DMs) logs at most this often. Default 5 min. */
   idleLogIntervalMs?: number;
+  /** First retry delay for a DM whose catch-up failed or made no progress. Default 5 s. */
+  backoffBaseMs?: number;
+  /** Longest retry delay for such a DM. Default 60 s. */
+  backoffMaxMs?: number;
   now?: () => number;
+}
+
+interface ConversationAgentDmCatchUpAttempt {
+  attempts: number;
+  retryAt: number;
+  lastMessage: string;
+}
+
+/**
+ * Per-DM exponential backoff for the catch-up poll. A DM that keeps failing (or stays behind Cloud's
+ * sequence with nothing readable) is retried at base, 2x base, ... up to max, instead of on every tick.
+ */
+export class ConversationAgentDmCatchUpBackoff {
+  private readonly attempts = new Map<string, ConversationAgentDmCatchUpAttempt>();
+
+  constructor(private readonly baseMs: number, private readonly maxMs: number) {}
+
+  /** True while the DM is inside its retry window and should not be read on this tick. */
+  isWaiting(dmId: string, now: number): boolean {
+    const attempt = this.attempts.get(dmId);
+    return attempt !== undefined && now < attempt.retryAt;
+  }
+
+  /** Records a failed attempt. Returns true when the reason is new, so callers warn once per distinct failure. */
+  fail(dmId: string, now: number, message: string): boolean {
+    const previous = this.attempts.get(dmId);
+    const attempts = (previous?.attempts ?? 0) + 1;
+    const delayMs = Math.min(this.maxMs, this.baseMs * 2 ** Math.min(attempts - 1, 30));
+    this.attempts.set(dmId, { attempts, retryAt: now + delayMs, lastMessage: message });
+    return previous?.lastMessage !== message;
+  }
+
+  succeed(dmId: string): void { this.attempts.delete(dmId) }
+
+  /** Drops DMs that no longer need catching up so the map stays bounded by the pending set. */
+  retainOnly(dmIds: ReadonlySet<string>): void {
+    for (const dmId of this.attempts.keys()) if (!dmIds.has(dmId)) this.attempts.delete(dmId);
+  }
 }
 
 /**
@@ -35,13 +77,15 @@ export interface ConversationAgentDmCatchUpPollerDependencies {
  * Cloud sequence is ahead of its local cursor, so a missed event costs one interval, not the message.
  */
 export class ConversationAgentDmCatchUpPoller {
-  private static readonly LIST_FAILURE_KEY = '';
   private task: ConversationServersA2aScheduledTask | null = null;
   private running = false;
+  /** Bumped by start()/stop(); a tick only reschedules if it still belongs to the current run. */
+  private generation = 0;
   private inFlight: Promise<number> | null = null;
-  private lastIdleLogAt = Number.NEGATIVE_INFINITY;
-  private polls = 0;
-  private readonly failures = new Map<string, string>();
+  private lastLogAt = Number.NEGATIVE_INFINITY;
+  private lastLoggedPending: string | null = null;
+  private listFailure: string | null = null;
+  private readonly backoff: ConversationAgentDmCatchUpBackoff;
   private readonly fallbackIntervalMs: number;
   private readonly liveIntervalMs: number;
   private readonly idleLogIntervalMs: number;
@@ -51,18 +95,23 @@ export class ConversationAgentDmCatchUpPoller {
     this.fallbackIntervalMs = Math.max(1, dependencies.fallbackIntervalMs ?? 5_000);
     this.liveIntervalMs = Math.max(this.fallbackIntervalMs, dependencies.liveIntervalMs ?? 30_000);
     this.idleLogIntervalMs = Math.max(0, dependencies.idleLogIntervalMs ?? 5 * 60_000);
+    const backoffBaseMs = Math.max(1, dependencies.backoffBaseMs ?? 5_000);
+    this.backoff = new ConversationAgentDmCatchUpBackoff(backoffBaseMs, Math.max(backoffBaseMs, dependencies.backoffMaxMs ?? 60_000));
     this.now = dependencies.now ?? Date.now;
   }
 
   start(): void {
     if (this.running) return;
     this.running = true;
-    this.lastIdleLogAt = Number.NEGATIVE_INFINITY;
-    this.scheduleNext();
+    this.generation++;
+    this.lastLogAt = Number.NEGATIVE_INFINITY;
+    this.lastLoggedPending = null;
+    this.scheduleNext(this.generation);
   }
 
   stop(): void {
     this.running = false;
+    this.generation++;
     this.task?.cancel();
     this.task = null;
   }
@@ -81,59 +130,72 @@ export class ConversationAgentDmCatchUpPoller {
 
   private async poll(): Promise<number> {
     const dms = await this.dependencies.reader.listDms();
-    this.failures.delete(ConversationAgentDmCatchUpPoller.LIST_FAILURE_KEY);
+    this.listFailure = null;
     await this.dependencies.cursors.primeBaseline(dms);
-    const pending: AgentDmSummary[] = [];
+    const pending: Array<{ dm: AgentDmSummary; cursor: number }> = [];
     for (const dm of dms) {
-      const cursor = await this.dependencies.cursors.load(A2A_DM_LEDGER_SERVER_ID, dm.dmId);
-      if (dm.latestSeq > (cursor ?? 0)) pending.push(dm);
+      const cursor = (await this.dependencies.cursors.load(A2A_DM_LEDGER_SERVER_ID, dm.dmId)) ?? 0;
+      if (dm.latestSeq > cursor) pending.push({ dm, cursor });
     }
-    this.polls++;
-    this.logPoll(dms.length, pending.length);
-    for (const dm of pending) await this.catchUp(dm.dmId);
+    this.backoff.retainOnly(new Set(pending.map(item => item.dm.dmId)));
+    this.logPoll(dms.length, pending.map(item => item.dm));
+    for (const { dm, cursor } of pending) {
+      if (this.backoff.isWaiting(dm.dmId, this.now())) continue;
+      await this.catchUp(dm, cursor);
+    }
     return pending.length;
   }
 
-  private async catchUp(dmId: string): Promise<void> {
+  private async catchUp(dm: AgentDmSummary, before: number): Promise<void> {
+    let failure: string;
     try {
-      await this.dependencies.catchUp(dmId);
-      this.failures.delete(dmId);
+      await this.dependencies.catchUp(dm.dmId);
+      const after = (await this.dependencies.cursors.load(A2A_DM_LEDGER_SERVER_ID, dm.dmId)) ?? 0;
+      if (after > before || after >= dm.latestSeq) {
+        this.backoff.succeed(dm.dmId);
+        return;
+      }
+      failure = `cursor stayed at ${ after } below Cloud sequence ${ dm.latestSeq }`;
     } catch (error) {
-      // The listener keeps its own backoff retry; warn once per distinct failure so a stuck DM is visible.
-      const message = error instanceof Error ? error.message : 'unknown error';
-      if (this.failures.get(dmId) === message) return;
-      this.failures.set(dmId, message);
-      this.dependencies.logger.warn(`[AgentDM] Catch-up poll could not read dm=${ dmId }: ${ message }`);
+      failure = error instanceof Error ? error.message : 'unknown error';
+    }
+    // The listener keeps its own retry; back off here too and warn once per distinct failure so a stuck DM is visible.
+    if (this.backoff.fail(dm.dmId, this.now(), failure)) {
+      this.dependencies.logger.warn(`[AgentDM] Catch-up poll could not read dm=${ dm.dmId }: ${ failure }`);
     }
   }
 
-  private logPoll(listed: number, found: number): void {
+  /** Logs the first poll, any change in which DMs (or sequences) are unread, and otherwise at most every idleLogIntervalMs. */
+  private logPoll(listed: number, pending: AgentDmSummary[]): void {
     const now = this.now();
-    if (found === 0 && this.polls > 1 && now - this.lastIdleLogAt < this.idleLogIntervalMs) return;
-    if (found === 0) this.lastIdleLogAt = now;
-    this.dependencies.logger.log(`[AgentDM] Catch-up poll ran: ${ listed } DM(s) listed, ${ found } with unread messages `
+    const signature = pending.map(dm => `${ dm.dmId }@${ dm.latestSeq }`).sort().join(',');
+    if (signature === this.lastLoggedPending && now - this.lastLogAt < this.idleLogIntervalMs) return;
+    this.lastLogAt = now;
+    this.lastLoggedPending = signature;
+    this.dependencies.logger.log(`[AgentDM] Catch-up poll ran: ${ listed } DM(s) listed, ${ pending.length } with unread messages `
       + `(live events ${ this.dependencies.liveConnected() ? 'connected' : 'not connected' })`);
   }
 
-  private scheduleNext(): void {
-    if (!this.running) return;
+  private scheduleNext(generation: number): void {
+    if (!this.running || generation !== this.generation) return;
     const delayMs = this.dependencies.liveConnected() ? this.liveIntervalMs : this.fallbackIntervalMs;
-    this.task = this.dependencies.scheduler.schedule(() => { void this.tick() }, delayMs);
+    this.task = this.dependencies.scheduler.schedule(() => { void this.tick(generation) }, delayMs);
   }
 
-  private async tick(): Promise<void> {
+  private async tick(generation: number): Promise<void> {
+    if (generation !== this.generation) return;
     this.task = null;
     if (!this.running) return;
     try {
       await this.pollOnce();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'unknown error';
-      if (this.failures.get(ConversationAgentDmCatchUpPoller.LIST_FAILURE_KEY) !== message) {
-        this.failures.set(ConversationAgentDmCatchUpPoller.LIST_FAILURE_KEY, message);
+      if (this.listFailure !== message) {
+        this.listFailure = message;
         this.dependencies.logger.warn(`[AgentDM] Catch-up poll could not list DMs: ${ message }`);
       }
     } finally {
-      this.scheduleNext();
+      this.scheduleNext(generation);
     }
   }
 }
