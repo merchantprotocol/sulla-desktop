@@ -97,13 +97,16 @@ describe('published Teams directory', () => {
     ]);
   });
 
-  it('displays a saved explicit pin and retains a blocked exact legacy pin over a saved list', async() => {
+  it('displays explicit and legacy pins but uses the saved list when a primary slot suppresses the legacy pin', async() => {
     // risk: unusable exact models shown as default or replaced with a different model
     const explicit = { mode: 'pin', provider: 'grok', model: 'grok-explicit' } as const;
     const legacy = { mode: 'pin', provider: 'grok', model: 'grok-retired' } as const;
+    const list = { mode: 'list' } as const;
+    const legacyFields = { provider: legacy.provider, model: legacy.model, model_choice: list };
     vi.spyOn(agentDefinitionService, 'list').mockResolvedValue([
       { ...row('explicit'), model_choice: explicit },
-      { ...row('legacy'), model_slot: legacy.model, model_choice: { mode: 'list' } },
+      { ...row('legacy'), ...legacyFields, model_slot: null },
+      { ...row('primary'), ...legacyFields, model_slot: 'primary' },
     ] as any);
     const settings = recommendedState();
     vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(settings);
@@ -112,13 +115,15 @@ describe('published Teams directory', () => {
       status: 'ready', coolingUntil: null, lastError: null, models: [],
     }]);
     const resolve = vi.spyOn(modelRouter, 'resolve').mockResolvedValueOnce([{ provider: explicit.provider, model: explicit.model }])
-      .mockRejectedValueOnce(new Error('Provider internals: unavailable'));
+      .mockRejectedValueOnce(new Error('Provider internals: unavailable'))
+      .mockResolvedValueOnce([{ provider: 'grok', model: 'grok-primary' }]);
     const result = await listAgentDefinitions({ teams: true });
     expect(result.map(agent => agent.modelSummary)).toEqual([
       { status: 'ready', provider: 'grok', model: 'grok-explicit' },
       { status: 'blocked', provider: 'grok', model: 'grok-retired' },
+      { status: 'ready', provider: 'grok', model: 'grok-primary' },
     ]);
-    expect(resolve.mock.calls).toEqual([['agents', explicit, settings], ['agents', legacy, settings]]);
+    expect(resolve.mock.calls).toEqual([['agents', explicit, settings], ['agents', legacy, settings], ['agents', list, settings]]);
   });
 
   it('does not return a false empty roster when the catalog is unavailable', async() => {
