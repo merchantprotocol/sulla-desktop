@@ -106,7 +106,7 @@ export class ConversationAgentDmsIpcController implements IpcController {
 
   constructor(
     private readonly ipc: IpcRegistrar,
-    private readonly service: Pick<ConversationAgentDmViewService, 'list' | 'messages'>,
+    private readonly service: Pick<ConversationAgentDmViewService, 'list' | 'messages' | 'sendHumanMessage'>,
     private readonly onDmChanged: DmChangedSubscriber,
     private readonly broadcast: RendererBroadcast,
   ) {}
