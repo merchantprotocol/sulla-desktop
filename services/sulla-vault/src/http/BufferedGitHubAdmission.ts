@@ -16,8 +16,13 @@ class BufferedGitHubLease {
   private transportDone = false;
   private released = false;
 
-  constructor(private readonly response: Response, timeoutMs: number, private readonly release: () => void) {
-    this.deadline = performance.now() + timeoutMs;
+  constructor(
+    private readonly response: Response,
+    timeoutMs: number,
+    private readonly release: () => void,
+    private readonly now: () => number,
+  ) {
+    this.deadline = this.now() + timeoutMs;
     this.timer = setTimeout(() => this.expire(), timeoutMs);
     this.timer.unref();
     response.once('finish', this.finishTransport);
@@ -28,7 +33,7 @@ class BufferedGitHubLease {
   get signal(): AbortSignal { return this.controller.signal; }
 
   requireActive(): void {
-    if (performance.now() >= this.deadline) this.expire();
+    if (this.now() >= this.deadline) this.expire();
     this.signal.throwIfAborted();
   }
 
@@ -43,6 +48,11 @@ class BufferedGitHubLease {
     const settled = Promise.resolve().then(() => {
       this.requireActive();
       return work();
+    }).catch(error => {
+      // CPU work can throw after the monotonic cutoff before the timer can fire.
+      // AbortController retains the first typed reason if a disconnect already won.
+      this.requireActive();
+      throw error;
     }).finally(() => this.finishWork());
     try {
       await Promise.race([settled, aborted]);
@@ -88,7 +98,11 @@ class BufferedGitHubLease {
 export class BufferedGitHubAdmission {
   private active = 0;
 
-  constructor(private readonly limit = 2, private readonly timeoutMs = 30_000) {}
+  constructor(
+    private readonly limit = 2,
+    private readonly timeoutMs = 30_000,
+    private readonly now: () => number = () => performance.now(),
+  ) {}
 
   handles(input: { operation?: unknown; responseType?: unknown } | undefined): boolean {
     return (input?.operation === 'github.api' || input?.operation === 'github.graphql') &&
@@ -100,6 +114,6 @@ export class BufferedGitHubAdmission {
       throw new LocalVaultError('upstream_failed', 503, 'Broker GitHub JSON capacity is busy', 'github_json_capacity');
     }
     this.active++;
-    return new BufferedGitHubLease(response, this.timeoutMs, () => { this.active--; });
+    return new BufferedGitHubLease(response, this.timeoutMs, () => { this.active--; }, this.now);
   }
 }

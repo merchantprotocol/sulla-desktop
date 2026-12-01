@@ -226,6 +226,25 @@ class E9Scripts {
           await route.close();
         }
       }),
+      s('monotonic cutoff wins over pre-header rejection', async c => {
+        let monotonicNow = 0;
+        const timeoutMs = 30_000;
+        const route = new GitHubBrokerRouteFixture(c, E9Scripts.github({ url: path, responseType: 'json' }),
+          new BufferedGitHubAdmission(1, timeoutMs, () => monotonicNow));
+        await route.start();
+        try {
+          c.upstream.reply(target, {
+            status: 200, headers: jsonHeaders, body: wrap('"}]'), termination: 'abort',
+            // Simulate work resuming at the deadline before the timer callback has run.
+            onPartial: () => { monotonicNow = timeoutMs; },
+          });
+          const result = await route.post();
+          const body = result.json() as { reason?: string };
+          return { status: result.status, reason: body.reason, upstreamBodyReturned: Object.hasOwn(body, 'body') };
+        } finally {
+          await route.close();
+        }
+      }),
       s('large direct echo', c => reply(c, wrap(`", "nested": {"value": "${ E9Scripts.GITHUB_FIXTURE_TOKEN }"}}]`))),
       s('large JSON-escaped echo in key', c => {
         const escaped = [...E9Scripts.GITHUB_FIXTURE_TOKEN].map(char => `\\u${ char.charCodeAt(0).toString(16).padStart(4, '0') }`).join('');
@@ -579,6 +598,9 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
     });
     expect(step('absolute deadline destroys upstream and releases capacity')).toMatchObject({
       ok: true, value: { status: 504, reason: 'github_json_deadline', upstreamBodyReturned: false, destroyReason: 'github_json_deadline', recovered: 200 },
+    });
+    expect(step('monotonic cutoff wins over pre-header rejection')).toMatchObject({
+      ok: true, value: { status: 504, reason: 'github_json_deadline', upstreamBodyReturned: false },
     });
     for (const name of ['malformed JSON', 'over-depth JSON']) {
       expect(step(name)).toMatchObject({ ok: false, error: { reason: 'response_uninspectable' } });

@@ -8,6 +8,7 @@ on:
       - 'services/sulla-vault/src/http/BufferedGitHubAdmission.ts'
       - 'services/sulla-vault/src/localAuthority/BrokerCredentialFields.ts'
       - 'services/sulla-vault/src/localAuthority/BrokerExecutionService.ts'
+      - 'services/sulla-vault/src/localAuthority/BrokerRequestPreparer.ts'
       - 'services/sulla-vault/src/localAuthority/BufferedBrokerResponseReader.ts'
       - 'services/sulla-vault/src/localAuthority/CredentialBufferedResponseHandler.ts'
       - 'services/sulla-vault/src/localAuthority/UpstreamHttpClient.ts'
