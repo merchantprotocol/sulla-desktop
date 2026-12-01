@@ -13,10 +13,17 @@ export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
   description = '';
   private readonly notices = new HeartbeatNoticeBuilder();
 
-  protected async _validatedCall(input: { intervalMinutes: number; message?: string }): Promise<ToolResponse> {
+  protected async _validatedCall(input: { intervalMinutes?: number; message?: string }): Promise<ToolResponse> {
     try {
       const { threadId, route } = await this.resolveScope();
-      const status = await chatHeartbeatProvider.scheduler().configure(threadId, {
+      const service = chatHeartbeatProvider.scheduler();
+      if (input.intervalMinutes === undefined) {
+        return { successBoolean: true, responseString: this.report(await service.read(threadId)) };
+      }
+      if (!Number.isFinite(input.intervalMinutes) || input.intervalMinutes < 0) {
+        throw new Error('Heartbeat interval must be a finite nonnegative number.');
+      }
+      const status = await service.configure(threadId, {
         intervalMinutes: input.intervalMinutes, message: input.message, setBy: 'agent',
       }, async() => {
         // Resolve exact membership at the serialized write boundary, too.

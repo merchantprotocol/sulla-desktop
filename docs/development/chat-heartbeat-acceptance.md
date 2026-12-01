@@ -28,7 +28,7 @@ running app or tasks. Only restart the disposable profile when testing recovery.
    turn, paused and `nextAt: null` are expected; after completion the
    countdown is ten idle minutes. Record timestamps and screenshots.
 2. Turn A OFF in one window. The other window must update. Ask A to run
-   `sulla chat/get_heartbeat '{}'`: it must report OFF, actor `human` and
+   `sulla chat/set_heartbeat '{}'`: it must report OFF, actor `human` and
    no next time. Wait longer than one full interval and confirm no heartbeat
    arrives. Re-enable from the agent and verify actor `agent`, a new changed
    time, and one countdown. Repeat a same-interval ON and confirm the
