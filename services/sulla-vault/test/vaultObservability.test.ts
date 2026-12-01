@@ -384,16 +384,12 @@ describe('vault call observability', () => {
     // risk: availability/data integrity — compressed provider streams must reach clients intact.
     const compressedBody = gzipSync(Buffer.from('{"content":"synthetic compressed response"}'));
     let upstreamHeaders: Record<string, string> | undefined;
-    const upstreamRequest = new EventEmitter() as ClientRequest;
-    const upstreamResponse = new EventEmitter() as IncomingMessage;
-    Object.assign(upstreamResponse, {
-      statusCode: 200,
-      headers: {
-        'content-type': 'application/json',
-        'content-encoding': 'gzip',
-        'content-length': String(compressedBody.byteLength),
-      },
-    });
+    const upstreamRequest = Object.assign(new EventEmitter(), { destroy: () => upstreamRequest }) as unknown as ClientRequest;
+    const upstreamResponse = new SyntheticIncomingMessage(200, {
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': String(compressedBody.byteLength),
+    }, [compressedBody]) as unknown as IncomingMessage;
 
     const host = {
       generation: 4,
@@ -409,10 +405,6 @@ describe('vault call observability', () => {
             upstreamHeaders = options.headers;
             hooks.onRequest(upstreamRequest);
             hooks.onResponse(upstreamRequest, upstreamResponse);
-            setImmediate(() => {
-              upstreamResponse.emit('data', compressedBody);
-              upstreamResponse.emit('end');
-            });
           },
         },
       },

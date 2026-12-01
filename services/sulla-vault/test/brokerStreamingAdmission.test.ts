@@ -127,7 +127,8 @@ class SyntheticUpstreamRequest extends Writable {
     private readonly onFirstBodyChunk: () => void,
     private readonly makeResponse: () => Readable = () => new SyntheticUpstreamResponse(),
   ) {
-    super({ highWaterMark: 16 * 1024 });
+    // A real ClientRequest stays open after its body ends until the response completes.
+    super({ highWaterMark: 16 * 1024, autoDestroy: false });
   }
 
   _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
@@ -393,6 +394,7 @@ describe('broker streaming and memory admission', () => {
     expect(upstreamRequest).toBeDefined();
     if (!upstreamRequest) throw new Error('Synthetic upstream request was not created');
     if (!upstreamRequest.destroyed) await new Promise<void>(resolve => upstreamRequest.once('close', () => resolve()));
+    if (!upstreamResponse.destroyed) await new Promise<void>(resolve => upstreamResponse.once('close', () => resolve()));
     expect(upstreamRequest.destroyed).toBe(true);
     expect(upstreamResponse.destroyed).toBe(true);
   });
