@@ -214,7 +214,7 @@ class TranscriptBinding {
     if (real.length === 1) {
       const chosen = real[0];
       const unrelated = live.some(row => this.isPlaceholder(row) &&
-        !this.placeholderKeys(chosen).includes(row.id));
+        (!this.placeholderKeys(chosen).includes(row.id) || !this.agreesWithPlaceholder(chosen, row)));
       return unrelated ? 'blocked' : chosen;
     }
     if (real.length > 1 || candidates.some(row => !this.isPlaceholder(row))) return 'blocked';
@@ -222,7 +222,12 @@ class TranscriptBinding {
     // A backend placeholder can coexist briefly with its saved renderer
     // placeholder, which already knows the backend id. Prefer that binding
     // only when it is unique and the other row is its own backend placeholder.
-    if (live.length === 1) return live[0];
+    if (live.length === 1) {
+      const placeholder = live[0];
+      // A lone placeholder's renderer key is not proof that it owns the
+      // named backend. Only the exact backend key can address it directly.
+      return !placeholder.backend_id || placeholder.backend_id === key ? placeholder : 'blocked';
+    }
     const linked = live.filter(row => row.backend_id === key && row.id !== key);
     if (linked.length === 1 && live.every(row => row === linked[0] || (row.id === key && !row.backend_id))) return linked[0];
     return 'blocked';
@@ -237,14 +242,20 @@ class TranscriptBinding {
     // fresh candidate set and never switch to a different, unlocked header.
     const current = await this.find(db, key);
     if (!current || current === 'blocked' || current.id !== candidate.id ||
-        (current.thread_id ?? current.backend_id) !== (candidate.thread_id ?? candidate.backend_id) ||
-        (current.backend_id ?? current.thread_id) !== (candidate.backend_id ?? candidate.thread_id)) return 'blocked';
+        current.thread_id !== candidate.thread_id || current.ui_id !== candidate.ui_id ||
+        current.backend_id !== candidate.backend_id) return 'blocked';
     return current;
   }
 
   private static placeholderKeys(header: TranscriptHeader): string[] {
     return [...new Set([header.thread_id, header.ui_id, header.backend_id]
       .filter((key): key is string => Boolean(key) && key !== header.id))];
+  }
+
+  private static agreesWithPlaceholder(header: TranscriptHeader, placeholder: TranscriptHeader): boolean {
+    // An explicit backend binding cannot be inherited from a placeholder.
+    // The owner has to independently name the same backend.
+    return !placeholder.backend_id || header.backend_id === placeholder.backend_id;
   }
 
   static async lockPlaceholder(db: Queryable, header: TranscriptHeader): Promise<HeaderResolution> {
@@ -260,9 +271,7 @@ class TranscriptBinding {
     if (rows.length > 1) return 'blocked';
     const placeholder = rows[0] as TranscriptHeader | undefined;
     if (!placeholder) return null;
-    if (placeholder.backend_id && header.backend_id && placeholder.backend_id !== header.backend_id) {
-      return 'blocked';
-    }
+    if (!this.agreesWithPlaceholder(header, placeholder)) return 'blocked';
     const owner = await this.find(db, placeholder.id);
     if (owner && owner !== 'blocked' && owner.id === header.id) return placeholder;
     // A direct tab id can still be read when several tabs link to the same

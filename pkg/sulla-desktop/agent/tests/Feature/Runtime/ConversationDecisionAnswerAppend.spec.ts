@@ -173,6 +173,58 @@ dbDescribe('decision answer transcript append on migrated PostgreSQL', () => {
     expect(await fixture.rows(tab)).toEqual([]);
   });
 
+  it.each(['unbound-tab', 'lone-placeholder'] as const)('keeps an explicitly bound placeholder private from an unproven alias (%s)', async(shape) => {
+    // risk: an empty tab binding lets a renderer alias read, claim, or erase another backend's transcript
+    const alias = new TranscriptFixture(`${prefix}-unproven-${shape}`);
+    const backend = new TranscriptFixture(`${alias.thread}-backend`);
+    const tab = `${alias.thread}-tab`;
+    await alias.transaction(tx => saveThreadStateWith(tx, alias.thread, {
+      thread: { id: alias.thread, backendThreadId: backend.thread, messages: [{ id: 'private', kind: 'user', text: 'Backend history' }] },
+    }));
+    if (shape === 'unbound-tab') {
+      await pool.query(`
+        INSERT INTO conversation_history (id, thread_id, type, source)
+        VALUES ($1, $2, 'chat', 'desktop')
+      `, [tab, alias.thread]);
+    }
+    const before = await alias.rows();
+    const headers = async() => (await pool.query(`
+      SELECT id, thread_state FROM conversation_history WHERE id IN ($1, $2) ORDER BY id
+    `, [alias.thread, tab])).rows;
+    const beforeHeaders = await headers();
+
+    await expect(alias.append()).resolves.toBe('unavailable');
+    for (const key of shape === 'unbound-tab' ? [alias.thread, tab] : [alias.thread]) {
+      await alias.transaction(async(tx) => {
+        expect(await loadThreadStateWith(tx, key)).toBeNull();
+        await deleteMessagesWith(tx, key, ['private']);
+        await deleteThreadStateWith(tx, key);
+      });
+    }
+    expect(await headers()).toEqual(beforeHeaders);
+    expect(await alias.rows()).toEqual(before);
+    expect(await alias.rows(tab)).toEqual([]);
+
+    if (shape === 'unbound-tab') {
+      await pool.query('UPDATE conversation_history SET thread_state = $2::jsonb WHERE id = $1', [
+        tab, JSON.stringify({ thread: { id: alias.thread, backendThreadId: backend.thread, messages: [] } }),
+      ]);
+      // Exact agreement authorizes renderer reads, but only B may append.
+      const state = await alias.transaction(tx => loadThreadStateWith(tx, alias.thread));
+      expect(state?.thread.messages.map(message => message.id)).toEqual(['private']);
+      await expect(alias.append()).resolves.toBe('unavailable');
+    }
+    await expect(backend.append()).resolves.toBe('appended');
+    const target = shape === 'unbound-tab' ? tab : alias.thread;
+    expect((await alias.rows(target)).map(row => row.payload.id)).toEqual(['private', 'decision-answer:q']);
+    if (shape === 'unbound-tab') {
+      expect(await alias.rows()).toEqual([]);
+      await alias.transaction(tx => deleteMessagesWith(tx, alias.thread, ['decision-answer:q']));
+      expect((await alias.rows(tab)).at(-1)?.deleted_at).toEqual(expect.any(Date));
+      await expect(backend.append()).resolves.toBe('unavailable');
+    }
+  });
+
   it('revalidates ownership after a relink between lookup and the row lock', async() => {
     // risk: a decision leaks into a tab that switched to a different backend thread
     const fixture = new TranscriptFixture(`${prefix}-relink`);
