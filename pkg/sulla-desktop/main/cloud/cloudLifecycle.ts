@@ -29,7 +29,7 @@ import { ByoUsageSync } from './byoUsageSync';
 import { VaultSyncV3 } from './vaultSyncV3';
 import { VaultDeviceApproval } from './vaultDeviceApproval';
 import { FilesSyncV1 } from './filesSyncV1';
-import { CloudLiveEvents, conversationServersLiveEventBridge } from './liveEventsClient';
+import { CloudLiveEvents, conversationAgentDmLiveEventBridge, conversationServersLiveEventBridge } from './liveEventsClient';
 import { MemorySyncV1 } from './memorySyncV1';
 import { SyncDriverSupervisor } from './syncDriverSupervisor';
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from './networkResumeMonitor';
@@ -85,7 +85,7 @@ const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
   }),
   registrarProvider: conversationAgentRegistrarProvider,
   bridge: conversationServersLiveEventBridge,
-  connected: CloudLiveEvents,
+  connected: CloudLiveEvents, dmChanges: conversationAgentDmLiveEventBridge,
   agentChanges: new ConversationServersA2aAgentChangeSource(
     async() => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService,
     console,
