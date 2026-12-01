@@ -125,7 +125,7 @@ export class ConversationServersHumanMessageDelivery {
   }
 
   private singleLine(value: unknown, fallback: string): string {
-    const text = typeof value === 'string' ? value.replace(/[\u0000-\u001F\u007F-\u009F  ]+/g, ' ').trim().slice(0, 200) : '';
+    const text = typeof value === 'string' ? value.replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ').trim().slice(0, 200) : '';
     return text || fallback;
   }
 }

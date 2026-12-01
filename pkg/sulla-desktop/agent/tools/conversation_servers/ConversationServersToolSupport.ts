@@ -13,11 +13,16 @@ import type { ConversationAgentRegistrar } from '../../../main/cloud/Conversatio
 import { conversationServerA2aThreadLedgerProvider, type ConversationServerA2aThreadLedgerProvider } from '../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import type { ConversationServerA2aThreadLedgerRepository } from '../../services/ConversationServerA2aCursorRepository';
 import { LocalA2aAgentIdentity } from '../../services/LocalA2aAgentIdentity';
+import type { ConversationServersHumanThreadRepository } from '../../../main/cloud/ConversationServersHumanThreadRepository';
 import type { ToolResponse } from '../base';
 import type { AgentDirectoryCache } from './AgentDirectoryCache';
 
 export type ConversationServersCloud = Pick<ConversationServersCloudClient, 'list' | 'listChannelAgents' | 'postA2a'>;
 export type ConversationAgentDmsCloud = Pick<ConversationAgentDmsCloudClient, 'listDirectory' | 'postDm'>;
+/** The agent's channel-thread text reply to a person (human-message path). */
+export type ConversationServersTextReplyCloud = Pick<ConversationServersCloudClient, 'list' | 'postAgentText'>;
+/** Persisted reply grants: an agent may answer a person only in a thread it was delivered. */
+export type ConversationServersHumanReplyGrants = Pick<ConversationServersHumanThreadRepository, 'grantFor'>;
 export type ConversationAgentRegistrationLookup = Pick<ConversationAgentRegistrar, 'ensureRegistration'>;
 /** v1 channel sends hold the ledger lock across the post; DM sends bind once Cloud returns the dmId. */
 export type ConversationServersThreadLedger = Pick<ConversationServerA2aThreadLedgerRepository, 'withLocalThreadBinding' | 'bindLocalThreadId'>;
@@ -32,6 +37,8 @@ export interface ConversationServersToolDependencies {
   uuid?: () => string;
   logger?: Pick<Console, 'warn'>;
   agentIdentity?: LocalA2aAgentIdentity;
+  textReplyCloud?: ConversationServersTextReplyCloud;
+  humanReplyGrants?: ConversationServersHumanReplyGrants;
 }
 
 type OrgServerResolution = { server?: ConversationServerSummary; refusal?: string };
@@ -176,6 +183,17 @@ export class ConversationServersToolSupport {
 
   success(value: unknown): ToolResponse {
     return { successBoolean: true, responseString: JSON.stringify(value), result: value };
+  }
+
+  textReplyCloud(): ConversationServersTextReplyCloud {
+    return this.dependencies.textReplyCloud ?? (this.cloud() as unknown as ConversationServersTextReplyCloud);
+  }
+
+  /** Loaded lazily so the tool module does not pull the settings database in at import time. */
+  async humanReplyGrants(): Promise<ConversationServersHumanReplyGrants> {
+    if (this.dependencies.humanReplyGrants) return this.dependencies.humanReplyGrants;
+    const { ConversationServersHumanThreadRepository: Repository } = await import('../../../main/cloud/ConversationServersHumanThreadRepository');
+    return new Repository();
   }
 
   registrar(): ConversationAgentRegistrationLookup {

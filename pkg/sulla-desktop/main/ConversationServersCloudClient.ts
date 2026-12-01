@@ -237,6 +237,34 @@ export class ConversationServersCloudClient {
     return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
   }
 
+  /**
+   * An agent's text reply to a person in a channel thread: kind='text' authored by the agent's registration
+   * (`agentId`), always in an existing thread. One attempt; the caller retries with the same clientMessageId.
+   */
+  async postAgentText(request: { serverId: string; channelId: string; threadRootId: string; body: string; senderAgentId: string; clientMessageId: string }): Promise<ConversationA2aPostResult> {
+    const path = `/conversation-servers/${encodeURIComponent(request.serverId)}/channels/${encodeURIComponent(request.channelId)}/messages/${encodeURIComponent(request.threadRootId)}/thread`;
+    try {
+      const response = await this.requestRaw('POST', path, {
+        kind: 'text',
+        body: request.body,
+        agentId: request.senderAgentId,
+        clientMessageId: request.clientMessageId,
+      });
+      if (!response.ok) {
+        const failure = await this.mapHttpError(response);
+        if (failure.code === 'cloud_unreachable') return this.unknownPostResult(request.clientMessageId, this.unknownReasonFor(failure), failure.httpStatus);
+        return this.postFailure(failure);
+      }
+      const payload = await this.readObject(response);
+      if (!this.isConversationMessage(payload.message)) {
+        return this.unknownPostResult(request.clientMessageId, `Cloud returned an invalid success response (HTTP ${ response.status })`, response.status);
+      }
+      return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
+    } catch (error) {
+      return this.unknownPostResult(request.clientMessageId, this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed');
+    }
+  }
+
   /** Existing human text send stays body-compatible with the established route. */
   sendMessage(serverId: string, channelId: string, body: string): Promise<Record<string, unknown>> {
     const text = body.trim();

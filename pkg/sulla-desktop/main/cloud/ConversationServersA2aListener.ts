@@ -20,6 +20,8 @@ import type {
 } from '../../agent/services/AgentInbox';
 import { SilentConversationServersA2aDeliveryObserver, type ConversationServersA2aDeliveryObserver } from './ConversationServersA2aDeliveryObserver';
 import { ConversationServersA2aEchoOnlyPolicy, ConversationServersA2aRegistrarNotReadyError, type ConversationServersA2aOwnDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
+import { ConversationServersA2aChannelWatchPolicy, type ConversationServersChannelWatchPolicy } from './ConversationServersChannelWatchPolicy';
+import { ConversationServersInboundRowClassifier, type ConversationServersHumanRowHandler } from './ConversationServersInboundRowClassifier';
 
 /** Cloud ChannelMessageDto shape, including fields returned as null on system rows. */
 export type ConversationServersA2aMessage = {
@@ -48,6 +50,10 @@ export type ConversationServersA2aMessage = {
   recipient: { registrationId: string; displayName: string | null } | null;
   /** Agent DMs only: the org/server the DM belongs to. */
   scope?: AgentDmScope | null;
+  /** Who wrote the row; absent on older Cloud DTOs (then an agent or system author). */
+  authorKind?: 'human' | 'agent' | 'system' | null;
+  /** The person's display name when Cloud sends one. */
+  authorDisplayName?: string | null;
 };
 
 export interface ConversationServersA2aMessagePage {
@@ -69,7 +75,7 @@ export interface ConversationServersA2aMessageSource {
 
 /** Structural match for ConversationServersCloudClient.list() and .channels(). */
 export interface ConversationServersA2aChannelSource {
-  list(orgId?: string): Promise<Array<{ id: string; visibility?: string }>>;
+  list(orgId?: string): Promise<Array<{ id: string; visibility?: string; orgId?: string | null }>>;
   channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>>;
 }
 
@@ -143,6 +149,11 @@ export interface ConversationServersA2aListenerDependencies {
   scheduler?: ConversationServersA2aScheduler;
   /** Reports every dispatched or skipped row; the agent-DM listener logs them, channels stay silent. */
   deliveryObserver?: ConversationServersA2aDeliveryObserver;
+  /** Which discovered channels are paged. Default: a2a channels only. */
+  watchPolicy?: ConversationServersChannelWatchPolicy;
+  /** The human-message path; without it human rows stay display-only (the v1 behavior). */
+  humanRows?: ConversationServersHumanRowHandler;
+  rowClassifier?: ConversationServersInboundRowClassifier;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
   /** How long an empty page with Cloud's sequence ahead must persist before the gap is skipped. Default 60 s. */
@@ -150,7 +161,7 @@ export interface ConversationServersA2aListenerDependencies {
   now?: () => number;
 }
 
-interface WatchedChannel { serverId: string; channelId: string }
+interface WatchedChannel { serverId: string; channelId: string; orgId: string | null }
 interface ChannelRun { dirty: boolean; promise: Promise<void> }
 interface RetryState { task: ConversationServersA2aScheduledTask }
 interface SequenceGap { cursor: number; latestSeq: number; firstSeenAt: number }
@@ -206,6 +217,8 @@ export class ConversationServersA2aListener {
   private readonly ownDevicePolicy: ConversationServersA2aOwnDevicePolicy;
   private readonly delivery: ConversationServersA2aDeliveryObserver;
   private readonly sequenceGaps: ConversationServersA2aSequenceGapTracker;
+  private readonly watchPolicy: ConversationServersChannelWatchPolicy;
+  private readonly rowClassifier: ConversationServersInboundRowClassifier;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private watchedChannelsCache?: Map<string, WatchedChannel>;
@@ -221,6 +234,8 @@ export class ConversationServersA2aListener {
     this.bodyPolicy = dependencies.bodyPolicy ?? new DefaultA2aBodyPolicy();
     this.ownDevicePolicy = dependencies.ownDevicePolicy ?? new ConversationServersA2aEchoOnlyPolicy();
     this.delivery = dependencies.deliveryObserver ?? new SilentConversationServersA2aDeliveryObserver();
+    this.watchPolicy = dependencies.watchPolicy ?? new ConversationServersA2aChannelWatchPolicy();
+    this.rowClassifier = dependencies.rowClassifier ?? new ConversationServersInboundRowClassifier();
     this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
     this.sequenceGaps = new ConversationServersA2aSequenceGapTracker(
@@ -301,20 +316,20 @@ export class ConversationServersA2aListener {
       .filter(server => server.visibility !== 'public')
       .map(async server => {
         try {
-          return { serverId: server.id, channels: await this.dependencies.channelSource.channels(server.id) };
+          return { server, channels: await this.dependencies.channelSource.channels(server.id) };
         } catch {
           // A stale/removed server must not block channels from other servers.
-          return { serverId: server.id, channels: [] as Array<{ id: string; kind: string }> };
+          return { server, channels: [] as Array<{ id: string; kind: string }> };
         }
       }));
     const unique = new Map<string, WatchedChannel>();
     const knownChannelIds = new Set<string>();
-    for (const server of perServer) {
-      for (const channel of server.channels) {
+    for (const { server, channels } of perServer) {
+      for (const channel of channels) {
         knownChannelIds.add(channel.id);
-        if (channel.kind !== 'a2a') continue;
-        const key = this.channelKey(server.serverId, channel.id);
-        unique.set(key, { serverId: server.serverId, channelId: channel.id });
+        if (!this.watchPolicy.watches(server, channel)) continue;
+        const key = this.channelKey(server.id, channel.id);
+        unique.set(key, { serverId: server.id, channelId: channel.id, orgId: server.orgId ?? null });
       }
     }
     this.watchedChannelsCache = unique;
@@ -431,9 +446,24 @@ export class ConversationServersA2aListener {
     message: ConversationServersA2aMessage,
     cloudMessageId: string,
   ): Promise<string | null> {
-    if (message.kind !== 'a2a' && message.kind !== 'system') return `not an agent message (kind ${ String(message.kind).slice(0, 32) })`;
+    const rowKind = this.rowClassifier.classify(message);
+    if (rowKind === 'other') return `not an agent message (kind ${ String(message.kind).slice(0, 32) })`;
+    const humanRows = this.dependencies.humanRows;
+    if (rowKind === 'agent_text') {
+      await humanRows?.observeAgentRoot(serverId, channelId, message);
+      return 'agent-authored text is display-only';
+    }
     const threadRootId = this.threadRootId(message, cloudMessageId);
-    if (message.kind === 'a2a') {
+    if (rowKind === 'human') {
+      if (!humanRows) return 'human-authored text (no human-message path on this listener)';
+      return humanRows.handle({ serverId, channelId, orgId: this.orgIdFor(serverId, channelId), message, cloudMessageId, threadRootId });
+    }
+    if (rowKind === 'a2a') {
+      await humanRows?.observeAgentRoot(serverId, channelId, message);
+      // Agent rows inside a thread a person started are display-only: no agent<->agent loop on human threads.
+      if (humanRows && message.threadRootId && await humanRows.isHumanRootedThread(serverId, channelId, message.threadRootId)) {
+        return 'agent row in a human-rooted thread is display-only';
+      }
       // The sender's echo is only bookkeeping; a local recipient executes it once when the policy allows.
       const ownDevice = message.originDeviceId === this.dependencies.deviceId;
       if (ownDevice) await this.rememberOwnEcho(serverId, channelId, threadRootId, message);
@@ -443,6 +473,10 @@ export class ConversationServersA2aListener {
     if (!this.isHopLimitStop(message)) return 'system row with no local action';
     await this.processStopNotice(serverId, channelId, threadRootId, cloudMessageId, message);
     return null;
+  }
+
+  private orgIdFor(serverId: string, channelId: string): string | null {
+    return this.watchedChannelsCache?.get(this.channelKey(serverId, channelId))?.orgId ?? null;
   }
 
   private async rememberOwnEcho(
