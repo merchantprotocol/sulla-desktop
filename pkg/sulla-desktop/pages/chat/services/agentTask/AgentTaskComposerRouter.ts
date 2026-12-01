@@ -23,6 +23,8 @@ export type AgentTaskSteerResult = { ok: true } | { ok: false; error: string };
  */
 export class AgentTaskComposerRouter {
   private sequence = 0;
+  /** The "still loading" notice on screen, so repeated sends while loading add no more lines. */
+  private loadingNoticeShown = false;
 
   constructor(
     private readonly tab: AgentTaskTabContext,
@@ -39,7 +41,12 @@ export class AgentTaskComposerRouter {
     const message = text.trim();
     const identity = this.tab.identity.value;
     // Fail closed: until the tab knows which task it shows, nothing leaves it.
-    if (this.tab.pending.value) return this.refuse('This tab is still loading the agent. Send again in a moment.');
+    if (this.tab.pending.value) {
+      const error = 'This tab is still loading the agent. Send again in a moment.';
+      if (this.loadingNoticeShown) return { ok: false, error };
+      this.loadingNoticeShown = true;
+      return this.refuse(error);
+    }
     if (!this.tab.active) return this.refuse('This message could not be sent from this tab.');
     if (attachmentCount > 0) return this.refuse('Files cannot be sent to a running agent. Send the message as text.');
     if (!message) return { ok: false, error: 'Type a message for the agent.' };

@@ -265,6 +265,7 @@
           :agent-chat="agentChat"
           @navigate-url="onNavigateUrl"
           @handoff-agent-consumed="updateTab(props.tabId, { initialAgentId: undefined })"
+          @agent-task-settled="patch => agentChat && updateTab(props.tabId, { agentChat: { ...agentChat, ...patch } })"
         />
       </div>
     </template>

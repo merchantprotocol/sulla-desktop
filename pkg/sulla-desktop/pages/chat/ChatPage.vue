@@ -150,6 +150,7 @@ import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables
 import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
 import { AgentTaskTabOpenClient, type AgentTaskTabOpenIpc } from './services/AgentTaskTabOpenClient';
+import type { AgentTaskTabSettledPatch } from './services/agentTask/AgentTaskTabContext';
 
 import { restoreChatFromHistory } from './services/historyRestore';
 
@@ -216,7 +217,7 @@ const props = defineProps<{
   agentTabContractId?: string;
   agentTabThreadId?:   string;
   /** The tab's agentChat metadata; names the sub-agent task a tab shows, known before the first send. */
-  agentChat?:          { jobId?: string; taskIndex?: number; threadId?: string; readOnly?: boolean; finishNote?: string | null };
+  agentChat?:          { jobId?: string; taskIndex?: number; threadId?: string; status?: string; finishedAt?: string | null; readOnly?: boolean; finishNote?: string | null };
   /** Whether this tab is the currently visible tab. Suppresses keyboard
    *  shortcut handlers on background (visibility:hidden) tabs. */
   isActive?: boolean;
@@ -230,6 +231,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'navigate-url', url: string): void;
   (e: 'handoff-agent-consumed'): void;
+  /** A sub-agent task's run ended while this tab was open; the tab's record takes these fields. */
+  (e: 'agent-task-settled', patch: AgentTaskTabSettledPatch): void;
 }>();
 
 // ─── Registry + controller (single-source-of-truth root) ─────────
@@ -498,6 +501,10 @@ provide('chat:main-decision-transcript', mainDecisionTranscript);
 const chatDecisionStore = ChatDecisions.provide(subAgentParentThreadId, transcriptDecisionIds, mainDecisionTranscript);
 const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
 if (!agentStateClient) throw new Error('AgentStateClient is not provided');
+// A sub-agent task's tab follows its run in the live agent state: a finish turns it read-only and
+// writes status, finish time and note back to the tab's own record (inactive for other tabs).
+adapter.agentTask.followState(agentStateClient.snapshot);
+watch(() => adapter.agentTask.context.settled.value, patch => { if (patch) emit('agent-task-settled', patch) }, { immediate: true });
 const threadAgentActivity = useThreadAgentActivity({
   snapshot: agentStateClient.snapshot,
   threadId: subAgentParentThreadId,

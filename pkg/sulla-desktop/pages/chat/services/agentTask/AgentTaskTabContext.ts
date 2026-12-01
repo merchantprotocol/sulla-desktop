@@ -6,6 +6,8 @@
 import { computed, shallowRef, watch, type ComputedRef, type ShallowRef } from 'vue';
 
 import { AgentTaskFinishNote } from './AgentTaskFinishNote';
+import type { AgentTaskTabStatus } from '@pkg/shared/agentState/AgentStateSnapshot';
+
 import type { AgentTaskIdentity, AgentTaskTranscriptTask } from './AgentTaskTranscriptTypes';
 
 /** The subset of a tab's `agentChat` metadata this tab reads. Unknown fields are ignored. */
@@ -16,6 +18,17 @@ export interface AgentTaskTabMetadata {
   contractId?: unknown;
   readOnly?:   unknown;
   finishNote?: unknown;
+  /** Durable task status and finish time the opener recorded (#3183); written back when the run ends. */
+  status?:     unknown;
+  finishedAt?: unknown;
+}
+
+/** The tab metadata fields to write back once the run has finished (the tab's own record catches up). */
+export interface AgentTaskTabSettledPatch {
+  status?:    AgentTaskTabStatus;
+  finishedAt: string | null;
+  readOnly:   true;
+  finishNote: string;
 }
 
 /**
@@ -31,13 +44,18 @@ export type AgentTaskTabLookup = (tabId: string) => AgentTaskTabMetadata | null 
  * A tab with only a thread id (its job record expired) is always read-only.
  */
 export class AgentTaskTabContext {
-  /** Latest task header from the agent log; set by the tab while it follows the run. */
+  /**
+   * Latest task header (from the agent log, or the live agent-state snapshot); set through
+   * `publish` while the tab follows the run. A finished header is final.
+   */
   readonly task: ShallowRef<AgentTaskTranscriptTask | null> = shallowRef(null);
   /** True while this tab's metadata is still unknown; every send is refused until it resolves. */
   readonly pending: ComputedRef<boolean>;
   readonly identity: ComputedRef<AgentTaskIdentity | null>;
   readonly readOnly: ComputedRef<boolean>;
   readonly finishNote: ComputedRef<string | null>;
+  /** Set once the run has finished and the tab's own metadata does not say so yet. */
+  readonly settled: ComputedRef<AgentTaskTabSettledPatch | null>;
   /** Resolves once the metadata is known (immediately for metadata passed in synchronously). */
   readonly ready: Promise<void>;
 
@@ -56,10 +74,37 @@ export class AgentTaskTabContext {
       const task = this.task.value;
       if (task && !task.live) return this.note.format(task);
       const fromTab = metadata.value?.finishNote;
-      return typeof fromTab === 'string' && fromTab.trim() ? fromTab.trim() : null;
+      if (typeof fromTab === 'string' && fromTab.trim()) return fromTab.trim();
+      // The opener marked the task finished without a time; still say how it ended.
+      const status = metadata.value?.status;
+      return metadata.value?.readOnly === true && typeof status === 'string' && !AgentTaskTabContext.liveStatuses.has(status)
+        ? this.note.format({ status: status as AgentTaskTranscriptTask['status'], finishedAt: typeof metadata.value?.finishedAt === 'string' ? metadata.value.finishedAt : null })
+        : null;
+    });
+    this.settled = computed<AgentTaskTabSettledPatch | null>(() => {
+      const task = this.task.value;
+      const finishNote = this.finishNote.value;
+      if (!this.identity.value || !task || task.live || !finishNote) return null;
+      const status = task.status === 'unknown' ? undefined : task.status;
+      const current = metadata.value;
+      if (current?.readOnly === true && current.finishNote === finishNote && (!status || current.status === status)) return null;
+      return { ...(status ? { status } : {}), finishedAt: task.finishedAt, readOnly: true, finishNote };
     });
     this.ready = this.whenResolved();
   }
+
+  /**
+   * Records the newest task header. A finished task stays finished: a later "live" header
+   * (a log tail or snapshot that has not caught up yet) never reopens the composer.
+   */
+  publish(task: AgentTaskTranscriptTask): void {
+    const current = this.task.value;
+    if (current && !current.live && task.live) return;
+    this.task.value = task;
+  }
+
+  /** Task statuses that still accept steering. */
+  static readonly liveStatuses: ReadonlySet<string> = new Set(['queued', 'running', 'parked', 'blocked']);
 
   /** True only for a tab opened on a sub-agent task (agentChat with a job task or an expired job's thread). */
   get active(): boolean { return this.identity.value !== null }

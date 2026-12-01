@@ -6,7 +6,12 @@
 import type { Message, NoticeMessage } from '../../models/Message';
 import { asMessageId } from '../../types/chat';
 
+import type { Ref } from 'vue';
+
+import type { AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+
 import { AgentTaskComposerRouter, type AgentTaskComposerTarget } from './AgentTaskComposerRouter';
+import { AgentTaskLiveState } from './AgentTaskLiveState';
 import { AgentTaskStatusTracker } from './AgentTaskStatusTracker';
 import { AgentTaskTabContext } from './AgentTaskTabContext';
 import { AgentTaskTranscriptHydrator, type AgentTaskTranscriptTarget } from './AgentTaskTranscriptHydrator';
@@ -28,7 +33,8 @@ export class AgentTaskTab {
     private readonly target: AgentTaskTabTarget,
     private readonly invoke: AgentTaskInvoke,
     private readonly source = new AgentTaskTranscriptSource(invoke),
-    private readonly status = new AgentTaskStatusTracker(source, task => { context.task.value = task }),
+    private readonly status = new AgentTaskStatusTracker(source, task => context.publish(task)),
+    private readonly liveState = new AgentTaskLiveState(context),
   ) {
     this.composer = new AgentTaskComposerRouter(context, target, invoke, message => this.hydrator?.remember(message));
   }
@@ -41,6 +47,9 @@ export class AgentTaskTab {
   /**
    * Acknowledges the opener (existing readiness handshake) and fills the tab from the log.
    * Read-only: never changes the job's status, never restarts or promotes it.
+   * Returns null when there is no log to show (not a sub-agent task, or the log reader is
+   * missing or failed); the caller then keeps the tab's saved-conversation hydration.
+   * A failed read says so once and is not retried; steering does not depend on it.
    */
   async open(contractId?: string, threadId?: string): Promise<AgentTaskTranscriptHydrator | null> {
     await this.context.ready;
@@ -58,14 +67,26 @@ export class AgentTaskTab {
       // The log's task header decides read-only and the finish line, and is followed while live.
       this.status.follow(hydrator.identity, page.task);
     } catch (error) {
-      this.showProblem(error instanceof Error ? error.message : 'The agent conversation could not be read.');
+      console.warn('[AgentTaskTab] agent log read failed:', error);
+      this.hydrator = null;
+      this.showProblem(AgentTaskTab.unreadableNotice);
+      return null;
     }
     return hydrator;
+  }
+
+  /** The one line a tab shows when the agent log cannot be read (e.g. this build has no log reader). */
+  static readonly unreadableNotice = 'The full agent log could not be read, so this tab shows the saved conversation.';
+
+  /** Follows the task in the live agent-state snapshot, so a finish while the tab is open turns it read-only. */
+  followState(snapshot: Readonly<Ref<AgentStateSnapshot>>): void {
+    this.liveState.follow(snapshot);
   }
 
   /** Stops following the run; the tab is closing. */
   dispose(): void {
     this.status.dispose();
+    this.liveState.dispose();
   }
 
   /** True when a live event repeats something the log already put on screen. */
