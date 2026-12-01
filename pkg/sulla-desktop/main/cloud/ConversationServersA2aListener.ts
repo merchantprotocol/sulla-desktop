@@ -140,11 +140,42 @@ export interface ConversationServersA2aListenerDependencies {
   deliveryObserver?: ConversationServersA2aDeliveryObserver;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
+  /** How long an empty page with Cloud's sequence ahead must persist before the gap is skipped. Default 60 s. */
+  sequenceGapSkipAfterMs?: number;
+  now?: () => number;
 }
 
 interface WatchedChannel { serverId: string; channelId: string }
 interface ChannelRun { dirty: boolean; promise: Promise<void> }
 interface RetryState { task: ConversationServersA2aScheduledTask }
+interface SequenceGap { cursor: number; latestSeq: number; firstSeenAt: number }
+
+/**
+ * Remembers channels whose final page was empty although Cloud's sequence was ahead of the cursor.
+ * Cloud can bump the sequence before the row is readable (commit or replication lag), so a gap is only
+ * skippable once the same condition still holds on a later catch-up, at least `skipAfterMs` after it was
+ * first seen, and only up to the sequence seen both times.
+ */
+export class ConversationServersA2aSequenceGapTracker {
+  private readonly gaps = new Map<string, SequenceGap>();
+
+  constructor(private readonly skipAfterMs: number, private readonly now: () => number) {}
+
+  /** Records the observation; returns the sequence to skip to once the gap has persisted long enough, else null. */
+  observe(key: string, cursor: number, latestSeq: number): number | null {
+    const gap = this.gaps.get(key);
+    const now = this.now();
+    if (!gap || gap.cursor !== cursor) {
+      this.gaps.set(key, { cursor, latestSeq, firstSeenAt: now });
+      return null;
+    }
+    if (now - gap.firstSeenAt < this.skipAfterMs) return null;
+    this.gaps.delete(key);
+    return Math.min(gap.latestSeq, latestSeq);
+  }
+
+  clear(key: string): void { this.gaps.delete(key) }
+}
 const DISCOVERY_RETRY_KEY = '__discovery__';
 
 /** Explicitly marked per-message failures may be skipped; Cloud/DB/auth errors must remain retryable. */
@@ -169,6 +200,7 @@ export class ConversationServersA2aListener {
   private readonly bodyPolicy: A2aBodyPolicy;
   private readonly ownDevicePolicy: ConversationServersA2aOwnDevicePolicy;
   private readonly delivery: ConversationServersA2aDeliveryObserver;
+  private readonly sequenceGaps: ConversationServersA2aSequenceGapTracker;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private watchedChannelsCache?: Map<string, WatchedChannel>;
@@ -184,6 +216,10 @@ export class ConversationServersA2aListener {
     this.delivery = dependencies.deliveryObserver ?? new SilentConversationServersA2aDeliveryObserver();
     this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
+    this.sequenceGaps = new ConversationServersA2aSequenceGapTracker(
+      Math.max(0, dependencies.sequenceGapSkipAfterMs ?? 60_000),
+      dependencies.now ?? Date.now,
+    );
   }
 
   /** Re-enables this singleton listener after a later Cloud sign-in. */
@@ -307,6 +343,7 @@ export class ConversationServersA2aListener {
       return;
     }
 
+    const gapKey = this.channelKey(serverId, channelId);
     while (!this.stopped) {
       const page = await this.dependencies.messageSource.listAfter(
         serverId,
@@ -318,8 +355,19 @@ export class ConversationServersA2aListener {
       if (!Array.isArray(page.messages)) throw new Error('Invalid A2A Cloud message page');
       if (!page.messages.length) {
         if (page.hasMore) throw new Error('A2A Cloud page made no progress while reporting more messages');
+        if (page.latestSeq <= cursor) {
+          this.sequenceGaps.clear(gapKey);
+          return;
+        }
+        // No readable row although Cloud's sequence is ahead: wait until the gap has outlived any write lag,
+        // then move past it so it is not re-read forever. A row that becomes readable is delivered normally.
+        const skipTo = this.sequenceGaps.observe(gapKey, cursor, page.latestSeq);
+        if (skipTo === null || skipTo <= cursor) return;
+        cursor = await this.dependencies.cursors.advance(serverId, channelId, skipTo);
+        this.delivery.skipped({ serverId, channelId, messageId: null, seq: skipTo, reason: 'Cloud sequence ahead of readable rows (no row to deliver)' });
         return;
       }
+      this.sequenceGaps.clear(gapKey);
 
       const beforePageSeq = cursor;
       const messages = [...page.messages].sort((left, right) => Number(left?.seq) - Number(right?.seq));
