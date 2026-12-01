@@ -196,6 +196,11 @@ export class PostgresVaultAuditLogRepository {
            VALUES ($1,$2,'agent_vault_item_created',$3,$4,false)`, values);
   }
 
+  /** Any agent created this item (its audit trail starts with an agent write, not a human one). */
+  wasCreatedByAnyAgent<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
+    return client.query<T>(`SELECT 1 FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_created' LIMIT 1`, values);
+  }
+
   wasCreatedByAgentForUpdate<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`SELECT 1 FROM audit_log WHERE item_id=$1 AND action='agent_vault_item_created' AND metadata->>'agentId'=$2 LIMIT 1`, values);
   }
