@@ -227,6 +227,22 @@ describe('nothing made while a restore read is pending is lost', () => {
     expect(localStorage.getItem(`chat:tab:${ TAB }`)).toBe(newId);
   });
 
+  // risk: data loss — a title the human set during the read was replaced by the stale stored one on /new.
+  it('keeps settings changed during the read when /new saves the old thread', async() => {
+    const full = canonicalThread(2);
+    evictedTab(full);
+    f.hold.add('chat-messages:load');
+    const controller = mountChat();
+    await flushPromises();
+    controller().renameThread('Renamed live');
+    window.dispatchEvent(new CustomEvent('chat:new-chat'));
+    release('chat-messages:load', { success: true, data: full });
+    await flushPromises();
+    const old = saves().filter(save => save.id === full.thread.id).at(-1);
+    expect(old?.state.thread.title).toBe('Renamed live');
+    expect(old?.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1']);
+  });
+
   // risk: data loss — a database read that never answered held the tab's saves forever.
   it('ends a read that never settles as unavailable and saves the live state once, append-only', async() => {
     const full = canonicalThread(5);

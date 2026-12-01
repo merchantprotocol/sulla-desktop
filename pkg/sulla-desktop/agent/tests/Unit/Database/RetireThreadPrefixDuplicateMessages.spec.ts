@@ -76,16 +76,25 @@ it('down restores the original updated_at of each retired row', async() => {
   expect(await updatedAt('t_old:m1')).toBe('2026-01-02T03:04:05');
 });
 
-// risk: data integrity — re-running up skipped a retired row that a later save of the old prefix revived.
-it('re-running up retires a recorded row a later save revived, and down restores its revived state', async() => {
+// risk: data integrity — re-running up skipped a retired row that a later save of the old prefix revived unchanged.
+it('re-running up retires a revived row that is still an exact duplicate, and down restores its revived state', async() => {
   await db.exec(up);
-  await db.query(`UPDATE conversation_messages SET deleted_at = NULL, updated_at = '2026-02-03T04:05:06Z', payload = '{"id":"m1","text":"one, re-saved"}' WHERE id = 't_old:m1'`);
+  await db.query(`UPDATE conversation_messages SET deleted_at = NULL, updated_at = '2026-02-03T04:05:06Z' WHERE id = 't_old:m1'`);
   await db.exec(up);
   expect(await live('tab_a')).toEqual(['t_new:m1', 't_new:m2', 't_new:m3', 't_old:m0', 't_old:m2']);
   expect(await count('tab_a')).toBe(5);
   await db.exec(down);
   expect(await live('tab_a')).toContain('t_old:m1');
   expect(await updatedAt('t_old:m1')).toBe('2026-02-03T04:05:06');
+});
+
+// risk: data loss — a revived row whose payload was edited is no longer a duplicate and must stay.
+it('leaves a revived row live when its payload was edited', async() => {
+  await db.exec(up);
+  await db.query(`UPDATE conversation_messages SET deleted_at = NULL, payload = '{"id":"m1","text":"one, edited"}' WHERE id = 't_old:m1'`);
+  await db.exec(up);
+  expect(await live('tab_a')).toContain('t_old:m1');
+  expect(await count('tab_a')).toBe(6);
 });
 
 // risk: data loss — a revived row is the only live copy once the kept copy is gone; it must stay.

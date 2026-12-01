@@ -49,11 +49,15 @@ export class ThreadDbRestore {
   static readonly ATTEMPTS = 5;
 
   private settled = false;
+  private deadline: ReturnType<typeof setTimeout> | undefined;
+  /** What the chat opened with, so a setting changed during the read can be told apart from a placeholder. */
+  private readonly placeholder: ThreadState;
   /** The old thread's live state, captured when the tab moved to a new chat during the read. */
   private detached: { live: ThreadState; removed: ReadonlySet<MessageId> } | null = null;
 
   constructor(private readonly opts: ThreadDbRestoreOptions) {
     opts.holder.hold(opts.id);
+    this.placeholder = opts.chat.serialize();
   }
 
   get id(): ThreadId {
@@ -67,15 +71,10 @@ export class ThreadDbRestore {
 
   /** Read the stored copy and finish the restore. */
   async run(): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<Outcome>(resolve => {
-      timer = setTimeout(() => resolve(UNAVAILABLE), this.opts.deadlineMs ?? ThreadDbRestore.DEADLINE_MS);
+      this.deadline = setTimeout(() => resolve(UNAVAILABLE), this.opts.deadlineMs ?? ThreadDbRestore.DEADLINE_MS);
     });
-    try {
-      this.finish(await Promise.race([this.read(), deadline]));
-    } finally {
-      clearTimeout(timer);
-    }
+    this.finish(await Promise.race([this.read(), deadline]));
   }
 
   /** Call BEFORE the chat switches to a new thread: the old thread is saved under its own id when the read settles. */
@@ -92,7 +91,7 @@ export class ThreadDbRestore {
    */
   flush(): void {
     if (this.settled) return;
-    this.settled = true;
+    this.settle();
     const held = this.opts.holder.release(this.opts.id);
     const live = this.detached?.live ?? (this.opts.chat.thread.value.id === this.opts.id ? this.opts.chat.serialize() : held);
     if (live && (held || this.hasContent(live))) this.opts.store.save({ ...live, partialHistory: true });
@@ -115,25 +114,38 @@ export class ThreadDbRestore {
 
   private finish(outcome: Outcome): void {
     if (this.settled) return;
-    this.settled = true;
-    // The latest held save is never dropped: the open chat holds a superset of it, so the
-    // merged save below carries it; a detached thread saves it merged under its own id.
-    const held = this.opts.holder.release(this.opts.id);
-    if (this.detached) return this.saveDetached(outcome, held);
+    this.settle();
+    if (this.detached) return this.saveDetached(outcome, this.opts.holder.release(this.opts.id));
     const { chat } = this.opts;
-    if (chat.thread.value.id !== this.opts.id) return;
-    if (outcome.kind === 'found') this.opts.adopt(outcome.state);
-    // Nothing stored under the id: what the chat holds is the whole thread.
-    else if (outcome.kind === 'missing') chat.mergeCanonicalHistory([]);
-    // Unavailable: the chat stays partial, so its saves only append and the next open completes it.
+    if (chat.thread.value.id !== this.opts.id) {
+      this.opts.holder.release(this.opts.id);
+      return;
+    }
+    // Merge while saves are still held, so the merge (and a model the human picked,
+    // which the page re-applies) can't write on its own; one save follows.
+    let held: ThreadState | null;
+    try {
+      if (outcome.kind === 'found') this.opts.adopt(outcome.state);
+      // Nothing stored under the id: what the chat holds is the whole thread.
+      else if (outcome.kind === 'missing') chat.mergeCanonicalHistory([]);
+      // Unavailable: the chat stays partial, so its saves only append and the next open completes it.
+    } finally {
+      // The latest held save is never dropped: the open chat holds a superset of it, so this one save carries it.
+      held = this.opts.holder.release(this.opts.id);
+    }
     this.opts.linkTab(this.opts.id);
     if (outcome.kind === 'found' || held || this.hasContent(chat.serialize())) chat.persistThread();
+  }
+
+  private settle(): void {
+    this.settled = true;
+    clearTimeout(this.deadline);
   }
 
   private saveDetached(outcome: Outcome, held: ThreadState | null): void {
     const { live, removed } = this.detached!;
     if (!held && !this.hasContent(live)) return;
-    if (outcome.kind === 'found') return this.opts.store.save(new RestoredThreadMerger(removed).state(outcome.state, live));
+    if (outcome.kind === 'found') return this.opts.store.save(new RestoredThreadMerger(removed).state(outcome.state, live, this.placeholder));
     const { partialHistory: _partial, ...complete } = live;
     this.opts.store.save(outcome.kind === 'missing' ? complete : { ...live, partialHistory: true });
   }

@@ -24,18 +24,35 @@ export class RestoredThreadMerger {
     return [...kept.map(item => liveById.get(item.id) ?? item), ...live.filter(item => !storedIds.has(item.id))];
   }
 
-  /** The stored thread with the live messages, queue and staging folded in. */
-  state(stored: ThreadState, live: ThreadState): ThreadState {
+  /**
+   * The stored thread with the live messages, queue and staging folded in.
+   * Thread settings (title, provider, agent, ...) and the model the chat
+   * changed away from `placeholder` (what it opened with) win over the stored
+   * ones; settings it never touched keep their stored values.
+   */
+  state(stored: ThreadState, live: ThreadState, placeholder: ThreadState): ThreadState {
     const backendThreadId = live.thread.backendThreadId ?? stored.thread.backendThreadId;
     return {
       ...stored,
       thread: {
         ...stored.thread,
+        ...this.changed(live.thread, placeholder.thread, RestoredThreadMerger.NOT_SETTINGS),
         ...(backendThreadId ? { backendThreadId } : {}),
         messages: this.list(stored.thread.messages, live.thread.messages),
       },
+      ...this.changed(live, placeholder, ['thread', 'queue', 'staged', 'artifacts', 'runState', 'partialHistory']),
       queue:  this.list(stored.queue, live.queue),
       staged: this.list(stored.staged, live.staged),
+      artifacts: this.list(stored.artifacts, live.artifacts),
     };
+  }
+
+  /** Thread fields that are identity, timestamps or content rather than settings. */
+  private static readonly NOT_SETTINGS = ['id', 'messages', 'createdAt', 'updatedAt', 'backendThreadId'];
+
+  private changed<T extends object>(live: T, placeholder: T, skip: readonly string[]): Partial<T> {
+    const entries = Object.entries(live).filter(([key, value]) =>
+      !skip.includes(key) && JSON.stringify(value) !== JSON.stringify((placeholder as Record<string, unknown>)[key]));
+    return Object.fromEntries(entries) as Partial<T>;
   }
 }

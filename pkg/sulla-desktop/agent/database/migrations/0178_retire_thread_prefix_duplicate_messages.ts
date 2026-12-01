@@ -20,7 +20,8 @@
  * Rows are soft-deleted and every retired id is recorded with the row's
  * original updated_at, so `down` restores exactly those rows as they were.
  * Re-running `up` retires again any recorded row a later save revived, as
- * long as the copy it duplicates is still live.
+ * long as it is still an exact duplicate of a live kept copy in the same
+ * conversation; an edited revival is no longer a duplicate and stays.
  */
 const recount = (source: string) => `
   UPDATE conversation_history h
@@ -44,6 +45,7 @@ export const up = `
     FROM conversation_messages m, conversation_messages k
     WHERE m.id = r.message_id AND m.deleted_at IS NULL
       AND k.id = r.kept_id AND k.deleted_at IS NULL
+      AND k.conversation_id = m.conversation_id AND k.payload = m.payload
     RETURNING r.message_id
   )
   UPDATE conversation_messages m SET deleted_at = now(), updated_at = now()
