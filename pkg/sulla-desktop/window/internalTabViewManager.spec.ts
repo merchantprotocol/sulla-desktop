@@ -17,6 +17,8 @@ vi.mock('electron', () => ({
       focus:       vi.fn(),
       close: vi.fn(),
       reload: vi.fn(),
+      reloadIgnoringCache: vi.fn(),
+      isFocused: vi.fn(() => false),
     };
     setBounds = vi.fn();
     setBackgroundColor = vi.fn();
@@ -435,5 +437,62 @@ describe('InternalTabViewManager', () => {
     expect(instance.descriptorFor(owner.webContents, 'one')).toBeNull();
     instance.notifyTabUpdate(one, 'one', { id: 'one', mode: 'paper' });
     expect(instance.descriptorFor(one, 'one')).toEqual({ id: 'one', mode: 'paper' });
+  });
+
+  it('reloads the tab shown in the window for Cmd+R, preferring the focused one', () => {
+    // risk: Cmd+R must refresh the chat the user sees, never a hidden tab or another window's tab.
+    const owner = ownerWindow(301);
+    const other = ownerWindow(302);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+    instance.activate(owner, 'hidden', 'main', bounds);
+    instance.activate(owner, 'shown', 'main', bounds);
+    instance.activate(owner, 'focused', 'main', bounds);
+    instance.activate(other, 'elsewhere', 'other', bounds);
+    instance.setVisible(owner, 'hidden', false);
+    const tab = (id: string) => instance.tabs.get(id).view.webContents;
+
+    tab('focused').isFocused.mockReturnValue(true);
+    expect(instance.reloadVisibleTab(owner, false)).toBe(true);
+    expect(tab('focused').reload).toHaveBeenCalledOnce();
+    expect(tab('shown').reload).not.toHaveBeenCalled();
+
+    tab('focused').isFocused.mockReturnValue(false);
+    instance.setVisible(owner, 'focused', false);
+    expect(instance.reloadVisibleTab(owner, true)).toBe(true);
+    expect(tab('shown').reloadIgnoringCache).toHaveBeenCalledOnce();
+    expect(tab('shown').reload).not.toHaveBeenCalled();
+    expect(tab('hidden').reload).not.toHaveBeenCalled();
+    expect(tab('hidden').reloadIgnoringCache).not.toHaveBeenCalled();
+    expect(tab('elsewhere').reload).not.toHaveBeenCalled();
+
+    instance.setVisible(owner, 'shown', false);
+    expect(instance.reloadVisibleTab(owner, false)).toBe(false);
+  });
+
+  it.each([false, true])('recovers a selected crashed tab through reload (force: %s)', force => {
+    // risk: a crashed selected tab must not fall back to reloading the shell; force reload must still bypass cache.
+    const owner = ownerWindow(303);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+
+    instance.activate(owner, 'crashed-selected', 'main', bounds, { mode: 'files' });
+    const tab = instance.tabs.get('crashed-selected');
+
+    tab.view.webContents.listeners['render-process-gone']();
+
+    expect(tab.visible).toBe(false);
+    expect(tab.crashed).toBe(true);
+    expect(instance.reloadVisibleTab(owner, force)).toBe(true);
+    expect(tab.crashed).toBe(false);
+    expect(tab.visible).toBe(true);
+
+    if (force) {
+      expect(tab.view.webContents.reloadIgnoringCache).toHaveBeenCalledOnce();
+      expect(tab.view.webContents.reload).not.toHaveBeenCalled();
+    } else {
+      expect(tab.view.webContents.reload).toHaveBeenCalledOnce();
+      expect(tab.view.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+    }
   });
 });
