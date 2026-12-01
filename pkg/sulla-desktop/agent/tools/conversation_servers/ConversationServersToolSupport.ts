@@ -137,7 +137,7 @@ export class ConversationServersToolSupport {
     scope: ConversationServersRefusalScope = 'channel',
   ): ToolResponse {
     switch (code) {
-    case 'invalid_message': return this.failure('Not sent: message must contain between 1 and 4000 non-whitespace characters.');
+    case 'invalid_message': return this.failure('Not sent: message must be 1 to 4000 characters long, not counting leading and trailing whitespace.');
     case 'session_expired': return this.failure(clientMessageId
       ? `Not sent: your Sulla Cloud session expired. Sign in again, then retry with clientMessageId ${ clientMessageId } so it is sent at most once.`
       : 'Not sent: your Sulla Cloud session expired. Sign in again.');
