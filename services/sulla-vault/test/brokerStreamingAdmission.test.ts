@@ -1,0 +1,323 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { EventEmitter } from 'node:events';
+import { request as httpRequest, createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Readable, Writable } from 'node:stream';
+import type { RequestOptions as HttpsRequestOptions } from 'node:https';
+
+import express from 'express';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { VaultConfig } from '../src/config.js';
+import type { BrokerExecuteRequest } from '../src/contracts.js';
+import { BrokerExecutionRoutes } from '../src/http/BrokerExecutionRoutes.js';
+import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
+import { VaultRequestInput } from '../src/http/VaultRequestInput.js';
+import { VaultRequestPipeline } from '../src/http/VaultRequestPipeline.js';
+import { AdmissionController } from '../src/http/AdmissionController.js';
+import { BrokerStreamSender } from '../src/localAuthority/BrokerStreamSender.js';
+import { UpstreamHttpClient, type UpstreamHttpRequestFactory } from '../src/localAuthority/UpstreamHttpClient.js';
+import type { LocalAuthorityHost } from '../src/localAuthority/LocalAuthorityHost.js';
+import type { BrokerStreamSink, PreparedBrokerRequest } from '../src/localAuthority/LocalAuthorityTypes.js';
+import type { LocalVaultAuthority } from '../src/localAuthority.js';
+import { VaultCallInstrumentation } from '../src/observability/VaultCallInstrumentation.js';
+
+interface TestServer {
+  origin: string;
+  server: Server;
+  close(): Promise<void>;
+}
+
+function start(app: express.Express): Promise<TestServer> {
+  return new Promise((resolve, reject) => {
+    const server = createServer(app);
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      const address = server.address();
+      if (!address || typeof address === 'string') { reject(new Error('Synthetic Vault did not bind')); return; }
+      resolve({
+        origin: `http://127.0.0.1:${ address.port }`,
+        server,
+        close: async() => {
+          server.closeAllConnections();
+          if (server.listening) await new Promise<void>(done => server.close(() => done()));
+        },
+      });
+    });
+  });
+}
+
+function post(
+  origin: string,
+  path: string,
+  headers: Record<string, string> = {},
+  body?: string | Buffer,
+): Promise<{ status: number; headers: IncomingMessage['headers']; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(`${ origin }${ path }`, { method: 'POST', headers }, response => {
+      const chunks: Buffer[] = [];
+      response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+      response.once('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }));
+      response.once('error', reject);
+    });
+    request.once('error', reject);
+    request.end(body);
+  });
+}
+
+function vaultApp(options: {
+  admission: AdmissionController;
+  bodyLimit?: number;
+  calls?: VaultCallInstrumentation;
+}): { app: express.Express; calls: VaultCallInstrumentation } {
+  const app = express();
+  const calls = options.calls ?? new VaultCallInstrumentation(() => undefined);
+  calls.register(app);
+  new VaultRequestPipeline({
+    extensionOrigins: [],
+    maxBrokerBodyBytes: options.bodyLimit ?? 36 * 1024 * 1024,
+  } as VaultConfig, calls, options.admission).register(app);
+  return { app, calls };
+}
+
+const brokerHeaders = { 'x-sulla-service-id': 'synthetic-broker', authorization: 'Bearer synthetic-token' };
+
+class SyntheticUpstreamResponse extends Readable {
+  statusCode = 200;
+  headers = { 'content-type': 'text/plain' };
+  private sent = false;
+  _read(): void {
+    if (this.sent) return;
+    this.sent = true;
+    this.push(Buffer.from('synthetic upstream response'));
+    this.push(null);
+  }
+}
+
+class SyntheticUpstreamRequest extends Writable {
+  readonly reusedSocket = true;
+  readonly received: Buffer[] = [];
+
+  constructor(
+    private readonly respond: (response: IncomingMessage) => void,
+    private readonly onFirstBodyChunk: () => void,
+  ) {
+    super({ highWaterMark: 16 * 1024 });
+  }
+
+  _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.received.push(Buffer.from(chunk));
+    if (this.received.length === 1) this.onFirstBodyChunk();
+    callback();
+  }
+
+  _final(callback: (error?: Error | null) => void): void {
+    this.emit('socket', new EventEmitter());
+    callback();
+    setImmediate(() => this.respond(new SyntheticUpstreamResponse() as unknown as IncomingMessage));
+  }
+}
+
+class SyntheticUpstreamRequestFactory implements UpstreamHttpRequestFactory {
+  request?: SyntheticUpstreamRequest;
+
+  constructor(private readonly onFirstBodyChunk: () => void) {}
+
+  request(_options: HttpsRequestOptions, callback: (response: IncomingMessage) => void): import('node:http').ClientRequest {
+    this.request = new SyntheticUpstreamRequest(callback, this.onFirstBodyChunk);
+    return this.request as unknown as import('node:http').ClientRequest;
+  }
+}
+
+function streamMetadata(): BrokerExecuteRequest {
+  return {
+    claims: { sub: 'synthetic-user', agent_id: 'synthetic-agent', pod_id: 'synthetic-pod' } as BrokerExecuteRequest['claims'],
+    operation: 'provider.cli',
+    ref: { integrationId: 'synthetic' },
+    url: 'https://synthetic.example/stream',
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    injections: [],
+    responseType: 'stream',
+  };
+}
+
+describe('broker streaming and memory admission', () => {
+  const servers: TestServer[] = [];
+  afterEach(async() => { await Promise.all(servers.splice(0).map(server => server.close())); });
+
+  it('forwards a large raw request body upstream before the caller finishes sending it', async() => {
+    // risk: memory exhaustion — the Vault must not serialize or buffer a large request envelope before upstream writes begin.
+    let firstUpstreamChunk!: () => void;
+    const firstChunk = new Promise<void>(resolve => { firstUpstreamChunk = resolve; });
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => firstUpstreamChunk());
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { 'content-type': 'application/octet-stream' },
+      body: undefined,
+      secrets: [],
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({
+      ...host,
+      parts: { upstream },
+    } as LocalAuthorityHost);
+    const authority = {
+      requireBrokerIdentity: () => undefined,
+      executeStream: async(
+        input: BrokerExecuteRequest,
+        _serviceId: string,
+        _token: string | undefined,
+        sink: BrokerStreamSink,
+        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
+        requestBody: Readable,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody),
+    } as unknown as LocalVaultAuthority;
+    const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
+    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
+    new VaultErrorHandler(calls).register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const metadata = JSON.stringify(streamMetadata());
+    let callerFinished = false;
+    const request = httpRequest(`${ server.origin }/v1/broker/execute-stream`, {
+      method: 'POST',
+      headers: {
+        ...brokerHeaders,
+        'content-type': 'application/vnd.sulla.broker-stream',
+        'x-sulla-broker-request': metadata,
+      },
+    }, response => {
+      response.resume();
+    });
+    const result = new Promise<number>((resolve, reject) => {
+      request.once('response', response => {
+        const chunks: Buffer[] = [];
+        response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+        response.once('end', () => resolve(response.statusCode ?? 0));
+        response.once('error', reject);
+      });
+      request.once('error', reject);
+    });
+    request.once('finish', () => { callerFinished = true; });
+    request.write(Buffer.alloc(64 * 1024, 0x41));
+    await firstChunk;
+    expect(callerFinished).toBe(false);
+    const remaining = Buffer.alloc(350 * 1024 - 64 * 1024, 0x42);
+    request.end(remaining);
+
+    expect(await result).toBe(200);
+    expect(Buffer.concat(upstreamFactory.request?.received ?? []).byteLength).toBe(350 * 1024);
+  });
+
+  it('sheds a new call within 100 ms at the budget, then admits again after the held call finishes', async() => {
+    // risk: availability — memory pressure must reject only new calls, not cancel admitted broker work or strand admission.
+    const admission = new AdmissionController({
+      budgetBytes: 100,
+      responseWindowBytes: 50,
+      chunkedRequestReservationBytes: 20,
+      rssBytes: () => 20,
+    });
+    const { app } = vaultApp({ admission });
+    let release!: () => void;
+    let reached!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { reached = resolve; });
+    app.post('/v1/broker/execute', async(request: import('express').Request, response: ServerResponse) => {
+      if (request.header('x-hold')) { reached(); await held; }
+      response.end('{"ok":true}');
+    });
+    new VaultErrorHandler().register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const first = post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0', 'x-hold': '1' });
+    await started;
+    const began = performance.now();
+    const refused = await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' });
+    expect(performance.now() - began).toBeLessThan(100);
+    expect(refused.status).toBe(503);
+    expect(refused.headers['retry-after']).toBe('1');
+    expect(refused.body.toString()).toContain('VAULT_BUSY');
+    release();
+    expect((await first).status).toBe(200);
+    expect((await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })).status).toBe(200);
+    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 1, reservedBytes: 0 });
+  });
+
+  it('releases a request reservation when the client aborts its response', async() => {
+    // risk: permanent load shedding — a disconnected caller must not leak its memory reservation.
+    const admission = new AdmissionController({ budgetBytes: 10_000, responseWindowBytes: 1_000, rssBytes: () => 0 });
+    const { app } = vaultApp({ admission });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    app.post('/v1/broker/execute-stream', async(_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/plain' });
+      response.write('started');
+      await held;
+      response.end('finished');
+    });
+    new VaultErrorHandler().register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const request = httpRequest(`${ server.origin }/v1/broker/execute-stream`, {
+      method: 'POST', headers: { ...brokerHeaders, 'content-length': '0' },
+    });
+    request.end();
+    await new Promise<void>((resolve, reject) => {
+      request.once('response', response => {
+        response.once('data', () => { response.destroy(); resolve(); });
+        response.once('error', () => resolve());
+      });
+      request.once('error', error => {
+        if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') resolve();
+        else reject(error);
+      });
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(admission.snapshot().inFlightCount).toBe(0);
+    release();
+    expect((await post(server.origin, '/v1/broker/execute-stream', { ...brokerHeaders, 'content-length': '0' })).status).toBe(404);
+  });
+
+  it('returns 413 for oversize and 400 for malformed JSON without blocking a normal broker call', async() => {
+    // risk: request isolation — parser failures must release admission immediately so a valid neighboring call still runs.
+    const admission = new AdmissionController({ budgetBytes: 10_000, rssBytes: () => 0 });
+    const { app } = vaultApp({ admission, bodyLimit: 16 });
+    app.post('/v1/broker/execute', (_request, response) => response.status(200).json({ ok: true }));
+    new VaultErrorHandler().register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const oversized = await post(server.origin, '/v1/broker/execute', {
+      ...brokerHeaders, 'content-type': 'application/json', 'content-length': '64',
+    }, 'x'.repeat(64));
+    const malformed = await post(server.origin, '/v1/broker/execute', {
+      ...brokerHeaders, 'content-type': 'application/json', 'content-length': '1',
+    }, '{');
+    const normal = await post(server.origin, '/v1/broker/execute', {
+      ...brokerHeaders, 'content-type': 'application/json', 'content-length': '2',
+    }, '{}');
+
+    expect(oversized.status).toBe(413);
+    expect(malformed.status).toBe(400);
+    expect(normal.status).toBe(200);
+    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });
+  });
+});
