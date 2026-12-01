@@ -35,6 +35,8 @@ import { AbortService } from './AbortService';
 import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, registerCompletionIdleDispatcher, releaseAgentCompletionClaim, requeueAgentCompletionAfterFailure, requeueAgentCompletionQuietly, setCompletionInboxStopped, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
 import { agentDefinitionService } from './AgentDefinitionService';
+import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
+import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
 import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
@@ -143,6 +145,46 @@ export function drainAgentExecution(): Promise<void> {
   });
 }
 
+/**
+ * A heartbeat has exclusive use of the backend thread, including graph load
+ * and cleanup. Ordinary turns are counted, not serialized with one another:
+ * their existing same-channel replace/steer policy still applies.
+ */
+class ChatHeartbeatTurnGate {
+  private ordinaryTurns = 0;
+  private heartbeatWaiters?: Set<() => void>;
+
+  get idle(): boolean { return this.ordinaryTurns === 0 && !this.heartbeatWaiters }
+
+  beginHeartbeat(): (() => void) | undefined {
+    if (!this.idle) return;
+    const waiters = this.heartbeatWaiters = new Set<() => void>();
+    return () => {
+      this.heartbeatWaiters = undefined;
+      for (const wake of waiters) wake();
+    };
+  }
+
+  beginOrdinaryTurn(): () => void {
+    this.ordinaryTurns++;
+    return () => { this.ordinaryTurns-- };
+  }
+
+  waitForHeartbeat(signal: AbortSignal): Promise<void> | undefined {
+    const waiters = this.heartbeatWaiters;
+    if (!waiters || signal.aborted) return;
+    return new Promise(resolve => {
+      const wake = () => {
+        waiters.delete(wake);
+        signal.removeEventListener('abort', wake);
+        resolve();
+      };
+      waiters.add(wake);
+      signal.addEventListener('abort', wake, { once: true });
+    });
+  }
+}
+
 export class BackendGraphWebSocketService {
   private readonly orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
   private readonly runLocationResolver = new AgentRunLocationResolver();
@@ -166,6 +208,7 @@ export class BackendGraphWebSocketService {
   private suspendedRuns = new Set<string>();
   private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
+  private heartbeatTurnGates?: Map<string, ChatHeartbeatTurnGate>;
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
   private readonly recoveryAbort = new AbortController();
   private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({
@@ -315,11 +358,22 @@ export class BackendGraphWebSocketService {
     return timer;
   }
 
+  async wakeChatHeartbeat(channel: string, threadId: string, message: string, intervalMinutes: number,
+    options: ChatHeartbeatDeliveryOptions): Promise<boolean> {
+    if (!options.canDispatch?.()) return false;
+    const receipt = await this.dispatchToAgent(channel, 'sulla-desktop', message, threadId, undefined, undefined, 'system', {
+      source: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
+      heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt,
+    }, undefined, undefined, options);
+    return receipt === 'accepted';
+  }
+
   /** Returns true when the wake actually dispatched a turn, false when a live run is already in flight. */
-  async wakeParkedAgent(channelId: string, threadId: string, message: string, agentId?: string, messageMeta: Record<string, unknown> = {}): Promise<boolean> {
+  async wakeParkedAgent(channelId: string, threadId: string, message: string, agentId?: string, messageMeta: Record<string, unknown> = {}, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<boolean> {
     // Do not await parked-state lookup before checking a live owner: that gap
     // lets a busy turn finish and schedule its own continuation before this
     // wake decides to start another graph for the same input.
+    if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId))) return false;
     const liveState = GraphRegistry.get(threadId);
     const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
     if (this.hasParentInputRun(channelId, threadId, liveState?.state)) {
@@ -331,9 +385,11 @@ export class BackendGraphWebSocketService {
       return this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta);
     }
 
-    await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
+    await waitForAutomaticAgentExecution(heartbeat?.readinessSignal ?? this.recoveryAbort.signal);
     const parked = await parkedAgentRehydrator.resolve(threadId);
     if (!parked) throw new Error(`Thread ${ threadId } is not a parked agent job.`);
+    if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
+        || parked.job.jobId !== messageMeta.delegatedJobId || parked.taskIndex !== messageMeta.delegatedTaskIndex)) return false;
     // The manager is blocked inside spawn_agent's own in-process wait for its
     // children (waitForWake registered for this exact thread in THIS
     // process). Its own loop owns that turn's lifecycle — inject the message
@@ -381,8 +437,8 @@ export class BackendGraphWebSocketService {
     const receipt = await this.dispatchToAgent(channelId, channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
       this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')), threadId, undefined, agentId || parked.agentId, 'system', {
         source: 'orchestrator_job_message', ...messageMeta,
-      });
-    return receipt !== 'deferred';
+      }, undefined, undefined, heartbeat);
+    return heartbeat ? receipt === 'accepted' : receipt !== 'deferred';
   }
 
   /** Every completion claim owned by this turn, including steers injected into a live delegated run. */
@@ -433,13 +489,27 @@ export class BackendGraphWebSocketService {
     }));
   }
 
+  /** Scheduler probe: inspect ownership without starting the WebSocket service. */
+  static isThreadExecutionOwned(threadId: string): boolean {
+    return (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId) ?? false)
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+  }
+
+  private static hasRuntimeOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    const metadata = state?.metadata as (AgentGraphState['metadata'] & { runtimeRunnerActive?: boolean; delegatedRunActive?: boolean }) | undefined;
+    return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive)
+      || agentJobLifecycle.hasLiveWaiter(threadId);
+  }
+
+  private hasActiveRunForThread(threadId: string): boolean {
+    const suffix = `|${ threadId }`;
+    return [...this.activeAborts.keys()].some(key => key.endsWith(suffix));
+  }
+
   private hasParentInputRun(channelId: string, threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
-    const metadata = state?.metadata as any;
     return this.hasActiveRun(channelId, threadId)
       || this.hasActiveRunOnAnotherChannel(channelId, threadId)
-      || Boolean(metadata?.runtimeRunnerActive)
-      || Boolean(metadata?.delegatedRunActive)
-      || agentJobLifecycle.hasLiveWaiter(threadId);
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId, state);
   }
 
   /** Route durable manager messages into a live graph without acknowledging before a provider boundary. */
@@ -2057,7 +2127,7 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController): Promise<AgentInboxDeliveryReceipt> {
+  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
@@ -2065,21 +2135,57 @@ export class BackendGraphWebSocketService {
     waiters.add(controller);
     this.readinessWaits.set(key, waiters);
     const run = (async(): Promise<AgentInboxDeliveryReceipt> => {
+      let gate: ChatHeartbeatTurnGate | undefined;
+      let releaseTurn: (() => void) | undefined;
       try {
         const automatic = inputSource === 'system' || channelId === HEARTBEAT_CHANNEL_ID || metadata?.source === 'system_resume';
-        await AgentReadinessStatus.wait(automatic ? waitForAutomaticAgentExecution : agentExecutionReadiness.wait.bind(agentExecutionReadiness), controller.signal, (content, status) => {
+        if (heartbeat) {
+          const signal = heartbeat.readinessSignal ? AbortSignal.any([controller.signal, heartbeat.readinessSignal]) : controller.signal;
+          await waitForAutomaticAgentExecution(signal);
+          if (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)) return 'deferred';
+        } else await AgentReadinessStatus.wait(automatic ? waitForAutomaticAgentExecution : agentExecutionReadiness.wait.bind(agentExecutionReadiness), controller.signal, (content, status) => {
           this.emitMessage(channelId, 'assistant_message', {
             content, ...status, role: 'assistant', kind: 'progress', thread_id: threadId,
           });
           return Promise.resolve();
         });
         if (controller.signal.aborted || agentExecutionReadiness.draining) return 'deferred';
-        // The guard ends here. Normal dispatch still replaces/steers active turns as before.
-        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal);
+        const gates = this.heartbeatTurnGates ??= new Map<string, ChatHeartbeatTurnGate>();
+        const currentGate = gates.get(threadId) ?? new ChatHeartbeatTurnGate();
+        gates.set(threadId, currentGate);
+        gate = currentGate;
+        if (heartbeat) {
+          releaseTurn = currentGate.beginHeartbeat();
+          if (!releaseTurn) return 'deferred';
+        } else {
+          // Keep the original payload and its receipt pending until the
+          // heartbeat has finished touching shared graph/response state.
+          releaseTurn = currentGate.beginOrdinaryTurn();
+          const heartbeatSettled = currentGate.waitForHeartbeat(controller.signal);
+          if (heartbeatSettled) {
+            await heartbeatSettled;
+            if (controller.signal.aborted || agentExecutionReadiness.draining) {
+              // Completion dispatch may already own its entries; return them
+              // quietly rather than resurrecting a thread that just stopped.
+              if (metadata?.source === 'sub_agent_completion' && Array.isArray(metadata.completionEntries)) {
+                for (const entry of metadata.completionEntries) requeueAgentCompletionQuietly(channelId, threadId, entry);
+              }
+              return 'deferred';
+            }
+            if (metadata?.humanSend && this.cancelledHumanSend(channelId, threadId, metadata.humanSend)) return 'deferred';
+          }
+        }
+        const guardedHeartbeat = heartbeat && {
+          ...heartbeat,
+          canDispatch: () => !controller.signal.aborted && !agentExecutionReadiness.draining && heartbeat.canDispatch?.() === true,
+        };
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
       } finally {
+        releaseTurn?.();
+        if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
       }
@@ -2090,12 +2196,12 @@ export class BackendGraphWebSocketService {
     return run;
   }
 
-  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal): Promise<AgentInboxDeliveryReceipt> {
+  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
-    const automatedMessage = metadata?.source === 'orchestrator_job_message' ||
+    const automatedMessage = heartbeat || metadata?.source === 'orchestrator_job_message' ||
       (metadata?.source === 'agent_inbox' && inputSource === 'system');
     if (automatedMessage && threadIdFromMsg && await parkedAgentRehydrator.isTerminalDelegatedThread(threadIdFromMsg)) {
       console.info(`[BackendGraphWS] Message undeliverable to inactive job thread ${ threadIdFromMsg }`);
@@ -2121,7 +2227,9 @@ export class BackendGraphWebSocketService {
     // Otherwise create a new one and notify the frontend via thread_created.
     const isNewThread = !threadIdFromMsg;
     const threadId = threadIdFromMsg || nextThreadId();
-    if (!decisionTurn && !restartTurn && metadata?.source !== 'sub_agent_completion') {
+    // A heartbeat is disposable until its final admission fence. Leave queued
+    // child results to completion dispatch or the normal post-turn continuation.
+    if (!heartbeat && !decisionTurn && !restartTurn && metadata?.source !== 'sub_agent_completion') {
       const pendingCompletions = takeAgentCompletions(channelId, threadId);
       if (pendingCompletions.length) {
         metadata = {
@@ -2168,10 +2276,11 @@ export class BackendGraphWebSocketService {
     // duration rather than lying 'parked' while it is actually executing.
     let wakeTurnToRepark: { jobId: string; taskIndex: number } | undefined;
 
-    const isCurrentRun = () => (!(decisionTurn || restartTurn) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
+    const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
     const assertDecisionOwner = () => {
-      if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))) {
-        const interrupted = new Error('Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
+      if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))
+        || (heartbeat && runAbort?.signal.aborted)) {
+        const interrupted = new Error(heartbeat ? 'Heartbeat interrupted' : 'Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
       }
     };
 
@@ -2181,6 +2290,10 @@ export class BackendGraphWebSocketService {
       if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
         parkedIdentity.taskIndex !== metadata?.delegatedTaskIndex || (parkedIdentity.task.generation ?? 1) !== metadata?.generation ||
         parkedIdentity.task.status !== 'running' || parkedIdentity.task.returnedAt || await this.hasPendingDecision(threadId))) return 'deferred';
+      if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
+          || (metadata?.delegatedJobId
+            ? parkedIdentity?.job.jobId !== metadata.delegatedJobId || parkedIdentity?.taskIndex !== metadata.delegatedTaskIndex
+            : !!parkedIdentity))) return 'deferred';
       const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
@@ -2268,6 +2381,8 @@ export class BackendGraphWebSocketService {
         delete metadata.renderCompletionEntries;
       }
 
+      if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId))) return 'deferred';
+
       // Completion and orchestrator wakes are accumulated instead of
       // superseding the active parent. Human/new-turn messages still replace
       // the prior turn. An orchestrator wake (source 'orchestrator_job_message',
@@ -2309,6 +2424,15 @@ export class BackendGraphWebSocketService {
         assertDecisionOwner();
       }
 
+      if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId))) {
+        if (wakeTurnToRepark) {
+          const claim = wakeTurnToRepark;
+          wakeTurnToRepark = undefined;
+          await agentJobLifecycle.endDormantWakeTurn(claim.jobId, claim.taskIndex);
+        }
+        return 'deferred';
+      }
+
       // Abort any prior run still in flight FOR THIS SAME THREAD before
       // starting a new one. Per-thread (not per-channel) so multiple chat
       // tabs sharing the same WebSocket channel can run in parallel.
@@ -2332,6 +2456,7 @@ export class BackendGraphWebSocketService {
       state.metadata.options.abort = abort;
       delete state.metadata.reportingDecisionFollowUp;
       this.activeAborts.set(abortKey, abort);
+      chatHeartbeatProvider.scheduler().activity(threadId, true);
       agentJobProvider.workSleepPrevention.chatRunStarted(abortKey);
       this.activeCompletionConsumptions.set(abortKey, completionConsumption);
       const initialSteerRevision = state.metadata.reportingSteerRevision;
@@ -2533,9 +2658,8 @@ export class BackendGraphWebSocketService {
         }
       } else if (err?.name !== 'AbortError') {
         console.error(`[BackendGraphWS] Agent execution FAILED on ${ channelId }:`, err);
-        // The turn is over even though it failed (including failures before
-        // the graph ran). Leaving cycleComplete false kept the thread "busy"
-        // and its chat heartbeat paused forever.
+        // The turn is over even though it failed. Keep the graph's lifecycle
+        // state accurate independently of execution ownership.
         if (state && isCurrentRun()) {
           state.metadata.cycleComplete = true;
           state.metadata.waitingForUser = true;
@@ -2566,58 +2690,65 @@ export class BackendGraphWebSocketService {
       }
       await (async() => {
         if (isCurrentRun()) {
-          if (state) await awaitSteerAcknowledgements(state as any);
-          if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
-          if (turnConsumedInput) {
-          // An orchestrator job message (send_job_message waking a parked
-          // manager) is acked only now, after the turn it was handed to
-          // actually ran — not when wakeParkedAgent was first called. A turn
-          // that never reached graph.execute leaves the message pending so
-          // it is redelivered rather than lost.
-            const boundaryAcknowledgedIds = new Set((Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait : [])
-              .filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator')
-              .map((wait: ParentInputWaitRecord) => wait.inputId));
-            const jobMessageIds = [
-              ...(typeof metadata?.jobMessageId === 'string' && !boundaryAcknowledgedIds.has(metadata.jobMessageId) ? [metadata.jobMessageId] : []),
-              ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string' && !boundaryAcknowledgedIds.has(id)) : []),
-            ];
-            const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
-            if (jobMessageIds.length && jobMessageThreadId) {
-              await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
+          let released = false;
+          try {
+            if (state) await awaitSteerAcknowledgements(state as any);
+            if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
+            if (turnConsumedInput) {
+              // Acknowledge durable orchestrator input only after the turn
+              // consumed it, not when wakeParkedAgent was first called.
+              const boundaryAcknowledgedIds = new Set((Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait : [])
+                .filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator')
+                .map((wait: ParentInputWaitRecord) => wait.inputId));
+              const jobMessageIds = [
+                ...(typeof metadata?.jobMessageId === 'string' && !boundaryAcknowledgedIds.has(metadata.jobMessageId) ? [metadata.jobMessageId] : []),
+                ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string' && !boundaryAcknowledgedIds.has(id)) : []),
+              ];
+              const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
+              if (jobMessageIds.length && jobMessageThreadId) {
+                await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
+              }
+            } else {
+              completionConsumption.confirmAnswered(state?.messages ?? []);
+              if (!runAbort?.signal.aborted) {
+                const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
+                  message?.metadata?.steerPending === true
+                    && Array.isArray(message?.metadata?.parentInputWait)
+                    && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'completion')
+                    ? message.metadata.completionEntries ?? []
+                    : []);
+                completionConsumption.handoff(handedCompletions);
+              }
+              await completionConsumption.releaseOnAbort(async entry => {
+                if (runAbort?.signal.aborted) requeueAgentCompletionQuietly(channelId, threadId, entry);
+                else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+                await agentJobProvider.completionAcknowledgements.release(entry);
+              });
+              for (const message of state?.messages ?? []) {
+                if (message.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
+              }
             }
-          } else {
-            completionConsumption.confirmAnswered(state?.messages ?? []);
-            if (!runAbort?.signal.aborted) {
-              const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
-                message?.metadata?.steerPending === true
-                  && Array.isArray(message?.metadata?.parentInputWait)
-                  && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'completion')
-                  ? message.metadata.completionEntries ?? []
-                  : []);
-              completionConsumption.handoff(handedCompletions);
-            }
-            await completionConsumption.releaseOnAbort(async entry => {
-              if (runAbort?.signal.aborted) requeueAgentCompletionQuietly(channelId, threadId, entry);
-              else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
-              await agentJobProvider.completionAcknowledgements.release(entry);
-            });
-            for (const message of state?.messages ?? []) {
-              if (message.metadata?.source === 'sub_agent_completion' && !message.metadata.steerPending) delete message.metadata.completionEntries;
+            // Truthful status: a dormant parked job this turn woke is re-parked
+            // now unless the turn itself completed/failed/stopped it (parkTask
+            // only acts while the job is still 'running', so this is a no-op then).
+            // A return_result made during the turn is settled and delivered here
+            // instead: no spawn_agent runner is left to hand it to the parent.
+            if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
+          } finally {
+            // Settlement can fail, and ordinary turns can be superseded
+            // during its awaits. Only release this turn's own bookkeeping.
+            if (isCurrentRun()) {
+              this.activeAborts.delete(abortKey);
+              chatHeartbeatProvider.scheduler().activity(threadId, false);
+              agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
+              if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
+              this.resumeContexts.delete(abortKey);
+              releaseChatActivity(`graph:${ abortKey }`);
+              inboundWakeHold.release(abortKey);
+              released = true;
             }
           }
-          // Truthful status: a dormant parked job this turn woke is re-parked
-          // now unless the turn itself completed/failed/stopped it (parkTask
-          // only acts while the job is still 'running', so this is a no-op then).
-          // A return_result made during the turn is settled and delivered here
-          // instead: no spawn_agent runner is left to hand it to the parent.
-          if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
-          if (decisionTurn && !isCurrentRun()) return;
-          this.activeAborts.delete(abortKey);
-          agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
-          if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
-          this.resumeContexts.delete(abortKey);
-          releaseChatActivity(`graph:${ abortKey }`);
-          inboundWakeHold.release(abortKey);
+          if (!released) return;
 
           // An unconsumed active inbox steer is carried into the explicit
           // continuation below. Flushing its durable row here would launch a
@@ -2627,8 +2758,11 @@ export class BackendGraphWebSocketService {
               && Array.isArray(message?.metadata?.parentInputWait)
               && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox'));
           if (!inboxSteerPending) {
-            await this.agentInbox?.flush({ channel: channelId, threadId, agentId })
+            const flushing = this.agentInbox?.flush({ channel: channelId, threadId, agentId })
               .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
+            // Flush can await a new dispatch for this thread, which itself
+            // waits on our heartbeat gate. Let cleanup finish and release it.
+            if (!heartbeat) await flushing;
           }
 
           if (decisionTurn && this.activeAborts.has(abortKey)) return;

@@ -61,7 +61,7 @@
             Ask <b>{{ row.label }}</b> to save its work and report, then stop it (stopped anyway after 2 minutes)
           </li>
           <li v-if="heartbeatOn">
-            Turn off the heartbeat (every {{ controller.heartbeat.value.intervalMinutes }} min)
+            Turn off the heartbeat (every {{ controller.heartbeat.value?.intervalMinutes }} min)
           </li>
           <li>Have Sulla write a handoff note to <code>Projects/Shelf/{{ previewSlug }}.md</code></li>
           <li>Move this conversation to Archived in History and close the tab</li>
@@ -265,7 +265,7 @@ const keepOpen = ref(false);
 const previewSlug = computed(() => ShelfNotes.slugify(name.value));
 const threadRows = (threadId?: string) => (threadId ? new AgentTreeBuilder(client.snapshot.value.rows).flatten(new AgentTreeBuilder(client.snapshot.value.rows).forThread(threadId)).map(node => node.row) : []);
 const liveRows = computed(() => threadRows(context.backendThreadId.value).filter(ShelfStop.isLive));
-const heartbeatOn = computed(() => controller.heartbeat.value.intervalMinutes !== null);
+const heartbeatOn = computed(() => controller.heartbeat.value?.threadId === context.backendThreadId.value && controller.heartbeat.value?.enabled === true);
 
 async function shelve(): Promise<void> {
   if (busy.value || controller.isRunning.value) return;
@@ -281,12 +281,15 @@ async function shelve(): Promise<void> {
       now:      () => Date.now(),
       progress: text => { progress.value = `${ text }…` },
     });
+    const threadId = context.backendThreadId.value;
+    // Write OFF even if the view has not yet received the latest agent ON.
     const hadHeartbeat = heartbeatOn.value;
-    if (hadHeartbeat) {
+    if (threadId) {
       progress.value = 'Turning off the heartbeat…';
       const config = normalizeChatHeartbeatConfig({ ...controller.heartbeat.value, intervalMinutes: null });
-      controller.setHeartbeat(config);
-      if (context.backendThreadId.value) await ipcRenderer.invoke('chat-heartbeat:set', { threadId: context.backendThreadId.value, config }).catch(() => undefined);
+      const result = await ipcRenderer.invoke('chat-heartbeat:set', { threadId, config });
+      if (!result.success) throw new Error(result.error);
+      controller.confirmHeartbeat(result.status);
     }
     progress.value = 'Sulla is writing the handoff note…';
     const sentAt = Date.now();

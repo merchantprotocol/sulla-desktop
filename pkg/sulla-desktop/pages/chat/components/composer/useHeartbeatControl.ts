@@ -6,6 +6,7 @@
 import { ref, type Ref } from 'vue';
 
 import type { ChatController } from '../../controller/ChatController';
+import { newMessageId } from '../../types/chat';
 import {
   normalizeChatHeartbeatConfig,
   type ChatHeartbeatConfig,
@@ -41,76 +42,69 @@ export class HeartbeatControlState {
 
   private errorText(err: unknown): string {
     const text = err instanceof Error ? err.message : String(err ?? '');
-    if (/no handler registered/i.test(text)) return 'Heartbeat service isn\'t loaded — restart Sulla Desktop.';
+    if (/no handler registered/i.test(text)) return 'Heartbeat service isn\'t loaded.';
     return text || 'Heartbeat service did not respond.';
   }
 
+  private readonly viewId = newMessageId();
+  private generation = 0;
+  private request = 0;
+
+  private accept(value: ChatHeartbeatStatus): void {
+    if (value?.threadId !== this.backendThreadId() || value.threadId !== this.registeredThreadId.value) return;
+    const previous = this.form.status.value;
+    if (previous.threadId === value.threadId && (previous.revision ?? 0) >= (value.revision ?? 0)) return;
+    if (!this.controller.confirmHeartbeat(value)) return;
+    this.form.status.value = value;
+    this.form.error.value = '';
+    if (previous.threadId !== value.threadId || previous.changedAt !== value.changedAt
+        || previous.intervalMinutes !== value.intervalMinutes || previous.message !== value.message) this.syncForm(value);
+  }
+
+  detach(): void {
+    this.generation++;
+    const threadId = this.registeredThreadId.value;
+    this.registeredThreadId.value = '';
+    if (threadId) void this.ipc.invoke('chat-heartbeat:unregister', { threadId, viewId: this.viewId }).catch(() => undefined);
+  }
+
   async register(threadId: string): Promise<boolean> {
+    if (threadId !== this.registeredThreadId.value) this.detach();
     if (!threadId) return false;
-    if (this.registeredThreadId.value && this.registeredThreadId.value !== threadId) {
-      await this.ipc.invoke('chat-heartbeat:unregister', this.registeredThreadId.value).catch(() => undefined);
-      this.registeredThreadId.value = '';
-    }
+    const generation = this.generation;
+    // Track interest before invoke so a broadcast during bootstrap isn't lost.
+    this.registeredThreadId.value = threadId;
     try {
-      const result = await this.ipc.invoke('chat-heartbeat:register', {
-        threadId,
-        channel: 'sulla-desktop',
-        config: normalizeChatHeartbeatConfig(this.controller.heartbeat.value),
-        busy: this.controller.isRunning.value,
-      });
+      const result = await this.ipc.invoke('chat-heartbeat:register', { threadId, viewId: this.viewId });
+      if (generation !== this.generation || threadId !== this.backendThreadId()) return false;
       if (!result?.success) throw new Error(result?.error || 'register failed');
-      this.registeredThreadId.value = threadId;
-      this.form.status.value = result.status;
+      this.accept(result.status);
       this.form.error.value = '';
       return true;
-    } catch (err) {
-      this.form.error.value = this.errorText(err);
+    } catch (error) {
+      if (generation === this.generation) this.form.error.value = this.errorText(error);
       return false;
-    } finally {
-      this.syncForm(this.controller.heartbeat.value);
     }
   }
 
   async apply(config: ChatHeartbeatConfig): Promise<void> {
-    const normalized = normalizeChatHeartbeatConfig({ ...config, startedAt: null, expiresAt: null, setBy: 'human' });
-    this.syncForm(normalized);
-    if (!this.registeredThreadId.value) {
-      const registered = await this.register(this.backendThreadId());
-      this.syncForm(normalized);
-      if (!registered) {
-        this.controller.setHeartbeat(normalized);
-        if (!this.backendThreadId()) this.form.error.value = 'This chat has no backend thread yet — send a message first.';
-        return;
-      }
+    const threadId = this.backendThreadId();
+    if (!threadId) {
+      this.form.error.value = 'This chat has no backend thread yet — send a message first.';
+      return;
     }
+    if (this.registeredThreadId.value !== threadId && !await this.register(threadId)) return;
+    const generation = this.generation;
+    const request = ++this.request;
     try {
-      const result = await this.ipc.invoke('chat-heartbeat:set', { threadId: this.registeredThreadId.value, config: normalized });
+      const result = await this.ipc.invoke('chat-heartbeat:set', { threadId, config: normalizeChatHeartbeatConfig(config) });
+      if (generation !== this.generation || threadId !== this.backendThreadId()) return;
       if (!result?.success) throw new Error(result?.error || 'update failed');
-      this.form.status.value = result.status;
-      // Persist only the deadline that the scheduler confirms.
-      this.controller.confirmHeartbeat(result.status);
-      this.syncForm(this.controller.heartbeat.value);
-      this.form.error.value = '';
-    } catch (err) {
-      this.form.error.value = this.errorText(err);
-      this.syncForm(this.controller.heartbeat.value);
+      this.accept(result.status);
+    } catch (error) {
+      if (generation === this.generation && request === this.request) this.form.error.value = this.errorText(error);
     }
   }
 
-  readonly onStatus = (_event: unknown, value: ChatHeartbeatStatus): void => {
-    if (value?.threadId !== this.registeredThreadId.value) return;
-    this.form.status.value = value;
-    if (!value.enabled && this.controller.heartbeat.value.intervalMinutes !== null) {
-      const config = normalizeChatHeartbeatConfig({ ...this.controller.heartbeat.value, intervalMinutes: null, startedAt: null, expiresAt: null });
-      this.controller.setHeartbeat(config);
-      this.syncForm(config);
-    }
-  };
-
-  readonly onConfig = (_event: unknown, value: { threadId: string; config: ChatHeartbeatConfig }): void => {
-    if (value?.threadId !== this.registeredThreadId.value) return;
-    const config = normalizeChatHeartbeatConfig(value.config);
-    this.controller.setHeartbeat(config);
-    this.syncForm(config);
-  };
+  readonly onStatus = (_event: unknown, value: ChatHeartbeatStatus): void => this.accept(value);
 }

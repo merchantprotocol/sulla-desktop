@@ -168,7 +168,8 @@ export class MainIpcControllersProvider {
       getArtifactById:    id => ChatArtifactModel.getById(id) as any,
       getHistoryByThread: threadId => ConversationHistoryModel.getByThread(threadId) as any,
     });
-    this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.registrations());
+    this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.scheduler(),
+      async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
       activeContractorId: async() => (await import('../sullaCloudAuth')).getActiveContractorId(),

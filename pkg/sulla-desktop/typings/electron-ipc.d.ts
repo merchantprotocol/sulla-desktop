@@ -280,11 +280,11 @@ export interface IpcMainEvents {
  */
 export interface IpcMainInvokeEvents {
   // chat-heartbeat:* handlers live in main/chatHeartbeatIpc.ts (ChatHeartbeatIpcController.register).
-  'chat-heartbeat:register': (input: { threadId: string; channel?: string; config?: Partial<import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig>; busy?: boolean }) =>
+  'chat-heartbeat:register': (input: { threadId: string; viewId: string }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
   'chat-heartbeat:set': (input: { threadId: string; config: import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
-  'chat-heartbeat:unregister': (threadId: string) => { success: true };
+  'chat-heartbeat:unregister': (input: { threadId: string; viewId: string }) => { success: true };
   'chat-workflow:get': (threadId: string, includePreviews?: boolean, picker?: import('@pkg/shared/productOwnerWorkflow').ChatModelPickerSelection) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:save': (input: import('@pkg/shared/productOwnerWorkflow').WorkflowSaveInput) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:outcomes': (threadId: string, conversationId: string) => import('@pkg/shared/productOwnerWorkflow').ChatOutcomeArchive;

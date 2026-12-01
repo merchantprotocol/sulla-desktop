@@ -65,7 +65,7 @@ describe('IpcController channel registration', () => {
     ['conversation messages', ipc => new ConversationMessagesIpcController(ipc, { appendMany: vi.fn(), list: vi.fn(), count: vi.fn() }, log), ['conversation-messages:append', 'conversation-messages:list', 'conversation-messages:count']],
     ['tabs', ipc => new TabsIpcController(ipc, { list: vi.fn(), getActiveAssetId: vi.fn(), open: vi.fn(), close: vi.fn(), setActive: vi.fn(), onChange: vi.fn() }, { allWebContents: () => [], browserSession: () => null, send: vi.fn() }), ['tabs:list', 'tabs:active', 'tabs:open', 'tabs:close', 'tabs:setActive']],
     ['model routing', ipc => new ModelRoutingIpcController(ipc, { router: { onStatusChange: vi.fn() } as any, recommendedState: vi.fn(), listAgents: vi.fn(), onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }), ['model-routing:preview', 'chat-workflow:outcomes', 'chat-workflow:history', 'chat-workflow:get', 'chat-workflow:save', 'chat-workflow:execution', 'model-routing:get', 'model-routing:set', 'model-routing:reset', 'model-routing:worker-set', 'model-routing:refresh', 'model-routing:cli-check', 'model-routing:cli-update']],
-    ['chat heartbeat', ipc => new ChatHeartbeatIpcController(ipc, () => ({}) as any), ['chat-heartbeat:register', 'chat-heartbeat:set', 'chat-heartbeat:busy', 'chat-heartbeat:unregister']],
+    ['chat heartbeat', ipc => new ChatHeartbeatIpcController(ipc, () => ({}) as any, async() => ({ channel: 'sulla-desktop' })), ['chat-heartbeat:register', 'chat-heartbeat:set', 'chat-heartbeat:unregister']],
     ['extension ui', ipc => new ExtensionUiIpcController(ipc, { readGuard: guard as any, onHookAudit: vi.fn(async() => undefined), broadcast: vi.fn() }), ['extensions-ui:list', 'extension-permissions:local', 'extension-permissions:list', 'extension-permissions:audit', 'extension-permissions:set-hook', 'extension-permissions:revoke-all', 'extension-permissions:set-rail-hidden']],
     ['chat messages', ipc => new ChatMessagesIpcController(ipc, { saveThreadState: vi.fn(), loadThreadState: vi.fn(), loadMessagesBefore: vi.fn(), deleteThreadState: vi.fn(), deleteMessages: vi.fn(), getMessageCount: vi.fn() }, log), ['chat-messages:save', 'chat-messages:load', 'chat-messages:tool-payload', 'chat-messages:load-before', 'chat-messages:delete', 'chat-messages:delete-messages', 'chat-messages:message-count']],
     ['chat artifacts', ipc => new ChatArtifactsIpcController(ipc, { service: () => ({}) as any, readGuard: guard as any, getArtifactById: vi.fn(), getHistoryByThread: vi.fn() }), ['chat-artifacts:list', 'chat-artifacts:get', 'chat-artifacts:open-file', 'chat-artifacts:get-by-id', 'chat-artifacts:save', 'chat-artifacts:close', 'chat-artifacts:focus', 'chat-artifacts:reopen', 'chat-artifacts:retry-files-registration']],
@@ -243,12 +243,11 @@ describe('IpcController delegation', () => {
   it('chat heartbeat: register requires a thread id; set reports unregistered threads', async() => {
     const ipc = new FakeIpc();
     const service = { register: vi.fn(async() => 'on'), configure: vi.fn(async() => null), updateBusy: vi.fn(), unregisterFromUi: vi.fn() };
-    new ChatHeartbeatIpcController(ipc, () => service as any).register();
+    new ChatHeartbeatIpcController(ipc, () => service as any, async() => ({ channel: 'sulla-desktop' })).register();
     expect(await ipc.invoke('chat-heartbeat:register', {}, { threadId: '  ' })).toEqual({ success: false, error: 'threadId is required' });
-    expect(await ipc.invoke('chat-heartbeat:set', {}, { threadId: 't', config: {} })).toEqual({ success: false, error: 'chat heartbeat is not registered' });
-    expect(ipc.invoke('chat-heartbeat:unregister', {}, ' t ')).toEqual({ success: true });
-    // A closing tab goes through unregisterFromUi, which keeps a delegated job's own heartbeat alive.
-    expect(service.unregisterFromUi).toHaveBeenCalledWith('t');
+    expect(await ipc.invoke('chat-heartbeat:set', { sender: {} }, { threadId: 't', config: {} })).toEqual({ success: false, error: 'chat heartbeat is not registered' });
+    expect(ipc.invoke('chat-heartbeat:unregister', { sender: {} }, { threadId: ' t ', viewId: 'view' })).toEqual({ success: true });
+    expect(service.configure).not.toHaveBeenCalled();
   });
 
   it('chat artifacts: get-by-id hides deleted histories', async() => {

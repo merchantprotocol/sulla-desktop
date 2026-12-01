@@ -21,7 +21,8 @@ export interface HeartbeatJob {
 export interface ChatHeartbeatDeliveryPorts {
   getJob(jobId: string): Promise<HeartbeatJob | undefined>;
   hasRunningChildren?(jobId: string, taskIndex: number): Promise<boolean>;
-  wakeParkedAgent(channel: string, threadId: string, message: string, agentId: string, metadata: Record<string, unknown>): Promise<boolean>;
+  wakeParkedAgent(channel: string, threadId: string, message: string, agentId: string, metadata: Record<string, unknown>, options?: ChatHeartbeatDeliveryOptions): Promise<boolean>;
+  wakeChat?(channel: string, threadId: string, message: string, intervalMinutes: number, options: ChatHeartbeatDeliveryOptions): Promise<boolean>;
   /** Durable agent_job_messages queue: the task reads it at its next turn or model-call boundary. */
   queueJobMessage?(target: ChatHeartbeatJobTarget, threadId: string, message: string): Promise<{ id: string }>;
   send(channel: string, message: {
@@ -41,7 +42,10 @@ export class ChatHeartbeatDeliveryService {
 
   async deliver(channel: string, threadId: string, message: string, intervalMinutes: number,
     target?: ChatHeartbeatJobTarget, options: ChatHeartbeatDeliveryOptions = {}): Promise<ChatHeartbeatDeliveryResult> {
-    if (!target) return this.send(channel, threadId, message, intervalMinutes, options);
+    if (options.canDispatch && !options.canDispatch()) return { delivered: false, skipped: true };
+    if (!target) return this.ports.wakeChat
+      ? this.ports.wakeChat(channel, threadId, this.formatter.format(message), intervalMinutes, options)
+      : this.send(channel, threadId, message, intervalMinutes, options);
 
     const job = await this.ports.getJob(target.jobId);
     const task = job?.tasks[target.taskIndex];
@@ -69,16 +73,22 @@ export class ChatHeartbeatDeliveryService {
     if (task.status === 'running') return busy;
     if (await this.ports.hasRunningChildren?.(target.jobId, target.taskIndex)) return busy;
 
+    if (options.canDispatch && !options.canDispatch()) return busy;
+
     const effectiveChannel = job.parentChannel || channel;
     // A wake race means another turn won; do not create a disconnected user_message turn.
     // `source` is deliberately left to wakeParkedAgent ('orchestrator_job_message'): that source is
     // what makes dispatchToAgent defer behind a live run instead of aborting it.
     try {
-      const delivered = await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, {
+      const metadata = {
         origin: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
+        ...(options.canDispatch ? { heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt } : {}),
         delegatedJobId: target.jobId, delegatedTaskIndex: target.taskIndex,
         ...(queued ? { jobId: target.jobId, taskIndex: target.taskIndex, jobMessageId: queued.id, jobMessageThreadId: threadId } : {}),
-      });
+      };
+      const delivered = options.canDispatch
+        ? await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata, options)
+        : await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata);
       return delivered ? { delivered: true } : busy;
     } catch {
       return busy;
