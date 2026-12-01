@@ -3,12 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { saveThreadStateWith, type Queryable } from './ConversationThreadStore';
 
 class MemoryConversationDb implements Queryable {
-  readonly messages = new Map<string, { id: string; position: number; payload: unknown }>();
+  readonly messages = new Map<string, { id: string; position: number; payload: any }>();
 
   async query(text: string, params: any[] = []): Promise<{ rows: any[]; rowCount?: number | null }> {
     if (text.includes('FROM conversation_history') && text.includes('LIMIT 1')) return { rows: [{ id: 'thread-a' }] };
-    if (text.includes('SELECT id, position FROM conversation_messages')) {
-      return { rows: [...this.messages.values()].map(({ id, position }) => ({ id, position })) };
+    if (text.includes('SELECT id, position, payload')) {
+      return { rows: [...this.messages.values()].map(({ id, position, payload }) => ({ id, position, message_id: payload?.id ?? null, live: true })) };
     }
     if (text.includes('INSERT INTO conversation_messages')) {
       for (const row of JSON.parse(params[0])) this.messages.set(row.id, row);
@@ -72,6 +72,6 @@ describe('ConversationThreadStore explicit message deletion', () => {
     const { deleteMessagesWith } = await import('./ConversationThreadStore');
     await deleteMessagesWith(db, 'thread-a', ['answer-1']);
     const deletion = calls.find(call => call.text.includes('UPDATE conversation_messages'));
-    expect(deletion?.params).toEqual(['thread-a', ['thread-a:answer-1']]);
+    expect(deletion?.params).toEqual(['thread-a', ['thread-a:answer-1'], ['answer-1']]);
   });
 });

@@ -149,6 +149,67 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
   return rows;
 }
 
+/** The UI message id a row was keyed from, when its id is exactly `${threadId}:${message.id}`. */
+function messageIdOfRow(threadId: string, row: ConversationMessageRow): string | null {
+  const id = row.payload?.id;
+  if (id === undefined || id === null || id === '') return null;
+  return row.id === `${ threadId }:${ String(id) }` ? String(id) : null;
+}
+
+/**
+ * One conversation's stored message rows, used to place a save's rows.
+ *
+ * Row ids carry the renderer chat thread id, but one conversation can be saved
+ * under more than one chat thread id (a restored tab that minted a new id saves
+ * its hydrated tail again). The same UI message under a new prefix is still the
+ * same message: it is re-keyed onto the existing live row so the save updates it
+ * instead of inserting a duplicate.
+ */
+export class StoredConversationRows {
+  static readonly SELECT_SQL = `
+    SELECT id, position, payload->>'id' AS message_id, (deleted_at IS NULL) AS live
+    FROM conversation_messages
+    WHERE conversation_id = $1 AND payload IS NOT NULL
+    ORDER BY seq
+  `;
+
+  private readonly positions = new Map<string, number>();
+  private readonly liveRowIds = new Set<string>();
+  private readonly liveRowByMessageId = new Map<string, string>();
+  private nextPosition = 0;
+
+  constructor(rows: Array<{ id: unknown; position: unknown; message_id?: unknown; live?: unknown }>) {
+    for (const row of rows) {
+      const id = String(row.id);
+      const position = Number(row.position) || 0;
+      this.positions.set(id, position);
+      this.nextPosition = Math.max(this.nextPosition, position + 1);
+      if (row.live === false) continue;
+      this.liveRowIds.add(id);
+      // Rows arrive in insertion order, so an existing duplicate resolves to the earliest copy.
+      const messageId = typeof row.message_id === 'string' && row.message_id !== '' ? row.message_id : null;
+      if (messageId && !this.liveRowByMessageId.has(messageId)) this.liveRowByMessageId.set(messageId, id);
+    }
+  }
+
+  static async load(db: Queryable, headerId: string): Promise<StoredConversationRows> {
+    return new StoredConversationRows((await db.query(StoredConversationRows.SELECT_SQL, [headerId])).rows);
+  }
+
+  /** Re-key rows onto the live stored row for the same message, then keep or append positions. */
+  place(threadId: string, rows: ConversationMessageRow[]): void {
+    for (const row of rows) {
+      if (!this.liveRowIds.has(row.id)) {
+        const messageId = messageIdOfRow(threadId, row);
+        const existing = messageId ? this.liveRowByMessageId.get(messageId) : undefined;
+        if (existing) row.id = existing;
+      }
+      const position = this.positions.get(row.id);
+      row.position = position === undefined ? this.nextPosition++ : position;
+    }
+  }
+}
+
 /** The state with thread.messages emptied — everything else kept. */
 export function stripMessages(state: ChatThreadState): ChatThreadState {
   // partialHistory describes one renderer's write (a tail-only browser-cache view); the DB copy is complete.
@@ -261,30 +322,22 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
   const rows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
   if (remote && Array.isArray(remote.removedFromCache)) {
-    const removals = (remote.removedFromCache as unknown[]).flatMap(id =>
-      typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id) ? [`${threadId}:${id}`] : []);
-    const retained = new Set(rows.map(row => row.id));
-    const ids = removals.filter(id => !retained.has(id));
-    if (ids.length) await db.query(
-      'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND id = ANY($2::text[])',
-      [headerId, ids],
+    const retained = new Set(rows.flatMap(row => messageIdOfRow(threadId, row) ?? []));
+    const removed = (remote.removedFromCache as unknown[]).filter((id): id is string =>
+      typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id) && !retained.has(id));
+    // A message may be stored under an earlier chat thread id: match it by message id too.
+    if (removed.length) await db.query(
+      `UPDATE conversation_messages SET deleted_at = now(), updated_at = now()
+       WHERE conversation_id = $1 AND payload IS NOT NULL AND (id = ANY($2::text[]) OR payload->>'id' = ANY($3::text[]))`,
+      [headerId, removed.map(id => `${threadId}:${id}`), removed],
     );
   }
   // The renderer intentionally saves only a bounded window. Preserve the
   // durable transcript: existing rows keep their sequence position and new
   // ids are appended after the current tail instead of replacing old rows.
-  if (rows.length > 0) {
-    const stored = await db.query(`
-      SELECT id, position FROM conversation_messages
-      WHERE conversation_id = $1 AND payload IS NOT NULL
-    `, [headerId]);
-    const positions = new Map<string, number>(stored.rows.map(row => [String(row.id), Number(row.position)]));
-    let nextPosition = stored.rows.reduce((max, row) => Math.max(max, Number(row.position) || 0), -1) + 1;
-    for (const row of rows) {
-      const existingPosition = positions.get(row.id);
-      row.position = existingPosition === undefined ? nextPosition++ : existingPosition;
-    }
-  }
+  // A message already stored under another chat thread id is updated in place,
+  // never inserted again under the new id.
+  if (rows.length > 0) (await StoredConversationRows.load(db, headerId)).place(threadId, rows);
 
   if (isPartialSnapshot(state)) {
     // A tail-only view: never delete, renumber or overwrite canonical rows it did not load.
@@ -446,7 +499,12 @@ export async function loadMessagesBeforeWith(
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId || !beforeMessageId) return [];
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 50));
-  const anchor = await db.query(`SELECT position FROM conversation_messages WHERE conversation_id = $1 AND id = $2 AND deleted_at IS NULL`, [headerId, `${idOrThreadId}:${beforeMessageId}`]);
+  // The anchor may be stored under an earlier chat thread id: fall back to its message id.
+  const anchor = await db.query(`
+    SELECT position FROM conversation_messages
+    WHERE conversation_id = $1 AND deleted_at IS NULL AND (id = $2 OR payload->>'id' = $3)
+    ORDER BY (id = $2) DESC, seq LIMIT 1
+  `, [headerId, `${idOrThreadId}:${beforeMessageId}`, beforeMessageId]);
   if (!anchor.rows[0]) return [];
   const result = await db.query(`SELECT payload FROM conversation_messages WHERE conversation_id = $1 AND position < $2 AND deleted_at IS NULL AND payload IS NOT NULL ORDER BY position DESC, seq DESC LIMIT $3`, [headerId, anchor.rows[0].position, safeLimit]);
   return chips.messages(result.rows.reverse().map(row => row.payload));
@@ -468,7 +526,12 @@ export async function deleteMessagesWith(db: Queryable, threadId: string, messag
   const headerId = await resolveHeaderId(db, threadId);
   if (!headerId) return;
   const rowIds = messageIds.map(id => `${threadId}:${id}`);
-  await db.query(`UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND id = ANY($2::text[]) AND deleted_at IS NULL`, [headerId, rowIds]);
+  // A message may be stored under an earlier chat thread id: match it by message id too.
+  await db.query(`
+    UPDATE conversation_messages SET deleted_at = now(), updated_at = now()
+    WHERE conversation_id = $1 AND deleted_at IS NULL
+      AND (id = ANY($2::text[]) OR payload->>'id' = ANY($3::text[]))
+  `, [headerId, rowIds, messageIds]);
   await refreshHeader(db, headerId);
 }
 
