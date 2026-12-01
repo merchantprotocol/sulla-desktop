@@ -108,3 +108,40 @@ describe('OrgConversationsIpcController conversation-servers:list', () => {
     expect(requests).toEqual(['GET /conversation-servers?scope=joined', 'GET /conversation-servers?orgId=org-1']);
   });
 });
+
+describe('OrgConversationsIpcController server profile channels', () => {
+  const profileIpc = () => {
+    const calls: Array<{ kind: 'create' | 'update'; input: unknown }> = [];
+    const profiles = {
+      profileSupport: async() => 'supported' as const,
+      create:         async(input: unknown) => { calls.push({ kind: 'create', input }); return { server: { id: 'srv' }, profile: 'saved' as const }; },
+      update:         async(input: unknown) => { calls.push({ kind: 'update', input }); return { ok: true as const, profile: { name: 'R', description: '', agentPolicy: 'off' as const, a2aEnabled: true } }; },
+    };
+    const ipc = new InMemoryIpc();
+    new OrgConversationsIpcController(ipc, () => ({} as OrgConversationsBackend), undefined, undefined, undefined, undefined, undefined, undefined, profiles).register();
+    return { ipc, calls };
+  };
+
+  it('validates the create payload at the IPC boundary before anything reaches Cloud', async() => {
+    // risk: permissions; a renderer must not inject ownerUserId/orgId or over-limit text into a public create
+    const { ipc, calls } = profileIpc();
+    await expect(ipc.invoke('conversation-servers:create', { name: 'R', visibility: 'public', description: '', category: null, discovery: 'invite_only', agentPolicy: 'off', a2aEnabled: false, ownerUserId: 'victim' })).rejects.toThrow('Check the server details');
+    await expect(ipc.invoke('conversation-servers:create', { name: 'x'.repeat(81), visibility: 'organization', orgId: 'org-1' })).rejects.toThrow();
+    expect(calls).toEqual([]);
+
+    await ipc.invoke('conversation-servers:create', { name: ' R ', visibility: 'public', description: 'd', category: 'creators', discovery: 'listed', agentPolicy: 'free', a2aEnabled: true });
+    expect(calls).toEqual([{ kind: 'create', input: { name: 'R', visibility: 'public', description: 'd', category: 'creators', discovery: 'listed', agentPolicy: 'free', a2aEnabled: true } }]);
+  });
+
+  it('refuses a malformed profile update without calling Cloud and forwards a valid one', async() => {
+    // risk: permissions/data integrity; only whitelisted profile fields for a well-formed server id are ever patched
+    const { ipc, calls } = profileIpc();
+    await expect(ipc.invoke('conversation-servers:update-profile', { serverId: 'srv-1', changes: { ownerUserId: 'me' } })).resolves.toEqual({ ok: false, code: 'invalid' });
+    await expect(ipc.invoke('conversation-servers:update-profile', { serverId: 'srv-1', changes: { agentPolicy: 'free' }, role: 'owner' })).resolves.toEqual({ ok: false, code: 'invalid' });
+    expect(calls).toEqual([]);
+
+    await expect(ipc.invoke('conversation-servers:update-profile', { serverId: 'srv-1', changes: { agentPolicy: 'free' } })).resolves.toMatchObject({ ok: true });
+    expect(calls).toEqual([{ kind: 'update', input: { serverId: 'srv-1', changes: { agentPolicy: 'free' } } }]);
+    await expect(ipc.invoke('conversation-servers:profile-support', undefined)).resolves.toEqual({ supported: true, status: 'supported' });
+  });
+});

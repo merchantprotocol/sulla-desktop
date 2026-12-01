@@ -16,7 +16,6 @@ import type {
   ConversationServerMemberDto,
   ConversationServerMembershipResult,
   ConversationServerNotificationLevel,
-  CreateConversationServerInput,
 } from './ConversationServersCloudTypes';
 import type {
   A2aPostRequest,
@@ -129,16 +128,6 @@ export class ConversationServersCloudClient {
       throw new ConversationServerMembershipError(response.status);
     }
     return { serverId, joined: true };
-  }
-
-  create(input: CreateConversationServerInput): Promise<Record<string, unknown>> {
-    const name = input.name.trim();
-    if (!name || name.length > 100) throw new Error('Server name must be between 1 and 100 characters');
-    if (input.visibility === 'organization' && !input.orgId.trim()) throw new Error('Select an organization');
-    const body = input.visibility === 'organization'
-      ? { name, visibility: input.visibility, orgId: input.orgId }
-      : { name, visibility: input.visibility };
-    return this.request('POST', '/conversation-servers', body);
   }
 
   async channels(serverId: string): Promise<ConversationChannelDto[]> {

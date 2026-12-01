@@ -25,13 +25,14 @@ import ConversationShell from './components/ConversationShell.vue';
 import ConversationThreadPane from './components/ConversationThreadPane.vue';
 import CreateConversationChannelDialog from './components/CreateConversationChannelDialog.vue';
 import CreateConversationServerDialog from './components/CreateConversationServerDialog.vue';
+import ConversationServerSettingsDialog from './components/ConversationServerSettingsDialog.vue';
 
 const props = defineProps<{ tabId: string }>();
 const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
 
 const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
 const { store, inbox, servers, session, discovery, ui } = page;
-const { layout, rail, dmSidebar, people, dmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog } = page;
+const { layout, rail, dmSidebar, people, dmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog, profileDialog } = page;
 const secretaryOpen = ref(false);
 
 function openSecretary(start = false): void {
@@ -90,6 +91,7 @@ onBeforeUnmount(() => {
           @toggle-channel-notifications="page.toggleNotifyMenu($event)"
           @set-channel-notification="page.setChannelNotification($event)"
           @set-channel-default="page.setChannelDefault($event)"
+          @edit-server-profile="page.openProfileEditor()"
           @open-settings="openPreferences"
         />
         <ConversationDmSidebar v-else v-bind="dmSidebar" @select-section="page.showSection($event)" @select-conversation="page.openConversation($event)" @new-message="page.showSection('people')" @open-settings="openPreferences" />
@@ -176,6 +178,13 @@ onBeforeUnmount(() => {
           @update:model-value="ui.dialog = $event ? 'channel' : null"
           @create="page.createChannel($event)"
           @navigate="page.openDialog($event)"
+        />
+        <ConversationServerSettingsDialog
+          v-if="profileDialog"
+          :key="profileDialog.server.id"
+          v-bind="profileDialog"
+          @close="page.closeProfileEditor()"
+          @save="page.saveProfile($event)"
         />
       </template>
     </ConversationShell>

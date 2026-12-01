@@ -16,6 +16,9 @@ import { ConversationScreenStore } from './ConversationScreenStore';
 import type { ConversationServerChannelViewGateway } from './ConversationServerChannelViewController';
 import type { NotificationLevel } from './ConversationServersData';
 import { ConversationServersController } from './ConversationServersController';
+import { ConversationServerProfileController } from './ConversationServerProfileController';
+import type { ConversationServerProfileIpc } from './ConversationServerProfileGateway';
+import type { ConversationServerProfileChanges } from '../../shared/conversationServerProfileContract';
 import type { ConversationServersIpc } from './ConversationServersIpc';
 import { ConversationServerViewBuilder } from './ConversationServerViewBuilder';
 import { ConversationViewerMembership } from './ConversationViewerMembership';
@@ -35,6 +38,8 @@ export interface ConversationsPageDeps {
   discovery: Pick<ConversationDiscoveryGateway, 'discover' | 'join' | 'redeemInvite'>;
   profile: () => Promise<{ id: string; displayName: string } | null>;
   timers: ConversationTimers;
+  /** Server profile reads/writes; without it the profile editor stays hidden. */
+  serverProfiles?: ConversationServerProfileIpc;
 }
 
 export type ConversationsDestination = 'home' | 'server' | 'discover';
@@ -49,13 +54,14 @@ export class ConversationsPageController {
   readonly store = new ConversationScreenStore();
   readonly inbox: ConversationInboxController;
   readonly servers: ConversationServersController;
+  readonly serverProfiles: ConversationServerProfileController;
   readonly session: ConversationChannelSession;
   readonly discovery: ConversationDiscoveryController;
   /** The mockup's "Joined <name> · it's on your rail" toast. */
   readonly notice = new ConversationJoinNotice();
   readonly ui = reactive({
     destination: 'home' as ConversationsDestination, section: 'dms' as ConversationDmSection, notifyMenuChannelId: '', serverSettingsOpen: false,
-    membersOpen: true, dialog: null as 'server' | 'channel' | null, profile: null as { id: string; displayName: string } | null, dmDraftVersion: 0,
+    membersOpen: true, dialog: null as 'server' | 'channel' | 'profile' | null, profile: null as { id: string; displayName: string } | null, dmDraftVersion: 0,
   });
   readonly sessionState: ShallowRef<ConversationChannelSessionState>;
   private readonly dmDrafts = new ConversationChannelComposer();
@@ -68,6 +74,7 @@ export class ConversationsPageController {
   constructor(private readonly deps: ConversationsPageDeps) {
     this.inbox = new ConversationInboxController(deps.inboxGateway, deps.inboxIpc, this.store, deps.timers);
     this.servers = new ConversationServersController(deps.serversIpc, deps.channelCreator);
+    this.serverProfiles = new ConversationServerProfileController(deps.serverProfiles ?? null, this.servers);
     this.session = new ConversationChannelSession(deps.channelGateway(serverId => void this.servers.loadUnread(serverId)), new ConversationChannelComposer(), serverId => this.servers.loadUnread(serverId));
     this.discovery = new ConversationDiscoveryController(deps.discovery, undefined, () => this.knownJoinedServerIds());
     this.sessionState = shallowRef(this.session.state);
@@ -92,6 +99,7 @@ export class ConversationsPageController {
 
   readonly currentUserId = computed(() => this.inbox.data.userId);
   readonly canManage = computed(() => this.servers.canManage(this.currentUserId.value));
+  readonly canEditProfile = computed(() => this.serverProfiles.canEdit(this.currentUserId.value));
   /** The viewer owns, is listed in, or (per Cloud) has joined the open server; such a viewer never sees Join. */
   readonly viewerJoined = computed(() => {
     const server = this.servers.server;
@@ -132,7 +140,7 @@ export class ConversationsPageController {
     const server = this.servers.server;
     if (!server) return null;
     return this.serverViews.sidebar(this.servers.state, server, {
-      canManage: this.canManage.value, currentUserId: this.currentUserId.value, relay: this.store.relay(), footer: this.footer.value,
+      canManage: this.canManage.value, canEditProfile: this.canEditProfile.value, currentUserId: this.currentUserId.value, relay: this.store.relay(), footer: this.footer.value,
       ui: { notifyMenuChannelId: this.ui.notifyMenuChannelId, serverSettingsOpen: this.ui.serverSettingsOpen },
     });
   });
@@ -164,6 +172,16 @@ export class ConversationsPageController {
       members: this.serverViews.channelMemberOptions(this.servers.state, server, this.names.value, this.currentUserId.value),
       busy: this.servers.state.creatingChannel,
       error: this.servers.state.createChannelError,
+    };
+  });
+
+  /** Owners/admins only: the Server profile editor for the open server. */
+  readonly profileDialog = computed(() => {
+    const server = this.servers.server;
+    if (this.ui.dialog !== 'profile' || !server || !this.canEditProfile.value) return null;
+    return {
+      server, support: this.serverProfiles.state.support, canChangeDiscovery: this.serverProfiles.canChangeDiscovery(this.currentUserId.value),
+      busy: this.serverProfiles.state.saving, error: this.serverProfiles.state.error,
     };
   });
 
@@ -200,6 +218,18 @@ export class ConversationsPageController {
   setChannelNotification(change: { channelId: string; level: NotificationLevel | null }): void { this.ui.notifyMenuChannelId = ''; void this.servers.setChannelNotification(change.channelId, change.level); }
   setChannelDefault(change: { channelId: string; level: NotificationLevel | null }): void { this.ui.notifyMenuChannelId = ''; void this.servers.setChannelOverride(change.channelId, change.level, this.currentUserId.value); }
   setServerDefault(level: NotificationLevel): void { void this.servers.setServerDefault(level, this.currentUserId.value); }
+  openProfileEditor(): void {
+    if (!this.canEditProfile.value) return;
+    this.ui.serverSettingsOpen = false;
+    this.serverProfiles.resetError();
+    this.ui.dialog = 'profile';
+    void this.serverProfiles.checkSupport();
+  }
+
+  closeProfileEditor(): void { if (this.ui.dialog === 'profile') this.ui.dialog = null; }
+  async saveProfile(changes: ConversationServerProfileChanges): Promise<void> {
+    if (await this.serverProfiles.save(changes, this.currentUserId.value)) this.closeProfileEditor();
+  }
   toggleMembers(): void { this.ui.membersOpen = !this.ui.membersOpen; }
   /** The header bell opens the selected channel's menu in the sidebar. */
   openChannelNotifications(): void { if (this.servers.state.selectedChannelId) this.toggleNotifyMenu(this.servers.state.selectedChannelId); }
@@ -261,7 +291,7 @@ export class ConversationsPageController {
 
   // Create flows
   async createServer(request: CreateConversationServerRequest): Promise<void> {
-    if (await this.servers.createServer(request)) { this.ui.dialog = null; this.ui.destination = 'server'; }
+    if (await this.servers.createServer(request, outcome => this.serverProfiles.createNotice(outcome))) { this.ui.dialog = null; this.ui.destination = 'server'; }
   }
 
   async createChannel(request: CreateConversationChannelRequest): Promise<void> {

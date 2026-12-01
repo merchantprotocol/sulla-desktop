@@ -4,7 +4,9 @@
 
 import { MessageEnvelope, ParticipantAddress } from '@sulla/domain';
 import Logging from '@pkg/utils/logging';
-import { ConversationServersCloudClient, type CreateConversationServerInput } from './ConversationServersCloudClient';
+import { ConversationServersCloudClient } from './ConversationServersCloudClient';
+import { ConversationServerProfileCloudClient } from './ConversationServerProfileCloudClient';
+import { ConversationServerProfileRules, type ConversationServerProfileUpdateResult } from '../shared/conversationServerProfileContract';
 import { ConversationChannelInteractionsCloudClient } from './ConversationChannelInteractionsCloudClient';
 import { ConversationChannelAdminCloudClient } from './ConversationChannelAdminCloudClient';
 import { ConversationChannelRefValidator } from './ConversationChannelRefValidator';
@@ -38,13 +40,15 @@ export class OrgConversationsIpcController implements IpcController {
     private readonly backend: () => OrgConversationsBackend,
     private readonly memberships: Pick<OrgMembershipsCloudClient, 'list'> = new OrgMembershipsCloudClient(),
     private readonly invitations: Pick<TeamInvitationsCloudClient, 'listPending'> = new TeamInvitationsCloudClient(),
-    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'listJoined' | 'create' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread' | 'listChannelAgents'> = new ConversationServersCloudClient(),
+    private readonly servers: Pick<ConversationServersCloudClient, 'list' | 'listJoined' | 'channels' | 'members' | 'channelPreference' | 'setServerDefault' | 'setChannelPreference' | 'setChannelOverride' | 'messages' | 'sendMessage' | 'markRead' | 'unread' | 'listChannelAgents'> = new ConversationServersCloudClient(),
     private readonly interactions: Pick<ConversationChannelInteractionsCloudClient, 'capabilities' | 'messagesFull' | 'listThread' | 'postReply' | 'addReaction' | 'removeReaction' | 'pin' | 'unpin'> = new ConversationChannelInteractionsCloudClient(),
     private readonly channelAdmin: Pick<ConversationChannelAdminCloudClient, 'createChannel'> = new ConversationChannelAdminCloudClient(
       undefined,
       Logging.background,
     ),
     private readonly channelRefs: ConversationChannelRefValidator = new ConversationChannelRefValidator(),
+    private readonly profiles: Pick<ConversationServerProfileCloudClient, 'create' | 'update' | 'profileSupport'> = new ConversationServerProfileCloudClient(),
+    private readonly profileRules: ConversationServerProfileRules = new ConversationServerProfileRules(),
   ) {}
 
   /** Org roles and invitations are keyed by the org id, which the backend resolves for the requested org. */
@@ -53,13 +57,32 @@ export class OrgConversationsIpcController implements IpcController {
     return membership.orgId;
   }
 
+  private notifyServersChanged(): void {
+    void import('./cloud/liveEventsClient').then(({ conversationServersLiveEventBridge }) => conversationServersLiveEventBridge.notifyServersChanged()).catch(() => undefined);
+  }
+
   register(): void {
     // The rail: an organization's server with orgId, otherwise only the public servers the viewer has joined.
     this.ipc.handle('conversation-servers:list', (_event, orgId?: string) => orgId ? this.servers.list(orgId) : this.servers.listJoined());
-    this.ipc.handle('conversation-servers:create', async(_event, input: CreateConversationServerInput) => {
-      const created = await this.servers.create(input);
-      void import('./cloud/liveEventsClient').then(({ conversationServersLiveEventBridge }) => conversationServersLiveEventBridge.notifyServersChanged()).catch(() => undefined);
+    this.ipc.handle('conversation-servers:create', async(_event, input: unknown) => {
+      // The renderer is untrusted: only the exact fields the profile rules accept ever reach Cloud.
+      const request = this.profileRules.parseCreate(input);
+      if (!request) throw new Error('Check the server details and try again.');
+      const created = await this.profiles.create(request);
+      this.notifyServersChanged();
       return created;
+    });
+    this.ipc.handle('conversation-servers:profile-support', async() => {
+      const status = await this.profiles.profileSupport();
+      return { supported: status === 'supported', status };
+    });
+    this.ipc.handle('conversation-servers:update-profile', async(_event, input: unknown): Promise<ConversationServerProfileUpdateResult> => {
+      // Cloud decides owner/admin; the renderer's role check only hides the editor.
+      const request = this.profileRules.parseUpdate(input);
+      if (!request) return { ok: false, code: 'invalid' };
+      const result = await this.profiles.update(request);
+      if (result.ok) this.notifyServersChanged();
+      return result;
     });
     this.ipc.handle('conversation-servers:create-channel', (_event, input: ConversationChannelCreateInput) => this.channelAdmin.createChannel(input));
     this.ipc.handle('conversation-servers:channels', (_event, serverId: string) => this.servers.channels(serverId));

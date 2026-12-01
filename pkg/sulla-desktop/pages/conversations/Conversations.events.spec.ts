@@ -31,6 +31,9 @@ class FakeConversationsMain {
   joined = false;
   gardenJoined = false;
   createdCount = 0;
+  profilesSupported = true;
+  createOutcome: 'saved' | 'not_supported' = 'saved';
+  createdServer: Record<string, unknown> | null = null;
 
   answer(channel: string, arg?: unknown): Promise<unknown> {
     switch (channel) {
@@ -44,7 +47,12 @@ class FakeConversationsMain {
     case 'accounts:profile': return Promise.resolve({ id: ME, displayName: 'Ada Owner' });
     case 'sulla-cloud-connection:get-status': return Promise.resolve({ signedIn: true, channel: { state: 'connected' } });
     // The main process answers the rail with joined public servers only (Cloud's scope=joined).
-    case 'conversation-servers:list': return Promise.resolve(arg === 'org-1' ? [orgServer] : [publicServer, ownedPublicServer, ...(this.gardenJoined ? [{ ...listedServer, joined: true }] : [])]);
+    case 'conversation-servers:list': return Promise.resolve(arg === 'org-1' ? [orgServer] : [publicServer, ownedPublicServer, ...(this.gardenJoined ? [{ ...listedServer, joined: true }] : []), ...(this.createdServer ? [this.createdServer] : [])]);
+    case 'conversation-servers:create':
+      this.createdServer = { id: 'new-srv', name: (arg as { name: string }).name, visibility: 'public', ownerUserId: ME, notificationDefault: 'all', joined: true };
+      return Promise.resolve({ server: this.createdServer, profile: this.createOutcome });
+    case 'conversation-servers:profile-support': return Promise.resolve({ supported: this.profilesSupported });
+    case 'conversation-servers:update-profile': return Promise.resolve({ ok: true, profile: { name: 'Community', description: '', agentPolicy: 'free', a2aEnabled: false, discovery: 'unlisted', category: null } });
     case 'conversation-servers:discover': return Promise.resolve([{ id: listedServer.id, name: listedServer.name, visibility: 'public', discovery: 'listed', joined: this.gardenJoined }]);
     case 'conversation-servers:channels': return Promise.resolve(arg === 'org-srv' ? [...this.orgChannels] : [textChannel('lobby', 'pub-srv')]);
     case 'conversation-servers:members': return Promise.resolve(arg === 'pub-srv' && this.joined ? [{ userId: ME, role: 'member' }] : []);
@@ -199,5 +207,74 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     await flushPromises();
     expect(wrapper.find('.toast').exists()).toBe(false);
     await vi.waitFor(() => expect(wrapper!.find('[aria-label="Open Gardeners · Public"]').attributes('aria-pressed')).toBe('true'));
+  });
+
+  it('creates a public server with the chosen profile and says plainly when Cloud could not store it', async () => {
+    // risk: data accuracy; the create payload must carry the owner's choices, and an old Cloud must not look like it saved them
+    main.createOutcome = 'not_supported';
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Create or join a server"]').exists()).toBe(true));
+    await wrapper.get('[aria-label="Create or join a server"]').trigger('click');
+    await wrapper.get('#create-server-name').setValue('Bakers');
+    const create = wrapper.get('[aria-label="Create a server"] .mfoot .btn.pri');
+    // Listed by default: no description or category yet, so nothing is sent.
+    await create.trigger('click');
+    await flushPromises();
+    expect(callsTo('conversation-servers:create')).toHaveLength(0);
+    expect(wrapper.get('[aria-label="Create a server"]').text()).toContain('Add a description');
+
+    await wrapper.get('#create-server-description').setValue('Sourdough and schedules');
+    await wrapper.get('#create-server-category').setValue('creators');
+    await wrapper.findAll('[aria-label="Create a server"] .opt').find(button => button.text().startsWith('Freely'))!.trigger('click');
+    // Honest preview: stored settings only, and #agents-a2a is not listed as a created channel (CLOUD-2).
+    expect(wrapper.get('.mprev').text()).toContain('Agent rule: agents post freely (saved)');
+    expect(wrapper.get('.mprev').text()).toContain('#agents-a2a will be enabled for this server');
+    expect(wrapper.findAll('.mprev .ch .nm').map(channel => channel.text())).toEqual(['general']);
+    await create.trigger('click');
+    await flushPromises();
+
+    expect(callsTo('conversation-servers:create')).toEqual([['conversation-servers:create', {
+      name: 'Bakers', visibility: 'public', description: 'Sourdough and schedules', category: 'creators', discovery: 'listed', agentPolicy: 'free', a2aEnabled: true,
+    }]]);
+    await vi.waitFor(() => expect(wrapper!.text()).toContain('does not store server profiles yet'));
+  });
+
+  it('lets the owner edit the server profile from the settings cog and saves only the change', async () => {
+    // risk: permissions and data accuracy; only managers get the editor, and the PATCH carries exactly the edited field
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await openServer(wrapper, 'Open Makers · Public');
+    expect(wrapper.find('[aria-label="Server settings"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('Edit server profile');
+
+    await openServer(wrapper, 'Open Community · Public');
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Server settings"]').exists()).toBe(true));
+    await wrapper.get('[aria-label="Server settings"]').trigger('click');
+    const edit = wrapper.findAll('button').find(button => button.text() === 'Edit server profile');
+    expect(edit).toBeDefined();
+    await edit!.trigger('click');
+    await flushPromises();
+    const dialog = () => wrapper!.get('[aria-label="Server profile"]');
+    await vi.waitFor(() => expect(dialog().find('.btn.pri').attributes('disabled')).toBeUndefined());
+
+    await dialog().findAll('.opt').find(button => button.text().startsWith('Freely'))!.trigger('click');
+    await dialog().get('.btn.pri').trigger('click');
+    await flushPromises();
+
+    expect(callsTo('conversation-servers:update-profile')).toEqual([['conversation-servers:update-profile', { serverId: 'own-srv', changes: { agentPolicy: 'free' } }]]);
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Server profile"]').exists()).toBe(false));
+  });
+
+  it('keeps the profile editor read-only on a Cloud without server profiles', async () => {
+    // risk: honest degradation; no write is attempted when Cloud cannot store the profile
+    main.profilesSupported = false;
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+    await vi.waitFor(() => expect(wrapper!.find('[aria-label="Server settings"]').exists()).toBe(true));
+    await wrapper.get('[aria-label="Server settings"]').trigger('click');
+    await wrapper.findAll('button').find(button => button.text() === 'Edit server profile')!.trigger('click');
+    await flushPromises();
+    await vi.waitFor(() => expect(wrapper!.get('[aria-label="Server profile"]').text()).toContain('does not store server profiles yet'));
+    expect(wrapper.get('[aria-label="Server profile"] .btn.pri').attributes('disabled')).toBeDefined();
+    expect(callsTo('conversation-servers:update-profile')).toHaveLength(0);
   });
 });

@@ -5,6 +5,10 @@
 import type { ConversationChannel, ConversationServer, ConversationServerMember, NotificationLevel } from './ConversationServersData';
 import type { ChannelAgent } from '../../shared/conversationServerA2a';
 import type { CreateConversationServerRequest } from './components/CreateConversationServerDialog.types';
+import type { ConversationServerProfileSaveOutcome } from '../../shared/conversationServerProfileContract';
+
+/** What create returns: Cloud's server and whether its profile fields were confirmed. */
+export type ConversationServerCreated = ConversationServer | { server?: ConversationServer; profile?: ConversationServerProfileSaveOutcome };
 
 export interface ConversationOrganization { orgId: string; name: string }
 export interface ConversationChannelPreference { level: NotificationLevel; preference: NotificationLevel | null; channelOverride: NotificationLevel | null }
@@ -23,7 +27,7 @@ export interface ConversationServersIpc {
   unread(serverId: string): Promise<{ channels?: ConversationUnreadRow[] }>;
   directory(orgId: string): Promise<ConversationOrgDirectory>;
   memberships(orgId: string): Promise<ConversationOrgMemberships>;
-  createServer(request: CreateConversationServerRequest): Promise<ConversationServer | { server?: ConversationServer }>;
+  createServer(request: CreateConversationServerRequest): Promise<ConversationServerCreated>;
   setServerDefault(serverId: string, level: NotificationLevel): Promise<void>;
   setChannelNotification(serverId: string, channelId: string, level: NotificationLevel | null): Promise<void>;
   setChannelOverride(serverId: string, channelId: string, level: NotificationLevel | null): Promise<void>;
@@ -72,8 +76,8 @@ export class DesktopConversationServersIpc implements ConversationServersIpc {
     return this.ipc.invoke('org-conversations:memberships', orgId);
   }
 
-  createServer(request: CreateConversationServerRequest): Promise<ConversationServer | { server?: ConversationServer }> {
-    return this.ipc.invoke('conversation-servers:create', request) as Promise<unknown> as Promise<ConversationServer | { server?: ConversationServer }>;
+  createServer(request: CreateConversationServerRequest): Promise<ConversationServerCreated> {
+    return this.ipc.invoke('conversation-servers:create', request) as Promise<unknown> as Promise<ConversationServerCreated>;
   }
 
   async setServerDefault(serverId: string, level: NotificationLevel): Promise<void> {
