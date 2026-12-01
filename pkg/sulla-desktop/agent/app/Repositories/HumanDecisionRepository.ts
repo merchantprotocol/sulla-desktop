@@ -41,6 +41,16 @@ export class HumanDecisionRepository {
     return rows.length > 0;
   }
 
+  /** Atomically close an overdue Teams approval without replacing any other decision state. */
+  async expirePublishBatch(id: string, now: number): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
+      SET status = 'expired', record = jsonb_set(record, '{status}', '"expired"'), updated_at = NOW()
+      WHERE id = $1 AND status IN ('pending', 'deferred') AND record->>'kind' = 'approval'
+        AND record#>'{payload,publishBatch}' IS NOT NULL AND (record->>'expiresAt')::bigint <= $2
+      RETURNING record`, [id, now]);
+    return rows[0]?.record;
+  }
+
   /** Persist each result separately; a confirmed publish always wins over a concurrent failure. */
   async updatePublishBatchItem(id: string, fileId: string, result: import('@pkg/shared/publishBatch').PublishBatchResult): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions

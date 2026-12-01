@@ -434,6 +434,11 @@ export class DecisionService {
     return existing;
   }
 
+  async expirePublishBatch(id: string, now: number): Promise<void> {
+    const record = await this.decisions.expirePublishBatch(id, now);
+    if (record) this.changed(record);
+  }
+
   async recordPublishBatchItem(id: string, fileId: string, result: PublishBatchResult): Promise<void> {
     const record = await this.decisions.updatePublishBatchItem(id, fileId, result);
     if (record) this.changed(record);

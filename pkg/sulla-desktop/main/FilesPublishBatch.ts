@@ -9,6 +9,7 @@ import type { PublishBatch, PublishBatchItem, PublishBatchResult, PublishBatchSe
 
 interface BatchDecisions {
   find(id: string): Promise<DecisionRecord | undefined>;
+  expirePublishBatch(id: string, now: number): Promise<void>;
   requestPublishBatch(id: string, batch: PublishBatch): Promise<DecisionRecord>;
   recordPublishBatchItem(id: string, fileId: string, result: PublishBatchResult): Promise<void>;
 }
@@ -30,16 +31,40 @@ class PublishBatchFailure extends Error {
 export class FilesPublishBatch {
   private static readonly MANIFEST = /^Use Cases\/agents\/[a-zA-Z0-9][a-zA-Z0-9_-]*\/agent\.(json|yaml|yml)$/;
   private static readonly ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-  private readonly running = new Map<string, Promise<void>>();
+  private readonly running = new Map<string, { promise: Promise<void>; retry: boolean }>();
 
   constructor(private readonly decisions: BatchDecisions, private readonly files: BatchFiles) {}
 
   async request(selection: unknown): Promise<{ decisionId: string; status: DecisionRecord['status'] }> {
     const items = this.selection(selection);
     const authorityId = await this.authority();
-    const id = 'teams-publish:' + this.hash(JSON.stringify([authorityId, items]));
-    const existing = await this.decisions.find(id);
-    if (existing?.payload?.publishBatch?.authorityId === authorityId) return { decisionId: id, status: existing.status };
+    let id = 'teams-publish:' + this.hash(JSON.stringify([authorityId, items]));
+    for (;;) {
+      let record = await this.decisions.find(id);
+      if (!record) {
+        const batch = await this.review(items, authorityId);
+        await this.requireAuthority(authorityId);
+        record = await this.decisions.requestPublishBatch(id, batch);
+      }
+      if (record.payload?.publishBatch?.authorityId !== authorityId) {
+        throw new Error('Could not reuse the Teams publish approval.');
+      }
+      const now = Date.now();
+      if ((record.status === 'pending' || record.status === 'deferred') && record.expiresAt <= now) {
+        await this.decisions.expirePublishBatch(id, now);
+        // Reread: an approval may have won the settlement race before expiry.
+        continue;
+      }
+      if (record.status !== 'denied' && record.status !== 'expired') {
+        await this.requireAuthority(authorityId);
+        return { decisionId: record.id, status: record.status };
+      }
+      // Keep old cards immutable. Every caller derives the same successor, including after restart.
+      id = 'teams-publish:' + this.hash(id);
+    }
+  }
+
+  private async review(items: PublishBatchSelection[], authorityId: string): Promise<PublishBatch> {
     const reviewed: PublishBatchItem[] = [];
     for (const item of items) {
       const file = await this.details(item.fileId);
@@ -49,9 +74,7 @@ export class FilesPublishBatch {
       }
       reviewed.push({ ...item, path: file.path, publishedVersionId: file.published_version_id });
     }
-    await this.requireAuthority(authorityId);
-    const record = await this.decisions.requestPublishBatch(id, { authorityId, items: reviewed, results: {} });
-    return { decisionId: record.id, status: record.status };
+    return { authorityId, items: reviewed, results: {} };
   }
 
   async authorize(id: string): Promise<void> {
@@ -62,10 +85,14 @@ export class FilesPublishBatch {
   /** Startup/replay processes unfinished items; explicit retry processes transient failures as well. */
   apply(id: string, retry = false): Promise<void> {
     const prior = this.running.get(id);
-    if (prior) return prior;
-    const run = this.applyStored(id, retry).finally(() => this.running.delete(id));
-    this.running.set(id, run);
-    return run;
+    if (prior && (!retry || prior.retry)) return prior.promise;
+    const run = () => this.applyStored(id, retry);
+    // An explicit Retry must read the results written by replay, even when replay rejected.
+    const promise = (prior ? prior.promise.then(run, run) : run()).finally(() => {
+      if (this.running.get(id)?.promise === promise) this.running.delete(id);
+    });
+    this.running.set(id, { promise, retry });
+    return promise;
   }
 
   private async applyStored(id: string, retry: boolean): Promise<void> {
