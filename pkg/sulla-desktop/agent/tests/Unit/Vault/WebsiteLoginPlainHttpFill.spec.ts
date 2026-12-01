@@ -21,6 +21,7 @@ import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { TabFillSingleFlight } from '../../../../main/startup/TabFillSingleFlight';
+import { MainProcessFillKey } from '../../../../main/startup/MainProcessFillKey';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
 
@@ -151,7 +152,10 @@ class FakeLoginPage {
 }
 
 class FakeTabs {
+  /** Each wakeView call with how many isolated fills had already run at that moment. */
+  readonly wakes: Array<{ tabId: string; isolatedRunsBefore: number }> = [];
   constructor(private readonly page: FakeLoginPage) {}
+  wakeView(tabId: string): void { this.wakes.push({ tabId, isolatedRunsBefore: this.page.isolatedRuns.length }); }
   getWebContents(tabId: string) { return tabId === this.page.tabId ? this.page.webContents() : null; }
   executeJavaScript(tabId: string, script: string) { return this.page.executeJavaScript(tabId, script); }
 }
@@ -209,17 +213,25 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
   }
 }
 
-function setup(savedUrl: string, targetUrl: string) {
+function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: number } = {}) {
   const page = new FakeLoginPage(targetUrl);
   const tabs = new FakeTabs(page);
   const service = new InMemoryWebsiteLoginService(savedUrl);
   const broker = new InMemoryFillBroker(savedUrl);
-  const singleFlight = new TabFillSingleFlight<any>();
+  const singleFlight = new TabFillSingleFlight<any>({ deadlineMs: options.deadlineMs });
+  // Real main-process keys; only counts how often an envelope is opened (decrypted) in main.
+  const envelopeOpens: string[] = [];
+  const fillKeyFactory = async() => {
+    const key = await MainProcessFillKey.create();
+    const open = key.open.bind(key);
+    key.open = (action) => { envelopeOpens.push(page.webContents().getURL()); return open(action); };
+    return key;
+  };
   const handlerFactory = (websiteService: any, access: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
-    () => websiteService, tabs as any, () => true, access, () => broker, new WebsiteLoginMetadata(), singleFlight,
+    () => websiteService, tabs as any, () => true, access, () => broker, new WebsiteLoginMetadata(), singleFlight, undefined, fillKeyFactory,
   );
   const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess());
-  return { page, broker, service, worker, handler: handlerFactory(service, new AgentCredentialAccess()) };
+  return { page, tabs, broker, service, worker, envelopeOpens, handler: handlerFactory(service, new AgentCredentialAccess()) };
 }
 
 function loggedText(): string {
@@ -459,5 +471,139 @@ describe('Website login fill on plain-http pages (A8)', () => {
     // Only a public key leaves main for the vault.
     expect(broker.requests[0].publicKey).not.toHaveProperty('d');
     expect(broker.requests[0].publicKey).toMatchObject({ kty: 'RSA', alg: 'RSA-OAEP-256' });
+  });
+
+  // risk: sign-in — a page that redirected to https while the vault prepared must not get plaintext (F3)
+  it('refuses with origin_changed when the page went https during the vault request', async() => {
+    const { page, broker, worker, envelopeOpens } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    broker.beforeReturn = () => page.navigate('https://app.example.test/sign-in');
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_changed' });
+    // Refused before the envelope is opened: no plaintext exists in main for an https page.
+    expect(envelopeOpens).toEqual([]);
+    expect(page.isolatedRuns).toHaveLength(0);
+    expect(page.mainWorldScripts).toHaveLength(0);
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: sign-in — the isolated world itself refuses an https frame (redirect between main's check and the write)
+  it('refuses inside the isolated world when the frame is https at fill time', async() => {
+    const { page, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    page.navigateBeforeIsolatedRun = 'https://app.example.test/sign-in';
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_changed' });
+    expect(page.usernameInput.value).toBe('');
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: sign-in into a slept tab — the trusted path wakes the view before writing, like the https path (F5)
+  it('wakes the tab before the isolated fill', async() => {
+    const { page, tabs, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: true });
+    expect(tabs.wakes).toEqual([{ tabId: 'tab-one', isolatedRunsBefore: 0 }]);
+    expect(page.isolatedRuns).toHaveLength(1);
+  });
+
+  // risk: availability of the main process — RSA keygen must not block the Electron main thread (F4)
+  it('creates the main-process fill key without blocking the event loop', async() => {
+    let loopTurned = false;
+    setImmediate(() => { loopTurned = true; });
+
+    const key = await MainProcessFillKey.create();
+
+    expect(loopTurned).toBe(true);
+    expect(key.publicJwk()).toMatchObject({ kty: 'RSA', alg: 'RSA-OAEP-256' });
+    expect(key.publicJwk()).not.toHaveProperty('d');
+    key.dispose();
+  });
+
+  describe('a fill that never settles (F1)', () => {
+    // Long enough for a real RSA keygen + fill on a slow CI runner, short enough to keep the spec fast.
+    const fillDeadlineMs = 750;
+    const neverSettles = () => new Promise<void>(() => undefined);
+    const outcomeWithin = <T>(promise: Promise<T>, ms: number) => Promise.race([
+      promise,
+      new Promise<'still-hanging'>(resolve => setTimeout(() => resolve('still-hanging'), ms)),
+    ]);
+
+    // risk: duplicate sign-in / availability — a hung vault call must not hold the tab forever
+    it.each([
+      ['http', 'http://app.example.test/sign-in'],
+      ['https', 'https://app.example.test/sign-in'],
+    ])('times out on %s, frees the tab, and later calls fill', async(_label, targetUrl) => {
+      const { page, broker, handler } = setup('https://app.example.test/login', targetUrl, { deadlineMs: fillDeadlineMs });
+      broker.gate = neverSettles();
+
+      const first = await outcomeWithin(handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
+      expect(first).toEqual({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' });
+
+      broker.gate = null;
+      const otherLogin = await outcomeWithin(handler.handle({ accountId: 'account-99', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
+      expect(otherLogin).toMatchObject({ filled: true });
+      expect(otherLogin).not.toHaveProperty('reason');
+      page.passwordInput.value = '';
+      const sameLogin = await outcomeWithin(handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
+      expect(sameLogin).toMatchObject({ filled: true });
+      expect(page.passwordInput.value).toBe(password);
+    });
+
+    // risk: duplicate sign-in — a caller that joined a hung fill is released at the same deadline
+    it('releases an identical caller that joined the hung fill', async() => {
+      const { broker, handler } = setup('https://app.example.test/login', 'http://app.example.test/sign-in', { deadlineMs: fillDeadlineMs });
+      broker.gate = neverSettles();
+
+      const results = await outcomeWithin(Promise.all([
+        handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }),
+        handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }),
+      ]), 5_000);
+
+      expect(results).toEqual([
+        { allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' },
+        { allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' },
+      ]);
+      expect(broker.requests).toHaveLength(1);
+    });
+
+    // risk: availability — a page that overrides SubtleCrypto.generateKey and never answers cannot wedge the tab
+    it('times out when the https page key setup never returns', async() => {
+      const { page, handler } = setup('https://app.example.test/login', 'https://app.example.test/sign-in', { deadlineMs: fillDeadlineMs });
+      const realCrypto = page.pageWindow.crypto;
+      page.pageWindow.crypto = { subtle: { generateKey: neverSettles } };
+
+      const first = await outcomeWithin(handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
+      expect(first).toMatchObject({ filled: false, reason: 'fill_failed' });
+
+      page.pageWindow.crypto = realCrypto;
+      const second = await outcomeWithin(handler.handle({ accountId: 'account-99', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
+      expect(second).toMatchObject({ filled: true });
+    });
+
+    // risk: credential written after the caller was told it failed (and after another fill may own the tab)
+    it.each([
+      ['http', 'http://app.example.test/sign-in'],
+      ['https', 'https://app.example.test/sign-in'],
+    ])('never writes the page on %s when the vault answers after the deadline', async(_label, targetUrl) => {
+      const { page, broker, handler } = setup('https://app.example.test/login', targetUrl, { deadlineMs: fillDeadlineMs });
+      let release!: () => void;
+      broker.gate = new Promise(resolve => { release = resolve; });
+
+      const first = await handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' });
+      expect(first).toMatchObject({ filled: false, reason: 'fill_failed' });
+      release();
+      await new Promise(resolve => setTimeout(resolve, 200));
+
+      expect(broker.requests).toHaveLength(1);
+      expect(page.isolatedRuns).toHaveLength(0);
+      expect(page.bridgeSetValueCalls).toEqual([]);
+      expect(page.usernameInput.value).toBe('');
+      expect(page.passwordInput.value).toBe('');
+    });
   });
 });
