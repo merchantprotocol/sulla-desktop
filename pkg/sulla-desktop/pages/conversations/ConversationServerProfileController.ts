@@ -11,7 +11,7 @@ import type {
 import type { ConversationServerProfileIpc } from './ConversationServerProfileGateway';
 import type { ConversationServersController } from './ConversationServersController';
 
-export type ConversationServerProfileSupport = 'unknown' | 'checking' | 'supported' | 'unsupported';
+export type ConversationServerProfileSupport = 'unknown' | 'checking' | 'supported' | 'unsupported' | 'unreachable';
 
 export interface ConversationServerProfileState {
   support: ConversationServerProfileSupport;
@@ -21,19 +21,24 @@ export interface ConversationServerProfileState {
 
 /**
  * Server settings' profile editing for owners and admins. Cloud makes the real decision (403 for anyone else);
- * this class only keeps the editor away from members and never reports a save Cloud did not confirm.
+ * this class only keeps the editor away from members, keeps "who can find it" to the owner (Cloud's rule), and
+ * never reports a save Cloud did not confirm.
  */
 export class ConversationServerProfileController {
   readonly state: ConversationServerProfileState = reactive({ support: 'unknown', saving: false, error: '' });
 
   private static readonly FAILURES: Readonly<Record<ConversationServerProfileUpdateFailure, string>> = {
-    invalid:         'Sulla Cloud rejected these settings. Check the description and category, then try again.',
-    forbidden:       'Only the server owner or an admin can change its profile.',
-    not_found:       'This server is no longer available to you.',
-    unsupported:     'This Sulla Cloud does not store server profiles yet. Nothing was changed.',
-    unconfirmed:     'Sulla Cloud did not confirm the change, so it may not have been saved. Reopen settings to check.',
-    session_expired: 'Your Sulla Cloud session expired. Sign in again, then retry.',
-    unavailable:     'Sulla Cloud is unreachable. Nothing was saved; try again.',
+    invalid:              'Sulla Cloud rejected these settings. Check the description and category, then try again.',
+    forbidden:            'Only the server owner or an admin can change its profile.',
+    not_found:            'This server is no longer available to you.',
+    unsupported:          'This Sulla Cloud does not store server profiles yet. Nothing was changed.',
+    unconfirmed:          'Sulla Cloud did not confirm the change, so it may not have been saved. Reopen settings to check.',
+    session_expired:      'Your Sulla Cloud session expired. Sign in again, then retry.',
+    unavailable:          'Sulla Cloud is unreachable. Nothing was saved; try again.',
+    conflict:             'Someone else changed this server. Reopen settings and try again.',
+    listing_required:     'Add a description and category before listing this server.',
+    invalid_transition:   'An invite-only server can\'t be made joinable by ID.',
+    discovery_owner_only: 'Only the server owner can change who can find it.',
   };
 
   constructor(private readonly ipc: ConversationServerProfileIpc | null, private readonly servers: Pick<ConversationServersController, 'server' | 'canManage' | 'load'>) {}
@@ -41,6 +46,12 @@ export class ConversationServerProfileController {
   /** Owners and admins of the open server, when this build can reach the profile IPC. */
   canEdit(currentUserId: string): boolean {
     return !!this.ipc && !!this.servers.server && this.servers.canManage(currentUserId);
+  }
+
+  /** Only the owner may change a public server's discovery; admins see it read-only (sulla-workers #434). */
+  canChangeDiscovery(currentUserId: string): boolean {
+    const server = this.servers.server;
+    return !!currentUserId && !!server && server.visibility === 'public' && server.ownerUserId === currentUserId;
   }
 
   async checkSupport(): Promise<void> {
@@ -51,9 +62,9 @@ export class ConversationServerProfileController {
     if (this.state.support === 'supported' || this.state.support === 'checking') return;
     this.state.support = 'checking';
     try {
-      this.state.support = await this.ipc.support() ? 'supported' : 'unsupported';
+      this.state.support = await this.ipc.support();
     } catch {
-      this.state.support = 'unsupported';
+      this.state.support = 'unreachable';
     }
   }
 
@@ -65,6 +76,10 @@ export class ConversationServerProfileController {
     if (!this.ipc || !server || this.state.saving) return false;
     if (!this.servers.canManage(currentUserId)) {
       this.state.error = ConversationServerProfileController.FAILURES.forbidden;
+      return false;
+    }
+    if (changes.discovery !== undefined && !this.canChangeDiscovery(currentUserId)) {
+      this.state.error = ConversationServerProfileController.FAILURES.discovery_owner_only;
       return false;
     }
     this.state.saving = true;
