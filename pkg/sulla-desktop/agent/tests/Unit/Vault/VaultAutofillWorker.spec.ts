@@ -101,6 +101,9 @@ class FakeTabViewManager {
     };
   }
 
+  /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
+  wakeView(_tabId: string): void {}
+
   getWebContents(tabId: string): { getURL: () => string } | null {
     return tabId === this.availableAssetId ? { getURL: () => this.targetUrl } : null;
   }
