@@ -823,7 +823,7 @@ export interface IpcMainInvokeEvents {
   'agents:stop-job':               (jobId: string) => import('@pkg/shared/agentState/AgentStateSnapshot').AgentActionResult;
   'agents:conversations':          (channel: string, limit?: number, offset?: number) => import('@pkg/main/agentsIpc').AgentConversationSummary[];
   'agents:conversation':           (id: string) => import('@pkg/main/agentsIpc').AgentConversationDetail | null;
-  'agent-definitions:list':        (options?: import('@pkg/main/agentsIpc').AgentDefinitionsListOptions) => import('@pkg/main/agentsIpc').AgentDefinitionResponse[];
+  'agent-definitions:list':        (options?: import('@pkg/main/agentsIpc').AgentDefinitionsListOptions) => import('@pkg/main/agentsIpc').AgentDefinitionResponse[] | import('@pkg/shared/teamDirectory').TeamDirectoryEntry[];
   'agent-definitions:create':      (input: import('@pkg/shared/agentEditor').AgentEditorCreateRequest) => import('@pkg/shared/agentEditor').AgentEditorCreateResponse;
   'agent-definitions:update':      (id: string, patch: import('@pkg/shared/agentEditor').AgentEditorPatch) => import('@pkg/agent/database/models/AgentDefinitionModel').AgentDefinition | null;
   'agent-definitions:delete':      (id: string) => boolean;
