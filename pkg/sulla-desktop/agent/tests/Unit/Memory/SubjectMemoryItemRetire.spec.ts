@@ -10,6 +10,7 @@ import { SubjectMemoryItemRepository } from '@pkg/agent/app/Repositories/Subject
 import {
   SubjectMemoryNotCurrentError,
   SubjectMemoryNotFoundError,
+  SubjectMemorySkillOnlyFieldError,
   type SubjectMemoryClient,
   type SubjectMemoryDatabase,
 } from '@pkg/agent/app/Repositories/SubjectMemoryRecords';
@@ -169,5 +170,75 @@ describe('SubjectMemoryItemRepository retire', () => {
     expect(texts).toContain('Keep replies to one line.');
     expect(texts).not.toContain('Keep replies short.');
     expect(batch.items.map(item => item.id)).toEqual(['seed:approval-gate', result.new_id]);
+  });
+
+  describe('editing a skill\'s title and triggers', () => {
+    const versions = (slug: string) => store.query(
+      `SELECT version_ts, status, label, trigger_when, trigger_actions, trigger_phrases, body, worker, changed_by, change_reason
+         FROM subject_memory.skills WHERE slug = $1 ORDER BY version_ts`,
+      [slug],
+    );
+    /** What skill recall loads: label and trigger of the newest active version. */
+    const recalled = (slug: string) => store.query(
+      "SELECT label, trigger_when FROM subject_memory.skills_at((extract(epoch from now())*1000)::bigint) WHERE status='active' AND slug = $1",
+      [slug],
+    );
+
+    beforeEach(async() => {
+      await db.exec(`UPDATE subject_memory.skills SET trigger_actions = '{send message}', trigger_phrases = '{send it}' WHERE slug = 'hold-outward-actions'`);
+    });
+
+    it('retitles a skill as a new active version that keeps the body and triggers, and recall shows the new title', async() => {
+      // risk: data accuracy + audit — the stale title keeps surfacing in recall, the body/triggers are lost, or history is overwritten.
+      let resets = 0;
+      const memory = new SubjectMemoryRetireService(repository, new SubjectMemorySkillRepository(store, () => NOW), () => resets++);
+
+      const result = await memory.edit({ id: 'skill:hold-outward-actions', reason: 'title out of date', label: 'Act, then report', actor: 'agent:sonnet-worker job:j2' });
+
+      expect(result).toMatchObject({
+        status: 'edited', edited_id: 'skill:hold-outward-actions', previous_label: 'Hold outward actions', label: 'Act, then report',
+        text: 'Wait for a tap before sending.', changed_by: 'agent:sonnet-worker job:j2', ts: NOW,
+      });
+      expect(await versions('hold-outward-actions')).toEqual([
+        {
+          version_ts: NOW - 9_000, status: 'active', label: 'Hold outward actions', trigger_when: 'before sending', trigger_actions: ['send message'],
+          trigger_phrases: ['send it'], body: 'Wait for a tap before sending.', worker: 'v7-dreamer', changed_by: null, change_reason: null,
+        },
+        {
+          version_ts: NOW, status: 'active', label: 'Act, then report', trigger_when: 'before sending', trigger_actions: ['send message'],
+          trigger_phrases: ['send it'], body: 'Wait for a tap before sending.', worker: 'memory/edit_item', changed_by: 'agent:sonnet-worker job:j2', change_reason: 'title out of date',
+        },
+      ]);
+      expect(await recalled('hold-outward-actions')).toEqual([{ label: 'Act, then report', trigger_when: 'before sending' }]);
+      expect(await memory.search({ query: 'tap sending' })).toMatchObject([{ id: 'skill:hold-outward-actions', text: 'Act, then report: Wait for a tap before sending.' }]);
+      expect(resets).toBe(1);
+      await expect(memory.edit({ id: 'skill:hold-outward-actions', reason: 'noop', label: 'Act, then report' })).rejects.toThrow('Nothing to change');
+    });
+
+    it('changes trigger_when and replaces trigger lists while keeping the title and body', async() => {
+      // risk: data accuracy — a trigger edit drops the title or body, or leaves the old trigger in recall.
+      const skills = new SubjectMemorySkillRepository(store, () => NOW);
+
+      await skills.edit({
+        id: 'skill:hold-outward-actions', reason: 'fires too late', trigger_when: 'before any outward action', trigger_phrases: ['post it', ' post it ', ''], trigger_actions: [],
+      });
+
+      expect((await versions('hold-outward-actions'))[1]).toMatchObject({
+        label: 'Hold outward actions', trigger_when: 'before any outward action', trigger_actions: [], trigger_phrases: ['post it'],
+        body: 'Wait for a tap before sending.', change_reason: 'fires too late', worker: 'memory/edit_item',
+      });
+      expect(await recalled('hold-outward-actions')).toEqual([{ label: 'Hold outward actions', trigger_when: 'before any outward action' }]);
+      expect(await skills.search({ query: 'post it' })).toMatchObject([{ id: 'skill:hold-outward-actions', retired: false }]);
+    });
+
+    it('refuses a title or trigger for an item that is not a skill and writes nothing', async() => {
+      // risk: data accuracy — a skill-only field is silently ignored and the caller thinks the item was retitled.
+      const memory = new SubjectMemoryRetireService(repository, new SubjectMemorySkillRepository(store, () => NOW));
+
+      await expect(memory.edit({ id: 'seed:keep-short', reason: 'retitle', label: 'Short replies' })).rejects.toBeInstanceOf(SubjectMemorySkillOnlyFieldError);
+      await expect(memory.edit({ id: 'seed:keep-short', reason: 'retitle', text: 'Keep it short.', trigger_when: 'always' })).rejects.toThrow('trigger_when only apply to skills');
+      expect(await store.currentIds()).toEqual(['seed:approval-gate', 'seed:keep-short']);
+      expect(await store.row('seed:keep-short')).toMatchObject({ text: 'Keep replies short.', superseded_by: null });
+    });
   });
 });
