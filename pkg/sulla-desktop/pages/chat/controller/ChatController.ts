@@ -27,6 +27,7 @@ import { nextRunState, type RunEvent } from './runStateMachine';
 import { popoverClosed, defaultSlashCommands } from '../models/Command';
 import { idle as runIdle, isRunning } from '../models/RunState';
 import { emptyTokenUsage } from '../models/Thread';
+import { RestoredThreadMerger } from '../models/RestoredThreadMerger';
 import { voiceIdle } from '../models/VoiceState';
 import { MessageWindow } from '../messages/MessageWindow';
 import {
@@ -66,6 +67,12 @@ export interface ChatControllerOptions {
   channelId?:   string;
   /** Per-tab scoping key; used in persister. */
   tabId?:       string;
+  /**
+   * Start empty under this existing thread id instead of minting a new one.
+   * A tab restoring its thread from the database keeps its own identity, so
+   * nothing it shows is ever saved under a second id.
+   */
+  threadId?:    ThreadId;
   /**
    * When set, `send()` fully delegates to this handler instead of
    * performing the default optimistic local append + runState transition.
@@ -168,6 +175,8 @@ export class ChatController {
   private readonly persister?: ThreadPersister;
   /** Set while this chat holds only a tail-only browser-cache view of a longer DB thread. */
   private partialHistory = false;
+  /** Message ids removed while the history was partial; an older stored copy must not bring them back. */
+  private readonly removedBeforeMerge = new Set<MessageId>();
   private readonly channelId:  string;
   private readonly tabId?:     string;
   private sendHandler?:        SendHandler;
@@ -189,7 +198,7 @@ export class ChatController {
     this.tabId = opts.tabId;
     this.sendHandler = opts.sendHandler;
 
-    const initial: ThreadState = opts.hydrateFrom ?? this.fresh();
+    const initial: ThreadState = opts.hydrateFrom ?? this.fresh(opts.threadId);
 
     const initialMessages = initial.partialHistory ? initial.thread.messages : new MessageWindow().trim(initial.thread.messages);
     this.thread = ref(initialMessages.length === initial.thread.messages.length
@@ -236,6 +245,7 @@ export class ChatController {
     const blank = this.fresh();
     this.olderPagesLoaded = 0;
     this.partialHistory = false;
+    this.removedBeforeMerge.clear();
     this.thread.value = blank.thread;
     this.runState.value = blank.runState;
     this.queue.value = [];
@@ -665,6 +675,7 @@ export class ChatController {
 
   removeMessage(id: MessageId): void {
     if (this.thread.value.remote) return;
+    this.recordRemovals([id]);
     void this.deleteMessagesDurably([id]);
     this.thread.value = {
       ...this.thread.value,
@@ -693,6 +704,7 @@ export class ChatController {
     if (userIdx < 0) return;
     const user = msgs[userIdx] as UserMessage;
     const removedIds = msgs.slice(userIdx + 1).map(message => message.id);
+    this.recordRemovals(removedIds);
     if (removedIds.length) void this.deleteMessagesDurably(removedIds);
     this.thread.value = {
       ...this.thread.value,
@@ -1094,11 +1106,10 @@ export class ChatController {
    */
   mergeCanonicalHistory(canonical: readonly Message[]): void {
     const current = this.thread.value.messages;
-    const byId = new Map(current.map(message => [message.id, message]));
-    const canonicalIds = new Set(canonical.map(message => message.id));
-    const merged = [...canonical.map(message => byId.get(message.id) ?? message), ...current.filter(message => !canonicalIds.has(message.id))];
+    const merged = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, current);
     // The full history is now known, so later saves are complete snapshots again.
     this.partialHistory = false;
+    this.removedBeforeMerge.clear();
     if (merged.length === current.length) return;
     this.thread.value = { ...this.thread.value, messages: merged };
   }
@@ -1145,6 +1156,34 @@ export class ChatController {
       changed = true;
     }
     if (changed) this.persist();
+  }
+
+  /**
+   * Take on a restored thread state while keeping what arrived live during
+   * the read. Messages, queued sends and staged attachments merge by id:
+   * restored first, live copies win, live-only items follow. Anything removed
+   * while the read was pending stays removed.
+   */
+  adoptRestoredState(state: ThreadState): void {
+    // The backend owns the run, so the live run state stays.
+    const runState = this.runState.value;
+    const live = { messages: this.thread.value.messages, queue: this.queue.value, staged: this.staged.value };
+    const merger = new RestoredThreadMerger(this.removedBeforeMerge);
+    this.hydrate(state);
+    this.runState.value = runState;
+    this.queue.value = merger.list(this.queue.value, live.queue);
+    this.staged.value = merger.list(this.staged.value, live.staged);
+    this.thread.value = { ...this.thread.value, messages: merger.list(this.thread.value.messages, live.messages) };
+    this.removedBeforeMerge.clear();
+  }
+
+  /** Ids removed since the history was last complete (see adoptRestoredState). */
+  removalsBeforeMerge(): ReadonlySet<MessageId> {
+    return new Set(this.removedBeforeMerge);
+  }
+
+  private recordRemovals(ids: readonly MessageId[]): void {
+    if (this.partialHistory) for (const id of ids) this.removedBeforeMerge.add(id);
   }
 
   hydrate(state: ThreadState): void {
@@ -1219,9 +1258,10 @@ export class ChatController {
     this.thread.value = { ...this.thread.value, title };
   }
 
-  private fresh(): ThreadState {
+  /** With `existingId` the chat holds none of that thread's stored history yet, so it starts partial. */
+  private fresh(existingId?: ThreadId): ThreadState {
     const thread: Thread = {
-      id:        newThreadId(),
+      id:        existingId ?? newThreadId(),
       title:     'New chat',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1240,6 +1280,7 @@ export class ChatController {
       sidebar:          { historyOpen: false },
       connection:       'online',
       model:            DEFAULT_MODEL,
+      ...(existingId ? { partialHistory: true } : {}),
     };
   }
 }

@@ -185,6 +185,8 @@ import {
 } from './controller/useChatController';
 import { findModel }             from './services/ModelRegistry';
 
+import { RestoringThreadPersister } from './services/RestoringThreadPersister';
+import { ThreadDbRestore }          from './services/ThreadDbRestore';
 import { LocalStoragePersister } from './services/LocalStoragePersister';
 import { PersonaAdapter }        from './services/PersonaAdapter';
 
@@ -205,7 +207,7 @@ import { ChatDrawerState, type ChatDrawerTab } from './services/ChatDrawerState'
 import { useChatDrawerSetting } from './composables/useChatDrawerSetting';
 import type { Artifact } from './models/Artifact';
 import type { ChatPaneShowEvent } from '@pkg/shared/chatPane';
-import type { Thread }   from './models/Thread';
+import type { Thread, ThreadState } from './models/Thread';
 import { asThreadId, type ThreadId } from './types/chat';
 
 /**
@@ -265,7 +267,9 @@ const emit = defineEmits<{
 
 // ─── Registry + controller (single-source-of-truth root) ─────────
 const persister = new LocalStoragePersister();
-const registry  = new ThreadRegistry(persister);
+// Holds back saves of a tab's thread while it is restored from the database.
+const restoringPersister = new RestoringThreadPersister(persister);
+const registry  = new ThreadRegistry(restoringPersister);
 
 // Each tab remembers its last active thread. On mount, if a tabId is
 // provided and we can rehydrate a stored thread for it, reopen that
@@ -286,72 +290,41 @@ function initController(): ChatController {
       // localStorage miss — but the thread may still live in the durable
       // conversations DB backup. This is the normal case when reopening
       // from the History sidebar: threads scribed by the relay/mobile
-      // persistence path (or blobs the startup GC evicted for budget) never
-      // land in THIS renderer's localStorage. Spin up a provisional fresh
-      // controller so the tab mounts, then hydrate it in place from the DB.
-      // Only drop the pointer if the DB has nothing either — clearing it on
-      // a mere localStorage miss was the bug that made History reopen blank.
-      pendingRestoreId = storedId;
-      void hydrateFromDbBackup(storedId);
+      // persistence path (or blobs the cache GC evicted for budget) never
+      // land in THIS renderer's localStorage. Mount the tab empty UNDER ITS
+      // OWN THREAD ID (never a fresh one: backend sync appends and saves
+      // before the DB read returns, and a fresh id re-saved the whole recent
+      // history under a second row prefix). ThreadDbRestore holds its saves
+      // so placeholder state can't overwrite the stored thread, then merges
+      // the DB copy in.
+      restoreId = storedId;
     }
   }
   // Only a tab with no saved thread to restore starts brand new.
-  startedNewThread = !pendingRestoreId;
-  return registry.create({ tabId: props.tabId });
+  startedNewThread = !restoreId;
+  return registry.create({ tabId: props.tabId, ...(restoreId ? { threadId: restoreId } : {}) });
 }
 /** True when initController made a new thread rather than restoring this tab's saved one. */
 let startedNewThread = false;
 
-// Async DB-backup rehydration for a tab whose thread blob wasn't in
-// localStorage. Runs after initController returns; hydrates the live
-// controller in place (emits threadHydrated so the transcript renders),
-// or clears the now-confirmed-stale pointer if nothing is found.
-// While set, the provisional fresh thread must not overwrite the tab's
-// pointer — otherwise a failed/slow DB load permanently orphans the real
-// conversation behind an empty thread.
-let pendingRestoreId: ThreadId | null = null;
+// Set by initController when this tab's thread must be restored from the
+// database under its own id (see ThreadDbRestore).
+let restoreId: ThreadId | null = null;
 // Set once the human picks Default, a model or an agent in this tab. A slower
 // restore must not replace that newer choice with the saved one.
 let humanSelectedModel = false;
 
-async function hydrateFromDbBackup(id: ThreadId): Promise<void> {
-  // Restored tabs mount at app start, often before Postgres is reachable —
-  // retry a DB/IPC failure instead of treating it as "not found".
-  for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      const dbState = await persister.loadAsync(id);
-      pendingRestoreId = null;
-      if (dbState) {
-        // Don't clobber a conversation the user already started in the
-        // provisional thread while the load was in flight.
-        if (controller.thread.value.messages.length === 0) {
-          const pick = humanSelectedModel
-            ? { model: controller.model.value, providerId: controller.thread.value.providerId ?? null, agentId: controller.thread.value.agentId ?? null }
-            : null;
-          controller.hydrate(dbState);
-          if (pick) controller.selectForChat(pick.model, pick.providerId, pick.agentId);
-          else restoreSelectorFromThread();
-        }
-        if (props.tabId) persister.setTabThread(props.tabId, controller.thread.value.id);
-        return;
-      }
-      // Truly nowhere to load from — now it's safe to forget the pointer.
-      if (props.tabId) persister.clearTabThread(props.tabId);
-      return;
-    } catch (e) {
-      console.error(`[ChatPage] history DB rehydrate failed (attempt ${ attempt + 1 }):`, e);
-      await new Promise(resolve => setTimeout(resolve, 2_000 * (attempt + 1)));
-    }
-  }
-  // Leave the pointer intact so the next open can try again — unless the
-  // user already started a new conversation here, which must stay linked.
-  pendingRestoreId = null;
-  if (props.tabId && controller.thread.value.messages.length > 0) {
-    persister.setTabThread(props.tabId, controller.thread.value.id);
-  }
+/** Merge the restored DB copy into the open chat, keeping a model the human picked meanwhile. */
+function adoptRestoredThread(state: ThreadState): void {
+  const pick = humanSelectedModel
+    ? { model: controller.model.value, providerId: controller.thread.value.providerId ?? null, agentId: controller.thread.value.agentId ?? null }
+    : null;
+  controller.adoptRestoredState(state);
+  if (pick) controller.selectForChat(pick.model, pick.providerId, pick.agentId);
+  else restoreSelectorFromThread();
 }
 
-// Same bounded retry as hydrateFromDbBackup. A failure keeps the cached tail and the
+// Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
 // tab pointer; nothing else in the open chat (run, queue, staging, model) is touched.
 async function completeTailOnlyHistory(id: ThreadId): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -367,6 +340,20 @@ async function completeTailOnlyHistory(id: ThreadId): Promise<void> {
 }
 
 const controller = initController();
+const restore = restoreId
+  ? new ThreadDbRestore({
+    id:      restoreId,
+    chat:    controller,
+    holder:  restoringPersister,
+    store:   persister,
+    adopt:   adoptRestoredThread,
+    linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
+  })
+  : null;
+void restore?.run();
+// Closing the tab or quitting mid-restore saves the live state instead of losing it.
+const flushRestore = (): void => restore?.flush();
+onMounted(() => window.addEventListener('beforeunload', flushRestore));
 onMounted(async() => {
   const threadId = controller.thread.value.backendThreadId;
   if (!threadId) return;
@@ -539,6 +526,8 @@ function openSubAgentConversation(target: SubAgentConversationTarget): void {
 
 provide('chat:open-subagent-conversation', openSubAgentConversation);
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', flushRestore);
+  flushRestore();
   adapter.dispose();
   controller.dispose();
   modelSelector.dispose();
@@ -874,9 +863,9 @@ watch(() => registry.activeId.value, () => { /* noop — registry is reactive */
 // Persist tab→thread mapping so reopening this tab restores the last
 // thread that was active in it. We follow the controller's thread id
 // rather than registry.activeId so a thread swap inside the controller
-// (hydrate, rename, etc.) is recorded.
+// (hydrate, rename, etc.) is recorded. A restoring tab already runs under
+// its own stored id, and a /new during the read must move the pointer.
 watch(() => controller.thread.value.id, (newId) => {
-  if (pendingRestoreId && controller.thread.value.messages.length === 0) return;
   if (props.tabId && newId) persister.setTabThread(props.tabId, newId);
 }, { immediate: true });
 
@@ -887,6 +876,8 @@ watch(() => controller.thread.value.id, (newId) => {
 // Resets the controller to a fresh thread + tells the adapter to
 // clear its ChatInterface (thread id, queue, persona messages).
 function onNewChatEvent(): void {
+  // The thread being restored is still saved under its own id once its read settles.
+  restore?.detach();
   controller.newChat();
   adapter.newChat();
 }
