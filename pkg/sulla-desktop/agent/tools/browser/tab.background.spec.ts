@@ -44,11 +44,11 @@ class ListProbe extends ListTabsWorker {
   }
 }
 
-/** An agent running in its own thread, optionally bound to a graph owner. */
+/** An agent running in its own thread (null: no session), optionally bound to a graph owner. */
 class AgentProbe {
-  constructor(private readonly threadId: string, private readonly owner?: TabOwner) {}
+  constructor(private readonly threadId: string | null, private readonly owner?: TabOwner) {}
   private bind<T extends { setState(state: any): void }>(tool: T): T {
-    tool.setState({ metadata: { threadId: this.threadId } });
+    tool.setState({ metadata: this.threadId === null ? {} : { threadId: this.threadId } });
     return tool;
   }
 
@@ -175,6 +175,29 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
     expect(tabRegistry.getActiveAssetId()).toBe('graph-tab');
     const other = new AgentProbe('agent-a');
     expect(await other.clickWithoutAssetId()).toBeNull();
+  });
+
+  it('never falls back onto any tab another caller opened, not just its latest', async() => {
+    // risk: agent B drives agent A's logged-in session through A's older active tab
+    const a = new AgentProbe('agent-a');
+    await a.openTab('x', true);
+    await a.openTab('y', false);
+    expect(tabRegistry.getActiveAssetId()).toBe('x');
+    tabRegistry.close('human');
+    const b = new AgentProbe('agent-b');
+    expect(await b.clickWithoutAssetId()).toBeNull();
+    expect(await b.fillWithoutAssetId()).toBeNull();
+    expect(await a.clickWithoutAssetId()).toBe('y');
+  });
+
+  it('sessionless callers do not share one remembered tab', async() => {
+    // risk: two callers without a session act inside each other's background tab
+    const a = new AgentProbe(null);
+    const b = new AgentProbe(null);
+    await a.openTab('anon-tab', false);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(await b.clickWithoutAssetId()).toBe('human');
+    expect(await b.fillWithoutAssetId()).toBe('human');
   });
 
   it('falls back to the active tab once the caller\'s own tab is closed', async() => {
