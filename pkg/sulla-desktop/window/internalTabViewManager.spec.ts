@@ -469,4 +469,30 @@ describe('InternalTabViewManager', () => {
     instance.setVisible(owner, 'shown', false);
     expect(instance.reloadVisibleTab(owner, false)).toBe(false);
   });
+
+  it.each([false, true])('recovers a selected crashed tab through reload (force: %s)', force => {
+    // risk: a crashed selected tab must not fall back to reloading the shell; force reload must still bypass cache.
+    const owner = ownerWindow(303);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+
+    instance.activate(owner, 'crashed-selected', 'main', bounds, { mode: 'files' });
+    const tab = instance.tabs.get('crashed-selected');
+
+    tab.view.webContents.listeners['render-process-gone']();
+
+    expect(tab.visible).toBe(false);
+    expect(tab.crashed).toBe(true);
+    expect(instance.reloadVisibleTab(owner, force)).toBe(true);
+    expect(tab.crashed).toBe(false);
+    expect(tab.visible).toBe(true);
+
+    if (force) {
+      expect(tab.view.webContents.reloadIgnoringCache).toHaveBeenCalledOnce();
+      expect(tab.view.webContents.reload).not.toHaveBeenCalled();
+    } else {
+      expect(tab.view.webContents.reload).toHaveBeenCalledOnce();
+      expect(tab.view.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+    }
+  });
 });

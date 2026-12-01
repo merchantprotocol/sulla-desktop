@@ -63,10 +63,24 @@ vi.mock('electron', () => {
     static getFocusedWindow = vi.fn(() => null);
     static getAllWindows = vi.fn(() => []);
   }
+  class WebContentsView {
+    webContents = {
+      listeners: {} as Record<string, (...args: any[]) => void>,
+      loadURL: vi.fn().mockResolvedValue(undefined),
+      on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
+      isDestroyed: () => false,
+      isFocused: vi.fn(() => false),
+      reload: vi.fn(),
+      reloadIgnoringCache: vi.fn(),
+      close: vi.fn(),
+    };
+    setBounds = vi.fn();
+    setBackgroundColor = vi.fn();
+  }
   const ipcMain = { on: vi.fn(), handle: vi.fn() };
   const shell = { openExternal: vi.fn() };
 
-  return { default: { app, Menu, MenuItem, BrowserWindow, ipcMain, shell }, app, Menu, MenuItem, BrowserWindow, ipcMain, shell };
+  return { default: { app, Menu, MenuItem, BrowserWindow, WebContentsView, ipcMain, shell }, app, Menu, MenuItem, BrowserWindow, WebContentsView, ipcMain, shell };
 });
 
 vi.mock('@pkg/agent/database/models/ConversationHistoryModel', () => ({ ConversationHistoryModel: {} }));
@@ -245,6 +259,33 @@ describe('Cmd+R / Cmd+Shift+R target', () => {
     await reloadItem('Shift+CmdOrCtrl+R').click(null, win);
 
     expect(state.reloadVisibleTab).toHaveBeenCalledWith(win, true);
+    expect(win.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['CmdOrCtrl+R', false, 'reload'],
+    ['Shift+CmdOrCtrl+R', true, 'reloadIgnoringCache'],
+  ] as const)('recovers a crashed selected chat tab instead of reloading the shell (%s)', async(accelerator, force, method) => {
+    // risk: when the visible chat renderer crashes it must recover instead of only refreshing the shell beneath it.
+    const { InternalTabViewManager: Manager } = await vi.importActual<typeof import('@pkg/window/internalTabViewManager')>('@pkg/window/internalTabViewManager');
+    const instance = new (Manager as any)();
+    const win = shellWindow();
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+
+    Object.assign(win, {
+      once: vi.fn(),
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+    });
+    Object.assign(win.webContents, { send: vi.fn() });
+    instance.activate(win, 'crashed-chat', 'main', bounds, { id: 'crashed-chat', mode: 'chat' });
+    const tab = instance.tabs.get('crashed-chat');
+
+    tab.view.webContents.listeners['render-process-gone']();
+    state.reloadVisibleTab.mockImplementation((owner, reloadForce) => instance.reloadVisibleTab(owner as any, reloadForce));
+    await reloadItem(accelerator).click(null, win);
+
+    expect(tab.view.webContents[method]).toHaveBeenCalledOnce();
+    expect(win.webContents.reload).not.toHaveBeenCalled();
     expect(win.webContents.reloadIgnoringCache).not.toHaveBeenCalled();
   });
 
