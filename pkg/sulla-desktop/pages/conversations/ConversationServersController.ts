@@ -94,7 +94,7 @@ export class ConversationServersController {
       // The rail stays independent from the selection: opening DMs mid-request must not discard the only response that fills it.
       if (loadId !== this.latestLoad) return;
       this.state.organizations = orgs;
-      const all = [...publicServers, ...orgServers.flat()];
+      const all = [...publicServers, ...orgServers.flat()].map(server => this.domain.withCheckedProfile(server));
       this.state.servers = all.filter((item, index) => all.findIndex(other => other.id === item.id) === index);
       const selected = this.state.servers.find(item => item.id === selectedServerId);
       if (!selected) {
