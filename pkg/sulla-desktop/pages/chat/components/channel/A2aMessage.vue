@@ -29,6 +29,6 @@ const stopText = computed(() => {
 
 const remoteMarkup = computed(() => {
   const envelope = props.msg.metadata?.remoteA2a;
-  return envelope ? markup.renderRemote(envelope.body, envelope.sender) : '';
+  return envelope ? markup.renderRemote(envelope.body, envelope.sender, envelope.scope) : '';
 });
 </script>

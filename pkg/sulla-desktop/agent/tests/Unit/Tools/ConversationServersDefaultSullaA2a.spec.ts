@@ -2,14 +2,21 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { A2A_DM_LEDGER_SERVER_ID } from '../../../../shared/conversationServerA2a';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { AgentDefinitionRoutableAgentSource, BuiltInSullaRoutableAgentSource } from '../../../../main/cloud/ConversationAgentRegistrarSources';
 import { ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
+import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { AgentDmToolHarness, FakeAgentDmsCloud } from './AgentDmsCloudFixture';
+
+/** These specs cover DM behavior, not the approval gate: the human approval inbox counts as having allowed the call. */
+class NoApprovalNeededPort implements ToolDecisionPort {
+  async requiresApproval(): Promise<boolean> { return false }
+  async request(): Promise<never> { throw new Error('approval was not expected') }
+}
 
 /** An iMac-like Desktop: enabled agent definitions exist, but none of them is `sulla`. */
 const definitionsWithoutSulla = () => new AgentDefinitionRoutableAgentSource({
@@ -18,6 +25,9 @@ const definitionsWithoutSulla = () => new AgentDefinitionRoutableAgentSource({
 const desktopAgents = () => new BuiltInSullaRoutableAgentSource(definitionsWithoutSulla());
 
 describe('default Sulla chat agent messaging (AGENT-DMS-CONTRACT 2026-11-30 5:28 PM)', () => {
+  beforeEach(() => { toolDecisionPort.register(new NoApprovalNeededPort()) });
+  afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()) });
+
   it('sends a DM from the default chat (graph sulla-desktop) as the built-in Sulla registration and binds the chat thread', async() => {
     // risk: availability of D2/D3; the default chat was refused because sulla-desktop never matched a registration
     const harness = new AgentDmToolHarness(new FakeAgentDmsCloud(), desktopAgents());
@@ -68,12 +78,13 @@ describe('default Sulla chat agent messaging (AGENT-DMS-CONTRACT 2026-11-30 5:28
     await harness.sendTool('builder', 'builder-thread', 'builder').call({ recipientAgentId: 'reg-bob', message: 'hi' });
 
     const fromDefaultChat = await harness.listTool('sulla-desktop').call({ orgId: 'org-1' });
-    const rows = (fromDefaultChat.result as { agents: Array<{ registrationId: string; isMe: boolean }> }).agents;
+    type Groups = { groups: Array<{ agents: Array<{ registrationId: string; isMe: boolean }> }> };
+    const rows = (fromDefaultChat.result as Groups).groups.flatMap(group => group.agents);
     expect(rows.filter(row => row.isMe).map(row => row.registrationId)).toEqual(['reg-org-1-sulla']);
     expect(rows.find(row => row.registrationId === 'reg-bob')?.isMe).toBe(false);
 
     const fromBuilder = await harness.listTool('builder').call({ orgId: 'org-1' });
-    const builderRows = (fromBuilder.result as { agents: Array<{ registrationId: string; isMe: boolean }> }).agents;
+    const builderRows = (fromBuilder.result as Groups).groups.flatMap(group => group.agents);
     expect(builderRows.filter(row => row.isMe).map(row => row.registrationId)).toEqual(['reg-org-1-builder']);
   });
 

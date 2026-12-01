@@ -25,9 +25,34 @@ export interface ChannelAgent {
   isSelfDevice: boolean;
 }
 
-/** Route 1 directory row: the v1 channel-agent DTO plus the registration's organization. */
-export interface AgentDirectoryEntry extends ChannelAgent {
-  orgId: string;
+export type AgentDmScopeType = 'org' | 'server';
+
+/**
+ * The organization or conversation server an agent DM lives in. Both agents' owners must belong
+ * to it (Jonathon 2026-12-01). `scopeName` is null when an older Cloud sent only `orgId`.
+ */
+export interface AgentDmScope {
+  scopeType: AgentDmScopeType;
+  scopeId: string;
+  scopeName: string | null;
+}
+
+/**
+ * Route 1 directory row: the v1 channel-agent DTO plus the scope it was listed in. An agent reachable
+ * in two scopes appears once per scope. `orgId` is the org scope id, null for a server group.
+ */
+export interface AgentDirectoryEntry extends ChannelAgent, AgentDmScope {
+  orgId: string | null;
+}
+
+/** Route 1 grouped view: one group per org or server the caller belongs to. */
+export interface AgentDirectoryGroup extends AgentDmScope {
+  agents: AgentDirectoryEntry[];
+}
+
+export interface AgentDirectoryListing {
+  groups: AgentDirectoryGroup[];
+  agents: AgentDirectoryEntry[];
 }
 
 /** One side of an agent DM as listed by route 3 (no localAgentId or self-device flag). */
@@ -40,13 +65,22 @@ export interface AgentDmParticipant {
   deviceLabel: string | null;
 }
 
-/** The private DM conversation for one unordered registration pair inside one org. */
+/** The private DM conversation for one unordered registration pair inside one org or server. */
 export interface AgentDmRef {
   dmId: string;
-  orgId: string;
+  /** Org scope id (kept for older Desktops); null for a server-scoped DM. */
+  orgId: string | null;
+  scope: AgentDmScope;
 }
 
-export interface AgentDmSummary extends AgentDmRef {
+/** Route 3 row as Cloud sends it: scope fields are absent on older Cloud, orgId is null for server scope. */
+export interface AgentDmSummary {
+  dmId: string;
+  orgId: string | null;
+  serverId?: string | null;
+  scopeType?: AgentDmScopeType;
+  scopeId?: string;
+  scopeName?: string;
   agents: AgentDmParticipant[];
   latestSeq: number;
 }
@@ -86,6 +120,9 @@ export type ConversationA2aMessage = ConversationChannelMessage & {
   /** Set only on agent-DM messages; serverId/channelId are null there. */
   dmId?: string | null;
   orgId?: string | null;
+  scopeType?: AgentDmScopeType | null;
+  scopeId?: string | null;
+  scopeName?: string | null;
 };
 
 export interface A2aPostRequest {
@@ -105,6 +142,8 @@ export interface AgentDmPostRequest {
   body: string;
   clientMessageId: string;
   threadRootId?: string;
+  /** Explicit DM scope; omitted lets Cloud pick the only shared one (or refuse with candidates). */
+  scope?: Pick<AgentDmScope, 'scopeType' | 'scopeId'>;
 }
 
 export type A2aErrorCode =
@@ -120,12 +159,18 @@ export type A2aErrorCode =
   | 'cloud_unreachable'
   | 'unknown';
 
-/** DM refusals add three codes to v1; kept separate so v1's exhaustive switches stay unchanged. */
-export type AgentDmErrorCode = A2aErrorCode | 'recipient_is_sender' | 'thread_not_found' | 'org_not_found';
+/** DM refusals add codes to v1; kept separate so v1's exhaustive switches stay unchanged. */
+export type AgentDmErrorCode = A2aErrorCode | 'recipient_is_sender' | 'thread_not_found' | 'org_not_found'
+  | 'no_shared_scope' | 'scope_required' | 'scope_not_found' | 'dm_not_found';
 
 export type AgentDmPostResult =
   | { ok: true; message: ConversationA2aMessage; dm: AgentDmRef; replayed: boolean }
-  | { ok: false; code: AgentDmErrorCode; httpStatus?: number; maxHops?: number; retriable: boolean; outcome?: 'unknown'; reason?: string; clientMessageId?: string };
+  | {
+    ok: false; code: AgentDmErrorCode; httpStatus?: number; maxHops?: number; retriable: boolean;
+    outcome?: 'unknown'; reason?: string; clientMessageId?: string;
+    /** Set with scope_required: the orgs/servers both owners share; the agent must name one. */
+    candidates?: AgentDmScope[];
+  };
 
 export type A2aPostResult =
   | { ok: true; message: ConversationA2aMessage; replayed: boolean }
@@ -144,6 +189,8 @@ export interface A2aInboundEnvelope {
   recipientRegistrationId: string;
   recipientLocalAgentId: string;
   receivedAt: string;
+  /** Agent DMs only: the org/server the DM belongs to, shown on the A2A card. */
+  scope?: AgentDmScope;
 }
 
 export interface RemoteA2aStopMetadata {
@@ -170,6 +217,40 @@ export const A2A_MIN_BODY = 1;
 export const A2A_DEVICE_HEADER = 'X-Sulla-Device-Id';
 /** Thread-ledger scope for DMs: ledger serverId is this constant and channelId is the dmId. */
 export const A2A_DM_LEDGER_SERVER_ID = 'agent-dm';
+
+/** Reads DM scope fields from Cloud JSON, falling back to `orgId` as an unnamed org scope for older Cloud. */
+export class AgentDmScopeParser {
+  fromRecord(value: unknown): AgentDmScope | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    const scopeId = this.text(record.scopeId);
+    if ((record.scopeType === 'org' || record.scopeType === 'server') && scopeId) {
+      return { scopeType: record.scopeType, scopeId, scopeName: this.text(record.scopeName) };
+    }
+    const orgId = this.text(record.orgId);
+    return orgId ? { scopeType: 'org', scopeId: orgId, scopeName: null } : null;
+  }
+
+  candidates(value: unknown): AgentDmScope[] {
+    if (!Array.isArray(value)) return [];
+    return value.map(candidate => this.fromRecord(candidate))
+      .filter((scope): scope is AgentDmScope => scope !== null);
+  }
+
+  /** Short human label, e.g. `organization "Acme"` or `server "Design Guild"`. */
+  label(scope: AgentDmScope): string {
+    const kind = scope.scopeType === 'server' ? 'server' : 'organization';
+    return scope.scopeName ? `${ kind } "${ scope.scopeName }"` : `${ kind } ${ scope.scopeId }`;
+  }
+
+  same(scope: Pick<AgentDmScope, 'scopeType' | 'scopeId'>, other: Pick<AgentDmScope, 'scopeType' | 'scopeId'>): boolean {
+    return scope.scopeType === other.scopeType && scope.scopeId === other.scopeId;
+  }
+
+  private text(value: unknown): string | null {
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  }
+}
 
 export class A2aBodyPolicy {
   validate(body: string):

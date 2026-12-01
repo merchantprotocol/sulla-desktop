@@ -2,13 +2,20 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServerA2aThreadLedgerRepository } from '../../../services/ConversationServerA2aCursorRepository';
 import { ConversationServerA2aThreadLedgerProvider } from '../../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import { ConversationServersListAgentsTool, ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
+import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
+
+/** These specs cover messaging behavior, not the approval gate: the human approval inbox counts as having allowed the call. */
+class NoApprovalNeededPort implements ToolDecisionPort {
+  async requiresApproval(): Promise<boolean> { return false }
+  async request(): Promise<never> { throw new Error('approval was not expected') }
+}
 
 type RequestCapture = { method: string; path: string; body?: Record<string, unknown> };
 
@@ -80,6 +87,9 @@ class ConversationServersHttpFixture {
 }
 
 describe('conversation_servers agent tools', () => {
+  beforeEach(() => { toolDecisionPort.register(new NoApprovalNeededPort()) });
+  afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()) });
+
   it('lists channel agents with person, agent, device, registration, and self-device labels', async() => {
     // risk: data accuracy; a sender must see the actual recipient identity and device before addressing a message
     const fixture = new ConversationServersHttpFixture();

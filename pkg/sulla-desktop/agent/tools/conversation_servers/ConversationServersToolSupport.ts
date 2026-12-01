@@ -115,6 +115,7 @@ export class ConversationServersToolSupport {
       case 'session_expired': return this.failure('Could not list agents: your Sulla Cloud session expired. Sign in again.');
       case 'not_found': return this.failure('Could not list agents: the channel or server was not found, or you are not a member.');
       case 'org_not_found': return this.failure('Could not list agents: that organization was not found, or you are not a member.');
+      case 'scope_not_found': return this.failure('Could not list agents: that organization or server was not found, or you are not a member.');
       case 'cloud_unreachable': return this.failure('Could not list agents: Cloud is unreachable. Try again after Cloud reconnects.');
       default: return this.failure(`Could not list agents: Cloud refused the request${ error.httpStatus ? ` (HTTP ${ error.httpStatus })` : '' }.`);
       }
@@ -151,6 +152,10 @@ export class ConversationServersToolSupport {
     case 'recipient_is_sender': return this.failure('Not sent: an agent cannot send a direct message to itself. Choose a different recipient agent.');
     case 'thread_not_found': return this.failure('Not sent: that thread was not found in this direct conversation. Omit threadRootId to start a new thread, or use the threadRootId you were given.');
     case 'org_not_found': return this.failure('Not sent: that organization was not found, or you are not a member.');
+    case 'no_shared_scope': return this.failure('Not sent: both agents\' owners must share an organization or server, and you and this agent\'s owner share none. Direct messages always go through an organization or server you both belong to.');
+    case 'scope_required': return this.failure('Not sent: you and this agent\'s owner share more than one organization or server, so name the one this message belongs to (scopeType and scopeId from conversation_servers/list_agents).');
+    case 'scope_not_found': return this.failure('Not sent: that organization or server is not one both agents\' owners belong to. Use a scope this agent is listed under in conversation_servers/list_agents.');
+    case 'dm_not_found':
     case 'not_found': return this.failure(scope === 'dm'
       ? 'Not sent: this direct conversation was not found, or you are not one of its agents.'
       : 'Not sent: this channel or server was not found, or you are not a member.');
