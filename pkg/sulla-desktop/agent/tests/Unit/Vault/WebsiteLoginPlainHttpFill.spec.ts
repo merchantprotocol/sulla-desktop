@@ -157,6 +157,9 @@ class FakeTabs {
 }
 
 class InMemoryWebsiteLoginService {
+  llmAccess = 'autofill';
+  agents: string[] = ['qa-agent'];
+
   constructor(private readonly savedUrl: string) {}
   async initialize(): Promise<void> {}
   async getAccounts(): Promise<IntegrationAccount[]> {
@@ -164,7 +167,7 @@ class InMemoryWebsiteLoginService {
   }
 
   async getIntegrationValue(_integrationId: string, property: string): Promise<IntegrationValue | null> {
-    const values: Record<string, string> = { website_url: this.savedUrl, llm_access: 'autofill', agents: JSON.stringify(['qa-agent']) };
+    const values: Record<string, string> = { website_url: this.savedUrl, llm_access: this.llmAccess, agents: JSON.stringify(this.agents) };
     const value = values[property];
     return value === undefined ? null : {
       value_id: -1, integration_id: 'website', account_id: 'account-17', property, value, is_default: false, created_at: new Date(0), updated_at: new Date(0),
@@ -194,9 +197,14 @@ class InMemoryFillBroker {
   }
 }
 
+/** Identity as #3246 resolves it: verified broker claim, else graph agentId; routedAgentId is only a routing hint. */
 class TestVaultAutofillWorker extends VaultAutofillWorker {
+  metadata: Record<string, unknown> = { agentId: 'qa-agent', wsChannel: 'sulla-desktop' };
+  verifiedAgentId: string | null = null;
+
   async fill(input: unknown) {
-    this.setState({ metadata: { routedAgentId: 'qa-agent' } } as any);
+    this.setState({ metadata: this.metadata } as any);
+    this.executionContext = (this.verifiedAgentId ? { agent_id: this.verifiedAgentId } : undefined) as any;
     return this._validatedCall(input);
   }
 }
@@ -211,7 +219,7 @@ function setup(savedUrl: string, targetUrl: string) {
     () => websiteService, tabs as any, () => true, access, () => broker, new WebsiteLoginMetadata(), singleFlight,
   );
   const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess());
-  return { page, broker, worker, handler: handlerFactory(service, new AgentCredentialAccess()) };
+  return { page, broker, service, worker, handler: handlerFactory(service, new AgentCredentialAccess()) };
 }
 
 function loggedText(): string {
@@ -307,6 +315,60 @@ describe('Website login fill on plain-http pages (A8)', () => {
     expect(result.result).toMatchObject({ filled: false, reason: 'fill_failed' });
     expect(page.isolatedRuns).toHaveLength(0);
     expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: sign-in — a same-host http page is never refused as "not secure" (A8)
+  it('reports fill_failed, never insecure_page, when a same-host http page has no login form', async() => {
+    const { page, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    page.form.inputs.length = 0;
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'fill_failed' });
+    expect(JSON.stringify(result)).not.toContain('insecure_page');
+    expect(String(result.error)).not.toContain('not secure');
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: permissions — the http path uses the same agent identity as #3246 (routedAgentId is not identity)
+  it('refuses on http when only the chat-routing hint names an allowed agent', async() => {
+    const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    worker.metadata = { routedAgentId: 'qa-agent', wsChannel: 'sulla-desktop' };
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'policy_denied' });
+    expect(broker.requests).toHaveLength(0);
+    expect(page.isolatedRuns).toHaveLength(0);
+    expect(page.passwordInput.value).toBe('');
+  });
+
+  // risk: permissions — the verified broker claim outranks the graph agentId on the http path
+  it.each([
+    ['claim outside the allow-list', 'other-agent', 'qa-agent', false],
+    ['claim inside the allow-list', 'qa-agent', 'other-agent', true],
+  ])('on http, a verified %s decides the fill', async(_label, claim, graphAgentId, fills) => {
+    const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    worker.metadata = { agentId: graphAgentId, wsChannel: 'sulla-desktop' };
+    worker.verifiedAgentId = claim;
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject(fills ? { filled: true } : { filled: false, reason: 'policy_denied' });
+    expect(broker.requests).toHaveLength(fills ? 1 : 0);
+    expect(page.passwordInput.value).toBe(fills ? password : '');
+  });
+
+  // risk: permissions — the human's access level governs the http fill like the https one
+  it.each(['none', 'metadata'])('refuses on http when the login allows only %s', async(level) => {
+    const { page, broker, service, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
+    service.llmAccess = level;
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'policy_denied' });
+    expect(broker.requests).toHaveLength(0);
+    expect(page.isolatedRuns).toHaveLength(0);
   });
 
   // risk: https behaviour must not change — still the page-key path in the page
