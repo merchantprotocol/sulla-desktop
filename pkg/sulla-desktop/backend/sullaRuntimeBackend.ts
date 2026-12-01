@@ -72,6 +72,7 @@ import SULLA_DOCKER_COMPOSE from '@pkg/assets/sulla-docker-compose.yaml';
 import * as settingsImpl from '@pkg/config/settingsImpl';
 import { readExistingDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { firstRunTrace } from '@pkg/main/firstRun/firstRunTrace';
+import { eventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
 import mainEvents from '@pkg/main/mainEvents';
 import { refreshVaultPinnedSessions } from '@pkg/main/vaultTls';
 import { refreshFilesPinnedSessions } from '@pkg/main/sullaFilesTls';
@@ -302,6 +303,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   #sullaRuntime?: NativeRuntime;
   #sullaRuntimeForwarder?: SullaRuntimePortForwarder;
   #guestClockSyncCoordinator?: GuestClockSyncCoordinator;
+  /** Dark wakes never reach powerMonitor 'resume'; the lag monitor reports them instead. */
+  #stopMissedWakeResync?: () => void;
   private readonly handleHostResume = () => {
     if (!this.#sullaRuntime) return;
     void this.#guestClockSyncCoordinator?.syncNow('host-resume').catch(() => undefined);
@@ -636,6 +639,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   async start(config_: BackendSettings): Promise<void> {
     Electron.powerMonitor.removeListener('resume', this.handleHostResume);
     Electron.powerMonitor.on('resume', this.handleHostResume);
+    this.#stopMissedWakeResync?.();
+    this.#stopMissedWakeResync = eventLoopLagMonitor.onSystemSleep(this.handleHostResume);
     const config = this.cfg = clone(config_);
     const managedServicesGeneration = this.beginManagedServicesGeneration();
 
@@ -2322,6 +2327,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
   async stop(): Promise<void> {
     Electron.powerMonitor.removeListener('resume', this.handleHostResume);
+    this.#stopMissedWakeResync?.();
+    this.#stopMissedWakeResync = undefined;
     // When we manually call stop, the subprocess will terminate, which will
     // cause stop to get called again.  Prevent the reentrancy.
     // If we're in the middle of starting, also ignore the call to stop (from
