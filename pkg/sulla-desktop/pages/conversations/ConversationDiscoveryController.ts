@@ -5,8 +5,9 @@
 import { reactive } from 'vue';
 import type { ConversationDiscoveryMembershipFailure } from '../../shared/conversationDiscoveryContract';
 import type { ConversationDiscoveryGateway } from './ConversationDiscoveryGateway';
+import { DiscoveryCategoryMenu } from './DiscoveryCategoryMenu';
 import { DiscoveryDirectoryModel } from './DiscoveryDirectoryModel';
-import type { ConversationServerDiscoveryProps } from './components/ConversationServerDiscovery.types';
+import type { ConversationServerDiscoveryProps, DiscoveryCategoryFilter, DiscoveryCategoryItem } from './components/ConversationServerDiscovery.types';
 
 /**
  * Drives the Discover view and every Join: listed public servers, search, join, invite links, and the
@@ -14,23 +15,28 @@ import type { ConversationServerDiscoveryProps } from './components/Conversation
  * request runs at a time; a successful one hands the server id to the page so it can open it.
  */
 export class ConversationDiscoveryController {
-  readonly state = reactive({ loadState: 'loading' as ConversationServerDiscoveryProps['state'], query: '', pendingServerId: null as string | null, inviteBusy: false, message: '', inviteMessage: '', version: 0 });
+  readonly state = reactive({
+    loadState: 'loading' as ConversationServerDiscoveryProps['state'], query: '', category: 'featured' as DiscoveryCategoryFilter,
+    pendingServerId: null as string | null, inviteBusy: false, message: '', inviteMessage: '', version: 0,
+  });
   private latestLoad = 0;
 
   constructor(
     private readonly gateway: Pick<ConversationDiscoveryGateway, 'discover' | 'join' | 'redeemInvite'>,
     private readonly directory: DiscoveryDirectoryModel = new DiscoveryDirectoryModel(),
     private readonly knownJoined: () => readonly string[] = () => [],
+    private readonly categoryMenu: DiscoveryCategoryMenu = new DiscoveryCategoryMenu(),
   ) {}
 
   props(): ConversationServerDiscoveryProps {
     void this.state.version; // the directory model is a plain class; the version tracks its changes
     return {
       state: this.state.loadState,
-      sections: this.directory.sections(this.state.query),
-      groups: this.directory.groups(this.state.query),
+      sections: this.directory.sections(this.state.query, this.state.category),
+      groups: this.directory.groups(this.state.query, this.state.category),
       heroTiles: this.directory.heroTiles(),
       query: this.state.query,
+      category: this.state.category,
       pendingServerId: this.state.pendingServerId,
       inviteBusy: this.state.inviteBusy,
       message: this.state.message,
@@ -55,6 +61,12 @@ export class ConversationDiscoveryController {
   }
 
   setQuery(query: string): void { this.state.query = query; }
+
+  /** The Discover sidebar's rows, with the selected one marked. */
+  categories(): DiscoveryCategoryItem[] { return this.categoryMenu.items(this.state.category); }
+
+  /** Filters locally: the directory already holds every listed server, so a category needs no refetch. */
+  setCategory(category: unknown): void { this.state.category = this.categoryMenu.normalize(category); }
 
   /**
    * Servers the viewer already belongs to (owner, or Cloud's `joined: true` on the rail) show Joined/Open

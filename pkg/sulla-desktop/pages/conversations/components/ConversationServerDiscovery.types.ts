@@ -2,8 +2,29 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { ConversationServerCategory } from '../../../shared/conversationServerProfileContract';
+
 /** Neutral banner/icon tone index; picked from the server id, never from fixture colours. */
 export type DiscoveryTone = 0 | 1 | 2 | 3 | 4 | 5;
+
+/** One tag pill on a Discover card, in the mockup's order: agent policy, public a2a, category. */
+export interface DiscoveryCardTag {
+  /** `agent` = the mockup's .pill.agent, `a2a` = .pill.acc with the eye icon, `category` = .pill.idle. */
+  readonly kind: 'agent' | 'a2a' | 'category';
+  readonly label: string;
+}
+
+/** The Discover sidebar filter: Featured (every listed server) or one Cloud category. */
+export type DiscoveryCategoryFilter = 'featured' | ConversationServerCategory;
+
+/** One row of the Discover sidebar's category list. */
+export interface DiscoveryCategoryItem {
+  readonly key: DiscoveryCategoryFilter;
+  readonly label: string;
+  /** The mockup's row glyph: compass for Featured, link for Agents and a2a, # for the rest. */
+  readonly icon: 'compass' | 'link' | 'hash';
+  readonly selected: boolean;
+}
 
 /** One real, listed public server as the Discover grid shows it. */
 export interface DiscoveryServerCard {
@@ -18,6 +39,12 @@ export interface DiscoveryServerCard {
   readonly popularityRank: number | null;
   /** "4,812 members" from Cloud's real member count, or null when Cloud sent none; the card draws no count row then. */
   readonly memberCountLabel: string | null;
+  /** "312 online", only when Cloud's presence answered for this server; null draws no online text (never a fake 0). */
+  readonly onlineCountLabel: string | null;
+  /** Owner-written description, or null on servers without one (older Cloud or legacy rows). */
+  readonly description: string | null;
+  readonly category: ConversationServerCategory | null;
+  readonly tags: readonly DiscoveryCardTag[];
 }
 
 /** One Discover section as the grid draws it. Sections with no cards are never produced. */
@@ -49,6 +76,8 @@ export interface ConversationServerDiscoveryProps {
   /** Up to six real listed servers for the hero tiles; empty hides the tiles. */
   readonly heroTiles: readonly DiscoveryServerCard[];
   readonly query: string;
+  /** The sidebar's selected category; anything but Featured narrows every section to that category. */
+  readonly category: DiscoveryCategoryFilter;
   /** Server id whose Join request is in flight; disables every Join button. */
   readonly pendingServerId: string | null;
   readonly inviteBusy: boolean;

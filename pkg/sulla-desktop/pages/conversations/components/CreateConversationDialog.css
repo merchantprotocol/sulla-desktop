@@ -42,10 +42,12 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .mtabs button.on{background:var(--accent-soft);color:var(--accent-2);font-weight:600}
 .fld{display:grid;gap:5px}
 .fld>label,.fld>.fl{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim)}
-.fld input[type=text],.fld select{padding:7px 10px;border:1px solid var(--line-2);border-radius:8px;background:var(--card-solid);font-size:13px;outline:0;font-family:inherit;color:var(--text)}
-.fld input[type=text]:focus,.fld select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.fld input[type=text],.fld select,.fld textarea{padding:7px 10px;border:1px solid var(--line-2);border-radius:8px;background:var(--card-solid);font-size:13px;outline:0;font-family:inherit;color:var(--text)}
+.fld input[type=text]:focus,.fld select:focus,.fld textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .fld .help{font-size:11.5px;color:var(--muted)}
 .fld .help.err,.mfoot .err{color:var(--bad)}
+.fld textarea{resize:vertical;min-height:44px;line-height:1.4}
+.fld .help.count{justify-self:end;font-variant-numeric:tabular-nums}
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .opts.three{grid-template-columns:repeat(3,1fr)}
 .opt{display:flex;gap:9px;align-items:flex-start;text-align:left;padding:10px 11px;border:1px solid var(--line-2);border-radius:10px;background:var(--card-solid)}

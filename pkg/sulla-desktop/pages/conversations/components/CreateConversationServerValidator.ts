@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { ConversationServerProfileRules } from '../../../shared/conversationServerProfileContract';
 import type {
   ConversationOrganizationOption,
   CreateConversationServerRequest,
@@ -14,13 +15,21 @@ export interface CreateConversationServerDraft {
   name: string;
   visibility: unknown;
   orgId: string;
+  description?: string;
+  category?: unknown;
+  discoverability?: unknown;
+  agentPosting?: unknown;
+  a2aChannel?: boolean;
 }
 
-/** Validates the server-create fields the current IPC contract can persist. */
+/**
+ * Validates the server dialog against Cloud's rules (shared with the IPC boundary): 1–80 character names,
+ * descriptions up to 280 characters, and a description plus category before a public server is listed.
+ */
 export class CreateConversationServerValidator {
   constructor(
     private readonly gate: ConversationCreateSubmitGate = new ConversationCreateSubmitGate(),
-    private readonly maximumNameLength = 100,
+    private readonly rules: ConversationServerProfileRules = new ConversationServerProfileRules(),
   ) {}
 
   validate(
@@ -29,14 +38,11 @@ export class CreateConversationServerValidator {
   ): CreateConversationServerValidationResult {
     const name = draft.name.trim();
     if (!name) return this.failure('name', 'Enter a server name.');
-    if (name.length > this.maximumNameLength) {
-      return this.failure('name', `Server names can be up to ${this.maximumNameLength} characters.`);
+    if (!this.rules.name(name)) {
+      return this.failure('name', `Server names can be up to ${ ConversationServerProfileRules.NAME_LIMIT } characters.`);
     }
 
-    if (draft.visibility === 'public') {
-      const request: CreateConversationServerRequest = { name, visibility: 'public' };
-      return { valid: true, request };
-    }
+    if (draft.visibility === 'public') return this.validatePublic(draft, name);
 
     if (draft.visibility !== 'organization') {
       return this.failure('visibility', 'Choose a server type.');
@@ -47,6 +53,7 @@ export class CreateConversationServerValidator {
       return this.failure('organization', 'Choose an organization you belong to.');
     }
 
+    // Org servers are the org's singleton: profile choices are never sent from Create (use Server settings).
     const request: CreateConversationServerRequest = { name, visibility: 'organization', orgId };
     return { valid: true, request };
   }
@@ -77,6 +84,28 @@ export class CreateConversationServerValidator {
 
   get isSubmitting(): boolean {
     return this.gate.isClaimed;
+  }
+
+  private validatePublic(draft: CreateConversationServerDraft, name: string): CreateConversationServerValidationResult {
+    const description = this.rules.description(draft.description ?? '');
+    if (description === null) {
+      return this.failure('description', `Descriptions can be up to ${ ConversationServerProfileRules.DESCRIPTION_LIMIT } characters.`);
+    }
+    const rawCategory = draft.category;
+    const category = rawCategory === '' || rawCategory === undefined || rawCategory === null ? null : this.rules.isCategory(rawCategory) ? rawCategory : undefined;
+    if (category === undefined) return this.failure('category', 'Choose a category.');
+    const discovery = draft.discoverability ?? 'listed';
+    if (!this.rules.isFindability(discovery)) return this.failure('visibility', 'Choose who can find it.');
+    const agentPolicy = draft.agentPosting ?? 'mention';
+    if (!this.rules.isAgentPolicy(agentPolicy)) return this.failure('submit', 'Choose whether agents can post.');
+    if (discovery === 'listed') {
+      if (!description) return this.failure('description', 'Add a description so people know what the server is for before it is listed.');
+      if (!category) return this.failure('category', 'Choose a category to list the server in Discover.');
+    }
+    const request: CreateConversationServerRequest = {
+      name, visibility: 'public', description, category, discovery, agentPolicy, a2aEnabled: draft.a2aChannel ?? true,
+    };
+    return { valid: true, request };
   }
 
   private failure(

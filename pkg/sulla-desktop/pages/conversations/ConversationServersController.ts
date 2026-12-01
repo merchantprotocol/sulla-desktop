@@ -10,6 +10,7 @@ import type { ConversationNamedPerson } from './ConversationMemberNames';
 import { ConversationServersData, type ConversationChannel, type ConversationServer, type ConversationServerMember, type NotificationLevel } from './ConversationServersData';
 import type { ConversationOrganization, ConversationServersIpc, ConversationUnreadRow } from './ConversationServersIpc';
 import type { CreateConversationServerRequest } from './components/CreateConversationServerDialog.types';
+import type { ConversationServerProfileSaveOutcome } from '../../shared/conversationServerProfileContract';
 import { ConversationRoleNormalizer } from './ConversationRoleNormalizer';
 
 export interface ConversationChannelCreator { createChannel(input: ConversationChannelCreateInput): Promise<ConversationChannelCreated> }
@@ -93,7 +94,7 @@ export class ConversationServersController {
       // The rail stays independent from the selection: opening DMs mid-request must not discard the only response that fills it.
       if (loadId !== this.latestLoad) return;
       this.state.organizations = orgs;
-      const all = [...publicServers, ...orgServers.flat()];
+      const all = [...publicServers, ...orgServers.flat()].map(server => this.domain.withCheckedProfile(server));
       this.state.servers = all.filter((item, index) => all.findIndex(other => other.id === item.id) === index);
       const selected = this.state.servers.find(item => item.id === selectedServerId);
       if (!selected) {
@@ -158,16 +159,22 @@ export class ConversationServersController {
 
   dismissNotice(): void { this.state.notice = ''; }
 
-  /** Creates a server and opens it. Returns true when the dialog may close. */
-  async createServer(request: CreateConversationServerRequest): Promise<boolean> {
+  /**
+   * Creates a server and opens it. Returns true when the dialog may close. `profileNotice` turns Cloud's
+   * profile outcome into the notice shown on the new server (empty when the profile was saved or not applicable).
+   */
+  async createServer(request: CreateConversationServerRequest, profileNotice: (outcome?: ConversationServerProfileSaveOutcome) => string = () => ''): Promise<boolean> {
     if (this.state.creatingServer) return false;
     this.state.creatingServer = true;
     this.state.createServerError = '';
     try {
       const result = await this.ipc.createServer(request);
-      const created = 'server' in result ? result.server : result;
+      const created = 'id' in result ? result : result.server;
+      const outcome = 'profile' in result ? result.profile : undefined;
       await this.load();
       if (created?.id) this.selectServer(created.id);
+      const notice = profileNotice(outcome);
+      if (notice) this.state.notice = notice;
       return true;
     } catch (cause) {
       this.state.createServerError = cause instanceof Error && cause.message ? cause.message : 'Could not create the server.';

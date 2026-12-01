@@ -27,6 +27,12 @@ export interface ConversationChannelSidebarServerViewModel {
   connectionStatus?: 'connected' | 'connecting' | 'offline';
 }
 
+/** The cog panel's "Server profile" summary; present only for owners and admins, who may edit it. */
+export interface ConversationChannelSidebarProfileViewModel {
+  /** One short line per setting, e.g. "Listed in Discover · Developers". "Not set" when Cloud sent nothing. */
+  lines: readonly string[];
+}
+
 export interface ConversationChannelSidebarChannelViewModel {
   id: string;
   name: string;
@@ -51,5 +57,7 @@ export interface ConversationChannelSidebarProps {
   selectedChannelId: string;
   canCreateChannels?: boolean;
   serverSettingsOpen?: boolean;
+  /** Owners/admins only: the Server profile section in the server settings panel. */
+  serverProfile?: ConversationChannelSidebarProfileViewModel | null;
   footer?: ConversationSidebarIdentity | null;
 }

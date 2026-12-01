@@ -26,4 +26,14 @@ describe('ConversationServersData', () => {
     expect(data.mentionToken('user-1')).toBe('<@user-1>');
   });
 
+  it('keeps a rail server\'s profile fields only when they pass the shared profile rules', () => {
+    // risk: data accuracy; a malformed Cloud value must never seed the settings form as if it were stored
+    const data = new ConversationServersData();
+    const base: ConversationServer = { id: 's1', name: 'Recipes', visibility: 'public', ownerUserId: 'owner', notificationDefault: 'all' };
+    const good = { ...base, description: 'Swap', category: 'creators', discovery: 'listed', agentPolicy: 'mention', a2aEnabled: true } as ConversationServer;
+    expect(data.withCheckedProfile(good)).toEqual(good);
+    expect(data.withCheckedProfile({ ...good, category: 'local' } as unknown as ConversationServer)).toEqual(base);
+    expect(data.withCheckedProfile({ ...good, agentPolicy: 'always' } as unknown as ConversationServer)).toEqual(base);
+    expect(data.withCheckedProfile(base)).toEqual(base);
+  });
 });

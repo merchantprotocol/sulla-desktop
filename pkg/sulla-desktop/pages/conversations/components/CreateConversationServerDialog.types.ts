@@ -2,6 +2,12 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type {
+  ConversationServerAgentPolicy,
+  ConversationServerFindability,
+  CreateConversationServerProfileInput,
+} from '../../../shared/conversationServerProfileContract';
+
 export interface ConversationOrganizationOption {
   orgId: string;
   name: string;
@@ -9,11 +15,11 @@ export interface ConversationOrganizationOption {
 
 export type ConversationServerVisibility = 'public' | 'organization';
 
-/** Discover state shown in the server dialog preview; the current create IPC does not persist it. */
-export type ConversationServerDiscoverability = 'listed' | 'invite_only';
+/** Who can find a public server: listed in Discover, or invite link only. */
+export type ConversationServerDiscoverability = ConversationServerFindability;
 
-/** Agent posting policy shown in the server dialog preview; the current create IPC does not persist it. */
-export type ConversationServerAgentPosting = 'off' | 'mention' | 'free';
+/** Can agents post? No, when @mentioned, or freely (Cloud's agentPolicy). */
+export type ConversationServerAgentPosting = ConversationServerAgentPolicy;
 
 export type ConversationServerPreviewChannelKind = 'text' | 'support' | 'a2a';
 
@@ -22,9 +28,8 @@ export interface ConversationServerPreviewChannel {
   readonly kind: ConversationServerPreviewChannelKind;
 }
 
-export type CreateConversationServerRequest =
-  | { name: string; visibility: 'public' }
-  | { name: string; visibility: 'organization'; orgId: string };
+/** Public requests carry every profile choice; organization requests stay name, visibility and org. */
+export type CreateConversationServerRequest = CreateConversationServerProfileInput;
 
 export type ConversationDialogDestination = 'server' | 'channel' | 'discover';
 
@@ -49,7 +54,7 @@ export interface CreateConversationServerDialogEmits {
 
 export interface CreateConversationServerValidationFailure {
   valid: false;
-  field: 'name' | 'visibility' | 'organization' | 'submit';
+  field: 'name' | 'description' | 'category' | 'visibility' | 'organization' | 'submit';
   message: string;
 }
 

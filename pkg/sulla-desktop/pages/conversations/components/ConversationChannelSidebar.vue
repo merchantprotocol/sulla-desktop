@@ -16,6 +16,7 @@ const emit = defineEmits<{
   (event: 'set-channel-notification', payload: { channelId: string; level: NotificationLevel | null }): void;
   (event: 'set-channel-default', payload: { channelId: string; level: NotificationLevel | null }): void;
   (event: 'open-settings'): void;
+  (event: 'edit-server-profile'): void;
 }>();
 
 const groups = computed(() => new ConversationChannelSidebarModel(props.channels).groups());
@@ -53,6 +54,11 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
           {{ level.label }}<template v-if="server.defaultNotificationLevel === level.id"> · selected</template>
         </button>
       </div>
+      <template v-if="serverProfile">
+        <b class="srv-section">Server profile</b>
+        <small v-for="line in serverProfile.lines" :key="line">{{ line }}</small>
+        <button class="srv-edit" @click="emit('edit-server-profile')">Edit server profile</button>
+      </template>
     </div>
 
     <div v-if="server.visibility === 'organization' && server.currentUserRole" class="org-note">
@@ -170,6 +176,8 @@ const notificationLevels: { id: NotificationLevel; label: string }[] = [
 .srv-notify b{display:block;margin-bottom:5px}.srv-notify small{display:block;color:var(--dim)}
 .srv-notify button{border:0;background:transparent;color:var(--accent-2);padding:4px 6px;border-radius:5px;font-size:11px}
 .srv-notify button:hover,.srv-notify button[aria-checked="true"]{background:var(--accent-soft)}
+.srv-notify .srv-section{margin-top:9px;padding-top:8px;border-top:1px solid var(--line)}
+.srv-notify .srv-edit{margin-top:5px;font-weight:600}
 .syncline{display:flex;align-items:center;gap:7px;padding:8px 10px;font-size:11.5px;color:var(--muted);border-radius:9px;background:var(--card);border:1px solid var(--line);margin-top:10px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:none}.dot.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft)}.dot.off{background:var(--idle);box-shadow:0 0 0 3px var(--idle-soft)}
 .foot{margin-top:auto;padding:10px 6px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px}
