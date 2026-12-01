@@ -21,11 +21,15 @@
 <template>
   <div
     class="chat-root"
-    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen }"
+    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked' }"
   >
     <Canvas />
 
-    <div class="shell">
+    <div
+      ref="shellRef"
+      class="shell"
+      :style="{ '--chat-drawer-width': `${drawerState.width.value}px` }"
+    >
       <HistoryRail
         :open="historyOpen"
         :threads="allThreads"
@@ -48,6 +52,7 @@
         <ChatArtifactPane
           ref="paneRef"
           :thread-id="paneThreadId"
+          :drawer-open="drawerState.visible.value"
         >
           <template #chat>
             <div ref="chatColumnRef" class="chat-column" :class="{ 'chart-gutter': chartInGutter }">
@@ -58,7 +63,12 @@
                 bottom edge looks the same).
               -->
               <div class="composer-backdrop" aria-hidden="true" />
-              <ChatHeader v-model:reporting-level="reportingLevel" />
+              <ChatHeader
+                v-model:reporting-level="reportingLevel"
+                :drawer-enabled="drawerSetting"
+                :drawer-open="drawerState.visible.value"
+                @toggle-drawer="toggleDrawer"
+              />
               <SearchBar />
 
               <EmptyState
@@ -91,10 +101,31 @@
         artifact pane inside it) shrinks to make room, so neither is covered.
       -->
       <ChatFilesDrawer
+        v-if="!drawerSetting"
         :open="chatFilesOpen"
         @close="chatFiles.close()"
         @open-files="openFiles"
       />
+      <SideDock
+        v-if="drawerState.visible.value"
+        :selected-tab="drawerState.tab.value"
+        :mode="drawerState.mode.value"
+        :width="drawerState.width.value"
+        :artifacts="controller.artifacts.value.list"
+        @update:tab="selectDrawerTab"
+        @resize="resizeDrawer"
+        @close="closeDrawer"
+        @open-artifact="openArtifactInPane"
+      >
+        <template #files>
+          <ChatFilesDrawer
+            :open="true"
+            embedded
+            @close="selectDrawerTab('sulla')"
+            @open-files="openFiles"
+          />
+        </template>
+      </SideDock>
     </div>
     <QuickSwitcher
       v-if="switcherOpen"
@@ -133,6 +164,7 @@ import WorkerChart       from './components/workerChart/WorkerChart.vue';
 import HistoryRail       from './components/history/HistoryRail.vue';
 import EmptyState        from './components/empty/EmptyState.vue';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
+import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
 import { ChatDecisions } from './composables/useChatDecisions';
 import { ChatDecisionScope } from './decisions/ChatDecisionScope';
@@ -169,6 +201,10 @@ import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
 import type { ReportingLevel } from './models/ReportingLevel';
 import { TraceDisclosureController } from './components/transcript/traceDisclosure';
 import { ChatFilesDrawerState, TOGGLE_CHAT_FILES_EVENT } from './services/ChatFilesDrawerState';
+import { ChatDrawerState, type ChatDrawerTab } from './services/ChatDrawerState';
+import { useChatDrawerSetting } from './composables/useChatDrawerSetting';
+import type { Artifact } from './models/Artifact';
+import type { ChatPaneShowEvent } from '@pkg/shared/chatPane';
 import type { Thread }   from './models/Thread';
 import { asThreadId, type ThreadId } from './types/chat';
 
@@ -214,6 +250,12 @@ const props = defineProps<{
   supportSendBlocked?: boolean;
   supportLocalChat?: boolean;
 }>();
+
+const drawerSetting = useChatDrawerSetting();
+const drawerState = new ChatDrawerState(drawerSetting);
+const shellRef = ref<HTMLElement | null>(null);
+let drawerWidthObserver: ResizeObserver | null = null;
+let artifactOpenSequence = 0;
 
 // ─── Emits (to BrowserTab for URL opening) ─────────────────────────
 const emit = defineEmits<{
@@ -500,6 +542,8 @@ onBeforeUnmount(() => {
   adapter.dispose();
   controller.dispose();
   modelSelector.dispose();
+  drawerState.dispose();
+  drawerWidthObserver?.disconnect();
 });
 
 // ─── Artifact pane ────────────────────────────────────────────────
@@ -528,6 +572,22 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
     (record.conversationId === subAgentParentThreadId.value || record.relatedConversationIds?.includes(subAgentParentThreadId.value ?? '') === true)));
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
 const activeThreadId = computed(() => controller.thread.value.id);
+function availableDrawerWidth(): number {
+  const shellWidth = shellRef.value?.clientWidth ?? 0;
+  return shellWidth > 0 ? Math.max(0, shellWidth - (historyOpen.value ? 260 : 0)) : 0;
+}
+function fitDrawerWidth(): void {
+  drawerState.fitAvailableWidth(availableDrawerWidth());
+}
+watch(() => [drawerState.visible.value, historyOpen.value] as const, ([visible]) => {
+  drawerWidthObserver?.disconnect();
+  drawerWidthObserver = null;
+  if (!visible) return;
+  fitDrawerWidth();
+  if (typeof ResizeObserver === 'undefined' || !shellRef.value) return;
+  drawerWidthObserver = new ResizeObserver(fitDrawerWidth);
+  drawerWidthObserver.observe(shellRef.value);
+}, { flush: 'post' });
 // App-wide conversation history (Postgres-backed, shared across every
 // open chat). Fetched on mount via the main-process IPC. Merged into the
 // thread list below so the HistoryRail surfaces every past chat, not
@@ -877,8 +937,55 @@ onBeforeUnmount(() => {
 // visible chat answers, and it tells the rail its state so the button shows pressed.
 const chatFiles = new ChatFilesDrawerState(window, () => props.isActive !== false);
 const chatFilesOpen = chatFiles.open;
+watch(drawerSetting, enabled => {
+  if (enabled) {
+    if (chatFiles.open.value) drawerState.openAt('files');
+    return;
+  }
+  drawerState.close();
+  chatFiles.close();
+}, { flush: 'sync' });
+
+function toggleDrawer(): void {
+  if (props.isActive === false || !drawerSetting.value) return;
+  drawerState.toggle();
+  chatFiles.set(drawerState.visible.value && drawerState.tab.value === 'files');
+}
+
+function closeDrawer(): void {
+  drawerState.close();
+  chatFiles.close();
+}
+
+function selectDrawerTab(tab: ChatDrawerTab): void {
+  drawerState.selectTab(tab);
+  chatFiles.set(drawerState.visible.value && tab === 'files');
+}
+
+function resizeDrawer(width: number): void {
+  drawerState.resize(width, availableDrawerWidth());
+}
+
+function openArtifactInPane(artifact: Artifact): void {
+  const threadId = paneThreadId.value;
+  if (!threadId) return;
+  const event: ChatPaneShowEvent = {
+    requestId: `drawer-artifact:${artifact.id}:${++artifactOpenSequence}`,
+    threadId,
+    item: { kind: 'artifact', artifactId: artifact.id, title: artifact.name },
+    origin: 'user',
+    shownAt: new Date().toISOString(),
+  };
+  void paneRef.value?.show(event);
+}
+
 function onToggleChatFiles():void {
-  chatFiles.toggleFromRail();
+  if (props.isActive === false) return;
+  if (!drawerSetting.value) {
+    chatFiles.toggleFromRail();
+    return;
+  }
+  chatFiles.set(drawerState.toggleFiles());
 }
 
 function openFiles():void {
@@ -1036,9 +1143,11 @@ onBeforeUnmount(() => {
 .chat-root.history-open   .main { left: 260px; }
 /* The Files drawer takes the right 300px; the chat and its artifact pane share what is left. */
 .chat-root.chat-files-open .main { right: 300px; }
+/* The opt-in drawer reserves its own width so it never covers the chat/artifact split. */
+.chat-root.chat-drawer-open .main { right: var(--chat-drawer-width, 420px); }
 
 @media (max-width: 1000px) {
-  .shell :deep(.chat-files-drawer) { display: none; }
+  .shell :deep(.chat-files-drawer:not(.chat-files-drawer--embedded)) { display: none; }
   .chat-root.chat-files-open .main { right: 0; }
 }
 
