@@ -5,6 +5,7 @@
 
 import { writeSync } from 'node:fs';
 
+import { DesktopAccountKeyMaterialError } from './auth/DesktopAccountKeyMaterialError.js';
 import { SafeErrorDetail } from './SafeErrorDetail.js';
 
 /** Stable machine-readable startup failure codes; never derive these from error text. */
@@ -114,7 +115,9 @@ export class StartupFailureReporter {
   private codeFor(error: unknown, stage: StartupFailureStage): StartupFailureCode {
     switch (stage) {
       case 'config': return StartupFailureCode.ConfigInvalid;
-      case 'database': return StartupFailureCode.DatabaseUnreachable;
+      case 'database': return error instanceof DesktopAccountKeyMaterialError
+        ? StartupFailureCode.KeyMaterial
+        : StartupFailureCode.DatabaseUnreachable;
       case 'migrations': return StartupFailureCode.MigrationFailed;
       case 'key-material': return StartupFailureCode.KeyMaterial;
       case 'listen': return this.details.code(error).code === 'EADDRINUSE'
