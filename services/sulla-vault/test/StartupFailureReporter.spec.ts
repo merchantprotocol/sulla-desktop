@@ -5,9 +5,13 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { DesktopAccountBootstrapper } from '../src/auth/DesktopAccountBootstrapper.js';
+import { VaultLoginVerifier } from '../src/auth/VaultLoginVerifier.js';
 import { loadConfig } from '../src/config.js';
+import type { VaultConfig } from '../src/config.js';
 import { ProcessGuard, type ProcessGuardOptions } from '../src/ProcessGuard.js';
 import { StartupFailureReporter, type StartupFailureStage } from '../src/StartupFailureReporter.js';
+import type { PostgresDesktopAccountRepository } from '../src/repositories/PostgresDesktopAccountRepository.js';
 
 const failureCases = [
   { stage: 'config', error: new Error('invalid config'), code: 'VAULT_START_CONFIG_INVALID', message: 'Vault startup configuration is invalid.', detail: { message: 'invalid config' } },
@@ -152,5 +156,48 @@ describe('StartupFailureReporter', () => {
 
     expect(JSON.parse(lines[0])).toMatchObject({ code: 'VAULT_START_CONFIG_INVALID', stage: 'config', detail: { message: expect.any(String) } });
     expect(lines[0]).not.toContain('synthetic-password');
+  });
+
+  it('classifies desktop-account bootstrap database errors as database and missing key material separately', async() => {
+    // risk: availability — a database outage during desktop account bootstrap must not be mislabeled as missing keys.
+    const databaseError = Object.assign(new Error('synthetic database failure'), { code: 'ECONNREFUSED', syscall: 'connect' });
+    const accounts = {
+      anyUserExists: async() => { throw databaseError; },
+      insert: async() => undefined,
+    } as unknown as PostgresDesktopAccountRepository;
+    const bootstrapper = new DesktopAccountBootstrapper(accounts, new VaultLoginVerifier());
+    const config = {
+      mode: 'desktop',
+      port: 8787,
+      databaseUrl: 'postgres://synthetic:synthetic-password@localhost/vault',
+      extensionOrigins: [],
+      desktopLoginHash: 'synthetic-login-hash',
+      desktopPublicKey: 'synthetic-public-key',
+      desktopEncryptedPrivateKey: {},
+      desktopEncryptedUserKey: {},
+      desktopKdf: {},
+    } as VaultConfig;
+    const lines: string[] = [];
+    const reporter = new StartupFailureReporter({ writeLine: line => lines.push(line), exit: () => undefined });
+    let repositoryFailure: unknown;
+
+    try { await bootstrapper.ensure(config); } catch (error) { repositoryFailure = error; }
+    reporter.report(repositoryFailure, 'database');
+
+    expect(JSON.parse(lines[0])).toMatchObject({
+      code: 'VAULT_START_DB_UNREACHABLE',
+      stage: 'database',
+      detail: { code: 'ECONNREFUSED', syscall: 'connect' },
+    });
+
+    lines.length = 0;
+    let keyMaterialFailure: unknown;
+    try { await bootstrapper.ensure({ ...config, desktopPublicKey: undefined }); } catch (error) { keyMaterialFailure = error; }
+    reporter.report(keyMaterialFailure, 'database');
+
+    expect(JSON.parse(lines[0])).toMatchObject({
+      code: 'VAULT_START_KEY_MATERIAL',
+      stage: 'key-material',
+    });
   });
 });
