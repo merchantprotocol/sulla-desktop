@@ -413,8 +413,8 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const record = await pending.latestBlockerForTask(childJob, 0);
     expect(record?.status).toBe('pending');
     expect(record?.route?.chain[record.route.holderIndex]).toMatchObject({ threadId: grandparentThread, jobId: grandparentJob, kind: 'agent' });
-    expect(mailboxEntries).toHaveLength(1);
-    expect(mailboxEntries[0]).toMatchObject({ jobId: grandparentJob, taskIndex: 0 });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ jobId: grandparentJob, taskIndex: 0 });
     expect(delivered[0].jobId).not.toBe(managerJob);
 
     await database.query(`UPDATE agent_jobs SET tasks=jsonb_set(tasks, '{0,status}', '"completed"') WHERE job_id=$1`, [childJob]);
@@ -465,8 +465,8 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(record?.route?.chain[0]).toMatchObject({ threadId: managerThread, jobId: managerJob, kind: 'agent' });
     expect(record?.route?.chain[0]?.taskIndex).toBe(1);
     const delivered = await messages.pendingMessagesForThread(managerThread);
-    expect(mailboxEntries).toHaveLength(1);
-    expect(mailboxEntries[0]).toMatchObject({ jobId: managerJob, taskIndex: 1, messageKind: 'decision' });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ jobId: managerJob, taskIndex: 1, messageKind: 'decision' });
     expect(await messages.pendingMessagesForThread(`${ suffix }-manager-0`)).toEqual([]);
   });
 });
