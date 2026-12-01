@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Files migration tests
+
+on:
+  pull_request:
+    paths: ['services/sulla-files/**', '.github/workflows/files-migration-tests.yml', 'yarn.lock']
+  push:
+    branches: [main]
+    paths: ['services/sulla-files/**', '.github/workflows/files-migration-tests.yml', 'yarn.lock']
+
+permissions: { contents: read }
+
+jobs:
+  files-migration-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_files_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_files_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SULLA_FILES_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_files_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - name: Install locked dependencies without lifecycle scripts
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run Files migration regression on PostgreSQL
+        run: yarn vitest run services/sulla-files/tests/SullaCollectionMigrationRepository.test.ts
