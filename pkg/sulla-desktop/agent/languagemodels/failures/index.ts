@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { ProviderLimitSignal, ProviderWaitFormatter } from '../../../vault-broker/ProviderLimitSignal';
+import { ProviderModelAvailability } from '../../../vault-broker/ProviderModelAvailability';
+
 export interface ProviderFailureOptions {
-  status?:   number;
-  exitCode?: number | null;
-  cause?:    unknown;
+  status?:            number;
+  exitCode?:          number | null;
+  cause?:             unknown;
+  /** The provider's own wait (retry-after or usage-limit reset), when it named one. */
+  retryAfterSeconds?: number;
 }
 
 export abstract class ProviderFailure extends Error {
@@ -44,17 +49,75 @@ export class AuthRevoked extends ProviderFailure {
   }
 }
 
+/** Exposes a provider-named wait as a `retry-after` header so model routing cools the provider until then. */
+function retryAfterHeaders(seconds: number | undefined): Readonly<Record<string, string>> | undefined {
+  return seconds === undefined ? undefined : Object.freeze({ 'retry-after': String(seconds) });
+}
+
 export class QuotaExceeded extends ProviderFailure {
   readonly retryable = false;
-  constructor(providerId: string, options?: ProviderFailureOptions) {
-    super(providerId, `${ providerLabel(providerId) } has no usable quota. Check your plan or billing.`, ...values(options));
+  readonly retryAfterSeconds?: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  constructor(providerId: string, options?: ProviderFailureOptions, message?: string) {
+    super(providerId, message ?? `${ providerLabel(providerId) } has no usable quota. Check your plan or billing.`, ...values(options));
+    this.retryAfterSeconds = options?.retryAfterSeconds;
+    this.headers = retryAfterHeaders(options?.retryAfterSeconds);
+  }
+}
+
+/**
+ * The connected subscription account used up its plan (Codex 429
+ * `usage_limit_reached` / `usage_not_included`). It is a quota, not a rate
+ * limit: re-running before the reset can only fail the same way.
+ */
+export class UsageLimitReached extends QuotaExceeded {
+  readonly limitCode: string;
+
+  constructor(providerId: string, readonly notIncluded = false, options?: ProviderFailureOptions) {
+    super(providerId, options, UsageLimitReached.describe(providerId, notIncluded, options?.retryAfterSeconds));
+    this.limitCode = notIncluded ? ProviderLimitSignal.NOT_INCLUDED_CODE : ProviderLimitSignal.USAGE_LIMIT_CODE;
+  }
+
+  /** The typed failure for an error whose text (or cause chain) is a plan usage cap. */
+  static from(providerId: string, error: unknown, options?: ProviderFailureOptions, nowMs = Date.now()): UsageLimitReached | undefined {
+    let current: any = error;
+    for (let depth = 0; current && depth < 8; depth++) {
+      if (current instanceof UsageLimitReached) return current;
+      current = current.cause;
+    }
+    const match = ProviderLimitSignal.fromError(error, nowMs);
+    if (!match) return undefined;
+    return new UsageLimitReached(providerId, match.notIncluded, {
+      ...options,
+      cause: options?.cause ?? error,
+      ...(match.resetsInSeconds !== undefined ? { retryAfterSeconds: match.resetsInSeconds } : {}),
+    });
+  }
+
+  private static describe(providerId: string, notIncluded: boolean, resetsInSeconds?: number): string {
+    const label = providerLabel(providerId);
+    const claude = label === 'Claude';
+    // These codes come from OpenAI's ChatGPT-plan backend, so an unnamed provider here is Codex.
+    const name = claude ? 'Claude' : 'Codex';
+    const account = claude ? 'the connected Claude account' : 'the connected ChatGPT account';
+    if (notIncluded) return `${ name } isn't included in ${ account }'s plan. Upgrade the plan or connect another account.`;
+    return resetsInSeconds !== undefined
+      ? `${ name } usage limit reached on ${ account }; resets in ${ ProviderWaitFormatter.format(resetsInSeconds) }.`
+      : `${ name } usage limit reached on ${ account }. Wait for it to reset or check the plan.`;
   }
 }
 
 export class RateLimited extends ProviderFailure {
   readonly retryable = true;
+  readonly retryAfterSeconds?: number;
+  readonly headers?: Readonly<Record<string, string>>;
   constructor(providerId: string, options?: ProviderFailureOptions) {
-    super(providerId, `${ providerLabel(providerId) } is rate limited. Wait a moment and try again.`, ...values(options));
+    const wait = options?.retryAfterSeconds;
+    super(providerId, wait === undefined
+      ? `${ providerLabel(providerId) } is rate limited. Wait a moment and try again.`
+      : `${ providerLabel(providerId) } is rate limited; it asked to wait ${ ProviderWaitFormatter.format(wait) } before retrying.`, ...values(options));
+    this.retryAfterSeconds = wait;
+    this.headers = retryAfterHeaders(wait);
   }
 }
 
@@ -97,6 +160,39 @@ export class CliExhausted extends ProviderFailure {
   readonly retryable = false;
   constructor(providerId: string, options?: ProviderFailureOptions) {
     super(providerId, `${ providerLabel(providerId) } stopped after its recovery attempts. Start the request again.`, ...values(options));
+  }
+}
+
+/**
+ * The connected account cannot use the requested model (OpenAI's
+ * `model_not_in_accessible_catalog`). Permanent for this model on this
+ * account: never retry it, and never count it against provider health.
+ */
+export class ModelUnavailable extends ProviderFailure {
+  readonly retryable = false;
+  readonly code = 'model_unavailable';
+
+  constructor(providerId: string, readonly model?: string, options?: ProviderFailureOptions) {
+    super(providerId, ModelUnavailable.describe(providerId, model), ...values(options));
+  }
+
+  /** The typed failure for an error whose text (or cause chain) is a model-not-on-account refusal. */
+  static from(providerId: string, error: unknown): ModelUnavailable | undefined {
+    let current: any = error;
+    for (let depth = 0; current && depth < 8; depth++) {
+      if (current instanceof ModelUnavailable) return current;
+      current = current.cause;
+    }
+    const match = ProviderModelAvailability.fromError(error);
+    return match ? new ModelUnavailable(providerId, match.model, { cause: error }) : undefined;
+  }
+
+  private static describe(providerId: string, model?: string): string {
+    const label = providerLabel(providerId);
+    const codex = label === 'Codex' || label === 'OpenAI';
+    const account = codex ? 'the connected ChatGPT account' : 'the connected account';
+    const named = model ? `The model '${ model }'` : 'The selected model';
+    return `${ named } isn't available on ${ account }. Choose another ${ codex ? 'Codex ' : '' }model.`;
   }
 }
 
@@ -155,6 +251,12 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
   const make = (Failure: FailureConstructor) => new Failure(providerId, { ...options, cause: options?.cause ?? value });
   const coded = value as { code?: unknown; status?: unknown } | null;
   if (coded && typeof coded === 'object' && (coded.code === 'vault_locked' || coded.status === 423)) return new VaultLocked('vault', { status: 423, cause: value });
+  // Before the generic paths: this text can also carry a 4xx/5xx status or a bridge denial wrapper.
+  const unavailable = ProviderModelAvailability.fromError(value);
+  if (unavailable) return new ModelUnavailable(providerId, unavailable.model, { ...options, cause: options?.cause ?? value });
+  // A plan cap reads like a rate limit (HTTP 429) but never clears on a quick retry.
+  const usageLimit = UsageLimitReached.from(providerId, value, options);
+  if (usageLimit) return usageLimit;
   if (/timeout|timed out|etimedout|stalled/.test(message)) return make(TimedOut);
   if (/no response|empty response|returned empty|no extractable prompt/.test(message)) return make(EmptyResponse);
   if (message.includes('workspace routing discovery failed')) return make(RoutingUnavailable);
@@ -165,7 +267,10 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
   if (/(?:oauth|credential|token|access) (?:was |has been )?revoked|revoked (?:oauth|credential|token|access)/.test(message)) return make(AuthRevoked);
   if (/unauthorized|invalid api key|expired token|not logged in|sign.?in required|\b401\b/.test(message)) return make(AuthExpired);
   if (/quota|usage balance|weekly limit|session limit|balance exhausted/.test(message)) return make(QuotaExceeded);
-  if (/rate limit|too many requests/.test(message)) return make(RateLimited);
+  if (/rate limit|too many requests/.test(message)) {
+    const retryAfterSeconds = options?.retryAfterSeconds ?? ProviderLimitSignal.retryAfterFromText(message);
+    return new RateLimited(providerId, { ...options, cause: options?.cause ?? value, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+  }
   if (/event stream|dropped event|stream lag|exited with code null|econnreset|econnrefused|network|service unavailable|\b5\d\d\b/.test(message)) return make(Transient);
   return make(Unknown);
 }

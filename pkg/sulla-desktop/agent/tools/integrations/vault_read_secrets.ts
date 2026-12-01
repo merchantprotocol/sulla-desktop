@@ -7,6 +7,7 @@ import { integrations } from '../../integrations/catalog';
 import { getIntegrationService } from '../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
+import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
 
 import { getExtensionService } from '@pkg/agent/services/ExtensionService';
 
@@ -18,7 +19,14 @@ import { getExtensionService } from '@pkg/agent/services/ExtensionService';
 export class IntegrationGetCredentialsWorker extends BaseTool {
   name = '';
   description = '';
-  private readonly credentialAccess = new AgentCredentialAccess();
+
+  constructor(
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteAccounts: WebsiteAccountVisibility = new WebsiteAccountVisibility(credentialAccess),
+  ) {
+    super();
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { account_type, include_secrets } = input;
 
@@ -45,8 +53,9 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       await service.initialize();
 
-      // List all accounts for this integration
-      const accounts = await service.getAccounts(account_type);
+      // List all accounts for this integration this agent may know about
+      const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
       const catalogProperties = catalogEntry.properties ?? [];
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
 
@@ -65,7 +74,6 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       }
 
       responseString += `Accounts: ${ accounts.length }\n\n`;
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata);
 
       for (const acct of accounts) {
         const status = await service.getConnectionStatus(account_type, acct.account_id);

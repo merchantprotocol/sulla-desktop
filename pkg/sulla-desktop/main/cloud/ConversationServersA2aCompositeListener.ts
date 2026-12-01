@@ -6,6 +6,12 @@ import type { ConversationServersA2aRuntimeListener } from './ConversationServer
 
 type CatchUpListener = Pick<ConversationServersA2aRuntimeListener, 'start' | 'stop' | 'onConnected' | 'onServersChanged' | 'onChannelChanged'>;
 
+/** The periodic DM catch-up that runs while the listener is started (see ConversationAgentDmCatchUpPoller). */
+export interface ConversationServersA2aDmPoller {
+  start(): void;
+  stop(): void;
+}
+
 /**
  * Runs the a2a-channel listener and the agent-DM listener under one runtime lifecycle.
  * Each catch-up runs both sides to completion so a failing side never starves the other;
@@ -15,14 +21,17 @@ export class ConversationServersA2aCompositeListener implements ConversationServ
   constructor(
     private readonly channels: CatchUpListener,
     private readonly dms: CatchUpListener,
+    private readonly dmPoller?: ConversationServersA2aDmPoller,
   ) {}
 
   start(): void {
     this.channels.start();
     this.dms.start();
+    this.dmPoller?.start();
   }
 
   stop(): void {
+    this.dmPoller?.stop();
     this.channels.stop();
     this.dms.stop();
   }

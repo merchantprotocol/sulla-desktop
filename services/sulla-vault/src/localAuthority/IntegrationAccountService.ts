@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
+import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAccountRequest } from '../contracts.js';
 import { isNativeOAuthIntegration } from '../oauthPolicy.js';
 import { trustedOriginsForIntegration } from '../operationPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
@@ -15,8 +16,7 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
-
-import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAccountRequest } from '../contracts.js';
+import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /**
  * Integration accounts: safe metadata reads, the active-account choice, Desktop-imported and
@@ -24,7 +24,10 @@ import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAc
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class IntegrationAccountService {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+  ) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
   async backupCredentials(itemId:string,kind:'s3'|'nas',target:string):Promise<Record<string,string>> {
@@ -87,16 +90,24 @@ export class IntegrationAccountService {
     this.host.requireGeneration(generation);
     const availableIds = result.rows.map(item => item.integration_ref.slice(integrationId.length + 1));
     const configuredActive = active.rows[0]?.active_account_id;
-    const activeAccountId = configuredActive && availableIds.includes(configuredActive)
-      ? configuredActive
-      : availableIds[0];
-    const accounts = await Promise.all(result.rows.map(async item => {
+    const decrypted = await Promise.all(result.rows.map(async item => {
       const plaintext = JSON.parse(await this.host.openItemText(
         { version: 1, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key },
         keys.userKey,
         { itemId: item.id, ownerId: keys.userId },
       )) as VaultItemPlaintext;
       this.host.requireGeneration(generation);
+      return { item, plaintext };
+    }));
+    // Without a chosen default, never fall back to a website login limited to named agents (for
+    // example one an agent saved for itself): every caller of the default would see it as theirs.
+    const fallbackIds = decrypted
+      .filter(({ plaintext }) => !this.restrictedWebsiteLogin(integrationId, plaintext))
+      .map(({ item }) => item.integration_ref.slice(integrationId.length + 1));
+    const activeAccountId = configuredActive && availableIds.includes(configuredActive)
+      ? configuredActive
+      : fallbackIds[0];
+    const accounts = await Promise.all(decrypted.map(async({ item, plaintext }) => {
       const accountId = item.integration_ref.slice(integrationId.length + 1);
       const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
       if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
@@ -131,6 +142,13 @@ export class IntegrationAccountService {
     }));
     this.host.requireGeneration(generation);
     return { integrationId, activeAccountId, accounts };
+  }
+
+  /** A website login whose agents property names specific agents (or is malformed, so fails closed). */
+  private restrictedWebsiteLogin(integrationId: string, plaintext: VaultItemPlaintext): boolean {
+    if (integrationId !== 'website') return false;
+    const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
+    return allowList === null || (Array.isArray(allowList) && allowList.length > 0);
   }
 
   async setActiveIntegrationAccount(

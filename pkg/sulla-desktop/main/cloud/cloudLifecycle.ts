@@ -84,6 +84,8 @@ const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
       const { getBackendGraphWebSocketService } = await import('@pkg/agent/services/BackendGraphWebSocketService');
       return getBackendGraphWebSocketService();
     },
+    liveConnected: () => CloudLiveEvents.isConnected(),
+    logger: console,
   }),
   registrarProvider: conversationAgentRegistrarProvider,
   bridge: conversationServersLiveEventBridge,

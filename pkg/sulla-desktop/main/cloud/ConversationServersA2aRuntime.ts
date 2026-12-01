@@ -80,6 +80,7 @@ export class ConversationServersA2aRuntime {
   private listener: ConversationServersA2aRuntimeListener | null = null;
   private listenerCreation: Promise<ConversationServersA2aRuntimeListener> | null = null;
   private listenerStarted = false;
+  private listenerStarts = 0;
   private active = false;
   private hooksInstalled = false;
   private syncInFlight: Promise<void> | null = null;
@@ -163,11 +164,14 @@ export class ConversationServersA2aRuntime {
         return;
       }
 
+      const active = results.filter(result => result.status === 'registered' || result.status === 'cached').length;
       if (!this.listenerStarted) {
         listener.start();
         this.listenerStarted = true;
+        this.listenerStarts++;
+        this.dependencies.logger.log?.(`[CloudLifecycle] A2A inbound listener ${ this.listenerStarts === 1 ? 'started' : 'restarted' } `
+          + `(${ trigger }): ${ active } registration(s); catching up channels and agent DMs now, DM catch-up poll running`);
       }
-      const active = results.filter(result => result.status === 'registered' || result.status === 'cached').length;
       this.dependencies.logger.log?.(`[CloudLifecycle] A2A registrar ready: ${ active } active org/agent registration(s)`);
       if (trigger === 'connected') await listener.onConnected();
       else await listener.onServersChanged();
