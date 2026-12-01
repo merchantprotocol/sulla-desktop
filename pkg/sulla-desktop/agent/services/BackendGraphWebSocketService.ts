@@ -2111,17 +2111,18 @@ export class BackendGraphWebSocketService {
           return Promise.resolve();
         });
         if (controller.signal.aborted || agentExecutionReadiness.draining) return 'deferred';
-        const gates = this.heartbeatTurnGates ??= new Map();
-        gate = gates.get(threadId) ?? new ChatHeartbeatTurnGate();
-        gates.set(threadId, gate);
+        const gates = this.heartbeatTurnGates ??= new Map<string, ChatHeartbeatTurnGate>();
+        const currentGate = gates.get(threadId) ?? new ChatHeartbeatTurnGate();
+        gates.set(threadId, currentGate);
+        gate = currentGate;
         if (heartbeat) {
-          releaseTurn = gate.beginHeartbeat();
+          releaseTurn = currentGate.beginHeartbeat();
           if (!releaseTurn) return 'deferred';
         } else {
           // Keep the original payload and its receipt pending until the
           // heartbeat has finished touching shared graph/response state.
-          releaseTurn = gate.beginOrdinaryTurn();
-          const heartbeatSettled = gate.waitForHeartbeat(controller.signal);
+          releaseTurn = currentGate.beginOrdinaryTurn();
+          const heartbeatSettled = currentGate.waitForHeartbeat(controller.signal);
           if (heartbeatSettled) {
             await heartbeatSettled;
             if (controller.signal.aborted || agentExecutionReadiness.draining) {
