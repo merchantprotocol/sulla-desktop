@@ -306,7 +306,9 @@ export interface IpcMainInvokeEvents {
   'threat-proxy:clear-traffic-log': () => Promise<{ ok: boolean; error?: string }>;
 
   'conversation-servers:list': (orgId?: string) => import('@pkg/main/ConversationServersCloudClient').ConversationServerSummary[];
-  'conversation-servers:create': (input: import('@pkg/main/ConversationServersCloudClient').CreateConversationServerInput) => Record<string, unknown>;
+  'conversation-servers:create': (input: import('@pkg/shared/conversationServerProfileContract').CreateConversationServerProfileInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerCreateResult;
+  'conversation-servers:profile-support': () => { supported: boolean };
+  'conversation-servers:update-profile': (input: import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateResult;
   'conversation-servers:channels': (serverId: string) => import('@pkg/main/ConversationServersCloudClient').ConversationChannelSummary[];
   'conversation-servers:members': (serverId: string) => { userId: string; role: string }[];
   'conversation-servers:channel-agents': (input: { serverId: string; channelId: string }) => import('@pkg/shared/conversationServerA2a').ChannelAgent[];
