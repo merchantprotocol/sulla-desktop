@@ -40,7 +40,7 @@ export interface WebsiteLoginAutofillResult {
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
 type WebsiteLoginFillBroker = Pick<LocalVaultBrokerClient, 'prepareWebsiteLoginFill'>;
-type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'executeJavaScript'>;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'executeJavaScript' | 'wakeView'>;
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
@@ -57,7 +57,7 @@ export class WebsiteLoginAutofillHandler {
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly singleFlight: TabFillSingleFlight<WebsiteLoginAutofillResult> = TabFillSingleFlight.processWide(),
     private readonly isolatedFiller: IsolatedWorldLoginFiller = new IsolatedWorldLoginFiller(websiteLoginMetadata),
-    private readonly fillKeyFactory: () => MainProcessFillKey = () => new MainProcessFillKey(),
+    private readonly fillKeyFactory: () => Promise<MainProcessFillKey> = () => MainProcessFillKey.create(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -67,12 +67,14 @@ export class WebsiteLoginAutofillHandler {
 
     // One fill per tab at a time: a duplicate concurrent request shares the running fill.
     const requestKey = JSON.stringify([accountId, input.agentId?.trim() || 'sulla', input.origin ?? null]);
-    const outcome = await this.singleFlight.run(tabId, requestKey, () => this.fillOnce(input, accountId, tabId));
+    const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
+    // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
+    if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed');
     return outcome.result;
   }
 
-  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string): Promise<WebsiteLoginAutofillResult> {
+  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
     try {
       const service = this.serviceProvider();
       await service.initialize();
@@ -121,7 +123,9 @@ export class WebsiteLoginAutofillHandler {
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
       // Those pages are filled from the trusted side instead; https keeps the page-key path.
       if (this.isInsecurePage(targetUrl)) {
-        return await this.fillFromTrustedSide(webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin, input.displayNameCandidate);
+        // Same as the https path (executeJavaScript wakes the view): a slept tab cannot run the fill.
+        this.tabViewManager.wakeView(tabId);
+        return await this.fillFromTrustedSide(webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin, input.displayNameCandidate, signal);
       }
 
       // The renderer creates the private half and only returns its public JWK.
@@ -148,6 +152,8 @@ export class WebsiteLoginAutofillHandler {
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
         if (!this.websiteLoginMetadata.matchesSite(savedSite, webContents.getURL())) return this.finish(accountId, false, false, false, 'origin_mismatch');
+        // Past the deadline the caller has been answered and the slot is free: never write late.
+        if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
@@ -178,8 +184,9 @@ export class WebsiteLoginAutofillHandler {
     savedSiteParts: WebsiteLoginSiteParts,
     tabOrigin: string,
     displayNameCandidate: string | undefined,
+    signal: AbortSignal,
   ): Promise<WebsiteLoginAutofillResult> {
-    const fillKey = this.fillKeyFactory();
+    const fillKey = await this.fillKeyFactory();
     let credentials: { username: string; password: string } | null = null;
     try {
       const action = await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate);
@@ -187,6 +194,10 @@ export class WebsiteLoginAutofillHandler {
 
       // Navigation while the vault prepared the envelope: drop it unopened.
       if (!this.websiteLoginMetadata.matchesSite(savedSite, target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
+      // The page went secure meanwhile (e.g. a same-host redirect to https): plaintext never goes into an https page.
+      if (!this.isInsecurePage(target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
+      // Past the deadline the caller has been answered and the slot is free: drop the envelope unopened.
+      if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
 
       credentials = fillKey.open(action);
       if (!credentials) return this.finish(accountId, true, false, false, 'fill_failed');
