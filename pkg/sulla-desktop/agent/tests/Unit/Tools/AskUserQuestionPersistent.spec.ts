@@ -2,8 +2,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/agent/tools/base', () => ({ BaseTool: class {} }));
-const f = vi.hoisted(() => ({ requestQuestion: vi.fn(), emit: vi.fn() }));
+const f = vi.hoisted(() => ({ requestQuestion: vi.fn(), emit: vi.fn(), readJob: vi.fn() }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { requestQuestion: f.requestQuestion } }));
+vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: f.readJob } } }));
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: vi.fn() }));
 
 import { AskUserQuestionWorker } from '@pkg/agent/tools/meta/ask_user_question';
@@ -29,6 +30,27 @@ describe('the in-process question tool', () => {
     expect(result.responseString).toContain('remains open until answered or dismissed');
     expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread', questions: [expect.objectContaining({ question: 'Choose?', options: questions[0].options })] }), undefined);
   });
+  it('passes only corroborated server-held custody to the card builder', async() => {
+    // risk: model-controlled identity retargeting a private answer
+    const askerCustody = { jobId: 'runtime-job', taskIndex: 0, threadId: 'tool-thread', generation: 2 };
+    const value = worker();
+    value.state.metadata.modelDecisionTask = askerCustody;
+    f.readJob.mockResolvedValue({ jobId: askerCustody.jobId, status: 'running',
+      tasks: [{ status: 'running', threadId: askerCustody.threadId, generation: askerCustody.generation }] });
+    await value._validatedCall({ questions, askerCustody: { ...askerCustody, jobId: 'from-tool-input' } });
+    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ askerCustody }), undefined);
+  });
+
+  it('does not create a card from a stale delegated runtime', async() => {
+    // risk: a prior generation creating a decision owned by its replacement
+    const value = worker();
+    value.state.metadata.modelDecisionTask = { jobId: 'runtime-job', taskIndex: 0, threadId: 'tool-thread', generation: 1 };
+    f.readJob.mockResolvedValue({ jobId: 'runtime-job', status: 'running',
+      tasks: [{ status: 'running', threadId: 'tool-thread', generation: 2 }] });
+    await expect(value._validatedCall({ questions })).rejects.toThrow('no longer owns');
+    expect(f.requestQuestion).not.toHaveBeenCalled();
+  });
+
   it('does not emit a second card for an exact repeat', async() => {
     f.requestQuestion.mockResolvedValue({ record: { id: 'tool-question' }, reused: true });
     await worker()._validatedCall({ questions }); expect(f.emit).not.toHaveBeenCalled();
