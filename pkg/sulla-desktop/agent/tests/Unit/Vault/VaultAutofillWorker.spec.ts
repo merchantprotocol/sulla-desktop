@@ -274,14 +274,7 @@ describe('VaultAutofillWorker', () => {
     expect(tabs.scripts).toHaveLength(0);
   });
 
-  // risk: sign-in across schemes — an explicitly accepted same-host HTTP tab can match a saved HTTPS login.
-  it('fills on HTTP when the saved URL is HTTPS on the same canonical hostname and port', async() => {
-    const { worker, tabs, broker } = createWorker({ targetUrl: 'http://login.example.test/sign-in' });
-    const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
-    expect(tabs.filledFields).toEqual({ username, password });
-    expect(broker.requests).toEqual([{ accountId: 'account-17', tabOrigin: 'http://login.example.test', displayNameCandidate: 'Personal mail' }]);
-  });
+  // Plain-http tabs are not secure contexts; that path is covered in WebsiteLoginPlainHttpFill.spec.ts.
 
   // risk: sign-in with a credential selected for a different origin
   it('does not fill when the requested origin does not identify the saved account', async() => {
@@ -414,7 +407,8 @@ describe('VaultAutofillWorker', () => {
     ['not allowed for a named login', { access: 'metadata' }, { assetId: 'tab-one', account_id: 'account-17' }, /^Not allowed: /],
     ['no matching login', {}, { assetId: 'tab-one', account_id: 'missing-account' }, /^No matching login: /],
     ['wrong site', { targetUrl: 'https://sub.login.example.test/sign-in' }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Wrong site: /],
-    ['page not secure', { targetUrl: 'http://login.example.test/sign-in', secureContext: false }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Page not secure: /],
+    // Same-host plain-http pages now fill (A8, decided 2026-11-30); their refusals (origin_changed, fill_in_progress)
+    // are covered with readable text in WebsiteLoginPlainHttpFill.spec.ts.
     ['fill failed', { executeResult: false }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Fill failed: /],
   ] as const)('returns readable refusal text through BaseTool for %s', async(_label, options, input, expected) => {
     const { worker, tabs } = createWorker(options as any);
