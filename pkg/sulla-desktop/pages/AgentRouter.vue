@@ -143,6 +143,7 @@ import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/u
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { AgentChatTabOpenRouter } from './AgentChatTabOpenRouter';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
 const { isDark, toggleTheme } = useTheme();
@@ -166,6 +167,13 @@ const ownerChatNavigation = new OwnerChatNavigationHandler(
 );
 const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
 const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
+const agentChatTabOpenRouter = new AgentChatTabOpenRouter({
+  tabs: () => browserTabs,
+  createTab: (url, options) => createTab(url, options),
+  updateTab: (tabId, patch) => updateTab(tabId, patch),
+  persistThreadId: (tabId, threadId) => localStorage.setItem(`chat_threadId_sulla-desktop_${ tabId }`, threadId),
+  focusTab: tabId => { void router.push(`/Browser/${ tabId }`).catch(error => console.warn('[AgentRouter] Could not focus agent chat tab:', error)); },
+});
 const filesOpenCommandHandler = new FilesOpenCommandHandler({
   hasWindow: () => typeof window !== 'undefined',
   openDocumentTab,
@@ -552,29 +560,7 @@ function onAgentCommand(_event: any, args: any) {
     break;
   }
   case 'open-agent-chat-tab': {
-    const threadId = typeof args.threadId === 'string' ? args.threadId.trim() : '';
-    const agentId = typeof args.agentId === 'string' ? args.agentId.trim() : '';
-    const contractId = typeof args.contractId === 'string' ? args.contractId.trim() : '';
-    if (!threadId || !agentId || !contractId) break;
-
-    const existing = browserTabs.find(t => t.mode === 'chat' && t.agentChat?.contractId === contractId);
-    const tab = existing ?? createTab('about:blank', {
-      mode: 'chat',
-      title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : (args.agentName || agentId),
-      agentChat: {
-        threadId,
-        agentId,
-        agentName: String(args.agentName || agentId),
-        parentThreadId: String(args.parentThreadId || ''),
-        parentAgentId: String(args.parentAgentId || ''),
-        parentAgentName: String(args.parentAgentName || args.parentAgentId || 'parent agent'),
-        contractId,
-        depth: Number(args.depth || 1),
-      },
-    });
-
-    localStorage.setItem(`chat_threadId_sulla-desktop_${ tab.id }`, threadId);
-    if (args.focus === true) router.push(`/Browser/${ tab.id }`);
+    void agentChatTabOpenRouter.open(args).catch(error => console.warn('[AgentRouter] Could not open agent chat tab:', error));
     break;
   }
   case 'vault-integration-saved': {
