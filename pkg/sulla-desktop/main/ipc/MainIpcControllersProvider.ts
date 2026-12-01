@@ -14,6 +14,7 @@ import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
 import { cloudRequest } from '../cloud/cloudFetch';
+import { ConversationDiscoveryIpcController } from '../ConversationDiscoveryIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
 import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../integrationGrantIpc';
@@ -71,6 +72,7 @@ export class MainIpcControllersProvider {
   readonly modelRouting:         ModelRoutingIpcController;
   readonly modelDefaults:        ModelDefaultsIpcController;
   readonly orgConversations:     OrgConversationsIpcController;
+  readonly conversationDiscovery: ConversationDiscoveryIpcController;
   readonly bookmarks:            BookmarksIpcController;
   readonly chatMessages:         ChatMessagesIpcController;
   readonly conversationMessages: ConversationMessagesIpcController;
@@ -139,6 +141,7 @@ export class MainIpcControllersProvider {
       const { getBackendGraphWebSocketService } = require('@pkg/agent/services/BackendGraphWebSocketService');
       return getBackendGraphWebSocketService();
     });
+    this.conversationDiscovery = new ConversationDiscoveryIpcController(raw);
     this.bookmarks = new BookmarksIpcController(proxy, {
       bookmarks:             bookmarkService as any,
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),

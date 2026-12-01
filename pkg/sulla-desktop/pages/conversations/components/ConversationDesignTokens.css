@@ -1,0 +1,46 @@
+/* Sulla Desktop · https://sulladesktop.com
+ * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Approved Conversations mockup tokens, scoped to the new shell.
+ */
+.conv-app {
+  --text:#1a2332; --muted:#5b6778; --dim:#8a94a3;
+  --paper:#f4f7fb; --paper-2:#eaf0f6;
+  --card:rgba(255,255,255,.82); --card-solid:#ffffff;
+  --line:rgba(26,35,50,.09); --line-2:rgba(26,35,50,.14);
+  --accent:#3a7fa0; --accent-2:#2f6a86; --accent-soft:rgba(58,127,160,.10); --accent-line:rgba(58,127,160,.32);
+  --ok:#1f9d55; --ok-soft:rgba(31,157,85,.12);
+  --warn:#d98a0a; --warn-soft:rgba(217,138,10,.13);
+  --bad:#d9403a; --bad-soft:rgba(217,64,58,.11);
+  --idle:#8a94a3; --idle-soft:rgba(138,148,163,.16);
+  --agent:#6b4fbf; --agent-soft:rgba(107,79,191,.10); --agent-line:rgba(107,79,191,.30);
+  --ink-05:rgba(26,35,50,.05); --ink-08:rgba(26,35,50,.08);
+  --nav-bg:rgba(255,255,255,.55); --top-bg:rgba(255,255,255,.4);
+  --glow-1:rgba(58,127,160,.10); --glow-2:rgba(58,127,160,.06);
+  --shadow:0 1px 2px rgba(26,35,50,.04),0 10px 30px -12px rgba(26,35,50,.12);
+  --shadow-sm:0 1px 1px rgba(26,35,50,.04),0 2px 8px -2px rgba(26,35,50,.08);
+  --shadow-lg:0 2px 4px rgba(26,35,50,.06),0 30px 60px -20px rgba(26,35,50,.28);
+  --sans:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,Consolas,monospace;
+  --r:12px;
+  --bg-surface:#f8fafc; --bg-surface-alt:#f1f5f9; --border-subtle:#f1f5f9;
+}
+
+/*
+ * The app themes reach into this shell: noir-dark sets `--font-mono` on `.page-root nav button`,
+ * `.page-root h3` and (with !important) every textarea and its placeholder, plus a white textarea colour.
+ * The approved mockup uses --sans for all of these; only code/kbd (a2a instance and message ids) use
+ * --mono, and those components set it on the code/kbd element itself. `.app.conv-app` is the shell
+ * root, so this outranks the theme without touching the global theme file or Secretary Mode.
+ */
+.app.conv-app :is(button, input, select, textarea, label, h1, h2, h3, h4, h5, h6),
+.app.conv-app :is(input, textarea)::placeholder {
+  font-family: var(--sans) !important;
+}
+.app.conv-app textarea {
+  color: var(--text) !important;
+  caret-color: var(--accent);
+}
+.app.conv-app :is(input, textarea)::placeholder {
+  color: var(--dim) !important;
+}

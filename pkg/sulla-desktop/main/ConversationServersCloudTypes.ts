@@ -1,0 +1,41 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { A2aPostResult } from '../shared/conversationServerA2a';
+
+export type ConversationServerNotificationLevel = 'all' | 'mentions' | 'nothing';
+export type ConversationServerSummary = ConversationServerDto;
+export type CreateConversationServerInput = { name: string; visibility: 'public' } | { name: string; visibility: 'organization'; orgId: string };
+export type ConversationChannelSummary = ConversationChannelDto;
+export type ConversationServerDiscovery = 'listed' | 'unlisted' | 'invite_only';
+/** Staff-managed Discover facts Cloud attaches to listed public servers; absent when neither applies. */
+export type ConversationServerDiscoverMetadata = { official?: true; popularity?: { rank: number; expiresAt: number } };
+export type ConversationServerDto = {
+  id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: ConversationServerNotificationLevel;
+  discovery?: ConversationServerDiscovery; joined?: boolean; createdAt?: string; discoverMetadata?: ConversationServerDiscoverMetadata;
+  /** Optional: Cloud does not send it yet. Discover draws a member count only when it is a real number. */
+  memberCount?: number;
+};
+/** Display-only Discover row: owner and notification fields never leave the main process. */
+export type ConversationDiscoverServer = Pick<ConversationServerDto, 'id' | 'name' | 'joined' | 'discovery' | 'discoverMetadata' | 'memberCount'> & { visibility: 'public' };
+/** Membership confirmation Cloud returns for both public join and invite redemption. */
+export type ConversationServerMembershipResult = { serverId: string; joined: true };
+export type ConversationChannelDto = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[] };
+export type ConversationChannelMessage = {
+  id: string; seq: number; authorUserId: string; authorAgentId?: string | null; kind: string; body: string; createdAt: string;
+  serverId?: string; channelId?: string; mentions?: string[]; editedAt?: string | null; threadRootId?: string | null;
+  replyCount?: number; reactions?: Array<{ emoji: string; count: number; reactedByMe: boolean }>; pinnedAt?: string | null;
+  agentCard?: { registrationId: string; displayName: string | null; ownerDisplayName: string | null; deviceId: string; deviceLabel: string | null } | null;
+  recipientAgentId?: string | null; originDeviceId?: string | null; clientMessageId?: string | null; a2aHopCount?: number | null;
+  systemKind?: string | null; maxHops?: number | null; recipient?: { registrationId: string; displayName: string | null } | null;
+};
+export type ConversationServerMemberDto = { userId: string; role: string };
+
+/** Sender tools need an id and reason when Cloud may have accepted an unconfirmed post. */
+export type ConversationA2aUnknownStateResult = Extract<A2aPostResult, { ok: false }> & {
+  clientMessageId: string;
+  outcome: 'unknown';
+  reason: string;
+};
+export type ConversationA2aPostResult = A2aPostResult | ConversationA2aUnknownStateResult;

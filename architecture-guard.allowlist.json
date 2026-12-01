@@ -3046,12 +3046,6 @@
       },
       "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
     },
-    "pkg/sulla-desktop/pages/conversations/components/ConversationServerChannelView.vue": {
-      "rules": {
-        "long-file": 675
-      },
-      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
-    },
     "pkg/sulla-desktop/pages/editor/workflow/AgentNodeConfig.vue": {
       "rules": {
         "long-file": 871
