@@ -63,6 +63,23 @@ describe('Part 2 load evidence', () => {
     ])).toThrow(/unexpected wave outcome/);
   });
 
+  // risk: normal busy can hide database-pool starvation or list-call timeouts
+  it('summarizes live pool pressure and deadline/timeout outcomes for the P8 proxy wave', () => {
+    const summary = evidence.summarizeNormalBusy([
+      { pgPoolWaiting: 0, pgPoolIdle: 10 },
+      { pgPoolWaiting: 11, pgPoolIdle: 0 },
+      { pgPoolWaiting: 5, pgPoolIdle: 2 },
+    ], [
+      { status: 504, errorCode: 'deadline_exceeded' },
+      { status: null, errorCode: 'UND_ERR_HEADERS_TIMEOUT' },
+      { status: 200, errorCode: null },
+    ]);
+
+    expect(summary.pgPoolWaiting).toMatchObject({ count: 3, p95Ms: 11, maxMs: 11 });
+    expect(summary.pgPoolIdle).toMatchObject({ count: 3, minMs: 0 });
+    expect(summary).toMatchObject({ sampledMetrics: 3, failedCalls: 2, deadlineExceededCalls: 1, timeoutCalls: 2 });
+  });
+
   // risk: latency regressions and incorrect percentile reporting
   it('uses a deterministic nearest-rank percentile and leaves the caller sample order intact', () => {
     const values = [10, 1, 9, 2, 8, 3, 7, 4, 6, 5];
