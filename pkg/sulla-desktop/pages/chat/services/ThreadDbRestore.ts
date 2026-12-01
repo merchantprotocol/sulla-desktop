@@ -127,7 +127,7 @@ export class ThreadDbRestore {
     else if (outcome.kind === 'missing') chat.mergeCanonicalHistory([]);
     // Unavailable: the chat stays partial, so its saves only append and the next open completes it.
     this.opts.linkTab(this.opts.id);
-    if (outcome.kind === 'found' || held || chat.thread.value.messages.length > 0) chat.persistThread();
+    if (outcome.kind === 'found' || held || this.hasContent(chat.serialize())) chat.persistThread();
   }
 
   private saveDetached(outcome: Outcome, held: ThreadState | null): void {

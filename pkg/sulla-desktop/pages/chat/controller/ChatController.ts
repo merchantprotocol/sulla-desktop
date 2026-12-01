@@ -1170,11 +1170,11 @@ export class ChatController {
     const live = { messages: this.thread.value.messages, queue: this.queue.value, staged: this.staged.value };
     const merger = new RestoredThreadMerger(this.removedBeforeMerge);
     this.hydrate(state);
-    this.removedBeforeMerge.clear();
     this.runState.value = runState;
     this.queue.value = merger.list(this.queue.value, live.queue);
     this.staged.value = merger.list(this.staged.value, live.staged);
     this.thread.value = { ...this.thread.value, messages: merger.list(this.thread.value.messages, live.messages) };
+    this.removedBeforeMerge.clear();
   }
 
   /** Ids removed since the history was last complete (see adoptRestoredState). */

@@ -64,3 +64,35 @@ it('down restores exactly the retired rows and the count', async() => {
   expect(await live('tab_b')).toEqual(['t_b:m1']);
   expect((await db.query(`SELECT to_regclass('conversation_message_prefix_dupes_retired') AS t`)).rows[0]).toEqual({ t: null });
 });
+
+const updatedAt = async(id: string) => (await db.query<{ t: string }>(
+  `SELECT to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS') AS t FROM conversation_messages WHERE id = $1`, [id])).rows[0].t;
+
+// risk: data integrity — down must put the row back exactly as it was, not stamp it as just edited.
+it('down restores the original updated_at of each retired row', async() => {
+  await db.query(`UPDATE conversation_messages SET updated_at = '2026-01-02T03:04:05Z' WHERE id = 't_old:m1'`);
+  await db.exec(up);
+  await db.exec(down);
+  expect(await updatedAt('t_old:m1')).toBe('2026-01-02T03:04:05');
+});
+
+// risk: data integrity — re-running up skipped a retired row that a later save of the old prefix revived.
+it('re-running up retires a recorded row a later save revived, and down restores its revived state', async() => {
+  await db.exec(up);
+  await db.query(`UPDATE conversation_messages SET deleted_at = NULL, updated_at = '2026-02-03T04:05:06Z', payload = '{"id":"m1","text":"one, re-saved"}' WHERE id = 't_old:m1'`);
+  await db.exec(up);
+  expect(await live('tab_a')).toEqual(['t_new:m1', 't_new:m2', 't_new:m3', 't_old:m0', 't_old:m2']);
+  expect(await count('tab_a')).toBe(5);
+  await db.exec(down);
+  expect(await live('tab_a')).toContain('t_old:m1');
+  expect(await updatedAt('t_old:m1')).toBe('2026-02-03T04:05:06');
+});
+
+// risk: data loss — a revived row is the only live copy once the kept copy is gone; it must stay.
+it('leaves a revived row live when the copy it duplicated is no longer live', async() => {
+  await db.exec(up);
+  await db.query(`UPDATE conversation_messages SET deleted_at = NULL WHERE id = 't_old:m1'`);
+  await db.query(`UPDATE conversation_messages SET deleted_at = now() WHERE id = 't_new:m1'`);
+  await db.exec(up);
+  expect(await live('tab_a')).toContain('t_old:m1');
+});

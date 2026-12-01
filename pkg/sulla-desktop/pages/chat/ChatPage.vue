@@ -863,9 +863,9 @@ watch(() => registry.activeId.value, () => { /* noop — registry is reactive */
 // Persist tab→thread mapping so reopening this tab restores the last
 // thread that was active in it. We follow the controller's thread id
 // rather than registry.activeId so a thread swap inside the controller
-// (hydrate, rename, etc.) is recorded.
+// (hydrate, rename, etc.) is recorded. A restoring tab already runs under
+// its own stored id, and a /new during the read must move the pointer.
 watch(() => controller.thread.value.id, (newId) => {
-  if (restore?.pending && controller.thread.value.messages.length === 0) return;
   if (props.tabId && newId) persister.setTabThread(props.tabId, newId);
 }, { immediate: true });
 
