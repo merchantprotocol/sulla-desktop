@@ -8,31 +8,35 @@ import type { ModelDescriptor, RemoteThreadBinding } from './Thread';
 
 export type ThreadSettingsPatch = LiveThreadPatch<ModelDescriptor, RemoteThreadBinding>;
 
-/** The collection ids a save holds, by collection. */
-export type LiveCollectionIds = Record<keyof LiveThreadRemovals, readonly string[]>;
+/** A collection whose live removals are recorded. */
+export type LiveCollection = keyof LiveThreadRemovals;
+
+/** What was recorded for one field, so a tentative change can be undone exactly. */
+export type RecordedField<K extends keyof ThreadSettingsPatch> =
+  | { recorded: false }
+  | { recorded: true; value: ThreadSettingsPatch[K] };
 
 /**
- * Records what the live chat DELIBERATELY set while it is open under an
+ * Records what the live chat DELIBERATELY did while it is open under an
  * existing thread id whose stored copy has not been read yet.
  *
  * It is told about a change only at the action: a person's rename, model /
- * provider / agent pick or run location, and the remote-device binding the
- * remote session sets. Placeholder values, system normalisation (the selector
- * watch switching the model to "Default") and automatic titles never reach it,
- * so nothing is inferred from comparing values. Queue, staged and artifact ids
- * a save carried and a later save no longer holds were removed live; they are
- * reported so an older stored copy can't bring them back.
+ * provider / agent pick or run location, the remote-device binding the remote
+ * session sets, and every queue, staged or artifact id the chat removes.
+ * Placeholder values, system normalisation (the selector watch switching the
+ * model to "Default") and automatic titles never reach it, so nothing is
+ * inferred from comparing values or snapshots.
  */
 export class LiveThreadEdits {
   private recording = false;
   private fields: ThreadSettingsPatch = {};
-  private saved: Record<keyof LiveThreadRemovals, Set<string>> = LiveThreadEdits.noIds();
+  private removals: Record<LiveCollection, Set<string>> = LiveThreadEdits.noIds();
 
   /** The stored copy is unknown from now on: record live changes. */
   begin(): void {
     this.recording = true;
     this.fields = {};
-    this.saved = LiveThreadEdits.noIds();
+    this.removals = LiveThreadEdits.noIds();
   }
 
   /** The chat now holds the whole thread: stop recording. */
@@ -50,19 +54,35 @@ export class LiveThreadEdits {
     if (this.recording) this.fields = { ...this.fields, ...change };
   }
 
-  /** The patch for a save that holds `current`: the recorded fields plus the ids removed since an earlier save. */
-  patch(current: LiveCollectionIds): ThreadSettingsPatch {
+  /** What is recorded for `key` now; hand it to `restore` to undo a tentative change. */
+  recorded<K extends keyof ThreadSettingsPatch>(key: K): RecordedField<K> {
+    return key in this.fields ? { recorded: true, value: this.fields[key] } : { recorded: false };
+  }
+
+  /** Undo a tentative change: `key` goes back to exactly what `prior` held (un-recorded if nothing was). */
+  restore<K extends keyof ThreadSettingsPatch>(key: K, prior: RecordedField<K>): void {
+    if (!this.recording) return;
+    const { [key]: _tentative, ...rest } = this.fields;
+    this.fields = prior.recorded ? { ...rest, [key]: prior.value } : rest;
+  }
+
+  /** The chat replaced `collection`'s items `before` with `after`: every id it dropped was removed live. */
+  replaced(collection: LiveCollection, before: readonly { id: string }[], after: readonly { id: string }[]): void {
+    if (!this.recording) return;
+    const kept = new Set(after.map(item => String(item.id)));
+    for (const item of before) if (!kept.has(String(item.id))) this.removals[collection].add(String(item.id));
+  }
+
+  /** The patch a save carries: the recorded fields plus every id removed since recording began. */
+  patch(): ThreadSettingsPatch {
     const removed: LiveThreadRemovals = {};
-    for (const key of Object.keys(this.saved) as (keyof LiveThreadRemovals)[]) {
-      const now = new Set(current[key]);
-      const gone = [...this.saved[key]].filter(id => !now.has(id));
-      for (const id of now) this.saved[key].add(id);
-      if (gone.length) removed[key] = gone;
+    for (const key of Object.keys(this.removals) as LiveCollection[]) {
+      if (this.removals[key].size) removed[key] = [...this.removals[key]];
     }
     return { ...this.fields, ...(Object.keys(removed).length ? { removed } : {}) };
   }
 
-  private static noIds(): Record<keyof LiveThreadRemovals, Set<string>> {
+  private static noIds(): Record<LiveCollection, Set<string>> {
     return { queue: new Set(), staged: new Set(), artifacts: new Set() };
   }
 }

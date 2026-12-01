@@ -7,6 +7,7 @@ import { computed, ref, watch, type Ref } from 'vue';
 
 import type { ChatController } from '../controller/ChatController';
 import type { Message } from '../models/Message';
+import type { RecordedField } from '../models/LiveThreadEdits';
 import type { RemoteThreadBinding } from '../models/Thread';
 import { asMessageId } from '../types/chat';
 import { RemoteChatHistory } from './RemoteChatHistory';
@@ -59,6 +60,8 @@ export class RemoteChatSession {
   private history: RemoteChatHistory;
   private cleanup?: () => void;
   private disposed = false;
+  /** The bind a send in flight made, and what was recorded for the binding before it. */
+  private tentative?: { pendingId: string; prior: RecordedField<'remote'> };
 
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
     private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean) {
@@ -257,6 +260,8 @@ export class RemoteChatSession {
     const previous = this.bound.value;
     const pending = { id: crypto.randomUUID(), text };
     const binding = { ...(previous ?? { accountId: this.scope.accountId, workspaceId: this.scope.workspaceId, threadId: `remote_${ crypto.randomUUID() }`, deviceId: device.id, name: device.name }), pending };
+    // The bind is tentative until the device takes the send: a failure undoes it exactly.
+    this.tentative = { pendingId: pending.id, prior: this.chat.recordedRemote() };
     this.updateBinding(binding);
     this.routing = true;
     this.status.value = 'Connecting…';
@@ -264,7 +269,7 @@ export class RemoteChatSession {
     if (this.disposed || this.chat.thread.value.id !== selectedThread || this.bound.value?.pending?.id !== pending.id) return;
     if (!sent) {
       this.routing = false;
-      this.updateBinding(previous);
+      this.rollbackBinding(pending.id, previous);
       this.status.value = this.subscribed ? 'Connected' : 'Offline';
       this.note.value = 'Device unavailable. Your draft stays here.';
       return;
@@ -274,6 +279,14 @@ export class RemoteChatSession {
 
   private updateBinding(remote: RemoteThreadBinding | undefined): void {
     this.chat.bindRemote(remote);
+    this.chat.persistThread();
+  }
+
+  /** The device never took send `pendingId`: put the binding back without recording a deliberate clear. */
+  private rollbackBinding(pendingId: string | undefined, previous: RemoteThreadBinding | undefined): void {
+    const prior = this.tentative?.pendingId === pendingId ? this.tentative.prior : this.chat.recordedRemote();
+    this.tentative = undefined;
+    this.chat.rollbackRemote(previous, prior);
     this.chat.persistThread();
   }
 
@@ -376,7 +389,8 @@ export class RemoteChatSession {
         clearTimeout(this.sendTimer);
         this.routing = false;
         const { pending: _pending, ...binding } = b;
-        this.updateBinding(this.subscribed ? binding : undefined);
+        if (this.subscribed) this.updateBinding(binding);
+        else this.rollbackBinding(b.pending?.id, undefined);
         this.status.value = this.subscribed ? 'Connected' : 'Offline';
         this.note.value = frame.reason === 'selection_unavailable' ? 'Choose a model available on this device.' : 'Message rejected. Your draft stays here.';
         return;

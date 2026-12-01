@@ -28,7 +28,7 @@ import { popoverClosed, defaultSlashCommands } from '../models/Command';
 import { idle as runIdle, isRunning } from '../models/RunState';
 import { emptyTokenUsage, type RemoteThreadBinding } from '../models/Thread';
 import { RestoredThreadMerger } from '../models/RestoredThreadMerger';
-import { LiveThreadEdits, type LiveCollectionIds } from '../models/LiveThreadEdits';
+import { LiveThreadEdits, type RecordedField } from '../models/LiveThreadEdits';
 import { voiceIdle } from '../models/VoiceState';
 import { MessageWindow } from '../messages/MessageWindow';
 import {
@@ -293,7 +293,7 @@ export class ChatController {
     // Clear local staging so the composer resets; everything else flows
     // back in through the adapter's sync.
     if (this.sendHandler) {
-      this.staged.value = [];
+      this.writeStaged([]);
       this.autoTitleFromFirstUserMessage(trimmed);
       if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('sulla:send-hop-controller', { detail: performance.now() }));
       // Save the accepted title and cleared staging; otherwise a cached "New chat" wins at restart.
@@ -325,7 +325,7 @@ export class ChatController {
       attachments: attachments.map(a => ({ id: a.id, name: a.name, size: a.size, kind: a.kind, fileRef: a.fileRef })),
     };
     this.appendMessage(userMsg);
-    this.staged.value = [];  // clear staging after send
+    this.writeStaged([]);  // clear staging after send
     this.autoTitleFromFirstUserMessage(trimmed);
 
     // Kick off a thinking phase; Transport will drive the rest.
@@ -375,9 +375,9 @@ export class ChatController {
       ...(opts.useCaseIntent ? { useCaseIntent: opts.useCaseIntent } : {}),
       ...(opts.agentId ? { agentId: opts.agentId } : {}),
     };
-    this.queue.value = [...this.queue.value, q];
+    this.writeQueue([...this.queue.value, q]);
     const submitted = new Set(attachments.map(attachment => attachment.id));
-    this.staged.value = this.staged.value.filter(attachment => !submitted.has(attachment.id));
+    this.writeStaged(this.staged.value.filter(attachment => !submitted.has(attachment.id)));
     this.persist();
     return q;
   }
@@ -412,7 +412,7 @@ export class ChatController {
   removeQueuedMessage(id: QueuedId): void {
     const removed = this.queue.value.find(message => message.id === id);
     if (removed?.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
-    this.queue.value = this.queue.value.filter(m => m.id !== id);
+    this.writeQueue(this.queue.value.filter(m => m.id !== id));
     this.persist();
   }
 
@@ -423,7 +423,7 @@ export class ChatController {
     const j = direction === 'up' ? i - 1 : i + 1;
     if (j < 0 || j >= arr.length) return;
     [arr[i], arr[j]] = [arr[j], arr[i]];
-    this.queue.value = arr;
+    this.writeQueue(arr);
     this.persist();
   }
 
@@ -431,7 +431,7 @@ export class ChatController {
     const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering')
       .flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]);
     if (inFlight.length) this.cancelSendHandler?.(inFlight);
-    this.queue.value = [];
+    this.writeQueue([]);
     this.persist();
   }
 
@@ -467,7 +467,7 @@ export class ChatController {
       }
       if (combined.length > 1) {
         queue[firstIndex] = { ...first, text: combined.join(' '), coalescedSendIds: [...new Set(coalescedSendIds.filter(sendId => sendId !== first.sendId))] };
-        this.queue.value = queue;
+        this.writeQueue(queue);
         this.persist();
       }
     }
@@ -479,11 +479,11 @@ export class ChatController {
     if (this.thread.value.remote) { this.remoteStop?.(); return }
     if (this.remoteDraftSelected) return;
     const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering');
-    this.queue.value = this.queue.value.map(message => ({
+    this.writeQueue(this.queue.value.map(message => ({
       ...message,
       ...(message.deliveryStatus === 'delivering' ? { deliveryStatus: 'pending' as const } : {}),
       cancelledByStop: true,
-    }));
+    })));
     this.persist();
     this.stopHandler?.(inFlight.flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]));
     this.transitionRun({ type: 'stop' });
@@ -506,7 +506,7 @@ export class ChatController {
     const queued = this.queue.value.find(message => message.sendId === receipt.sendId);
     if (!queued) return;
     if (receipt.status === 'accepted') {
-      this.queue.value = this.queue.value.filter(message => message.sendId !== receipt.sendId);
+      this.writeQueue(this.queue.value.filter(message => message.sendId !== receipt.sendId));
     } else if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
     } else {
@@ -523,7 +523,7 @@ export class ChatController {
   }
 
   private updateQueuedMessage(id: QueuedId, patch: Partial<QueuedMessage>): void {
-    this.queue.value = this.queue.value.map(message => message.id === id ? { ...message, ...patch } : message);
+    this.writeQueue(this.queue.value.map(message => message.id === id ? { ...message, ...patch } : message));
     this.persist();
   }
 
@@ -876,15 +876,15 @@ export class ChatController {
 
   // ─── Attachments ────────────────────────────────────────────────
   stageAttachment(a: Attachment): void {
-    this.staged.value = [...this.staged.value, a];
+    this.writeStaged([...this.staged.value, a]);
   }
 
   unstageAttachment(id: AttachmentId): void {
-    this.staged.value = this.staged.value.filter(a => a.id !== id);
+    this.writeStaged(this.staged.value.filter(a => a.id !== id));
   }
 
   clearStagedAttachments(): void {
-    this.staged.value = [];
+    this.writeStaged([]);
   }
 
   // ─── Voice ──────────────────────────────────────────────────────
@@ -924,7 +924,7 @@ export class ChatController {
       a => a.kind === kind && (!partial.name || a.name === partial.name),
     );
     if (existing) {
-      this.artifacts.value = { list: this.artifacts.value.list, activeId: existing.id };
+      this.writeArtifacts({ list: this.artifacts.value.list, activeId: existing.id });
       this.recordArtifactOpen(existing.id);
       return existing.id;
     }
@@ -937,10 +937,10 @@ export class ChatController {
       updatedAt: Date.now(),
       payload:   partial.payload,
     };
-    this.artifacts.value = {
+    this.writeArtifacts({
       list:     [...this.artifacts.value.list, artifact],
       activeId: artifact.id,
-    };
+    });
     this.recordArtifactOpen(artifact.id);
     this.bus.emit({ kind: 'artifactOpened', threadId: this.thread.value.id, artifactId: artifact.id });
     return artifact.id;
@@ -953,7 +953,7 @@ export class ChatController {
 
   switchArtifact(id: ArtifactId): void {
     if (!this.artifacts.value.list.some(a => a.id === id)) return;
-    this.artifacts.value = { ...this.artifacts.value, activeId: id };
+    this.writeArtifacts({ ...this.artifacts.value, activeId: id });
   }
 
   closeArtifact(id: ArtifactId): void {
@@ -961,7 +961,7 @@ export class ChatController {
     const activeId = this.artifacts.value.activeId === id
       ? (list[0]?.id ?? null)
       : this.artifacts.value.activeId;
-    this.artifacts.value = { list, activeId };
+    this.writeArtifacts({ list, activeId });
     this.bus.emit({ kind: 'artifactClosed', threadId: this.thread.value.id, artifactId: id });
   }
 
@@ -969,7 +969,7 @@ export class ChatController {
     const list = this.artifacts.value.list.map(a =>
       a.id === id ? { ...a, ...patch, updatedAt: Date.now() } : a,
     );
-    this.artifacts.value = { ...this.artifacts.value, list };
+    this.writeArtifacts({ ...this.artifacts.value, list });
   }
 
   /** Reconcile a DB-backed artifact without emitting open/close intents back to main. */
@@ -978,10 +978,10 @@ export class ChatController {
     const list = existing
       ? this.artifacts.value.list.map(item => item.id === artifact.id ? artifact : item)
       : [...this.artifacts.value.list, artifact];
-    this.artifacts.value = {
+    this.writeArtifacts({
       list,
       activeId: focus || !existing ? artifact.id : this.artifacts.value.activeId,
-    };
+    });
   }
 
   /** Replace only DB-backed tabs; transient workflow/patch tabs are untouched. */
@@ -991,7 +991,7 @@ export class ChatController {
     const activeId = list.some(item => item.id === this.artifacts.value.activeId)
       ? this.artifacts.value.activeId
       : (artifacts[0]?.id ?? transient[0]?.id ?? null);
-    this.artifacts.value = { list, activeId };
+    this.writeArtifacts({ list, activeId });
   }
 
   /** Remove a DB-backed tab after a main-process close/delete push, without another close IPC. */
@@ -1000,7 +1000,7 @@ export class ChatController {
     const activeId = this.artifacts.value.activeId === id
       ? (list[0]?.id ?? null)
       : this.artifacts.value.activeId;
-    this.artifacts.value = { list, activeId };
+    this.writeArtifacts({ list, activeId });
   }
 
   // ─── Modals & sidebar ───────────────────────────────────────────
@@ -1049,6 +1049,21 @@ export class ChatController {
   bindRemote(remote: RemoteThreadBinding | undefined, messages?: readonly Message[]): void {
     this.liveEdits.record({ remote: remote ?? null });
     this.thread.value = { ...this.thread.value, remote, ...(messages ? { messages: [...messages] } : {}) };
+  }
+
+  /** What this chat has recorded for its remote binding; hand it to rollbackRemote to undo a tentative bind. */
+  recordedRemote(): RecordedField<'remote'> {
+    return this.liveEdits.recorded('remote');
+  }
+
+  /**
+   * Undo a tentative bind (a remote send that failed): the binding goes back to `remote` and the
+   * record to exactly `prior`. A rollback is not a deliberate clear, so it never records one.
+   * The caller persists.
+   */
+  rollbackRemote(remote: RemoteThreadBinding | undefined, prior: RecordedField<'remote'>): void {
+    this.liveEdits.restore('remote', prior);
+    this.thread.value = { ...this.thread.value, remote };
   }
 
   // ─── Title ──────────────────────────────────────────────────────
@@ -1119,6 +1134,23 @@ export class ChatController {
     return state;
   }
 
+  // Every live write to queue / staged / artifacts goes through these, so an id the chat removes is
+  // recorded at the removal (LiveThreadEdits) and an older stored copy can't bring it back.
+  private writeQueue(next: QueuedMessage[]): void {
+    this.liveEdits.replaced('queue', this.queue.value, next);
+    this.queue.value = next;
+  }
+
+  private writeStaged(next: Attachment[]): void {
+    this.liveEdits.replaced('staged', this.staged.value, next);
+    this.staged.value = next;
+  }
+
+  private writeArtifacts(next: { list: Artifact[]; activeId: ArtifactId | null }): void {
+    this.liveEdits.replaced('artifacts', this.artifacts.value.list, next.list);
+    this.artifacts.value = next;
+  }
+
   private snapshot(): ThreadState {
     const thread = this.thread.value;
     const state: ThreadState = {
@@ -1135,14 +1167,9 @@ export class ChatController {
       connection:       this.connection.value,
       model:            this.model.value,
       ...(this.partialHistory ? { partialHistory: true } : {}),
-      ...(this.liveEdits.active ? { settingsPatch: this.liveEdits.patch(this.collectionIds()) } : {}),
+      ...(this.liveEdits.active ? { settingsPatch: this.liveEdits.patch() } : {}),
     };
     return state;
-  }
-
-  private collectionIds(): LiveCollectionIds {
-    const ids = (items: readonly { id: string }[]) => items.map(item => String(item.id));
-    return { queue: ids(this.queue.value), staged: ids(this.staged.value), artifacts: ids(this.artifacts.value.list) };
   }
 
   /**
