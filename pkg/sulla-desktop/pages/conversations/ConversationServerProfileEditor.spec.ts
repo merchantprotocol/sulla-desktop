@@ -56,6 +56,59 @@ describe('ConversationServerProfileEditor', () => {
     expect(editor.validate()).toEqual({ valid: true, changes: { agentPolicy: 'mention' } });
   });
 
+  it('counts names in code points: 80 emoji save, 81 are refused', () => {
+    // risk: data integrity; Desktop must accept exactly what Cloud and its DB CHECK accept
+    const editor = new ConversationServerProfileEditor(publicServer());
+    editor.name = '🥘'.repeat(80);
+    expect(editor.validate()).toEqual({ valid: true, changes: { name: '🥘'.repeat(80) } });
+    editor.name = '🥘'.repeat(81);
+    expect(editor.validate()).toMatchObject({ valid: false, field: 'name' });
+  });
+
+  it('does not re-validate an unchanged legacy long name, so other edits still save', () => {
+    // risk: data accuracy; a server named before the 80 limit must not be locked out of every other setting
+    const legacy = 'x'.repeat(100);
+    const editor = new ConversationServerProfileEditor(publicServer({ name: legacy }));
+    editor.setAgentPosting('free');
+    expect(editor.validate()).toEqual({ valid: true, changes: { agentPolicy: 'free' } });
+  });
+
+  it('lets a legacy listed server with no description or category save other changes', () => {
+    // risk: data accuracy; Cloud only requires both when ENTERING Listed, so old listed servers stay editable
+    const editor = new ConversationServerProfileEditor(publicServer({ discovery: 'listed', description: '', category: null }));
+    editor.setAgentPosting('free');
+    expect(editor.validate()).toEqual({ valid: true, changes: { agentPolicy: 'free' } });
+  });
+
+  it('refuses clearing a set description or category while the server stays listed', () => {
+    // risk: data integrity; Cloud refuses it (listing_profile_required), so the form stops first
+    const editor = new ConversationServerProfileEditor(publicServer({ discovery: 'listed' }));
+    editor.description = '  ';
+    expect(editor.validate()).toMatchObject({ valid: false, field: 'description' });
+    editor.description = 'Swap recipes';
+    editor.category = '';
+    expect(editor.validate()).toMatchObject({ valid: false, field: 'category' });
+    editor.setDiscoverability('invite_only');
+    expect(editor.validate()).toEqual({ valid: true, changes: { category: null, discovery: 'invite_only' } });
+  });
+
+  it('never sends discovery from an admin, who sees it read-only, but saves their other edits', () => {
+    // risk: permissions; only the owner may list or unlist a server (Cloud 403s an admin's discovery write)
+    const editor = new ConversationServerProfileEditor(publicServer(), false);
+    expect(editor.discoveryReadOnly).toBe(true);
+    editor.setDiscoverability('listed');
+    editor.discoverability = 'listed';
+    editor.setAgentPosting('free');
+    expect(editor.validate()).toEqual({ valid: true, changes: { agentPolicy: 'free' } });
+  });
+
+  it('lets an organization server change its description', () => {
+    // risk: data accuracy; Cloud stores an org description, so the edit must be sent (but never a category)
+    const editor = new ConversationServerProfileEditor({ name: 'Ops', visibility: 'organization', description: '', agentPolicy: 'off', a2aEnabled: true });
+    editor.description = ' Runbooks and on-call ';
+    expect(editor.validate()).toEqual({ valid: true, changes: { description: 'Runbooks and on-call' } });
+  });
+
   it('starts a Cloud without profile fields from safe, honest values', () => {
     // risk: data accuracy; missing fields are shown as off/unlisted, never as the mockup's optimistic defaults
     const editor = new ConversationServerProfileEditor({ name: 'Old', visibility: 'public' });
