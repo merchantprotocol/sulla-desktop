@@ -4,7 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  PLUGIN_BRIDGE_CHANNELS, type PluginBridgeEvent, type PluginBridgeRequest, type PluginBridgeResponse, type SullaPluginBridge,
+  PLUGIN_BRIDGE_CHANNELS, PLUGIN_BRIDGE_CONTROL_METHODS, PLUGIN_BRIDGE_REVOKED_TOPIC,
+  type PluginBridgeEvent, type PluginBridgeRequest, type PluginBridgeResponse, type SullaPluginBridge,
 } from '../protocol/v1.js';
 import { SullaPluginError, SullaPluginErrorMapper } from '../client/SullaPluginError.js';
 
@@ -31,31 +32,44 @@ export class CounterRequestIds implements RequestIdSource {
   }
 }
 
+export interface BridgeTransportOptions {
+  ids?:              RequestIdSource;
+  errors?:           SullaPluginErrorMapper;
+  /** The host refused a subscription (usually permission_denied). Its listeners have been dropped. */
+  onSubscribeError?: (topic: string, error: SullaPluginError) => void;
+}
+
 interface Pending {
   method:  string;
   resolve: (value: unknown) => void;
   reject:  (error: SullaPluginError) => void;
 }
 
+type Listener = (data: unknown) => void;
+
 /**
- * Protocol v1 on the wire: sends `plugin-bridge:request {id, method, params}`, settles
- * the matching call when `plugin-bridge:response {id, ok, ...}` arrives (in any order),
- * and fans `plugin-bridge:event {topic, data}` out to local subscribers.
+ * Protocol v1 on the wire. Sends `plugin-bridge:request {id, method, params}` and settles
+ * the matching call when `plugin-bridge:response {id, ok, ...}` arrives, in any order;
+ * unknown or already-settled ids and malformed frames are ignored.
  *
- * Responses with an unknown or already-settled id, and malformed frames, are ignored.
- * Implements the same `SullaPluginBridge` shape the guest sees as `window.sullaPlugin`.
+ * Subscriptions are explicit (amendment 1): the first listener on a topic sends
+ * `bridge.subscribe {topic}`, the last one leaving sends `bridge.unsubscribe {topic}`, and
+ * `plugin-bridge:event` frames fan out to local listeners. A `bridge.revoked` event drops
+ * the revoked topic's listeners and is delivered to `bridge.revoked` listeners.
+ *
+ * Implements the shape a guest sees as `window.sullaPlugin`.
  */
 export class BridgeTransport implements SullaPluginBridge {
   private readonly pending = new Map<string, Pending>();
-  private readonly listeners = new Map<string, Set<(data: unknown) => void>>();
+  private readonly topics = new Map<string, Set<Listener>>();
   private readonly detach: Array<() => void> = [];
+  private readonly ids: RequestIdSource;
+  private readonly errors: SullaPluginErrorMapper;
   private closed = false;
 
-  constructor(
-    private readonly wire: PluginWireChannel,
-    private readonly ids: RequestIdSource = new CounterRequestIds(),
-    private readonly errors: SullaPluginErrorMapper = new SullaPluginErrorMapper(),
-  ) {
+  constructor(private readonly wire: PluginWireChannel, private readonly options: BridgeTransportOptions = {}) {
+    this.ids = options.ids ?? new CounterRequestIds();
+    this.errors = options.errors ?? new SullaPluginErrorMapper();
     this.detach.push(wire.listen(PLUGIN_BRIDGE_CHANNELS.response, payload => this.onResponse(payload)));
     this.detach.push(wire.listen(PLUGIN_BRIDGE_CHANNELS.event, payload => this.onEvent(payload)));
   }
@@ -81,24 +95,37 @@ export class BridgeTransport implements SullaPluginBridge {
   }
 
   subscribe(topic: string, cb: (data: any) => void): () => void {
-    let set = this.listeners.get(topic);
+    if (typeof topic !== 'string' || !topic) throw new SullaPluginError('invalid_params', 'topic must be a non-empty string');
+    const listener: Listener = data => cb(data);
+    let set = this.topics.get(topic);
+    const first = !set;
     if (!set) {
       set = new Set();
-      this.listeners.set(topic, set);
+      this.topics.set(topic, set);
     }
-    const listener = (data: unknown) => cb(data);
     set.add(listener);
+    if (first && topic !== PLUGIN_BRIDGE_REVOKED_TOPIC) this.openRemote(topic, set);
+
     return () => {
-      const current = this.listeners.get(topic);
-      if (!current) return;
+      const current = this.topics.get(topic);
+      if (!current || !current.has(listener)) return;
       current.delete(listener);
-      if (!current.size) this.listeners.delete(topic);
+      if (current.size) return;
+      this.topics.delete(topic);
+      if (topic !== PLUGIN_BRIDGE_REVOKED_TOPIC && !this.closed) {
+        this.request(PLUGIN_BRIDGE_CONTROL_METHODS.unsubscribe, { topic }).catch(() => { /* best effort */ });
+      }
     };
   }
 
   /** Calls still waiting for an answer. */
   pendingCount(): number {
     return this.pending.size;
+  }
+
+  /** Number of local listeners on a topic. */
+  listenerCount(topic: string): number {
+    return this.topics.get(topic)?.size ?? 0;
   }
 
   /** Stops listening and rejects every waiting call with `unavailable`. */
@@ -110,7 +137,15 @@ export class BridgeTransport implements SullaPluginBridge {
       this.pending.delete(id);
       call.reject(new SullaPluginError('unavailable', 'The plugin bridge closed before the host answered.', call.method));
     }
-    this.listeners.clear();
+    this.topics.clear();
+  }
+
+  private openRemote(topic: string, set: Set<Listener>): void {
+    this.request(PLUGIN_BRIDGE_CONTROL_METHODS.subscribe, { topic }).catch((error: SullaPluginError) => {
+      // Drop only the subscription this request opened, not a newer one for the same topic.
+      if (this.topics.get(topic) === set) this.topics.delete(topic);
+      if (!this.closed) this.options.onSubscribeError?.(topic, error);
+    });
   }
 
   private onResponse(payload: unknown): void {
@@ -119,18 +154,18 @@ export class BridgeTransport implements SullaPluginBridge {
     const call = this.pending.get(frame.id);
     if (!call) return;
     this.pending.delete(frame.id);
-
-    if (frame.ok === true) {
-      call.resolve((frame as { result?: unknown }).result);
-      return;
-    }
-    call.reject(this.errors.map((frame as { error?: unknown }).error, call.method));
+    if (frame.ok === true) call.resolve((frame as { result?: unknown }).result);
+    else call.reject(this.errors.map((frame as { error?: unknown }).error, call.method));
   }
 
   private onEvent(payload: unknown): void {
     const frame = payload as Partial<PluginBridgeEvent> | null;
     if (!frame || typeof frame !== 'object' || typeof frame.topic !== 'string') return;
-    const set = this.listeners.get(frame.topic);
+    if (frame.topic === PLUGIN_BRIDGE_REVOKED_TOPIC) {
+      const revoked = (frame.data as { topic?: unknown } | undefined)?.topic;
+      if (typeof revoked === 'string') this.topics.delete(revoked);
+    }
+    const set = this.topics.get(frame.topic);
     if (!set) return;
     for (const listener of [...set]) {
       try { listener(frame.data) } catch { /* one listener must not break the others */ }

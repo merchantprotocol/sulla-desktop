@@ -301,6 +301,25 @@ export const PLUGIN_TOPIC_PERMISSIONS: Readonly<Record<PluginBridgeTopic, Plugin
 });
 
 /** Host-enforced bridge limits (documented so plugins can stay under them). */
+// ── Subscriptions (contract amendment 1) ────────────────────────────────
+// Subscribing is explicit: the guest sends `bridge.subscribe` {topic} on
+// `plugin-bridge:request` for a topic's first listener and `bridge.unsubscribe`
+// {topic} when its last listener leaves. Main checks the topic's permission at
+// subscribe time and pushes events only for subscribed, still-granted topics.
+// Revoking a permission drops those subscriptions and pushes
+// `{topic: 'bridge.revoked', data: {topic}}`.
+
+export const PLUGIN_BRIDGE_CONTROL_METHODS = {
+  subscribe:   'bridge.subscribe',
+  unsubscribe: 'bridge.unsubscribe',
+} as const;
+
+export const PLUGIN_BRIDGE_REVOKED_TOPIC = 'bridge.revoked' as const;
+
+export interface PluginBridgeRevokedEvent {
+  topic: PluginBridgeTopic;
+}
+
 export const PLUGIN_BRIDGE_LIMITS = {
   requestsPerSecond:   50,
   burst:               100,

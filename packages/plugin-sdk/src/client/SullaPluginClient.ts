@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type {
-  AgentRow, ArtifactItem, DecisionsList, FileItem, PluginBridgeMethod, PluginBridgeTopic, PluginHostInfo,
-  PluginMethodMap, PluginThemeTokens, PluginTopicMap, ResultItem, SullaPluginBridge,
+import {
+  PLUGIN_BRIDGE_REVOKED_TOPIC,
+  type AgentRow, type ArtifactItem, type DecisionsList, type FileItem, type PluginBridgeMethod, type PluginBridgeRevokedEvent,
+  type PluginBridgeTopic, type PluginHostInfo, type PluginMethodMap, type PluginThemeTokens, type PluginTopicMap,
+  type ResultItem, type SullaPluginBridge,
 } from '../protocol/v1.js';
 import { SullaPluginError, SullaPluginErrorMapper } from './SullaPluginError.js';
 import { TopicSubscriptions } from './TopicSubscriptions.js';
@@ -110,6 +112,11 @@ export class SullaPluginClient {
       stopped = true;
       unsubscribe();
     };
+  }
+
+  /** Fires with the topic whose permission the user just revoked. Its listeners are already closed. */
+  onRevoked(listener: (event: PluginBridgeRevokedEvent) => void): () => void {
+    return this.subscriptions.add(PLUGIN_BRIDGE_REVOKED_TOPIC, listener as (data: unknown) => void);
   }
 
   /** Number of your listeners on a topic. */

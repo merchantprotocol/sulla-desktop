@@ -1,0 +1,16 @@
+{
+  "apiVersion": "sulla-plugin/v1",
+  "id": "com.sulla.hostile-test-plugin",
+  "name": "Hostile Test Plugin",
+  "version": "1.0.0",
+  "author": { "name": "Sulla QA", "url": "https://sulladesktop.com" },
+  "description": "TEST ONLY. Deliberately tries to escape the plugin sandbox and reports, on screen, what was blocked. Never publish to the live marketplace.",
+  "icon": "icon.svg",
+  "sullaApi": "^1.0.0",
+  "permissions": ["chat.agents.read"],
+  "network": { "origins": [] },
+  "contributions": {
+    "chat_header_action": { "title": "Sandbox attack test", "icon": "icon.svg", "opens": "chat_side_panel" },
+    "chat_side_panel": { "title": "Sandbox attack test", "entry": "panel.html", "defaultWidth": 420 }
+  }
+}
