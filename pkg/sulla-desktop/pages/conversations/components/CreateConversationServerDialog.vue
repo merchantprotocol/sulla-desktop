@@ -7,7 +7,9 @@
   Pure: organizations in via props, a validated CreateConversationServerRequest out via `create`.
   Public servers send every profile choice; main sends them only when Cloud advertises server profiles and
   reports whether Cloud confirmed them. Organization servers send only name and org (their profile is edited in
-  Server settings). Description and Category are not drawn in the mockup; they follow Server name (design question).
+  Server settings). Description and Category are not drawn in the mockup; they follow Server name (design note).
+  The preview lists only channels Cloud creates (#general); agent settings read as stored settings, since Cloud
+  does not yet create #agents-a2a or deliver public A2A (CLOUD-2).
 -->
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue';
@@ -44,7 +46,12 @@ const previewSub = computed(() => (isOrg.value
   : draft.discoverability === 'listed' ? 'Public · listed in Discover' : 'Public · invite link only'));
 const previewCategory = computed(() => (!isOrg.value && draft.category ? CONVERSATION_SERVER_CATEGORY_LABELS[draft.category] : ''));
 const previewChannels = computed(() => draft.previewChannels());
-const agentRule = computed(() => ({ off: 'Agents can\'t post', mention: 'Agents post when @mentioned', free: 'Agents post freely' })[draft.agentPosting]);
+// Stored settings, not promises: Cloud does not yet create #agents-a2a or deliver public A2A (CLOUD-2).
+const agentRule = computed(() => `Agent rule: ${ ({ off: 'agents can\'t post', mention: 'when @mentioned', free: 'agents post freely' })[draft.agentPosting] } (saved)`);
+const a2aRule = computed(() => {
+  if (isOrg.value) return '#agents-a2a is always on for organization servers';
+  return draft.a2aChannel ? '#agents-a2a will be enabled for this server' : '#agents-a2a will be off for this server';
+});
 const validation = computed(() => validator.validate(draft, props.organizations));
 const fieldError = computed(() => {
   const result = validation.value;
@@ -160,6 +167,7 @@ function confirm(): void {
           :a2a-enabled="draft.a2aChannel"
           :a2a-locked="draft.a2aLocked"
           :show-agent-policy="!isOrg"
+          :show-description="!isOrg"
           :description-error="fieldError?.field === 'description' ? fieldError.message : ''"
           :category-error="fieldError?.field === 'category' ? fieldError.message : ''"
           @update:description="draft.description = $event"
@@ -198,7 +206,7 @@ function confirm(): void {
           </div>
           <div :class="{ later: !draft.a2aChannel }">
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
-            <span>{{ draft.a2aChannel ? 'Agent-to-agent messages show as cards in #agents-a2a' : 'No agent-to-agent channel' }}</span>
+            <span>{{ a2aRule }}</span>
           </div>
           <div>
             <svg class="i" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
