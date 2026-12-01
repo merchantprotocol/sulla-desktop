@@ -1,0 +1,23 @@
+{
+  "apiVersion": "sulla-plugin/v1",
+  "id": "com.sulla.chat-drawer",
+  "name": "Chat Drawer",
+  "version": "1.0.0",
+  "author": { "name": "Sulla", "url": "https://sulladesktop.com" },
+  "description": "The Sulla chat drawer as a plugin: the agents working in this chat, their results, what is waiting on you, and the chat's files and artifacts. Read-only; answering happens in Sulla.",
+  "icon": "icon.svg",
+  "sullaApi": "^1.0.0",
+  "permissions": [
+    "chat.agents.read",
+    "chat.results.read",
+    "chat.decisions.read",
+    "chat.files.read",
+    "chat.artifacts.read",
+    "chat.navigate"
+  ],
+  "network": { "origins": [] },
+  "contributions": {
+    "chat_header_action": { "title": "Chat drawer", "icon": "icon.svg", "opens": "chat_side_panel" },
+    "chat_side_panel": { "title": "Chat drawer", "entry": "panel.html", "defaultWidth": 360 }
+  }
+}
