@@ -119,6 +119,7 @@ export class VaultApplication {
     // Passwords sync v3: the container builds/applies every body; main only signs hashes.
     registerCloudSyncRoutes(app, new CloudVaultSyncRunner(repositories.database, {
       withUnlockedUserKey: operation => localAuthority.withUnlockedUserKey(operation),
+      invalidateCredentialReads: () => localAuthority.credentialReadCache.invalidateAll(),
       sullaCloudRequest: input => localAuthority.executeDesktopSullaCloudRequest(
         config.approvalServiceId ?? '', config.approvalServiceToken, input,
       ),
