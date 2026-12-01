@@ -9,6 +9,8 @@ import { ConversationDiscoveryGateway, type ConversationDiscoveryIpcClient } fro
 import type { ConversationInboxIpc } from './ConversationInboxController';
 import { DesktopConversationServerChannelViewGateway, DesktopConversationServerIpcClient } from './ConversationServerChannelViewGateway';
 import { DesktopConversationServersIpc } from './ConversationServersIpc';
+import { DesktopConversationServerProfileIpc } from './ConversationServerProfileGateway';
+import type { ConversationServerPresenceIpc } from './ConversationServerPresenceHeartbeat';
 import type { ConversationsPageDeps } from './ConversationsPageController';
 import type { OrgConversationsGateway } from './OrgConversationsData';
 
@@ -25,6 +27,19 @@ export class DesktopConversationDiscoveryIpc implements ConversationDiscoveryIpc
   }
 }
 
+/** Server presence leases over Electron's renderer IPC; an older main process without the channel resolves as unsupported. */
+export class DesktopConversationServerPresenceIpc implements ConversationServerPresenceIpc {
+  constructor(private readonly ipc: ElectronIpcRenderer) {}
+
+  heartbeat(request: Parameters<ConversationServerPresenceIpc['heartbeat']>[0]): ReturnType<ConversationServerPresenceIpc['heartbeat']> {
+    return this.ipc.invoke('conversation-servers:presence-heartbeat', request).catch(() => ({ ok: false as const, reason: 'unsupported' as const }));
+  }
+
+  release(request: Parameters<ConversationServerPresenceIpc['release']>[0]): ReturnType<ConversationServerPresenceIpc['release']> {
+    return this.ipc.invoke('conversation-servers:presence-release', request).catch(() => ({ ok: false as const, reason: 'unsupported' as const }));
+  }
+}
+
 /** Builds the Conversations page's dependencies on Electron's renderer IPC: the same channels as before. */
 export class ConversationsDesktopDeps {
   constructor(private readonly ipc: ElectronIpcRenderer, private readonly host: Pick<Window, 'setTimeout' | 'clearTimeout'>) {}
@@ -38,9 +53,11 @@ export class ConversationsDesktopDeps {
       inboxGateway: this.inboxGateway(),
       inboxIpc: this.inboxIpc(),
       serversIpc: new DesktopConversationServersIpc(ipc),
+      serverProfiles: new DesktopConversationServerProfileIpc(ipc),
       channelGateway: refreshUnread => new DesktopConversationServerChannelViewGateway(channelIpc, interactions, normalizer, refreshUnread),
       channelCreator: new ConversationChannelAdminGateway(channelIpc),
       discovery: new ConversationDiscoveryGateway(new DesktopConversationDiscoveryIpc(ipc)),
+      presence: new DesktopConversationServerPresenceIpc(ipc),
       profile: async () => {
         const profile = await ipc.invoke('accounts:profile');
         return profile?.id && profile.displayName ? { id: profile.id, displayName: profile.displayName } : null;

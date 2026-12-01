@@ -6,6 +6,7 @@ import type { cloudRequest } from './cloud/cloudFetch';
 import { ConversationServerIdRule } from '../shared/conversationDiscoveryContract';
 import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
+import { ConversationDiscoverRowProjector } from './ConversationDiscoverRowProjector';
 import type {
   ConversationA2aPostResult,
   ConversationA2aUnknownStateResult,
@@ -16,7 +17,6 @@ import type {
   ConversationServerMemberDto,
   ConversationServerMembershipResult,
   ConversationServerNotificationLevel,
-  CreateConversationServerInput,
 } from './ConversationServersCloudTypes';
 import type {
   A2aPostRequest,
@@ -57,6 +57,7 @@ export class ConversationServersCloudClient {
     private readonly deviceId: DeviceIdReader = async() => (await import('./deviceIdentity')).getDesktopDeviceId(),
     private readonly delay: Delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
     private readonly logger: Pick<Console, 'warn'> = console,
+    private readonly discoverRows: ConversationDiscoverRowProjector = new ConversationDiscoverRowProjector(),
   ) {}
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
@@ -88,18 +89,7 @@ export class ConversationServersCloudClient {
 
   /** Listed public servers (Cloud's default browse scope), projected to display fields only. */
   async discover(): Promise<ConversationDiscoverServer[]> {
-    const servers = await this.list();
-    return servers
-      .filter(server => server.visibility === 'public' && !server.orgId && server.discovery === 'listed' && typeof server.joined === 'boolean')
-      .map(server => ({
-        id: server.id,
-        name: server.name,
-        visibility: 'public' as const,
-        discovery: server.discovery,
-        joined: server.joined,
-        ...(server.discoverMetadata ? { discoverMetadata: server.discoverMetadata } : {}),
-        ...(typeof server.memberCount === 'number' && Number.isSafeInteger(server.memberCount) && server.memberCount >= 0 ? { memberCount: server.memberCount } : {}),
-      }));
+    return this.discoverRows.project(await this.list());
   }
 
   /** Self-join a listed public server. Cloud answers 404 for anything the caller may not join. */
@@ -129,16 +119,6 @@ export class ConversationServersCloudClient {
       throw new ConversationServerMembershipError(response.status);
     }
     return { serverId, joined: true };
-  }
-
-  create(input: CreateConversationServerInput): Promise<Record<string, unknown>> {
-    const name = input.name.trim();
-    if (!name || name.length > 100) throw new Error('Server name must be between 1 and 100 characters');
-    if (input.visibility === 'organization' && !input.orgId.trim()) throw new Error('Select an organization');
-    const body = input.visibility === 'organization'
-      ? { name, visibility: input.visibility, orgId: input.orgId }
-      : { name, visibility: input.visibility };
-    return this.request('POST', '/conversation-servers', body);
   }
 
   async channels(serverId: string): Promise<ConversationChannelDto[]> {

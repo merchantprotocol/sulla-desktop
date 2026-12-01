@@ -306,7 +306,9 @@ export interface IpcMainInvokeEvents {
   'threat-proxy:clear-traffic-log': () => Promise<{ ok: boolean; error?: string }>;
 
   'conversation-servers:list': (orgId?: string) => import('@pkg/main/ConversationServersCloudClient').ConversationServerSummary[];
-  'conversation-servers:create': (input: import('@pkg/main/ConversationServersCloudClient').CreateConversationServerInput) => Record<string, unknown>;
+  'conversation-servers:create': (input: import('@pkg/shared/conversationServerProfileContract').CreateConversationServerProfileInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerCreateResult;
+  'conversation-servers:profile-support': () => { supported: boolean; status?: 'supported' | 'unsupported' | 'unreachable' };
+  'conversation-servers:update-profile': (input: import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateResult;
   'conversation-servers:channels': (serverId: string) => import('@pkg/main/ConversationServersCloudClient').ConversationChannelSummary[];
   'conversation-servers:members': (serverId: string) => { userId: string; role: string }[];
   'conversation-servers:channel-agents': (input: { serverId: string; channelId: string }) => import('@pkg/shared/conversationServerA2a').ChannelAgent[];
@@ -332,6 +334,9 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:discover': () => import('@pkg/main/ConversationServersCloudClient').ConversationDiscoverServer[];
   'conversation-servers:join': (serverId: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
   'conversation-servers:accept-invite': (token: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
+  // Server presence leases (CLOUD-3): heartbeat while a server is open and focused; release on leave.
+  'conversation-servers:presence-heartbeat': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
+  'conversation-servers:presence-release': (input: import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceRequest) => import('@pkg/shared/conversationServerPresenceContract').ConversationServerPresenceOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };

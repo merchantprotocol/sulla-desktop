@@ -281,6 +281,7 @@
       <div class="flex-1 min-h-0 overflow-hidden">
         <Conversations
           :tab-id="props.tabId"
+          :is-visible="props.isVisible"
           @set-mode="onSetMode"
         />
       </div>
