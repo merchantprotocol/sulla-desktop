@@ -177,10 +177,10 @@ describe('inbound Agent DMs land in a thread the human can see', () => {
   });
 
   it('lists the DM thread as a visible History chat and announces it only on the agent channel', async() => { // risk: the DM thread must appear in the History rail without hijacking a blank desktop chat
-    const rows: Parameters<A2aHistoryRecorder['recordConversation']>[0][] = [];
+    const rows: Parameters<A2aHistoryRecorder['recordConversationStrict']>[0][] = [];
     const sent: Array<{ channel: string; type: string; threadId: unknown }> = [];
     const announcer = new HistoryA2aDmThreadAnnouncer(
-      async() => ({ recordConversation: async row => { rows.push(row) } }),
+      async() => ({ recordConversationStrict: async row => { rows.push(row) } }),
       async() => ({ send: (channel, message) => sent.push({ channel, type: message.type, threadId: (message.data as any).threadId }) }),
     );
 
@@ -285,6 +285,34 @@ describe('#3271 review fixes: concurrent and failed DM thread bookkeeping', () =
     await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-3', 'root-3', 'generalist');
     await settle();
     expect(announcer.calls).toHaveLength(1);
+  });
+
+  it('(c) a History insert that fails keeps the marker, emits no thread_created, and is stored on a later retry', async() => { // risk: lost inbound DMs — a swallowed DB error must not clear the durable marker
+    const settings = new MemorySettings();
+    const rows: string[] = [];
+    let failInsert = true;
+    const sent: string[] = [];
+    // Mirrors ConversationHistoryModel: the best-effort write swallows DB errors, the strict one rejects.
+    const history = {
+      recordConversation: async(row: { id: string }) => { if (!failInsert) rows.push(row.id) },
+      recordConversationStrict: async(row: { id: string }) => { if (failInsert) throw new Error('relation is locked'); rows.push(row.id) },
+    };
+    const announcer = new HistoryA2aDmThreadAnnouncer(async() => history, async() => ({ send: (channel: string) => { sent.push(channel) } }));
+    const repository = new A2aVisibleThreadRepository(settings);
+    const allocator = new A2aVisibleDmThreadAllocator(repository, announcer, () => 'dm-thread-g', undefined, { warn: () => undefined });
+    const ledger = new ConversationServerA2aThreadLedgerRepository(settings, () => 'unused', undefined, allocator);
+
+    await ledger.getOrCreateLocalThreadId('agent-dm', 'dm-1', 'root-1', 'generalist');
+    await settle();
+    expect(rows).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(await repository.pendingAnnouncements()).toEqual([{ localAgentId: 'generalist', threadId: 'dm-thread-g' }]);
+
+    failInsert = false;
+    await ledger.resumePendingThreadAnnouncements();
+    expect(rows).toEqual(['a2a-dm-dm-thread-g']);
+    expect(sent).toEqual(['generalist']);
+    expect(await repository.pendingAnnouncements()).toEqual([]);
   });
 
   it('(c) a History announcement that failed before an app restart is retried at startup', async() => { // risk: lost inbound DMs — the pending marker must survive a restart

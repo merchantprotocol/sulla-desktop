@@ -25,6 +25,12 @@ export interface ConversationAgentDmReader {
 
 export interface ConversationAgentDmBaseline {
   primeBaseline(dms: ReadonlyArray<{ dmId: string; latestSeq: number }>): Promise<void>;
+  isGone(dmId: string): Promise<boolean>;
+}
+
+/** Records DMs Cloud answered 404 for, so they leave catch-up and the watched list for good. */
+export interface ConversationAgentDmTombstones {
+  markGone(dmId: string): Promise<void>;
 }
 
 /**
@@ -44,7 +50,9 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
   async list(): Promise<Array<{ id: string; visibility?: string }>> {
     const dms = await this.reader.listDms();
     await this.baseline.primeBaseline(dms);
-    this.listed = dms;
+    const live: AgentDmSummary[] = [];
+    for (const dm of dms) if (!(await this.baseline.isGone(dm.dmId))) live.push(dm);
+    this.listed = live;
     return [{ id: A2A_DM_LEDGER_SERVER_ID, visibility: 'organization' }];
   }
 
@@ -61,6 +69,7 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
 export class ConversationAgentDmMessageSource implements ConversationServersA2aMessageSource {
   constructor(
     private readonly reader: Pick<ConversationAgentDmReader, 'dmMessages'>,
+    private readonly tombstones: ConversationAgentDmTombstones,
     private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
   ) {}
 
@@ -75,9 +84,12 @@ export class ConversationAgentDmMessageSource implements ConversationServersA2aM
     try {
       page = await this.reader.dmMessages(dmId, { after, limit: options.limit });
     } catch (error) {
-      // 404: the DM is gone (an owner left its org/server). Nothing more will arrive, so report an
-      // empty, caught-up page instead of an error the listener would retry forever.
-      if (this.isGone(error)) return { messages: [], hasMore: false, latestSeq: after };
+      // 404: the DM is gone (an owner left its org/server). Tombstone it so catch-up and the watched
+      // list drop it for good, and report an empty, caught-up page instead of a retried error.
+      if (this.isGone(error)) {
+        await this.tombstones.markGone(dmId);
+        return { messages: [], hasMore: false, latestSeq: after };
+      }
       throw error;
     }
     return {

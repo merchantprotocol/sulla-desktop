@@ -123,7 +123,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), optio
   const scheduler = new ManualScheduler();
   const localRegistrations = new LocalRegistrations();
   const listener = new ConversationServersA2aListener({
-    messageSource: new ConversationAgentDmMessageSource(cloud),
+    messageSource: new ConversationAgentDmMessageSource(cloud, cursors),
     channelSource: new ConversationAgentDmChannelSource(cloud, cursors),
     localRegistrations,
     // Mirrors ConversationServersA2aListenerFactory: the DM listener gets the same-device rule, channels keep the v1 default.

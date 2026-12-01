@@ -43,6 +43,7 @@ class FakeDmCloud implements ConversationAgentDmReader {
   readonly dms = new Map<string, ConversationA2aMessage[]>();
   /** DMs Cloud now answers 404 for (an owner left the DM's org/server). */
   readonly gone = new Set<string>();
+  readonly readLog: string[] = [];
   listCalls = 0;
 
   post(dmId: string, id: string, overrides: Partial<ConversationA2aMessage> = {}): void {
@@ -62,6 +63,7 @@ class FakeDmCloud implements ConversationAgentDmReader {
   }
 
   async dmMessages(dmId: string, options: { after?: number; limit?: number } = {}): Promise<AgentDmMessagesPage> {
+    this.readLog.push(dmId);
     if (this.gone.has(dmId)) throw new AgentDmCloudError('dm_not_found', 404);
     const all = this.dms.get(dmId) ?? [];
     const newer = all.filter(message => message.seq > (options.after ?? 0));
@@ -120,7 +122,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), now: 
   const cursors = new ConversationAgentDmCursorRepository(settings);
   const registrations = new LocalRegistrations();
   const listener = new ConversationServersA2aListener({
-    messageSource: new ConversationAgentDmMessageSource(cloud),
+    messageSource: new ConversationAgentDmMessageSource(cloud, cursors),
     channelSource: new ConversationAgentDmChannelSource(cloud, cursors),
     localRegistrations: registrations,
     ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrations),
@@ -209,14 +211,21 @@ describe('Inbound agent DM org/server scope', () => {
     ]);
   });
 
-  it('treats a 404 DM read as a DM that is gone: no error to retry and nothing delivered', async() => { // risk: runaway retries; a DM whose owner left its org/server must stop being polled
-    const { cloud, inbox, listener } = build();
+  it('retires a DM that answers 404 from catch-up for good, even while Cloud still lists it ahead of the cursor', async() => { // risk: runaway retries; a DM whose owner left its org/server must stop being polled
+    const { cloud, inbox, listener, poller } = build();
     await listener.onConnected();
     cloud.post('dm-left', 'msg-l1');
+    cloud.post('dm-ok', 'msg-ok1');
     cloud.gone.add('dm-left');
 
-    await expect(listener.onChannelChanged('dm-left')).resolves.toBeUndefined();
-    expect(inbox.delivered).toHaveLength(0);
+    expect(await poller.pollOnce()).toBe(2);
+    expect(inbox.delivered.map(item => item.cloudMessageId)).toEqual(['msg-ok1']);
+    cloud.readLog.length = 0;
+
+    // listDms still reports dm-left at seq 1 above its cursor; it must not be pending or read again.
+    expect(await poller.pollOnce()).toBe(0);
+    await listener.onConnected();
+    expect(cloud.readLog).not.toContain('dm-left');
   });
 
   it('names the org from orgId when Cloud predates scopes', async() => { // risk: data accuracy; older Cloud must still show the org on the card

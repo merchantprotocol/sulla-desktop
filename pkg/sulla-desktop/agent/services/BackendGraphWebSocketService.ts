@@ -16,7 +16,7 @@ import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionH
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
-import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence } from './A2aVisibleDmThread';
+import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence, type ObservedChatTurn } from './A2aVisibleDmThread';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
@@ -718,6 +718,12 @@ export class BackendGraphWebSocketService {
       this.emitMessage(target.channel, 'remote_a2a_card', { threadId: localThreadId, metadata });
     }
     return receipt;
+  }
+
+  /** Remembers where the human last talked to the built-in Sulla, so inbound DMs land in that chat. */
+  private observeDefaultSullaChat(turn: ObservedChatTurn): void {
+    this.defaultSullaChatRecorder?.observe(turn)
+      .catch(error => console.warn('[BackendGraphWS] Could not remember the default Sulla chat:', error?.message ?? error));
   }
 
   /** The registered `sulla` agent is the default Sulla chat (channel and graph `sulla-desktop`); others keep their own id. */
@@ -1839,6 +1845,8 @@ export class BackendGraphWebSocketService {
       if (this.humanSendInFlight.has(sendKey)) return;
       this.humanSendInFlight.add(sendKey);
     }
+    // Stamped before the steer/fresh-dispatch split: both paths order the default-chat write by it.
+    const humanTurnAcceptedSeq = this.humanTurnSequence?.next() ?? Date.now();
 
     // ── Inject message into running graph state (no execution trigger) ──
     const incomingMetadata = humanData?.metadata as Record<string, unknown> | undefined;
@@ -1912,7 +1920,14 @@ export class BackendGraphWebSocketService {
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
         } as any);
-        if (send) this.acceptHumanSend(channelId, threadId, { ...send, route: 'steer', path: 'injected' });
+        if (send) {
+          this.acceptHumanSend(channelId, threadId, { ...send, route: 'steer', path: 'injected' });
+          // A steer into an already-running Sulla chat makes it the chat the human is using now.
+          this.observeDefaultSullaChat({
+            channelId, threadId, agentId: String((existing.state.metadata as any)?.agentId || existing.state.metadata.wsChannel || ''),
+            humanSend: true, acceptedSeq: humanTurnAcceptedSeq,
+          });
+        }
         console.log(`[BackendGraphWS] Steered running thread ${ threadId }`);
         return;
         }
@@ -2018,7 +2033,7 @@ export class BackendGraphWebSocketService {
       ...metadata,
       workerMappingNewHumanTurn: isWorkerMappingHumanTurn(msg.type, channelId, metadata),
       ...(acceptedSend ? { humanSend: acceptedSend } : {}),
-      ...(this.humanTurnSequence ? { humanTurnAcceptedSeq: this.humanTurnSequence.next() } : {}),
+      humanTurnAcceptedSeq,
     };
     const dispatch = this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, dispatchMetadata);
     if (acceptedSend && threadIdFromMsg) {
@@ -2189,10 +2204,10 @@ export class BackendGraphWebSocketService {
       }
 
       if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
-      this.defaultSullaChatRecorder?.observe({
+      this.observeDefaultSullaChat({
         channelId, threadId, agentId: parkedIdentity?.agentId ?? agentId, humanSend: !!metadata?.humanSend || metadata?.workerMappingNewHumanTurn === true,
         acceptedSeq: typeof metadata?.humanTurnAcceptedSeq === 'number' ? metadata.humanTurnAcceptedSeq : this.humanTurnSequence?.next() ?? Date.now(),
-      }).catch(error => console.warn('[BackendGraphWS] Could not remember the default Sulla chat:', error?.message ?? error));
+      });
 
       if (newRoute) {
         applyThreadAgentRoute(state, newRoute);

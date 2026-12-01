@@ -177,8 +177,9 @@ export interface A2aDmThreadAnnouncer {
   announce(input: { localAgentId: string; threadId: string; route: LocalA2aInboxRoute }): Promise<void>;
 }
 
+/** Must reject when the row was not stored: the pending marker is cleared only after a confirmed write. */
 export interface A2aHistoryRecorder {
-  recordConversation(input: {
+  recordConversationStrict(input: {
     id: string; thread_id: string; type: 'chat'; title: string; channel_id: string; agent_id: string; status: 'active'; hidden: boolean;
   }): Promise<void>;
 }
@@ -196,7 +197,7 @@ export class HistoryA2aDmThreadAnnouncer implements A2aDmThreadAnnouncer {
 
   async announce(input: { localAgentId: string; threadId: string; route: LocalA2aInboxRoute }): Promise<void> {
     // The run's own graph row upserts id = threadId as type 'graph'; the chat row needs its own id.
-    await (await this.history()).recordConversation({
+    await (await this.history()).recordConversationStrict({
       id:         `a2a-dm-${ input.threadId }`,
       thread_id:  input.threadId,
       type:       'chat',

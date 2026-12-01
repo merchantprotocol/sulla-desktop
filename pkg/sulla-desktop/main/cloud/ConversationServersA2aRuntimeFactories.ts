@@ -101,7 +101,7 @@ export class ConversationServersA2aListenerFactory {
     const dmCursors = new ConversationAgentDmCursorRepository();
     const dms = new ConversationServersA2aListener({
       ...shared,
-      messageSource: new ConversationAgentDmMessageSource(dmCloud),
+      messageSource: new ConversationAgentDmMessageSource(dmCloud, dmCursors),
       channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors),
       cursors: dmCursors,
       ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
