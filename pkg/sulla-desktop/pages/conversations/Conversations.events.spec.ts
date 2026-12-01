@@ -34,6 +34,7 @@ class FakeConversationsMain {
   profilesSupported = true;
   createOutcome: 'saved' | 'not_supported' = 'saved';
   createdServer: Record<string, unknown> | null = null;
+  presenceSupported = true;
 
   answer(channel: string, arg?: unknown): Promise<unknown> {
     switch (channel) {
@@ -53,7 +54,14 @@ class FakeConversationsMain {
       return Promise.resolve({ server: this.createdServer, profile: this.createOutcome });
     case 'conversation-servers:profile-support': return Promise.resolve({ supported: this.profilesSupported });
     case 'conversation-servers:update-profile': return Promise.resolve({ ok: true, profile: { name: 'Community', description: '', agentPolicy: 'free', a2aEnabled: false, discovery: 'unlisted', category: null } });
-    case 'conversation-servers:discover': return Promise.resolve([{ id: listedServer.id, name: listedServer.name, visibility: 'public', discovery: 'listed', joined: this.gardenJoined }]);
+    case 'conversation-servers:discover': return Promise.resolve([
+      { id: listedServer.id, name: listedServer.name, visibility: 'public', discovery: 'listed', joined: this.gardenJoined,
+        description: 'Seed swaps and plot plans.', category: 'small_business', agentPolicy: 'mention', a2aEnabled: true, memberCount: 214, onlineCount: 11 },
+      // An older-Cloud row: no profile fields and no presence answer.
+      { id: 'bots-srv', name: 'Bot Garage', visibility: 'public', discovery: 'listed', joined: false, category: 'agents_a2a' },
+    ]);
+    case 'conversation-servers:presence-heartbeat': return Promise.resolve(this.presenceSupported ? { ok: true, renewIntervalSeconds: 30 } : undefined);
+    case 'conversation-servers:presence-release': return Promise.resolve({ ok: true, renewIntervalSeconds: null });
     case 'conversation-servers:channels': return Promise.resolve(arg === 'org-srv' ? [...this.orgChannels] : [textChannel('lobby', 'pub-srv')]);
     case 'conversation-servers:members': return Promise.resolve(arg === 'pub-srv' && this.joined ? [{ userId: ME, role: 'member' }] : []);
     case 'conversation-servers:channel-agents': return Promise.resolve([]);
@@ -277,4 +285,85 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.get('[aria-label="Server profile"] .btn.pri').attributes('disabled')).toBeDefined();
     expect(callsTo('conversation-servers:update-profile')).toHaveLength(0);
   });
+
+  it('draws the Discover card profile and filters by the sidebar category', async () => {
+    // risk: data accuracy; cards must show Cloud's profile, no online text without presence, and the category filter must narrow the grid
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+    await wrapper.get('[aria-label="Discover public servers"]').trigger('click');
+    await flushPromises();
+    await vi.waitFor(() => expect(wrapper!.findAll('.scard')).toHaveLength(2));
+
+    const [garden, bots] = wrapper.findAll('.scard');
+    expect(garden.get('.desc').text()).toBe('Seed swaps and plot plans.');
+    expect(garden.findAll('.st > span').map(span => span.text())).toEqual(['11 online', '214 members']);
+    expect(garden.find('.st .dot').exists()).toBe(true);
+    expect(garden.findAll('.tags .pill').map(pill => [pill.classes().filter(name => name !== 'pill').join(), pill.text()])).toEqual([
+      ['agent', 'Agents: When @mentioned'], ['acc', 'Public a2a'], ['idle', 'Small business'],
+    ]);
+    expect(bots.find('.desc').exists()).toBe(false);
+    expect(bots.text()).not.toContain('online');
+    expect(bots.findAll('.tags .pill').map(pill => pill.text())).toEqual(['Agents and a2a']);
+
+    const rows = wrapper.findAll('nav[aria-label="Discover"] button.ch');
+    expect(rows.map(row => row.get('.nm').text())).toEqual(['Featured', 'Automation', 'Small business', 'Developers', 'Creators', 'Agents and a2a', 'Support']);
+    expect(rows[0].classes()).toContain('on');
+    await rows[5].trigger('click');
+    expect(wrapper.findAll('.scard').map(card => card.get('.bd b').text())).toEqual(['Bot Garage']);
+    expect(wrapper.get('nav[aria-label="Discover"] button.ch.on .nm').text()).toBe('Agents and a2a');
+    await wrapper.get('nav[aria-label="Discover"] button[data-category="support"]').trigger('click');
+    expect(wrapper.findAll('.scard')).toHaveLength(0);
+    expect(wrapper.text()).toContain('No public servers are listed in this category yet.');
+    expect(callsTo('conversation-servers:discover')).toHaveLength(1);
+  });
+
+  it('sends the presence heartbeat only while a server is open and the window is focused', async () => {
+    // risk: data accuracy + cost; presence must follow the open server and window focus, and stay silent when unsupported
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+      await flushPromises();
+      expect(callsTo('conversation-servers:presence-heartbeat')).toEqual([]); // DM home: no server open
+
+      await openServer(wrapper, 'Open Makers · Public');
+      await vi.waitFor(() => expect(callsTo('conversation-servers:presence-heartbeat')).toHaveLength(1));
+      const [[, first]] = callsTo('conversation-servers:presence-heartbeat') as [string, { serverId: string; leaseId: string }][];
+      expect(first.serverId).toBe('pub-srv');
+      expect(first.leaseId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+
+      focus.mockReturnValue(false);
+      window.dispatchEvent(new Event('blur'));
+      await openServer(wrapper, 'Open Acme HQ · Organization');
+      // Unfocused: no release for the old server and no lease for the new one.
+      expect(callsTo('conversation-servers:presence-release')).toEqual([]);
+      expect(callsTo('conversation-servers:presence-heartbeat')).toHaveLength(1);
+
+      focus.mockReturnValue(true);
+      window.dispatchEvent(new Event('focus'));
+      await flushPromises();
+      expect(callsTo('conversation-servers:presence-heartbeat').map(call => (call[1] as { serverId: string }).serverId)).toEqual(['pub-srv', 'org-srv']);
+
+      await wrapper.get('[aria-label="Discover public servers"]').trigger('click');
+      await flushPromises();
+      expect(callsTo('conversation-servers:presence-release')).toEqual([['conversation-servers:presence-release', { serverId: 'org-srv', leaseId: first.leaseId }]]);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it('stays silent and keeps working when the main process has no presence channel', async () => {
+    // risk: reliability; an older main process or Cloud must not show an error or retry presence
+    main.presenceSupported = false;
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
+      await openServer(wrapper, 'Open Acme HQ · Organization');
+      await vi.waitFor(() => expect(callsTo('conversation-servers:presence-heartbeat')).toHaveLength(1));
+      await flushPromises();
+      expect(wrapper.find('.composer textarea').exists()).toBe(true);
+      expect(wrapper.text()).not.toMatch(/presence|online count/i);
+    } finally {
+      focus.mockRestore();
+    }
+  });
 });
+
