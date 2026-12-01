@@ -50,12 +50,17 @@ export class AgentItemWriter {
     return `${ host }-${ randomBytes(6).toString('hex') }`;
   }
 
-  /** The fill path reads integration properties first, so the login fields live there as well. */
+  /**
+   * The fill path reads integration properties first, so the login fields live there as well.
+   * llm_access is written explicitly so the grant the Desktop gate reads is the one the item's
+   * agentPolicy shows, and a human change to that policy can revoke it (AgentWebsiteLoginPolicySync).
+   */
   private websiteLoginProperties(item: VaultItemPlaintext, creatorAgentId: string): Record<string, string> {
     const properties: Record<string, string> = {
       website_url:   String(item.uris?.[0]?.uri ?? ''),
       account_label: item.name,
       agents:        JSON.stringify([creatorAgentId]),
+      llm_access:    'autofill',
     };
     if (item.username) properties.username = String(item.username);
     if (item.password) properties.password = String(item.password);
@@ -68,12 +73,32 @@ export class AgentItemWriter {
     if (!properties) return;
     const url = item.uris?.[0]?.uri;
     if (url !== undefined) {
-      if (!this.websiteLoginMetadata.sitePartsFrom(url)) throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
+      this.requireSameWebsiteSite(properties.website_url, url);
       properties.website_url = url;
+      this.keepPolicySitesInStep(item, url);
     }
     properties.account_label = item.name;
     if (item.username !== undefined) properties.username = String(item.username);
     if (item.password !== undefined) properties.password = String(item.password);
+  }
+
+  /**
+   * An agent may change the path of its website login but never move it to another host or port:
+   * the fill path would then put the stored password (vault-generated, or one the human later
+   * saved on this login) on a page the agent chose. The first http(s) address is free to set.
+   */
+  private requireSameWebsiteSite(currentUrl: unknown, nextUrl: unknown): void {
+    if (!this.websiteLoginMetadata.sitePartsFrom(nextUrl)) throw new LocalVaultError('invalid_operation', 400, 'Website login URL must be http or https');
+    if (currentUrl === undefined || currentUrl === null || currentUrl === '') return;
+    if (!this.websiteLoginMetadata.matchesSite(currentUrl, nextUrl)) {
+      throw new LocalVaultError('policy_denied', 403, 'Agents may not move a website login to another host or port; the human can change it in the vault');
+    }
+  }
+
+  /** agentPolicy.sites names the website login's host, so the policy shows where it can be used. */
+  private keepPolicySitesInStep(item: VaultItemPlaintext, url: string): void {
+    const site = this.websiteLoginMetadata.sitePartsFrom(url);
+    if (site && item.agentPolicy) item.agentPolicy = { ...item.agentPolicy, sites: [site.hostname] };
   }
 
   private generatedPassword(): string {
@@ -102,9 +127,11 @@ export class AgentItemWriter {
         agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites, expiresAt: null, askFirst: false, allowServerAgents: false },
       };
       // A web URL makes this a website login, the same shape vault/set_credential website writes, so
-      // vault/list and vault/autofill can use it. Only the creating agent is on its allow-list.
+      // vault/list and vault/autofill can use it. Only the creating agent is on its allow-list, and
+      // the policy says so: autofill for the creator on this host.
       const websiteAccountId = this.websiteAccountIdFor(input.url);
       if (websiteAccountId) {
+        item.agentPolicy = { ...item.agentPolicy!, level: 'autofill' };
         item.integration = {
           integrationId: 'website',
           accountId:     websiteAccountId,
@@ -187,6 +214,11 @@ export class AgentItemWriter {
       if (!owned.rowCount) throw new LocalVaultError('policy_denied', 403, 'Agents may update only credentials they created');
       const item = JSON.parse(await this.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, keys.userKey, { itemId: row.id, ownerId: keys.userId })) as VaultItemPlaintext;
       item.integration ??= { integrationId, accountId, properties: {} };
+      if (integrationId === 'website' && property === 'website_url') {
+        this.requireSameWebsiteSite(item.integration.properties.website_url, String(input.value));
+        this.keepPolicySitesInStep(item, String(input.value));
+        if (item.uris?.length) item.uris = [{ ...item.uris[0], uri: String(input.value) }, ...item.uris.slice(1)];
+      }
       item.integration.properties[property] = String(input.value);
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: row.id, ownerId: keys.userId });
       const updated = await this.host.runTransaction(async client => {
@@ -202,6 +234,10 @@ export class AgentItemWriter {
   private async createAgentIntegrationItem(keys: UnlockedKeys, input: BrokerIntegrationCredentialWriteRequest, integrationId: string, accountId: string, property: string): Promise<BrokerVaultItemWriteResponse> {
     const id = randomUUID();
     const item: VaultItemPlaintext = { type: 'login', name: `${ integrationId } (${ accountId })`, integration: { integrationId, accountId, properties: { [property]: String(input.value) } }, agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false } };
+    if (integrationId === 'website' && property === 'website_url') {
+      this.requireSameWebsiteSite(undefined, String(input.value));
+      this.keepPolicySitesInStep(item, String(input.value));
+    }
     const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });
     const revision = await this.host.runTransaction(async client => {
       const created = await this.host.itemRepository.insertAgentIntegrationItem<{ revision: number }>([id, keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy, `${ integrationId }/${ accountId }`], client);
