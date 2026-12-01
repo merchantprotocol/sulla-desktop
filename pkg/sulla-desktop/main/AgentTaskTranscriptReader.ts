@@ -97,6 +97,9 @@ export class AgentTaskTranscriptReader {
       (await opened?.close() ?? []).forEach(notice => this.addNotice(notices, notice));
     }
 
+    if (opened?.source?.truncated) {
+      this.addNotice(notices, { kind: 'truncated', text: 'Some conversation log content exceeded the page byte or line-size limit and was omitted.' });
+    }
     if (merged.entries.some(entry => entry.tool?.hasMore)) {
       this.addNotice(notices, { kind: 'truncated', text: 'Tool previews are shortened. Open a tool step to read its full redacted payload.' });
     }
