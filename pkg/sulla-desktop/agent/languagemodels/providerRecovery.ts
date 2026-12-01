@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  AuthExpired, AuthRevoked, CliExhausted, EmptyResponse, Interrupted, ProviderFailure, QuotaExceeded, RateLimited,
+  AuthExpired, AuthRevoked, CliExhausted, EmptyResponse, Interrupted, ModelUnavailable, ProviderFailure, QuotaExceeded, RateLimited,
   RoutingUnavailable, TimedOut, Transient, Unknown, legacyProviderFailure, findVaultFailure,
 } from './failures';
 
@@ -12,6 +12,7 @@ export type LLMFailureKind =
   | 'auth'
   | 'quota'
   | 'rate_limit'
+  | 'model_unavailable'
   | 'timeout'
   | 'unavailable'
   | 'empty'
@@ -97,6 +98,12 @@ export function classifyLLMFailure(error: unknown): LLMFailureRecovery {
   const message = redactLLMFailureMessage(error);
   const lower = `${ name || '' } ${ message }`.toLowerCase();
 
+  // Checked first: a bridge-denial or infrastructure wrapper around this refusal
+  // would otherwise read as a Sulla outage and be retried.
+  const modelUnavailable = ModelUnavailable.from(typeof (error as any)?.providerId === 'string' ? (error as any).providerId : 'codex', error);
+  if (modelUnavailable) {
+    return { kind: 'model_unavailable', retryPrimary: false, fallbackAllowed: false, userMessage: modelUnavailable.userMessage };
+  }
   // Failures in Sulla's runtime/container plumbing are not provider failures and must never affect routing health.
   const infrastructure = error instanceof InfrastructureFailure || (error as any)?.code === 'SULLA_INFRA' ||
     lower.includes('sulla-runtime exec') ||

@@ -11,6 +11,7 @@ import { configuredVaultBrokerProvider } from './VaultBrokerServiceProvider';
 import { vaultHealthMonitor, VaultHealthMonitor } from './vaultHealth';
 import type { ProviderCliBridgeOptions, ProviderCliBridgeLease, ProviderCliBridgeIdentity, ProviderCliOpaqueConfig } from './providerCliBridge';
 import { providerBridgeActivity } from './ProviderBridgeActivity';
+import { ProviderModelAvailability } from './ProviderModelAvailability';
 
 const console = globalThis.console;
 const RETRY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -76,7 +77,8 @@ export class ProviderCliBridgeService {
     return Math.min(Math.max(Math.ceil((date - Date.now()) / 1000), 0), 24 * 60 * 60);
   }
 
-  private openAIErrorReason(chunks: readonly Buffer[], byteCount: number): string | undefined {
+  /** The bounded provider error body's `error.code` and `error.message` (or top-level `message`). */
+  private openAIError(chunks: readonly Buffer[], byteCount: number): { code?: string; message?: string } | undefined {
     if (byteCount === 0) return undefined;
     let parsed: unknown;
     try {
@@ -86,12 +88,20 @@ export class ProviderCliBridgeService {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
     const body = parsed as Record<string, unknown>;
-    const providerError = body.error;
-    const message = providerError && typeof providerError === 'object' && !Array.isArray(providerError)
-      ? (providerError as Record<string, unknown>).message
-      : body.message;
-    if (typeof message !== 'string' || !message.trim()) return undefined;
-    return this.safeOpenAIReason(message);
+    const providerError = body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+      ? body.error as Record<string, unknown>
+      : undefined;
+    const message = providerError ? providerError.message : body.message;
+    const code = providerError?.code;
+    return {
+      ...(typeof code === 'string' && code.trim() ? { code: code.trim() } : {}),
+      ...(typeof message === 'string' && message.trim() ? { message } : {}),
+    };
+  }
+
+  private openAIErrorReason(chunks: readonly Buffer[], byteCount: number): string | undefined {
+    const message = this.openAIError(chunks, byteCount)?.message;
+    return message ? this.safeOpenAIReason(message) : undefined;
   }
 
   private safeOpenAIReason(reason: string): string | undefined {
@@ -274,6 +284,10 @@ export class ProviderCliBridgeService {
       providerBridgeActivity.mark(identity.context.pod_id);
       status = upstream.status;
       const captureProviderReason = definition.cli === 'codex' && (status === 429 || status === 503);
+      // A Codex 400/404 carries the provider's verdict on the request itself
+      // (e.g. a model outside the ChatGPT account's catalog). The body still
+      // reaches the CLI unchanged; the bridge only reads a bounded copy of it.
+      const captureProviderRejection = definition.cli === 'codex' && (status === 400 || status === 404);
       if (captureProviderReason) {
         retryAfterSeconds = this.retryAfterSeconds(upstream.headers.get('retry-after'));
         providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
@@ -302,7 +316,7 @@ export class ProviderCliBridgeService {
             providerBridgeActivity.mark(identity.context.pod_id);
             // Model output (reasoning included) keeps the run's stall clock alive; error bodies do not.
             if (status < 400) providerBridgeActivity.markModelOutput(identity.context.pod_id);
-            if (captureProviderReason && providerErrorBytes < MAX_PROVIDER_ERROR_BODY_BYTES) {
+            if ((captureProviderReason || captureProviderRejection) && providerErrorBytes < MAX_PROVIDER_ERROR_BODY_BYTES) {
               const availableBytes = MAX_PROVIDER_ERROR_BODY_BYTES - providerErrorBytes;
               const captured = Buffer.from(value.subarray(0, availableBytes));
               providerErrorChunks.push(captured);
@@ -323,6 +337,15 @@ export class ProviderCliBridgeService {
           }
         } finally {
           if (response.destroyed) await reader.cancel().catch(() => {});
+        }
+        if (captureProviderRejection) {
+          const providerError = this.openAIError(providerErrorChunks, providerErrorBytes);
+          const unavailable = providerError && ProviderModelAvailability.fromProviderError(providerError.code, providerError.message);
+          if (unavailable) {
+            failureNote += ` failure=${ ProviderModelAvailability.CATALOG_CODE }`;
+            console.warn(`[ProviderCliBridge] upstream ${ definition.integration } refused the model: ${ ProviderModelAvailability.CATALOG_CODE }` +
+              ` model=${ unavailable.model ?? 'unknown' } status=${ status } (the connected ChatGPT account cannot use this model)`);
+          }
         }
         if (captureProviderReason) {
           openAIReason = this.openAIErrorReason(providerErrorChunks, providerErrorBytes);

@@ -481,4 +481,44 @@ describe('provider bridge never falsely denies a healthy container job', () => {
     expect(response.status).toBe(503);
     expect(response.headers.get('retry-after')).toBe('5');
   });
+
+  it('passes a Codex model-not-on-account 400 through unchanged and records it without secrets', async() => {
+    // risk: the provider's model refusal turned into a generic bridge 502/denial that looks like an outage
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warnings.push(args.map(String).join(' ')) });
+    const secret = 'sk-proj-synthetic-secret-token';
+    const upstreamBody = JSON.stringify({ error: {
+      code:    'model_not_in_accessible_catalog',
+      message: `The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account. ${ secret }`,
+      type:    'invalid_request_error',
+    } });
+    const broker = new FakeBroker(async() => new Response(upstreamBody, { status: 400, headers: { 'content-type': 'application/json' } }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send('{"model":"gpt-6.2-sol"}');
+    const text = await response.text();
+
+    expect(response.status).toBe(400);
+    expect(text).toBe(upstreamBody);
+    const timing = timings.at(-1)!;
+    expect(timing).toContain('status=400');
+    expect(timing).toContain('failure=model_not_in_accessible_catalog');
+    expect(timing).not.toContain(secret);
+    const refusal = warnings.find(line => line.includes('refused the model'));
+    expect(refusal).toContain('model=gpt-6.2-sol');
+    expect(refusal).not.toContain(secret);
+  });
+
+  it('does not label an unrelated Codex 400 as a model refusal', async() => {
+    // risk: every bad request mis-reported as "model not on account"
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const broker = new FakeBroker(async() => new Response(JSON.stringify({ error: { code: 'invalid_value', message: 'bad tool schema' } }), { status: 400 }));
+    const { send, timings } = await openBridge({ broker });
+
+    const response = await send();
+    await response.text();
+
+    expect(response.status).toBe(400);
+    expect(timings.at(-1)).not.toContain('model_not_in_accessible_catalog');
+  });
 });

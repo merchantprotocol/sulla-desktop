@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { ProviderModelAvailability } from '../../../vault-broker/ProviderModelAvailability';
+
 export interface ProviderFailureOptions {
   status?:   number;
   exitCode?: number | null;
@@ -101,6 +103,39 @@ export class CliExhausted extends ProviderFailure {
 }
 
 /**
+ * The connected account cannot use the requested model (OpenAI's
+ * `model_not_in_accessible_catalog`). Permanent for this model on this
+ * account: never retry it, and never count it against provider health.
+ */
+export class ModelUnavailable extends ProviderFailure {
+  readonly retryable = false;
+  readonly code = 'model_unavailable';
+
+  constructor(providerId: string, readonly model?: string, options?: ProviderFailureOptions) {
+    super(providerId, ModelUnavailable.describe(providerId, model), ...values(options));
+  }
+
+  /** The typed failure for an error whose text (or cause chain) is a model-not-on-account refusal. */
+  static from(providerId: string, error: unknown): ModelUnavailable | undefined {
+    let current: any = error;
+    for (let depth = 0; current && depth < 8; depth++) {
+      if (current instanceof ModelUnavailable) return current;
+      current = current.cause;
+    }
+    const match = ProviderModelAvailability.fromError(error);
+    return match ? new ModelUnavailable(providerId, match.model, { cause: error }) : undefined;
+  }
+
+  private static describe(providerId: string, model?: string): string {
+    const label = providerLabel(providerId);
+    const codex = label === 'Codex' || label === 'OpenAI';
+    const account = codex ? 'the connected ChatGPT account' : 'the connected account';
+    const named = model ? `The model '${ model }'` : 'The selected model';
+    return `${ named } isn't available on ${ account }. Choose another ${ codex ? 'Codex ' : '' }model.`;
+  }
+}
+
+/**
  * Sulla's Password Vault, not the model provider, is the problem. These are
  * classified as infrastructure so they never mark a provider unhealthy or
  * prompt the user to reconnect a model.
@@ -155,6 +190,9 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
   const make = (Failure: FailureConstructor) => new Failure(providerId, { ...options, cause: options?.cause ?? value });
   const coded = value as { code?: unknown; status?: unknown } | null;
   if (coded && typeof coded === 'object' && (coded.code === 'vault_locked' || coded.status === 423)) return new VaultLocked('vault', { status: 423, cause: value });
+  // Before the generic paths: this text can also carry a 4xx/5xx status or a bridge denial wrapper.
+  const unavailable = ProviderModelAvailability.fromError(value);
+  if (unavailable) return new ModelUnavailable(providerId, unavailable.model, { ...options, cause: options?.cause ?? value });
   if (/timeout|timed out|etimedout|stalled/.test(message)) return make(TimedOut);
   if (/no response|empty response|returned empty|no extractable prompt/.test(message)) return make(EmptyResponse);
   if (message.includes('workspace routing discovery failed')) return make(RoutingUnavailable);
