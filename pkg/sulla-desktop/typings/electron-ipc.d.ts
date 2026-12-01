@@ -362,6 +362,20 @@ export interface IpcMainInvokeEvents {
   'extension-permissions:set-rail-hidden': (input:{extensionId:string;hidden:boolean}) => void;
   'integration-grants:grant': (input: { id: string; version: string; permissions: string[] }) => void;
   'integration-grants:revoke': (input: { id: string; version: string }) => void;
+  // #region Plugin platform (contract v1): trusted host renderer -> main. Handlers check the sender like trusted().
+  'plugins:list':            () => import('@pkg/shared/plugins/PluginHostIpc').PluginListItem[];
+  'plugins:set-enabled':     (input: import('@pkg/shared/plugins/PluginHostIpc').PluginSetEnabledPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginListItem;
+  'plugins:uninstall':       (input: import('@pkg/shared/plugins/PluginHostIpc').PluginIdPayload) => void;
+  'plugins:grants-get':      (input: import('@pkg/shared/plugins/PluginHostIpc').PluginIdPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginGrants | null;
+  'plugins:grants-revoke':   (input: import('@pkg/shared/plugins/PluginHostIpc').PluginGrantRevokePayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginGrants | null;
+  'plugins:install-preview': (input: import('@pkg/shared/plugins/PluginHostIpc').PluginInstallPreviewPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginInstallPreview;
+  'plugins:install':         (input: import('@pkg/shared/plugins/PluginHostIpc').PluginInstallPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginInstallResult;
+  /** Main also requires `guest.hostWebContents === sender` for the view being bound. */
+  'plugins:bind-view':       (input: import('@pkg/shared/plugins/PluginHostIpc').PluginBindViewPayload) => void;
+  'plugins:unbind-view':     (input: import('@pkg/shared/plugins/PluginHostIpc').PluginUnbindViewPayload) => void;
+  /** Renderer-only chat data (artifacts, transcript results, runIds) for one thread. */
+  'plugins:projection':      (input: import('@pkg/shared/plugins/PluginHostIpc').PluginProjectionPayload) => void;
+  // #endregion
   'agent-tab:ready': (payload: { contractId: string; threadId: string }) => {
     messages: {
       id?:        string;
@@ -1432,6 +1446,11 @@ export interface IpcRendererEvents {
   'sulla:theme-changed': (theme: string) => void;
   'sulla:chat-drawer-setting-changed': (enabled: boolean) => void;
   'sulla:primary-color-changed': (color: string | null) => void;
+  // #region Plugin platform push events (main -> trusted host renderer)
+  'plugins:changed':      () => void;
+  'plugins:view-status':  (event: import('@pkg/shared/plugins/PluginHostIpc').PluginViewStatusEvent) => void;
+  'plugin-host:navigate': (event: import('@pkg/shared/plugins/PluginHostIpc').PluginHostNavigateEvent) => void;
+  // #endregion
   'app:shutting-down': () => void;
   'internal-tab-view:crashed': (tabId: string) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
