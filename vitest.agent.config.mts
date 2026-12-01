@@ -148,6 +148,12 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationServerPresenceHeartbeat.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationAgentDmGrouper.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationAgentDmStore.spec.ts',
+    // Always listening (targeted by the per-PR smoke path).
+    'pkg/sulla-desktop/main/cloud/cloudSettings.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/A2aWakeCatchUpService.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aListener.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aRuntime.spec.ts',
+    'pkg/sulla-desktop/main/power/A2aWakeAssertionService.spec.ts',
   ];
 }
 

@@ -147,6 +147,7 @@ class ChannelSourceFake implements ConversationServersA2aChannelSource {
   listFailuresRemaining = 0;
   servers: Array<{ id: string; visibility?: string }> = [{ id: 'server-1', visibility: 'organization' }];
   readonly failedServerIds = new Set<string>();
+  extraChannels: Array<{ id: string; kind: string }> = [];
   async list(): Promise<Array<{ id: string; visibility?: string }>> {
     this.listCalls += 1;
     if (this.listFailuresRemaining > 0) {
@@ -158,7 +159,7 @@ class ChannelSourceFake implements ConversationServersA2aChannelSource {
   async channels(serverId: string): Promise<Array<{ id: string; kind: string }>> {
     this.channelsCalls.push(serverId);
     if (this.failedServerIds.has(serverId)) throw new Error('server was removed');
-    return [{ id: 'channel-1', kind: 'a2a' }, { id: 'text-channel-1', kind: 'text' }];
+    return [{ id: 'channel-1', kind: 'a2a' }, { id: 'text-channel-1', kind: 'text' }, ...this.extraChannels];
   }
 }
 
@@ -255,8 +256,12 @@ const tick = async(): Promise<void> => new Promise(resolve => setTimeout(resolve
 
 describe('ConversationServersA2aListener', () => {
   it('delivers the verbatim Cloud DTO shape through `agentCard` and replaces nullable display names', async() => { // risk: every Cloud message could be discarded by a sender/agentCard DTO mismatch
-    const source = new MessageSourceFake(() => ({ messages: [cloudDtoFixture], hasMore: false, latestSeq: 1 }));
-    const { listener, cursors, sink } = buildListener({ source });
+    const source = new MessageSourceFake((_after, channelId) => channelId === 'channel-1'
+      ? { messages: [cloudDtoFixture], hasMore: false, latestSeq: 1 }
+      : { messages: [], hasMore: false, latestSeq: 0 });
+    const channelSource = new ChannelSourceFake();
+    channelSource.extraChannels = [{ id: 'channel-2', kind: 'a2a' }];
+    const { listener, cursors, sink } = buildListener({ source, channelSource });
     await cursors.initialize('server-1', 'channel-1', 0);
 
     await listener.onConnected();
@@ -271,6 +276,8 @@ describe('ConversationServersA2aListener', () => {
       deviceLabel: null,
     });
     expect(delivered.body).toBe('Cloud DTO fixture');
+    expect(listener.getLastCatchUpCount()).toBe(2);
+    expect(listener.getLastCatchUpMessageCount()).toBe(1);
   });
 
   it('skips this Desktop’s own echo while durably moving past its sequence', async() => { // risk: own outbound message loops back into another agent turn

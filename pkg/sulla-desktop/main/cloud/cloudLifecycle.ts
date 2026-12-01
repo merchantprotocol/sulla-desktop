@@ -33,6 +33,7 @@ import { CloudLiveEvents, conversationAgentDmLiveEventBridge, conversationServer
 import { MemorySyncV1 } from './memorySyncV1';
 import { SyncDriverSupervisor } from './syncDriverSupervisor';
 import { NetworkResumeMonitor, type NetworkResumePowerSource, type NetworkStatusSource } from './networkResumeMonitor';
+import { A2aWakeCatchUpService } from './A2aWakeCatchUpService';
 import { CloudResumeSync } from './cloudResumeSync';
 import { getDeviceKeyFingerprint } from './deviceKey';
 import { DeviceSyncGate } from './device/DeviceSyncGate';
@@ -54,6 +55,7 @@ import { getDesktopDeviceId } from '../deviceIdentity';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { InboundWakeHold, inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
 import { RemoteAccessKeepAwakeIpc, remoteAccessKeepAwake } from '@pkg/main/power/RemoteAccessKeepAwake';
+import { A2aWakeAssertionIpc, A2aWakeAssertionService, ElectronA2aPowerSaveBlockerAdapter, SullaA2aWakeAssertionSettings } from '@pkg/main/power/A2aWakeAssertionService';
 import { openUrlInApp } from '@pkg/window';
 import Logging from '@pkg/utils/logging';
 
@@ -63,6 +65,12 @@ let channel: SecureDesktopChannel | null = null;
 let signedIn = false;
 let prefsListenerInstalled = false;
 const syncDriverSupervisor=new SyncDriverSupervisor();
+
+const a2aWakeAssertionService = new A2aWakeAssertionService(
+  new ElectronA2aPowerSaveBlockerAdapter(),
+  new SullaA2aWakeAssertionSettings(),
+  console,
+);
 
 const conversationServersA2aCloudClient = new ConversationServersCloudClient();
 const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
@@ -96,15 +104,21 @@ const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
   ),
   isSignedIn: () => signedIn,
   logger: console,
+  onRegistrationsChanged: count => {
+    a2aWakeAssertionService.setRegistrationCount(count);
+    void a2aWakeAssertionService.refreshSetting();
+  },
   beforeQuit: { onBeforeQuit: listener => app.on('before-quit', listener) },
 });
 
-function startConversationServersA2a(): Promise<void> {
-  return conversationServersA2aRuntime.start();
+async function startConversationServersA2a(): Promise<void> {
+  await a2aWakeAssertionService.start();
+  await conversationServersA2aRuntime.start();
 }
 
-function stopConversationServersA2a(): Promise<void> {
-  return conversationServersA2aRuntime.stop();
+async function stopConversationServersA2a(): Promise<void> {
+  await conversationServersA2aRuntime.stop();
+  a2aWakeAssertionService.stop();
 }
 
 function reconcileSyncDrivers():void {
@@ -149,6 +163,7 @@ const cloudResumeSync = new CloudResumeSync({
   isSignedIn: () => signedIn,
 });
 const networkResume = new NetworkResumeMonitor({ power: powerEvents, net: networkStatus });
+const a2aWakeCatchUp = new A2aWakeCatchUpService(networkResume, conversationServersA2aRuntime);
 networkResume.on('online', () => { cloudResumeSync.handleOnline().catch(() => undefined) });
 networkResume.on('online', () => { void import('./orgFiles/OrgFilesDesktopRuntime').then(({ OrgFilesDesktopRuntime }) => OrgFilesDesktopRuntime.currentOrNull()?.wake()).catch(() => undefined) });
 
@@ -310,6 +325,7 @@ export async function startCloudServices(): Promise<void> {
   CloudLiveEvents.start();
   startSyncDriverSupervisor();
   networkResume.start();
+  a2aWakeCatchUp.start();
   installPrefsListener();
   const prefs = await getCloudPreferences();
   const deviceId = await DevicesCloudApi.register();
@@ -328,6 +344,7 @@ export async function stopCloudServices(): Promise<void> {
   await stopConversationServersA2a();
   CloudLiveEvents.stop();
   stopSyncDriverSupervisor();
+  a2aWakeCatchUp.stop();
   networkResume.stop();
   channel?.stop();
   VaultDeviceApproval.stop();
@@ -387,6 +404,7 @@ export function initCloudConnectionEvents(): void {
 
   ipc.handle('sulla-cloud-connection:get-status', async() => getCloudConnectionStatus());
   new RemoteAccessKeepAwakeIpc(remoteAccessKeepAwake).register(ipc);
+  new A2aWakeAssertionIpc(a2aWakeAssertionService).register(ipc);
   void remoteAccessKeepAwake.start();
   conversationAgentDmLiveEventBridge.onDmChanged(dmId => inboundWakeHold.hold(`agent-dm:${ dmId }`, 'Agent DM signal', InboundWakeHold.SIGNAL_HOLD_MS));
 
