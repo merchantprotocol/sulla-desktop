@@ -357,6 +357,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at, dismissed_at, waiting_on_children,
       orphaned_child_notices, stopped_by, stop_reason, '[]'::jsonb AS results,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('agentId', task->>'agentId', 'label', task->>'label',
+      'threadId', task->>'threadId',
       'taskId', task->>'taskId', 'status', task->>'status', 'visibility', task->>'visibility',
       'modelDecision', task->'modelDecision', 'modelOverride', task->'modelOverride',
       'startedAt', task->'startedAt', 'finishedAt', task->'finishedAt', 'returnedAt', task->'returnedAt',
