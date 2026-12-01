@@ -1053,11 +1053,12 @@ export class BackendGraphWebSocketService {
     const partition = DecisionAnswerDelivery.partition(target, entries, batchEntries => this.agentInbox.render(batchEntries));
     if (!partition || (partition.answers.length && !runGuardReserved)) return 'deferred';
     const { answers, ordinary } = partition;
-    if (human && threadId) this.deliveringDecisionThreads.add(threadId);
+    const trackDecisionThread = human || answers.length > 0;
+    if (trackDecisionThread && threadId) this.deliveringDecisionThreads.add(threadId);
     try {
       let receiverAgentId = target.agentId;
-      if (human) {
-        const recordedIdentity = entries[0]?.target?.agentId;
+      if (trackDecisionThread) {
+        const recordedIdentity = answers.length ? partition.receiverAgentId : entries[0]?.target?.agentId;
         // On the shared desktop channel the recorded receiver may be only the transport default
         // (conversation_history.agent_id); an exact agent saved on the thread is the real role.
         const recordedSharedDefault = target.channel === SULLA_DESKTOP_CHANNEL_ID && recordedIdentity === SULLA_DESKTOP_CHANNEL_ID;
@@ -1071,6 +1072,11 @@ export class BackendGraphWebSocketService {
         }
         receiverAgentId = (recordedSharedDefault ? savedIdentity || recordedIdentity : recordedIdentity || savedIdentity) || target.agentId || (target.channel !== SULLA_DESKTOP_CHANNEL_ID && target.channel !== HEARTBEAT_CHANNEL_ID ? target.channel : undefined);
       }
+      // An explicitly addressed ordinary row may share the mailbox, but not a turn for another receiver.
+      if (answers.length && receiverAgentId && ordinary.some(entry => {
+        const addressed = entry.target?.agentId?.trim();
+        return addressed && addressed !== receiverAgentId;
+      })) return 'deferred';
       return await this.dispatchToAgent(
         target.channel,
         target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
@@ -1082,7 +1088,7 @@ export class BackendGraphWebSocketService {
         { source: 'agent_inbox', workerMappingNewHumanTurn: human, inboxMessageIds: ordinary.map(entry => entry.envelope.ids.messageId), relayed: entries.some(entry => entry.envelope.ids.relayed === true) },
         answers,
       );
-    } finally { if (human && threadId) this.deliveringDecisionThreads.delete(threadId); }
+    } finally { if (trackDecisionThread && threadId) this.deliveringDecisionThreads.delete(threadId); }
   }
 
   /**
@@ -2506,6 +2512,8 @@ export class BackendGraphWebSocketService {
       // agent can include toThreadId when routing responses back to the caller.
       if (decisionTurn) {
         const { decisionService } = await import('./DecisionService');
+        // The CAS fences the answer attempt and queued state, not the inbox lease owner.
+        // Lease renewal/recovery lives in the mailbox; the checks here fence only the local graph run.
         const started = new Set(await decisionService.startAnswers(answerInputs, threadId));
         startedAnswers = answerInputs.filter(input => started.has(input.id));
         if (startedAnswers.length !== answerInputs.length || !isCurrentRun() || runAbort?.signal.aborted) return 'deferred';

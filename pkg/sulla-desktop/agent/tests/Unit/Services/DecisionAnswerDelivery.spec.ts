@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DeferredStallInput } from '../../../app/Services/DeferredStallInput';
 import { ReceiverRunGuard } from '../../../services/ReceiverRunGuard';
-import { AgentInbox } from '../../../services/AgentInbox';
+import { AgentInbox, type AgentInboxTarget } from '../../../services/AgentInbox';
 import { DecisionAnswerDelivery } from '../../../services/DecisionAnswerDelivery';
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {}, powerSaveBlocker: { start: () => 1, stop: () => {} } }));
@@ -40,7 +40,7 @@ async function answerTurnFixture(parked = false) {
   const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
   vi.spyOn(AgentJobMessagingModel, 'pendingMessagesForThread').mockResolvedValue([]);
   vi.spyOn(providers, 'getModelProviderService').mockReturnValue({ isInitialized: () => true, getPrimaryProvider: () => 'codex' } as any);
-  vi.spyOn(graphs, 'getAgentIdForTrigger').mockResolvedValue('codex-luna-worker');
+  vi.spyOn(graphs, 'getAgentIdForTrigger').mockResolvedValue('default-test-agent');
   const state:any = { metadata: { options: {}, agent: {}, waitingForUser: false }, messages: [] };
   const graph = { execute: vi.fn(async() => {}) };
   vi.spyOn(graphs.GraphRegistry, 'get').mockReturnValue({ state, graph } as any);
@@ -62,10 +62,10 @@ async function answerTurnFixture(parked = false) {
   Object.assign(service, { inboxRunGuard: new ReceiverRunGuard(), inboxThread: () => undefined, deliveringDecisionThreads: new Set() });
   service.agentInbox.render = (entries: any) => AgentInbox.prototype.render(entries);
   const wake = (entries: any[] = [answer], runGuardReserved = true) => {
-    service.dispatchToAgent = (...args: any[]) => service.executeReadyTurn(...args);
-    return service.wakeInbox(target, '', entries, { runGuardReserved });
+    service.dispatchToAgent = vi.fn((...args: any[]) => service.executeReadyTurn(...args));
+    return service.wakeInbox({ channel: target.channel, threadId: target.threadId }, '', entries, { runGuardReserved });
   };
-  return { state, graph, service, start, finish, run, wake, answer };
+  return { state, graph, service, start, finish, run, wake, answer, registry: graphs.GraphRegistry };
 }
 describe('ordinary inbox answer at graph intake', () => {
   it.each([true, false])('makes exactly one actionable input from the same answer identity (notice already present: %s)', async(preAppended) => {
@@ -96,6 +96,63 @@ describe('ordinary inbox answer at graph intake', () => {
     });
     expect(await f.wake([f.answer, peer])).toBe('accepted');
     expect(f.graph.execute).toHaveBeenCalledOnce();
+  });
+
+  it('routes a channel/thread-only retry with agent answer and peer mail to the claimed receiver', async() => {
+    // risk: private agent answers and co-batched peer mail go to the default persona on retry
+    const f = await answerTurnFixture();
+    const { channel, threadId } = f.answer.target;
+    const answer = { target: f.answer.target, envelope: {
+      from: 'system:decision', kind: 'decision' as const, body: '[Decision answered by agent Coding Manager]\nSaved answer',
+      ids: { messageId: 'decision-answer:q', threadId, answerAttempt: 'a' },
+    } };
+    const peer = { target: { channel, threadId }, envelope: {
+      kind: 'peer' as const, from: 'reviewer', body: 'Peer context', ids: { messageId: 'peer-1' },
+    } };
+    const entries = [peer, answer];
+    const inbox = new AgentInbox({
+      enqueue: vi.fn(), renew: vi.fn(), acknowledge: vi.fn(), acknowledgeIds: vi.fn(), release: vi.fn(), pendingTargets: vi.fn().mockResolvedValue([]),
+      claim: vi.fn(async(target: AgentInboxTarget, owner: string) => ({ target, owner, entries })),
+    }, {
+      isRunning: () => false,
+      wake: (target, batch, claimed, context) => f.service.wakeInbox(target, batch, claimed, context),
+    }, f.service.inboxRunGuard, 1);
+    f.service.dispatchToAgent = vi.fn((...args: any[]) => f.service.executeReadyTurn(...args));
+    f.graph.execute.mockImplementation(async() => {
+      expect(DeferredStallInput.actionableMessages(f.state)).toEqual([
+        expect.objectContaining({ content: inbox.render([peer]) }),
+        expect.objectContaining({ id: 'decision-answer:q', content: inbox.render([answer]), metadata: expect.objectContaining({ inputSource: 'system' }) }),
+      ]);
+    });
+
+    expect(await inbox.flush({ channel, threadId })).toBe(2);
+    expect(f.service.dispatchToAgent.mock.calls[0][5]).toBe(f.answer.target.agentId);
+    expect(f.service.dispatchToAgent.mock.calls[0][7].inboxMessageIds).toEqual(['peer-1']);
+    expect(f.registry.getOrCreateAgentGraph).toHaveBeenCalledWith(f.answer.target.agentId, threadId);
+    expect(f.graph.execute).toHaveBeenCalledOnce();
+    expect(f.finish).toHaveBeenCalledWith([expect.objectContaining({ id: 'decision-answer:q', attempt: 'a' })], threadId, true);
+  });
+
+  it.each(['decision', 'peer'])('defers conflicting receivers for %s mail without exposing either input to a graph', async(kind) => {
+    // risk: one private answer can be disclosed to another receiver sharing a mailbox
+    const f = await answerTurnFixture();
+    const other = {
+      target: { ...f.answer.target, agentId: 'different-agent' },
+      envelope: { ...f.answer.envelope, kind, ids: { ...f.answer.envelope.ids, messageId: kind === 'decision' ? 'decision-answer:other' : 'peer-1' } },
+    };
+    const answer = { ...f.answer, envelope: { ...f.answer.envelope, kind: 'decision', from: 'system:decision' } };
+    expect(await f.wake([answer, other])).toBe('deferred');
+    expect(f.service.dispatchToAgent).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it('does not use ordinary peer entries to override generic inbox routing', async() => {
+    const f = await answerTurnFixture();
+    const { channel, threadId } = f.answer.target;
+    f.service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+    const peer = { target: f.answer.target, envelope: { kind: 'peer', from: 'reviewer', body: 'Generic', ids: { messageId: 'peer-1' } } };
+    expect(await f.service.wakeInbox({ channel, threadId }, 'Generic', [peer], { runGuardReserved: true })).toBe('accepted');
+    expect(f.service.dispatchToAgent.mock.calls[0][5]).toBeUndefined();
   });
 
   it('leaves history and another attempt untouched when the claim CAS loses', async() => {
@@ -195,6 +252,7 @@ it('dispatches an agent decision envelope as a system turn, never keyboard or a 
   service.agentInbox = { render: (entries: any) => AgentInbox.prototype.render(entries) };
   await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'asker' }, entry.envelope.body, [entry], { runGuardReserved: true });
   const dispatch = service.dispatchToAgent.mock.calls[0];
+  expect(dispatch[5]).toBe(entry.target.agentId);
   expect(dispatch[6]).toBe('system');
   expect(dispatch[7].workerMappingNewHumanTurn).toBe(false);
   expect(dispatch[8]).toEqual([{ id: 'decision-answer:q', attempt: 'attempt', body: AgentInbox.prototype.render([entry]), inputSource: 'system' }]);

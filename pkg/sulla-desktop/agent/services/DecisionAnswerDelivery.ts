@@ -23,10 +23,11 @@ export class DecisionAnswerDelivery {
 
   /** Called only from the private mailbox wake; a reserved ID alone does not identify a decision. */
   static partition(target: AgentInboxTarget, entries: AgentInboxEntry[], render: (entries: AgentInboxEntry[]) => string):
-    { answers: DecisionAnswerDeliveryInput[]; ordinary: AgentInboxEntry[] } | undefined {
+    { answers: DecisionAnswerDeliveryInput[]; ordinary: AgentInboxEntry[]; receiverAgentId?: string } | undefined {
     const answers: DecisionAnswerDeliveryInput[] = [];
     const ordinary: AgentInboxEntry[] = [];
     const seen = new Set<string>();
+    let receiverAgentId: string | undefined;
     for (const entry of entries) {
       const { envelope } = entry;
       const id = envelope.ids.messageId;
@@ -38,10 +39,16 @@ export class DecisionAnswerDelivery {
       if (id === 'decision-answer:' || !target.threadId || entry.target.threadId !== target.threadId ||
           entry.target.channel !== target.channel || (threadId !== undefined && threadId !== target.threadId) ||
           typeof answerAttempt !== 'string' || !answerAttempt || seen.has(id)) return undefined;
+      // The persisted answer row, not the retry target or an ordinary message, identifies the receiver.
+      const recorded = entry.target.agentId?.trim();
+      if (recorded) {
+        if (receiverAgentId && receiverAgentId !== recorded) return undefined;
+        receiverAgentId = recorded;
+      }
       seen.add(id);
       answers.push({ id, attempt: answerAttempt, body: render([entry]), inputSource: envelope.kind === 'human' ? 'keyboard' : 'system' });
     }
-    return { answers, ordinary };
+    return { answers, ordinary, receiverAgentId };
   }
 
   /** After the inbox CAS, replace only this answer's graph history copy with one current input.
