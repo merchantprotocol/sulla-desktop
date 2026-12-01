@@ -21,6 +21,7 @@ const ITEM_ID = '00000000-0000-4000-8000-000000000002';
 
 class SyntheticItemDatabase extends EventEmitter {
   acquisitions = 0;
+  deleted = false;
   row: ItemRow & { item_type: string; integration_ref: string } = {
     id: ITEM_ID,
     owner_user_id: USER_ID,
@@ -64,7 +65,11 @@ class SyntheticItemDatabase extends EventEmitter {
 
   private async run<T extends pg.QueryResultRow>(sql: string, values: unknown[]): Promise<pg.QueryResult<T>> {
     if (sql.includes('FROM items i LEFT JOIN collections')) {
-      return { rows: [{ ...this.row }] as unknown as T[], rowCount: 1 } as pg.QueryResult<T>;
+      return { rows: this.deleted ? [] : [{ ...this.row }] as unknown as T[], rowCount: this.deleted ? 0 : 1 } as pg.QueryResult<T>;
+    }
+    if (sql.startsWith('UPDATE items SET deleted_at=now()')) {
+      this.deleted = true;
+      return { rows: [], rowCount: 1 } as unknown as pg.QueryResult<T>;
     }
     if (sql.includes('UPDATE items SET ciphertext=$1,encrypted_item_key=$2,agent_policy=$3')) {
       this.row = {
@@ -196,6 +201,17 @@ describe('broker credential read cache', () => {
       [{ marker: 'synthetic-policy-update' }, { marker: 'synthetic-key-2' }, { mode: 'only_me', level: 'metadata', agents: [], sites: [] }, ITEM_ID, 1], client,
     ).then(() => undefined));
     await expect(harness.read('allowed.example')).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+  });
+
+  it('does not return a cached credential after transactional revoke/delete', async() => {
+    // risk: credential custody — a credential revoked in the vault is unavailable on the immediately following broker call.
+    const harness = new BrokerCredentialHarness();
+    await harness.read();
+    await harness.authority.runTransaction(client => harness.authority.itemRepository.softDeleteOwnedIfRevision(
+      [ITEM_ID, USER_ID, 1], client,
+    ).then(() => undefined));
+    await expect(harness.read()).rejects.toMatchObject({ code: 'policy_denied', status: 403 });
+    expect(harness.database.acquisitions).toBe(3);
   });
 
   it('does not retain results when the explicit disable switch is off and enforces bounded LRU expiry', async() => {
