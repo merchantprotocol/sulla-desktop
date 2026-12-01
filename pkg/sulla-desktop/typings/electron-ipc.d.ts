@@ -307,7 +307,7 @@ export interface IpcMainInvokeEvents {
 
   'conversation-servers:list': (orgId?: string) => import('@pkg/main/ConversationServersCloudClient').ConversationServerSummary[];
   'conversation-servers:create': (input: import('@pkg/shared/conversationServerProfileContract').CreateConversationServerProfileInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerCreateResult;
-  'conversation-servers:profile-support': () => { supported: boolean };
+  'conversation-servers:profile-support': () => { supported: boolean; status?: 'supported' | 'unsupported' | 'unreachable' };
   'conversation-servers:update-profile': (input: import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateInput) => import('@pkg/shared/conversationServerProfileContract').ConversationServerProfileUpdateResult;
   'conversation-servers:channels': (serverId: string) => import('@pkg/main/ConversationServersCloudClient').ConversationChannelSummary[];
   'conversation-servers:members': (serverId: string) => { userId: string; role: string }[];
