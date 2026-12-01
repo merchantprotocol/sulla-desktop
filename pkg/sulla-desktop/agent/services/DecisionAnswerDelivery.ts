@@ -1,9 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-export interface DecisionAnswerDeliveryInput { id: string; attempt: string; body: string; }
+import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
+import type { AgentInboxEntry, AgentInboxTarget } from './AgentInbox';
+import { DeferredStallInput } from '../app/Services/DeferredStallInput';
+
+export interface DecisionAnswerDeliveryInput {
+  id: string;
+  attempt: string;
+  body: string;
+  inputSource: 'keyboard' | 'system';
+}
+
 /** Public messages cannot carry receipt authority; only a privately passed mailbox claim can. */
 export class DecisionAnswerDelivery {
   static publicMetadata(value?: Record<string, unknown>): Record<string, unknown> {
     const { decisionAnswerInputs: _inputs, decisionAnswerIds: _ids, ...metadata } = value ?? {};
     return metadata;
+  }
+
+  static isAnswerId(id: unknown): id is string {
+    return typeof id === 'string' && id.startsWith('decision-answer:');
+  }
+
+  /** Called only from the private mailbox wake; a reserved ID alone does not identify a decision. */
+  static partition(target: AgentInboxTarget, entries: AgentInboxEntry[], render: (entries: AgentInboxEntry[]) => string):
+    { answers: DecisionAnswerDeliveryInput[]; ordinary: AgentInboxEntry[] } | undefined {
+    const answers: DecisionAnswerDeliveryInput[] = [];
+    const ordinary: AgentInboxEntry[] = [];
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      const { envelope } = entry;
+      const id = envelope.ids.messageId;
+      if ((envelope.kind !== 'human' && envelope.kind !== 'decision') || !this.isAnswerId(id)) {
+        ordinary.push(entry);
+        continue;
+      }
+      const { answerAttempt, threadId } = envelope.ids as typeof envelope.ids & { answerAttempt?: unknown };
+      if (id === 'decision-answer:' || !target.threadId || entry.target.threadId !== target.threadId ||
+          entry.target.channel !== target.channel || (threadId !== undefined && threadId !== target.threadId) ||
+          typeof answerAttempt !== 'string' || !answerAttempt || seen.has(id)) return undefined;
+      seen.add(id);
+      answers.push({ id, attempt: answerAttempt, body: render([entry]), inputSource: envelope.kind === 'human' ? 'keyboard' : 'system' });
+    }
+    return { answers, ordinary };
+  }
+
+  /** After the inbox CAS, replace only this answer's graph history copy with one current input.
+   * The persisted display row is separate; neither finding nor replacing it settles delivery. */
+  static appendStarted(state: { messages: ChatMessage[] }, answers: DecisionAnswerDeliveryInput[]): void {
+    const ids = new Set(answers.map(answer => answer.id));
+    state.messages = state.messages.filter(message => !message.id || !ids.has(message.id));
+    for (const answer of answers) {
+      DeferredStallInput.appendActionable(state, {
+        id: answer.id, role: 'user', content: answer.body, timestamp: Date.now(),
+        metadata: { source: 'agent_inbox', inputSource: answer.inputSource },
+      });
+    }
   }
 }

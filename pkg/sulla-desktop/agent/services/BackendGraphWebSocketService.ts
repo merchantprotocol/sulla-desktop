@@ -549,7 +549,8 @@ export class BackendGraphWebSocketService {
       const jobMessageIds = records.filter(wait => wait.kind === 'orchestrator').map(wait => wait.inputId);
       if (jobMessageIds.length) await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, threadId);
 
-      const inboxMessageIds = records.filter(wait => wait.kind === 'agent_inbox').map(wait => wait.inputId);
+      // Decision rows can be settled only by the private attempt CAS, never a generic steer receipt.
+      const inboxMessageIds = records.filter(wait => wait.kind === 'agent_inbox' && !DecisionAnswerDelivery.isAnswerId(wait.inputId)).map(wait => wait.inputId);
       if (inboxMessageIds.length) await this.agentInbox.acknowledgeEntries({ channel: channelId, threadId }, inboxMessageIds);
     };
   }
@@ -1049,6 +1050,9 @@ export class BackendGraphWebSocketService {
     if (activeThreadRun || this.inboxThread(target)
       || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))
       || (!runGuardReserved && this.inboxRunGuard.isActive(target))) return 'deferred';
+    const partition = DecisionAnswerDelivery.partition(target, entries, batchEntries => this.agentInbox.render(batchEntries));
+    if (!partition || (partition.answers.length && !runGuardReserved)) return 'deferred';
+    const { answers, ordinary } = partition;
     if (human && threadId) this.deliveringDecisionThreads.add(threadId);
     try {
       let receiverAgentId = target.agentId;
@@ -1070,13 +1074,13 @@ export class BackendGraphWebSocketService {
       return await this.dispatchToAgent(
         target.channel,
         target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-        batch,
+        answers.length ? (ordinary.length ? this.agentInbox.render(ordinary) : '') : batch,
         threadId,
         undefined,
         receiverAgentId,
         human ? 'keyboard' : 'system',
-        { source: 'agent_inbox', workerMappingNewHumanTurn: human, inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId), relayed: entries.some(entry => entry.envelope.ids.relayed === true) },
-        entries.filter(entry => entry.envelope.ids.messageId.startsWith('decision-answer:')).map(entry => ({ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt ?? ''), body: entry.envelope.body })),
+        { source: 'agent_inbox', workerMappingNewHumanTurn: human, inboxMessageIds: ordinary.map(entry => entry.envelope.ids.messageId), relayed: entries.some(entry => entry.envelope.ids.relayed === true) },
+        answers,
       );
     } finally { if (human && threadId) this.deliveringDecisionThreads.delete(threadId); }
   }
@@ -1765,7 +1769,7 @@ export class BackendGraphWebSocketService {
     if (msg.type === 'agent_inbox_message') {
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
       const envelope = data?.envelope;
-      if (!envelope?.ids?.messageId || !envelope?.body || envelope?.kind !== 'peer') return;
+      if (!envelope?.ids?.messageId || DecisionAnswerDelivery.isAnswerId(envelope.ids.messageId) || !envelope?.body || envelope?.kind !== 'peer') return;
       let target: AgentInboxTarget;
       try {
         target = await this.inboxReceiverResolver.resolve(channelId, envelope.targetId, envelope.replyToThreadId ?? data?.targetThreadId);
@@ -2202,6 +2206,7 @@ export class BackendGraphWebSocketService {
   private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
+    let startedAnswers: DecisionAnswerDeliveryInput[] = [];
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
     const automatedMessage = heartbeat || metadata?.source === 'orchestrator_job_message' ||
@@ -2501,11 +2506,9 @@ export class BackendGraphWebSocketService {
       // agent can include toThreadId when routing responses back to the caller.
       if (decisionTurn) {
         const { decisionService } = await import('./DecisionService');
-        const started = await decisionService.startAnswers(answerInputs, threadId);
-        if (started.length !== answerInputs.length || !isCurrentRun() || runAbort?.signal.aborted) {
-          await decisionService.finishAnswers(answerInputs, threadId, false);
-          return 'deferred';
-        }
+        const started = new Set(await decisionService.startAnswers(answerInputs, threadId));
+        startedAnswers = answerInputs.filter(input => started.has(input.id));
+        if (startedAnswers.length !== answerInputs.length || !isCurrentRun() || runAbort?.signal.aborted) return 'deferred';
       }
 
       if (metadata?.replyToThread) {
@@ -2533,7 +2536,7 @@ export class BackendGraphWebSocketService {
         id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
         metadata: DeferredStallInput.metadata(channelId, threadId, deferredStalls),
       });
-      if (!deferredStalls.length || contextualMessage || hasAttachments) {
+      if ((!decisionTurn && !deferredStalls.length) || contextualMessage || hasAttachments) {
         const inputMessage = {
           id:        humanSend ? `user_${ humanSend.sendId }` : nextMessageId(),
           role:      'user',
@@ -2616,13 +2619,18 @@ export class BackendGraphWebSocketService {
       if (decisionTurn && threadId && state.metadata.reportingSteerRevision === initialSteerRevision) {
         state.metadata.reportingDecisionFollowUp = { id: answerInputs[0].id, threadId };
       }
+      const executeGraph = () => {
+        assertDecisionOwner();
+        if (decisionTurn) DecisionAnswerDelivery.appendStarted(state!, startedAnswers);
+        return graph.execute(state, startNode);
+      };
       if (runLocation === 'container') {
-        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
+        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, executeGraph, message => this.emitMessage(channelId, 'assistant_message', {
           content: message, role: 'assistant', kind: 'progress', thread_id: threadId,
         }), runAbort?.signal, assertDecisionOwner), runAbort?.signal);
       } else {
         assertDecisionOwner();
-        await turnTimingLifecycle.executeGraph(() => graph.execute(state, startNode), runAbort?.signal);
+        await turnTimingLifecycle.executeGraph(executeGraph, runAbort?.signal);
       }
       assertDecisionOwner();
       await awaitSteerAcknowledgements(state as any);
@@ -2645,7 +2653,7 @@ export class BackendGraphWebSocketService {
       }
       if (decisionTurn) {
         const { decisionService } = await import('./DecisionService');
-        await decisionService.finishAnswers(answerInputs, threadId, true);
+        await decisionService.finishAnswers(startedAnswers, threadId, true);
       }
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
@@ -2688,8 +2696,8 @@ export class BackendGraphWebSocketService {
       try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }
       relayAbortBridge?.dispose();
       if (state && isCurrentRun()) delete state.metadata.reportingDecisionFollowUp;
-      if (decisionTurn && !turnConsumedInput) {
-        try { const { decisionService } = await import('./DecisionService'); await decisionService.finishAnswers(answerInputs, threadId, false) } catch { /* Lease recovery restores the saved answer without replaying it. */ }
+      if (startedAnswers.length && !turnConsumedInput) {
+        try { const { decisionService } = await import('./DecisionService'); await decisionService.finishAnswers(startedAnswers, threadId, false) } catch { /* Lease recovery restores the saved answer without replaying it. */ }
       }
       await (async() => {
         if (isCurrentRun()) {

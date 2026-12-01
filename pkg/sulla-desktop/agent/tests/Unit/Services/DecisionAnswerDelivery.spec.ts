@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { DeferredStallInput } from '../../../app/Services/DeferredStallInput';
+import { ReceiverRunGuard } from '../../../services/ReceiverRunGuard';
+import { AgentInbox } from '../../../services/AgentInbox';
 import { DecisionAnswerDelivery } from '../../../services/DecisionAnswerDelivery';
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {}, powerSaveBlocker: { start: () => 1, stop: () => {} } }));
@@ -16,8 +19,8 @@ describe('private decision mailbox ownership', () => {
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: { metadata: flag === 'parkedWaiter' ? {} : { [flag]: true } } } as any);
     vi.spyOn(agentJobLifecycle, 'hasLiveWaiter').mockReturnValue(flag === 'parkedWaiter');
     const service:any = Object.create(BackendGraphWebSocketService.prototype);
-    service.hasActiveRun = () => false; service.inboxThread = () => undefined; service.dispatchToAgent = vi.fn();
-    expect(await service.wakeInbox({ channel: 'test', threadId: 'hidden' }, 'saved answer', [{ envelope: { kind: 'human' } }])).toBe('deferred');
+    service.hasActiveRun = () => false; service.inboxRunGuard = new ReceiverRunGuard(); service.inboxThread = () => undefined; service.dispatchToAgent = vi.fn();
+    expect(await service.wakeInbox({ channel: 'test', threadId: 'hidden' }, 'saved answer', [{ envelope: { kind: 'human', ids: { messageId: 'human-mail' } } }])).toBe('deferred');
     expect(service.dispatchToAgent).not.toHaveBeenCalled();
     expect(await service.executeReadyTurn('test', 'sulla-desktop', 'saved answer', 'hidden', undefined, undefined, undefined, {}, [{ id: 'answer', attempt: 'attempt', body: 'saved' }])).toBe('deferred');
   });
@@ -32,6 +35,10 @@ async function answerTurnFixture(parked = false) {
   const providers = await import('../../../services/ModelProviderService');
   const { decisionService } = await import('../../../services/DecisionService');
   const store = await import('../../../nodes/ThreadStateStore');
+  const { workerModelRouting } = await import('../../../services/WorkerModelRouting');
+  vi.spyOn(workerModelRouting, 'newRoute').mockResolvedValue(undefined);
+  const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
+  vi.spyOn(AgentJobMessagingModel, 'pendingMessagesForThread').mockResolvedValue([]);
   vi.spyOn(providers, 'getModelProviderService').mockReturnValue({ isInitialized: () => true, getPrimaryProvider: () => 'codex' } as any);
   vi.spyOn(graphs, 'getAgentIdForTrigger').mockResolvedValue('codex-luna-worker');
   const state:any = { metadata: { options: {}, agent: {}, waitingForUser: false }, messages: [] };
@@ -45,12 +52,86 @@ async function answerTurnFixture(parked = false) {
   vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ run_location: 'vm' } as any);
   vi.spyOn(store, 'saveThreadState').mockResolvedValue(undefined);
   vi.spyOn(decisionService, 'startAnswers').mockResolvedValue(['decision-answer:q']);
+  const start = vi.mocked(decisionService.startAnswers);
   const finish = vi.spyOn(decisionService, 'finishAnswers').mockResolvedValue(undefined);
   const service:any = Object.create(backend.BackendGraphWebSocketService.prototype);
-  Object.assign(service, { runLocationResolver: { resolve: () => 'vm' }, activeAborts: new Map(), resumeContexts: new Map(), claimedCompletionEntries: () => [], prepareFreshTurn: () => {}, emitMessage: () => {}, agentInbox: { flush: () => Promise.resolve(0) } });
-  const run = () => service.executeReadyTurn('test', 'sulla-desktop', 'saved', 'thread', undefined, 'codex-luna-worker', 'keyboard', { source: 'agent_inbox', workerMappingNewHumanTurn: true }, [{ id: 'decision-answer:q', attempt: 'a', body: 'saved' }]);
-  return { state, graph, service, finish, run };
+  Object.assign(service, { runLocationResolver: { resolve: () => 'vm' }, activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), claimedCompletionEntries: () => [], prepareFreshTurn: () => {}, emitMessage: () => {}, agentInbox: { flush: () => Promise.resolve(0) } });
+  const target = { channel: 'test', threadId: 'thread', agentId: 'codex-luna-worker' };
+  const answer = { target, envelope: { from: 'you', kind: 'human', body: 'saved', ids: { messageId: 'decision-answer:q', answerAttempt: 'a' } } };
+  const run = () => service.executeReadyTurn('test', 'sulla-desktop', '', 'thread', undefined, 'codex-luna-worker', 'keyboard', { source: 'agent_inbox', workerMappingNewHumanTurn: true }, [{ id: 'decision-answer:q', attempt: 'a', body: 'saved', inputSource: 'keyboard' }]);
+  Object.assign(service, { inboxRunGuard: new ReceiverRunGuard(), inboxThread: () => undefined, deliveringDecisionThreads: new Set() });
+  service.agentInbox.render = (entries: any) => AgentInbox.prototype.render(entries);
+  const wake = (entries: any[] = [answer], runGuardReserved = true) => {
+    service.dispatchToAgent = (...args: any[]) => service.executeReadyTurn(...args);
+    return service.wakeInbox(target, '', entries, { runGuardReserved });
+  };
+  return { state, graph, service, start, finish, run, wake, answer };
 }
+describe('ordinary inbox answer at graph intake', () => {
+  it.each([true, false])('makes exactly one actionable input from the same answer identity (notice already present: %s)', async(preAppended) => {
+    // risk: a restart gives the provider duplicate actionable instructions or drops a legacy answer
+    const f = await answerTurnFixture();
+    const prior = { id: 'keep', role: 'assistant', content: 'Prior context', metadata: { decisionAnswerId: 'decision-answer:q' } };
+    f.state.messages.push(prior);
+    if (preAppended) f.state.messages.push({ id: 'decision-answer:q', role: 'system', content: 'Display notice' });
+    f.graph.execute.mockImplementation(async() => {
+      expect(f.finish).not.toHaveBeenCalled();
+      expect(f.state.messages).toEqual([prior, expect.objectContaining({ id: 'decision-answer:q', role: 'user', content: '[human message from you]\nsaved' })]);
+      expect(DeferredStallInput.actionableMessages(f.state)).toEqual([f.state.messages[1]]);
+    });
+    expect(await f.wake()).toBe('accepted');
+    expect(f.graph.execute).toHaveBeenCalledOnce();
+    expect(f.finish).toHaveBeenCalledWith([expect.objectContaining({ id: 'decision-answer:q', attempt: 'a' })], 'thread', true);
+  });
+
+  it('keeps mixed sender content actionable without putting the answer in the generic batch', async() => {
+    // risk: mixed mailbox delivery loses unrelated peer mail or repeats the human answer
+    const f = await answerTurnFixture();
+    const peer = { target: f.answer.target, envelope: { kind: 'peer', from: 'reviewer', body: 'Peer context', ids: { messageId: 'peer-1' } } };
+    f.graph.execute.mockImplementation(async() => {
+      expect(DeferredStallInput.actionableMessages(f.state)).toEqual([
+        expect.objectContaining({ content: '[Peer message from reviewer]\nPeer context' }),
+        expect.objectContaining({ id: 'decision-answer:q', content: '[human message from you]\nsaved', metadata: expect.objectContaining({ inputSource: 'keyboard' }) }),
+      ]);
+    });
+    expect(await f.wake([f.answer, peer])).toBe('accepted');
+    expect(f.graph.execute).toHaveBeenCalledOnce();
+  });
+
+  it('leaves history and another attempt untouched when the claim CAS loses', async() => {
+    // risk: a stale delivery quarantines another owner or treats a display row as consumption
+    const f = await answerTurnFixture();
+    const notice = { id: 'decision-answer:q', role: 'system', content: 'Display only' };
+    f.state.messages.push(notice);
+    f.start.mockResolvedValue([]);
+    expect(await f.wake()).toBe('deferred');
+    expect(f.graph.execute).not.toHaveBeenCalled();
+    expect(f.finish).not.toHaveBeenCalled();
+    expect(f.state.messages).toEqual([notice]);
+  });
+
+  it('does not start an unreserved, duplicate or foreign claim', async() => {
+    // risk: generic input or a mismatched target can obtain receipt authority
+    const f = await answerTurnFixture();
+    expect(await f.wake([f.answer], false)).toBe('deferred');
+    expect(await f.wake([f.answer, f.answer])).toBe('deferred');
+    expect(await f.wake([{ ...f.answer, target: { ...f.answer.target, threadId: 'foreign' } }])).toBe('deferred');
+    expect(f.start).not.toHaveBeenCalled();
+    expect(f.graph.execute).not.toHaveBeenCalled();
+    expect(f.finish).not.toHaveBeenCalled();
+  });
+
+  it('does not let generic inbox acknowledgements settle a decision ID', async() => {
+    // risk: forged generic metadata can otherwise mark pending decision mail delivered
+    const f = await answerTurnFixture();
+    f.service.agentInbox.acknowledgeEntries = vi.fn().mockResolvedValue(undefined);
+    await f.service.parentInputAcknowledger('test', 'thread', [
+      { kind: 'agent_inbox', inputId: 'decision-answer:q' }, { kind: 'agent_inbox', inputId: 'peer-1' },
+    ], {}, { confirmConsumed: () => {} })();
+    expect(f.service.agentInbox.acknowledgeEntries).toHaveBeenCalledWith({ channel: 'test', threadId: 'thread' }, ['peer-1']);
+  });
+});
+
 it('does not execute an answer after model routing yields ownership to a newer user turn', async() => {
   const f = await answerTurnFixture();
   const { enqueueAgentCompletion, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
@@ -84,7 +165,7 @@ it('dispatches the queued answer using the persisted named receiver rather than 
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: { metadata: { agentId: 'cached-agent' } } } as any);
   const service:any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.inboxRunGuard = new ReceiverRunGuard(); service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'child', agentId: 'wrong-flush-agent' }, 'saved', [{ target: { agentId: 'codex-luna-worker' }, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'answer', answerAttempt: 'a' } } }]);
   expect(service.dispatchToAgent.mock.calls[0][5]).toBe('codex-luna-worker');
   expect(GraphRegistry.get).not.toHaveBeenCalled();
@@ -95,7 +176,7 @@ it('uses the saved chat identity for legacy human rows with no recorded receiver
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: { metadata: { agentId: 'saved-original-agent' } } } as any);
   const service:any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.inboxRunGuard = new ReceiverRunGuard(); service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'child', agentId: 'wrong-flush-agent' }, 'saved', [{ target: {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'answer', answerAttempt: 'a' } } }]);
   expect(service.dispatchToAgent.mock.calls[0][5]).toBe('saved-original-agent');
 });
@@ -104,18 +185,19 @@ it('dispatches an agent decision envelope as a system turn, never keyboard or a 
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const service: any = Object.create(BackendGraphWebSocketService.prototype);
   service.inboxThread = () => undefined;
-  service.deliveringDecisionThreads = new Set();
+  service.inboxRunGuard = new ReceiverRunGuard(); service.deliveringDecisionThreads = new Set();
   service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   const entry: any = {
-    target: { agentId: 'codex-luna-worker' },
+    target: { channel: 'sulla-desktop', threadId: 'asker', agentId: 'codex-luna-worker' },
     envelope: { kind: 'decision', from: 'system:decision', body: '[Decision answered by agent Coding Manager]\nColor?: Blue', ids: { messageId: 'decision-answer:q', answerAttempt: 'attempt' } },
   };
 
-  await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'asker' }, entry.envelope.body, [entry]);
+  service.agentInbox = { render: (entries: any) => AgentInbox.prototype.render(entries) };
+  await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'asker' }, entry.envelope.body, [entry], { runGuardReserved: true });
   const dispatch = service.dispatchToAgent.mock.calls[0];
   expect(dispatch[6]).toBe('system');
   expect(dispatch[7].workerMappingNewHumanTurn).toBe(false);
-  expect(dispatch[8]).toEqual([{ id: 'decision-answer:q', attempt: 'attempt', body: entry.envelope.body }]);
+  expect(dispatch[8]).toEqual([{ id: 'decision-answer:q', attempt: 'attempt', body: AgentInbox.prototype.render([entry]), inputSource: 'system' }]);
   expect(entry.envelope.from).not.toBe('you');
 });
 
@@ -130,7 +212,7 @@ describe('late answer receiver on the shared desktop channel', () => {
     vi.spyOn(GraphRegistry, 'get').mockReturnValue(options.live ? { state: { metadata: options.live } } as any : undefined);
     const load = vi.spyOn(store, 'loadThreadState').mockResolvedValue(options.saved === undefined ? null : options.saved === null ? null : { metadata: options.saved } as any);
     const service:any = Object.create(BackendGraphWebSocketService.prototype);
-    service.inboxThread = () => undefined; service.decisionThreadOwned = () => options.owned === true; service.deliveringDecisionThreads = new Set();
+    service.inboxThread = () => undefined; service.decisionThreadOwned = () => options.owned === true; service.inboxRunGuard = new ReceiverRunGuard(); service.deliveringDecisionThreads = new Set();
     service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
     return { service, load, receiver: () => service.dispatchToAgent.mock.calls[0]?.[5] };
   }
@@ -196,7 +278,7 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
     );`;
-  const answer = (agentId?: string) => [{ target: agentId ? { agentId } : {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'decision-answer:qa-late-grok-role-20261117', answerAttempt: 'a' } } }];
+  const answer = (agentId?: string) => [{ target: agentId ? { agentId } : {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'legacy-human-mail' } } }];
   let pg: any;
   let dir: string;
 
@@ -255,7 +337,7 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     const load = vi.spyOn(store, 'loadThreadState').mockImplementation(id => states.load(id) as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue(live ? { state: { metadata: live } } as any : undefined);
     const inbox: any = Object.create(BackendGraphWebSocketService.prototype);
-    inbox.inboxThread = () => undefined; inbox.decisionThreadOwned = () => owned; inbox.deliveringDecisionThreads = new Set();
+    inbox.inboxThread = () => undefined; inbox.decisionThreadOwned = () => owned; inbox.inboxRunGuard = new ReceiverRunGuard(); inbox.deliveringDecisionThreads = new Set();
     inbox.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
     return { inbox, load, states, receiver: () => inbox.dispatchToAgent.mock.calls[0]?.[5] };
   }

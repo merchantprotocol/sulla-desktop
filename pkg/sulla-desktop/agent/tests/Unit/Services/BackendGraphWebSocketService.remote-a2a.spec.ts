@@ -107,9 +107,10 @@ function createIdleDispatchService(repository = new MemoryInboxRepository()) {
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const scheduler = new ManualScheduler();
   const guard = new ReceiverRunGuard();
-  // Mirrors the leading parameters of the private BackendGraphWebSocketService.dispatchToAgent.
+  // Capture private dispatch arguments, including the separately claimed answer input.
   const dispatchToAgent = vi.fn(async(
     _channelId: string, _triggerType: string, _message: string, _threadId?: string, _scopedWorkflowId?: string, _overrideAgentId?: string,
+    _inputSource?: string, _metadata?: unknown, _decisionInputs?: unknown,
   ): Promise<AgentInboxDeliveryReceipt> => 'accepted');
   service.inboxRunGuard = guard;
   service.wsService = { send: vi.fn() };
@@ -128,7 +129,7 @@ describe('BackendGraphWebSocketService inbox wake reservation', () => {
   const target = { channel: 'local-agent', threadId: 'remote-thread-1', agentId: 'local-agent' };
   const answer: AgentInboxEntry = {
     target: { ...target, agentId: 'asking-agent' },
-    envelope: { from: 'human', kind: 'human', body: 'Proceed with option B', ids: { messageId: 'decision-answer:q1' } },
+    envelope: { from: 'human', kind: 'human', body: 'Proceed with option B', ids: { messageId: 'decision-answer:q1', answerAttempt: 'attempt-1' } as AgentInboxEntry['envelope']['ids'] },
   };
 
   it.each([false, true])('wakes and acknowledges an idle answer exactly once (mixed remote batch: %s)', async(mixed) => {
@@ -148,7 +149,8 @@ describe('BackendGraphWebSocketService inbox wake reservation', () => {
     expect(dispatchToAgent).toHaveBeenCalledTimes(mixed ? 2 : 1);
     const lastDispatch = dispatchToAgent.mock.calls.at(-1)!;
     expect(lastDispatch[0]).toBe(target.channel);
-    expect(lastDispatch[2]).toContain(answer.envelope.body);
+    expect(lastDispatch[2]).toBe('');
+    expect(lastDispatch[8]).toEqual([expect.objectContaining({ id: 'decision-answer:q1', body: expect.stringContaining(answer.envelope.body) })]);
     expect(lastDispatch[3]).toBe(target.threadId);
     expect(lastDispatch[5]).toBe(answer.target.agentId);
     expect(await repository.pendingTargets()).toEqual([]);
