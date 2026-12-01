@@ -8,10 +8,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const sources = vi.hoisted(() => ({
   jobs: [] as any[],
   threads: [] as any[],
-  getAllJobs: vi.fn(async() => sources.jobs),
+  getAllJobs: vi.fn(async() => { throw new Error('unbounded job reads are forbidden in the turn roster') }),
+  getJobsForList: vi.fn(async(_limit: number, _includeFinished: boolean) => sources.jobs),
 }));
 
-vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getAllJobs: sources.getAllJobs }));
+vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({
+  getAllJobs: sources.getAllJobs,
+  getJobsForList: sources.getJobsForList,
+}));
 vi.mock('@pkg/agent/services/GraphRegistry', () => ({
   GraphRegistry: { findThreadsByChannel: (channel: string) => sources.threads.filter(thread => thread.channel === channel) },
 }));
@@ -33,7 +37,9 @@ describe('ActiveAgentsRegistry compact roster job ownership', () => {
   beforeEach(() => {
     sources.jobs = [];
     sources.threads = [];
-    sources.getAllJobs.mockImplementation(async() => sources.jobs);
+    sources.getAllJobs.mockClear();
+    sources.getJobsForList.mockClear();
+    sources.getJobsForList.mockImplementation(async() => sources.jobs);
   });
 
   it('shows a launched child as a manager relationship, not as the parent chat own job', async() => {
@@ -46,6 +52,8 @@ describe('ActiveAgentsRegistry compact roster job ownership', () => {
 
     const roster = await new TestableActiveAgentsRegistry([agent('account-manager', 'account-manager')]).buildCompactRoster();
 
+    expect(sources.getJobsForList).toHaveBeenCalledWith(1, false);
+    expect(sources.getAllJobs).not.toHaveBeenCalled();
     expect(roster).toContain('Manager account-manager@account-manager#parent-thread');
     expect(roster).not.toContain('Manager account-manager@account-manager#parent-thread (job child-job');
   });
@@ -68,6 +76,8 @@ describe('ActiveAgentsRegistry compact roster job ownership', () => {
       agent('root-agent', 'root-agent'), agent('tab-agent', 'tab-agent'),
     ]).buildCompactRoster();
 
+    expect(sources.getJobsForList).toHaveBeenCalledWith(1, false);
+    expect(sources.getAllJobs).not.toHaveBeenCalled();
     expect(roster).toContain('Tab agent@tab-agent#tab-thread (job tab-own-job)');
     expect(roster).not.toContain('Tab agent@tab-agent#tab-thread (job tab-child-job');
   });
