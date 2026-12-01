@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Temporary verification lane for epic PR #3307; not a shared required check.
+name: decision-answer-focused
+
+on:
+  pull_request:
+    branches: [epic/decision-answer-delivery]
+
+permissions:
+  contents: read
+
+jobs:
+  decision-answer-focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Record exact PR head
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
+          printf 'Tested PR head: `%s`\n' "$PR_HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install locked CI dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run allowlisted decision delivery suites
+        timeout-minutes: 5
+        env:
+          SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+        run: |
+          specs=(
+            pkg/sulla-desktop/agent/tests/Unit/Services/BackendGraphWebSocketService.remote-a2a.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/DecisionAnswerDelivery.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/InterruptedAnswerRetry.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Services/LateDecisionAnswerHandler.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Repositories/AgentJobMessagingRepository.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Repositories/PendingDecisionRepository.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/ConversationThreadStoreSave.spec.ts
+            pkg/sulla-desktop/agent/tests/Unit/Tools/AskUserQuestionPersistent.spec.ts
+          )
+          for spec in "${specs[@]}"; do
+            test -f "$spec" || { echo "::error::Missing allowlisted suite: $spec"; exit 1; }
+          done
+          yarn test:agent --reporter=default --reporter=github-actions "${specs[@]}"
