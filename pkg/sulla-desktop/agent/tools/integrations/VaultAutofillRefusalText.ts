@@ -25,6 +25,10 @@ export class VaultAutofillRefusalText {
       return `Wrong site: the page's host does not match the saved login for ${ site }. Logins match by host name only.`;
     case 'insecure_page':
       return `Page not secure: the page for ${ site } is plain http, and autofill needs a secure page (https or localhost).`;
+    case 'origin_changed':
+      return `Page changed: the tab left ${ site } while the login was being filled, so nothing was filled. Open the login page again and retry.`;
+    case 'fill_in_progress':
+      return 'Busy: another autofill is already running in this tab. Wait for it to finish, then try again.';
     case 'fill_failed':
       return `Fill failed: no login form on the page for ${ site } could be filled.`;
     case 'vault_locked':
