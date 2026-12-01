@@ -8,6 +8,7 @@ import { DecisionService } from '@pkg/agent/services/DecisionService';
 import { DecisionAskerWaiter } from '@pkg/agent/services/DecisionAskerWaiter';
 import { LateDecisionAnswerHandler } from '@pkg/agent/services/LateDecisionAnswerHandler';
 
+const custody = { jobId: 'job-1', taskIndex: 2, threadId: 'thread-a', generation: 1 };
 const input = { conversationId: 'thread-a', channel: 'sulla-desktop', title: 'Choose a scope', questions: [{ question: 'Which scope?', options: [{ label: 'A' }, { label: 'B' }] }] };
 function fixture() {
   const records: any[] = [];
@@ -15,9 +16,10 @@ function fixture() {
     ancestry: vi.fn(() => Promise.resolve(['thread-a'])),
     findOpenQuestion: vi.fn(async(value: any) => {
       await Promise.resolve();
-      return records.find(record => record.conversationId === value.conversationId && record.channel === value.channel && record.title === value.title && JSON.stringify(record.questions) === JSON.stringify(value.questions) && record.attention !== 'dismissed' && (record.attention === 'active' || ['queued', 'processing'].includes(record.answerDelivery)));
+      return records.find(record => record.conversationId === value.conversationId && record.channel === value.channel && record.title === value.title && JSON.stringify(record.askerCustody) === JSON.stringify(value.askerCustody) && JSON.stringify(record.questions) === JSON.stringify(value.questions) && record.attention !== 'dismissed' && (record.attention === 'active' || ['queued', 'processing'].includes(record.answerDelivery)));
     }),
     findById: vi.fn((id: string) => Promise.resolve(records.find(record => record.id === id))),
+    taskForCustody: vi.fn(async(_custody: typeof custody): Promise<any> => null),
     taskForThread: vi.fn(async(_threadId: string): Promise<any> => null),
   };
   const decisions = { insert: vi.fn(async(record: any) => { await Promise.resolve(); records.push(structuredClone(record)) }) };
@@ -48,6 +50,7 @@ describe('persistent questions', () => {
   it('does not hold the global question write queue while a parent turn is running', async() => {
     // risk: liveness — one parent's long wake turn must not serialize every other agent's question request.
     const f = fixture();
+    f.pending.taskForCustody.mockImplementation(async stamp => ({ ...stamp, jobStatus: 'running', taskStatus: 'running' }));
     const chain = [
       { threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' as const },
       { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' as const },
@@ -63,7 +66,7 @@ describe('persistent questions', () => {
       escalation: escalation as any,
     });
 
-    const slow = service.requestQuestion({ ...input, conversationId: 'first-agent', title: 'slow parent turn' });
+    const slow = service.requestQuestion({ ...input, conversationId: 'first-agent', askerCustody: { ...custody, threadId: 'first-agent' }, title: 'slow parent turn' });
     await vi.waitFor(() => expect(escalation.start).toHaveBeenCalledOnce());
     const other = service.requestQuestion({ ...input, conversationId: 'second-agent', title: 'other question' });
     for (let tick = 0; tick < 30 && f.decisions.insert.mock.calls.length < 2; tick++) await Promise.resolve();
@@ -77,6 +80,7 @@ describe('persistent questions', () => {
   it('lets a woken parent ask a follow-up question without deadlocking the child request', async() => {
     // risk: liveness — a parent handling a delegated question can itself ask the human while the original request completes.
     const f = fixture();
+    f.pending.taskForCustody.mockImplementation(async stamp => ({ ...stamp, jobStatus: 'running', taskStatus: 'running' }));
     const chain = [
       { threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' as const },
       { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' as const },
@@ -85,7 +89,7 @@ describe('persistent questions', () => {
     let parentQuestionId = '';
     const escalation = { start: vi.fn(async(record: any) => {
       if (record.title !== 'child question') return;
-      parentQuestionId = (await service.requestQuestion({ ...input, conversationId: 'parent-thread', title: 'parent follow-up' })).record.id;
+      parentQuestionId = (await service.requestQuestion({ ...input, conversationId: 'parent-thread', askerCustody: { ...custody, threadId: 'parent-thread' }, title: 'parent follow-up' })).record.id;
     }) };
     service = new DecisionService(f.late as any, {
       decisions: f.decisions as any, pendingDecisions: f.pending as any,
@@ -95,7 +99,7 @@ describe('persistent questions', () => {
       escalation: escalation as any,
     });
 
-    const child = service.requestQuestion({ ...input, conversationId: 'child-thread', title: 'child question' });
+    const child = service.requestQuestion({ ...input, conversationId: 'child-thread', askerCustody: { ...custody, threadId: 'child-thread' }, title: 'child question' });
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const finished = await Promise.race([
       child.then(() => true),
@@ -128,13 +132,44 @@ describe('persistent questions', () => {
     expect(await f.service.resolve({ id: first.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }, { kind: 'human' })).toMatchObject({ settled: true, late: true });
     expect(f.late.handle).toHaveBeenCalledOnce();
   });
+  it('keeps identical asks independent across two generations and an ordinary caller', async() => {
+    // risk: custody — identical questions in a shared thread cannot park or reuse on behalf of a different caller.
+    const f = fixture();
+    const park = vi.fn(async(..._args: any[]) => undefined);
+    const asker = { jobId: custody.jobId, taskIndex: custody.taskIndex, threadId: custody.threadId, jobStatus: 'running', taskStatus: 'running' };
+    f.pending.taskForThread.mockResolvedValue(asker);
+    f.pending.taskForCustody.mockResolvedValue(asker);
+    const service = f.make(new DecisionAskerWaiter({ park } as any));
+    const first = await service.requestQuestion({ ...input, askerCustody: custody });
+    const next = { ...custody, generation: 2 };
+    const second = await service.requestQuestion({ ...input, askerCustody: next });
+    const ordinary = await service.requestQuestion(input);
+    expect(first.record.askerCustody).toEqual(custody);
+    expect(second.record.askerCustody).toEqual(next);
+    expect(new Set([first.record.id, second.record.id, ordinary.record.id]).size).toBe(3);
+    expect(ordinary.record.askerCustody).toBeUndefined();
+    expect(ordinary.record.requestedBy).toBeUndefined();
+    expect(ordinary.record.payload).toEqual({ answerRoute: 'inbox' });
+    expect(ordinary.record.route).toBeUndefined();
+    expect(ordinary.parked).toBeUndefined();
+    expect(f.pending.taskForThread).not.toHaveBeenCalled();
+    expect(park).toHaveBeenCalledTimes(2);
+    expect((await service.requestQuestion({ ...input, askerCustody: next })).record.id).toBe(second.record.id);
+    expect((await service.requestQuestion(input)).record.id).toBe(ordinary.record.id);
+
+    f.pending.taskForCustody.mockImplementation(async stamp => stamp.generation === next.generation ? asker : null);
+    const stale = await service.requestQuestion({ ...input, askerCustody: custody });
+    expect(stale.record.id).toBe(first.record.id);
+    expect(stale.parked).toBeUndefined();
+    expect(park).toHaveBeenCalledTimes(3);
+  });
   it('parks a delegated asker on a durable wait tied to its decision id', async() => {
     const f = fixture(); const park = vi.fn(async(..._args: any[]) => undefined);
-    f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
+    f.pending.taskForCustody.mockImplementation(async({ threadId }) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
     const service = f.make(new DecisionAskerWaiter({ park } as any));
-    const receipt = await service.requestQuestion(input);
+    const receipt = await service.requestQuestion({ ...input, askerCustody: custody });
     expect(receipt.parked).toBe(true);
     expect(receipt.record.route).toBeUndefined();
     expect(f.pending.findById).not.toHaveBeenCalled();
@@ -146,7 +181,7 @@ describe('persistent questions', () => {
   });
   it('wakes a parked ask_user_question task through its durable job mailbox after an answer', async() => {
     const f = fixture(); let taskStatus = 'running'; let waitReason = '';
-    f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
+    f.pending.taskForCustody.mockImplementation(async({ threadId }) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: taskStatus, taskStatus, threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
     const parking = vi.fn(async(_jobId: string, _taskIndex: number, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked' });
@@ -164,7 +199,7 @@ describe('persistent questions', () => {
     const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
       askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
-    const request = await service.requestQuestion(input);
+    const request = await service.requestQuestion({ ...input, askerCustody: custody });
 
     expect(request.record.route).toBeUndefined();
     expect(waitReason).toContain(request.record.id);
@@ -177,7 +212,7 @@ describe('persistent questions', () => {
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {
     // risk: user communication — a task ending between question persistence and parking must not lose the saved question or its UI update.
     const f = fixture();
-    f.pending.taskForThread.mockResolvedValue({
+    f.pending.taskForCustody.mockResolvedValue({
       jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } as any);
     const park = vi.fn(async() => { throw new Error('task already ended') });
@@ -186,8 +221,8 @@ describe('persistent questions', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     service.subscribe(record => changed.push(record));
     try {
-      const first = await service.requestQuestion(input);
-      const reused = await service.requestQuestion(input);
+      const first = await service.requestQuestion({ ...input, askerCustody: custody });
+      const reused = await service.requestQuestion({ ...input, askerCustody: custody });
       expect(first).toMatchObject({ reused: false });
       expect(first.parked).toBeUndefined();
       expect(reused).toMatchObject({ reused: true, record: { id: first.record.id } });

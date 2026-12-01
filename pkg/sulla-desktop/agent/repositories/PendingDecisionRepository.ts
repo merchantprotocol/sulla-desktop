@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { DecisionRecord } from '@pkg/shared/decisions';
+import type { DecisionAskerCustody, DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
@@ -41,14 +41,19 @@ export class PendingDecisionRepository {
     return rows.length > 0;
   }
 
-  /** Only an exact open question in the same conversation/channel can be reused. */
-  async findOpenQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'>): Promise<DecisionRecord | undefined> {
+  /** Only an exact open question with the same original custody (or no delegated owner) can be reused. */
+  async findOpenQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions' | 'askerCustody'>): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
       WHERE record->>'kind'='question' AND record#>>'{payload,answerRoute}'='inbox'
         AND record->>'conversationId'=$1 AND record->>'channel'=$2 AND record->>'title'=$3 AND record->'questions'=$4::jsonb
+        AND (record->'askerCustody'=$5::jsonb OR ($5::jsonb IS NULL
+          AND record->>'askerCustody' IS NULL AND record#>>'{requestedBy,jobId}' IS NULL
+          AND record#>>'{payload,askerJobId}' IS NULL AND record#>>'{payload,askerTaskIndex}' IS NULL
+          AND record#>>'{payload,blockerDecision}' IS DISTINCT FROM 'true'))
         AND COALESCE(record->>'attention','') <> 'dismissed'
         AND (COALESCE(record->>'attention','active')='active' OR record->>'answerDelivery' IN ('queued','processing'))
-      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, [input.conversationId, input.channel, input.title, JSON.stringify(input.questions)]);
+      ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, [input.conversationId, input.channel, input.title, JSON.stringify(input.questions),
+      input.askerCustody ? JSON.stringify(input.askerCustody) : null]);
     return rows[0]?.record;
   }
 
@@ -168,13 +173,24 @@ export class PendingDecisionRepository {
   }
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
+    return this.findTask("task.value->>'threadId'=$1", [threadId]);
+  }
+
+  /** Resolve the original execution, never a different job/task sharing its thread. */
+  async taskForCustody(custody: Omit<DecisionAskerCustody, 'generation'> & Partial<Pick<DecisionAskerCustody, 'generation'>>): Promise<AgentJobTaskTarget | null> {
+    return this.findTask(`j.job_id=$1 AND task.ordinality=$2::bigint + 1 AND task.value->>'threadId'=$3
+      AND ($4::text IS NULL OR COALESCE(task.value->>'generation','1')=$4)`,
+      [custody.jobId, custody.taskIndex, custody.threadId, custody.generation === undefined ? null : String(custody.generation)]);
+  }
+
+  private async findTask(predicate: string, params: unknown[]): Promise<AgentJobTaskTarget | null> {
     const rows = await this.client.query<AgentJobTaskTarget>(`SELECT j.job_id AS "jobId", j.status AS "jobStatus",
         (task.ordinality - 1)::int AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
         j.parent_channel AS "parentChannel", j.parent_thread_id AS "parentThreadId",
         j.parent_job_id AS "parentJobId", task.value->>'spawnMode' AS "spawnMode",
         task.value->>'label' AS label, task.value->>'agentId' AS "agentId"
       FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
-      WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
+      WHERE ${ predicate } LIMIT 1`, params);
     // WITH ORDINALITY is bigint, which the driver returns as a string; routing compares task indexes strictly.
     return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;
   }

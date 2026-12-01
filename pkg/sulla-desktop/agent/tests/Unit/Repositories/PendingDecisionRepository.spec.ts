@@ -153,6 +153,35 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
   beforeAll(async() => { await database.initialize() });
   afterAll(async() => { await database.dispose() });
 
+  it('reuses only the original generation or a genuinely ordinary question in the same thread', async() => {
+    // risk: custody — a later generation or ordinary chat must not inherit another generation's queued answer.
+    const threadId = randomUUID();
+    const input = { conversationId: threadId, channel: 'chat', title: 'Pick one',
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }] };
+    const generationOne = { jobId: 'reuse-job', taskIndex: 0, threadId, generation: 1 };
+    const generationTwo = { ...generationOne, generation: 2 };
+    const insert = async(overrides: Partial<DecisionRecord>) => {
+      const record: DecisionRecord = {
+        ...input, id: randomUUID(), kind: 'question', status: 'pending', attention: 'active',
+        createdAt: 1, expiresAt: 1_000_000, payload: { answerRoute: 'inbox' }, ...overrides,
+      };
+      await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+        [record.id, 'reuse-session', record.status, JSON.stringify(record)]);
+      return record.id;
+    };
+
+    const first = await insert({ askerCustody: generationOne, status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    await insert({ createdAt: 2, payload: { answerRoute: 'inbox', askerJobId: generationOne.jobId, askerTaskIndex: '0' } });
+    expect(await repository.findOpenQuestion({ ...input, askerCustody: generationTwo })).toBeUndefined();
+    expect(await repository.findOpenQuestion(input)).toBeUndefined();
+
+    const second = await insert({ createdAt: 3, askerCustody: generationTwo });
+    const ordinary = await insert({ createdAt: 4 });
+    expect((await repository.findOpenQuestion({ ...input, askerCustody: generationOne }))?.id).toBe(first);
+    expect((await repository.findOpenQuestion({ ...input, askerCustody: generationTwo }))?.id).toBe(second);
+    expect((await repository.findOpenQuestion(input))?.id).toBe(ordinary);
+  });
+
   it('queues the asker delivery after the human has settled the routed question', async() => {
     // risk: user communication — the PostgreSQL predicate must permit one durable delivery after the answer CAS already marked attention answered.
     const record: DecisionRecord = {

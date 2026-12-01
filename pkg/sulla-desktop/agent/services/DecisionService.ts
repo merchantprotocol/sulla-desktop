@@ -241,12 +241,23 @@ export class DecisionService {
         blockerTaskIndex: String(input.taskIndex),
         blockerText: text,
       },
-    }, undefined, { reuseOpenQuestion: false, parkAsker: false });
+    }, undefined, { reuseOpenQuestion: false, parkAsker: false, blockerAsker: { jobId: input.jobId, taskIndex: input.taskIndex } });
+  }
+
+  private async parkVerifiedAsker(custody: DecisionRecord['askerCustody'], id: string): Promise<boolean> {
+    if (!custody) return false;
+    try {
+      const asker = await this.pendingDecisions.taskForCustody(custody);
+      return !!asker && await this.askerWaiter.parkQuestionAsker(asker, id);
+    } catch (error) {
+      console.warn('[DecisionService] Could not park the original question asker:', error);
+      return false;
+    }
   }
 
   /** Human questions outlive tool transports; answers always use the durable mailbox. */
-  requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
-    options: { reuseOpenQuestion?: boolean; parkAsker?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
+  requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload' | 'askerCustody'>>, signal?: AbortSignal,
+    options: { reuseOpenQuestion?: boolean; parkAsker?: boolean; blockerAsker?: { jobId: string; taskIndex: number } } = {}): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
     const operation = this.questionWrites.then(async() => {
       if (signal?.aborted) throw new Error('Request cancelled');
       if (!input.conversationId || !input.channel || !input.questions?.length) throw new Error('A question requires its original conversation and options.');
@@ -254,10 +265,11 @@ export class DecisionService {
       if (input.questions.some(question => !question?.question?.trim() || (question.freeText !== true && !question.options?.length))) {
         throw new Error('Each question needs its text and options, or must be an open-text question.');
       }
-      const asker = await this.pendingDecisions.taskForThread?.(input.conversationId);
+      const custody = input.askerCustody;
+      if (custody && custody.threadId !== input.conversationId) throw new Error('Question custody must match the original conversation.');
       const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion(input);
       if (existing) {
-        const parked = options.parkAsker !== false && existing.attention !== 'answered' && await this.askerWaiter.parkQuestionAsker(asker, existing.id);
+        const parked = options.parkAsker !== false && existing.attention !== 'answered' && await this.parkVerifiedAsker(custody, existing.id);
         const startEscalation = existing.kind === 'question' && existing.route?.authority === 'any' && existing.route.chain[existing.route.holderIndex]?.kind === 'agent';
         // A question saved before the card outbox may have no chat card; reusing it must still show it in chat.
         const card = await this.ensureCard(existing);
@@ -265,29 +277,34 @@ export class DecisionService {
       }
       const relatedConversationIds = await this.pendingDecisions.ancestry(input.conversationId);
       if (signal?.aborted) throw new Error('Request cancelled');
+      const owner = custody ?? (options.blockerAsker && { ...options.blockerAsker, threadId: input.conversationId });
+      const asker = owner ? await this.pendingDecisions.taskForCustody(owner) : null;
       const now = Date.now();
       const candidate = { ...input, kind: 'question' as const };
       const authority = this.authorityPolicy.classify(candidate);
-      const chain = authority === 'any' ? await this.routeResolver.resolve(input.conversationId, input.channel) : [];
+      const chain = authority === 'any' && asker ? await this.routeResolver.resolve(input.conversationId, input.channel, asker) : [];
       const route = authority === 'any' && chain.some(entry => entry.kind === 'agent')
         ? { authority, chain, holderIndex: 0, holderSince: now, history: [] }
         : undefined;
+      const payload = { ...input.payload };
+      delete payload.askerJobId;
+      delete payload.askerTaskIndex;
       const record: DecisionRecord = {
         ...input,
-        ...(asker ? { requestedBy: { agentId: asker.agentId || asker.label || 'agent', label: asker.label, jobId: asker.jobId, taskIndex: asker.taskIndex } } : {}),
+        ...(owner ? { requestedBy: { agentId: asker?.agentId || asker?.label || 'agent', label: asker?.label, jobId: owner.jobId, taskIndex: owner.taskIndex } } : {}),
         relatedConversationIds,
         ...(route ? { route } : {}),
         kind: 'question', id: randomUUID(), status: 'pending', attention: 'active', createdAt: now,
         expiresAt: now + 30 * 60_000, payload: {
-          ...input.payload,
-          ...(asker ? { askerJobId: asker.jobId, askerTaskIndex: String(asker.taskIndex) } : {}),
+          ...payload,
+          ...(owner ? { askerJobId: owner.jobId, askerTaskIndex: String(owner.taskIndex) } : {}),
           answerRoute: 'inbox',
         },
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
       await this.parentFyiNotifier.notify(record);
-      const parked = options.parkAsker === false ? false : await this.askerWaiter.parkQuestionAsker(asker, record.id);
+      const parked = options.parkAsker === false ? false : await this.parkVerifiedAsker(custody, record.id);
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
       return { record, reused: false, startEscalation, card, ...(parked ? { parked: true } : {}) };
     });

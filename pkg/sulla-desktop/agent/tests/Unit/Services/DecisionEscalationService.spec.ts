@@ -38,6 +38,11 @@ class MemoryDecisionStore {
   async findById(id: string): Promise<DecisionRecord | undefined> { const record = this.records.get(id); return record && structuredClone(record) }
   async findOpenQuestion(): Promise<undefined> { return undefined }
   async ancestry(): Promise<string[]> { return [] }
+  async taskForCustody(custody: NonNullable<DecisionRecord['askerCustody']>): Promise<AgentJobTaskTarget | null> {
+    if (this.askerTask) return this.askerTask.jobId === custody.jobId && this.askerTask.taskIndex === custody.taskIndex &&
+      this.askerTask.threadId === custody.threadId ? this.askerTask : null;
+    return { ...custody, jobStatus: 'running', taskStatus: 'running' };
+  }
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> { return this.askerTask?.threadId === threadId ? this.askerTask : null }
   async expireOpenDecisions(): Promise<DecisionRecord[]> { return [] }
   async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
@@ -286,7 +291,9 @@ describe('DecisionEscalationService', () => {
       ]);
       const resolver = new DecisionRouteResolver({ taskForThread: async(threadId: string) => tasks.get(threadId) ?? null });
       const harness = new EscalationHarness(resolver);
+      harness.store.askerTask = { ...tasks.get('child')!, threadId: 'child' };
       const requested = await harness.decisions.requestQuestion({
+        askerCustody: { jobId: 'child-job', taskIndex: 0, threadId: 'child', generation: 1 },
         conversationId: 'child', channel: 'chat', title: `Choose (${ id })`,
         questions: [{ question: 'Choose?', options: [{ label: 'A' }] }],
       });
@@ -317,6 +324,7 @@ describe('DecisionEscalationService', () => {
 
     const requested = await harness.decisions.requestQuestion({
       conversationId: 'child-thread', channel: 'child-channel', title: 'Choose the implementation route?',
+      askerCustody: { jobId: 'child-job', taskIndex: 3, threadId: 'child-thread', generation: 1 },
       questions: [{ question: 'Which route?', options: [{ label: 'A' }, { label: 'B' }] }],
     });
     const record = (await harness.store.findById(requested.record.id))!;
@@ -518,6 +526,7 @@ describe('DecisionEscalationService', () => {
     harness.store.askerTask = { jobId: 'asker-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'asker',
       parentThreadId: 'parent', parentChannel: 'chat', agentId: 'asker-agent' };
     const requested = await harness.decisions.requestQuestion({ conversationId: 'asker', channel: 'chat', title: 'Which option?',
+      askerCustody: { jobId: 'asker-job', taskIndex: 2, threadId: 'asker', generation: 1 },
       questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] });
     expect(requested.record.route).toMatchObject({ holderIndex: 0, chain });
 
@@ -543,6 +552,7 @@ describe('DecisionEscalationService', () => {
     harness.store.askerTask = { jobId: 'asker-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'asker',
       parentThreadId: 'parent', parentChannel: 'chat', agentId: 'asker-agent' };
     const requested = await harness.decisions.requestQuestion({ conversationId: 'asker', channel: 'chat', title: 'Which option?',
+      askerCustody: { jobId: 'asker-job', taskIndex: 2, threadId: 'asker', generation: 1 },
       questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] });
     harness.store.refuseNextJobAnswer = true;
 
@@ -557,13 +567,16 @@ describe('DecisionEscalationService', () => {
     // risk: compatibility — escalation must not change the existing durable inbox path once the human already holds the question.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
-    const requested = await harness.decisions.requestQuestion({ conversationId: 'asker', channel: 'chat', title: 'Which option?',
-      questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] });
-    await harness.escalation.advance(requested.record.id, 'passed', { kind: 'agent', threadId: 'parent', agentId: 'manager' });
+    // Pre-custody routed inbox records still settle through the chat mailbox.
+    const record = question('legacy-routed-inbox', { authority: 'any', chain, holderIndex: 0, holderSince: harness.now, history: [] });
+    record.payload = { answerRoute: 'inbox' };
+    harness.store.put(record);
 
-    await expect(harness.decisions.resolve({ id: requested.record.id, conversationId: 'asker', action: 'answered',
+    await harness.escalation.advance(record.id, 'passed', { kind: 'agent', threadId: 'parent', agentId: 'manager' });
+
+    await expect(harness.decisions.resolve({ id: record.id, conversationId: 'asker', action: 'answered',
       answers: [{ question: 'Which?', selected: ['B'] }] }, { kind: 'human' })).resolves.toMatchObject({ settled: true, late: true });
-    expect((await harness.store.findById(requested.record.id))?.route).toMatchObject({ holderIndex: 1 });
+    expect((await harness.store.findById(record.id))?.route).toMatchObject({ holderIndex: 1 });
     expect(harness.store.settleCalls).toEqual([]);
     expect(harness.store.lateChatAnswers).toHaveLength(1);
     expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'decision_answer_queued' }]);
@@ -602,20 +615,20 @@ describe('DecisionEscalationService', () => {
     // risk: concurrency — first compare-and-set wins and the losing actor cannot replace or claim the saved answer.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
-    const requested = await harness.decisions.requestQuestion({
-      conversationId: 'asker', channel: 'chat', title: 'Which option?',
-      questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }],
-    });
+    // Pre-custody routed inbox records still settle through the chat mailbox.
+    const record = question('legacy-routed-inbox', { authority: 'any', chain, holderIndex: 0, holderSince: harness.now, history: [] });
+    record.payload = { answerRoute: 'inbox' };
+    harness.store.put(record);
 
-    await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
+    await expect(harness.decisions.answerAsAgent('parent', record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: true, late: true });
-    const answered = (await harness.store.findById(requested.record.id))!;
+    const answered = (await harness.store.findById(record.id))!;
     expect(answered).toMatchObject({ attention: 'answered', answeredBy: { kind: 'agent', threadId: 'parent' }, answers: [{ selected: ['B'] }] });
     expect(answered.route?.history).toEqual([expect.objectContaining({ threadId: 'parent', agentId: 'manager', action: 'answered' })]);
     await expect(harness.decisions.resolveAs({ kind: 'human' }, {
-      id: requested.record.id, conversationId: 'asker', action: 'answered', answers: [{ question: 'Which?', selected: ['A'] }],
+      id: record.id, conversationId: 'asker', action: 'answered', answers: [{ question: 'Which?', selected: ['A'] }],
     })).resolves.toMatchObject({ settled: false });
-    await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['A'] }]))
+    await expect(harness.decisions.answerAsAgent('parent', record.id, 'answer', [{ question: 'Which?', selected: ['A'] }]))
       .resolves.toMatchObject({ settled: false });
   });
 

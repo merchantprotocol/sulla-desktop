@@ -20,6 +20,7 @@ describe('decision route creation', () => {
     const pending = {
       ancestry: vi.fn(async() => ['asker-thread', 'root-thread']),
       taskForThread: vi.fn(async() => null),
+      taskForCustody: vi.fn(async() => ({ jobId: 'asker-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running' })),
       findOpenQuestion: vi.fn(async() => undefined),
       findById: vi.fn(async(id: string) => stored.find(record => record.id === id)),
     };
@@ -40,10 +41,12 @@ describe('decision route creation', () => {
       authorize: vi.fn(async() => true), passFromResolveAs: vi.fn(async() => true), historyForAction: vi.fn(() => []),
     };
     const parentFyiNotifier = { notify: vi.fn(async(_record: DecisionRecord) => undefined) };
-    const service = new DecisionService(undefined, { pendingDecisions: pending as any, decisions: decisions as any, routeResolver: routeResolver as any, escalation: escalation as any, parentFyiNotifier: parentFyiNotifier as any });
+    const askerWaiter = { park: async() => undefined, parkQuestionAsker: async() => false };
+    const service = new DecisionService(undefined, { pendingDecisions: pending as any, decisions: decisions as any, routeResolver: routeResolver as any, escalation: escalation as any, parentFyiNotifier: parentFyiNotifier as any, askerWaiter });
     const approval = await service.request({ kind: 'approval', conversationId: 'asker-thread', channel: 'child-channel', title: 'Approve?' });
     const plain = await service.requestQuestion({
-      conversationId: 'asker-thread', channel: 'child-channel', title: 'Choose?', questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+      conversationId: 'asker-thread', channel: 'child-channel', title: 'Choose?',
+      askerCustody: { jobId: 'asker-job', taskIndex: 0, threadId: 'asker-thread', generation: 1 }, questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
     });
     const task = await service.requestQuestion({
       conversationId: 'asker-thread', channel: 'child-channel', title: 'Do this?', questions: [{ question: 'Run this on the Mac?', task: true, options: [{ label: 'Done' }] }],
@@ -61,7 +64,7 @@ describe('decision route creation', () => {
     expect(chatQuestion.record.route).toBeUndefined();
     expect(consent.record.route).toBeUndefined();
     expect(parentFyiNotifier.notify.mock.calls.some(([record]) => record.kind === 'question' && !record.route)).toBe(true);
-    expect(routeResolver.resolve).toHaveBeenCalledTimes(2);
+    expect(routeResolver.resolve).toHaveBeenCalledOnce();
     expect(escalation.start).toHaveBeenCalledOnce();
 
     const resultPromise = approval.result;

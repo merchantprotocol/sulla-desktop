@@ -16,8 +16,8 @@ export class DecisionRouteResolver {
 
   constructor(private readonly tasks: DecisionRouteTaskReader) {}
 
-  async resolve(conversationId: string, channel: string): Promise<DecisionRouteEntry[]> {
-    const requester = await this.taskForThread(conversationId);
+  async resolve(conversationId: string, channel: string, originalRequester?: AgentJobTaskTarget): Promise<DecisionRouteEntry[]> {
+    const requester = originalRequester ?? await this.taskForThread(conversationId);
     if (!requester) return [this.humanEntry(conversationId, channel)];
 
     const chain: DecisionRouteEntry[] = [];
