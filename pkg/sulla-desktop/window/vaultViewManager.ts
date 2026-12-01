@@ -7,6 +7,7 @@ import Logging from '@pkg/utils/logging';
 import type { WebContentsView } from 'electron';
 
 import { VaultOpenSignal } from './VaultOpenSignal';
+import type { WindowOverlayLayer } from './WindowOverlayLayers';
 import { VaultRendererFactory, type CreatedVaultView } from './VaultRendererFactory';
 
 import { VAULT_HTTPS_ORIGIN } from '@pkg/main/vaultTls';
@@ -75,7 +76,7 @@ type VaultViewExitReason =
 type VaultStorageCleanup = 'abandoned view' | 'released view' | 'discarded view';
 
 /** Dedicated human-only vault view. It is never registered as a browser tab. */
-export class VaultViewManager {
+export class VaultViewManager implements WindowOverlayLayer {
   private readonly windows = new Map<number, VaultWindowState>();
 
   private stateFor(window: Electron.BrowserWindow): VaultWindowState {
@@ -352,6 +353,13 @@ export class VaultViewManager {
     if (state?.attachedOwnerId !== ownerId) return;
     state.bounds = this.validateBounds(bounds);
     this.placeView(state);
+  }
+
+  /** Browser page views re-take the top on focus, resize and new tabs; an open vault view goes back above them. */
+  raiseIfOpen(window: Electron.BrowserWindow): void {
+    const state = this.windows.get(window.id);
+    if (!state?.attached || !state.view || state.view.webContents.isDestroyed() || window.isDestroyed()) return;
+    window.contentView.addChildView(state.view);
   }
 
   hide(ownerId: string, window: Electron.BrowserWindow): boolean {
