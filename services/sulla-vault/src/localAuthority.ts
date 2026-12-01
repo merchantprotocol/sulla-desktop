@@ -38,6 +38,7 @@ import type { HumanRecoveryService } from './localAuthority/HumanRecoveryService
 import type { VaultEnrollmentService } from './localAuthority/VaultEnrollmentService.js';
 import type { AgentItemWriter } from './localAuthority/AgentItemWriter.js';
 import type { IntegrationAccountService } from './localAuthority/IntegrationAccountService.js';
+import type { WebsiteLoginFillService } from './localAuthority/WebsiteLoginFillService.js';
 import type { LegacyMigrationService } from './localAuthority/LegacyMigrationService.js';
 import type { SullaCloudService } from './localAuthority/SullaCloudService.js';
 import type { BrokerRelayService } from './localAuthority/BrokerRelayService.js';
@@ -304,6 +305,7 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   setActiveIntegrationAccount(...args: Parameters<IntegrationAccountService['setActiveIntegrationAccount']>) { return this.parts.integrations.setActiveIntegrationAccount(...args) }
   ensureOAuthAccount(...args: Parameters<IntegrationAccountService['ensureOAuthAccount']>) { return this.parts.integrations.ensureOAuthAccount(...args) }
   importDesktopIntegrationAccount(...args: Parameters<IntegrationAccountService['importDesktopIntegrationAccount']>) { return this.parts.integrations.importDesktopIntegrationAccount(...args) }
+  prepareWebsiteLoginFill(...args: Parameters<WebsiteLoginFillService['prepare']>) { return this.parts.websiteLoginFill.prepare(...args) }
   migrateLegacy(...args: Parameters<LegacyMigrationService['migrateLegacy']>) { return this.parts.legacyMigration.migrateLegacy(...args) }
   adoptSullaCloudSession(...args: Parameters<SullaCloudService['adoptSullaCloudSession']>) { return this.parts.sullaCloud.adoptSullaCloudSession(...args) }
   clearSullaCloudSession(...args: Parameters<SullaCloudService['clearSullaCloudSession']>) { return this.parts.sullaCloud.clearSullaCloudSession(...args) }

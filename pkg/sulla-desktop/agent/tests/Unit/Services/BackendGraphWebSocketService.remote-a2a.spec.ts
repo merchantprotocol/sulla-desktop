@@ -261,4 +261,45 @@ describe('BackendGraphWebSocketService.receiveRemoteA2a', () => {
     expect(repository.rows.get('cloud-a2a-skip:server-1:channel-1:poison-1:local-agent')?.delivered).toBe(true);
     expect(repository.rows.get('cloud-a2a:valid-after-poison')?.delivered).toBe(true);
   });
+
+  it('delivers a message for the registered sulla agent once into the default Sulla chat (channel and graph sulla-desktop)', async() => {
+    // risk: lost inbound DMs; `sulla` is not a chat channel, so the default chat would never see the message or answer it
+    const { service, repository, dispatchToAgent } = createIdleDispatchService();
+    const sent: Array<{ channel: string; message: any }> = [];
+    service.wsService = { send: (channel: string, message: unknown) => sent.push({ channel, message }) };
+    const toSulla = { ...inbound('dm-to-sulla'), recipientLocalAgentId: 'sulla', localThreadId: 'default-chat-thread' };
+
+    expect(await service.receiveRemoteA2a(toSulla)).toBe('queued');
+    expect(await service.receiveRemoteA2a(toSulla)).toBe('duplicate');
+
+    const stored = repository.rows.get('cloud-a2a:dm-to-sulla')!;
+    expect(stored.entry.target).toEqual({ channel: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' });
+    expect(sent.map(event => event.channel)).toEqual(['sulla-desktop']);
+    expect(await service.agentInbox.flush(stored.entry.target)).toBe(1);
+    expect(await service.agentInbox.flush(stored.entry.target)).toBe(0);
+    expect(dispatchToAgent).toHaveBeenCalledTimes(1);
+    const [channel, triggerType, body, threadId, , agentId] = dispatchToAgent.mock.calls[0];
+    expect({ channel, triggerType, threadId, agentId }).toEqual({ channel: 'sulla-desktop', triggerType: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' });
+    expect(body).toContain('root-1');
+    expect(repository.rows.get('cloud-a2a:dm-to-sulla')?.delivered).toBe(true);
+  });
+
+  it('routes stop and skip notices for sulla into the default Sulla chat and leaves other agents on their own channel', async() => {
+    // risk: hop-cap and poison notices for the default chat would be invisible; other agents must not be redirected
+    const { service, repository } = createService();
+
+    await service.receiveRemoteA2a({
+      serverId: 'agent-dm', channelId: 'dm-1', threadRootId: 'root-1', localThreadId: 'default-chat-thread',
+      maxHops: 10, cloudMessageId: 'stop-sulla', localAgentId: 'sulla',
+    });
+    await service.surfaceRemoteA2aSkipNotice({
+      cloudMessageId: 'poison-sulla', serverId: 'agent-dm', channelId: 'dm-1', threadRootId: 'root-1',
+      localThreadId: 'default-chat-thread', localAgentId: 'sulla', seq: 4, reason: 'malformed',
+    });
+    await service.receiveRemoteA2a(inbound('to-builder'));
+
+    expect(repository.rows.get('cloud-a2a-stop:stop-sulla:sulla')?.entry.target).toEqual({ channel: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' });
+    expect(repository.rows.get('cloud-a2a-skip:agent-dm:dm-1:poison-sulla:sulla')?.entry.target).toEqual({ channel: 'sulla-desktop', threadId: 'default-chat-thread', agentId: 'sulla-desktop' });
+    expect(repository.rows.get('cloud-a2a:to-builder')?.entry.target).toEqual({ channel: 'local-agent', threadId: 'remote-thread-1', agentId: 'local-agent' });
+  });
 });

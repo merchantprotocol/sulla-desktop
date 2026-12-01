@@ -4,7 +4,7 @@
 
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
 import { ConversationAgentDmsCloudClient } from '../../../../main/cloud/ConversationAgentDmsCloudClient';
-import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
+import { ConversationAgentRegistrar, type EnabledRoutableLocalAgentSource } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServerA2aThreadLedgerProvider } from '../../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import { ConversationServerA2aThreadLedgerRepository } from '../../../services/ConversationServerA2aCursorRepository';
@@ -151,15 +151,16 @@ export class AgentDmToolHarness {
   readonly warnings: unknown[][] = [];
   private keySeq = 0;
 
-  constructor(cloud = new FakeAgentDmsCloud()) {
+  constructor(
+    cloud = new FakeAgentDmsCloud(),
+    agents: EnabledRoutableLocalAgentSource = { listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-local', displayName: 'Alex Writer' }] },
+  ) {
     this.cloud = cloud;
     const deviceId = async() => cloud.callerDeviceId;
     const noDelay = async() => undefined;
     this.dmCloud = new ConversationAgentDmsCloudClient(cloud.requester as any, deviceId, noDelay, { warn: () => undefined });
     this.serversCloud = new ConversationServersCloudClient(cloud.requester as any, deviceId, noDelay, { warn: () => undefined });
-    this.registrarProvider.set(new ConversationAgentRegistrar(this.serversCloud, {
-      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-local', displayName: 'Alex Writer' }],
-    }, { listOrgIds: async() => ['org-1', 'org-2'] }, { warn: () => undefined }));
+    this.registrarProvider.set(new ConversationAgentRegistrar(this.serversCloud, agents, { listOrgIds: async() => ['org-1', 'org-2'] }, { warn: () => undefined }));
     this.threadLedgerProvider.set(this.threadLedger);
   }
 
@@ -170,9 +171,11 @@ export class AgentDmToolHarness {
     };
   }
 
-  sendTool(agentId = 'agent-local', threadId = 'sender-thread'): ConversationServersSendAgentMessageTool {
+  /** runtimeAgentId is the executionContext agent_id the runtime stamps on the call; omitted means none. */
+  sendTool(agentId = 'agent-local', threadId = 'sender-thread', runtimeAgentId?: string): ConversationServersSendAgentMessageTool {
     const tool = new ConversationServersSendAgentMessageTool(this.dependencies());
     tool.setState({ metadata: { agentId, threadId } } as any);
+    if (runtimeAgentId !== undefined) tool.executionContext = { agent_id: runtimeAgentId } as any;
     return tool;
   }
 

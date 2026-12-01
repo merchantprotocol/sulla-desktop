@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { TurnTimingRoute } from './TurnTimingRouteLabel';
+
 export type TurnTimingSurface = 'chat' | 'delegated' | 'heartbeat' | 'other';
 export type TurnTimingProvider = 'codex' | 'claude' | 'api' | 'other';
 export type TurnTimingOutcome = 'ok' | 'error' | 'aborted';
@@ -184,6 +186,19 @@ export class TurnTiming implements TurnTimingProviderRequestSink {
     if (this.finished) return;
     this.provider = provider;
     this.model = typeof model === 'string' && model.trim() ? model.trim() : null;
+  }
+
+  /**
+   * Record the route a model call actually ran on. Dispatch-time labels are a
+   * guess from the turn's agent config, which is empty for the primary route;
+   * the provider service that served the call is the source of truth. A known
+   * model from the dispatch label is kept when the service reports none.
+   */
+  recordModelRoute(route: TurnTimingRoute): void {
+    if (this.finished) return;
+    const sameProvider = route.provider === this.provider;
+    this.provider = route.provider;
+    this.model = route.model ?? (sameProvider ? this.model : null);
   }
 
   beginProviderRequest(bridgeRequestId: string): void {

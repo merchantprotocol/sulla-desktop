@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentRegistration } from '../../shared/conversationServerA2a';
+import { LocalA2aAgentIdentity } from '../../agent/services/LocalA2aAgentIdentity';
 import { A2aCloudError } from '../ConversationServersCloudClient';
 
 export interface ConversationAgentRegistrarCloud {
@@ -48,6 +49,7 @@ export class ConversationAgentRegistrar {
     private readonly agents: EnabledRoutableLocalAgentSource,
     private readonly organizations: ConversationOrgIdSource,
     private readonly logger: Pick<Console, 'warn'> & Partial<Pick<Console, 'debug' | 'log'>> = console,
+    private readonly identity: LocalA2aAgentIdentity = new LocalA2aAgentIdentity(),
   ) {}
 
   async syncAll(): Promise<ConversationAgentRegistrarSyncPairResult[]> {
@@ -133,14 +135,14 @@ export class ConversationAgentRegistrar {
     return results;
   }
 
-  /** Resolves only the requested sender pair, registering it once on a cache miss. */
+  /** Resolves only the requested sender pair, registering it once on a cache miss. Runtime ids (`sulla-desktop`) map to their registrable id. */
   async ensureRegistration(orgId: string, localAgentId: string): Promise<AgentRegistration | null> {
     return this.serialize(() => this.ensureRegistrationSerialized(orgId, localAgentId));
   }
 
   private async ensureRegistrationSerialized(orgId: string, localAgentId: string): Promise<AgentRegistration | null> {
     const normalizedOrgId = orgId.trim();
-    const normalizedAgentId = localAgentId.trim();
+    const normalizedAgentId = this.identity.registrableId(localAgentId);
     if (!normalizedOrgId || !normalizedAgentId) return null;
 
     const pairKey = this.pairKey(normalizedOrgId, normalizedAgentId);
