@@ -92,6 +92,7 @@ export function initSullaEvents(): void {
   ipcControllers.orgConversations.register();
   ipcControllers.conversationDiscovery.register();
   ipcControllers.conversationPresence.register();
+  ipcControllers.conversationAgentDms.register();
   initConversationHistoryIpc();
   initThreadShelfIpc();
   initRemoteChatViewerIpc();

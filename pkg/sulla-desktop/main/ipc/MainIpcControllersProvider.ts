@@ -15,6 +15,8 @@ import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
 import { cloudRequest } from '../cloud/cloudFetch';
 import { ConversationDiscoveryIpcController } from '../ConversationDiscoveryIpc';
+import { ConversationAgentDmLiveSubscription, ConversationAgentDmsIpcController, ConversationAgentDmViewService } from '../ConversationAgentDmsIpc';
+import { ConversationAgentDmsCloudClient } from '../cloud/ConversationAgentDmsCloudClient';
 import { ConversationServerPresenceIpcController } from '../ConversationServerPresenceIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
@@ -75,6 +77,7 @@ export class MainIpcControllersProvider {
   readonly orgConversations:     OrgConversationsIpcController;
   readonly conversationDiscovery: ConversationDiscoveryIpcController;
   readonly conversationPresence: ConversationServerPresenceIpcController;
+  readonly conversationAgentDms: ConversationAgentDmsIpcController;
   readonly bookmarks:            BookmarksIpcController;
   readonly chatMessages:         ChatMessagesIpcController;
   readonly conversationMessages: ConversationMessagesIpcController;
@@ -145,6 +148,8 @@ export class MainIpcControllersProvider {
     });
     this.conversationDiscovery = new ConversationDiscoveryIpcController(raw);
     this.conversationPresence = new ConversationServerPresenceIpcController(raw);
+    const agentDmLive = new ConversationAgentDmLiveSubscription();
+    this.conversationAgentDms = new ConversationAgentDmsIpcController(raw, new ConversationAgentDmViewService(new ConversationAgentDmsCloudClient()), listener => agentDmLive.subscribe(listener), broadcastToWindows);
     this.bookmarks = new BookmarksIpcController(proxy, {
       bookmarks:             bookmarkService as any,
       configureArtifactSync: () => configureChatArtifactBookmarkSync(getArtifactBookmarkSync()),

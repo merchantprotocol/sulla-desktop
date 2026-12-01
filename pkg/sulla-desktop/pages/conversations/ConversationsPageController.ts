@@ -4,6 +4,9 @@
 
 import { computed, reactive, shallowRef, watch, type ShallowRef } from 'vue';
 import type { ConversationChannelCreated, ConversationChannelCreateInput } from '../../shared/conversationChannelAdminContract';
+import { ConversationAgentDmGrouper } from './ConversationAgentDmGrouper';
+import { ConversationAgentDmStore, type ConversationAgentDmIpc } from './ConversationAgentDmStore';
+import { ConversationAgentDmViewBuilder } from './ConversationAgentDmViewBuilder';
 import { ConversationChannelComposer } from './ConversationChannelComposer';
 import { ConversationChannelPaneBuilder } from './ConversationChannelPaneBuilder';
 import { ConversationChannelSession, type ConversationChannelSessionState } from './ConversationChannelSession';
@@ -43,6 +46,8 @@ export interface ConversationsPageDeps {
   serverProfiles?: ConversationServerProfileIpc;
   /** Presence lease heartbeat; without it the open server is never reported as online. */
   presence?: ConversationServerPresenceIpc;
+  /** Read-only agent DMs (D14); without it no agent DMs are listed. */
+  agentDms?: ConversationAgentDmIpc;
 }
 
 export type ConversationsDestination = 'home' | 'server' | 'discover';
@@ -63,6 +68,7 @@ export class ConversationsPageController {
   readonly presence: ConversationServerPresenceHeartbeat;
   /** The mockup's "Joined <name> · it's on your rail" toast. */
   readonly notice = new ConversationJoinNotice();
+  readonly agentDms: ConversationAgentDmStore;
   readonly ui = reactive({
     destination: 'home' as ConversationsDestination, section: 'dms' as ConversationDmSection, notifyMenuChannelId: '', serverSettingsOpen: false,
     membersOpen: true, dialog: null as 'server' | 'channel' | 'profile' | null, profile: null as { id: string; displayName: string } | null, dmDraftVersion: 0,
@@ -73,6 +79,8 @@ export class ConversationsPageController {
   private readonly dmViews = new ConversationDmViewBuilder();
   private readonly panes = new ConversationChannelPaneBuilder();
   private readonly membership = new ConversationViewerMembership();
+  private readonly agentDmGrouper = new ConversationAgentDmGrouper();
+  private readonly agentDmViews = new ConversationAgentDmViewBuilder();
   private readonly unsubscribeSession: () => void;
 
   constructor(private readonly deps: ConversationsPageDeps) {
@@ -82,6 +90,7 @@ export class ConversationsPageController {
     this.session = new ConversationChannelSession(deps.channelGateway(serverId => void this.servers.loadUnread(serverId)), new ConversationChannelComposer(), serverId => this.servers.loadUnread(serverId));
     this.discovery = new ConversationDiscoveryController(deps.discovery, undefined, () => this.knownJoinedServerIds());
     this.presence = new ConversationServerPresenceHeartbeat(deps.presence ?? null, deps.timers);
+    this.agentDms = new ConversationAgentDmStore(deps.agentDms ?? null);
     this.sessionState = shallowRef(this.session.state);
     this.unsubscribeSession = this.session.subscribe(state => { this.sessionState.value = state; });
     watch(this.inbox.snapshot, value => this.store.setLive(value), { immediate: true });
@@ -133,7 +142,34 @@ export class ConversationsPageController {
     return { ...this.serverViews.rail(this.servers.state, destination, this.store.navCounts().threads), showExit: true };
   });
 
-  readonly dmSidebar = computed(() => this.dmViews.sidebar(this.store, this.ui.section, this.footer.value));
+  /** Agent DMs grouped under the org or server they came through, named as the rail/inbox names them. */
+  readonly agentDmGroups = computed(() => this.agentDmGrouper.group(this.agentDms.state.dms, {
+    servers: this.servers.state.servers,
+    organizations: [...this.servers.state.organizations, ...this.inbox.state.organizations],
+  }));
+
+  readonly dmSidebar = computed(() => {
+    const sidebar = this.dmViews.sidebar(this.store, this.ui.section, this.footer.value);
+    const agentDmCount = this.agentDms.state.dms.length;
+    return {
+      ...sidebar,
+      counts: agentDmCount ? { ...sidebar.counts, 'agent-threads': (sidebar.counts?.['agent-threads'] ?? 0) + agentDmCount } : sidebar.counts,
+      agentDmGroups: this.ui.section === 'agent-threads' ? this.agentDmViews.sidebarGroups(this.agentDmGroups.value) : [],
+      selectedAgentDmId: this.agentDms.state.selectedDmId,
+    };
+  });
+
+  /** The open agent DM (Agent threads section of the DM home), read-only. */
+  readonly agentDmPane = computed(() => {
+    if (this.ui.destination !== 'home' || this.ui.section !== 'agent-threads') return null;
+    const dm = this.agentDms.selected();
+    const group = dm ? this.agentDmGroups.value.find(candidate => candidate.dms.some(entry => entry.dmId === dm.dmId)) : undefined;
+    if (!dm || !group) return null;
+    return this.agentDmViews.pane(group, dm, this.agentDms.messagesFor(dm.dmId), {
+      loading: this.agentDms.state.messagesLoading, error: this.agentDms.state.messagesError,
+      hasOlder: this.agentDms.hasOlder(dm.dmId), loadingOlder: this.agentDms.state.loadingOlder,
+    });
+  });
   readonly people = computed(() => ({ people: this.dmViews.people(this.store), query: this.store.s.query, subtitle: this.store.org().name ? `Everyone in ${ this.store.org().name }` : 'Everyone in your organization' }));
   readonly dmPane = computed(() => {
     void this.ui.dmDraftVersion;
@@ -149,10 +185,14 @@ export class ConversationsPageController {
   readonly channelSidebar = computed(() => {
     const server = this.servers.server;
     if (!server) return null;
-    return this.serverViews.sidebar(this.servers.state, server, {
-      canManage: this.canManage.value, canEditProfile: this.canEditProfile.value, currentUserId: this.currentUserId.value, relay: this.store.relay(), footer: this.footer.value,
-      ui: { notifyMenuChannelId: this.ui.notifyMenuChannelId, serverSettingsOpen: this.ui.serverSettingsOpen },
-    });
+    return {
+      ...this.serverViews.sidebar(this.servers.state, server, {
+        canManage: this.canManage.value, canEditProfile: this.canEditProfile.value, currentUserId: this.currentUserId.value, relay: this.store.relay(), footer: this.footer.value,
+        ui: { notifyMenuChannelId: this.ui.notifyMenuChannelId, serverSettingsOpen: this.ui.serverSettingsOpen },
+      }),
+      agentDms: this.agentDmViews.serverRows(this.agentDmGroups.value, server.id),
+      selectedAgentDmId: null,
+    };
   });
 
   private readonly paneContext = computed(() => {
@@ -197,11 +237,13 @@ export class ConversationsPageController {
 
   async mount(): Promise<void> {
     this.inbox.mount();
+    void this.agentDms.start();
     try { this.ui.profile = await this.deps.profile(); } catch { this.ui.profile = null; }
   }
 
   unmount(): void {
     this.presence.stop();
+    this.agentDms.dispose();
     this.unsubscribeSession();
     this.session.dispose();
     this.servers.dispose();
@@ -215,7 +257,18 @@ export class ConversationsPageController {
   // Navigation
   showHome(): void { this.ui.destination = 'home'; this.servers.showHome(); }
   showSection(section: ConversationDmSection): void { this.showHome(); this.ui.section = section; this.store.setListTab(section === 'people' ? 'people' : section === 'agent-threads' ? 'agents' : 'threads'); }
-  openConversation(id: string): void { this.ui.section = 'dms'; this.store.openThread(id); }
+  openConversation(id: string): void { this.ui.section = 'dms'; this.agentDms.close(); this.store.openThread(id); }
+  /** Opens a read-only agent DM from the Agent threads list or a server's "Agent messages". */
+  openAgentDm(dmId: string): void {
+    this.showSection('agent-threads');
+    void this.agentDms.open(dmId);
+  }
+  loadOlderAgentDm(): void { void this.agentDms.loadOlder(); }
+  retryAgentDm(): void {
+    const dmId = this.agentDms.state.selectedDmId;
+    if (dmId) void this.agentDms.open(dmId);
+    else void this.agentDms.load();
+  }
   messagePerson(personId: string): void { this.ui.section = 'dms'; this.store.openDirect(personId); }
   openServer(serverId: string): void { this.ui.destination = 'server'; this.ui.serverSettingsOpen = false; this.servers.dismissNotice(); this.servers.selectServer(serverId); }
   openDiscover(): void { this.ui.destination = 'discover'; this.ui.dialog = null; void this.discovery.load(); }
