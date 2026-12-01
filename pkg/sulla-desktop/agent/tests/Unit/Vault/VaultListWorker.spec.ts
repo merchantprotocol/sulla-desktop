@@ -9,6 +9,7 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
 import type { IntegrationAccount, IntegrationValue } from '../../../services/IntegrationService';
 import { AgentCredentialAccess, mayInjectSecretIntoAgentCode } from '../../../services/vaultAccessPolicy';
 import { VaultListWorker } from '../../../tools/integrations/vault_list';
+import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
 
 interface WebsiteLoginFixture {
   accountId: string;
@@ -125,6 +126,19 @@ describe('VaultListWorker', () => {
     expect(result.responseString).not.toContain('/sign-in');
     expect(result.responseString).not.toContain('session=private');
     expect(result.responseString).not.toContain('[AI access:');
+  });
+
+  it('shows the item ID returned by create_password as a safe autofill handle', async() => {
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create();
+    const worker = new TestVaultListWorker(new InMemoryWebsiteIntegrationService([created.fixture]));
+
+    const result = await worker.list();
+
+    expect(created.successBoolean).toBe(true);
+    expect(created.integrationAccountId).toBe(created.itemId);
+    expect(result.responseString).toContain(`(account_id: ${ created.itemId })`);
+    expect(result.responseString).not.toContain(created.fixture.values.username);
+    expect(result.responseString).not.toContain(created.fixture.values.password);
   });
 
   it('omits none, metadata, and logins outside the caller allow-list', async() => {

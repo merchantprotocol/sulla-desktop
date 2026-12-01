@@ -16,12 +16,11 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
 import type { IntegrationAccount, IntegrationValue } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
-import { VaultCreatePasswordWorker } from '../../../tools/integrations/vault_create_password';
 import { integrationsToolManifests } from '../../../tools/integrations/manifests';
 import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
-import { AgentItemWriter } from '../../../../../../services/sulla-vault/src/localAuthority/AgentItemWriter';
+import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
 
 interface LoginFixture {
   accountId: string;
@@ -157,96 +156,6 @@ class InMemoryWebsiteLoginFillBroker {
   }
 }
 
-class InMemoryAgentItemWriterHost {
-  readonly userId = '91999999-9999-4999-a999-999999999999';
-  readonly userKey = new Uint8Array([1, 2, 3]);
-  readonly generation = 1;
-  integrationRef = '';
-  websiteProperties: Record<string, string> = {};
-
-  readonly itemRepository = {
-    insertAgentIntegrationItem: async(params: unknown[]) => {
-      this.integrationRef = String(params[6] ?? '');
-      return { rows: [{ revision: 1 }] };
-    },
-    insertAgentItem: async() => ({ rows: [{ revision: 1 }] }),
-  };
-
-  readonly auditLogRepository = { recordAgentCreated: async() => {} };
-
-  requireBrokerIdentity(): void {}
-
-  requireKeys() {
-    return { userId: this.userId, userKey: this.userKey };
-  }
-
-  async sealItem(plaintext: string) {
-    const item = JSON.parse(plaintext);
-    this.websiteProperties = item.integration?.properties ?? {};
-    return { ciphertext: 'synthetic-ciphertext', encryptedItemKey: 'synthetic-key' };
-  }
-
-  async runSecurityOperation<T>(operation: () => Promise<T>): Promise<T> {
-    return operation();
-  }
-
-  async runTransaction<T>(operation: (client: unknown) => Promise<T>): Promise<T> {
-    return operation({});
-  }
-
-  requireGeneration(_generation: number): void {}
-}
-
-class TestVaultCreatePasswordWorker extends VaultCreatePasswordWorker {
-  create(input: any, agentId: string) {
-    this.executionContext = {
-      agent_id: agentId,
-      pod_id: 'synthetic-pod',
-      user_id: '91999999-9999-4999-a999-999999999999',
-    } as any;
-    return this._validatedCall(input);
-  }
-}
-
-async function createAgentWebsiteLogin(creatorAgentId = 'qa-agent') {
-  const host = new InMemoryAgentItemWriterHost();
-  const writer = new AgentItemWriter(host as any);
-  const claims = {
-    sub: host.userId,
-    agent_id: creatorAgentId,
-    pod_id: 'synthetic-pod',
-  };
-  const passwordWorker = new TestVaultCreatePasswordWorker(undefined, () => ({
-    createItem: async(_context: any, input: any) => writer.createAgentVaultItem('synthetic-service', 'synthetic-token', { ...input, claims }),
-  }));
-  const username = `synthetic-${ creatorAgentId }@example.test`;
-  const password = `synthetic-password-${ creatorAgentId }`;
-  const created = await passwordWorker.create({
-    title: 'Synthetic created login',
-    username,
-    password,
-    url: 'https://login.example.test/sign-in',
-  }, creatorAgentId);
-  const itemId = created.responseString.match(/item ([0-9a-f-]{36})/)?.[1] ?? '';
-  const integrationAccountId = host.integrationRef.startsWith('website/') ? host.integrationRef.slice('website/'.length) : '';
-
-  return {
-    successBoolean: created.successBoolean,
-    itemId,
-    integrationAccountId,
-    fixture: {
-      accountId: integrationAccountId,
-      label: host.websiteProperties.account_label ?? 'Created login',
-      values: {
-        ...host.websiteProperties,
-        username,
-        password,
-      },
-    } satisfies LoginFixture,
-    receipt: created.responseString,
-  };
-}
-
 const autofillManifest = integrationsToolManifests.find(manifest => manifest.name === 'vault_autofill')!;
 
 class TestVaultAutofillWorker extends VaultAutofillWorker {
@@ -359,7 +268,7 @@ describe('VaultAutofillWorker', () => {
 
   // risk: sign-in — create_password's public item ID must select the saved website account.
   it('fills a website login using the item ID returned by vault/create_password', async() => {
-    const created = await createAgentWebsiteLogin();
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create();
     const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
 
     expect(created.successBoolean).toBe(true);
@@ -378,7 +287,7 @@ describe('VaultAutofillWorker', () => {
 
   // risk: sign-in — creator-owned logins must win over earlier shared logins on the same host.
   it('prefers the calling agent\'s own login when account_id is omitted', async() => {
-    const created = await createAgentWebsiteLogin('qa-agent');
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create('qa-agent');
     const sharedLogin: LoginFixture = {
       accountId: 'shared-login',
       label: 'Shared login',
@@ -401,7 +310,7 @@ describe('VaultAutofillWorker', () => {
 
   // risk: permissions/RBAC and credential egress — an item's creator-only gate must survive ID resolution.
   it('refuses another agent\'s creator-only login without filling or disclosing its ID', async() => {
-    const created = await createAgentWebsiteLogin('other-agent');
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create('other-agent');
     const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId }, 'qa-agent');
@@ -417,7 +326,7 @@ describe('VaultAutofillWorker', () => {
 
   // risk: sign-in — a valid item ID still cannot be used on a different host.
   it('refuses a valid item ID when the page host differs from its saved host', async() => {
-    const created = await createAgentWebsiteLogin();
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create();
     const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture, targetUrl: 'https://other.example.test/sign-in' });
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId });
