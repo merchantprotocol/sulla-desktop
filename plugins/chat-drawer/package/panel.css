@@ -8,7 +8,7 @@
   --cd-page: var(--bg-page, #f6f8fa);
   --cd-border: var(--border-default, #d8dee4);
   --cd-border-strong: var(--border-strong, #c3cad2);
-  --cd-accent: var(--accent, #0969da);
+  --cd-accent: var(--accent, var(--accent-primary, #0969da));
   --cd-warning: var(--status-warning, #9a6700);
   --cd-error: var(--status-error, #cf222e);
   --cd-success: var(--status-success, #1a7f37);
@@ -24,7 +24,7 @@
   --cd-page: var(--bg-page, #0d1117);
   --cd-border: var(--border-default, #30363d);
   --cd-border-strong: var(--border-strong, #3d444d);
-  --cd-accent: var(--accent, #4493f8);
+  --cd-accent: var(--accent, var(--accent-primary, #4493f8));
   --cd-warning: var(--status-warning, #d29922);
   --cd-error: var(--status-error, #f85149);
   --cd-success: var(--status-success, #3fb950);
