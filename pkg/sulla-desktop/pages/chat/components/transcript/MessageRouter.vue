@@ -199,11 +199,11 @@ function questionDraft(message: ToolQuestionMessage) {
 function answer(answers: ToolQuestionAnswerItem[]) {
   const record = inlineRecord.value;
   if (!record) return Promise.reject(new Error('Request unavailable.'));
-  return decisions.resolve(record, 'answered', answers.map(item => ({ question: item.question, selected: [...item.selected] })));
+  return decisions.resolve(record, 'answered', answers.map(item => ({ ...item, selected: [...item.selected] })));
 }
-function taskAnswer(value: string) {
+function taskAnswer(value: string, isReply: boolean) {
   if (props.msg.kind !== 'tool_question') return Promise.reject(new Error('Task unavailable.'));
-  return answer([{ question: props.msg.questions[0].question, selected: [value] }]);
+  return answer([{ question: props.msg.questions[0].question, selected: [value], ...(isReply ? { selection: { choices: [], freeText: value } } : {}) }]);
 }
 async function decide(action: 'approved' | 'denied') {
   const record = inlineRecord.value;

@@ -121,7 +121,7 @@ describe('requests answered from their chat cards', () => {
       await card.get('input').trigger('keyup.enter');
     }
     await flushPromises();
-    expect(submissions()).toEqual([['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: [reply] }] }]]);
+    expect(submissions()).toEqual([['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: [reply], selection: { choices: [], freeText: reply } }] }]]);
     expect(controller.answerQuestion).not.toHaveBeenCalled();
     expect(controller.send).not.toHaveBeenCalled();
     wrapper.unmount();
@@ -257,7 +257,7 @@ describe('requests answered from their chat cards', () => {
     await transcript.getComponent(ToolTask).get('.tk-pri').trigger('click');
     await flushPromises();
     expect(submissions()).toEqual([
-      ['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: ['Staging'] }] }],
+      ['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: ['Staging'], selection: { choices: ['Staging'] } }] }],
       ['decisions:resolve', { id: task.id, conversationId: owner, action: 'answered', answers: [{ question: task.title, selected: ['Done'] }] }],
     ]);
     expect(controller.answerQuestion).not.toHaveBeenCalled();

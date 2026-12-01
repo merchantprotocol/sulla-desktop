@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { DecisionAnswerNormalizer } from './DecisionAnswerNormalizer';
 import { randomUUID } from 'crypto';
 
 import { postgresClient } from '../database/PostgresClient';
@@ -49,6 +50,7 @@ export interface BlockerDecisionInput {
  * emit a card of their own.
  */
 export class DecisionService {
+  private readonly answerNormalizer = new DecisionAnswerNormalizer();
   private readonly pendingDecisions: PendingDecisionRepository;
   private readonly lateAnswerHandler: LateDecisionAnswerHandler;
   private readonly decisions: HumanDecisionRepository;
@@ -551,20 +553,14 @@ export class DecisionService {
       if (entry.record.kind === 'approval' && action === 'answered') throw new Error('Choose approve or deny');
       let answers: DecisionOutcome['answers'] = [];
       if (action === 'answered') {
-        const questions = entry.record.questions ?? [];
-        if (!Array.isArray(response.answers) || response.answers.length !== questions.length) throw new Error('Answer every question');
-        answers = questions.map((q, i) => {
-          const selected = response.answers![i]?.selected;
-          if (!Array.isArray(selected) || !selected.length || (!q.multiSelect && selected.length !== 1) || selected.some(s => typeof s !== 'string' || !s.trim() || s.length > 10000)) throw new Error('Answer could not be recorded.');
-          return { question: q.question, selected: selected.map(s => s.trim()) };
-        });
+        answers = this.answerNormalizer.normalize(entry.record, response.answers);
       }
       const routeHistory = action === 'deferred' || !entry.record.route ? []
         : this.escalation.historyForAction(entry.record, actor, action, response.note);
       const next: DecisionRecord = {
         ...entry.record, status: action,
         ...(action !== 'deferred' ? { attention: 'answered' as const, answeredBy: actor } : {}),
-        ...(answers.length ? { answers } : {}),
+        ...(action === 'answered' ? { answers, settledAt: Date.now() } : {}),
         ...(routeHistory.length && entry.record.route ? { route: { ...entry.record.route, history: [...entry.record.route.history, ...routeHistory] } } : {}),
       };
       const { route: _route, ...patch } = next;

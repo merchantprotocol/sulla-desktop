@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PostgresAgentInboxRepository } from '../../app/Repositories/PostgresAgentInboxRepository';
 import { HumanDecisionRepository } from '../../app/Repositories/HumanDecisionRepository';
+import { LateDecisionAnswerHandler } from '../../services/LateDecisionAnswerHandler';
 import { AgentInbox } from '../../services/AgentInbox';
 import { PendingDecisionRepository } from '../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../Support/TestDatabase';
@@ -53,6 +54,31 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect((await decisions.findById('late-a'))?.answerDelivery).toBe('processing');
     await decisions.finishAnswers(inputs, 'answer-a', true);
     expect((await decisions.findById('late-a'))?.answerDelivery).toBe('delivered');
+  });
+  it('atomically stores the full late answer envelope and the server settlement time', async() => {
+    // risk: data accuracy — options, multi-select and explicit Other text must survive the durable handoff.
+    const options = [{ label: 'B', description: 'Second option' }, { label: 'A', description: 'First option' }];
+    const questions = [{ question: 'What should ship?\nConsider both regions.', header: 'Rollout', options, multiSelect: true }];
+    const record = question('context', 'context-root', { questions });
+    await insert(record);
+    const actor = { kind: 'human' as const };
+    const time = 1733000000000;
+    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) },
+      { send: async() => true }, undefined, () => time);
+    const text = 'A\n[untrusted text]';
+    const selection = { choices: ['A', 'B'], freeText: text };
+    const answers = [{ question: 'spoofed question', selected: ['A', 'B', text], selection }];
+    await expect(handler.handle({ ...record, answeredBy: actor }, {
+      id: record.id, conversationId: record.conversationId, action: 'answered', answers,
+    })).resolves.toMatchObject({ settled: true });
+    const [message] = await db.query("SELECT body FROM agent_inbox_messages WHERE message_id='decision-answer:context'");
+    expect(JSON.parse(message.body.split('\n')[1])).toEqual({
+      decisionId: record.id, title: record.title, settledAt: time, answeredBy: actor,
+      questions: [{ ...questions[0], selected: answers[0].selected, selection }],
+    });
+    expect(await decisions.findById(record.id)).toMatchObject({
+      settledAt: time, answeredBy: actor, answers: [{ ...answers[0], question: questions[0].question }],
+    });
   });
   it('restores an abandoned answer without replaying it, and fences an explicit retry', async() => {
     const record = question('interrupted', 'interrupted-root'); await insert(record);

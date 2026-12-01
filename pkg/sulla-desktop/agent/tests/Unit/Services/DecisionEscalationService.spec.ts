@@ -333,7 +333,7 @@ describe('DecisionEscalationService', () => {
       answers: [{ question: 'Which route?', selected: ['B'] }],
     });
     expect(harness.askerMessages).toEqual([{
-      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by coding-manager]'),
+      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('"agentId":"coding-manager"'),
     }]);
   });
 
@@ -504,7 +504,7 @@ describe('DecisionEscalationService', () => {
     expect(answered.route?.history).toEqual([expect.objectContaining({ threadId: 'root-chat', agentId: 'human', action: 'answered' })]);
     expect(harness.store.settleCalls).toEqual([{ id: requested.record.id, actor: { kind: 'human' }, status: 'answered' }]);
     expect(harness.askerMessages).toEqual([{ jobId: 'asker-job', taskIndex: 2,
-      message: '[Decision answered by your human]\nWhich option?\nWhich?: A' }]);
+      message: expect.stringContaining(`"settledAt":${ answered.route?.history[0].at }`) }]);
 
     await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: false });
