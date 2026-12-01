@@ -6,8 +6,8 @@ const record: DecisionRecord = { id: 'question-1', conversationId: 'thread-1', c
 const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers: [{ question: 'Color?', selected: ['Blue'] }] };
 function fixture() {
   const decisions = { queueLateAnswer: vi.fn().mockResolvedValue({ ...record, attention: 'answered', answerDelivery: 'queued' }), findById: vi.fn(), markJobAnswerDelivered: vi.fn().mockResolvedValue(true) };
-  const send = vi.fn().mockResolvedValue(true); const conversations = { find: vi.fn().mockResolvedValue({ id: 'thread-1' }) };
-  return { decisions, send, conversations, handler: new LateDecisionAnswerHandler(decisions, conversations, { send }) };
+  const send = vi.fn().mockResolvedValue(true);
+  return { decisions, send, handler: new LateDecisionAnswerHandler(decisions, { send }) };
 }
 describe('durable late answers', () => {
   it('queues the original decision and answers before signalling the original channel', async() => {
@@ -81,8 +81,8 @@ describe('durable late answers', () => {
     expect(f.send).not.toHaveBeenCalled();
   });
   it('does not queue into a deleted or replacement conversation', async() => {
-    const f = fixture(); f.conversations.find.mockResolvedValue(null);
-    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ closed: true }); expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
+    const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue({ ...record, answerDelivery: 'unavailable' });
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true, closed: true }); expect(f.send).not.toHaveBeenCalled();
   });
   it('propagates a durable-store failure without a false send receipt', async() => {
     const f = fixture(); f.decisions.queueLateAnswer.mockRejectedValue(new Error('store unavailable'));
@@ -98,7 +98,7 @@ describe('durable late answers', () => {
     };
     const jobMessages = { send: vi.fn(async() => true) };
     const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn() }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(decisions as any, sender, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
     expect(decisions.recordJobAnswer).toHaveBeenCalledWith(expect.objectContaining({ ...delegated, settledAt: expect.any(Number) }), response.answers);
@@ -115,7 +115,7 @@ describe('durable late answers', () => {
       markJobAnswerUnavailable: vi.fn(async() => undefined),
     };
     const jobMessages = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const handler = new LateDecisionAnswerHandler(decisions as any, { send: vi.fn() }, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: expect.stringContaining('finished or stopped') });
     expect(decisions.recordJobAnswer).toHaveBeenCalledOnce();

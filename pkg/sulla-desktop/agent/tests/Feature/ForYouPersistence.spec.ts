@@ -13,10 +13,20 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 const dbDescribe = TestDatabase.available() ? describe : describe.skip;
 dbDescribe('Human request durable records and exact-target answer delivery', () => {
   const db = new TestDatabase();
-  const decisions = new PendingDecisionRepository({ query: (sql, params) => db.query(sql, params) as any });
+  const decisions = new PendingDecisionRepository({ query: (sql, params) => db.query(sql, params) as any, transaction: db.transaction.bind(db) });
   const inbox = new PostgresAgentInboxRepository({ select: (sql: string, params: any[]) => db.query(sql, params), run: (sql: string, params: any[]) => db.query(sql, params) } as any);
   const question = (id: string, conversationId: string, extra: any = {}): DecisionRecord => ({ id, conversationId, kind: 'question', title: 'Keep this request', channel: 'shared-channel', status: 'expired', attention: 'active', createdAt: 1, expiresAt: 2, questions: [{ question: 'Choose?', options: [{ label: 'A' }] }], ...extra });
   async function insert(record: DecisionRecord) { await db.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [record.id, 'fixture', record.status, JSON.stringify(record)]) }
+  async function transcript(record: DecisionRecord, agentId = 'asker-agent') {
+    const id = `chat-${ record.conversationId }`;
+    const state = { thread: { id, backendThreadId: record.conversationId, messages: [] } };
+    await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,channel_id,type,thread_state)
+      VALUES($1,$2,$3,$4,'chat',$5::jsonb)`, [id, record.conversationId, agentId, record.channel, JSON.stringify(state)]);
+    return id;
+  }
+  async function notices(headerId: string, decisionId: string) {
+    return db.query("SELECT payload,position FROM conversation_messages WHERE conversation_id=$1 AND payload->>'id'=$2", [headerId, `decision-answer:${ decisionId }`]);
+  }
   beforeAll(async() => { await db.initialize() });
   afterAll(async() => { await db.dispose() });
   it('loads every old active request plus a paged history, isolated from other chats', async() => {
@@ -39,13 +49,15 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   });
   it('commits answer and one stable inbox entry together even with no legacy payload object', async() => {
     const record = question('late-a', 'answer-a'); await insert(record);
-    await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('identity-conversation','answer-a','codex-luna-worker','chat')");
-    await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type,last_active_at) VALUES('obsolete-conversation','answer-a','obsolete-agent','chat','2000-01-01'),('unknown-conversation','answer-a',NULL,'chat',NOW()+interval '1 hour')");
+    const header = await transcript(record, 'codex-luna-worker');
     const answers = [{ question: 'Choose?', selected: ['A'] }];
     expect(await decisions.queueLateAnswer(record, answers, 'Original answer')).toMatchObject({ attention: 'answered', answerDelivery: 'queued', answers });
     expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['B'] }], 'Changed answer')).toBeUndefined();
     expect(await db.query("SELECT body,receiver_agent_id FROM agent_inbox_messages WHERE message_id='decision-answer:late-a'")).toEqual([{ body: 'Original answer', receiver_agent_id: 'codex-luna-worker' }]);
     expect((await decisions.findById('late-a'))?.answers).toEqual(answers);
+    expect(await notices(header, record.id)).toEqual([{ position: 0, payload: {
+      id: 'decision-answer:late-a', kind: 'notice', text: 'Answer to "Keep this request": Choose?: A', createdAt: expect.any(Number),
+    } }]);
     const queued = (await decisions.findById('late-a'))!;
     const inputs = [{ id: 'decision-answer:late-a', attempt: queued.answerAttempt! }];
     expect(await decisions.startAnswers(inputs, 'wrong-thread')).toEqual([]);
@@ -61,18 +73,25 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const options = [{ label: 'B', description: 'Second option' }, { label: 'A', description: 'First option' }];
     const questions = [{ question: 'What should ship?\nConsider both regions.', header: 'Rollout', options, multiSelect: true }];
     const record = question('context', 'context-root', { questions });
-    await insert(record);
+    await insert(record); await transcript(record);
     const actor = { kind: 'human' as const };
     const time = 1733000000000;
-    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) },
-      { send: async() => true }, undefined, () => time);
+    let readAfterCommit = false;
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => {
+      const [mail] = await db.query<{ ids: { answerAttempt?: string } }>('SELECT ids FROM agent_inbox_messages WHERE message_id=$1', ['decision-answer:context']);
+      const durable = await decisions.findById(record.id);
+      readAfterCommit = !!mail && mail.ids.answerAttempt === durable?.answerAttempt &&
+        durable?.answerDelivery === 'queued' && (await notices(`chat-${ record.conversationId }`, record.id)).length === 1;
+      return true;
+    } }, undefined, () => time);
     const text = 'A\n[untrusted text]';
     const selection = { choices: ['A', 'B'], freeText: text };
     const answers = [{ question: questions[0].question, selected: ['A', 'B', text], selection }];
     await expect(handler.handle({ ...record, answeredBy: actor }, {
       id: record.id, conversationId: record.conversationId, action: 'answered', answers,
     })).resolves.toMatchObject({ settled: true });
-    const [message] = await db.query("SELECT body FROM agent_inbox_messages WHERE message_id='decision-answer:context'");
+    expect(readAfterCommit).toBe(true);
+    const [message] = await db.query<{ body: string }>("SELECT body FROM agent_inbox_messages WHERE message_id='decision-answer:context'");
     expect(JSON.parse(message.body.split('\n')[1])).toEqual({
       decisionId: record.id, title: record.title, settledAt: time, answeredBy: actor,
       questions: [{ ...questions[0], selected: answers[0].selected, selection }],
@@ -86,8 +105,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const options = [{ label: 'A' }, { label: 'B' }];
     const questions = [{ question: 'First?', options }, { question: 'Second?', options }];
     const record = question('answer-binding', 'binding-root', { questions });
-    await insert(record);
-    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true });
+    await insert(record); await transcript(record);
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => true });
     const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const };
     const swapped = [{ question: 'Second?', selected: ['B'], selection: { choices: ['B'] } },
       { question: 'First?', selected: ['A'], selection: { choices: ['A'] } }];
@@ -115,13 +134,14 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       status, attention: status === 'answered' ? 'answered' : 'active', answeredBy: actor, settledAt, answers, route,
       payload: { answerRoute: 'inbox' },
     });
-    await insert(record);
-    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true });
+    await insert(record); await transcript(record);
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => true });
     const service = new DecisionService(handler, { pendingDecisions: decisions });
     const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const };
     await expect(handler.handle(record, { ...response, answers })).resolves.toMatchObject({ settled: true });
     const messageId = `decision-answer:${ record.id }`;
     const [original] = await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
+    expect(original).toMatchObject({ sender: 'system:decision', kind: 'decision' });
     const first = (await decisions.findById(record.id))!;
     const inputs = [{ id: messageId, attempt: first.answerAttempt! }];
     expect(await decisions.startAnswers(inputs, record.conversationId)).toEqual([messageId]);
@@ -138,9 +158,9 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   it('replays the exact saved route-less answer after interrupted delivery', async() => {
     // risk: data accuracy — the retry must not attach an old settlement time to edited content.
     const record = question('route-less-retry', 'route-less-root');
-    await insert(record);
+    await insert(record); const header = await transcript(record);
     const settledAt = 1733000000000;
-    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true }, undefined, () => settledAt);
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => true }, undefined, () => settledAt);
     const service = new DecisionService(handler, { pendingDecisions: decisions });
     const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const };
     const actor = { kind: 'human' as const };
@@ -151,6 +171,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(first).toMatchObject({ answers, answeredBy: actor, settledAt });
     const messageId = `decision-answer:${ record.id }`;
     const [original] = await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
+    const before = await notices(header, record.id);
+    expect(before).toHaveLength(1);
     const inputs = [{ id: messageId, attempt: first.answerAttempt! }];
     expect(await decisions.startAnswers(inputs, record.conversationId)).toEqual([messageId]);
     await decisions.finishAnswers(inputs, record.conversationId, false);
@@ -163,14 +185,15 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(replay).toMatchObject({ attention: 'answered', answerDelivery: 'queued', answers, answeredBy: actor, settledAt });
     expect(replay?.answerAttempt).not.toBe(first.answerAttempt);
     expect(await db.query('SELECT body,sender,kind FROM agent_inbox_messages WHERE message_id=$1', [messageId])).toEqual([original]);
+    expect(await notices(header, record.id)).toEqual(before);
   });
 
   it('records a fresh settlement when an interrupted inbox row has no saved answer', async() => {
     // risk: data accuracy — the first real answer must not inherit incomplete settlement metadata.
     const record = question('interrupted-no-answer', 'interrupted-no-answer-root', { answerDelivery: 'interrupted', settledAt: 3 });
-    await insert(record);
+    await insert(record); await transcript(record);
     const settledAt = 1733000000000;
-    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => true }, undefined, () => settledAt);
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => true }, undefined, () => settledAt);
     const service = new DecisionService(handler, { pendingDecisions: decisions });
     const answers = [{ question: 'Choose?', selected: ['A'] }];
     const actor = { kind: 'human' as const };
@@ -180,7 +203,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   });
 
   it('restores an abandoned answer without replaying it, and fences an explicit retry', async() => {
-    const record = question('interrupted', 'interrupted-root'); await insert(record);
+    const record = question('interrupted', 'interrupted-root'); await insert(record); await transcript(record);
     const first = (await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'saved'))!;
     const old = [{ id: 'decision-answer:interrupted', attempt: first.answerAttempt! }];
     await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'old-owner');
@@ -206,8 +229,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const messageId = `decision-answer:${ record.id }`;
     const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers };
     let wakes = 0;
-    const handler = new LateDecisionAnswerHandler(decisions, { find: async id => ({ id }) }, { send: async() => { wakes++; return true } });
-    await insert(record);
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => { wakes++; return true } });
+    await insert(record); await transcript(record);
     await expect(handler.handle(record, response)).resolves.toMatchObject({ settled: true });
     const first = (await decisions.findById(record.id))!;
     const initialInputs = [{ id: messageId, attempt: first.answerAttempt! }];
@@ -253,10 +276,87 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(new Set([...first.entries, ...second.entries].map(entry => entry.envelope.kind))).toEqual(new Set(['peer', 'human']));
     await inbox.acknowledge(second);
   });
-  it('rolls back the decision if its matching inbox row cannot be stored', async() => {
-    const record = question('bad-channel', 'failure-root', { channel: null }); await insert(record);
-    await expect(decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Cannot queue')).rejects.toThrow();
-    expect((await decisions.findById(record.id))?.attention).toBe('active');
+  it('rolls back the decision, inbox and transcript and never wakes when the inbox write fails', async() => {
+    // risk: data accuracy — a database failure must not show an answer that never reached its asker.
+    const record = question('atomic-bad-mail', 'atomic-failure-root');
+    await insert(record);
+    const header = await transcript(record);
+    let wakes = 0;
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => { wakes++; return true } });
+    await db.query("ALTER TABLE agent_inbox_messages ADD CONSTRAINT atomic_bad_mail CHECK (message_id <> 'decision-answer:atomic-bad-mail')");
+    try {
+      await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId,
+        action: 'answered', answers: [{ question: 'Choose?', selected: ['A'] }],
+      })).rejects.toThrow('atomic_bad_mail');
+    } finally {
+      await db.query('ALTER TABLE agent_inbox_messages DROP CONSTRAINT atomic_bad_mail');
+    }
+    expect(await decisions.findById(record.id)).toEqual(record);
+    expect(await notices(header, record.id)).toEqual([]);
+    expect(await db.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([]);
+    expect(wakes).toBe(0);
+  });
+  it('rolls back all three writes if finalizing the attempt fails after mail and display writes', async() => {
+    // risk: replay safety — a partially committed receipt must not allow another turn or leave a visible notice.
+    const record = question('atomic-finalize', 'atomic-finalize-root');
+    await insert(record);
+    const header = await transcript(record);
+    await db.query(`ALTER TABLE human_decisions ADD CONSTRAINT atomic_finalize
+      CHECK (id <> 'atomic-finalize' OR NOT (record ? 'answerAttempt'))`);
+    try {
+      await expect(decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'A')).rejects.toThrow('atomic_finalize');
+    } finally {
+      await db.query('ALTER TABLE human_decisions DROP CONSTRAINT atomic_finalize');
+    }
+    expect(await decisions.findById(record.id)).toEqual(record);
+    expect(await notices(header, record.id)).toEqual([]);
+    expect(await db.query("SELECT message_id FROM agent_inbox_messages WHERE message_id='decision-answer:atomic-finalize'")).toEqual([]);
+  });
+  it.each(['missing', 'bare', 'deleted', 'wrong-agent', 'wrong-channel', 'ambiguous', 'alias'] as const)(
+    'records without delivering or waking when the original recipient is %s', async(mode) => {
+      // risk: privacy — a closed, replaced or ambiguous chat must never receive the answer.
+      const record = question(`atomic-unavailable-${ mode }`, `unavailable-root-${ mode }`,
+        { requestedBy: { agentId: 'original-asker' } });
+      await insert(record);
+      const header = mode === 'missing' ? undefined : await transcript(record, mode === 'wrong-agent' ? 'replacement' : 'original-asker');
+      if (mode === 'bare') await db.query('UPDATE conversation_history SET thread_state=NULL WHERE id=$1', [header]);
+      if (mode === 'deleted') await db.query('UPDATE conversation_history SET deleted_at=NOW() WHERE id=$1', [header]);
+      if (mode === 'wrong-channel') await db.query("UPDATE conversation_history SET channel_id='other-channel' WHERE id=$1", [header]);
+      if (mode === 'ambiguous') await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,type)
+        VALUES('other-atomic-header',$1,'replacement','chat')`, [record.conversationId]);
+      if (mode === 'alias') await db.query(`UPDATE conversation_history
+        SET thread_state=jsonb_set(thread_state,'{thread,backendThreadId}','"replacement-backend"') WHERE id=$1`, [header]);
+      let wakes = 0;
+      const handler = new LateDecisionAnswerHandler(decisions, { send: async() => { wakes++; return true } });
+      const answers = [{ question: 'Choose?', selected: ['A'] }];
+      await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered', answers }))
+        .resolves.toMatchObject({ settled: true, closed: true });
+      expect(await decisions.findById(record.id)).toMatchObject({ answerDelivery: 'unavailable', attention: 'answered', answers });
+      expect(await db.query("SELECT id FROM conversation_messages WHERE payload->>'id'=$1", [`decision-answer:${ record.id }`])).toEqual([]);
+      expect(await db.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([]);
+      expect(wakes).toBe(0);
+    },
+  );
+  it('does not retarget an interrupted inbox receipt when its chat now belongs to another agent', async() => {
+    // risk: privacy — the first attempt's recipient is durable even for legacy decisions without requestedBy.
+    const record = question('atomic-original-recipient', 'original-recipient-root');
+    await insert(record);
+    const header = await transcript(record);
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const first = (await decisions.queueLateAnswer(record, answers, 'Original body'))!;
+    const id = `decision-answer:${ record.id }`;
+    const inputs = [{ id, attempt: first.answerAttempt! }];
+    await decisions.startAnswers(inputs, record.conversationId);
+    await decisions.finishAnswers(inputs, record.conversationId, false);
+    const before = await notices(header, record.id);
+    await db.query("UPDATE conversation_history SET agent_id='replacement' WHERE id=$1", [header]);
+    const interrupted = (await decisions.findById(record.id))!;
+    await expect(decisions.queueLateAnswer(interrupted, answers, 'Edited body')).resolves.toMatchObject({
+      answerDelivery: 'unavailable', answerAttempt: first.answerAttempt,
+    });
+    expect(await db.query('SELECT body,receiver_agent_id,delivered_at FROM agent_inbox_messages WHERE message_id=$1', [id]))
+      .toEqual([{ body: 'Original body', receiver_agent_id: 'asker-agent', delivered_at: expect.any(Date) }]);
+    expect(await notices(header, record.id)).toEqual(before);
   });
   it('never claims human answers from another thread through a channel-wide mailbox read', async() => {
     for (const threadId of ['mail-a', 'mail-b']) await inbox.enqueue({ target: { channel: 'same', threadId }, envelope: { from: 'you', kind: 'human', body: threadId, ids: { messageId: 'decision-answer:' + threadId } } });
@@ -285,12 +385,12 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await decisions.hasPendingForConversation('persistent-thread')).toBe(true);
     expect(await decisions.findById(legacy.id)).toMatchObject({ status: 'expired' });
     expect(await decisions.findById(approval.id)).toMatchObject({ status: 'expired' });
-    const afterRestart = new PendingDecisionRepository({ query: (sql, params) => db.query(sql, params) as any });
+    const afterRestart = new PendingDecisionRepository({ query: (sql, params) => db.query(sql, params) as any, transaction: db.transaction.bind(db) });
     expect((await afterRestart.findOpenQuestion(persistent))?.id).toBe(persistent.id);
   });
   it('finds only the exact original open question, including one whose answer is queued', async() => {
     const record = question('persistent-identity', 'identity-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
-    await insert(record);
+    await insert(record); await transcript(record);
     expect((await decisions.findOpenQuestion(record))?.id).toBe(record.id);
     expect(await decisions.findOpenQuestion({ ...record, conversationId: 'another-thread' })).toBeUndefined();
     expect(await decisions.findOpenQuestion({ ...record, questions: [{ question: 'Changed context?', options: [{ label: 'A' }] }] })).toBeUndefined();
@@ -301,13 +401,14 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   it('queues concurrent answers once and replays the saved receipt after restart without interrupting the active receiver', async() => {
     const record = question('persistent-delivery', 'delivery-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
     await insert(record);
-    await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('persistent-delivery-owner','delivery-thread','account-manager','chat')");
+    const header = await transcript(record, 'account-manager');
     const answers = [{ question: 'Choose?', selected: ['A'] }];
     const saved = await Promise.all(Array.from({ length: 5 }, () => decisions.queueLateAnswer(record, answers, 'Choose?: A')));
     expect(saved.filter(Boolean)).toHaveLength(1);
     expect((await decisions.findById(record.id))?.answers).toEqual(answers);
     const rows = await db.query("SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id='decision-answer:persistent-delivery'");
     expect(rows[0].count).toBe(1);
+    expect(await notices(header, record.id)).toHaveLength(1);
     let running = true; const seen: string[] = [];
     // A new delivery object reads the pre-existing durable message, as after a restart.
     const afterRestart = new AgentInbox(inbox, {
@@ -328,6 +429,29 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(seen).toEqual(['Choose?: A']);
     expect(await decisions.findById(record.id)).toMatchObject({ answers, answerDelivery: 'delivered', attention: 'answered' });
     expect(await decisions.findOpenQuestion(record)).toBeUndefined();
+  });
+  it('settles a live inline question without appending an inbox notice or waking the asker twice', async() => {
+    // risk: duplicate effects — the already-live waiter is the only delivery path for this settlement.
+    const conversationId = 'atomic-live-inline';
+    const input = { conversationId, channel: 'shared-channel', kind: 'question' as const, title: 'Live ask',
+      questions: [{ question: 'Choose?', options: [{ label: 'A' }] }],
+    };
+    const header = await transcript(question('unused-live-id', conversationId));
+    const decisionsStore = new HumanDecisionRepository({ query: (sql, params) => db.query(sql, params) as any });
+    let wakes = 0;
+    const handler = new LateDecisionAnswerHandler(decisions, { send: async() => { wakes++; return true } });
+    const service = new DecisionService(handler, { pendingDecisions: decisions, decisions: decisionsStore,
+      cardWriter: { deliver: async() => true } as any });
+    const { record, result } = await service.request(input);
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+    const response = { id: record.id, conversationId, action: 'answered' as const, answers };
+    await expect(service.resolveAs({ kind: 'human' }, response)).resolves.toMatchObject({ settled: true });
+    await expect(result).resolves.toMatchObject({ status: 'answered', answers });
+    await expect(service.resolveAs({ kind: 'human' }, response)).resolves.toMatchObject({ settled: false });
+    expect(await decisions.findById(record.id)).toMatchObject({ answerDelivery: 'delivered', answers });
+    expect(await notices(header, record.id)).toEqual([]);
+    expect(await db.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([]);
+    expect(wakes).toBe(0);
   });
   it('keeps an explicitly dismissed durable question closed without recording an answer', async() => {
     const record = question('persistent-dismissed', 'dismissed-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
