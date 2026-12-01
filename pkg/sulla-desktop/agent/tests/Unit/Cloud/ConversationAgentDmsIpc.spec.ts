@@ -57,8 +57,8 @@ describe('ConversationAgentDmsIpcController', () => {
 
     expect(cloud.requests).toEqual(['GET /conversation-servers/agent-dms']);
     expect(outcome).toEqual({ ok: true, dms: [
-      { dmId: 'dm-acme', scopeType: 'org', scopeId: 'org-acme', scopeName: 'Acme', agents: [participant('a'), participant('b')], latestSeq: 4 },
-      { dmId: 'dm-guild', scopeType: 'server', scopeId: 'srv-guild', scopeName: 'Guild', agents: [participant('a'), participant('b')], latestSeq: 2 },
+      { dmId: 'dm-acme', scopeType: 'org', scopeId: 'org-acme', scopeName: 'Acme', agents: [participant('a'), participant('b')], localRegistrationIds: [], latestSeq: 4 },
+      { dmId: 'dm-guild', scopeType: 'server', scopeId: 'srv-guild', scopeName: 'Guild', agents: [participant('a'), participant('b')], localRegistrationIds: [], latestSeq: 2 },
     ] });
   });
 
