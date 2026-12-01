@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 export interface TeamsListAgent {
+  editVersionId?: string;
   slug: string;
   name: string;
   enabled: boolean;
@@ -20,6 +21,7 @@ export interface TeamsListModel {
   label: string;
   /** Concrete model ID if the selection ID is opaque or provider-qualified. */
   model?: string;
+  provider?: string;
 }
 
 /** Computes edit intents without mutating the parent's directory or draft state. */

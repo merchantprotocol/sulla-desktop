@@ -11,6 +11,7 @@
         <div>
           <h1>Teams</h1>
           <p>See who each agent can hand work to.</p>
+          <button type="button" :disabled="loading || !!session.count" @click="load">Refresh</button>
         </div>
         <div class="segment" role="group" aria-label="Teams view">
           <button type="button" :aria-pressed="view === 'graph'" @click="view = 'graph'">Graph</button>
@@ -43,6 +44,7 @@
           </select>
         </div>
 
+        <TeamsDraftBar :session="session" @cleared="load" @open-decide="openDecide" />
         <p v-if="notice" class="notice" role="status">{{ notice }}</p>
         <p v-if="!index.agents.length">No agents in the published directory.</p>
         <div v-else class="team-layout" :class="{ 'has-drawer': view === 'graph' && selectedId }">
@@ -60,6 +62,7 @@
             :teams="visibleTeams"
             :agents="index.agents"
             :models-by-agent="snapshot.modelsByAgent"
+            :edits-locked="session.started"
             @update-members="editMembers"
             @update-model="editModel"
           />
@@ -68,6 +71,8 @@
             :slug="selectedId"
             :index="index"
             :models="snapshot.modelsByAgent[selectedId] ?? []"
+            :edits-locked="session.started || !index.bySlug.get(selectedId)?.editVersionId"
+            :enable-pending="session.changes(selectedId)?.enabled === true"
             @close="selectedId = null"
             @focus="focusAgent"
             @edit-model="editModel"
@@ -81,7 +86,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue';
+import { computed, onMounted, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue';
 
 import { MODEL_ROUTING_IPC } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -89,20 +94,28 @@ import { useDatabaseAvailableReload } from '@pkg/composables/useDatabaseAvailabl
 
 import StudioTopbar from './StudioTopbar.vue';
 import TeamsAgentDrawer from './teams/TeamsAgentDrawer.vue';
+import TeamsDraftBar from './teams/TeamsDraftBar.vue';
+import { TeamsEditOverlay } from './teams/TeamsEditOverlay';
+import { TeamsEditSession } from './teams/TeamsEditSession';
 import TeamsGraph from './teams/TeamsGraph.vue';
 import type { TeamsGraphFocusRequest } from './teams/TeamsGraphLayout';
 import TeamsList from './teams/TeamsList.vue';
 import { TeamsPageDirectory, type TeamsDirectoryReader, type TeamsPageSnapshot } from './teams/TeamsPageDirectory';
 import { TeamsPageIndex, type TeamsEditIntent, type TeamsFilter } from './teams/TeamsPageIndex';
 
-const props = defineProps<{ directory?: TeamsDirectoryReader; editsAvailable?: boolean }>();
-const emit = defineEmits<{ 'edit-intent': [intent: TeamsEditIntent]; 'open-agent': [slug: string] }>();
+const props = defineProps<{ directory?: TeamsDirectoryReader }>();
+const emit = defineEmits<{ 'open-agent': [slug: string] }>();
+const session = reactive(new TeamsEditSession({
+  write: input => ipcRenderer.invoke('teams:write-draft', input),
+  request: items => ipcRenderer.invoke('decisions:request-publish-batch', items),
+}, () => crypto.randomUUID())) as TeamsEditSession;
+const overlay = new TeamsEditOverlay(session);
 const defaultDirectory = new TeamsPageDirectory(
   options => ipcRenderer.invoke('agent-definitions:list', options),
   () => ipcRenderer.invoke(MODEL_ROUTING_IPC.get),
 );
 const snapshot = shallowRef<TeamsPageSnapshot>();
-const index = computed(() => new TeamsPageIndex(snapshot.value?.agents ?? []));
+const index = computed(() => new TeamsPageIndex(snapshot.value ? overlay.preview(snapshot.value) : []));
 const view = ref<'graph' | 'list'>('graph');
 const filters: { id: TeamsFilter; label: string }[] = [
   { id: 'all', label: 'All' },
@@ -128,13 +141,14 @@ const loading = ref(false);
 let readVersion = 0;
 
 async function load() {
+  if (session.count) return;
   const ticket = ++readVersion;
 
   loading.value = true;
   error.value = '';
   try {
     const fresh = await (props.directory ?? defaultDirectory).read();
-    if (ticket === readVersion) snapshot.value = fresh;
+    if (ticket === readVersion && !session.count) snapshot.value = fresh;
   } catch {
     if (ticket === readVersion) error.value = snapshot.value
       ? 'Could not refresh Teams. Showing the last loaded directory.'
@@ -156,8 +170,13 @@ function focusAgent(id: string) {
 }
 
 function sendEdit(intent: TeamsEditIntent) {
-  notice.value = props.editsAvailable ? '' : 'No live team changes were made. Team edits require the draft and publish flow.';
-  emit('edit-intent', intent);
+  if (snapshot.value && overlay.stage(snapshot.value, intent)) {
+    notice.value = '';
+    return;
+  }
+  notice.value = session.started ? 'Finish or clear the current publish attempt before editing.'
+    : session.count >= 100 ? 'Request publication for these agents before adding more edits.'
+    : 'This agent has no editable Files manifest or the selected model is unavailable.';
 }
 
 function editMembers(change: { leadSlug: string; memberSlugs: string[] }) {
@@ -178,9 +197,25 @@ watch(visibleIds, ids => {
   const id = selectedId.value;
   if (id && (ids ? !ids.includes(id) : !index.value.bySlug.has(id) && !index.value.missing.has(id))) selectedId.value = null;
 });
-onMounted(load);
+function openDecide() {
+  window.dispatchEvent(new CustomEvent('sulla:mode-rail-select', { detail: { mode: 'decide' } }));
+}
+
+function onDecisionChanged(_event: unknown, record: import('@pkg/shared/decisions').DecisionRecord) {
+  if (record.payload?.publishBatch && Object.values(record.payload.publishBatch.results).some(item => item.state === 'published')) void load();
+}
+
+onMounted(() => {
+  void load();
+  window.addEventListener('focus', load);
+  ipcRenderer.on('decisions:changed', onDecisionChanged);
+});
 useDatabaseAvailableReload(load, 'StudioTeamsPage');
-onScopeDispose(() => { readVersion++; });
+onScopeDispose(() => {
+  readVersion++;
+  window.removeEventListener('focus', load);
+  ipcRenderer.removeListener('decisions:changed', onDecisionChanged);
+});
 </script>
 
 <style scoped src="./teams/StudioTeamsPage.css" />

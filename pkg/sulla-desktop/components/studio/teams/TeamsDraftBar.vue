@@ -13,7 +13,8 @@
     </ul>
     <p v-if="session.approvalError" role="alert">{{ session.approvalError }}</p>
     <p v-if="session.approval" role="status">
-      Review status: {{ session.approval.status }}. Open Decide to see each draft’s result and retry eligible publication failures.
+      Decide request created. Review each draft’s result and retry eligible publication failures in Decide.
+      <button type="button" @click="emit('open-decide')">Open Decide</button>
     </p>
     <p v-if="session.nothingChanged" role="status">No new drafts were needed.</p>
     <div v-if="session.count" class="actions">
@@ -39,7 +40,7 @@ import { computed, ref } from 'vue';
 import type { TeamsEditSession } from './TeamsEditSession';
 
 const props = defineProps<{ session: TeamsEditSession }>();
-const emit = defineEmits<{ cleared: [] }>();
+const emit = defineEmits<{ cleared: []; 'open-decide': [] }>();
 const failed = computed(() => props.session.attempts.filter(edit => edit.failure));
 const confirmClear = ref(false);
 
