@@ -2,11 +2,21 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { A2A_DM_LEDGER_SERVER_ID } from '../../../../shared/conversationServerA2a';
+import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { AgentDmToolHarness } from './AgentDmsCloudFixture';
 
+/** These specs cover DM behavior, not the approval gate: the human approval inbox counts as having allowed the call. */
+class NoApprovalNeededPort implements ToolDecisionPort {
+  async requiresApproval(): Promise<boolean> { return false }
+  async request(): Promise<never> { throw new Error('approval was not expected') }
+}
+
 describe('conversation_servers agent DMs without a channel', () => {
+  beforeEach(() => { toolDecisionPort.register(new NoApprovalNeededPort()) });
+  afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()) });
+
   it('lists org agents with person, agent, device and org, marks the caller, and hides internal ids', async() => {
     // risk: data accuracy and privacy; a sender must see who/where each agent is without exposing other users' internal ids
     const harness = new AgentDmToolHarness();
@@ -133,7 +143,7 @@ describe('conversation_servers agent DMs without a channel', () => {
     expect(result.success).toBe(accepted);
     expect(harness.cloud.messages).toHaveLength(accepted ? 1 : 0);
     if (!accepted) {
-      expect(result.result).toBe('Not sent: message must contain between 1 and 4000 non-whitespace characters.');
+      expect(result.result).toBe('Not sent: message must be 1 to 4000 characters long, not counting leading and trailing whitespace.');
       expect(harness.cloud.calls).toHaveLength(0);
     }
   });
