@@ -2,8 +2,14 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { ConversationServerAgentPolicy, ConversationServerCategory, ConversationServerDiscoveryState } from '../../shared/conversationServerProfileContract';
+
 export type NotificationLevel = 'all' | 'mentions' | 'nothing';
-export type ConversationServer = { id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: NotificationLevel; joined?: boolean; discoverMetadata?: { official?: boolean } };
+export type ConversationServer = {
+  id: string; name: string; visibility: 'public' | 'organization'; orgId?: string; ownerUserId: string; notificationDefault: NotificationLevel; joined?: boolean; discoverMetadata?: { official?: boolean };
+  /** Profile fields from Cloud (sulla-workers #434); absent when the deployed Cloud does not store profiles. */
+  description?: string; category?: ConversationServerCategory | null; discovery?: ConversationServerDiscoveryState; agentPolicy?: ConversationServerAgentPolicy; a2aEnabled?: boolean;
+};
 export type ConversationChannel = { id: string; serverId: string; name: string; kind: 'text' | 'a2a' | 'announcement'; private: boolean; memberUserIds?: string[]; notificationOverride?: NotificationLevel; notificationPreference?: NotificationLevel; notificationLevel: NotificationLevel; notificationAvailable?: boolean };
 export type ConversationServerMember = { userId: string; role: string };
 
