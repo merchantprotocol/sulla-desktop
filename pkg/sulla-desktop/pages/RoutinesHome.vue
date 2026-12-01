@@ -126,6 +126,7 @@
         <!-- ═══════ SAVED SKILLS / CUSTOM AGENTS / RECIPES ═══════ -->
         <StudioSkillsPage v-else-if="current === 'skills'" />
         <StudioAgentsPage v-else-if="current === 'agents'" />
+        <StudioTeamsPage v-else-if="current === 'teams'" @open-agent="openTeamsAgent" @edit-intent="emit('teams-edit-intent', $event)" />
         <StudioRecipesPage v-else-if="current === 'recipes'" />
 
         <!-- ═══════ LIVE AGENTS / TOKEN USAGE ═══════ -->
@@ -148,6 +149,10 @@ import StudioAgentsPage from '@pkg/components/studio/StudioAgentsPage.vue';
 import StudioLivePage from '@pkg/components/studio/StudioLivePage.vue';
 import StudioRecipesPage from '@pkg/components/studio/StudioRecipesPage.vue';
 import StudioSkillsPage from '@pkg/components/studio/StudioSkillsPage.vue';
+import StudioTeamsPage from '@pkg/components/studio/StudioTeamsPage.vue';
+import type { TeamsEditIntent } from '@pkg/components/studio/teams/TeamsPageIndex';
+import { openWorkspaceTab } from '@pkg/composables/useBrowserTabs';
+import { agentTryTabPayload } from '@pkg/shared/agentEditor';
 import StudioTopbar from '@pkg/components/studio/StudioTopbar.vue';
 import StudioUsagePage from '@pkg/components/studio/StudioUsagePage.vue';
 import { useRoutines } from '@pkg/composables/useRoutines';
@@ -164,8 +169,17 @@ const emit = defineEmits<{
   (e: 'open-workflow', id: string, mode?: 'edit' | 'run', runId?: string): void
   (e: 'new-blank'): void
   (e: 'restore-routine', id: string): void
+  (e: 'teams-edit-intent', intent: TeamsEditIntent): void
   (e: 'update:section', section: StudioSection): void
 }>();
+
+async function openTeamsAgent(slug: string) {
+  try {
+    await openWorkspaceTab(agentTryTabPayload(slug, `${slug} · Chat`));
+  } catch {
+    showFeedback('error', 'Could not open the agent chat.');
+  }
+}
 
 // The sidebar page is owned by the tab, so the mode rail and the Inspect
 // menu can open Live Agents or Token Usage directly.

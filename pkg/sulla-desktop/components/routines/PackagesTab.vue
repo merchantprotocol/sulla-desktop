@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="use-cases" :class="{ 'showing-detail': Boolean(pk.detail.value) && isUseCaseView }">
+  <div class="use-cases" :class="{ 'teams-section': view === 'teams', 'showing-detail': Boolean(pk.detail.value) && isUseCaseView }">
     <aside class="rail">
       <div class="brand"><span class="brand-mark">S</span><div><b>Sulla</b><small>Studio</small></div></div>
       <nav class="nav-list">
@@ -18,6 +18,7 @@
         <button :class="{ selected: view === 'workflows' }" @click="showSection('workflows')"><UseCaseIcon name="workflow" /><span>Workflows</span></button>
         <button :class="{ selected: view === 'skills' }" @click="showSection('skills')"><UseCaseIcon name="skill" /><span>Saved Skills</span></button>
         <button :class="{ selected: view === 'agents' }" @click="showSection('agents')"><UseCaseIcon name="agent" /><span>Agents</span></button>
+        <button :class="{ selected: view === 'teams' }" @click="showSection('teams')"><UseCaseIcon name="manager" /><span>Teams</span></button>
         <button :class="{ selected: view === 'recipes' }" @click="showSection('recipes')"><UseCaseIcon name="recipe" /><span>Recipes</span></button>
       </nav>
       <hr class="rail-separator">
@@ -245,4 +246,19 @@ button, input { font: inherit; }.rail { display: flex; flex-direction: column; p
 .content { flex: 1; min-height: 0; overflow: auto; }
 .section-host { overflow: hidden; }
 .available { color: var(--uc-accent); }
+@media (max-width: 620px) {
+  .use-cases.teams-section { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .teams-section .rail {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    border-right: 0;
+    border-bottom: 1px solid var(--uc-line);
+  }
+  .teams-section .rail .brand, .teams-section .rail-separator, .teams-section .rail-spacer { display: none; }
+  .teams-section .nav-list { display: flex; flex-wrap: wrap; gap: 2px; }
+  .teams-section .nav-list button { padding: 4px 6px; gap: 4px; }
+}
 </style>
