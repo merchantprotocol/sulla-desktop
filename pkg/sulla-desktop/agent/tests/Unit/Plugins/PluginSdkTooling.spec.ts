@@ -9,10 +9,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import * as yauzl from 'yauzl';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SullaPluginCli } from '../../../../../../packages/plugin-sdk/src/cli/SullaPluginCli';
 import { Semver } from '../../../../../../packages/plugin-sdk/src/manifest/Semver';
+import { DeterministicZipWriter } from '../../../../../../packages/plugin-sdk/src/pack/DeterministicZipWriter';
 
 const repoRoot = path.resolve(__dirname, '../../../../../..');
 const created: string[] = [];
@@ -219,6 +220,23 @@ describe('sulla-plugin pack', () => {
     expect(packedSha(b)).toBe(packedSha(a));
     expect(fs.readFileSync(path.join(out, 'b.zip')).equals(fs.readFileSync(path.join(out, 'a.zip')))).toBe(true);
     expect(createHash('sha256').update(fs.readFileSync(path.join(out, 'a.zip'))).digest('hex')).toBe(packedSha(a));
+  });
+
+  // risk: data accuracy, byte-identical output whatever order files are read in and whenever it runs
+  it('zip bytes do not depend on input order or the clock', () => {
+    const writer = new DeterministicZipWriter();
+    const a = { path: 'a.html', data: Buffer.from('<p>a</p>') };
+    const b = { path: 'lib/b.js', data: Buffer.from('b()'.repeat(100)) };
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      const first = writer.write([a, b]);
+      vi.setSystemTime(new Date('2030-07-07T13:14:15Z'));
+      const second = writer.write([b, a]);
+      expect(second.equals(first)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('changes the sha256 when any file content changes', async() => {

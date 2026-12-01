@@ -200,6 +200,24 @@ describe('SDK subscribe/unsubscribe', () => {
     expect(client.listenerCount('chat.agents')).toBe(0);
   });
 
+  // risk: resource use, the guest preload may get many window.sullaPlugin.subscribe calls for one topic
+  it('transport: many guest listeners on one topic share one wire subscription', async() => {
+    const { wire, transport } = setup();
+    const seen: string[] = [];
+    const offA = transport.subscribe('chat.results', () => seen.push('a'));
+    const offB = transport.subscribe('chat.results', () => seen.push('b'));
+    await flush();
+    expect(wire.frames('bridge.subscribe')).toHaveLength(1);
+    offA();
+    await flush();
+    expect(wire.frames('bridge.unsubscribe')).toHaveLength(0);
+    wire.push('chat.results', []);
+    expect(seen).toEqual(['b']);
+    offB();
+    await flush();
+    expect(wire.frames('bridge.unsubscribe').map(frame => frame.params)).toEqual([{ topic: 'chat.results' }]);
+  });
+
   it('only delivers events for the subscribed topic', async() => {
     const { wire, client } = setup();
     const seen: unknown[] = [];
