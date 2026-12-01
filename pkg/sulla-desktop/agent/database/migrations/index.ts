@@ -39,6 +39,7 @@ import { up as up_0175, down as down_0175 } from './0175_decision_chat_card_outb
 import { up as up_0177, down as down_0177 } from './0177_chat_heartbeats';
 import { up as up_0176, down as down_0176 } from './0176_subject_memory_item_retire';
 import { up as up_0178, down as down_0178 } from './0178_retire_thread_prefix_duplicate_messages';
+import { up as up_0180, down as down_0180 } from './0180_delegated_decision_mail';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -332,4 +333,5 @@ export const migrationsRegistry = [
   { name: '0176_subject_memory_item_retire', up: up_0176, down: down_0176 },
   { name: '0177_chat_heartbeats', up: up_0177, down: down_0177 },
   { name: '0178_retire_thread_prefix_duplicate_messages', up: up_0178, down: down_0178 },
+  { name: '0180_delegated_decision_mail', up: up_0180, down: down_0180 },
 ] as const;

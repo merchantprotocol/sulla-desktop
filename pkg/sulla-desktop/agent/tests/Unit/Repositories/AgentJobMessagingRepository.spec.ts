@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { PostgresConnection } from '@sulla/foundation/postgres';
+import { Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { AgentJobMessagingRepository } from '../../../app/Repositories/AgentJobMessagingRepository';
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { HumanDecisionRepository } from '../../../app/Repositories/HumanDecisionRepository';
+import type { DelegatedDecisionCustody } from '../../../database/models/AgentJobMessagingModel';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { DecisionService } from '../../../services/DecisionService';
 import { DecisionHolderNotifier, type DecisionHolderDelivery } from '../../../services/DecisionHolderNotifier';
@@ -19,11 +21,13 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('AgentJobMessagingRepository', () => {
   const database = new TestDatabase();
+  let transactionPool: Pool;
   let jobs: AgentJobRepository;
   let messages: AgentJobMessagingRepository;
 
   beforeAll(async() => {
     await database.initialize();
+    transactionPool = new Pool({ connectionString: database.appUrl() });
     const connection = new PostgresConnection({ query: async(sql, bindings) => {
       const rows = await database.query(sql, [...(bindings ?? [])]);
       return { rows, rowCount: rows.length };
@@ -31,7 +35,130 @@ dbDescribe('AgentJobMessagingRepository', () => {
     jobs = new AgentJobRepository(connection);
     messages = new AgentJobMessagingRepository(connection);
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await transactionPool?.end();
+    await database.dispose();
+  });
+
+  class DecisionMailboxFixture {
+    async open(key: string): Promise<DelegatedDecisionCustody> {
+      const custody = { jobId: `decision-job-${ key }`, taskIndex: 0, threadId: `worker-${ key }`, generation: 1 };
+      // Omit the persisted generation to exercise legacy generation 1, not a wildcard.
+      await jobs.insertJob({ jobId: custody.jobId, status: 'running', createdAt: Date.now(),
+        finishedAt: null, taskCount: 1, results: [], visibility: 'hidden',
+        tasks: [{ agentId: 'worker', label: 'lane', prompt: 'work', status: 'running', threadId: custody.threadId }] });
+      return custody;
+    }
+
+    async transact<T>(work: (tx: PoolClient) => Promise<T>): Promise<T> {
+      const tx = await transactionPool.connect();
+      try {
+        await tx.query('BEGIN');
+        const result = await work(tx);
+        await tx.query('COMMIT');
+        return result;
+      } catch (error) {
+        await tx.query('ROLLBACK');
+        throw error;
+      } finally {
+        tx.release();
+      }
+    }
+
+    enqueue(key: string, custody: DelegatedDecisionCustody, body = 'The original answer') {
+      return this.transact(tx => messages.enqueueDecisionMessage(tx, key, custody, body));
+    }
+  }
+
+  const mailbox = new DecisionMailboxFixture();
+
+  it('rolls keyed mail back with the caller transaction and keeps it out of the generic mailbox', async() => {
+    // risk: an answer wakes the task even though its settlement rolled back
+    const custody = await mailbox.open('rollback');
+    await database.query(`INSERT INTO human_decisions (id, session_id, status, record)
+      VALUES ('rollback', $1, 'pending', '{"kind":"question"}'::jsonb)`, [custody.threadId]);
+    await expect(mailbox.transact(async tx => {
+      await tx.query("UPDATE human_decisions SET status = 'answered' WHERE id = 'rollback'");
+      const queued = await messages.enqueueDecisionMessage(tx, 'rollback', custody, 'not yet committed');
+      expect(queued.state).toBe('pending');
+      expect(await messages.pendingDecisionMessageIds(custody)).toEqual([]);
+      throw new Error('abort settlement');
+    })).rejects.toThrow('abort settlement');
+    expect(await messages.decisionMessageState('decision-answer:rollback', custody)).toBe('missing');
+    expect(await database.query("SELECT status FROM human_decisions WHERE id = 'rollback'")).toEqual([{ status: 'pending' }]);
+
+    const { id } = await mailbox.transact(async tx => {
+      await tx.query("UPDATE human_decisions SET status = 'answered' WHERE id = 'rollback'");
+      return messages.enqueueDecisionMessage(tx, 'rollback', custody, 'committed answer');
+    });
+    expect(await database.query("SELECT status FROM human_decisions WHERE id = 'rollback'")).toEqual([{ status: 'answered' }]);
+    expect(await messages.pendingDecisionMessageIds(custody)).toEqual([id]);
+    expect(await messages.pendingMessagesForThread(custody.threadId)).toEqual([]);
+    await messages.markMessagesDelivered([id], custody.threadId);
+    expect(await messages.pendingDecisionMessageIds(custody)).toEqual([id]);
+  });
+
+  it('deduplicates concurrent enqueues and claims and never overwrites or reopens consumed mail', async() => {
+    // risk: duplicate side effects when settlement or intake races
+    const custody = await mailbox.open('dedupe');
+    const alternate = await mailbox.open('alternate');
+    const initial = await Promise.all([mailbox.enqueue('dedupe', custody), mailbox.enqueue('dedupe', custody)]);
+    const { id } = initial[0];
+    expect(initial).toEqual([{ id, state: 'pending' }, { id, state: 'pending' }]);
+    expect((await mailbox.enqueue('dedupe', alternate)).state).toBe('unavailable');
+    expect(await messages.pendingDecisionMessageIds(alternate)).toEqual([]);
+    await mailbox.enqueue('dedupe', custody, 'reformatted retry');
+    const claims = await Promise.all([messages.claimDecisionMessage(id, custody), messages.claimDecisionMessage(id, custody)]);
+    const claim = claims.find(value => value !== null);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(claim?.message).toBe('The original answer');
+    expect(await messages.decisionMessageState(id, custody)).toBe('claimed');
+    expect(await messages.consumeDecisionMessage(claim!)).toBe(true);
+    expect(await mailbox.enqueue('dedupe', custody, 'another retry')).toEqual({ id, state: 'consumed' });
+    expect(await messages.pendingDecisionMessageIds(custody)).toEqual([]);
+    expect(await messages.claimDecisionMessage(id, custody)).toBeNull();
+  });
+
+  it('rejects generation replacement even with the same index/thread and never receipts a returned task', async() => {
+    // risk: a successor inherits the original task's answer, or a late receipt settles its mail
+    const original = await mailbox.open('replaced');
+    const { id } = await mailbox.enqueue('replaced', original);
+    const claim = await messages.claimDecisionMessage(id, original);
+    expect(claim).not.toBeNull();
+    await database.query(`UPDATE agent_jobs SET tasks = jsonb_set(tasks, '{0,generation}', '2')
+      WHERE job_id = $1`, [original.jobId]);
+
+    const replacement = { ...original, generation: 2 };
+    expect(await messages.decisionMessageState(id, original)).toBe('unavailable');
+    expect(await messages.claimDecisionMessage(id, original)).toBeNull();
+    expect(await messages.claimDecisionMessage(id, replacement)).toBeNull();
+    expect(await messages.consumeDecisionMessage(claim!)).toBe(false);
+    expect(await messages.releaseUnsubmittedDecisionMessage(claim!)).toBe(false);
+    expect((await mailbox.enqueue('replaced', replacement)).state).toBe('unavailable');
+    expect((await mailbox.enqueue('new-on-old-generation', original)).state).toBe('unavailable');
+
+    const queued = await mailbox.enqueue('new-generation', replacement);
+    expect(queued.state).toBe('pending');
+    const replacementClaim = await messages.claimDecisionMessage(queued.id, replacement);
+    expect(replacementClaim).not.toBeNull();
+    await database.query(`UPDATE agent_jobs SET tasks = jsonb_set(tasks, '{0,returnedAt}', '42')
+      WHERE job_id = $1`, [original.jobId]);
+    expect(await messages.consumeDecisionMessage(replacementClaim!)).toBe(false);
+    expect((await mailbox.enqueue('after-return', replacement)).state).toBe('unavailable');
+  });
+
+  it('rejects a late receipt after a proven pre-submit release and reclaim', async() => {
+    // risk: an old attempt acknowledges the new intake before it consumes the answer
+    const custody = await mailbox.open('stale-claim');
+    const { id } = await mailbox.enqueue('stale-claim', custody);
+    const first = await messages.claimDecisionMessage(id, custody);
+    expect(await messages.releaseUnsubmittedDecisionMessage(first!)).toBe(true);
+    const second = await messages.claimDecisionMessage(id, custody);
+    expect(second?.claimId).not.toBe(first?.claimId);
+    expect(await messages.consumeDecisionMessage(first!)).toBe(false);
+    expect(await messages.releaseUnsubmittedDecisionMessage(first!)).toBe(false);
+    expect(await messages.consumeDecisionMessage(second!)).toBe(true);
+  });
 
   it('round-trips messages and makes delivery acknowledgement idempotent', async() => {
     // risk: duplicate delivery of parent-to-worker instructions
