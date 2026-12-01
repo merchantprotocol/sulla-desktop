@@ -16,10 +16,12 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
 import type { IntegrationAccount, IntegrationValue } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
+import { VaultCreatePasswordWorker } from '../../../tools/integrations/vault_create_password';
 import { integrationsToolManifests } from '../../../tools/integrations/manifests';
 import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
+import { AgentItemWriter } from '../../../../../../services/sulla-vault/src/localAuthority/AgentItemWriter';
 
 interface LoginFixture {
   accountId: string;
@@ -47,7 +49,8 @@ class InMemoryWebsiteLoginService {
   }
 
   async getIntegrationValue(_integrationId: string, property: string, accountId?: string): Promise<IntegrationValue | null> {
-    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId) ?? this.fixtures[0];
+    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId);
+    if (!fixture) return null;
     const value = fixture?.values[property];
     return value === undefined ? null : this.value(fixture.accountId, property, value);
   }
@@ -121,14 +124,109 @@ class InMemoryWebsiteLoginFillBroker {
   readonly requests: Array<{ accountId: string; tabOrigin: string; displayNameCandidate?: string }> = [];
   private readonly cipher = new WebsiteLoginFillEnvelopeCipher();
 
+  constructor(private readonly fixtures: readonly LoginFixture[]) {}
+
   async prepareWebsiteLoginFill(accountId: string, publicKey: unknown, tabOrigin: string, displayNameCandidate?: string) {
     this.requests.push({ accountId, tabOrigin, displayNameCandidate });
-    if (accountId !== 'account-17') throw new Error('Website login unavailable');
-    const encrypted = this.cipher.prepare(publicKey, username, password);
+    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId);
+    if (!fixture?.values.username || !fixture.values.password) throw new Error('Website login unavailable');
+    const loginUsername = fixture.values.username;
+    const loginPassword = fixture.values.password;
+    const encrypted = this.cipher.prepare(publicKey, loginUsername, loginPassword);
     const label = displayNameCandidate?.trim() ?? '';
-    const accountNameSafe = Boolean(label && label.toLowerCase() !== accountId.toLowerCase() && !label.toLowerCase().includes(username.toLowerCase()));
+    const accountNameSafe = Boolean(label && label.toLowerCase() !== accountId.toLowerCase() && !label.toLowerCase().includes(loginUsername.toLowerCase()));
     return { ...encrypted, accountNameSafe };
   }
+}
+
+class InMemoryAgentItemWriterHost {
+  readonly userId = '91999999-9999-4999-a999-999999999999';
+  readonly userKey = new Uint8Array([1, 2, 3]);
+  readonly generation = 1;
+  integrationRef = '';
+  websiteProperties: Record<string, string> = {};
+
+  readonly itemRepository = {
+    insertAgentIntegrationItem: async(params: unknown[]) => {
+      this.integrationRef = String(params[6] ?? '');
+      return { rows: [{ revision: 1 }] };
+    },
+    insertAgentItem: async() => ({ rows: [{ revision: 1 }] }),
+  };
+
+  readonly auditLogRepository = { recordAgentCreated: async() => {} };
+
+  requireBrokerIdentity(): void {}
+
+  requireKeys() {
+    return { userId: this.userId, userKey: this.userKey };
+  }
+
+  async sealItem(plaintext: string) {
+    const item = JSON.parse(plaintext);
+    this.websiteProperties = item.integration?.properties ?? {};
+    return { ciphertext: 'synthetic-ciphertext', encryptedItemKey: 'synthetic-key' };
+  }
+
+  async runSecurityOperation<T>(operation: () => Promise<T>): Promise<T> {
+    return operation();
+  }
+
+  async runTransaction<T>(operation: (client: unknown) => Promise<T>): Promise<T> {
+    return operation({});
+  }
+
+  requireGeneration(_generation: number): void {}
+}
+
+class TestVaultCreatePasswordWorker extends VaultCreatePasswordWorker {
+  create(input: any, agentId: string) {
+    this.executionContext = {
+      agent_id: agentId,
+      pod_id: 'synthetic-pod',
+      user_id: '91999999-9999-4999-a999-999999999999',
+    } as any;
+    return this._validatedCall(input);
+  }
+}
+
+async function createAgentWebsiteLogin(creatorAgentId = 'qa-agent') {
+  const host = new InMemoryAgentItemWriterHost();
+  const writer = new AgentItemWriter(host as any);
+  const claims = {
+    sub: host.userId,
+    agent_id: creatorAgentId,
+    pod_id: 'synthetic-pod',
+  };
+  const passwordWorker = new TestVaultCreatePasswordWorker(undefined, () => ({
+    createItem: async(_context: any, input: any) => writer.createAgentVaultItem('synthetic-service', 'synthetic-token', { ...input, claims }),
+  }));
+  const username = `synthetic-${ creatorAgentId }@example.test`;
+  const password = `synthetic-password-${ creatorAgentId }`;
+  const created = await passwordWorker.create({
+    title: 'Synthetic created login',
+    username,
+    password,
+    url: 'https://login.example.test/sign-in',
+  }, creatorAgentId);
+  const itemId = created.responseString.match(/item ([0-9a-f-]{36})/)?.[1] ?? '';
+  const integrationAccountId = host.integrationRef.startsWith('website/') ? host.integrationRef.slice('website/'.length) : '';
+
+  return {
+    successBoolean: created.successBoolean,
+    itemId,
+    integrationAccountId,
+    fixture: {
+      accountId: integrationAccountId,
+      label: host.websiteProperties.account_label ?? 'Created login',
+      values: {
+        ...host.websiteProperties,
+        username,
+        password,
+      },
+    } satisfies LoginFixture,
+    receipt: created.responseString,
+  };
 }
 
 const autofillManifest = integrationsToolManifests.find(manifest => manifest.name === 'vault_autofill')!;
@@ -161,8 +259,9 @@ function createWorker(options: {
   executeResult?: unknown;
   secureContext?: boolean;
   extraLogins?: LoginFixture[];
+  primaryLogin?: LoginFixture;
 } = {}) {
-  const service = new InMemoryWebsiteLoginService({
+  const primaryLogin = options.primaryLogin ?? {
     accountId: 'account-17',
     label: options.label ?? 'Personal mail',
     values: {
@@ -172,14 +271,13 @@ function createWorker(options: {
       username,
       password,
     },
-  });
-  const loginService = options.extraLogins
-    ? new InMemoryWebsiteLoginService(...options.extraLogins, ...(service as any).fixtures)
-    : service;
+  };
+  const loginFixtures = [...(options.extraLogins ?? []), primaryLogin];
+  const loginService = new InMemoryWebsiteLoginService(...loginFixtures);
   const tabs = new FakeTabViewManager(options.targetUrl, 'tab-one', options.secureContext ?? true);
   if (options.executeResult !== undefined) tabs.executeResult = options.executeResult;
   const access = new AgentCredentialAccess();
-  const broker = new InMemoryWebsiteLoginFillBroker();
+  const broker = new InMemoryWebsiteLoginFillBroker(loginFixtures);
   const handlerFactory = (websiteService: any, credentialAccess: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
     () => websiteService,
     tabs as any,
@@ -187,7 +285,7 @@ function createWorker(options: {
     credentialAccess,
     () => broker,
   );
-  const worker = new TestVaultAutofillWorker(() => loginService as any, handlerFactory, access);
+  const worker = new TestVaultAutofillWorker(() => loginService as any, handlerFactory, access, undefined, undefined, tabs as any);
 
   return { worker, service: loginService, tabs, broker };
 }
@@ -239,6 +337,78 @@ describe('VaultAutofillWorker', () => {
     expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(tabs.scripts).toHaveLength(2);
     expect(tabs.filledFields).toEqual({ username, password });
+  });
+
+  // risk: sign-in — create_password's public item ID must select the saved website account.
+  it('fills a website login using the item ID returned by vault/create_password', async() => {
+    const created = await createAgentWebsiteLogin();
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
+
+    expect(created.successBoolean).toBe(true);
+    expect(created.receipt).toContain(`item ${ created.itemId }`);
+    expect(created.receipt).not.toContain(created.fixture.values.username);
+    expect(created.receipt).not.toContain(created.fixture.values.password);
+    expect(created.integrationAccountId).toBe(created.itemId);
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId });
+
+    expect(result.successBoolean).toBe(true);
+    expect(broker.requests.map(request => request.accountId)).toEqual([created.itemId]);
+    expect(tabs.filledFields).toEqual({ username: created.fixture.values.username, password: created.fixture.values.password });
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.username);
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.password);
+  });
+
+  // risk: sign-in — creator-owned logins must win over earlier shared logins on the same host.
+  it('prefers the calling agent\'s own login when account_id is omitted', async() => {
+    const created = await createAgentWebsiteLogin('qa-agent');
+    const sharedLogin: LoginFixture = {
+      accountId: 'shared-login',
+      label: 'Shared login',
+      values: {
+        website_url: 'https://login.example.test/sign-in',
+        llm_access: 'autofill',
+        agents: JSON.stringify([]),
+        username: 'synthetic-shared@example.test',
+        password: 'synthetic-shared-password',
+      },
+    };
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture, extraLogins: [sharedLogin] });
+
+    const result = await worker.fill({ assetId: 'tab-one' }, 'qa-agent');
+
+    expect(result.successBoolean).toBe(true);
+    expect(broker.requests.map(request => request.accountId)).toEqual([created.itemId]);
+    expect(tabs.filledFields).toEqual({ username: created.fixture.values.username, password: created.fixture.values.password });
+  });
+
+  // risk: permissions/RBAC and credential egress — an item's creator-only gate must survive ID resolution.
+  it('refuses another agent\'s creator-only login without filling or disclosing its ID', async() => {
+    const created = await createAgentWebsiteLogin('other-agent');
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId }, 'qa-agent');
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.result).toMatchObject({ filled: false, reason: 'policy_denied' });
+    expect(broker.requests).toHaveLength(0);
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(JSON.stringify(result)).not.toContain(created.itemId);
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.username);
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.password);
+  });
+
+  // risk: sign-in — a valid item ID still cannot be used on a different host.
+  it('refuses a valid item ID when the requested host differs from its saved host', async() => {
+    const created = await createAgentWebsiteLogin();
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId, origin: 'https://other.example.test' });
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(broker.requests).toHaveLength(0);
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(JSON.stringify(result)).not.toContain(created.itemId);
   });
 
   // risk: permissions/RBAC and credential egress
