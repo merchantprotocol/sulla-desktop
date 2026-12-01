@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { ClientRequest } from 'node:http';
+import type { ClientRequest, IncomingMessage } from 'node:http';
 
 import type { BrokerExecuteRequest } from '../contracts.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
@@ -15,16 +15,22 @@ import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { CredentialByteStreamGuard, type CredentialResponseChunkGuard } from './CredentialByteStreamGuard.js';
 import { CredentialStreamResponseGuard, type CredentialStreamFormat } from './CredentialStreamResponseGuard.js';
+import { BrokerResponseStreamScanner } from './BrokerResponseStreamScanner.js';
 
 /** Streams prepared responses with size limits and credential echo protection across chunk boundaries. */
 export class BrokerStreamSender {
-  constructor(private readonly host: LocalAuthorityHost) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly responseScanner = new BrokerResponseStreamScanner(),
+  ) {}
 
   async sendStream(
     prepared: PreparedBrokerRequest,
     input: BrokerExecuteRequest,
     sink: BrokerStreamSink,
     timeline?: CallTimeline,
+    requestBody?: IncomingMessage,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (prepared.secrets.length) {
       try { BrokerCredentialFields.responseCredentialVariants(prepared.secrets); }
@@ -38,47 +44,79 @@ export class BrokerStreamSender {
     if (prepared.secrets.length > 0) headers['accept-encoding'] = 'identity';
     const streamLimit = input.operation === 'github.git' ? MAX_GIT_STREAM_BYTES : MAX_STREAM_BYTES;
     let payload: Buffer | undefined;
+    if (requestBody && ['GET', 'HEAD'].includes(method)) {
+      throw new LocalVaultError('invalid_request_body', 400, 'GET and HEAD broker calls cannot stream a body');
+    }
+    if (requestBody && prepared.body !== undefined) {
+      throw new LocalVaultError('invalid_request_body', 400, 'A streamed broker body cannot be rewritten');
+    }
     if (prepared.body !== undefined && method !== 'GET' && method !== 'HEAD') {
       payload = BrokerHttpBody.serializeBrokerBody(prepared.body);
       if (payload.byteLength > streamLimit) throw new LocalVaultError('request_too_large', 413, 'Broker request body is too large');
       headers['content-length'] = String(payload.byteLength);
     }
+    if (requestBody) {
+      const contentLength = requestBody.headers['content-length'];
+      if (typeof contentLength === 'string') headers['content-length'] = contentLength;
+    }
     const binary = input.responseType === 'binary-stream';
-    let received = 0;
 
     await new Promise<void>((resolve, reject) => {
       let started = false;
       let outputStarted = false;
       let aborted = false;
       let current: ClientRequest | undefined;
-      sink.onAbort(() => {
+      const abortController = new AbortController();
+      let settled = false;
+      let abortClient: () => void = () => {};
+      const settle = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', abortClient);
+        if (error) reject(error);
+        else resolve();
+      };
+      abortClient = () => {
+        if (aborted) return;
         aborted = true;
-        timeline?.markClientAbort();
+        if (!signal?.aborted) timeline?.markClientAbort();
+        abortController.abort();
         current?.destroy(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
-      });
-      this.host.parts.upstream.openUpstream(prepared.target, {
+      };
+      sink.onAbort(abortClient);
+      signal?.addEventListener('abort', abortClient, { once: true });
+      if (signal?.aborted) abortClient();
+      if (aborted) { settle(); return; }
+      try {
+        this.host.parts.upstream.openUpstream(prepared.target, {
         operation: input.operation,
         method,
         headers,
         timeoutMs: 120_000,
         payload,
+        payloadStream: requestBody,
+        maxPayloadBytes: streamLimit,
+        onPayloadBytes: bytes => timeline?.setRequestBytes(bytes),
         generation: prepared.generation,
         failureMessage: 'Broker upstream stream failed',
         timeoutError: () => new LocalVaultError('upstream_timeout', 504, 'Broker stream timed out'),
         timeline,
+        signal: abortController.signal,
       }, {
-        canRetry: () => !aborted && !started,
+        canRetry: () => !aborted && !started && !requestBody,
         onRequest: request => {
           current = request;
           if (aborted) request.destroy(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
         },
         onError: (_request, safe) => {
+          abortController.abort();
+          if (aborted) { settle(); return; }
           timeline?.fail(safe);
           if (outputStarted) {
             sink.destroy(safe);
-            resolve();
+            settle();
           } else {
-            reject(safe);
+            settle(safe);
           }
         },
         onResponse: (request, response) => {
@@ -104,7 +142,7 @@ export class BrokerStreamSender {
               sink.start(302, { location });
               this.host.inFlight.delete(request);
               sink.end();
-              resolve();
+              settle();
               return;
             }
             response.resume();
@@ -164,65 +202,31 @@ export class BrokerStreamSender {
             )
             : undefined);
           const bufferJsonUntilInspected = credentialFormat === 'json';
-          if (!bufferJsonUntilInspected) {
-            outputStarted = true;
-            sink.start(response.statusCode ?? 502, outputHeaders);
-          }
-          let responseTerminating = false;
-          const writeSafeChunk = (safeChunk: Buffer) => {
-            if (safeChunk.byteLength && !sink.write(safeChunk)) {
-              response.pause();
-              sink.onceDrain(() => response.resume());
-            }
-          };
-          response.on('data', (chunk: Buffer) => {
-            if (responseTerminating) return;
-            received += chunk.byteLength;
-            if (received > streamLimit) {
-              responseTerminating = true;
-              request.destroy(new LocalVaultError('response_too_large', 502, 'Broker stream exceeded the size limit'));
-              return;
-            }
-            try {
-              for (const safeChunk of credentialGuard ? credentialGuard.push(chunk) : [chunk]) writeSafeChunk(safeChunk);
-            } catch (error) {
-              responseTerminating = true;
-              request.destroy(error as Error);
-            }
-          });
-          response.on('end', () => {
-            if (responseTerminating) return;
-            let safeChunks: Buffer[];
-            try { safeChunks = credentialGuard?.finish() ?? []; }
-            catch (error) { responseTerminating = true; request.destroy(error as Error); return; }
-            try { this.host.requireGeneration(prepared.generation); }
-            catch (error) { timeline?.fail(error); responseTerminating = true; request.destroy(error as Error); return; }
+          void this.responseScanner.pipe({
+            response,
+            sink,
+            status: response.statusCode ?? 502,
+            headers: outputHeaders,
+            guard: credentialGuard,
+            signal: abortController.signal,
+            maxBytes: streamLimit,
+            maxBufferedBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
+            bufferUntilComplete: bufferJsonUntilInspected,
+            beforeFinish: () => this.host.requireGeneration(prepared.generation),
+            onStarted: () => { outputStarted = true; },
+          }).then(() => {
             this.host.inFlight.delete(request);
-            responseTerminating = true;
-            if (bufferJsonUntilInspected) {
-              const safeBody = Buffer.concat(safeChunks);
-              if (safeBody.byteLength > MAX_CREDENTIAL_RESPONSE_FRAME_BYTES) {
-                request.destroy(new LocalVaultError('response_too_large', 502, 'Credential-bearing JSON response exceeded the inspection limit'));
-                return;
-              }
-              outputHeaders['content-length'] = String(safeBody.byteLength);
-              outputStarted = true;
-              sink.start(response.statusCode ?? 502, outputHeaders);
-              writeSafeChunk(safeBody);
-            } else {
-              for (const safeChunk of safeChunks) writeSafeChunk(safeChunk);
-            }
-            sink.end();
-            resolve();
-          });
-          response.on('error', error => {
-            if (responseTerminating) return;
+            settle();
+          }).catch(error => {
             timeline?.fail(error);
-            responseTerminating = true;
-            request.destroy(error);
+            const failure = error instanceof Error ? error : new Error('Broker response stream failed');
+            request.destroy(failure);
           });
         },
       });
+      } catch (error) {
+        settle(error instanceof Error ? error : new Error('Broker upstream stream failed'));
+      }
     });
   }
 

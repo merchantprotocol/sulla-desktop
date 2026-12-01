@@ -4,6 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ClientRequest, IncomingMessage } from 'node:http';
+import { Transform, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
 
@@ -106,6 +108,9 @@ export class UpstreamHttpClient {
       headers:    Record<string, string>;
       timeoutMs:  number;
       payload?:   Buffer;
+      payloadStream?: Readable;
+      maxPayloadBytes?: number;
+      onPayloadBytes?: (bytes: number) => void;
       generation: number;
       failureMessage: string;
       timeoutError: () => LocalVaultError;
@@ -206,6 +211,13 @@ export class UpstreamHttpClient {
         recordConnectTime();
         clearConnectTimer();
         this.host.inFlight.delete(request);
+        if (options.signal?.aborted) {
+          const cancelled = error instanceof LocalVaultError && error.status === 499
+            ? error
+            : new LocalVaultError('upstream_failed', 499, 'Broker client disconnected');
+          hooks.onError(request, cancelled);
+          return;
+        }
         if (error instanceof LocalVaultError) {
           hooks.onError(request, error);
           return;
@@ -255,8 +267,32 @@ export class UpstreamHttpClient {
           return;
         }
       }
-      if (options.payload) request.write(options.payload);
-      request.end();
+      if (options.payloadStream) {
+        let forwarded = 0;
+        const maxPayloadBytes = options.maxPayloadBytes ?? MAX_RESPONSE_BYTES;
+        const bounded = new Transform({
+          writableHighWaterMark: 16 * 1024,
+          readableHighWaterMark: 16 * 1024,
+          transform(chunk: Buffer, _encoding, callback) {
+            forwarded += chunk.byteLength;
+            options.onPayloadBytes?.(forwarded);
+            if (forwarded > maxPayloadBytes) {
+              callback(new LocalVaultError('request_too_large', 413, 'Broker request body is too large'));
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        const transfer = options.signal
+          ? pipeline(options.payloadStream, bounded, request, { signal: options.signal })
+          : pipeline(options.payloadStream, bounded, request);
+        void transfer.catch(error => {
+          if (!request.destroyed) request.destroy(error instanceof Error ? error : new Error('Broker request stream failed'));
+        });
+      } else {
+        if (options.payload) request.write(options.payload);
+        request.end();
+      }
     };
     start(target.pinnedAddresses?.length ? [...target.pinnedAddresses] : [], 1);
   }
