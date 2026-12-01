@@ -12,7 +12,7 @@ import {
 } from '../../agent/services/ConversationServerA2aCursorRepository';
 import type { ConversationServerA2aThreadLedgerProvider } from './ConversationServerA2aThreadLedgerProvider';
 import { ConversationAgentRegistrar } from './ConversationAgentRegistrar';
-import { AgentDefinitionRoutableAgentSource, CloudOrgMembershipOrgIdSource } from './ConversationAgentRegistrarSources';
+import { AgentDefinitionRoutableAgentSource, BuiltInSullaRoutableAgentSource, CloudOrgMembershipOrgIdSource } from './ConversationAgentRegistrarSources';
 import { ConversationServersA2aCloudMessageSource } from './ConversationServersA2aCloudMessageSource';
 import { ConversationAgentDmCursorRepository } from '../../agent/services/ConversationAgentDmCursorRepository';
 import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClient';
@@ -41,7 +41,7 @@ export class ConversationServersA2aRegistrarFactory {
     const definitions = await this.dependencies.loadAgentDefinitions();
     return new ConversationAgentRegistrar(
       this.dependencies.cloud,
-      new AgentDefinitionRoutableAgentSource(definitions),
+      new BuiltInSullaRoutableAgentSource(new AgentDefinitionRoutableAgentSource(definitions)),
       new CloudOrgMembershipOrgIdSource(new CloudOrgMembershipSource()),
       this.dependencies.logger,
     );
