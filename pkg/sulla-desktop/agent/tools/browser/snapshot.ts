@@ -7,6 +7,8 @@ import { BaseTool, ToolResponse } from '../base';
 import { wrapWithBlockingWarning } from './detect_blocking';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+
 /**
  * Get Page Snapshot Tool - Returns the full page state: title, URL,
  * interactive elements (buttons, links, forms), reader-mode content,
@@ -17,7 +19,7 @@ export class GetPageSnapshotWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const result = await resolveBridge(input.assetId);
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
 
     const mode = input.mode || 'dehydrated';
