@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { HumanThreadEdits } from './HumanThreadEdits';
+
 import type { ThreadState } from './Thread';
 
 /**
@@ -25,34 +27,24 @@ export class RestoredThreadMerger {
   }
 
   /**
-   * The stored thread with the live messages, queue and staging folded in.
-   * Thread settings (title, provider, agent, ...) and the model the chat
-   * changed away from `placeholder` (what it opened with) win over the stored
-   * ones; settings it never touched keep their stored values.
+   * The stored thread with the live messages, queue, staging and artifacts
+   * folded in. Settings come from the stored copy, except the ones a person
+   * changed during the read, which `live.settingsPatch` names explicitly.
    */
-  state(stored: ThreadState, live: ThreadState, placeholder: ThreadState): ThreadState {
+  state(stored: ThreadState, live: ThreadState): ThreadState {
+    const base = HumanThreadEdits.apply(stored, live.settingsPatch);
+    const { partialHistory: _partial, ...complete } = base;
     const backendThreadId = live.thread.backendThreadId ?? stored.thread.backendThreadId;
     return {
-      ...stored,
+      ...complete,
       thread: {
-        ...stored.thread,
-        ...this.changed(live.thread, placeholder.thread, RestoredThreadMerger.NOT_SETTINGS),
+        ...complete.thread,
         ...(backendThreadId ? { backendThreadId } : {}),
         messages: this.list(stored.thread.messages, live.thread.messages),
       },
-      ...this.changed(live, placeholder, ['thread', 'queue', 'staged', 'artifacts', 'runState', 'partialHistory']),
-      queue:  this.list(stored.queue, live.queue),
-      staged: this.list(stored.staged, live.staged),
+      queue:     this.list(stored.queue, live.queue),
+      staged:    this.list(stored.staged, live.staged),
       artifacts: this.list(stored.artifacts, live.artifacts),
     };
-  }
-
-  /** Thread fields that are identity, timestamps or content rather than settings. */
-  private static readonly NOT_SETTINGS = ['id', 'messages', 'createdAt', 'updatedAt', 'backendThreadId'];
-
-  private changed<T extends object>(live: T, placeholder: T, skip: readonly string[]): Partial<T> {
-    const entries = Object.entries(live).filter(([key, value]) =>
-      !skip.includes(key) && JSON.stringify(value) !== JSON.stringify((placeholder as Record<string, unknown>)[key]));
-    return Object.fromEntries(entries) as Partial<T>;
   }
 }
