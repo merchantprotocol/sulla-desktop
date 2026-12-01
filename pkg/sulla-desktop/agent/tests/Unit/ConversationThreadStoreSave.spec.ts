@@ -21,7 +21,7 @@ function fakeDatabase(onWrite?: (rows: any[]) => Promise<void>) {
   let savedState: any = null;
   let savedRows: any[] = [];
   const query = vi.fn(async(statement: string, params: any[] = []) => {
-    if (statement.includes('SELECT id FROM conversation_history')) return { rows: [{ id: threadId }] };
+    if (statement.includes('SELECT id FROM conversation_history') || statement.includes('AS backend_id')) return { rows: [{ id: threadId }] };
     if (statement.includes('INSERT INTO conversation_messages')) {
       savedRows = JSON.parse(params[0]);
       writes.push(...savedRows.map(row => row.content));
@@ -32,7 +32,7 @@ function fakeDatabase(onWrite?: (rows: any[]) => Promise<void>) {
       savedState = JSON.parse(params[1]);
       return { rows: [] };
     }
-    if (statement.includes('SELECT h.id, h.thread_id, h.title, h.thread_state')) {
+    if (statement.includes('SELECT h.id, h.thread_id, h.title,')) {
       return { rows: [{ id: threadId, thread_id: threadId, title: 'Test chat', thread_state: savedState, messages: savedRows.map(row => row.payload) }] };
     }
     return { rows: [] };
@@ -56,14 +56,20 @@ describe('ConversationThreadStore snapshot save receipt', () => {
   it('serializes immutable same-thread snapshots so a slow older save cannot replace a later edit', async() => {
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>(resolve => { releaseFirst = resolve });
-    const fixture = fakeDatabase(rows => rows[0]?.content === 'first' ? firstGate : Promise.resolve());
+    let firstStarted!: () => void;
+    const firstWrite = new Promise<void>(resolve => { firstStarted = resolve });
+    const fixture = fakeDatabase(rows => {
+      if (rows[0]?.content !== 'first') return Promise.resolve();
+      firstStarted();
+      return firstGate;
+    });
     vi.spyOn(postgresClient, 'transaction').mockImplementation(async(callback: any) => callback(fixture.database));
 
     const older = state('first', 'message-1');
     const first = ConversationThreadStore.saveThreadState(threadId, older);
     const second = ConversationThreadStore.saveThreadState(threadId, state('latest', 'message-2'));
     older.thread.messages[0].content = 'mutated after save began';
-    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await firstWrite;
     expect(fixture.writes).toEqual(['first']);
 
     releaseFirst();

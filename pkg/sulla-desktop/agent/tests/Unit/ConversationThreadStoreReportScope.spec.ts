@@ -18,7 +18,8 @@ beforeAll(async() => {
   await pg.exec(`
     CREATE TABLE conversation_history (
       id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, source TEXT,
-      last_active_at TIMESTAMPTZ, thread_state JSONB
+      last_active_at TIMESTAMPTZ, thread_state JSONB,
+      hidden BOOLEAN NOT NULL DEFAULT FALSE, status TEXT DEFAULT 'active', deleted_at TIMESTAMPTZ
     );
     CREATE TABLE conversation_messages (
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id),
