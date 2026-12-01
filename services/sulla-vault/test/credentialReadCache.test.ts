@@ -216,7 +216,7 @@ describe('broker credential read cache', () => {
     await cache.getOrLoad('b', async() => { reloads++; return 'synthetic-b2'; });
     expect(reloads).toBe(1);
     now = 11;
-    await cache.getOrLoad('a', async() => { reloads++; return 'synthetic-a2'; });
+    await cache.getOrLoad('c', async() => { reloads++; return 'synthetic-c2'; });
     expect(reloads).toBe(2);
   });
 });

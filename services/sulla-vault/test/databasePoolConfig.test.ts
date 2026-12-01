@@ -51,6 +51,6 @@ describe('Vault database pool configuration', () => {
       value => { options = value; return pool as unknown as pg.Pool; },
     );
     await defaultConnector.connect({ databaseUrl: 'postgres://synthetic/test' } as VaultConfig);
-    expect(options?.max).toBe(25);
+    expect(options?.max).toBe(30);
   });
 });
