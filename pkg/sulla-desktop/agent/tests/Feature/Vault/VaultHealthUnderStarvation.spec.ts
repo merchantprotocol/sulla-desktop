@@ -11,7 +11,7 @@
 
 import http from 'node:http';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../../../../../../services/sulla-vault/src/app';
 import { DatabaseHealthMonitor } from '../../../../../../services/sulla-vault/src/health/DatabaseHealthMonitor';
@@ -35,6 +35,23 @@ class SyntheticPool {
     },
     connect: () => new Promise(() => undefined),
   } as unknown as Database;
+}
+
+/** A database probe whose answers the test releases by hand, so a hung SELECT 1 can outlive its timeout. */
+class HeldPing {
+  calls = 0;
+  private readonly releases: (() => void)[] = [];
+
+  readonly probe = {
+    ping: (): Promise<void> => {
+      this.calls += 1;
+      return new Promise<void>(resolve => { this.releases.push(resolve) });
+    },
+  };
+
+  releaseAll(): void {
+    this.releases.splice(0).forEach(release => release());
+  }
 }
 
 class ManualClock {
@@ -72,9 +89,19 @@ class HealthServer {
   }
 
   /** GET /healthz with the same 3 s budget the Docker healthcheck has (1 s here; the answer must not wait on Postgres). */
-  async healthz(): Promise<{ status: number; json: unknown }> {
-    const response = await fetch(new URL('/healthz', this.baseUrl), { signal: AbortSignal.timeout(1_000) });
-    return { status: response.status, json: await response.json() };
+  /** Uses node:http (the spec network guard blocks fetch) without keep-alive, so no socket outlives the call. */
+  healthz(): Promise<{ status: number; json: unknown }> {
+    return new Promise((resolve, reject) => {
+      const request = http.get(new URL('/healthz', this.baseUrl), { agent: false, timeout: 1_000 }, (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk) => { body += chunk });
+        response.on('end', () => resolve({ status: response.statusCode ?? 0, json: JSON.parse(body) }));
+        response.on('error', reject);
+      });
+      request.on('timeout', () => request.destroy(new Error('/healthz did not answer within 1 s')));
+      request.on('error', reject);
+    });
   }
 
   async stop(): Promise<void> {
@@ -170,5 +197,34 @@ describe('Vault /healthz under CPU starvation', () => {
     await expect(monitor.check()).resolves.toBeUndefined();
     clock.advance(30_001);
     await expect(monitor.check()).rejects.toMatchObject({ code: '08006' });
+  });
+
+  it('does not issue another query on a scheduled tick while a timed-out ping is still pending', async() => {
+    // risk: resource exhaustion — the timeout ended the probe but not its SELECT 1; each tick stacked another stuck query on the starved pool.
+    vi.useFakeTimers();
+    try {
+      const held = new HeldPing();
+      monitor = new DatabaseHealthMonitor(held.probe, { intervalMs: 1_000, timeoutMs: 100, stalenessMs: 30_000 });
+      const started = monitor.start();
+      expect(held.calls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await started;
+      await expect(monitor.check()).rejects.toMatchObject({ code: '08006', message: 'Database health probe timed out' });
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(held.calls).toBe(1);
+      await expect(monitor.check()).rejects.toMatchObject({ code: '08006' });
+
+      held.releaseAll();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(held.calls).toBe(2);
+      held.releaseAll();
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(monitor.check()).resolves.toBeUndefined();
+    } finally {
+      monitor?.stop();
+      vi.useRealTimers();
+    }
   });
 });
