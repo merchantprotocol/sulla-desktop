@@ -35,6 +35,7 @@ import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService
 import { agentDefinitionService } from './AgentDefinitionService';
 import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
+import { inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
 import { awaitSteerAcknowledgements, injectSteer, steerText, takePendingSteers } from '../utils/steerChannel';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
@@ -665,6 +666,7 @@ export class BackendGraphWebSocketService {
     // Remote Cloud roots are mapped by the listener to a dedicated local thread.
     // Never resolve a bare agent name here: that can pick the human's current chat.
     const target = this.remoteA2aInboxTarget(localAgentId, localThreadId);
+    inboundWakeHold.hold(this.abortKey(target.channel, localThreadId), 'inbound remote A2A / Agent DM');
     const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
     const messageId = stop
       ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
@@ -696,6 +698,7 @@ export class BackendGraphWebSocketService {
       envelope: inboxEnvelope,
       target,
     }, { returnAfterDurableEnqueue: true });
+    if (receipt === 'duplicate') inboundWakeHold.release(this.abortKey(target.channel, localThreadId));
     if (receipt !== 'duplicate') {
       const metadata = stop
         ? { remoteA2aStop: {
@@ -1966,12 +1969,14 @@ export class BackendGraphWebSocketService {
           || this.relayRuns.has(threadIdFromMsg)) return;
       const run = { id: data.relayRunId as string, controller: new AbortController() };
       this.relayRuns.set(threadIdFromMsg, run);
+      inboundWakeHold.hold(this.abortKey(channelId, threadIdFromMsg), 'inbound mobile relay message');
       let status: string = 'failed';
       try {
         status = await this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId,
           overrideAgentId, inputSource, metadata, undefined, run.controller);
       } finally {
         this.relayRuns.delete(threadIdFromMsg);
+        inboundWakeHold.release(this.abortKey(channelId, threadIdFromMsg));
         this.emitMessage(channelId, 'relay_dispatch_complete', {
           thread_id: threadIdFromMsg, relayRunId: run.id,
           outcome: run.controller.signal.aborted ? 'stopped' : status,
@@ -2569,6 +2574,7 @@ export class BackendGraphWebSocketService {
           if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
           this.resumeContexts.delete(abortKey);
           releaseChatActivity(`graph:${ abortKey }`);
+          inboundWakeHold.release(abortKey);
 
           // An unconsumed active inbox steer is carried into the explicit
           // continuation below. Flushing its durable row here would launch a

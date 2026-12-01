@@ -100,7 +100,9 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
         break;
       }
       case 'boolean':
-        result[key] = !!value;
+        // A string "false"/"0" is a false flag, not a truthy string: callers
+        // that serialise arguments must not flip e.g. active:false to true.
+        result[key] = typeof value === 'string' ? !['false', '0', ''].includes(value.trim().toLowerCase()) : !!value;
         break;
       case 'enum':
         if (!spec.enum?.includes(value as string)) {

@@ -102,6 +102,7 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'pages/chat/services/PersonaAdapter.ts', scope: 'PersonaAdapter.mapBackendMessage', signal: 'card:tool_approval', why: 'Renderer maps a delivered card.' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_question', why: 'Renderer projects an existing row it does not already show (same id).' },
   { file: 'pages/chat/services/ApprovalTranscriptProjector.ts', scope: 'ApprovalTranscriptProjector.project', signal: 'card:tool_approval', why: 'Renderer projects an existing row it does not already show (same id).' },
+  { file: 'pages/chat/components/sidedock/ForYouPanel.vue', scope: 'questionMessage', signal: 'card:tool_question', why: 'For You renders an existing decision by its id; answers settle once through ChatDecisions -> DecisionService (duplicate refused).' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_question', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_approval', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
 ];

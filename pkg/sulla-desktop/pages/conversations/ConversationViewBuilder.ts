@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { ConversationMemberNames } from './ConversationMemberNames';
 import type { ConversationMessageData, ConversationThreadProjection } from './ConversationProjection';
 import type { AvatarTone, InvitedView, MessageView, PersonView, PresenceClass, RelayState, ThreadView } from './ConversationScreenStore';
 
@@ -30,14 +31,19 @@ const CONTROL_TEXT: Record<string, string> = {
  * Pure: no IPC and no Vue, so the mapping rules can be tested directly.
  */
 export class ConversationViewBuilder {
+  private readonly names: ConversationMemberNames;
+
   constructor(
-    private readonly people: readonly DirectoryPerson[],
+    people: readonly DirectoryPerson[],
     private readonly userId: string,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+  ) {
+    this.names = new ConversationMemberNames().add(people);
+  }
 
+  /** The member's real directory name, or "Member". A missing name or one that only echoes the id is never shown. */
   displayName(id: string): string {
-    return this.people.find(person => person.userId === id)?.displayName ?? 'Organization member';
+    return this.names.nameOf(id);
   }
 
   initials(label: string): string {
@@ -73,11 +79,12 @@ export class ConversationViewBuilder {
     const presenceClass = this.presenceClass(entry.presence);
     // The directory reports an agent host (online or not) or names the member's agent.
     const hasAgent = typeof entry.agentHostOnline === 'boolean' || !!entry.agentName;
+    const name = this.displayName(entry.userId);
     return {
       id: entry.userId,
-      name: entry.displayName,
-      firstName: entry.displayName.split(/\s+/)[0] || entry.displayName,
-      initials: this.initials(entry.displayName),
+      name,
+      firstName: name.split(/\s+/)[0] || name,
+      initials: this.initials(name),
       tone: this.tone(entry.userId),
       presence: entry.presence ?? '',
       presenceClass,
@@ -85,7 +92,7 @@ export class ConversationViewBuilder {
       role: typeof entry.role === 'string' ? entry.role.charAt(0).toUpperCase() + entry.role.slice(1) : '',
       agentOnline: !!entry.agentHostOnline,
       hasAgent,
-      agentName: hasAgent ? (entry.agentName ?? (entry.userId === this.userId ? 'Your agent' : `${entry.displayName.split(/\s+/)[0]}'s agent`)) : '',
+      agentName: hasAgent ? (entry.agentName ?? (entry.userId === this.userId ? 'Your agent' : `${name.split(/\s+/)[0]}'s agent`)) : '',
     };
   }
 

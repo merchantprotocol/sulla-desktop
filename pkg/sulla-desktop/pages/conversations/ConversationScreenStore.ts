@@ -2,9 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { reactive } from 'vue';
-
-export const CONV_STORE = Symbol('conversations-screen-store');
+import { reactive, shallowRef } from 'vue';
 
 /** One row in the org switcher, from the org conversations IPC. `gradient` is the org chip background. */
 export interface OrgView { id: string; name: string; initials: string; memberCount: number; gradient: string }
@@ -67,7 +65,9 @@ export interface ConvState {
  */
 export class ConversationScreenStore {
   readonly s = reactive<ConvState>({ org: '', listTab: 'threads', query: '', segment: 'all', thread: null, orgMenu: false, infoOpen: false });
-  private snapshot: LiveSnapshot | null = null;
+  // A shallow ref so every view that reads the snapshot re-renders when the root publishes a new one.
+  private readonly live = shallowRef<LiveSnapshot | null>(null);
+  private get snapshot(): LiveSnapshot | null { return this.live.value; }
 
   /** Root hooks: send a message, switch the active org, open a direct conversation, open Secretary Mode. */
   sendHandler: ((text: string) => void) | null = null;
@@ -77,7 +77,7 @@ export class ConversationScreenStore {
   secretaryHandler: (() => void) | null = null;
 
   setLive(snapshot: LiveSnapshot | null): void {
-    this.snapshot = snapshot;
+    this.live.value = snapshot;
     if (snapshot) this.s.org = snapshot.orgId;
     if (this.s.thread && !this.threads().some(thread => thread.id === this.s.thread)) this.s.thread = null;
   }
@@ -172,6 +172,6 @@ export class ConversationScreenStore {
     this.directHandler = null;
     this.groupHandler = null;
     this.secretaryHandler = null;
-    this.snapshot = null;
+    this.live.value = null;
   }
 }

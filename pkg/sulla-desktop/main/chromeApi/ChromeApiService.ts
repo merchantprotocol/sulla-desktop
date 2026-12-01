@@ -456,7 +456,7 @@ export class ChromeApiService implements ChromeApi {
         // Go through the registry (not the view manager directly) so the tab
         // shows up in the tab strip, can be closed from the UI, and is
         // covered by the agent-tab cap. The registry creates the view.
-        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport });
+        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active !== false });
 
         if (props.active !== false) {
           this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));

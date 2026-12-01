@@ -480,6 +480,7 @@ export class PersonaAdapter {
         return;
       }
       hopMarks.ipcSendIssued = performance.now() - hopOrigin;
+      this.writeSendHop(this.controller.thread.value.id, { ...hopMarks }, undefined, 'ipcSendIssued');
       this.pendingSendHop = { threadId: this.controller.thread.value.id, marks: hopMarks, origin: hopOrigin, messageCount: this.ci.messages.value.length, route: 'sent_fresh' };
       if (this.supportOptions.supportSendBlocked) throw new Error('Remote support readiness has expired.');
       const sendPath = await this.ci.send(selection, resolved.length ? resolved : undefined, humanSend);
@@ -546,11 +547,13 @@ export class PersonaAdapter {
     }
   }
 
-  private writeSendHop(threadId: string, marks: Record<string, number>, route: HumanSendPath): void {
+  /** `stage` marks an interim line written before the send settles (e.g. when the IPC send is issued). */
+  private writeSendHop(threadId: string, marks: Record<string, number>, route: HumanSendPath | undefined, stage?: 'ipcSendIssued'): void {
     ipcRenderer.send('send-hop:log', {
       threadId,
       messageCount: this.controller.messages.value.length,
-      route,
+      ...(route ? { route } : {}),
+      ...(stage ? { stage } : {}),
       marks,
     });
   }

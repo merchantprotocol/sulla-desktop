@@ -10,6 +10,7 @@
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 
 import type { GuestBridge } from '@pkg/main/browserTabs/GuestBridge';
+import type { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import type { TabRecord } from '@pkg/main/browserTabs/TabRegistry';
 import type { ToolResponse } from '../base';
 
@@ -49,7 +50,7 @@ function formatTabLine(t: TabRecord): string {
   return `  - \`${ t.assetId }\` "${ t.title }" (${ t.url })`;
 }
 
-export async function resolveBridge(assetId?: string): Promise<BridgeResolution | ToolResponse> {
+export async function resolveBridge(assetId: string | undefined, caller: TabCaller): Promise<BridgeResolution | ToolResponse> {
   const all = tabRegistry.list();
 
   if (all.length === 0) {
@@ -67,11 +68,11 @@ export async function resolveBridge(assetId?: string): Promise<BridgeResolution 
     return { bridge, assetId };
   };
 
-  // No assetId provided — use the active tab, or the only open one.
+  // No assetId provided — use the caller's own tab, else the active or only
+  // open tab when it isn't another agent's (the registry decides).
   if (!assetId?.trim()) {
-    const activeId = tabRegistry.getActiveAssetId();
-    if (activeId && all.some(t => t.assetId === activeId)) return requireBridge(activeId);
-    if (all.length === 1) return requireBridge(all[0].assetId);
+    const defaultId = tabRegistry.defaultTabFor(caller);
+    if (defaultId) return requireBridge(defaultId);
 
     const list = all.map(formatTabLine).join('\n');
     return {

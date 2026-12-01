@@ -103,4 +103,53 @@ describe('ConversationChannelMessageNormalizer', () => {
     });
     expect(normalizer.normalizePinResult({ pinnedAt: null })).toEqual({ pinnedAt: null });
   });
+
+  describe('Cloud agent-to-agent sender and recipient', () => {
+    const cloudCard = { registrationId: 'agent-1', displayName: 'Release Manager', ownerDisplayName: 'Jo Owner', deviceId: 'device-abcdef123456', deviceLabel: 'Studio Mac' };
+
+    it('keeps the sender agent, owner person and device plus the recipient agent from the Cloud DTO', () => {
+      // risk: data accuracy; the approved A2A card shows who sent it, from which device, to which agent
+      const message = new ConversationChannelMessageNormalizer().normalizeMessage(rawMessage({
+        agentCard: cloudCard,
+        recipientAgentId: 'agent-2',
+        recipient: { registrationId: 'agent-2', displayName: 'QA Manager' },
+      }), scope);
+
+      expect(message?.a2a).toEqual({
+        sender: { registrationId: 'agent-1', agentName: 'Release Manager', ownerDisplayName: 'Jo Owner', deviceId: 'device-abcdef123456', deviceLabel: 'Studio Mac' },
+        recipient: { registrationId: 'agent-2', agentName: 'QA Manager' },
+      });
+    });
+
+    it('drops sender metadata whose registration is not the authoring agent', () => {
+      // risk: provenance; a message must not be able to present itself as sent by another agent
+      const normalizer = new ConversationChannelMessageNormalizer();
+      expect(normalizer.normalizeMessage(rawMessage({ agentCard: { ...cloudCard, registrationId: 'agent-other' } }), scope)?.a2a).toBeUndefined();
+      expect(normalizer.normalizeMessage(rawMessage({ authorAgentId: null, agentCard: cloudCard }), scope)?.a2a).toBeUndefined();
+      expect(normalizer.normalizeMessage(rawMessage({ agentCard: { ...cloudCard, deviceId: '' } }), scope)?.a2a).toBeUndefined();
+      expect(normalizer.normalizeMessage(rawMessage({ agentCard: { ...cloudCard, ownerDisplayName: { html: '<b>x</b>' } } }), scope)?.a2a).toBeUndefined();
+      expect(normalizer.normalizeMessage(rawMessage({ agentCard: { ...cloudCard, displayName: 'x'.repeat(257) } }), scope)?.a2a).toBeUndefined();
+    });
+
+    it('keeps null display names as null and hides a recipient name whose echoed id disagrees', () => {
+      // risk: data accuracy; unknown names must not be invented and a mismatched recipient must not be labelled
+      const message = new ConversationChannelMessageNormalizer().normalizeMessage(rawMessage({
+        agentCard: { ...cloudCard, displayName: null, ownerDisplayName: '  ', deviceLabel: null },
+        recipientAgentId: 'agent-2',
+        recipient: { registrationId: 'agent-3', displayName: 'Impostor' },
+      }), scope);
+
+      expect(message?.a2a).toEqual({
+        sender: { registrationId: 'agent-1', agentName: null, ownerDisplayName: null, deviceId: 'device-abcdef123456', deviceLabel: null },
+        recipient: { registrationId: 'agent-2', agentName: null },
+      });
+    });
+
+    it('keeps hostile markup in names as plain strings for text-only rendering', () => {
+      // risk: security; names are data, never HTML
+      const hostile = '<img src=x onerror=alert(1)>';
+      const message = new ConversationChannelMessageNormalizer().normalizeMessage(rawMessage({ agentCard: { ...cloudCard, displayName: hostile } }), scope);
+      expect(message?.a2a?.sender.agentName).toBe(hostile);
+    });
+  });
 });

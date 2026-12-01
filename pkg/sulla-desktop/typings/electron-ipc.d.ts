@@ -309,6 +309,7 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:create': (input: import('@pkg/main/ConversationServersCloudClient').CreateConversationServerInput) => Record<string, unknown>;
   'conversation-servers:channels': (serverId: string) => import('@pkg/main/ConversationServersCloudClient').ConversationChannelSummary[];
   'conversation-servers:members': (serverId: string) => { userId: string; role: string }[];
+  'conversation-servers:channel-agents': (input: { serverId: string; channelId: string }) => import('@pkg/shared/conversationServerA2a').ChannelAgent[];
   'conversation-servers:channel-preference': (input: { serverId: string; channelId: string }) => { level: import('@pkg/main/ConversationServersCloudClient').ConversationServerNotificationLevel; preference: import('@pkg/main/ConversationServersCloudClient').ConversationServerNotificationLevel | null; channelOverride: import('@pkg/main/ConversationServersCloudClient').ConversationServerNotificationLevel | null; serverDefault: import('@pkg/main/ConversationServersCloudClient').ConversationServerNotificationLevel };
   'conversation-servers:set-default': (input: { serverId: string; level: import('@pkg/main/ConversationServersCloudClient').ConversationServerNotificationLevel }) => Record<string, unknown>;
   'conversation-servers:set-channel-notification': (input: { serverId: string; channelId: string; level: import('@pkg/main/ConversationServersCloudClient').ConversationServerNotificationLevel | null }) => Record<string, unknown>;
@@ -326,6 +327,11 @@ export interface IpcMainInvokeEvents {
   'conversation-servers:send-message': (input: { serverId: string; channelId: string; body: string }) => Record<string, unknown>;
   'conversation-servers:read': (input: { serverId: string; channelId: string; seq: number }) => Record<string, unknown>;
   'conversation-servers:unread': (serverId: string) => Record<string, unknown>;
+
+  // Conversations Discover (S4): listed public servers, self-join, invite redemption.
+  'conversation-servers:discover': () => import('@pkg/main/ConversationServersCloudClient').ConversationDiscoverServer[];
+  'conversation-servers:join': (serverId: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
+  'conversation-servers:accept-invite': (token: string) => import('@pkg/shared/conversationDiscoveryContract').ConversationDiscoveryMembershipOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };

@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ConversationMessageData } from './ConversationProjection';
 import { ConversationViewBuilder, type DirectoryPerson } from './ConversationViewBuilder';
+import { DirectoryPersonNormalizer } from './DirectoryPersonNormalizer';
 
 const people: DirectoryPerson[] = [
   { userId: 'u-me', displayName: 'Ada Lovelace', presence: 'online', agentHostOnline: true, role: 'owner' },
@@ -84,5 +85,32 @@ describe('ConversationViewBuilder', () => {
     const view = builder.thread({ id: 'c1', kind: 'agent_thread', title: 'Grace Hopper', participantIds: ['u-me', 'u-two'], messages: [message({ from: { userId: 'u-two', agentId: 'a2' } })], latest: 'hello', unread: 2 });
 
     expect(view).toMatchObject({ title: 'Your agent and Grace\'s agent', withId: 'u-two', unread: 2, latest: 'hello' });
+  });
+
+  it('never shows a raw id for a directory row that has no name, in People rows, titles, previews or authors', () => {
+    // risk: data accuracy / privacy; a nameless directory row (normalised to its id) must read "Member", never a UUID
+    const uuid = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+    const raw = new DirectoryPersonNormalizer().normalize({ id: uuid });
+    const nameless = new ConversationViewBuilder([...people, raw, { userId: 'u-blank', displayName: '  ' }], 'u-me', () => NOW);
+    const fromNameless = message({ from: { userId: uuid }, to: [{ userId: 'u-me' }, { userId: 'u-two' }] });
+
+    const row = nameless.person(raw);
+    const thread = nameless.thread({ id: 'c9', kind: 'agent_thread', title: 'Agent conversation', participantIds: ['u-me', uuid], messages: [fromNameless], latest: 'hello', unread: 0 });
+    const views = [
+      row.name, row.firstName, row.initials, row.agentName,
+      thread.title, thread.latest,
+      nameless.preview(fromNameless, 'group'),
+      nameless.message(fromNameless).name,
+      nameless.message(message({ from: { userId: uuid, agentId: 'a9' } })).actsFor,
+      nameless.message(message({ kind: 'control', control: { action: 'halt' }, from: { userId: uuid } })).text,
+      nameless.displayName('u-blank'),
+    ];
+
+    expect(views.join(' ')).not.toContain(uuid);
+    expect(row).toMatchObject({ name: 'Member', initials: 'M' });
+    expect(nameless.preview(fromNameless, 'group')).toBe('Member: hello');
+    expect(nameless.message(fromNameless).name).toBe('Member');
+    expect(nameless.displayName('u-blank')).toBe('Member');
+    expect(nameless.displayName('u-two')).toBe('Grace Hopper');
   });
 });

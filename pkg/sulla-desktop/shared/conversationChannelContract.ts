@@ -15,6 +15,25 @@ export type ConversationChannelAgentCard = {
   status: 'stored';
 };
 
+/**
+ * Sender and recipient metadata Cloud returns on an agent-to-agent message (ChannelMessageDto
+ * `agentCard`, `recipientAgentId`, `recipient`). Display names are Cloud-attested strings and must
+ * be rendered as text only. Cloud does not report the recipient's device.
+ */
+export type ConversationChannelA2aParties = {
+  sender: {
+    registrationId: string;
+    agentName: string | null;
+    ownerDisplayName: string | null;
+    deviceId: string;
+    deviceLabel: string | null;
+  };
+  recipient: {
+    registrationId: string;
+    agentName: string | null;
+  } | null;
+};
+
 /** Normalized reaction state; Cloud's `reactedByMe` field is exposed as `reacted`. */
 export type ConversationChannelReaction = {
   emoji: string;
@@ -32,6 +51,7 @@ export type ConversationChannelMessage = {
   body: string;
   createdAt: string;
   agentCard?: ConversationChannelAgentCard;
+  a2a?: ConversationChannelA2aParties;
   threadRootId?: string | null;
   replyCount?: number;
   reactions?: ConversationChannelReaction[];
