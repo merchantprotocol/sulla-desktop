@@ -15,6 +15,7 @@ import { CompletionKey } from '../app/Services/CompletionKey';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
+import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
@@ -663,7 +664,7 @@ export class BackendGraphWebSocketService {
     const localThreadId = envelope.localThreadId;
     // Remote Cloud roots are mapped by the listener to a dedicated local thread.
     // Never resolve a bare agent name here: that can pick the human's current chat.
-    const target: AgentInboxTarget = { channel: localAgentId, threadId: localThreadId, agentId: localAgentId };
+    const target = this.remoteA2aInboxTarget(localAgentId, localThreadId);
     const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
     const messageId = stop
       ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
@@ -693,7 +694,7 @@ export class BackendGraphWebSocketService {
       };
     const receipt = await this.agentInbox.receive({
       envelope: inboxEnvelope,
-      target: { ...target, agentId: localAgentId },
+      target,
     }, { returnAfterDurableEnqueue: true });
     if (receipt !== 'duplicate') {
       const metadata = stop
@@ -705,15 +706,21 @@ export class BackendGraphWebSocketService {
           cloudMessageId: stop.cloudMessageId,
         } }
         : { remoteA2a: envelope as A2aInboundEnvelope };
-      this.emitMessage(localAgentId, 'remote_a2a_card', { threadId: localThreadId, metadata });
+      this.emitMessage(target.channel, 'remote_a2a_card', { threadId: localThreadId, metadata });
     }
     return receipt;
+  }
+
+  /** The registered `sulla` agent is the default Sulla chat (channel and graph `sulla-desktop`); others keep their own id. */
+  private remoteA2aInboxTarget(localAgentId: string, localThreadId: string): AgentInboxTarget {
+    const route = new LocalA2aAgentIdentity().inboxRoute(localAgentId);
+    return { channel: route.channel, threadId: localThreadId, agentId: route.graphAgentId };
   }
 
   /** Durably surfaces a permanent poison-message skip in its isolated local A2A thread. */
   async surfaceRemoteA2aSkipNotice(notice: RemoteA2aSkipNotice): Promise<void> {
     const value = this.validateRemoteA2aSkipNotice(notice);
-    const target: AgentInboxTarget = { channel: value.localAgentId, threadId: value.localThreadId, agentId: value.localAgentId };
+    const target = this.remoteA2aInboxTarget(value.localAgentId, value.localThreadId);
     const messageId = `cloud-a2a-skip:${ encodeURIComponent(value.serverId) }:${ encodeURIComponent(value.channelId) }:${ encodeURIComponent(value.cloudMessageId) }:${ encodeURIComponent(value.localAgentId) }`;
     await this.agentInbox.receive({
       target,
