@@ -6,19 +6,11 @@
 import type { Message, SullaMessage } from '../../models/Message';
 
 /**
- * Decides whether two assistant prose texts say the same thing. Pure and
+ * Decides whether a later reply fully contains an earlier one. Pure and
  * deterministic: markdown, markup and whitespace are ignored, case folds.
+ * Lossless by design: a match never drops text the later reply lacks.
  */
 export class ReplyTextSimilarity {
-  constructor(
-    /** A shared opening must cover this share of the shorter text. */
-    private readonly prefixShare = 0.8,
-    /** Shared words must cover this share of the longer text. */
-    private readonly tokenShare = 0.9,
-    /** Below this many normalized characters only an exact match counts. */
-    private readonly minFuzzyLength = 20,
-  ) {}
-
   normalize(text: string): string {
     return text
       .replace(/<[^>\n]+>/g, ' ')
@@ -30,16 +22,14 @@ export class ReplyTextSimilarity {
       .toLowerCase();
   }
 
-  /** True when one text restates the other. */
-  restates(a: string, b: string): boolean {
-    const left = this.normalize(a);
-    const right = this.normalize(b);
-    if (!left || !right) return false;
-    if (left === right) return true;
-    const shorter = Math.min(left.length, right.length);
-    if (shorter < this.minFuzzyLength) return false;
-    if (this.commonPrefixLength(left, right) >= shorter * this.prefixShare) return true;
-    return this.tokenOverlap(left, right) >= this.tokenShare;
+  /** True when `later` repeats all of `earlier`: identical, or `later` opens
+   * with the whole of `earlier` and only adds text after a word boundary. */
+  containedIn(earlier: string, later: string): boolean {
+    const head = this.normalize(earlier);
+    const full = this.normalize(later);
+    if (!head || !full.startsWith(head)) return false;
+    if (full.length === head.length) return true;
+    return full[head.length] === ' ' || /[^\p{L}\p{N}]$/u.test(head);
   }
 
   /** True only for the same normalized text. */
@@ -47,54 +37,26 @@ export class ReplyTextSimilarity {
     const left = this.normalize(a);
     return !!left && left === this.normalize(b);
   }
-
-  private commonPrefixLength(a: string, b: string): number {
-    const limit = Math.min(a.length, b.length);
-    let index = 0;
-    while (index < limit && a[index] === b[index]) index++;
-    return index;
-  }
-
-  /** Multiset word overlap measured against the longer text, so a short
-   * interim note is not "covered" just because the final answer repeats it. */
-  private tokenOverlap(a: string, b: string): number {
-    const left = this.tokens(a);
-    const right = this.tokens(b);
-    const longer = Math.max(left.length, right.length);
-    if (!longer) return 0;
-    const counts = new Map<string, number>();
-    for (const token of left) counts.set(token, (counts.get(token) ?? 0) + 1);
-    let shared = 0;
-    for (const token of right) {
-      const count = counts.get(token) ?? 0;
-      if (count > 0) {
-        shared++;
-        counts.set(token, count - 1);
-      }
-    }
-    return shared / longer;
-  }
-
-  private tokens(text: string): string[] {
-    return text.split(/[^\p{L}\p{N}']+/u).filter(Boolean);
-  }
 }
 
 /**
  * Standard/Detailed view: when a model restates the same answer in a later
  * bubble of the same turn, hide the earlier interim copy. Only settled
  * interim prose bubbles are ever hidden; finals, live streams, cards and
- * anything across a user message are left alone.
+ * anything across a user message are left alone. While a run is live its
+ * current turn has no final yet, so only the identical-consecutive rule runs
+ * there (on settled interims); earlier, closed turns are unaffected.
  */
 export class RestatedReplyFilter {
   constructor(private readonly similarity = new ReplyTextSimilarity()) {}
 
-  hiddenIds(messages: readonly Message[]): ReadonlySet<string> {
+  hiddenIds(messages: readonly Message[], runIsLive = false): ReadonlySet<string> {
     const hidden = new Set<string>();
+    const liveTurnStart = runIsLive ? this.lastUserIndex(messages) + 1 : messages.length;
     let interims: SullaMessage[] = [];
     let previousProse: Message | undefined;
 
-    for (const message of messages) {
+    for (const [index, message] of messages.entries()) {
       if (message.kind === 'user') {
         interims = [];
         previousProse = undefined;
@@ -108,15 +70,22 @@ export class RestatedReplyFilter {
           hidden.add(previousProse.id);
         }
         interims.push(message);
-      } else if (message.kind === 'sulla' && message.replyDisposition === 'final') {
+      } else if (message.kind === 'sulla' && message.replyDisposition === 'final' && index < liveTurnStart) {
         for (const interim of interims) {
-          if (this.similarity.restates(interim.text, message.text)) hidden.add(interim.id);
+          if (this.similarity.containedIn(interim.text, message.text)) hidden.add(interim.id);
         }
         interims = [];
       }
       previousProse = message;
     }
     return hidden;
+  }
+
+  private lastUserIndex(messages: readonly Message[]): number {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index].kind === 'user') return index;
+    }
+    return -1;
   }
 
   /** Assistant reply bubbles; every other card kind is never touched. */

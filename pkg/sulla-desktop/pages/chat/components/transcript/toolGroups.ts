@@ -81,7 +81,7 @@ export class TranscriptReporting {
     const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages, runIsLive) : undefined;
     // Standard/Detailed show every streamed segment, so an interim bubble the
     // model restated in its final answer would read as a duplicate reply.
-    const restatedIds = this.showsStreamingText(level) ? this.restatedReplyFilter.hiddenIds(messages) : undefined;
+    const restatedIds = this.showsStreamingText(level) ? this.restatedReplyFilter.hiddenIds(messages, runIsLive) : undefined;
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);

@@ -13,8 +13,8 @@ const similarity = new ReplyTextSimilarity();
 const ANSWER = 'The build failed because the lockfile pins an old version of the parser. ' +
   'I updated the lockfile, reran the checks, and everything passes now.';
 
-function projectedIds(messages: readonly Message[], level: 'fatal' | 'info' | 'debug'): string[] {
-  return reporting.standardEntries(messages, level, () => true, [], false)
+function projectedIds(messages: readonly Message[], level: 'fatal' | 'info' | 'debug', runIsLive = false): string[] {
+  return reporting.standardEntries(messages, level, () => true, [], runIsLive)
     .filter(entry => entry.kind === 'card')
     .map(entry => entry.sourceId);
 }
@@ -39,14 +39,21 @@ const question: Message = {
 describe('ReplyTextSimilarity', () => {
   it('treats markdown, case and whitespace differences as the same text', () => {
     // risk: a cosmetic re-render of the same answer slips past the check and shows twice.
-    expect(similarity.restates(`**The build failed** because\n\nthe lockfile pins an old version.`,
+    expect(similarity.containedIn(`**The build failed** because\n\nthe lockfile pins an old version.`,
       'the build failed because the lockfile pins an `old` version.')).toBe(true);
   });
 
-  it('does not match different answers or a short note the final merely repeats', () => {
-    // risk: real, distinct narration disappears from the transcript.
-    expect(similarity.restates('I will inspect the CI logs first.', ANSWER)).toBe(false);
-    expect(similarity.restates('Done.', 'Done. The deploy is live and smoke tests pass.')).toBe(false);
+  it('never treats a negated answer as a restatement', () => {
+    // risk: hiding "ready" when the final says "not ready" shows the user the wrong outcome.
+    expect(similarity.containedIn('The deployment is ready.', 'The deployment is not ready.')).toBe(false);
+    expect(similarity.containedIn('The deployment is not ready.', 'The deployment is ready.')).toBe(false);
+  });
+
+  it('only matches when the later text contains all of the earlier text', () => {
+    // risk: an interim with information the final lacks disappears.
+    expect(similarity.containedIn(`${ANSWER} Rollback is still needed.`, ANSWER)).toBe(false);
+    expect(similarity.containedIn(ANSWER, `${ANSWER} I also opened PR #42.`)).toBe(true);
+    expect(similarity.containedIn('Deploy', 'Deployment finished.')).toBe(false);
   });
 });
 
@@ -58,21 +65,41 @@ describe('Standard/Detailed hide restated interim replies', () => {
     expect(projectedIds(messages, level)).toEqual(['u', 'question', 'done']);
   });
 
-  it('hides an interim bubble when the final answer opens with the same text', () => {
-    // risk: a restated answer with a small tail edit still shows twice.
+  it('hides an interim bubble when the final answer repeats all of it and adds more', () => {
+    // risk: a restated answer with an added tail still shows twice.
     const messages = [user('u', 100), interim('copy', 200, ANSWER),
-      final('done', 300, `${ANSWER.slice(0, 120)} I also opened PR #42 with the fix.`)];
+      final('done', 300, `${ANSWER} I also opened PR #42 with the fix.`)];
 
     expect(projectedIds(messages, 'info')).toEqual(['u', 'done']);
   });
 
-  it('hides an interim bubble that is a near copy with reordered wording', () => {
-    // risk: a lightly reworded restatement still reads as a duplicate.
-    const reworded = 'I updated the lockfile, reran the checks, and everything passes now. ' +
-      'The build failed because the lockfile pins an old version of the parser.';
-    const messages = [user('u', 100), interim('copy', 200, ANSWER), final('done', 300, reworded)];
+  it('keeps an interim bubble that has text the final answer lacks', () => {
+    // risk: lossy hiding drops a caveat that only the interim mentioned.
+    const messages = [user('u', 100), interim('caveat', 200, `${ANSWER} Rollback is still needed on staging.`),
+      final('done', 300, ANSWER)];
 
-    expect(projectedIds(messages, 'info')).toEqual(['u', 'done']);
+    expect(projectedIds(messages, 'info')).toEqual(['u', 'caveat', 'done']);
+  });
+
+  it('keeps an interim bubble the final answer contradicts', () => {
+    // risk: the user sees only one side of a reversed conclusion and misses that it changed.
+    const messages = [user('u', 100), interim('ready', 200, 'The deployment is ready.'),
+      final('done', 300, 'The deployment is not ready.')];
+
+    expect(projectedIds(messages, 'info')).toEqual(['u', 'ready', 'done']);
+  });
+
+  it('while the run is live, only collapses identical settled narration in the current turn', () => {
+    // risk: bubbles of a running turn vanish or reshuffle before the turn has finished.
+    const narration = 'Checking the deploy logs now.';
+    const closed = [user('u1', 100), interim('old-copy', 200, ANSWER), final('old-done', 300, ANSWER)];
+    const current: Message[] = [
+      user('u2', 400), interim('first', 500, narration), interim('second', 600, narration),
+      { id: asMessageId('live'), kind: 'streaming', createdAt: 700, startedAt: 700, text: narration },
+    ];
+
+    expect([...filter.hiddenIds([...closed, ...current], true)].sort()).toEqual(['first', 'old-copy']);
+    expect(projectedIds([...closed, ...current], 'info', true)).toEqual(['u1', 'old-done', 'u2', 'second', 'live']);
   });
 
   it('keeps interim narration whose content differs from the final answer', () => {
