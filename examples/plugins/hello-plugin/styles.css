@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Every color and font comes from the host theme (theme.tokens). The fallbacks
+   only apply if the page is opened outside Sulla. */
+:root {
+  color-scheme: light dark;
+  font-family: var(--font-body, system-ui, -apple-system, sans-serif);
+  color: var(--text, #1f2328);
+  background: var(--surface-1, #ffffff);
+}
+body { margin: 0; padding: 14px; font-size: 13px; line-height: 1.45; }
+h1 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.muted { color: var(--text-muted, #656d76); }
+.notice { margin: 10px 0; padding: 10px 12px; border-radius: 8px; background: var(--surface-2, #f6f8fa); }
+.notice.error { color: var(--danger, #cf222e); }
+ul.agents { list-style: none; margin: 12px 0 0; padding: 0; }
+ul.agents li { padding: 10px 0; border-bottom: 1px solid var(--border-muted, #d8dee4); }
+.row { display: flex; align-items: center; gap: 8px; }
+.label { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2, #f6f8fa); }
+.status.running { color: var(--accent, #0969da); }
+.status.blocked, .status.failed { color: var(--danger, #cf222e); }
+.checkin { margin: 4px 0 0; }
+button {
+  font: inherit; font-size: 12px; cursor: pointer; padding: 3px 10px; border-radius: 6px;
+  color: var(--accent, #0969da); background: transparent; border: 1px solid var(--border-muted, #d8dee4);
+}
+button:disabled { opacity: .5; cursor: default; }
+label.setting { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
