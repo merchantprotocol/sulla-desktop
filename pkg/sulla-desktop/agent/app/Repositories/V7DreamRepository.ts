@@ -31,6 +31,7 @@ export class V7DreamRepository implements V7DreamStore, DuplicateSweepStore {
 
   async loadWindow(window: DreamWindow, limits: { episodes: number; items: number }): Promise<DreamBatch> {
     // Newest rows win when a window overflows the limits; returned oldest first.
+    // Items are current-state only: an edited or retired item's old version never reaches the dream prompt.
     const [episodes, items] = await Promise.all([
       this.client.query<DreamEpisode>(
         `SELECT id, ts, source, text, keys, sentiment FROM (
@@ -44,6 +45,7 @@ export class V7DreamRepository implements V7DreamStore, DuplicateSweepStore {
         `SELECT id, kind, ptype, text, why, scope, origin, ts, supersedes FROM (
            SELECT id, kind, ptype, text, why, scope, origin, ts, supersedes FROM subject_memory.items
             WHERE ts >= $1 AND ts < $2 AND coalesce(worker, '') <> $3
+              AND retired_ts IS NULL AND superseded_ts IS NULL
             ORDER BY ts DESC LIMIT $4) recent
           ORDER BY ts ASC, id ASC`,
         [window.fromTs, window.toTs, DREAMER_WORKER, limits.items],
