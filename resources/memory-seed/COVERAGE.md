@@ -100,7 +100,7 @@ account ids with `sulla vault/list_accounts '{}'`.
    Relies on: `sulla browser/tab`, `browser/snapshot`, `browser/click`, `browser/fill`, `browser/screenshot`, `browser/monitor_network` (`watch_errors`), `sulla vault/autofill` for logins, the built-in `ui-test-manager` agent with the `ui-test-issues` return contract.
    Closes: "test the whole app in the browser and fix what's broken", "log in to staging and walk through signup".
 9. **the Everyday work memory pack's `sulla-handle-email` skill, if installed**: triage an inbox, draft replies, and send in batches. Send requested mail after verifying the exact recipients and content; keep secrets and private user data out of the message.
-   Relies on: email integrations through the proxy (`gmail`, `microsoft_outlook`, `smtp`, `sendgrid_email`, `resend`, `postmark` are in the catalog), exact-recipient and content checks for requested sends, `sulla applescript/execute` as the Mac Mail fallback.
+   Relies on: email integrations through the proxy (`gmail`, `microsoft_outlook`, `smtp`, `sendgrid_email`, `resend`, `postmark` are in the catalog), `sulla applescript/execute` as the Mac Mail fallback.
    Closes: "draft a reply to this customer email", "go through my inbox", "send these emails five at a time", "send that through Mail on my Mac".
 10. **`sulla-run-an-app-locally`**: build and run an app or dev stack in a container, seed it with test data, open it, and stop it cleanly.
     Relies on: `sulla docker/build`, `docker/run`, `docker/logs`, `docker/exec`, `docker/stop`, `sulla browser/tab`.
@@ -141,7 +141,7 @@ account ids with `sulla vault/list_accounts '{}'`.
 22. **`sulla-control-mac-apps`**: tested AppleScript recipes for Reminders, Calendar, Notes, Finder, Music and appearance, plus how to read the audit log.
     Relies on: `sulla applescript/execute`, `applescript/audit_log`, `sulla-host-vs-vm`.
     Closes: "add this to my Reminders app", "open this folder in Finder" (both partial today).
-23. **the Everyday work memory pack's `sulla-build-a-browser-extension` skill, if installed**: build, load, test and package a browser extension, and prepare a store listing. Uploading waits for the human.
+23. **the Everyday work memory pack's `sulla-build-a-browser-extension` skill, if installed**: build, load, test and package a browser extension, and prepare a store listing. Store upload uses the human's developer-account sign-in.
     Relies on: `sulla-ship-a-code-change` (proposed above), `sulla meta/exec` to package, `sulla browser/tab` to test.
     Closes: "build a Chrome extension from this mockup", "package the extension and update the store listing".
 24. **`sulla-inventory-the-network`**: list devices on the local network and check one device, with the human's consent.

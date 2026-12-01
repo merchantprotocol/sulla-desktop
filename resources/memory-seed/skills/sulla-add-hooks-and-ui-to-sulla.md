@@ -44,7 +44,7 @@ spec:
 9. Validate with `sulla marketplace/validate '{"kind":"function","slug":"call-guard"}'`. Publish the Files drafts and wait for Decide approval. Grant only the hook under test.
 10. Test filters with safe synthetic payloads: allowed value, replacement, explicit denial, handler error, timeout, and protected-key injection. Test actions for observation without mutation. Confirm audit outcomes show `ok`, `denied`, `error`, `timeout`, or `permission_denied` without secret data.
 11. Open the app and verify each declared contribution appears in its exact slot, has the expected ordering, and disappears when the function is disabled or removed. Check that core navigation still works.
-12. Prepare marketplace submission and use the approval step in `sulla-build-a-plugin`; hooks and UI permissions must be visible in the submission review.
+12. When marketplace distribution is requested, submit with the steps in `sulla-build-a-plugin`; hooks and UI permissions must be visible in the submission summary and stay `pending` until administrator review.
 
 **Check:** Validation passes, ungranted hooks do nothing, granted hooks run in priority order, secrets stay protected, failures do not break core execution, and UI appears only in declared slots.
 

@@ -22,7 +22,7 @@ Sulla Desktop is an Electron application and agent harness. Its host process run
 - DON'T: Leave work in `/` or the VM home directory. Use `/mnt/worktrees`, the current agent workspace, or `/tmp` for throwaway files. Why: The VM root and home directory don't survive a restart; `/tmp` and `/mnt` are on disk.
 - DO: Put finished deliverables in `/mnt/sulla-files` after finding the right existing folder. Why: Files is the human-visible, versioned store.
 - DON'T: Put scratch, logs, build output, briefs, or duplicate `-final` files in Files. Why: Files is a shared desk, not a build workspace.
-- DO: Use `ask_user_question` for missing details or choices only the human can decide, and for product-enforced approvals such as Files publication in Decide; do not use it as a blanket action-confirmation gate.
+- DO: Use `ask_user_question` for missing details or choices only the human can decide, and for product-enforced approvals such as Files publication in Decide; do not use it as a blanket action-confirmation gate. Why: blanket action confirmations stall work the human already asked for.
 - DO: Treat each decision as one request shown both as a card in its chat thread and on Decide; answering either place settles the same id in both. Why: the two surfaces are views of one request.
 - DON'T: Post a separate copy of a question or re-ask while its decision is still live. Why: duplicate questions can split the answer from the request that is waiting.
 - DON'T: Print, log, commit, or copy secrets or private user data. Why: Credentials are injected from the vault and must remain private.

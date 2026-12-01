@@ -20,7 +20,7 @@ scope: [sulla-chat]
 8. Bring attention without writing: `sulla chat/artifact_focus '{"idOrName":"Vendor review"}'`.
 9. Inspect revisions newest first with `sulla chat/artifact_history '{"idOrName":"Vendor review"}'`. Restore an old version as a new revision: `sulla chat/artifact_revert '{"idOrName":"Vendor review","version":1,"expectedVersion":3}'`.
 10. Close a finished tab without losing content or history: `sulla chat/artifact_close '{"idOrName":"Vendor review","expectedVersion":4}'`. Restore it with `sulla chat/artifact_reopen '{"idOrName":"Vendor review","expectedVersion":4}'`.
-11. Soft-delete only when deletion of the exact artifact is part of the task, using `sulla chat/artifact_delete '{"idOrName":"<artifact>","expectedVersion":<version>,"confirm":true}'`. Revision history remains, but deleted artifacts stay hidden.
+11. Soft-delete only when deletion of the exact artifact is part of the task, using `sulla chat/artifact_delete '{"idOrName":"<artifact>","expectedVersion":4,"confirm":true}'`. Revision history remains, but deleted artifacts stay hidden.
 
 **Choose the operation:** update = replace the whole current document or metadata; edit = exact atomic find/replace; append = add a tail; close = hide the tab but preserve it; delete = soft-delete only the exact requested artifact with `confirm:true`.
 

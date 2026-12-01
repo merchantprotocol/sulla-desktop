@@ -78,7 +78,7 @@ services:
 8. Verify: `sulla extensions/get_extension_status '{"id":"docker.io/<publisher>/my-service"}'`, then `sulla extensions/list_installed_extensions '{}'`. Open every `extraUrls` entry and make one harmless request. Check service health, persistence after restart, recent logs, and failure behavior.
 9. Before stopping, check impact. Stop only after the required explicit decision, then call `sulla extensions/stop_extension '{"id":"docker.io/<publisher>/my-service","confirm":true}'`; restart with `sulla extensions/start_extension '{"id":"docker.io/<publisher>/my-service"}'`.
 10. Uninstall the exact task-scoped recipe with `sulla extensions/uninstall_extension '{"id":"docker.io/<publisher>/my-service","deleteData":false}'` to preserve data by default. Set `deleteData:true` only when deleting the recipe data is explicitly part of the request and after backing up anything that should be retained.
-11. Prepare marketplace submission after the request and required validation. The older public recipe catalog also requires matching `manifest.yaml`/index metadata and a reviewed upstream PR; complete the required upstream review before submission.
+11. When marketplace distribution is requested, validate and submit as in `sulla-build-a-plugin`. The older public recipe catalog also requires matching `manifest.yaml`/index metadata and a reviewed upstream PR before submission.
 
 **Check:** Status is running, the health check is healthy, declared URLs work, restart preserves data, stop/start works, and uninstall preservation is understood.
 
