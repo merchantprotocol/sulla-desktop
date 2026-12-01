@@ -6,9 +6,13 @@ on:
     paths:
       - 'services/sulla-vault/src/http/BrokerExecutionRoutes.ts'
       - 'services/sulla-vault/src/http/BufferedGitHubAdmission.ts'
-      - 'services/sulla-vault/src/localAuthority/**'
+      - 'services/sulla-vault/src/localAuthority/BrokerCredentialFields.ts'
+      - 'services/sulla-vault/src/localAuthority/BrokerExecutionService.ts'
+      - 'services/sulla-vault/src/localAuthority/BufferedBrokerResponseReader.ts'
+      - 'services/sulla-vault/src/localAuthority/CredentialBufferedResponseHandler.ts'
+      - 'services/sulla-vault/src/localAuthority/UpstreamHttpClient.ts'
       - 'pkg/sulla-desktop/agent/tests/Characterization/Vault/E9LocalAuthorityScenarios.spec.ts'
-      - 'pkg/sulla-desktop/agent/tests/Support/E9Legacy/**'
+      - 'pkg/sulla-desktop/agent/tests/Support/E9Legacy/E9TestDoubles.ts'
       - '.github/workflows/vault-github-json-regression.yml'
 
 permissions:
@@ -34,8 +38,10 @@ jobs:
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Run named broker regression on the exact PR head
         env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           FOCUSED_TEST: delivers bounded GitHub JSON intact and blocks unsafe responses before returning a body
         run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
           yarn vitest run --config vitest.agent.config.mts \
             pkg/sulla-desktop/agent/tests/Characterization/Vault/E9LocalAuthorityScenarios.spec.ts \
             --testNamePattern "$FOCUSED_TEST" --reporter=default --reporter=github-actions \
@@ -46,5 +52,5 @@ jobs:
           const checks = results.testResults.flatMap(file => file.assertionResults).filter(test =>
             test.title === process.env.FOCUSED_TEST && test.status === 'passed');
           if (checks.length !== 1) throw new Error('The named broker regression did not pass exactly once');
-          appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Passed: ' + checks[0].title + '\n\nPR head: ' + process.env.GITHUB_SHA + '\n');
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Passed: ' + checks[0].title + '\n\nPR head: ' + process.env.PR_HEAD_SHA + '\n');
           JS
