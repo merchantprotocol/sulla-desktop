@@ -251,6 +251,92 @@ export async function refreshHeader(db: Queryable, headerId: string): Promise<vo
   `, [headerId]);
 }
 
+const DECISION_ANSWER_PREFIX = 'decision-answer:';
+
+export interface DecisionAnswerTranscriptEntry {
+  decisionId: string;
+  kind: 'user' | 'notice';
+  text: string;
+  createdAt: number;
+}
+
+export type DecisionAnswerTranscriptAppend = 'appended' | 'existing' | 'unavailable';
+
+/**
+ * Append to the exact persisted chat using the caller's open transaction.
+ * Settlement lock order: existing inbox row, decision row, then transcript
+ * (thread advisory lock -> header row -> messages). Keep inbox/decision
+ * locking consistent with receipt and recovery paths. Wake only after commit.
+ * An unavailable result is not a delivery receipt and must not enqueue a wake.
+ */
+export async function appendDecisionAnswerWith(
+  db: Queryable,
+  threadId: string,
+  entry: DecisionAnswerTranscriptEntry,
+): Promise<DecisionAnswerTranscriptAppend> {
+  if (!threadId || !entry.decisionId || !Number.isSafeInteger(entry.createdAt) ||
+      (entry.kind !== 'user' && entry.kind !== 'notice') || typeof entry.text !== 'string') {
+    throw new Error('Invalid decision answer transcript entry');
+  }
+  await lockThread(db, threadId);
+  const header = (await db.query(`
+    SELECT h.id, h.thread_state IS NOT NULL AS saved, h.deleted_at, h.status
+    FROM conversation_history h
+    WHERE h.type = 'chat' AND (
+      h.thread_state->'thread'->>'backendThreadId' = $1 OR h.thread_id = $1
+      OR (h.id = $1 AND h.thread_id IS NULL
+        AND COALESCE(NULLIF(h.thread_state->'thread'->>'backendThreadId', ''), $1) = $1)
+    )
+    ORDER BY (h.source IS DISTINCT FROM 'thread-placeholder') DESC,
+             h.last_active_at DESC NULLS LAST, h.id DESC
+    LIMIT 1 FOR UPDATE
+  `, [threadId])).rows[0];
+  if (!header || header.deleted_at || header.status === 'deleted' || header.status === 'closed') return 'unavailable';
+
+  // The header may not have received the initial renderer snapshot yet, but a
+  // linked placeholder may already hold it. A bare header without durable
+  // state/history is indistinguishable from a cleared thread: fail closed.
+  const placeholder = header.id === threadId ? null : await lockPlaceholder(db, threadId);
+  const ids = placeholder ? [header.id, threadId] : [header.id];
+  if (!header.saved && !placeholder?.saved && !(await db.query(`
+    SELECT 1 FROM conversation_messages
+    WHERE conversation_id = ANY($1::text[]) AND payload IS NOT NULL AND deleted_at IS NULL
+    LIMIT 1
+  `, [ids])).rows.length) return 'unavailable';
+
+  const payload = { id: `${DECISION_ANSWER_PREFIX}${entry.decisionId}`, kind: entry.kind, text: entry.text, createdAt: entry.createdAt };
+  const id = `${threadId}:${payload.id}`;
+  // An alias may resolve to the same header; match the UI identity too.
+  const matches = (await db.query(`
+    SELECT conversation_id, payload, deleted_at FROM conversation_messages
+    WHERE id = $1 OR (conversation_id = ANY($2::text[]) AND payload->>'id' = $3)
+  `, [id, ids, payload.id])).rows;
+  const existing = matches[0];
+  if (existing && (matches.length !== 1 || !ids.includes(existing.conversation_id) ||
+      existing.payload?.id !== payload.id || existing.payload.kind !== entry.kind || existing.payload.text !== entry.text)) {
+    throw new Error('Conflicting decision answer transcript entry');
+  }
+  if (existing?.deleted_at) return 'unavailable';
+
+  if (placeholder) await adoptThreadMessagesWith(db, header.id, threadId);
+  // A retry does not rewrite the original event timestamp or position.
+  if (existing) return 'existing';
+
+  const inserted = await db.query(`
+    INSERT INTO conversation_messages (id, conversation_id, kind, role, content, position, payload, created_at, updated_at)
+    SELECT $1, $2, $3, $4, $5, COALESCE(MAX(position), -1) + 1, $6::jsonb,
+           to_timestamp($7::double precision / 1000.0), now()
+    FROM conversation_messages
+    WHERE conversation_id = $2
+    ON CONFLICT (id) DO NOTHING
+    RETURNING id
+  `, [id, header.id, entry.kind, roleForKind(entry.kind), entry.text, JSON.stringify(payload), entry.createdAt]);
+  if (!inserted.rows.length) throw new Error('Conflicting decision answer transcript entry');
+
+  await refreshHeader(db, header.id);
+  return 'appended';
+}
+
 export async function saveThreadStateWith(db: Queryable, threadId: string, state: ChatThreadState): Promise<string> {
   if (!threadId) throw new Error('saveThreadState: threadId is required');
   await lockThread(db, threadId);
@@ -259,11 +345,18 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   const headerId = await resolveOrCreateHeader(db, threadId, title);
   // A tab row linked after the placeholder was written: fold the placeholder in.
   if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
-  const rows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
+  // Renderer saves may use the tab id while decision delivery uses the backend
+  // thread id. Serialize on the resolved row too, before reading positions.
+  await db.query('SELECT id FROM conversation_history WHERE id = $1 FOR UPDATE', [headerId]);
+  const hasDecisionEntry = (row: ConversationMessageRow) =>
+    typeof row.payload?.id === 'string' && row.payload.id.startsWith(DECISION_ANSWER_PREFIX);
+  const snapshotRows = threadStateToRows(threadId, state);
+  // The settlement transaction exclusively owns these immutable events.
+  const rows = snapshotRows.filter(row => !hasDecisionEntry(row) && (!remote || row.kind !== 'streaming'));
   if (remote && Array.isArray(remote.removedFromCache)) {
     const removals = (remote.removedFromCache as unknown[]).flatMap(id =>
       typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id) ? [`${threadId}:${id}`] : []);
-    const retained = new Set(rows.map(row => row.id));
+    const retained = new Set(snapshotRows.filter(row => hasDecisionEntry(row) || row.kind !== 'streaming').map(row => row.id));
     const ids = removals.filter(id => !retained.has(id));
     if (ids.length) await db.query(
       'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND id = ANY($2::text[])',
@@ -446,14 +539,30 @@ export async function loadMessagesBeforeWith(
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId || !beforeMessageId) return [];
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 50));
-  const anchor = await db.query(`SELECT position FROM conversation_messages WHERE conversation_id = $1 AND id = $2 AND deleted_at IS NULL`, [headerId, `${idOrThreadId}:${beforeMessageId}`]);
+  const anchor = await db.query(`
+    SELECT position FROM conversation_messages
+    WHERE conversation_id = $1 AND deleted_at IS NULL
+      AND (id = $2 OR payload->>'id' = $3)
+    ORDER BY (id = $2) DESC, position, seq LIMIT 1
+  `, [headerId, `${idOrThreadId}:${beforeMessageId}`, beforeMessageId.startsWith(DECISION_ANSWER_PREFIX) ? beforeMessageId : null]);
   if (!anchor.rows[0]) return [];
   const result = await db.query(`SELECT payload FROM conversation_messages WHERE conversation_id = $1 AND position < $2 AND deleted_at IS NULL AND payload IS NOT NULL ORDER BY position DESC, seq DESC LIMIT $3`, [headerId, anchor.rows[0].position, safeLimit]);
   return chips.messages(result.rows.reverse().map(row => row.payload));
 }
 
+async function lockResolvedHeader(db: Queryable, idOrThreadId: string): Promise<string | null> {
+  // The first lookup may race with a placeholder being moved to the tab.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headerId = await resolveHeaderId(db, idOrThreadId);
+    if (!headerId) return null;
+    const locked = await db.query('SELECT id FROM conversation_history WHERE id = $1 LIMIT 1 FOR UPDATE', [headerId]);
+    if (locked.rows.length) return headerId;
+  }
+  return null;
+}
+
 export async function deleteThreadStateWith(db: Queryable, idOrThreadId: string): Promise<void> {
-  const headerId = await resolveHeaderId(db, idOrThreadId);
+  const headerId = await lockResolvedHeader(db, idOrThreadId);
   if (!headerId) return;
   await db.query(`
     UPDATE conversation_messages SET deleted_at = now(), updated_at = now()
@@ -465,7 +574,7 @@ export async function deleteThreadStateWith(db: Queryable, idOrThreadId: string)
 
 export async function deleteMessagesWith(db: Queryable, threadId: string, messageIds: string[]): Promise<void> {
   if (!threadId || !messageIds.length) return;
-  const headerId = await resolveHeaderId(db, threadId);
+  const headerId = await lockResolvedHeader(db, threadId);
   if (!headerId) return;
   const rowIds = messageIds.map(id => `${threadId}:${id}`);
   await db.query(`UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND id = ANY($2::text[]) AND deleted_at IS NULL`, [headerId, rowIds]);
@@ -499,6 +608,16 @@ export async function findSelectedAgentWith(db: Queryable, backendThreadId: stri
   return r.rows[0]?.agent_id ?? null;
 }
 
+async function lockPlaceholder(db: Queryable, threadId: string): Promise<{ saved: boolean } | null> {
+  const r = await db.query(`
+    SELECT thread_state IS NOT NULL AS saved FROM conversation_history
+    WHERE id = $1 AND thread_id = $1 AND source = 'thread-placeholder' AND hidden AND deleted_at IS NULL
+      AND status NOT IN ('deleted', 'closed')
+    FOR UPDATE
+  `, [threadId]);
+  return r.rows[0] ?? null;
+}
+
 /**
  * Move a thread's transcript from its hidden placeholder header (id =
  * threadId) onto the real tab row once linkThreads has connected them.
@@ -507,13 +626,11 @@ export async function findSelectedAgentWith(db: Queryable, backendThreadId: stri
 export async function adoptThreadMessagesWith(db: Queryable, tabId: string, threadId: string): Promise<boolean> {
   if (!tabId || !threadId || tabId === threadId) return false;
   await lockThread(db, threadId);
-  const r = await db.query(`
-    SELECT
-      (SELECT id FROM conversation_history WHERE id = $2 AND source = 'thread-placeholder' AND hidden = TRUE) AS placeholder,
-      (SELECT id FROM conversation_history WHERE id = $1) AS tab
-  `, [tabId, threadId]);
-  const { placeholder, tab } = r.rows[0] ?? {};
-  if (!placeholder || !tab) return false;
+  const tab = await db.query(`
+    SELECT id FROM conversation_history
+    WHERE id = $1 AND deleted_at IS NULL AND status NOT IN ('deleted', 'closed') FOR UPDATE
+  `, [tabId]);
+  if (!tab.rows.length || !await lockPlaceholder(db, threadId)) return false;
 
   await db.query(`UPDATE conversation_messages SET conversation_id = $1, updated_at = now() WHERE conversation_id = $2`, [tabId, threadId]);
   await db.query(`
