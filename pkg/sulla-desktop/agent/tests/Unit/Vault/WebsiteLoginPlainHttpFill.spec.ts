@@ -19,6 +19,7 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
 import type { IntegrationAccount, IntegrationValue } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
+import type { ToolResponse } from '../../../tools/ToolTypes';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { TabFillSingleFlight } from '../../../../main/startup/TabFillSingleFlight';
 import { MainProcessFillKey } from '../../../../main/startup/MainProcessFillKey';
@@ -203,13 +204,13 @@ class InMemoryFillBroker {
 
 /** Identity as #3246 resolves it: verified broker claim, else graph agentId; routedAgentId is only a routing hint. */
 class TestVaultAutofillWorker extends VaultAutofillWorker {
-  metadata: Record<string, unknown> = { agentId: 'qa-agent', wsChannel: 'sulla-desktop' };
+  stateMetadata: Record<string, unknown> = { agentId: 'qa-agent', wsChannel: 'sulla-desktop' };
   verifiedAgentId: string | null = null;
 
   async fill(input: unknown) {
-    this.setState({ metadata: this.metadata } as any);
+    this.setState({ metadata: this.stateMetadata } as any);
     this.executionContext = (this.verifiedAgentId ? { agent_id: this.verifiedAgentId } : undefined) as any;
-    return this._validatedCall(input);
+    return this._validatedCall(input) as Promise<ToolResponse & { error?: string }>;
   }
 }
 
@@ -345,7 +346,7 @@ describe('Website login fill on plain-http pages (A8)', () => {
   // risk: permissions — the http path uses the same agent identity as #3246 (routedAgentId is not identity)
   it('refuses on http when only the chat-routing hint names an allowed agent', async() => {
     const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
-    worker.metadata = { routedAgentId: 'qa-agent', wsChannel: 'sulla-desktop' };
+    worker.stateMetadata = { routedAgentId: 'qa-agent', wsChannel: 'sulla-desktop' };
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
 
@@ -361,7 +362,7 @@ describe('Website login fill on plain-http pages (A8)', () => {
     ['claim inside the allow-list', 'qa-agent', 'other-agent', true],
   ])('on http, a verified %s decides the fill', async(_label, claim, graphAgentId, fills) => {
     const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
-    worker.metadata = { agentId: graphAgentId, wsChannel: 'sulla-desktop' };
+    worker.stateMetadata = { agentId: graphAgentId, wsChannel: 'sulla-desktop' };
     worker.verifiedAgentId = claim;
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
