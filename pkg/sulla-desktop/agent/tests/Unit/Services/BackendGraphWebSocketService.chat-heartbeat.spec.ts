@@ -83,7 +83,10 @@ describe('backend chat-heartbeat dispatch', () => {
     } as BaseThreadState : null;
     const f = await fixture(saved);
     await f.makeAuthority().configure(threadId, { intervalMinutes: 1, message: 'Check progress' }, route);
+    // A process restart cancels timers, but it does not rewind wall time.
+    const restartedAt = Date.now();
     vi.clearAllTimers();
+    vi.setSystemTime(restartedAt);
     const authority = f.makeAuthority();
     await authority.hydrate();
 
