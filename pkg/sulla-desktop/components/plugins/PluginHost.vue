@@ -76,6 +76,7 @@ const session = new PluginViewSession(
 );
 const message = computed(() => {
   switch (session.state.value) {
+    case 'errored': return 'This plugin hit an error.';
     case 'unresponsive': return 'This plugin stopped responding.';
     case 'disabled': return 'This plugin is turned off.';
     default: return 'This plugin crashed.';

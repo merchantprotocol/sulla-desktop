@@ -13,6 +13,7 @@ import { PLUGIN_VIEW_SLOTS, type PluginSlot } from '@pkg/shared/plugins/PluginMa
 import { PluginBridgeFailure, type PluginBridgeHandler } from './PluginBridgeHandler';
 import { PluginBridgeRequestParser } from './PluginBridgeRequestParser';
 import { PluginRequestRateLimiter } from './PluginRequestRateLimiter';
+import { PluginGuestFailureMonitor } from './PluginGuestFailureMonitor';
 import type { PluginSessionPolicyLogger } from './PluginSessionPolicy';
 
 export const PLUGIN_VIEW_STATUS_CHANNEL = 'plugins:view-status';
@@ -211,6 +212,10 @@ export class PluginViewRegistry {
     const onResponsive: Listener = () => this.onResponsive(binding);
     const onGone: Listener = () => this.onGone(binding, 'crashed');
     const onDestroyed: Listener = () => this.unbind(binding.viewId);
+    const failureMonitor = new PluginGuestFailureMonitor(guest, binding.pluginId, binding.viewId, this.logger, () => {
+      if (this.views.get(binding.viewId) === binding) this.report(binding, 'errored');
+    });
+    const detachFailureMonitor = failureMonitor.attach();
     guest.ipc.on(PLUGIN_BRIDGE_CHANNELS.request, onRequest);
     guest.on('unresponsive', onUnresponsive);
     guest.on('responsive', onResponsive);
@@ -219,6 +224,7 @@ export class PluginViewRegistry {
     host.once('destroyed', onDestroyed);
 
     return () => {
+      detachFailureMonitor();
       guest.ipc.removeListener(PLUGIN_BRIDGE_CHANNELS.request, onRequest);
       guest.removeListener('unresponsive', onUnresponsive);
       guest.removeListener('responsive', onResponsive);

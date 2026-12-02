@@ -78,7 +78,7 @@ export interface PluginProjectionPayload {
   runIds:    string[];
 }
 
-export type PluginViewStatus = 'ok' | 'crashed' | 'unresponsive' | 'flooded' | 'disabled';
+export type PluginViewStatus = 'ok' | 'errored' | 'crashed' | 'unresponsive' | 'flooded' | 'disabled';
 export interface PluginViewStatusEvent { viewId: string; pluginId: string; status: PluginViewStatus }
 
 export type PluginNavigateKind = 'message' | 'decision' | 'artifact' | 'file';

@@ -428,6 +428,66 @@ describe('PluginViewRegistry', () => {
     expect(harness.registry.list()).toEqual([]);
     expect(harness.host.statuses().at(-1)).toMatchObject({ viewId: 'hung-view', status: 'unresponsive' });
   });
+
+  // risk: availability — uncaught guest, preload, and main-frame load errors report once without killing the guest.
+  it('marks a plugin view errored once for runtime and load failures', () => {
+    const harness = new RegistryHarness();
+    const guest = harness.guest();
+    harness.bind('errored-view', guest);
+
+    guest.emit('did-fail-load', {}, -2, 'ERR_FAILED', 'sulla-plugin://com.sulla.test-plugin/view.html', true);
+    guest.emit('preload-error', {}, 'pluginGuestPreload.js', new Error('preload failed'));
+    guest.emit('console-message', {}, { level: 'error', message: 'Uncaught TypeError: broken plugin' });
+    guest.emit('console-message', {}, { level: 'error', message: 'Uncaught TypeError: repeated' });
+
+    expect(harness.host.statuses().filter(({ status }) => status === 'errored')).toHaveLength(1);
+    expect(harness.host.statuses().at(-1)).toMatchObject({ viewId: 'errored-view', pluginId: PLUGIN_ID, status: 'errored' });
+    expect(guest.killed).toBe(false);
+    expect(harness.registry.list().map(view => view.viewId)).toEqual(['errored-view']);
+  });
+
+  it('reports a main-frame load failure as errored', () => {
+    const harness = new RegistryHarness();
+    const guest = harness.guest();
+    harness.bind('single-error', guest);
+    guest.emit('did-fail-load', {}, -2, 'ERR_FAILED', 'sulla-plugin://plugin/view.html', true);
+
+    expect(harness.host.statuses().at(-1)).toMatchObject({ viewId: 'single-error', status: 'errored' });
+    expect(guest.killed).toBe(false);
+  });
+
+  it('reports a preload failure as errored', () => {
+    const harness = new RegistryHarness();
+    const guest = harness.guest();
+    harness.bind('single-error', guest);
+    guest.emit('preload-error', {}, 'pluginGuestPreload.js', new Error('preload failed'));
+
+    expect(harness.host.statuses().at(-1)).toMatchObject({ viewId: 'single-error', status: 'errored' });
+    expect(guest.killed).toBe(false);
+  });
+
+  it('reports an uncaught exception as errored', () => {
+    const harness = new RegistryHarness();
+    const guest = harness.guest();
+    harness.bind('single-error', guest);
+    guest.emit('console-message', {}, { level: 'error', message: 'Uncaught TypeError: broken' });
+
+    expect(harness.host.statuses().at(-1)).toMatchObject({ viewId: 'single-error', status: 'errored' });
+    expect(guest.killed).toBe(false);
+  });
+
+  // risk: availability — aborted navigation and subframe failures do not mark the plugin view as failed.
+  it('ignores aborted and subframe load failures', () => {
+    const harness = new RegistryHarness();
+    const guest = harness.guest();
+    harness.bind('ignored-load', guest);
+
+    guest.emit('did-fail-load', {}, -3, 'ERR_ABORTED', 'sulla-plugin://com.sulla.test-plugin/view.html', true);
+    guest.emit('did-fail-load', {}, -2, 'ERR_FAILED', 'sulla-plugin://com.sulla.test-plugin/frame.html', false);
+
+    expect(harness.host.statuses().filter(({ status }) => status === 'errored')).toHaveLength(0);
+    expect(guest.killed).toBe(false);
+  });
 });
 
 describe('ipcGuestGuard', () => {

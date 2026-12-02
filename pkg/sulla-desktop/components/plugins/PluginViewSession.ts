@@ -9,7 +9,7 @@ import type { PluginBindViewPayload, PluginUnbindViewPayload, PluginViewStatusEv
 import type { PluginSlot } from '@pkg/shared/plugins/PluginManifest';
 
 /** What the host shows over a plugin view. */
-export type PluginViewDisplayState = 'loading' | 'ok' | 'unresponsive' | 'crashed' | 'disabled';
+export type PluginViewDisplayState = 'loading' | 'ok' | 'errored' | 'unresponsive' | 'crashed' | 'disabled';
 
 export interface PluginViewIpc {
   invoke(channel: 'plugins:bind-view', payload: PluginBindViewPayload): Promise<unknown>;
@@ -110,6 +110,7 @@ export class PluginViewSession {
     switch (payload.status) {
       case 'ok': this.state.value = 'ok'; break;
       case 'unresponsive': this.state.value = 'unresponsive'; break;
+      case 'errored': this.state.value = 'errored'; break;
       case 'crashed':
       case 'flooded': this.state.value = 'crashed'; break;
       case 'disabled':

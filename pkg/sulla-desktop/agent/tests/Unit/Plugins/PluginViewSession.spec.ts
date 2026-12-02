@@ -79,6 +79,18 @@ describe('PluginViewSession', () => {
     expect(ipc.calls.at(-1)).toEqual({ channel: 'plugins:unbind-view', payload: { viewId: 'view-2' } });
     expect(await session.bind(44)).toBe(false);
   });
+
+  // risk: availability — an uncaught plugin error reaches the host's recoverable error state.
+  it('maps an errored main-process status to the recoverable error state', async() => {
+    const { ipc, session } = setup();
+    await session.bind(42);
+
+    ipc.status({ viewId: 'view-1', pluginId: 'com.a.plugin', status: 'errored' } as unknown as PluginViewStatusEvent);
+
+    expect(session.state.value).toBe('errored');
+    session.reload();
+    expect(session.state.value).toBe('loading');
+  });
 });
 
 describe('PluginPanelState', () => {
