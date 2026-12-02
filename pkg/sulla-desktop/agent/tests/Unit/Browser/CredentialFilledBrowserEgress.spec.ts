@@ -188,7 +188,7 @@ describe('credential-filled browser tool egress', () => {
     expect(fill).toMatchObject({ allowed: true, filled: true });
     expect(webContents.document.querySelector('#username').value).toBe(SYNTHETIC_USERNAME);
     expect(webContents.document.querySelector('#password').value).toBe(SYNTHETIC_PASSWORD);
-    const runtimeForms = await webContents.executeJavaScript('window.__sulla.forms()');
+    const runtimeForms = await webContents.executeJavaScript('window.__sulla.forms()') as Array<{ fields: Array<{ name: string }> }>;
     const runtimeLoginFields = runtimeForms[0].fields.filter((field: any) => ['username', 'password'].includes(field.name));
 
     const form = await callWorker(new GetFormValuesWorker(), {});
