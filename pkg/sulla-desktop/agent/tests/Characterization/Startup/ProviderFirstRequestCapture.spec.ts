@@ -55,6 +55,7 @@ type CapturedComponents = {
   model: string;
   system: string;
   messages: string;
+  inlinePromptInInput: boolean;
   toolSchema: string;
   toolNames: string[];
   metadata: string | null;
@@ -131,7 +132,8 @@ class RequestPrefixProjector {
   project(provider: ProviderName, cwd: string, body: unknown): CapturedComponents {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('unsupported provider request schema');
     const request = body as Record<string, unknown>;
-    const systemField = provider === 'claude-code' ? request.system : request.instructions;
+    const inlinePromptInInput = provider === 'codex' && request.instructions === undefined && Array.isArray(request.input);
+    const systemField = provider === 'claude-code' ? request.system : request.instructions ?? (inlinePromptInInput ? '' : undefined);
     const messagesField = provider === 'claude-code' ? request.messages : request.input;
     const rawTools = request.tools;
     if (typeof request.model !== 'string' || systemField === undefined || messagesField === undefined || !Array.isArray(rawTools)) {
@@ -157,7 +159,8 @@ class RequestPrefixProjector {
 
     const system = JSON.stringify(systemField);
     const messages = JSON.stringify(messagesField);
-    if (!system.includes('SYNTHETIC_AGENT_PROMPT_SENTINEL') || !messages.includes('SYNTHETIC_USER_REQUEST_SENTINEL')) {
+    const agentPrompt = inlinePromptInInput ? messages : system;
+    if (!agentPrompt.includes('SYNTHETIC_AGENT_PROMPT_SENTINEL') || !messages.includes('SYNTHETIC_USER_REQUEST_SENTINEL')) {
       throw new Error('synthetic agent prompt not present in provider request');
     }
     const metadata = request.metadata === undefined ? null : JSON.stringify(request.metadata);
@@ -169,6 +172,7 @@ class RequestPrefixProjector {
       model: request.model,
       system,
       messages,
+      inlinePromptInInput,
       toolSchema: JSON.stringify(rawTools),
       toolNames,
       metadata,
@@ -178,8 +182,10 @@ class RequestPrefixProjector {
   compare(first: CapturedComponents, second: CapturedComponents): SafeDiff {
     const categories = new Set<string>();
     this.classifySerializedText(first.system, second.system, 'system_context', first.cwd, second.cwd, categories);
-    this.classifySerializedText(first.messages, second.messages, 'user_message_context', first.cwd, second.cwd, categories);
+    const messageCategory = first.inlinePromptInInput ? 'request_input' : 'user_message_context';
+    this.classifySerializedText(first.messages, second.messages, messageCategory, first.cwd, second.cwd, categories);
 
+    if (first.inlinePromptInInput !== second.inlinePromptInInput) categories.add('request_schema');
     if (first.model !== second.model) categories.add('model');
     if (first.toolNames.join('\0') !== second.toolNames.join('\0')) categories.add('tool_order_or_set');
     else if (first.toolSchema !== second.toolSchema) categories.add('tool_schema');
@@ -268,6 +274,10 @@ class LoopbackProviderReceiver {
     const capture = this.pending;
     const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     const expectedPath = capture?.provider === 'claude-code' ? '/v1/messages' : '/v1/responses';
+    if (capture?.provider === 'claude-code' && request.method === 'POST' && path === '/v1/messages/count_tokens') {
+      await this.replyToTokenCountRequest(request, response);
+      return;
+    }
     if (!capture || request.method !== 'POST' || path !== expectedPath) {
       request.resume();
       response.writeHead(403).end();
@@ -335,20 +345,65 @@ class LoopbackProviderReceiver {
   private safeRouteCategory(path: string): string {
     if (path === '/v1/messages') return 'v1_messages';
     if (path === '/messages') return 'messages';
+    if (path === '/v1/messages/count_tokens') return 'v1_messages_count_tokens';
+    if (path === '/api/v1/messages') return 'api_v1_messages';
+    if (path === '/api/v1/messages/count_tokens') return 'api_v1_messages_count_tokens';
     if (path === '/v1/responses') return 'v1_responses';
     if (path === '/responses') return 'responses';
+    if (path === '/api/v1/responses') return 'api_v1_responses';
     if (path === '/v1/models') return 'v1_models';
     if (path === '/models') return 'models';
+    if (path === '/api/v1/models') return 'api_v1_models';
+    if (path.startsWith('/v1/messages/')) return 'v1_messages_subroute';
+    if (path.startsWith('/v1/responses/')) return 'v1_responses_subroute';
+    if (path.startsWith('/v1/models/')) return 'v1_models_subroute';
+    if (path.startsWith('/api/v1/messages/')) return 'api_v1_messages_subroute';
+    if (path.startsWith('/api/v1/responses/')) return 'api_v1_responses_subroute';
+    if (path.startsWith('/api/v1/models/')) return 'api_v1_models_subroute';
     if (path.endsWith('/messages')) return 'messages_subroute';
     if (path.endsWith('/responses')) return 'responses_subroute';
     if (path.endsWith('/models')) return 'models_subroute';
+    if (path.startsWith('/api/v1/')) return 'api_v1_other';
+    if (path.startsWith('/api/')) return 'api_other';
+    if (path.startsWith('/v1/')) return 'v1_other';
     return path === '/' ? 'root' : 'other';
   }
 
   private safeMethodCategory(method: string): string {
-    if (method === 'GET') return 'get';
-    if (method === 'POST') return 'post';
-    return 'other';
+    const categories = new Map<string, string>([
+      ['GET', 'get'],
+      ['HEAD', 'head'],
+      ['POST', 'post'],
+      ['PUT', 'put'],
+      ['PATCH', 'patch'],
+      ['DELETE', 'delete'],
+      ['OPTIONS', 'options'],
+      ['CONNECT', 'connect'],
+    ]);
+    return categories.get(method) ?? 'other';
+  }
+
+  private async replyToTokenCountRequest(
+    request: import('node:http').IncomingMessage,
+    response: import('node:http').ServerResponse,
+  ): Promise<void> {
+    const maxBodySize = 64 * 1024;
+    let size = 0;
+    let rejected = false;
+    request.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBodySize && !rejected) {
+        rejected = true;
+        response.writeHead(413).end();
+      }
+    });
+    request.on('error', () => {
+      if (!response.headersSent) response.writeHead(400).end();
+    });
+    request.on('end', () => {
+      if (rejected) return;
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ input_tokens: 1 }));
+    });
   }
 }
 
@@ -687,8 +742,18 @@ class StartupRequestCaptureSuite {
     const message = error.message;
     const schemaShape = message.match(/unsupported provider request schema; present=([a-z_,]+)/);
     if (schemaShape) return `unsupported_request_schema_present_${ schemaShape[1].replaceAll(',', '_') }`;
-    const endpointShape = message.match(/unsupported endpoint; route=(v1_messages|messages|v1_responses|responses|v1_models|models|messages_subroute|responses_subroute|models_subroute|root|other); method=(get|post|other)/);
-    if (endpointShape) return `unsupported_endpoint_${ endpointShape[1] }_${ endpointShape[2] }`;
+    const endpointShape = message.match(/unsupported endpoint; route=([a-z_]+); method=([a-z_]+)/);
+    const safeRoutes = new Set([
+      'api_v1_messages_count_tokens', 'api_v1_messages_subroute', 'api_v1_responses_subroute', 'api_v1_models_subroute',
+      'api_v1_messages', 'api_v1_responses', 'api_v1_models', 'api_v1_other', 'api_other',
+      'v1_messages_count_tokens', 'v1_messages_subroute', 'v1_responses_subroute', 'v1_models_subroute',
+      'v1_messages', 'messages', 'v1_responses', 'responses', 'v1_models', 'models', 'messages_subroute',
+      'responses_subroute', 'models_subroute', 'v1_other', 'root', 'other',
+    ]);
+    const safeMethods = new Set(['get', 'head', 'post', 'put', 'patch', 'delete', 'options', 'connect', 'other']);
+    if (endpointShape && safeRoutes.has(endpointShape[1]) && safeMethods.has(endpointShape[2])) {
+      return `unsupported_endpoint_${ endpointShape[1] }_${ endpointShape[2] }`;
+    }
     if (message.includes('unsupported provider request schema')) return 'unsupported_request_schema';
     if (message.includes('unsupported provider tool schema')) return 'unsupported_tool_schema';
     if (message.includes('unsupported provider metadata schema')) return 'unsupported_metadata_schema';
@@ -782,6 +847,75 @@ class StartupRequestCaptureSuite {
 
 const enabled = process.env.SULLA_STARTUP_CAPTURE_ENABLED === '1';
 const suite = new StartupRequestCaptureSuite();
+
+describe('synthetic Codex inline-input projection', () => {
+  it('preserves input order when the agent prompt is serialized inline', () => {
+    // risk: cache-prefix evidence — request input ordering is compared as serialized, not normalized.
+    const input = [
+      { type: 'message', role: 'developer', content: 'SYNTHETIC_AGENT_PROMPT_SENTINEL' },
+      { type: 'message', role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL' },
+    ];
+    const reversed = [...input].reverse();
+    const projector = new RequestPrefixProjector();
+    const first = projector.project('codex', '/synthetic/workspace/one', {
+      model: 'synthetic-model', input, tools: [{ name: 'synthetic_probe' }],
+    });
+    const second = projector.project('codex', '/synthetic/workspace/two', {
+      model: 'synthetic-model', input: reversed, tools: [{ name: 'synthetic_probe' }],
+    });
+
+    expect(first.inlinePromptInInput).toBe(true);
+    expect(first.messages).toBe(JSON.stringify(input));
+    expect(projector.compare(first, second).changedCategories).toContain('request_input');
+  });
+});
+
+describe('synthetic provider ancillary routes', () => {
+  it('answers token-count preflight without consuming the first model request capture', async() => {
+    // risk: provider request evidence — ancillary traffic must not replace the first prompt-bearing request.
+    const receiver = new LoopbackProviderReceiver();
+    await receiver.start();
+    const pending = receiver.waitFor('claude-code', '/synthetic/workspace');
+    void pending.catch(() => undefined);
+
+    try {
+      const baseUrl = receiver.baseUrl('claude-code');
+      const tokenCount = await fetch(`${ baseUrl }/v1/messages/count_tokens`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'synthetic-only' }] }),
+      });
+      expect(tokenCount.status).toBe(200);
+      expect(await tokenCount.json()).toEqual({ input_tokens: 1 });
+
+      const oversizedTokenCount = await fetch(`${ baseUrl }/v1/messages/count_tokens`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: 'x'.repeat(64 * 1024 + 1),
+      });
+      expect(oversizedTokenCount.status).toBe(413);
+
+      const modelRequest = await fetch(`${ baseUrl }/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'synthetic-model',
+          system: 'SYNTHETIC_AGENT_PROMPT_SENTINEL',
+          messages: [{ role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL' }],
+          tools: [{ name: 'synthetic_probe' }],
+        }),
+      });
+      const capture = await pending;
+      await modelRequest.body?.cancel();
+
+      expect(capture.provider).toBe('claude-code');
+      expect(capture.system).toContain('SYNTHETIC_AGENT_PROMPT_SENTINEL');
+      expect(capture.messages).toContain('SYNTHETIC_USER_REQUEST_SENTINEL');
+    } finally {
+      await receiver.close();
+    }
+  });
+});
 
 describe('synthetic loopback interface policy', () => {
   const table = (rows: string[]): string => ['Inter-| Receive | Transmit', ' face |bytes ...', ...rows].join('\n');
