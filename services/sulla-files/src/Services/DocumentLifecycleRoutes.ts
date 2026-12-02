@@ -145,7 +145,7 @@ export class DocumentLifecycleRoutes {
         receipt:{ decisionId:snapshot.receipt_decision_id, requestId:snapshot.receipt_request_id,
           reviewedPublishedVersionId:snapshot.receipt_reviewed_published_version_id,
           reviewedOccurrenceId:snapshot.receipt_reviewed_occurrence_id, activeOccurrenceId:snapshot.receipt_active_occurrence_id },
-        contentBase64:content.toString('base64'),
+        contentBase64:Buffer.from(content).toString('base64'),
       });
     }));
     app.post('/v1/system/coding-manager-prompt/publication/receipt', this.route(async(request, response) => {

@@ -257,6 +257,32 @@ describe('Files publish decision flow', () => {
     } finally { flow.dispose() }
   });
 
+  it('does not treat an extended malformed MISS as permission to write Files', async() => {
+    // risk: irreversible side effects — only the exact typed MISS envelope may authorize the locked publication write.
+    const flow = new InlineApprovalFlowHarness();
+    const path = 'Use Cases/agents/coding-manager/prompt.md';
+    const publicationReview = {
+      receiptCapability: 'exact-v1' as const, collectionId: 'collection-canonical', path,
+      publishedVersionId: null, activeOccurrenceId: 'occurrence-reviewed',
+    };
+    try {
+      const { record } = await flow.ask('request/malformed-miss', 'file-canonical', 'version-approved', {
+        path, publishedVersionId: null, publicationReview,
+      });
+      flow.files.receiptResults.push({
+        ok: true, status: 200,
+        headers: { get: name => name.toLowerCase() === 'x-sulla-publish-receipt' ? 'exact-v1' : null },
+        json: async() => ({ protocol: 'exact-v1', result: 'miss', fileId: 'different-file' }),
+      });
+
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('failed'));
+
+      expect(flow.files.calls.map(call => call.path)).toEqual([HISTORICAL_RECEIPT_PATH]);
+      expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', retryable: true });
+    } finally { flow.dispose() }
+  });
+
   it('reconciles an exact receipt before checking newer-approval shortcuts', async() => {
     // risk: irreversible side effects — an already committed exact receipt must win before any stale-approval shortcut or second write.
     const flow = new InlineApprovalFlowHarness();

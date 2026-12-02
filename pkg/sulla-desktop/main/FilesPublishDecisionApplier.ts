@@ -192,7 +192,7 @@ export class FilesPublishDecisionApplier {
     if (!value || typeof value !== 'object') return { kind:'uncertain', message:'Files returned a malformed exact-v1 receipt result; the approval remains retryable.' };
     const result = value as Record<string, unknown>;
     if (result.protocol !== 'exact-v1') return { kind:'uncertain', message:'Files did not echo the exact-v1 receipt protocol; the approval remains retryable.' };
-    if (result.result === 'miss' && !Object.hasOwn(result, 'receipt')) return { kind:'miss' };
+    if (result.result === 'miss' && Object.keys(result).every(key => key === 'protocol' || key === 'result')) return { kind:'miss' };
     if (result.result === 'hit' && this.matchesHistoricalReceipt(result.receipt, expected)) return { kind:'hit' };
     return { kind:'uncertain', message:'Files returned an ineligible exact-v1 receipt result; the approval remains retryable.' };
   }
