@@ -282,6 +282,7 @@ class DecisionStore {
   readonly pending = {
     ancestry: vi.fn(async(id: string) => [id]),
     cardHop: vi.fn(async(threadId: string) => this.hops.get(threadId) ?? null),
+    preserveAncestry: vi.fn(async(_conversationId: string) => undefined),
     taskForThread: vi.fn(async() => null),
     findOpenQuestion: vi.fn(async() => undefined),
     findById: vi.fn(async(id: string) => this.rows.get(id)),
@@ -339,7 +340,7 @@ class DecisionStore {
     decisions:         this.repository as any,
     pendingDecisions:  this.pending as any,
     parentFyiNotifier: { notify: async() => undefined } as any,
-    askerWaiter:       { parkQuestionAsker: async() => false },
+    askerWaiter:       { park: async() => undefined, parkQuestionAsker: async() => false },
     routeResolver:     { resolve: async() => [] } as any,
     cardWriter:        this.writer,
     cardBackfillStore: this.backfillStore,
@@ -559,7 +560,7 @@ describe('decision entry-point contract — (b) one row and one card per decisio
     expect(store.cards.get(id)?.delivered).toBe(false);
 
     store.busUp = true;
-    store.pending.preserveAncestry = vi.fn(async() => undefined) as any;
+    store.pending.preserveAncestry = vi.fn(async(_conversationId: string) => undefined);
     (store.pending as any).listForConversation = vi.fn(async() => []);
     (store.pending as any).expireOpenDecisions = vi.fn(async() => []);
     await store.service.listForConversation('root-chat');

@@ -57,6 +57,14 @@ interface LibraryIntegrationRow {
   description?: string;
 }
 
+type ArtifactMentionChannel =
+  | 'routines-template-list'
+  | 'library-list-skills'
+  | 'functions-list'
+  | 'library-list-recipes'
+  | 'library-list-integrations'
+  | 'workflow-db-list';
+
 interface WorkflowDbRow {
   id:           string;
   name?:        string;
@@ -84,7 +92,7 @@ export class ArtifactMentionStore {
 
   constructor(private readonly ipc: Pick<typeof ipcRenderer, 'invoke' | 'on'> = ipcRenderer) {}
 
-  private async invokeSafe<T>(channel: string): Promise<T[]> {
+  private async invokeSafe<T>(channel: ArtifactMentionChannel): Promise<T[]> {
     try {
       const result = await this.ipc.invoke(channel);
       return Array.isArray(result) ? (result as T[]) : [];

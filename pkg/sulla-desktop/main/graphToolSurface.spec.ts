@@ -15,9 +15,13 @@ describe('graph-bound question tool surface', () => {
       call: vi.fn(),
     };
     const handler = buildGraphToolHandler(allowed, async() => worker as any,
-      { state, executionTarget: () => undefined }, new AgentAwarenessPolicy());
+      {
+        state,
+        resolveClerkCaller: async() => { throw new Error('Unexpected Clerk tool resolution'); },
+        executionTarget: () => undefined,
+      }, new AgentAwarenessPolicy());
 
-    const result = await handler({ tool: 'ask_user_question', args: { questions: [] } });
+    const result = await handler({ tool: 'ask_user_question', args: { questions: [] } }, { signal: new AbortController().signal });
 
     expect(result).toMatchObject({ content: [{ text: 'child-thread' }] });
     expect(worker.invoke).toHaveBeenCalledWith({ questions: [] }, state);
@@ -29,9 +33,13 @@ describe('graph-bound question tool surface', () => {
     const allowed = resolveGraphToolSurface(state.metadata, new AgentAwarenessPolicy())!;
     const getTool = vi.fn();
     const handler = buildGraphToolHandler(allowed, getTool as any,
-      { state, executionTarget: () => undefined }, new AgentAwarenessPolicy());
+      {
+        state,
+        resolveClerkCaller: async() => { throw new Error('Unexpected Clerk tool resolution'); },
+        executionTarget: () => undefined,
+      }, new AgentAwarenessPolicy());
 
-    const result = await handler({ tool: 'ask_user_question', args: { questions: [] } });
+    const result = await handler({ tool: 'ask_user_question', args: { questions: [] } }, { signal: new AbortController().signal });
 
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('not in this agent\'s graph-stamped tool surface');

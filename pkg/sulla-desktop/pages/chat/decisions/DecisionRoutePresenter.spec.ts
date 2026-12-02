@@ -48,6 +48,12 @@ describe('DecisionRoutePresenter', () => {
     expect(presenter.present(labeled).holderLabel).toBe('Product Lead');
   });
 
+  it('uses the channel label when a legacy requester has no agent id', () => {
+    // risk: reliability — a partial persisted requester must not crash decision presentation.
+    const legacyRequester = record({ requestedBy: { jobId: 'synthetic-job' }, channel: 'support-team' });
+    expect(presenter.present(legacyRequester).requesterLabel).toBe('Support Team');
+  });
+
   it('formats a holder deadline as a localized hour and minute', () => {
     // risk: time accuracy — a wrong lease time can make an escalation appear stuck or prematurely urgent.
     const expected = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(deadline));
@@ -170,6 +176,7 @@ describe('DecisionRoutePresenter', () => {
     const groups = presenter.group(records);
 
     expect(groups.settled.map(item => item.record.id)).toContain('expired-approval');
+    expect(presenter.present(expiredApproval).trail.at(-1)).toMatchObject({ actorKind: 'human', actorRole: 'you' });
     expect(groups.yourTurn.map(item => item.record.id)).toEqual(expect.arrayContaining(['inbox-question', 'future-approval']));
     expect(presenter.present(expiredApproval)).toMatchObject({ turn: 'settled', statusLabel: 'Expired', holderLine: 'Expired' });
     expect(presenter.present(inboxQuestion)).toMatchObject({ turn: 'yours', statusLabel: 'Your turn', secondaryLine: undefined, statusTimeLabel: '' });
