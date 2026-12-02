@@ -8,6 +8,7 @@ import type { DataDiskHealthService, DataDiskHealthStatus } from './DataDiskHeal
 export const DEFAULT_AGENT_CONTAINER_CAP = 24;
 export const DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES = 3 * 1024 ** 3;
 export const DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS = 5_000;
+export const DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS = 15_000;
 
 export interface DockerInventory {
   /** IDs of distinct live containers carrying com.sulla.workload=agent. */

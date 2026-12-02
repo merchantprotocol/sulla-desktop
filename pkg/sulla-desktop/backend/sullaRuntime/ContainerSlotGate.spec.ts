@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   ContainerSlotGate, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES,
+  DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
   type CapSettings, type ContainerGateTimer, type DiskFloorProbe, type DiskFloorSettings,
   type DockerInventory, type LiveParentVerifier,
 } from './ContainerSlotGate';
@@ -92,11 +93,15 @@ class GateFixture {
   readonly parentVerifier = new FakeLiveParentVerifier();
   readonly disk = new FakeDiskProbe();
   readonly timer = new ManualGateTimer();
-  readonly gate = new ContainerSlotGate(
-    this.inventory, this.cap, this.diskFloor, this.parentVerifier, this.disk, this.timer,
-  );
+  readonly gate: ContainerSlotGate;
 
-  constructor(options: { ids?: readonly string[]; cap?: unknown; diskFreeBytes?: number | null; diskState?: 'ok' | 'warning' | 'unknown' } = {}) {
+  constructor(options: {
+    ids?: readonly string[];
+    cap?: unknown;
+    diskFreeBytes?: number | null;
+    diskState?: 'ok' | 'warning' | 'unknown';
+    inventoryFailureTimeoutMs?: number;
+  } = {}) {
     this.inventory.ids = options.ids ?? [];
     this.cap.value = options.cap ?? 24;
     if (options.diskFreeBytes !== undefined || options.diskState === 'unknown') {
@@ -108,6 +113,10 @@ class GateFixture {
         percentFree: freeBytes === null ? null : freeBytes / (8 * 1024 ** 3) * 100,
       };
     }
+    this.gate = new ContainerSlotGate(
+      this.inventory, this.cap, this.diskFloor, this.parentVerifier, this.disk, this.timer,
+      DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS, options.inventoryFailureTimeoutMs,
+    );
   }
 
   async enqueue(ownerKey: string, parentLiveLifecycleId?: string, signal?: AbortSignal): Promise<{ promise: ReturnType<ContainerSlotGate['acquire']> }> {
@@ -130,7 +139,7 @@ describe('ContainerSlotGate', () => {
 
   // risk: permanent startup failure — unreachable Docker must surface instead of leaving an unbounded count-cap waiter.
   it('surfaces a permanently unavailable cold Docker inventory without retaining a waiter', async() => {
-    const fixture = new GateFixture({ cap: 1 });
+    const fixture = new GateFixture({ cap: 1, inventoryFailureTimeoutMs: 50 });
     fixture.inventory.fail = true;
 
     await expect(fixture.gate.acquire({ ownerKey: 'docker-offline' })).rejects.toThrow('Docker must be reachable');
@@ -139,7 +148,7 @@ describe('ContainerSlotGate', () => {
 
   // risk: fail-closed inventory — even an exempt child must surface a cold-start Docker outage.
   it('does not bypass an unknown Docker inventory for a live child', async() => {
-    const fixture = new GateFixture({ cap: 1 });
+    const fixture = new GateFixture({ cap: 1, inventoryFailureTimeoutMs: 50 });
     fixture.inventory.fail = true;
 
     await expect(fixture.gate.acquire({ ownerKey: 'offline-child', parentLiveLifecycleId: 'parent-live' }))
@@ -176,9 +185,11 @@ describe('ContainerSlotGate', () => {
     const { promise: ordinary } = await fixture.enqueue('ordinary-first');
 
     const child = fixture.gate.acquire({ ownerKey: 'live-child', parentLiveLifecycleId: 'parent-live' });
-    await expect(child).resolves.toHaveProperty('reservationId');
+    const childGrant = await child;
+    expect(childGrant).toHaveProperty('reservationId');
     expect(fixture.gate.positionOf('ordinary-first')).toMatchObject({ position: 1, of: 1, reason: 'count_cap' });
 
+    await fixture.gate.release(childGrant.reservationId);
     fixture.inventory.ids = [];
     await fixture.gate.reconcile();
     await expect(ordinary).resolves.toHaveProperty('reservationId');
@@ -393,7 +404,7 @@ describe('ContainerSlotGate', () => {
 
   // risk: cold-start safety — inventory failure cannot be mistaken for zero existing containers.
   it('does not admit ordinary work before the first successful Docker inventory', async() => {
-    const fixture = new GateFixture({ cap: 24 });
+    const fixture = new GateFixture({ cap: 24, inventoryFailureTimeoutMs: 1_000 });
     fixture.inventory.fail = true;
     const { promise: waiter } = await fixture.enqueue('cold-start');
 

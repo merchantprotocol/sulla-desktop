@@ -6,19 +6,19 @@
 import { DataDiskHealthParser } from './DataDiskHealthService';
 import {
   DEFAULT_AGENT_CONTAINER_CAP, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES, DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
+  DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
   SystemContainerGateTimer,
   type CapSettings, type ContainerGateTimer, type ContainerSlotPosition, type ContainerSlotRequest,
   type DiskFloorProbe, type DiskFloorSettings, type DockerInventory, type LiveParentVerifier, type SlotGrant,
 } from './ContainerSlotGateContracts';
-
 export {
   DEFAULT_AGENT_CONTAINER_CAP, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES, DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
+  DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
   DataDiskHealthFloorProbe, SystemContainerGateTimer,
   type CapSettings, type ContainerGateTimer, type ContainerSlotBlockCode, type ContainerSlotPosition,
   type ContainerSlotRequest, type DiskFloorProbe, type DiskFloorSettings, type DockerInventory,
   type LiveParentVerifier, type SlotGrant,
 } from './ContainerSlotGateContracts';
-
 type DiskAvailability = 'available' | 'unknown' | 'below_floor';
 
 interface Reservation {
@@ -34,6 +34,7 @@ interface Deferred<T> {
 interface Waiter {
   request:       ContainerSlotRequest;
   deferred:      Deferred<SlotGrant>;
+  inventoryDeadlineAt: number;
   state:         'queued' | 'granted' | 'aborted' | 'failed';
   block?:        ContainerSlotPosition;
   abortHandler?: () => void;
@@ -65,6 +66,7 @@ export class ContainerSlotGate {
     private readonly diskProbe: DiskFloorProbe,
     private readonly timer: ContainerGateTimer = new SystemContainerGateTimer(),
     private readonly reconcileIntervalMs = DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
+    private readonly inventoryFailureTimeoutMs = DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
   ) {}
 
   /** Start the periodic reconcile loop and immediately refresh the process-local snapshot. */
@@ -101,18 +103,6 @@ export class ContainerSlotGate {
       this.#waiters.push(waiter);
       await this.refreshAndDrain();
 
-      // A cold-start inventory error is not a capacity wait: Docker must answer
-      // before this launcher could create a container. Retry briefly, then
-      // surface the runtime failure instead of leaving every waiter queued forever.
-      if (!this.#inventoryKnown) {
-        const error = new Error('Agent container inventory is unavailable; Docker must be reachable before a container can start.');
-        const failed = this.#waiters.splice(0);
-        for (const queued of failed) {
-          queued.state = 'failed';
-          this.cleanupAbortListener(queued);
-          queued.deferred.reject(error);
-        }
-      }
     });
 
     return waiter.deferred.promise;
@@ -152,6 +142,7 @@ export class ContainerSlotGate {
         }
       }
       await this.drainWaiters();
+      this.rejectExpiredInventoryWaiters();
 
       return confirmedAbsent && (wasPresent || hadReservation);
     });
@@ -185,8 +176,17 @@ export class ContainerSlotGate {
       resolveWaiter = resolve;
       rejectWaiter = reject;
     });
+    // The serialized inventory probe can outlast the caller's first await.
+    // Attach an internal observer so a bounded inventory-timeout rejection
+    // cannot become an unhandled rejection before acquire returns it.
+    void promise.catch(() => {});
 
-    return { request, deferred: { promise, resolve: resolveWaiter, reject: rejectWaiter }, state: 'queued' };
+    return {
+      request,
+      deferred: { promise, resolve: resolveWaiter, reject: rejectWaiter },
+      inventoryDeadlineAt: Date.now() + this.inventoryFailureTimeoutMs,
+      state: 'queued',
+    };
   }
 
   private async removeAbortedWaiter(waiter: Waiter): Promise<void> {
@@ -203,6 +203,20 @@ export class ContainerSlotGate {
   private async refreshAndDrain(): Promise<void> {
     await this.refreshInputs();
     await this.drainWaiters();
+    this.rejectExpiredInventoryWaiters();
+  }
+
+  private rejectExpiredInventoryWaiters(): void {
+    if (this.#inventoryKnown) return;
+    const error = new Error('Agent container inventory is unavailable; Docker must be reachable before a container can start.');
+
+    for (const waiter of [...this.#waiters]) {
+      if (Date.now() < waiter.inventoryDeadlineAt) continue;
+      this.removeWaiter(waiter);
+      waiter.state = 'failed';
+      this.cleanupAbortListener(waiter);
+      waiter.deferred.reject(error);
+    }
   }
 
   private async refreshInputs(): Promise<void> {
@@ -234,7 +248,7 @@ export class ContainerSlotGate {
       this.#diskBlockDetail = undefined;
     } else if (diskStatus.freeBytes < this.#diskFloorBytes) {
       this.#diskAvailability = 'below_floor';
-      this.#diskBlockDetail = `VM disk below floor (${ this.formatGigabytes(diskStatus.freeBytes) } GB free)`;
+      this.#diskBlockDetail = `VM disk below floor (${ (diskStatus.freeBytes / 1024 ** 3).toFixed(2) } GB free)`;
     } else {
       this.#diskAvailability = 'available';
       this.#diskBlockDetail = undefined;
@@ -373,10 +387,6 @@ export class ContainerSlotGate {
     error.name = 'AbortError';
 
     return error;
-  }
-
-  private formatGigabytes(bytes: number): string {
-    return (bytes / 1024 ** 3).toFixed(2);
   }
 
   private serialize<T>(operation: () => Promise<T> | T): Promise<T> {
