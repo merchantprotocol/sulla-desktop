@@ -85,7 +85,7 @@ const relayToolContext: RelayToolExecutionContext = {
   pod_id: context.pod_id,
   thread_id: context.thread_id,
   job_id: context.job_id,
-  credential_scope: context.credential_scope,
+  credential_scope: { integration_id: 'clerk', account_id: 'default' },
   scopes: context.scopes,
   iat: 0,
   exp: context.exp,
@@ -1157,8 +1157,11 @@ describe('Clerk guarded egress', () => {
     if (!endpoint) throw new Error('Desktop executor route handler is not registered');
     const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
-      const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
-        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
+      const req = Object.assign(proxyRequest(JSON.parse(String(init?.body))), {
+        params: { category, tool },
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)),
+      });
       const res = proxyResponse();
       const result = await endpoint(req, res, () => {});
       return fetchedReply(res, result);
@@ -1243,8 +1246,11 @@ describe('Clerk guarded egress', () => {
     if (!endpoint) throw new Error('Desktop executor route handler is not registered');
     const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
-      const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
-        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
+      const req = Object.assign(proxyRequest(JSON.parse(String(init?.body))), {
+        params: { category, tool },
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)),
+      });
       const res = proxyResponse();
       const result = await endpoint(req, res, () => {});
       return fetchedReply(res, result);
@@ -2311,8 +2317,12 @@ describe('Agent-local dispatch from container callers', () => {
     const http = new HttpDesktopExecutor('http://fixture.invalid', 'fixture-desktop', { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
       const res = proxyResponse();
-      const result = await endpoint({ params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
-        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) }, res, () => {});
+      const req = Object.assign(proxyRequest(JSON.parse(String(init?.body))), {
+        params: { category, tool },
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)),
+      });
+      const result = await endpoint(req, res, () => {});
       return fetchedReply(res, result);
     } });
     const decisions = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
