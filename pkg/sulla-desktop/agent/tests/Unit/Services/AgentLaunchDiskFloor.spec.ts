@@ -30,7 +30,7 @@ describe('AgentLaunchDiskFloor', () => {
 
   // risk: resource exhaustion — low disk must keep waiting, report the current free space, then recover without relaunching.
   it('rechecks after low disk and continues once space recovers', async() => {
-    const execGuest = vi.fn().mockResolvedValueOnce(dfOutput(2 * GB)).mockResolvedValueOnce(dfOutput(4 * GB));
+    const execGuest = vi.fn().mockResolvedValueOnce(dfOutput(2_999_999_488)).mockResolvedValueOnce(dfOutput(3_000_000_512));
     const sleep = vi.fn(async() => {});
     const onWaiting = vi.fn();
 
@@ -39,7 +39,7 @@ describe('AgentLaunchDiskFloor', () => {
     expect(execGuest).toHaveBeenCalledTimes(2);
     expect(execGuest).toHaveBeenNthCalledWith(1, ['df', '-P', '-k', '/mnt/data'], expect.any(AbortSignal));
     expect(sleep).toHaveBeenCalledExactlyOnceWith(10_000, undefined);
-    expect(onWaiting).toHaveBeenCalledExactlyOnceWith('waiting: low disk, 2.0 GB free, need 3 GB');
+    expect(onWaiting).toHaveBeenCalledExactlyOnceWith('waiting: low disk, 2.9 GB free, need 3 GB');
   });
 
   // risk: cancellation — an abort during the bounded retry sleep must not trigger another probe or continue provisioning.

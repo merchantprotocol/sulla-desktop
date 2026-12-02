@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
@@ -41,6 +41,7 @@ const edges = vi.hoisted(() => ({
   chownGuestPaths: vi.fn(async() => {}),
   createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
 }));
+beforeEach(() => edges.waitForDiskFloor.mockReset());
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));

@@ -37,7 +37,8 @@ export class AgentLaunchDiskFloor {
       const freeBytes = await this.readFreeBytes(signal);
       if (signal?.aborted || freeBytes === undefined || freeBytes >= AGENT_LAUNCH_DISK_FLOOR_BYTES) return;
 
-      onWaiting(`waiting: low disk, ${ (freeBytes / 1_000_000_000).toFixed(1) } GB free, need 3 GB`);
+      const freeGb = Math.floor(freeBytes / 100_000_000) / 10;
+      onWaiting(`waiting: low disk, ${ freeGb.toFixed(1) } GB free, need 3 GB`);
       const ceiling = Math.min(MAX_RETRY_MS, MIN_RETRY_MS * 2 ** (attempt + 1));
       const jitter = Math.max(0, Math.min(0.999999, this.random()));
       await this.sleep(MIN_RETRY_MS + Math.floor(jitter * (ceiling - MIN_RETRY_MS)), signal);
