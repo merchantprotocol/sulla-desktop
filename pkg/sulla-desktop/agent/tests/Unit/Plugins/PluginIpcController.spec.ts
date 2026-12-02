@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { PLUGIN_ID, PluginBridgeHarness, RecordingHost, THREAD_A } from './PluginBridgeHarness';
 
@@ -107,6 +107,17 @@ describe('PluginIpcController bind-view', () => {
 });
 
 describe('PluginIpcController lifecycle', () => {
+  // risk: permissions — only a main-issued preview ticket authorizes installing the reviewed artifact.
+  it('passes a preview ticket to install and refuses the former caller-supplied consent hash', async() => {
+    const { ipc, host } = await setup();
+    const install = vi.spyOn(harness.lifecycle, 'install').mockResolvedValue({
+      id: PLUGIN_ID, version: '1.0.0', alreadyInstalled: false, previousVersion: null,
+    });
+    await ipc.invoke('plugins:install', { sender: host }, { ticketId: 'preview-ticket-1' });
+    expect(install).toHaveBeenCalledWith('preview-ticket-1');
+    await expect(ipc.invoke('plugins:install', { sender: host }, { templateId: 'tpl-1', consentPermHash: 'sha256:forged' })).rejects.toThrow(/ticketId/);
+  });
+
   // risk: irreversible side effects — uninstall stops the plugin, closes views, removes its files and storage
   it('uninstall closes views, denies further calls and deletes the plugin folder including storage', async() => {
     const { ipc, host } = await setup();

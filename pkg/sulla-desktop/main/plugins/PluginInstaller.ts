@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,11 +34,33 @@ export interface PluginBundleSource {
 }
 
 interface PreparedPlugin {
+  templateId: string;
   tmpDir:    string;
   rootDir:   string;
   manifest:  PluginManifest;
   permHash:  string;
   signedBy:  string;
+  integrity: string;
+}
+
+interface PluginInstallPreviewTicket {
+  readonly templateId: string;
+  readonly pluginId: string;
+  readonly version: string;
+  readonly integrity: string;
+  readonly keyId: string;
+  readonly permHash: string;
+  readonly stagedDigest: string;
+  readonly expiresAt: number;
+  readonly prepared: PreparedPlugin;
+}
+
+export interface PluginInstallerClock {
+  now(): number;
+}
+
+export class PluginInstallerSystemClock implements PluginInstallerClock {
+  now(): number { return Date.now() }
 }
 
 /**
@@ -47,6 +70,9 @@ interface PreparedPlugin {
 export class PluginInstaller {
   /** A zip can't usefully be bigger than its unzipped cap; leave headroom for zip overhead. */
   private static readonly MAX_DOWNLOAD_BYTES = PLUGIN_PACKAGE_MAX_BYTES + 5 * 1024 * 1024;
+  private static readonly PREVIEW_TICKET_TTL_MS = 10 * 60 * 1000;
+  private static readonly MAX_PREVIEW_TICKETS = 32;
+  private readonly previewTickets = new Map<string, PluginInstallPreviewTicket>();
 
   constructor(
     private readonly source: PluginBundleSource,
@@ -57,33 +83,68 @@ export class PluginInstaller {
     private readonly tree: PluginPackageTree = new PluginPackageTree(),
     private readonly validator: PluginManifestValidator = new PluginManifestValidator(),
     private readonly hasher: PluginPermissionHasher = new PluginPermissionHasher(),
+    private readonly clock: PluginInstallerClock = new PluginInstallerSystemClock(),
   ) {}
 
-  /** What the consent screen shows. The returned permHash is what `install` must be called with. */
+  /** What the consent screen shows. Its opaque ticket binds consent to this verified staged package. */
   async preview(templateId: string): Promise<PluginInstallPreview> {
+    await this.expireTickets();
     const prepared = await this.prepare(templateId);
     try {
+      const stagedDigest = await this.tree.hash(prepared.rootDir);
+      const ticketId = randomUUID();
+      const ticket: PluginInstallPreviewTicket = {
+        templateId: prepared.templateId,
+        pluginId: prepared.manifest.id,
+        version: prepared.manifest.version,
+        integrity: prepared.integrity,
+        keyId: prepared.signedBy,
+        permHash: prepared.permHash,
+        stagedDigest,
+        expiresAt: this.clock.now() + PluginInstaller.PREVIEW_TICKET_TTL_MS,
+        prepared,
+      };
+      await this.rememberTicket(ticketId, ticket);
       return {
+        ticketId,
         manifest:    prepared.manifest,
         permissions: [...prepared.manifest.permissions],
         permHash:    prepared.permHash,
         signedBy:    prepared.signedBy,
         version:     prepared.manifest.version,
       };
-    } finally { await this.cleanup(prepared.tmpDir) }
+    } catch (error) {
+      await this.cleanup(prepared.tmpDir);
+      throw error;
+    }
   }
 
-  async install(templateId: string, consentPermHash: string): Promise<PluginInstallResult> {
-    if (typeof consentPermHash !== 'string' || !consentPermHash) throw this.consentMismatch();
-    const prepared = await this.prepare(templateId);
+  /** Consumes a preview ticket once and installs its exact verified staged package. */
+  async install(ticketId: string): Promise<PluginInstallResult> {
+    if (typeof ticketId !== 'string' || !ticketId.trim()) throw this.consentMismatch();
+    await this.expireTickets();
+    const ticket = this.previewTickets.get(ticketId);
+    if (!ticket) throw this.consentMismatch();
+    // Delete before any asynchronous work: concurrent or repeated installs cannot reuse it.
+    this.previewTickets.delete(ticketId);
+    if (ticket.expiresAt <= this.clock.now()) {
+      await this.cleanup(ticket.prepared.tmpDir);
+      throw this.consentMismatch();
+    }
     try {
-      if (prepared.permHash !== consentPermHash) throw this.consentMismatch();
+      if (await this.tree.hash(ticket.prepared.rootDir) !== ticket.stagedDigest) {
+        throw new PluginError('integrity_mismatch', 'Plugin install refused: the staged package changed after preview.');
+      }
+      const { files } = await this.tree.list(ticket.prepared.rootDir);
+      const manifest = this.validator.validate(await this.readManifest(ticket.prepared.rootDir), new Set(files));
+      if (!this.ticketMatches(ticket, manifest)) throw this.consentMismatch();
+      if (ticket.expiresAt <= this.clock.now()) throw this.consentMismatch();
       return await this.store.install({
-        manifest:  prepared.manifest,
-        sourceDir: prepared.rootDir,
-        grants:    { permHash: prepared.permHash, permissions: [...prepared.manifest.permissions] },
+        manifest,
+        sourceDir: ticket.prepared.rootDir,
+        grants:    { permHash: ticket.permHash, permissions: [...manifest.permissions] },
       });
-    } finally { await this.cleanup(prepared.tmpDir) }
+    } finally { await this.cleanup(ticket.prepared.tmpDir) }
   }
 
   private async prepare(templateId: string): Promise<PreparedPlugin> {
@@ -96,7 +157,7 @@ export class PluginInstaller {
       await this.source.downloadBundle(templateId, zipPath);
       const stat = await fs.promises.stat(zipPath);
       if (stat.size > PluginInstaller.MAX_DOWNLOAD_BYTES) throw new PluginError('invalid_package', 'Plugin bundle download is too large.');
-      const signedBy = this.verifier.verify(listing.manifest, await fs.promises.readFile(zipPath)).keyId;
+      const signature = this.verifier.verify(listing.manifest, await fs.promises.readFile(zipPath));
 
       const stageDir = path.join(tmpDir, 'staged');
       await fs.promises.mkdir(stageDir);
@@ -107,7 +168,15 @@ export class PluginInstaller {
       if (listing.version && listing.version !== manifest.version) {
         throw new PluginError('invalid_manifest', `Plugin version ${ manifest.version } does not match the listing version ${ listing.version }.`);
       }
-      return { tmpDir, rootDir, manifest, permHash: this.hasher.hash(manifest), signedBy };
+      return {
+        templateId,
+        tmpDir,
+        rootDir,
+        manifest,
+        permHash: this.hasher.hash(manifest),
+        signedBy: signature.keyId,
+        integrity: signature.integrity,
+      };
     } catch (error) {
       await this.cleanup(tmpDir);
       throw error;
@@ -133,7 +202,35 @@ export class PluginInstaller {
   }
 
   private consentMismatch(): PluginError {
-    return new PluginError('consent_mismatch', 'Plugin install refused: the permissions consented to do not match this version. Review them again.');
+    return new PluginError('consent_mismatch', 'Plugin install refused: the preview ticket is invalid or expired. Review the plugin again.');
+  }
+
+  private ticketMatches(ticket: PluginInstallPreviewTicket, manifest: PluginManifest): boolean {
+    const prepared = ticket.prepared;
+    return prepared.templateId === ticket.templateId
+      && manifest.id === ticket.pluginId
+      && manifest.version === ticket.version
+      && prepared.integrity === ticket.integrity
+      && prepared.signedBy === ticket.keyId
+      && this.hasher.hash(manifest) === ticket.permHash;
+  }
+
+  private async rememberTicket(id: string, ticket: PluginInstallPreviewTicket): Promise<void> {
+    while (this.previewTickets.size >= PluginInstaller.MAX_PREVIEW_TICKETS) {
+      const oldest = this.previewTickets.entries().next().value as [string, PluginInstallPreviewTicket] | undefined;
+      if (!oldest) break;
+      this.previewTickets.delete(oldest[0]);
+      await this.cleanup(oldest[1].prepared.tmpDir);
+    }
+    this.previewTickets.set(id, ticket);
+  }
+
+  private async expireTickets(): Promise<void> {
+    const expired = [...this.previewTickets.entries()].filter(([, ticket]) => ticket.expiresAt <= this.clock.now());
+    for (const [id, ticket] of expired) {
+      this.previewTickets.delete(id);
+      await this.cleanup(ticket.prepared.tmpDir);
+    }
   }
 
   private async cleanup(tmpDir: string): Promise<void> {

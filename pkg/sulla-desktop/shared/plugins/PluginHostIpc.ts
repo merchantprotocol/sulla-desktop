@@ -40,16 +40,18 @@ export interface PluginGrantRevokePayload { id: string; permission: PluginPermis
 
 export interface PluginInstallPreviewPayload { templateId: string }
 export interface PluginInstallPreview {
+  /** Opaque, single-use main-process ticket for this exact signed, staged package. */
+  ticketId:    string;
   manifest:    PluginManifest;
   permissions: PluginPermission[];
-  /** Hash of the manifest's permission set; send it back as `consentPermHash` to install. */
+  /** Hash of the manifest permission set, for display/diagnostics; never authorizes an install. */
   permHash:    string;
   /** keyId of the pinned publisher key that signed the bundle. */
   signedBy:    string;
   version:     string;
 }
 
-export interface PluginInstallPayload { templateId: string; consentPermHash: string }
+export interface PluginInstallPayload { ticketId: string }
 export interface PluginInstallResult {
   id:               string;
   version:          string;

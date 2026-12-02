@@ -74,7 +74,7 @@ export class PluginIpcController implements IpcController {
     this.handle('plugins:grants-get', (input: PluginIdPayload) => lifecycle.grants(this.id(input?.id)));
     this.handle('plugins:grants-revoke', (input: PluginGrantRevokePayload) => lifecycle.revoke(this.id(input?.id), input?.permission));
     this.handle('plugins:install-preview', (input: PluginInstallPreviewPayload) => lifecycle.preview(this.text(input?.templateId, 'templateId')));
-    this.handle('plugins:install', (input: PluginInstallPayload) => lifecycle.install(this.text(input?.templateId, 'templateId'), this.text(input?.consentPermHash, 'consentPermHash')));
+    this.handle('plugins:install', (input: PluginInstallPayload) => lifecycle.install(this.text(input?.ticketId, 'ticketId')));
     this.handle('plugins:bind-view', (input: PluginBindViewPayload, event) => { this.bind(input, event) });
     this.handle('plugins:unbind-view', (input: PluginUnbindViewPayload, event) => { this.unbind(input, event) });
     this.handle('plugins:projection', (input: PluginProjectionPayload) => { this.deps.projection.put(input) });

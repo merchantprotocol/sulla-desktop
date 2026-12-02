@@ -23,7 +23,7 @@ export interface PluginLifecycleStore {
 
 export interface PluginInstallPort {
   preview(templateId: string): Promise<PluginInstallPreview>;
-  install(templateId: string, consentPermHash: string): Promise<PluginInstallResult>;
+  install(ticketId: string): Promise<PluginInstallResult>;
 }
 
 /** Closes every open view of a plugin (PR2 PluginViewRegistry.closePlugin). */
@@ -93,8 +93,8 @@ export class PluginLifecycleService {
     return this.installer.preview(templateId);
   }
 
-  async install(templateId: string, consentPermHash: string): Promise<PluginInstallResult> {
-    const result = await this.installer.install(templateId, consentPermHash);
+  async install(ticketId: string): Promise<PluginInstallResult> {
+    const result = await this.installer.install(ticketId);
     // A new version must not keep running the old version's pages under the new grants.
     if (!result.alreadyInstalled) this.views.closePlugin(result.id, 'disabled');
     await this.permissions.refresh(result.id);

@@ -369,6 +369,7 @@ export interface IpcMainInvokeEvents {
   'plugins:grants-get':      (input: import('@pkg/shared/plugins/PluginHostIpc').PluginIdPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginGrants | null;
   'plugins:grants-revoke':   (input: import('@pkg/shared/plugins/PluginHostIpc').PluginGrantRevokePayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginGrants | null;
   'plugins:install-preview': (input: import('@pkg/shared/plugins/PluginHostIpc').PluginInstallPreviewPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginInstallPreview;
+  /** Accepts only the opaque one-use ticket returned by `plugins:install-preview`. */
   'plugins:install':         (input: import('@pkg/shared/plugins/PluginHostIpc').PluginInstallPayload) => import('@pkg/shared/plugins/PluginHostIpc').PluginInstallResult;
   /** Main also requires `guest.hostWebContents === sender` for the view being bound. */
   'plugins:bind-view':       (input: import('@pkg/shared/plugins/PluginHostIpc').PluginBindViewPayload) => void;
