@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { AgentModelChoice, ModelRoutingState, RoutingProviderInfo } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import type { AgentDefinitionResponse } from '@pkg/main/agentsIpc';
 import type { TeamDirectoryEntry } from '@pkg/shared/teamDirectory';
+import { resolveChoice } from '@pkg/components/settings/sections/modelRouting/routingLogic';
 import { TeamsPageDirectory, type TeamsDirectoryAgent } from '@pkg/components/studio/teams/TeamsPageDirectory';
 
 const BUILDER_ID = 'builder-definition';
@@ -99,7 +100,7 @@ describe('TeamsPageDirectory model parity with the Agents editor', () => {
 
     expect(agent.modelId).toBe('anthropic/claude-sonnet-5-5');
     expect(agent.modelLabel).toBe('claude-sonnet-5-5 through Anthropic');
-    expect(agent.modelChipLabel).toContain('Anthropic');
+    expect(agent.modelChipLabel).not.toContain('Anthropic');
     expect(agent.modelAvailability).toBe('ready');
   });
 
@@ -148,12 +149,18 @@ describe('TeamsPageDirectory model parity with the Agents editor', () => {
       agentsList: [{ provider: 'anthropic', class: 'standard', enabled: true }],
       classes: { ...EMPTY_CLASSES, standard: [{ provider: 'anthropic', model: 'fallback-model' }] },
     });
-    const agent = await new TeamsPageDirectoryHarness(state, [TeamsPageDirectoryHarness.definition({ mode: 'pin', provider: 'codex', model: 'pinned-model' })]).agent();
+    const choice = { mode: 'pin' as const, provider: 'codex', model: 'pinned-model' };
+    const resolution = resolveChoice(state, choice);
+    const agent = await new TeamsPageDirectoryHarness(state, [TeamsPageDirectoryHarness.definition(choice)]).agent();
 
+    expect(resolution).toMatchObject({ model: 'pinned-model', provider: 'codex', availability: expected });
     expect(agent.modelId).toBe('codex/pinned-model');
     expect(agent.modelLabel).toBe('pinned-model through Codex');
     expect(agent.modelAvailability).toBe(expected);
     expect(agent.modelStatus).toBe(expected === 'unavailable' ? 'blocked' : expected);
+    if (status === 'cooling') expect(resolution.availability).toBe('waiting');
+    if (!connected) expect(resolution.availability).toBe('unavailable');
+    if (status === 'ready') expect(resolution).toMatchObject({ model: 'pinned-model', availability: 'ready' });
   });
 
   it('uses the editor’s exact worker binding over the persisted class choice', async () => {

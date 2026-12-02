@@ -70,7 +70,7 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
           ? `${choiceLabel(choice, routing)} · ${resolved?.text ?? 'model routing unavailable'}`
           : 'Agent model settings unavailable';
       const modelChipLabel = model && provider && routing
-        ? `${providerName(routing, provider)} · ${shortModelName(modelName(routing, provider, model))}`
+        ? shortModelName(modelName(routing, provider, model))
         : definition ? choiceLabel(choice, routing) : 'Unavailable';
       const modelAvailability = resolved?.availability ?? 'unavailable';
       const modelStatus = modelAvailability === 'ready' ? 'ready' : modelAvailability === 'waiting' ? 'waiting' : 'blocked';
