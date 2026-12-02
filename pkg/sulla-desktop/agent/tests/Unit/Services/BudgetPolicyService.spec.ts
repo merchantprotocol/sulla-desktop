@@ -52,7 +52,7 @@ describe('BudgetPolicyService', () => {
     const settings = new MemorySettings({ machine: { max_concurrent_container_agents: 1 } });
     const admission = new BudgetWorkerAdmission();
     const service = new BudgetPolicyService(settings, 3000, Date.now, () => admission.slotMayHaveFreed());
-    const snapshot = async() => ({ limits: [{ key: 'containers', allowance: await service.containerAgentCap(), running: 0 }] });
+    const snapshot = async() => ({ allowance: null, running: 0, limits: [{ key: 'containers', allowance: await service.containerAgentCap(), running: 0 }] });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
     let releaseFirst!: () => void;
     const first = admission.run(snapshot, () => new Promise<void>(resolve => { releaseFirst = resolve; }));

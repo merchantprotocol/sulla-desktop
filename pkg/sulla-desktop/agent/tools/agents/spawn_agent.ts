@@ -660,7 +660,7 @@ export class SpawnAgentWorker extends BaseTool {
         provider:         task.provider?.trim() || undefined,
         model:      task.model?.trim() || undefined,
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
-        runLocation: effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)),
+        runLocation: effectiveAgentRunLocation(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION),
         threadId: `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }-${ randomUUID().slice(0, 8) }`,
         workspacePath: task.workspacePath,
         taskId:           task.projectTaskId?.trim(),
@@ -1177,7 +1177,7 @@ export class SpawnAgentWorker extends BaseTool {
             running: 0,
             limits,
           };
-        }, lease => {
+        }, async lease => {
           turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
           const taskRun = {
             task: jobTasks[index],

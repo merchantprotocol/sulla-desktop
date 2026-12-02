@@ -1526,13 +1526,15 @@ export class BackendGraphWebSocketService {
         }
         return !this.deliveringDecisionThreads.has(task.threadId) && !await this.hasPendingDecision(task.threadId);
       }
-      const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
-      if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
+      const threadId = task.threadId;
+      if (!threadId) return false;
+      const runtime = probeAgentContainerRuntime(undefined, threadId, 'desktop');
+      if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', threadId)) {
         remaining?.delete(key); // A live owner has taken responsibility for this task.
         return false;
       }
-      if (runtime === undefined || this.deliveringDecisionThreads.has(task.threadId)) return false;
-      return !await this.hasPendingDecision(task.threadId);
+      if (runtime === undefined || this.deliveringDecisionThreads.has(threadId)) return false;
+      return !await this.hasPendingDecision(threadId);
     };
     const eligible = async(job: Job): Promise<boolean> => {
       const exhausted = (job.restartResumeCount ?? 0) >= 2;
@@ -2585,14 +2587,16 @@ export class BackendGraphWebSocketService {
         ]
         : contextualMessage;
 
-      const isQueuedTaskDispatch = metadata?.source === 'runtime_queued_task_dispatch'
-        && typeof metadata.delegatedJobId === 'string' && Number.isInteger(metadata.delegatedTaskIndex);
+      const queuedTaskDispatch = metadata?.source === 'runtime_queued_task_dispatch'
+        && typeof metadata.delegatedJobId === 'string' && Number.isInteger(metadata.delegatedTaskIndex)
+        ? { jobId: metadata.delegatedJobId, taskIndex: Number(metadata.delegatedTaskIndex) }
+        : null;
       const queuedTaskGeneration = Number(metadata?.generation ?? 1);
-      const queuedAssignmentAlreadyPersisted = isQueuedTaskDispatch && state.messages.some((message: any) => {
+      const queuedAssignmentAlreadyPersisted = !!queuedTaskDispatch && state.messages.some((message: any) => {
         const saved = message?.metadata;
         return ['delegated_task_assignment', 'runtime_queued_task_dispatch'].includes(saved?.source)
-          && saved?.delegatedJobId === metadata.delegatedJobId
-          && saved?.delegatedTaskIndex === metadata.delegatedTaskIndex
+          && saved?.delegatedJobId === queuedTaskDispatch.jobId
+          && saved?.delegatedTaskIndex === queuedTaskDispatch.taskIndex
           && Number(saved?.generation ?? 1) === queuedTaskGeneration;
       });
 
@@ -2629,14 +2633,14 @@ export class BackendGraphWebSocketService {
         }
       }
 
-      if (isQueuedTaskDispatch) {
+      if (queuedTaskDispatch) {
         assertDecisionOwner();
         // A recovery can race a crash after the task row is claimed but before
         // graph execution starts. Save the original assignment first; the
         // persisted message key above makes that retry idempotent.
         await saveThreadState(state);
         assertDecisionOwner();
-        await agentJobProvider.service.markQueuedTaskStarted(metadata.delegatedJobId, metadata.delegatedTaskIndex, threadId);
+        await agentJobProvider.service.markQueuedTaskStarted(queuedTaskDispatch.jobId, queuedTaskDispatch.taskIndex, threadId);
         assertDecisionOwner();
       }
 

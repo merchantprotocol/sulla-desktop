@@ -105,7 +105,7 @@ describe('BudgetWorkerAdmission', () => {
   it('uses one FIFO admission queue for machine and container limits; a parked parent releases both dimensions', async() => {
     // risk: resource bounds and deadlock — a manager waiting on children must not pin the only container slot.
     const admission = new BudgetWorkerAdmission();
-    const snapshot = async() => ({ limits: [
+    const snapshot = async() => ({ allowance: null, running: 0, limits: [
       { key: 'workers', allowance: null, running: 0 },
       { key: 'containers', allowance: 1, running: 0 },
     ] });
@@ -145,7 +145,7 @@ describe('BudgetWorkerAdmission', () => {
     // risk: runtime policy changes must not strand queued work or kill live workers.
     const admission = new BudgetWorkerAdmission();
     let cap = 1;
-    const state = async() => ({ limits: [{ key: 'containers', allowance: cap, running: 0 }] });
+    const state = async() => ({ allowance: null, running: 0, limits: [{ key: 'containers', allowance: cap, running: 0 }] });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
     let finish!: () => void;
     const first = admission.run(state, () => new Promise<void>(resolve => { finish = resolve; }));
