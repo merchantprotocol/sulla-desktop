@@ -9,7 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { TestDatabase } from '../../Support/TestDatabase';
-import { FilesPublishDecisionApplier, FilesPublishRetryPolicy } from '../../../main/FilesPublishDecisionApplier';
+import { FilesPublishDecisionApplier, FilesPublishRetryPolicy } from '../../../../main/FilesPublishDecisionApplier';
 
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {}, Notification: { isSupported: () => false } }));
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), listPacks: async() => [], uninstallPack: vi.fn() }));
