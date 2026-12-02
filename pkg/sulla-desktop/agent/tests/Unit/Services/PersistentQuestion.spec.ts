@@ -153,7 +153,6 @@ describe('persistent questions', () => {
     const parking = vi.fn(async(_jobId: string, _taskIndex: number, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked' });
     const jobMessages = { send: vi.fn(async() => true) };
     const bus = { send: vi.fn(async() => true) };
-    const waits = { cancel: vi.fn(async() => true) };
     let claimed = false;
     const repository = {
       ...f.pending,
@@ -167,7 +166,7 @@ describe('persistent questions', () => {
       markQuestionAnswerDelivered: vi.fn(async() => true),
       markQuestionAnswerUnavailable: vi.fn(async() => undefined),
     };
-    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, bus, jobMessages, waits);
+    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, bus, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
       askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
     const question = taskCard
@@ -189,7 +188,6 @@ describe('persistent questions', () => {
       type: 'inject_message', data: expect.objectContaining({ threadId: 'thread-a',
         content: expect.stringContaining(`${ question.question }\nOptions:\n1. ${ selected }`) }),
     });
-    expect(waits.cancel).toHaveBeenCalledExactlyOnceWith('job-1', 2);
     expect(jobMessages.send).not.toHaveBeenCalled();
     expect(repository.markQuestionAnswerDelivered).toHaveBeenCalledWith(request.record.id);
   });

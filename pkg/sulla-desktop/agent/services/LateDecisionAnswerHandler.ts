@@ -46,7 +46,6 @@ export class LateDecisionAnswerHandler {
     private readonly conversations: LateAnswerConversationRepository,
     private readonly sender: LateAnswerMessageSender,
     private readonly jobMessages: LateAnswerJobMessageSender = new SullaLateAnswerJobMessageSender(),
-    private readonly waits: { cancel(jobId: string, taskIndex: number): Promise<boolean> } = new DelegatedDecisionWaitCanceller(),
   ) {}
 
   async handle(record: DecisionRecord, response: DecisionResponse): Promise<LateAnswerReceipt> {
@@ -100,7 +99,7 @@ export class LateDecisionAnswerHandler {
       await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { ...receipt, reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
     }
-    if (delegated && asker?.taskStatus === 'parked') await this.waits.cancel(delegated.jobId, delegated.taskIndex).catch(() => false);
+    // Do not clear an existing wake timer: IPC acceptance is not a receiver acknowledgement.
     const message = this.humanMessage(saved, answers);
     const sent = await new DecisionFollowUpSender(this.sender)
       .send(record.channel, record.conversationId, message).catch(() => false);
@@ -173,12 +172,5 @@ class SullaLateAnswerJobMessageSender implements LateAnswerJobMessageSender {
   async send(jobId: string, taskIndex: number, message: string): Promise<boolean> {
     const { sendJobMessage } = await import('../tools/agents/send_job_message');
     return (await sendJobMessage({ jobId, taskIndex, message })).successBoolean;
-  }
-}
-
-class DelegatedDecisionWaitCanceller {
-  async cancel(jobId: string, taskIndex: number): Promise<boolean> {
-    const { agentWaitProvider } = await import('./AgentWaitServices');
-    return agentWaitProvider.cancel(jobId, taskIndex);
   }
 }
