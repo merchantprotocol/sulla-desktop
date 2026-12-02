@@ -343,7 +343,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const pending = new PendingDecisionRepository(queryClient as any);
     expect(await pending.taskForThread(childThread)).toMatchObject({ jobId: childJob, taskIndex: 2 });
     const holder = new DecisionHolderNotifier({
-      sendJob: async(input) => {
+      sendJob: async(input: Parameters<DecisionHolderDelivery['sendJob']>[0]) => {
         const target = (await messages.targetsForJob(input.jobId, input.taskIndex))[0];
         if (!target) return { successBoolean: false, responseString: 'no live task' };
         await messages.queueMessage(target, input.message, 'decision');

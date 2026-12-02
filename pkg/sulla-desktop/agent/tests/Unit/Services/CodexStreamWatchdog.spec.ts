@@ -63,7 +63,7 @@ async function launch(runtime: 'container' | 'guest' = 'container', evidenceWrit
     stderr:   new PassThrough(),
     pid:      12345,
     signalCode: null,
-    exitCode: null,
+    exitCode: null as number | null,
     kill:     vi.fn(() => true),
   });
   vi.mocked(getProviderExecutionTransport).mockReturnValue({
