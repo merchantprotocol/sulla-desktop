@@ -20,6 +20,14 @@ export interface PluginVersionDirectory {
   activeVersionDir(pluginId: string): string | null;
 }
 
+export interface VerifiedPluginVersion { version: string; dir: string }
+
+/** Re-hashes the active package before each view starts; the store disables mismatches. */
+export interface PluginVersionIntegrity {
+  verifyActive(pluginId: string): Promise<VerifiedPluginVersion | null>;
+  reportIntegrityFailure(pluginId: string): void;
+}
+
 const CONTENT_TYPES: Readonly<Record<string, string>> = Object.freeze({
   '.html':  'text/html; charset=utf-8',
   '.htm':   'text/html; charset=utf-8',
@@ -50,11 +58,19 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = Object.freeze({
  * frames, network only to granted origins).
  */
 export class PluginProtocolHandler {
+  private verification: Promise<VerifiedPluginVersion | null> | null = null;
+
   constructor(
     private readonly pluginId: string,
     private readonly versions: PluginVersionDirectory,
     private readonly grants: PluginNetworkGrants,
+    private readonly integrity: PluginVersionIntegrity,
   ) {}
+
+  /** Called for every guest attachment so tamper checks are never cached across view starts. */
+  beginViewStart(): void {
+    this.verification = null;
+  }
 
   async handle(request: { url: string; method?: string }): Promise<Response> {
     const method = (request.method || 'GET').toUpperCase();
@@ -63,8 +79,9 @@ export class PluginProtocolHandler {
     const segments = this.pathSegments(request.url);
     if (!segments) return this.refuse(404);
 
-    const root = this.versions.activeVersionDir(this.pluginId);
-    if (!root) return this.refuse(404);
+    const verified = await this.verifiedVersion();
+    if (!verified) return this.refuse(404);
+    const root = verified.dir;
 
     const file = await this.resolveInside(root, segments);
     if (!file) return this.refuse(404);
@@ -114,6 +131,21 @@ export class PluginProtocolHandler {
     } catch {
       return null;
     }
+  }
+
+  private verifiedVersion(): Promise<VerifiedPluginVersion | null> {
+    if (!this.verification) {
+      this.verification = Promise.resolve().then(() => this.integrity.verifyActive(this.pluginId)).then((verified) => {
+        if (!verified?.version || !verified.dir || this.versions.activeVersionDir(this.pluginId) !== verified.dir) return this.integrityFailure();
+        return verified;
+      }).catch(() => this.integrityFailure());
+    }
+    return this.verification;
+  }
+
+  private integrityFailure(): null {
+    try { this.integrity.reportIntegrityFailure(this.pluginId) } catch { /* fail closed even if reporting fails */ }
+    return null;
   }
 
   private contentType(file: string): string {

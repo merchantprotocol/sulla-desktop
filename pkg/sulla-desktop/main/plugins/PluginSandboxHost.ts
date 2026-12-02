@@ -5,7 +5,7 @@
 
 import type { PluginBridgeHandler } from './PluginBridgeHandler';
 import type { PluginNetworkGrants } from './PluginNetworkPolicy';
-import type { PluginVersionDirectory } from './PluginProtocolHandler';
+import type { PluginVersionDirectory, PluginVersionIntegrity } from './PluginProtocolHandler';
 import { PluginSessionManager, type PluginSessionFactory } from './PluginSessionManager';
 import type { PluginSessionPolicyLogger } from './PluginSessionPolicy';
 import { PluginViewRegistry, type PluginViewScheduler } from './PluginViewRegistry';
@@ -20,6 +20,8 @@ export interface PluginSandboxHostDependencies {
   userDataDir:  string;
   /** Plugin store: active, integrity-checked version directory per plugin. */
   versions:     PluginVersionDirectory;
+  /** Fresh active-version verification; mismatch disables/reports through the store lifecycle. */
+  integrity:    PluginVersionIntegrity;
   /** Permission service: granted https origins per plugin. */
   grants:       PluginNetworkGrants;
   /** Absolute path of resources/pluginGuestPreload.js. */
@@ -42,7 +44,7 @@ export class PluginSandboxHost {
   private readonly guard: PluginWebviewGuard;
 
   constructor(deps: PluginSandboxHostDependencies) {
-    this.partitions = new PluginSessionManager(deps.sessions, deps.versions, deps.grants, deps.userDataDir, deps.logger);
+    this.partitions = new PluginSessionManager(deps.sessions, deps.versions, deps.grants, deps.integrity, deps.userDataDir, deps.logger);
     this.views = new PluginViewRegistry(this.partitions, deps.bridge, deps.scheduler, deps.logger);
     this.guard = new PluginWebviewGuard(deps.app, this.partitions, deps.versions, deps.preloadPath, deps.logger);
   }

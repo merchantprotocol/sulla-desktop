@@ -7,7 +7,7 @@ import type { Session } from 'electron';
 
 import { PluginNetworkPolicy, type PluginNetworkGrants } from './PluginNetworkPolicy';
 import { PLUGIN_SCHEME } from './PluginPartition';
-import { PluginProtocolHandler, type PluginVersionDirectory } from './PluginProtocolHandler';
+import { PluginProtocolHandler, type PluginVersionDirectory, type PluginVersionIntegrity } from './PluginProtocolHandler';
 import { PrivateNetworkGuard } from './PrivateNetworkGuard';
 
 export interface PluginSessionPolicyLogger {
@@ -37,10 +37,11 @@ export class PluginSessionPolicy {
     readonly session: PluginSessionLike,
     versions: PluginVersionDirectory,
     grants: PluginNetworkGrants,
+    integrity: PluginVersionIntegrity,
     private readonly logger: PluginSessionPolicyLogger,
   ) {
     this.network = new PluginNetworkPolicy(pluginId, grants, new PrivateNetworkGuard(session));
-    this.protocolHandler = new PluginProtocolHandler(pluginId, versions, grants);
+    this.protocolHandler = new PluginProtocolHandler(pluginId, versions, grants, integrity);
   }
 
   install(): void {

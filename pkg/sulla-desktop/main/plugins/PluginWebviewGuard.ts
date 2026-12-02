@@ -50,7 +50,7 @@ export interface PluginWebviewApp {
 
 /** Plugin sessions, secured on demand; maps a guest session back to its plugin. */
 export interface PluginSessionDirectory {
-  policyFor(pluginId: string): unknown;
+  policyFor(pluginId: string): { protocolHandler: { beginViewStart(): void } };
   pluginIdForSession(session: unknown): string | null;
 }
 
@@ -105,7 +105,7 @@ export class PluginWebviewGuard {
     params.webpreferences = WEB_PREFERENCES_ATTRIBUTE;
     if (failed.length > 0 || !pluginId) return;
 
-    this.sessions.policyFor(pluginId);
+    this.sessions.policyFor(pluginId).protocolHandler.beginViewStart();
     Object.assign(preferences, { partition: PluginPartition.forPlugin(pluginId), preload: this.preloadPath });
     params.partition = PluginPartition.forPlugin(pluginId);
   }
@@ -171,7 +171,8 @@ export class PluginWebviewGuard {
     contents.on('did-start-navigation', (details: { url?: string; isMainFrame?: boolean }, legacyUrl?: string, _inPlace?: boolean, legacyMainFrame?: boolean) => {
       const url = details?.url ?? legacyUrl ?? '';
       const isMainFrame = details?.isMainFrame ?? legacyMainFrame;
-      if (isMainFrame && !this.isOwnPluginUrl(url, pluginId)) contents.stop?.();
+      if (isMainFrame && this.isOwnPluginUrl(url, pluginId)) this.sessions.policyFor(pluginId).protocolHandler.beginViewStart();
+      else if (isMainFrame) contents.stop?.();
     });
     contents.on('will-attach-webview', (event: ElectronEvent) => event.preventDefault());
   }

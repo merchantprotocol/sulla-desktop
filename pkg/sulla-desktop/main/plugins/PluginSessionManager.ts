@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 
 import type { PluginNetworkGrants } from './PluginNetworkPolicy';
 import { PluginPartition } from './PluginPartition';
-import type { PluginVersionDirectory } from './PluginProtocolHandler';
+import type { PluginVersionDirectory, PluginVersionIntegrity } from './PluginProtocolHandler';
 import type { PluginPartitionCleaner } from './PluginStore';
 import { PluginSessionPolicy, type PluginSessionLike, type PluginSessionPolicyLogger } from './PluginSessionPolicy';
 
@@ -39,6 +39,7 @@ export class PluginSessionManager implements PluginPartitionCleaner {
     private readonly sessions: PluginSessionFactory,
     private readonly versions: PluginVersionDirectory,
     private readonly grants: PluginNetworkGrants,
+    private readonly integrity: PluginVersionIntegrity,
     private readonly userDataDir: string,
     private readonly logger: PluginSessionPolicyLogger,
     private readonly remover: PluginDirectoryRemover = new NodeDirectoryRemover(),
@@ -54,7 +55,7 @@ export class PluginSessionManager implements PluginPartitionCleaner {
     if (existing) return existing;
 
     const partition = PluginPartition.forPlugin(pluginId);
-    const policy = new PluginSessionPolicy(pluginId, this.sessions.fromPartition(partition), this.versions, this.grants, this.logger);
+    const policy = new PluginSessionPolicy(pluginId, this.sessions.fromPartition(partition), this.versions, this.grants, this.integrity, this.logger);
     policy.install();
     this.policies.set(pluginId, policy);
 
