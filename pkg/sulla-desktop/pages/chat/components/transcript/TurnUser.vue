@@ -51,6 +51,22 @@
       />
     </div>
 
+    <!-- A remote message the device hasn't received (see RemoteUnsentMessages): it stays here until sent. -->
+    <div
+      v-if="msg.delivery"
+      class="delivery"
+      role="status"
+    >
+      {{ msg.delivery === 'failed' ? 'Couldn’t send' : 'Not sent yet' }}
+      <button
+        v-if="controller.remoteResend"
+        type="button"
+        @click="controller.remoteResend?.(msg.id)"
+      >
+        Send
+      </button>
+    </div>
+
     <TurnActions
       role="you"
       :pinned="msg.pinned"
@@ -127,6 +143,8 @@ function onNewChat(): void {
   user-select: none;
 }
 .noir-time { display: none; }
+.delivery { margin-top: 4px; font-size: 0.85em; opacity: 0.8; text-align: right; }
+.delivery button { margin-left: 6px; border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 .attachments {
   display: flex; gap: 8px; flex-wrap: wrap;
   justify-content: flex-end; margin-bottom: 12px;

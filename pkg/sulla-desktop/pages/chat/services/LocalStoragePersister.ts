@@ -92,6 +92,10 @@ export class LocalStoragePersister implements ThreadPersister {
         .catch(err => console.error('[LocalStoragePersister] DB backup save failed:', err));
     } catch (e) { console.error('[LocalStoragePersister] DB backup dispatch failed:', e); }
 
+    // Its settings are placeholders until the stored ones are read: never cache it as the
+    // thread, or the next open would skip the database restore and show the placeholders.
+    if (state.settingsPatch) return;
+
     // Cache copy — capped for oversized threads (full history lives in the DB).
     try {
       let cacheJson = json;

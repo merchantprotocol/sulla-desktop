@@ -19,6 +19,7 @@
 import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentResults/AgentResultCard';
 import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
 import { postgresClient } from '../PostgresClient';
+import { StoredThreadSettings } from './StoredThreadSettings';
 
 export interface Queryable {
   query(text: string, params?: any[]): Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -355,7 +356,8 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   // history by design. Explicit thread deletion uses deleteThreadStateWith.
 
   // Reconciliation instructions are one-shot, not stored as replayable state.
-  const stored = stripMessages(state);
+  // A save that doesn't know the stored settings yet only patches them (see StoredThreadSettings).
+  const stored = stripMessages(await new StoredThreadSettings(db).resolve(headerId, state));
   if (remote) {
     const { removedFromCache: _removed, ...binding } = remote;
     stored.thread = { ...stored.thread, remote: binding };
@@ -367,7 +369,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
     SET thread_state = $2::jsonb,
         title = CASE WHEN source = 'thread-placeholder' THEN COALESCE($3, title) ELSE title END
     WHERE id = $1
-  `, [headerId, JSON.stringify(stored), title]);
+  `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
   await refreshHeader(db, headerId);
   return headerId;
 }
