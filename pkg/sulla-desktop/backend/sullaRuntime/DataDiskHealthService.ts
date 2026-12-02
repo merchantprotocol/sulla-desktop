@@ -31,7 +31,7 @@ export class DataDiskHealthParser {
     const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     const header = lines[0] ?? '';
 
-    if (!/^Filesystem\s+/i.test(header) || !/\b(?:1K-blocks|1024-blocks)\b/i.test(header) || !/\bAvailable\b/i.test(header)) {
+    if (!/^Filesystem\s+(?:1K-blocks|1024-blocks)\s+Used\s+Available\s+(?:Capacity|Use%)\s+Mounted\s+on$/i.test(header)) {
       return DataDiskHealthParser.unknown();
     }
 
@@ -42,11 +42,23 @@ export class DataDiskHealthParser {
     }
 
     const columns = row.split(/\s+/);
-    const hasPercentColumn = /^\d+(?:\.\d+)?%$/.test(columns.at(-2) ?? '');
-    const totalKiB = DataDiskHealthParser.parseNonNegativeInteger(columns.at(hasPercentColumn ? -5 : -4));
-    const freeKiB = DataDiskHealthParser.parseNonNegativeInteger(columns.at(hasPercentColumn ? -3 : -2));
+    if (columns.length !== 6 || columns[0] === '' || columns[5] !== DATA_DISK_MOUNT_PATH) {
+      return DataDiskHealthParser.unknown();
+    }
 
-    if (totalKiB === undefined || freeKiB === undefined) {
+    const [filesystem, totalText, usedText, availableText, capacityText] = columns;
+    const capacityMatch = capacityText.match(/^(\d+)%$/);
+    const totalKiB = DataDiskHealthParser.parseNonNegativeInteger(totalText);
+    const usedKiB = DataDiskHealthParser.parseNonNegativeInteger(usedText);
+    const freeKiB = DataDiskHealthParser.parseNonNegativeInteger(availableText);
+    const capacityPercent = DataDiskHealthParser.parseNonNegativeInteger(capacityMatch?.[1]);
+
+    if (!filesystem || totalKiB === undefined || usedKiB === undefined || freeKiB === undefined || capacityPercent === undefined) {
+      return DataDiskHealthParser.unknown();
+    }
+
+    // df's accounting can include reserved-block slack, but larger mismatches are malformed.
+    if ((BigInt(usedKiB) + BigInt(freeKiB)) * 20n > BigInt(totalKiB) * 21n) {
       return DataDiskHealthParser.unknown();
     }
 

@@ -38,7 +38,7 @@ export class InterruptedAgentRecoveryService {
     for (const job of claimed.resumable) {
       for (let index = 0; index < job.tasks.length; index++) {
         const task = job.tasks[index];
-        if (!['running', 'queued'].includes(task.status) || (task.status === 'running' && !task.threadId) || task.returnedAt) continue;
+        if (task.status !== 'running' || !task.threadId || task.returnedAt) continue;
         if (await this.mayResumeTask(job, index)) await this.resume(job, index);
       }
     }

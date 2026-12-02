@@ -11,18 +11,15 @@ import { JobRuntimeRegistry } from './JobRuntimeRegistry';
 import { JobTaskLocator } from './JobTaskLocator';
 import { JobAbortScope } from './JobAbortScope';
 import type { StopPrincipalValue } from '../ValueObjects/StopPrincipal';
-import type { QueuedAgentTaskIdentity } from '../ValueObjects/AgentTaskQueueOrder';
 import { JobStopService } from './JobStopService';
 import { JobWrapUpService } from './JobWrapUpService';
 import { SpawnDedupeGuard } from './SpawnDedupeGuard';
 import { SpawnJobCreator } from './SpawnJobCreator';
-import { AgentJobDispatchClaims } from './AgentJobDispatchClaims';
 import type { AgentJob, AgentJobResult, AgentJobTask, CreateJobOptions, OrphanedChildNotice } from '../../tools/agents/jobRegistry';
 export class AgentJobService extends Service {
 
-  constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.dispatchClaims = new AgentJobDispatchClaims(states); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states); }
+  constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states); }
   private readonly jobCreator: SpawnJobCreator;
-  private readonly dispatchClaims: AgentJobDispatchClaims;
   async createJob(taskInput: number | AgentJobTask[], parentChannel?: string, parentThreadId?: string, options: CreateJobOptions = {}): Promise<AgentJob> {
     return this.jobCreator.create(taskInput, parentChannel, parentThreadId, options);
   }
@@ -99,37 +96,6 @@ async getJobsForList(limit = 25, includeFinished = true): Promise<AgentJob[]> { 
 async getLiveJobsForRoster(): Promise<AgentJob[]> { return this.states.jobsForRoster(); }
 async runningWorkerCount(): Promise<number> { return this.repository.countRunningNonTabTasks(); }
 async budgetWorkerCount(): Promise<number> { return this.repository.countBudgetWorkers(); }
-async runningContainerWorkerCount(): Promise<number> { return this.repository.countRunningContainerTasks(); }
-async queuedAgentTasks(): Promise<Array<{ jobId: string; taskIndex: number; createdAt: number }>> { return this.repository.queuedAgentTasks(); }
-async queuedNeverStartedContainerTasksPage(after: QueuedAgentTaskIdentity | undefined, limit: number, createdBefore: number): Promise<QueuedAgentTaskIdentity[]> {
-  return this.repository.queuedNeverStartedContainerTasksPage(after, limit, createdBefore);
-}
-
-/** Atomic in-process claim used when durable queued tasks are rehydrated after restart. */
-async claimQueuedTask(jobId: string, taskIndex: number, threadId: string): Promise<AgentJob | undefined> {
-  return this.dispatchClaims.claimQueued(jobId, taskIndex, threadId);
-}
-
-/** Claims a queued or interrupted running task for one live dispatcher in this process. */
-async claimRecoverableTask(jobId: string, taskIndex: number, threadId: string): Promise<AgentJob | undefined> {
-  return this.dispatchClaims.claimRecoverable(jobId, taskIndex, threadId);
-}
-
-/** True while a fresh or recovered dispatcher owns this task's live runner. */
-isTaskDispatchClaimed(jobId: string, taskIndex: number): boolean { return this.dispatchClaims.isClaimed(jobId, taskIndex); }
-
-/** Release the process-local claim after its runner/dispatch settles. */
-releaseTaskDispatchClaim(jobId: string, taskIndex: number): void { this.dispatchClaims.release(jobId, taskIndex); }
-
-/** Records that a claimed queued task actually entered its first dispatched turn. */
-async markQueuedTaskStarted(jobId: string, taskIndex: number, threadId: string): Promise<void> {
-  await this.states.mutateJob(jobId, current => {
-    const task = current.tasks[taskIndex];
-    if (current.status !== 'running' || task?.status !== 'running' || task.threadId !== threadId || task.startedAt) return undefined;
-    const startedAt = this.clock.now().getTime();
-    return { ...current, tasks: current.tasks.map((item, index) => index === taskIndex ? { ...item, startedAt } : item) };
-  });
-}
 
 /**
  * Task status is the source of truth; job.status is a rollup of its

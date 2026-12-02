@@ -51,6 +51,34 @@ describe('DataDiskHealthParser', () => {
     expect(parser.parseDfOutput(`${ header }\n/dev/vda1 0 0 0 0% /mnt/data`).state).toBe('unknown');
     expect(parser.parseDfOutput(`${ header }\n/dev/vda1 1000 0 1001 0% /mnt/data`).state).toBe('unknown');
   });
+
+  // risk: false OK — without df's capacity column, later fields must not be mistaken for valid usage data.
+  it('returns unknown when the capacity column is missing', () => {
+    const status = parser.parseDfOutput('Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/vda1 1000 800 200 /mnt/data');
+
+    expect(status.state).toBe('unknown');
+  });
+
+  // risk: false OK — malformed used counts must not be ignored when total and available look healthy.
+  it('returns unknown when the used count is not an integer', () => {
+    const status = parser.parseDfOutput('Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/vda1 1000 nope 200 80% /mnt/data');
+
+    expect(status.state).toBe('unknown');
+  });
+
+  // risk: false OK — used plus available may include reserved-block slack, but not exceed the 5% allowance.
+  it('returns unknown when used plus available exceeds total by more than reserved-block slack', () => {
+    const status = parser.parseDfOutput('Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/vda1 1000 1000 51 100% /mnt/data');
+
+    expect(status.state).toBe('unknown');
+  });
+
+  // risk: false unknown — df accounting may exceed total slightly while remaining within reserved-block slack.
+  it('accepts used plus available at the 5% reserved-block slack limit', () => {
+    const status = parser.parseDfOutput('Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/vda1 1000 1000 50 100% /mnt/data');
+
+    expect(status).toMatchObject({ state: 'warning', totalBytes: 1024000, freeBytes: 51200 });
+  });
 });
 
 describe('DataDiskHealthService', () => {

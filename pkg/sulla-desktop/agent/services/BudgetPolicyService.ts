@@ -3,14 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-import { budgetWorkerAdmission } from './BudgetWorkerAdmission';
 
 export type ProviderPace = 'spend' | 'steady' | 'conserve' | 'hard-conserve';
 export type MachinePriority = 'human-first' | 'balanced' | 'sulla-first';
-export const DEFAULT_CONTAINER_AGENT_CAP = 24;
 export interface BudgetPolicy {
   updatedAt?: string;
-  machine?: { priority?: MachinePriority; prioritySetBy?: string; priorityUntil?: string | null; max_concurrent_workers?: number; max_concurrent_container_agents?: number; reason?: string; [key: string]: unknown };
+  machine?: { priority?: MachinePriority; prioritySetBy?: string; priorityUntil?: string | null; max_concurrent_workers?: number; reason?: string; [key: string]: unknown };
   providers?: Record<string, { pace?: ProviderPace; advice?: string; [key: string]: unknown }>;
 }
 
@@ -26,7 +24,7 @@ interface BudgetPolicySettings {
 export class BudgetPolicyService {
   private cachedAt = 0;
   private cached: BudgetPolicy | null = null;
-  constructor(private readonly settings: BudgetPolicySettings = SullaSettingsModel, private readonly ttlMs = 3000, private readonly now = () => Date.now(), private readonly onPolicyChanged: () => Promise<void> = async() => {}) {}
+  constructor(private readonly settings: BudgetPolicySettings = SullaSettingsModel, private readonly ttlMs = 3000, private readonly now = () => Date.now()) {}
 
   private validate(value: unknown): BudgetPolicy | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -36,7 +34,6 @@ export class BudgetPolicyService {
       const machine = policy.machine;
       if (machine.priority !== undefined && !PRIORITIES.includes(machine.priority)) return null;
       if (machine.max_concurrent_workers !== undefined && (!Number.isInteger(machine.max_concurrent_workers) || machine.max_concurrent_workers < 0)) return null;
-      if (machine.max_concurrent_container_agents !== undefined && (!Number.isInteger(machine.max_concurrent_container_agents) || machine.max_concurrent_container_agents < 0)) return null;
       if (machine.prioritySetBy !== undefined && typeof machine.prioritySetBy !== 'string') return null;
       if (machine.priorityUntil !== undefined && machine.priorityUntil !== null && (typeof machine.priorityUntil !== 'string' || !Number.isFinite(Date.parse(machine.priorityUntil)))) return null;
     }
@@ -62,11 +59,6 @@ export class BudgetPolicyService {
     } catch { return this.cached = null; }
   }
 
-  /** Container-only execution cap, independent from provider/machine budget pacing. */
-  async containerAgentCap(): Promise<number> {
-    return (await this.read())?.machine?.max_concurrent_container_agents ?? DEFAULT_CONTAINER_AGENT_CAP;
-  }
-
   async setPolicy(input: unknown): Promise<BudgetPolicy> {
     const policy = this.validate(input);
     if (!policy) throw new Error('Invalid budget policy.');
@@ -77,16 +69,10 @@ export class BudgetPolicyService {
       if (value !== undefined) machine[key] = value as never;
       else delete machine[key];
     }
-    if (policy.machine?.max_concurrent_container_agents === undefined) {
-      const containerCap = stored?.machine?.max_concurrent_container_agents;
-      if (containerCap !== undefined) machine.max_concurrent_container_agents = containerCap;
-      else delete machine.max_concurrent_container_agents;
-    }
     const next: BudgetPolicy = { ...policy, machine };
     await this.settings.set(POLICY_SETTING, next, 'json');
     this.cached = next;
     this.cachedAt = this.now();
-    await this.onPolicyChanged();
     return next;
   }
 
@@ -96,9 +82,8 @@ export class BudgetPolicyService {
     await this.settings.set(POLICY_SETTING, next, 'json');
     this.cached = next;
     this.cachedAt = this.now();
-    await this.onPolicyChanged();
     return next;
   }
 }
 
-export const budgetPolicyService = new BudgetPolicyService(SullaSettingsModel, 3000, Date.now, () => budgetWorkerAdmission.slotMayHaveFreed());
+export const budgetPolicyService = new BudgetPolicyService();

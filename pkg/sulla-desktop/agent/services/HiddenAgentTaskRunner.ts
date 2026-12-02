@@ -3,14 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJobResult, AgentJobTask } from '../tools/agents/jobRegistry';
-import type { AdmissionLease } from './BudgetWorkerAdmission';
 
 export interface ReopenableTaskRun {
   task: AgentJobTask;
   taskIndex: number;
   threadId: string;
   generation: number;
-  admission?: AdmissionLease;
 }
 
 export interface ReopenableTaskRunner {
