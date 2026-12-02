@@ -26,6 +26,9 @@ describe('derived-image Vault load harness', () => {
 
     expect(transformed).toContain('.resolveTarget(url, hostname => this.resolvePinnedAddresses(hostname, {}, 1, timeline))');
     expect(transformed).toContain('.resolveTarget(target, hostname => this.resolvePinnedAddresses(hostname, { fresh: true }, 1, options.timeline))');
+    expect(() => new TestOnlyEgressLoader().transformUpstreamClientSource(
+      'const pinnedAddresses = await this.resolvePinnedAddresses(url.hostname, {}, 1, timeline);',
+    )).toThrow('validation and retry hooks did not each match exactly once');
     await expect(validateUnlisted('https://api.openai.com:45123/v1/models'))
       .resolves.toEqual([{ address: '127.0.0.1', family: 4 }]);
     await expect(allowlist.resolveTarget(new URL('https://api.openai.com:45123/v1/models'), async hostname => resolver.resolve(hostname)))
@@ -73,5 +76,47 @@ describe('derived-image Vault load harness', () => {
       'docker volume ls --format {{.Name}}; docker volume rm <only vcp2-smoke-job1-* volumes>',
       'docker rmi -f sulla-vault-loadtest:3d8725dbe68f-vcp2-smoke-job1',
     ]);
+  });
+
+  // risk: data safety — cleanup may remove only containers, networks and volumes with this run prefix and its derived image.
+  it('removes and verifies only resources owned by this run', () => {
+    const prefix = 'vcp2-cleanup-job1';
+    const image = 'sulla-vault-loadtest:3d8725dbe68f-vcp2-cleanup-job1';
+    const containers = new Set([`${ prefix }-vault`, `${ prefix }-postgres`, 'another-job-vault']);
+    const networks = new Set([`${ prefix }-network`, 'another-job-network']);
+    const volumes = new Set([`${ prefix }-volume`, 'another-job-volume']);
+    const images = new Set([image, 'sulla-vault-loadtest:3d8725dbe68f-another-job']);
+    const dockerActions: string[][] = [];
+    const runTool = (name: string, input: Record<string, unknown>) => {
+      if (name === 'ps') return JSON.stringify({ success: true, result: [...containers].join('\n') });
+      if (name === 'rm') {
+        containers.delete(String(input.container));
+        return JSON.stringify({ success: true, result: 'removed' });
+      }
+      throw new Error(`Unexpected Sulla Docker tool ${ name }`);
+    };
+    const runDocker = (args: string[]) => {
+      dockerActions.push(args);
+      if (args[0] === 'network' && args[1] === 'ls') return [...networks].join('\n');
+      if (args[0] === 'network' && args[1] === 'rm') { const name = String(args[2] ?? ''); networks.delete(name); return name; }
+      if (args[0] === 'volume' && args[1] === 'ls') return [...volumes].join('\n');
+      if (args[0] === 'volume' && args[1] === 'rm') { const name = String(args[2] ?? ''); volumes.delete(name); return name; }
+      if (args[0] === 'images') return [...images].join('\n');
+      if (args[0] === 'rmi') { const name = String(args[2] ?? ''); images.delete(name); return name; }
+      throw new Error(`Unexpected Docker command ${ args.join(' ') }`);
+    };
+    const runtime = new LoadContainerRuntime(prefix, runTool, 'test-anchor', runDocker);
+
+    expect(runtime.cleanupOwnedResources(image)).toEqual({
+      containersRemoved: true,
+      networksRemoved: true,
+      volumesRemoved: true,
+      imageRemoved: true,
+    });
+    expect([...containers]).toEqual(['another-job-vault']);
+    expect([...networks]).toEqual(['another-job-network']);
+    expect([...volumes]).toEqual(['another-job-volume']);
+    expect([...images]).toEqual(['sulla-vault-loadtest:3d8725dbe68f-another-job']);
+    expect(dockerActions).toContainEqual(['rmi', '-f', image]);
   });
 });

@@ -39,7 +39,7 @@ describe('bounded vault load options', () => {
     const parser = new LoadOptionsParser();
     const options = parser.parse(['--vault-env', 'SULLA_VAULT_ADMISSION_MAX_INFLIGHT=8', '--vault-env=EXTRA_FLAG=a=b']);
     expect(options.vaultEnv).toEqual({ SULLA_VAULT_ADMISSION_MAX_INFLIGHT: '8', EXTRA_FLAG: 'a=b' });
-    for (const key of ['SULLA_VAULT_DATABASE_URL', 'SULLA_VAULT_ADMIN_DATABASE_URL', 'SULLA_VAULT_BROKER_TOKEN', 'SULLA_VAULT_TLS_CERT', 'SULLA_VAULT_MODE', 'NODE_OPTIONS']) {
+    for (const key of ['SULLA_VAULT_DATABASE_URL', 'SULLA_VAULT_ADMIN_DATABASE_URL', 'SULLA_VAULT_BROKER_TOKEN', 'SULLA_VAULT_TLS_CERT', 'SULLA_VAULT_MODE', 'NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS', 'LOADTEST_SYNTHETIC_UPSTREAM']) {
       expect(() => parser.parse(['--vault-env', `${ key }=x`])).toThrow(`cannot override protected setting ${ key }`);
     }
     expect(() => parser.parse(['--vault-env', 'lower=x'])).toThrow('uppercase environment variable name');
