@@ -38,7 +38,7 @@ class FakeDockerRuntime {
     } } };
   });
   remove = vi.fn(async(id: string) => { this.ids = this.ids.filter(current => current !== id) });
-  start = vi.fn(async() => undefined);
+  start = vi.fn(async(_id: string) => undefined);
 
   async listAgentContainerIds(): Promise<readonly string[]> { return [...this.ids] }
 }
