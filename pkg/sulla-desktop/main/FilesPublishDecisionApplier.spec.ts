@@ -542,6 +542,33 @@ describe('Files publish decision flow', () => {
     } finally { flow.dispose() }
   });
 
+  it('retries runtime projection after Files has published without settling the approval early', async() => {
+    // risk: data accuracy — a fresh spawn must not see an approval settled before its runtime row is durable.
+    const projectApprovedAgent = vi.fn()
+      .mockRejectedValueOnce(new Error('Postgres unavailable'))
+      .mockResolvedValue(undefined);
+    const flow = new InlineApprovalFlowHarness(new FilesPublishRetryPolicy([]), { projectApprovedAgent });
+    flow.files.actionResults.push({ ok: true, status: 200 });
+    try {
+      const { record } = await flow.ask('request/agent-projection', 'file-agent', 'version-agent');
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('failed'));
+
+      expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', retryable: true });
+      expect(projectApprovedAgent).toHaveBeenCalledTimes(1);
+
+      // Model a restart after Files published but before Postgres projection became durable.
+      flow.files.details.set('file-agent', { id: 'file-agent', deleted_at: null, published_version_id: 'version-agent' });
+      flow.files.actionResults.push({ ok: false, status: 409 });
+      await flow.publisher.replayPending();
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
+
+      expect(projectApprovedAgent).toHaveBeenNthCalledWith(1, 'file-agent', 'version-agent');
+      expect(projectApprovedAgent).toHaveBeenNthCalledWith(2, 'file-agent', 'version-agent');
+      expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'published' });
+    } finally { flow.dispose() }
+  });
+
   it('retries an uncertain Files answer in process and tells the agent once when it then publishes', async() => {
     // risk: irreversible side effects — a brief Files outage must not leave an approved draft failed or send contradictory messages.
     const flow = new InlineApprovalFlowHarness(new FilesPublishRetryPolicy([0, 0]));
