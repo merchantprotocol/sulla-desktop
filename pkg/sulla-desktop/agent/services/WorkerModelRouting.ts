@@ -349,7 +349,7 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
     // An unsettled pending-migration mapping is neither run nor bypassed for another model; the
     // next Use Cases scan settles it, or the owner resolves it in AI Models.
     const own = settings.workerBindings?.[definition.slug];
-    if (own?.pendingPublication && own.agentId === definition.id) throw new InfrastructureFailure('This agent\'s model mapping is still being registered from Abilities; it will not run on another model until it settles.');
+    if (own?.pendingPublication && own.agentId === definition.id) throw new InfrastructureFailure('This agent\'s model mapping is still being registered from Use Cases; it will not run on another model until it settles.');
     const route = captureWorkerRoute(definition.slug, definition.id, settings.workerBindings ?? {});
     return route && this.orderNewRoute(route, request);
   }
