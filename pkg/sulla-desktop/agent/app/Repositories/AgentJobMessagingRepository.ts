@@ -100,9 +100,12 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
    * original trusted custody. Missing/ambiguous generation is not a wildcard.
    * Publish a wake only after commit and only for pending mail. A duplicate
    * preserves the first body, target and receipt, even if its retry body differs.
+   * A settlement CAS winner instead requires a new key and a known task agent;
+   * null means no recipient can be proven and no insert may be attempted.
    */
   async enqueueDecisionMessage(
     tx: Pick<PoolClient, 'query'>, decisionId: string, custody: DelegatedDecisionCustody, message: string,
+    options?: { requireNew: true; expectedAgentId: string | null },
   ): Promise<{ id: string; state: DelegatedDecisionMailState }> {
     const id = `decision-answer:${ decisionId }`;
     const bindings = this.decisionCustodyBindings(custody);
@@ -111,11 +114,23 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
       || !Number.isInteger(custody.generation) || custody.generation < 1 || custody.generation > 2_147_483_647) {
       return { id, state: 'unavailable' };
     }
-    const owner = await tx.query(`${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY } FOR UPDATE`, bindings);
-    if (!owner.rows.length) return { id, state: 'unavailable' };
+    const owner = options?.expectedAgentId === null ? undefined : await tx.query(`${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY }
+      AND ($5::text IS NULL OR tasks -> $2::int ->> 'agentId' = $5) FOR UPDATE`, [...bindings, options?.expectedAgentId ?? null]);
+    if (!owner?.rows.length) {
+      if (options?.requireNew && (await tx.query('SELECT id FROM agent_job_decision_mail WHERE id = $1', [id])).rows.length) {
+        throw new Error('Conflicting delegated decision mailbox key');
+      }
+      return { id, state: 'unavailable' };
+    }
 
-    await tx.query(`INSERT INTO agent_job_decision_mail (job_id, task_index, thread_id, generation, id, message)
-      VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`, [...bindings, id, message]);
+    const inserted = await tx.query(`INSERT INTO agent_job_decision_mail (job_id, task_index, thread_id, generation, id, message)
+      VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING RETURNING id`, [...bindings, id, message]);
+    // A fresh decision CAS winner cannot reuse any private mail, even for the
+    // same custody. DO NOTHING detects collisions across different job locks.
+    if (options?.requireNew) {
+      if (inserted.rows.length !== 1) throw new Error('Conflicting delegated decision mailbox key');
+      return { id, state: 'pending' };
+    }
     // Separate statement: under READ COMMITTED a conflict can be with a row
     // committed after the INSERT statement took its snapshot.
     const { rows } = await tx.query<{ state: DelegatedDecisionMailState }>(`

@@ -73,30 +73,31 @@ export class DelegatedDecisionSettlement {
 
       const { record, answers } = input;
       const { requestedBy, channel } = record;
-      if (typeof requestedBy?.agentId === 'string' && requestedBy.agentId.trim() && channel &&
-          requestedBy.jobId === custody.jobId && requestedBy.taskIndex === custody.taskIndex) {
-        // Keep the answer on an unavailable route, but never commit a partial
-        // delivery (including private mail for a missing or relinked transcript).
-        await tx.query('SAVEPOINT delegated_answer_delivery');
-        const mail = await this.mailbox.enqueueDecisionMessage(tx, record.id, custody, input.body);
-        if (mail.state === 'pending') {
-          const append = await this.appendTranscript(tx, custody.threadId, {
-            decisionId: record.id,
-            kind: 'notice',
-            text: `Answer to "${ record.title }": ${ answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ') }`,
-            createdAt: record.settledAt ?? record.route?.history?.findLast(event => event.action === 'answered')?.at ?? Date.now(),
-          }, (agentId, channelId) => agentId === requestedBy.agentId && (channelId === null || channelId === channel));
-          if (append !== 'unavailable') {
-            await tx.query('RELEASE SAVEPOINT delegated_answer_delivery');
-            return { outcome: 'queued', mailId: mail.id };
-          }
-        } else if (mail.state !== 'unavailable') {
-          // A claimed or consumed key cannot belong to this new CAS winner.
-          throw new Error('Delegated decision settlement could not establish a durable receipt');
+      const originalAgent = typeof requestedBy?.agentId === 'string' && requestedBy.agentId.trim() && channel &&
+        requestedBy.jobId === custody.jobId && requestedBy.taskIndex === custody.taskIndex ? requestedBy.agentId : null;
+
+      // Keep the answer on an unavailable route, but never commit a partial
+      // delivery (including private mail for a missing or relinked transcript).
+      await tx.query('SAVEPOINT delegated_answer_delivery');
+      const mail = await this.mailbox.enqueueDecisionMessage(tx, record.id, custody, input.body, {
+        requireNew: true, expectedAgentId: originalAgent,
+      });
+      if (mail.state === 'pending' && originalAgent) {
+        const append = await this.appendTranscript(tx, custody.threadId, {
+          decisionId: record.id,
+          kind: 'notice',
+          text: `Answer to "${ record.title }": ${ answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ') }`,
+          createdAt: record.settledAt ?? record.route?.history?.findLast(event => event.action === 'answered')?.at ?? Date.now(),
+        }, (agentId, channelId) => agentId === originalAgent && (channelId === null || channelId === channel));
+        if (append !== 'unavailable') {
+          await tx.query('RELEASE SAVEPOINT delegated_answer_delivery');
+          return { outcome: 'queued', mailId: mail.id };
         }
-        await tx.query('ROLLBACK TO SAVEPOINT delegated_answer_delivery');
-        await tx.query('RELEASE SAVEPOINT delegated_answer_delivery');
+      } else if (mail.state !== 'pending' && mail.state !== 'unavailable') {
+        throw new Error('Delegated decision settlement could not establish a durable receipt');
       }
+      await tx.query('ROLLBACK TO SAVEPOINT delegated_answer_delivery');
+      await tx.query('RELEASE SAVEPOINT delegated_answer_delivery');
 
       // Unavailability is a durable answer without delivery. Query errors
       // instead escape the outer transaction and roll back all three writes.

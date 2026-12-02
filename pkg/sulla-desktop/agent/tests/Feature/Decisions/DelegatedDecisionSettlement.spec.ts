@@ -94,8 +94,9 @@ class SettlementFixture {
     recipient = 'worker',
     transcriptChannel = 'worker',
     knownAsker = true,
+    taskAgent = 'worker',
   }: { liveGeneration?: number; transcript?: 'exact' | 'alias' | 'relinked' | 'missing';
-    recipient?: string; transcriptChannel?: string; knownAsker?: boolean } = {}) {
+    recipient?: string; transcriptChannel?: string; knownAsker?: boolean; taskAgent?: string } = {}) {
     const id = randomUUID();
     const custody = { jobId: `job-${ id }`, taskIndex: 0, threadId: `thread-${ id }`, generation: 2 };
     const record: DecisionRecord = {
@@ -105,7 +106,7 @@ class SettlementFixture {
     };
     await this.jobs.insertJob({
       jobId: custody.jobId, status: 'running', createdAt: Date.now(), finishedAt: null, taskCount: 1, results: [],
-      visibility: 'hidden', tasks: [{ agentId: 'worker', label: 'worker', prompt: 'work', status: 'parked',
+      visibility: 'hidden', tasks: [{ agentId: taskAgent, label: 'worker', prompt: 'work', status: 'parked',
         threadId: custody.threadId, generation: liveGeneration }],
     });
     await this.database.query("INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, 'pending', $3::jsonb)",
@@ -214,6 +215,7 @@ dbDescribe('DelegatedDecisionSettlement against PostgreSQL', () => {
     ['missing transcript', { transcript: 'missing' }],
     ['relinked alias', { transcript: 'relinked' }],
     ['different agent', { recipient: 'replacement' }],
+    ['different task agent', { taskAgent: 'replacement' }],
     ['different channel', { transcriptChannel: 'replacement' }],
     ['unknown original asker', { knownAsker: false }],
   ] as const)('keeps the answer private on %s', async(_scenario, options) => {
@@ -229,6 +231,60 @@ dbDescribe('DelegatedDecisionSettlement against PostgreSQL', () => {
     expect(await fixture.mailbox.pendingMessagesForThread(custody.threadId)).toEqual([]);
     expect(wake).not.toHaveBeenCalled();
   });
+
+  it.each(['same custody', 'different custody', 'closed custody'] as const)(
+    'rolls back a fresh CAS when its private mailbox key already exists (%s)', async(scenario) => {
+      // risk: silently accepting or waking already-present mail from an inconsistent decision
+      const { input, custody, mailId } = await fixture.seed({
+        transcript: 'missing', liveGeneration: scenario === 'closed custody' ? 3 : 2,
+      });
+      const owner = scenario === 'same custody' ? custody : (await fixture.seed()).custody;
+      await fixture.transaction(tx => fixture.mailbox.enqueueDecisionMessage(tx, input.record.id, owner, 'original mail'));
+      const previous = await fixture.mail(mailId);
+      expect(previous).toHaveLength(1);
+      const wake = vi.fn(async() => 'deferred' as const);
+      await expect(fixture.settlement({ wake }).settle(input)).rejects.toThrow('Conflicting delegated decision mailbox key');
+      expect(await fixture.decision(input.record.id)).toEqual([{ status: 'pending', delivery: null, answers: null }]);
+      expect(await fixture.mail(mailId)).toEqual(previous);
+      expect(await fixture.notice(mailId)).toEqual([]);
+      expect(wake).not.toHaveBeenCalled();
+    });
+
+  it.each(['matching', 'conflicting', 'cleared'] as const)(
+    'handles a %s stable transcript key without rewriting the event', async(scenario) => {
+      // risk: resurrecting cleared data or silently pairing mail with a different visible answer
+      const { input, custody, mailId } = await fixture.seed({ transcript: 'alias' });
+      const text = scenario === 'conflicting' ? 'Different answer' : 'Answer to "Which schema?": Which schema?: compatible';
+      const stamp = input.record.settledAt! - 60_000;
+      await fixture.transaction(async(tx) => {
+        expect(await appendDecisionAnswerWith(tx, custody.threadId, {
+          decisionId: input.record.id, kind: 'notice', text, createdAt: stamp,
+        })).toBe('appended');
+        if (scenario === 'cleared') {
+          await tx.query('UPDATE conversation_messages SET deleted_at=NOW() WHERE id=$1', [`${ custody.threadId }:${ mailId }`]);
+        }
+      });
+      const readRow = () => fixture.database.query('SELECT position, created_at, deleted_at, payload FROM conversation_messages WHERE id=$1',
+        [`${ custody.threadId }:${ mailId }`]);
+      const before = await readRow();
+      const wake = vi.fn(async() => 'deferred' as const);
+      const result = fixture.settlement({ wake }).settle(input);
+      if (scenario === 'matching') {
+        await expect(result).resolves.toEqual({ outcome: 'queued', mailId });
+        expect(wake).toHaveBeenCalledExactlyOnceWith(mailId, custody);
+      } else {
+        if (scenario === 'conflicting') {
+          await expect(result).rejects.toThrow('Conflicting decision answer transcript entry');
+          expect(await fixture.decision(input.record.id)).toEqual([{ status: 'pending', delivery: null, answers: null }]);
+        } else {
+          await expect(result).resolves.toEqual({ outcome: 'unavailable' });
+          expect(await fixture.decision(input.record.id)).toEqual([{ status: 'answered', delivery: 'unavailable', answers: input.answers }]);
+        }
+        expect(await fixture.mail(mailId)).toEqual([]);
+        expect(wake).not.toHaveBeenCalled();
+      }
+      expect(await readRow()).toEqual(before);
+    });
 
   it('records unavailable for a replacement generation without routing to it', async() => {
     // risk: an answer escapes to a successor that reused the same slot and thread
