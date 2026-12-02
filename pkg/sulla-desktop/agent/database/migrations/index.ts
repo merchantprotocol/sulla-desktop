@@ -170,6 +170,8 @@ import { up as up_0142, down as down_0142 } from './0142_create_desktop_audit';
 import { up as up_0143, down as down_0143 } from './0143_agent_model_choice';
 import { up as up_0144, down as down_0144 } from './0144_memory_sync_v1';
 
+import { DecisionReadIndexes } from './0182_index_decision_reads';
+
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
   { name: '0002_create_agent_awareness_table', up: up_0002, down: down_0002 },
@@ -334,4 +336,5 @@ export const migrationsRegistry = [
   { name: '0177_chat_heartbeats', up: up_0177, down: down_0177 },
   { name: '0178_retire_thread_prefix_duplicate_messages', up: up_0178, down: down_0178 },
   { name: '0179_agent_job_live_parent_read_indexes', up: up_0179, down: down_0179 },
+  { name: '0182_index_decision_reads', up: DecisionReadIndexes.up, down: DecisionReadIndexes.down, transactional: false },
 ] as const;
