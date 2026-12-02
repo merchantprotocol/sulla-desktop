@@ -782,7 +782,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:trash':           (input: { fileId: string }) => void;
   'sulla-files:trash-restore':   (input: { id:string; kind:import('@pkg/sulla-desktop/pages/files/types').FilesTrashItem['kind']; expectedRevision:string; currentTombstone:{ id:string; receiptId?:string } }) => import('@pkg/sulla-desktop/pages/files/types').FilesTrashRestoreResult;
   'sulla-files:trash-purge':     (input: { id:string; kind?:'folder'; expectedRevision:string; currentTombstone:{ id:string; kind?:'receipt'; receiptId?:string }; invalidateUndo?:true }) => import('@pkg/sulla-desktop/pages/files/types').FilesTrashPurgeResult;
-  'sulla-files:upload':          (input: { collectionId: string; path: string; mime?: string; data: Uint8Array }) => any;
+  'sulla-files:upload':          (input: { collectionId: string; path: string; mime?: string; baseVersionId?: string; data: Uint8Array }) => any;
   'sulla-files:shares':          (input: { collectionId: string }) => any[];
   'sulla-files:share':           (input: { collectionId: string; folderPath: string; principalType: 'user' | 'group'; principalId: string; role: 'view' | 'edit' }) => any;
   'sulla-files:unshare':         (input: { collectionId: string; folderPath: string; principalType: 'user' | 'group'; principalId: string }) => void;

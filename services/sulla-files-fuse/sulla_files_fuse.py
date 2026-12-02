@@ -391,7 +391,7 @@ class HttpErrno:
             if "not empty" in message:
                 return errno.ENOTEMPTY
             # A write raced another writer ("version changed") or lock contention outlived its retries.
-            return errno.EPERM
+            return errno.EAGAIN
         if status == 413:
             return errno.EFBIG
         return errno.EIO
@@ -640,6 +640,11 @@ class FilesApi:
         # The content hash lets Files recognise a retried PUT whose first attempt already committed.
         headers = {"Content-Type": "application/octet-stream", "If-Match": f'"{version_id}"', "X-Sulla-Source-Hash": source_hash,
                    "X-Sulla-Content-Hash": _spool_sha256(file, size)}
+        if source_hash is None:
+            # O_TRUNC never read the old bytes. CAS on its pinned version only;
+            # never pair that version with a digest cached for another revision.
+            headers.pop("X-Sulla-Source-Hash")
+            headers["X-Sulla-Write-Mode"] = "truncate"
         if size > STREAMING_WRITE_THRESHOLD:
             body = FileBody(file.fileno(), size)
             headers["Content-Length"] = str(size)
@@ -655,11 +660,6 @@ class FilesApi:
         if size > MAX_FILE_BYTES:
             raise OSError(errno.EFBIG, "Files write exceeds the mount limit")
         return await trio.to_thread.run_sync(self._write_sync, file_id, file, size, version_id, source_hash, limiter=self.network_limiter)
-
-    async def replace(self, target_id, source_id):
-        body = json.dumps({"sourceFileId": source_id}).encode()
-        _, _, payload = await trio.to_thread.run_sync(self._request, f"/v1/fuse/files/{target_id}/replace", "POST", body, {"Content-Type":"application/json"}, limiter=self.network_limiter)
-        return json.loads(payload or b"{}")
 
     async def metadata(self, collection_id, path):
         query = urllib.parse.urlencode({"collectionId": collection_id, "path": path})
@@ -680,19 +680,10 @@ class FilesApi:
 
     def _create_sync(self, collection_id, path):
         query = urllib.parse.urlencode({"collectionId": collection_id, "path": path})
-        try:
-            _, _, body = self._request(f"/v1/fuse/files?{query}", "POST", b"", {"Content-Type":"application/octet-stream"}, idempotent=True)
-            return json.loads(body)
-        except OSError as error:
-            # The first attempt committed but its reply was lost: the retry finds the empty file it made.
-            if error.errno != errno.EEXIST or not getattr(error, "after_retry", False):
-                raise
-            entry_query = urllib.parse.urlencode({"collectionId": collection_id, "path": path})
-            _, _, body = self._request(f"/v1/fuse/entry?{entry_query}")
-            row = json.loads(body)
-            if row.get("kind") != "file" or int(row.get("size") or 0) != 0:
-                raise
-            return {**row, "current_version_id": row.get("versionId")}
+        # A timeout after create is ambiguous. A later empty file at the path
+        # might belong to another writer; don't adopt it as our own write base.
+        _, _, body = self._request(f"/v1/fuse/files?{query}", "POST", b"", {"Content-Type":"application/octet-stream"})
+        return json.loads(body)
 
     async def create(self, collection_id, path):
         return await trio.to_thread.run_sync(self._create_sync, collection_id, path, limiter=self.network_limiter)
@@ -1322,6 +1313,7 @@ class SullaFiles(pyfuse3.Operations):
                     old_version = str(node.get("versionId") or node.get("current_version_id") or "")
                     if fresh_version != old_version:
                         node.pop("pageCacheVersion", None)
+                        node.pop("sourceHash", None)
                         node["versionId"] = fresh_version
                         node["size"] = int(current_entry.get("size") or 0)
                 # O_TRUNC discards the old bytes, so the download is skipped entirely. A version whose
@@ -1331,7 +1323,7 @@ class SullaFiles(pyfuse3.Operations):
                 temporary = tempfile.TemporaryFile(mode="w+b", dir=SPOOL_DIR)
                 try:
                     version_id = str(node.get("versionId") or node.get("current_version_id") or "")
-                    source_hash = str(node.get("sourceHash") or "")
+                    source_hash = None if truncating else str(node.get("sourceHash") or "")
                     cache = self._cache() if current_entry is not None else None
                     cache_hit = False
                     if cache is not None and not truncating:
@@ -1347,6 +1339,8 @@ class SullaFiles(pyfuse3.Operations):
                             put = getattr(cache, "put", None) if cache else None
                             if callable(put): put(version_id, source_hash, temporary, temporary.tell())
                         except Exception as error: emit("read-cache-write-failed", logging.WARNING, error=str(error))
+                    if (truncating or flags & (os.O_WRONLY | os.O_RDWR)) and (not version_id or (not truncating and not source_hash)):
+                        raise OSError(errno.EAGAIN, "Cannot establish the Files write base")
                     node["versionId"], node["sourceHash"] = version_id, source_hash
                 except BaseException:
                     temporary.close()
@@ -1467,6 +1461,8 @@ class SullaFiles(pyfuse3.Operations):
     async def write(self, fh, offset, buf):
         handle = self.handles.get(fh)
         if handle is None: raise pyfuse3.FUSEError(errno.EBADF)
+        if handle.get("committing"):
+            raise pyfuse3.FUSEError(errno.EAGAIN)
         if handle["append"]:
             offset = handle["size"]
         end = offset + len(buf)
@@ -1502,6 +1498,8 @@ class SullaFiles(pyfuse3.Operations):
             if fh is None or fh not in self.handles:
                 raise pyfuse3.FUSEError(errno.EOPNOTSUPP)
             handle = self.handles[fh]
+            if handle.get("committing"):
+                raise pyfuse3.FUSEError(errno.EAGAIN)
             size = int(attr.st_size)
             if size > MAX_FILE_BYTES:
                 self._refuse_oversize(handle)
@@ -1527,6 +1525,15 @@ class SullaFiles(pyfuse3.Operations):
 
     async def _commit(self, fh):
         handle = self.handles[fh]
+        lock = handle.setdefault("commitLock", trio.Lock())
+        async with lock:
+            handle["committing"] = True
+            try:
+                await self._commit_handle(handle)
+            finally:
+                handle["committing"] = False
+
+    async def _commit_handle(self, handle):
         if handle.get("oversize"):
             handle["dirty"] = False
             raise pyfuse3.FUSEError(errno.EFBIG)
@@ -1561,7 +1568,7 @@ class SullaFiles(pyfuse3.Operations):
             emit("file-commit-rejected", logging.ERROR, path=self.nodes[handle["inode"]].get("path"), fileId=handle.get("fileId"),
                  bytes=handle["size"], errno=_errno_name(fuse_errno), status=getattr(error, "status", None), error=str(error))
             raise pyfuse3.FUSEError(fuse_errno) from error
-        if result:
+        if result and not merged:
             handle["versionId"] = result["versionId"]
             handle["sourceHash"] = result["sourceHash"]
         handle["dirty"] = False
@@ -1578,9 +1585,6 @@ class SullaFiles(pyfuse3.Operations):
 
     @traced("flush", lambda s, a: s._handle_info(a[0]))
     async def flush(self, fh):
-        handle = self.handles.get(fh)
-        if handle is not None and handle.get("truncateOnly"):
-            return
         await self._commit(fh)
 
     @traced("fsync", lambda s, a: s._handle_info(a[0]))
@@ -1656,6 +1660,8 @@ class SullaFiles(pyfuse3.Operations):
         parent,old_path=self._child(parent_inode,name); target_parent,new_path=self._child(new_parent_inode,new_name)
         inode=self.path_inode.get(old_path); node=self.nodes.get(inode) if inode else None
         if not node or node.get("collectionRoot"): raise pyfuse3.FUSEError(errno.EOPNOTSUPP)
+        if old_path == new_path:
+            return
         source_collection = node.get("collectionId") or parent.get("collectionId")
         target_collection = target_parent.get("collectionId")
         if not source_collection or not target_collection: raise pyfuse3.FUSEError(errno.EPERM)
@@ -1681,7 +1687,9 @@ class SullaFiles(pyfuse3.Operations):
                 finally:
                     temporary.close()
             elif target and not target.get("directory") and not node.get("directory"):
-                await self._as_actor(actor, self.api.replace(target["id"], node["id"]))
+                # rename(2) gives no destination edit base. A cached inode may reflect
+                # a lookup or invalidation after the actual edit began.
+                raise OSError(errno.EAGAIN, "Cannot replace a Files document without its original version; save in place or use Files Replace")
             elif node.get("directory"):
                 await self._as_actor(actor, self.api.rename_folder(source_collection,source_files_path,target_collection,target_files_path))
             else:

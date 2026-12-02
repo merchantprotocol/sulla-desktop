@@ -37,7 +37,7 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='fuse-create'", [id])).rows[0].n).toBe(2);
   });
 
-  it('writes content against the current version, merges a stale text base and replays a committed retry', async() => {
+  it('writes content against the current version, rejects a stale full rewrite and replays a committed retry', async() => {
     // risk: lost updates / duplicate versions — mount writes must be version-checked and idempotent on retry.
     const id = await fixture.createFile('mount/edit.txt'); const v1 = (await current(id)).current_version_id;
     expect(await fixture.request(`/v1/fuse/files/${ id }/content`, 'PUT', { body: Buffer.from('x'), headers: { 'content-type': 'text/plain' } })).toMatchObject({ status: 428 });
@@ -47,38 +47,79 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect(saved.body).toMatchObject({ id, path: 'mount/edit.txt', sourceHash: sha256('line one\nbody of mount/edit.txt') });
     const replay = await write(id, v1, 'body of mount/edit.txt', 'line one\nbody of mount/edit.txt');
     expect(replay.body.versionId).toBe(saved.body.versionId);
-    const merged = await write(id, v1, 'body of mount/edit.txt', 'body of mount/edit.txt\nline two');
-    expect(merged.status).toBe(200);
-    expect(merged.headers['x-sulla-merged']).toBe('1');
-    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('line one\nbody of mount/edit.txt\nline two');
+    expect((await write(id, v1, 'body of mount/edit.txt', 'body of mount/edit.txt\nline two')).status).toBe(409);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe('line one\nbody of mount/edit.txt');
     expect(await write(id, v1, 'not the base', 'z')).toMatchObject({ status: 409, body: { error: 'Files mount version changed' } });
   });
 
-  it('converges concurrent appends from one base without dropping any writer', async() => {
-    // risk: data loss — independent FUSE appenders must all survive concurrent Automerge merges.
-    const path = 'mount/concurrent-append.txt';
+  it('admits only one full replacement from a shared base across buffered and streamed writers', async() => {
+    // risk: lost updates — even different write engines must contend on the same persisted head.
+    const path = 'mount/concurrent-write.txt';
     const id = await fixture.createFile(path);
     const base = `body of ${ path }`;
     const initial = (await current(id)).current_version_id;
-    const lines = ['writer-a', 'writer-b', 'writer-c', 'writer-d', 'writer-e'];
-    const responses = await Promise.all(lines.map(line => write(id, initial, base, `${base}\n${line}\n`)));
-
-    expect(responses.map(response => response.status)).toEqual(lines.map(() => 200));
-    const savedLines = (await fixture.request(`/v1/fuse/files/${ id }/content`)).body.split('\n');
-    for (const line of lines) expect(savedLines).toContain(line);
+    const big = 'b'.repeat(1_572_865);
+    const responses = await Promise.all([
+      write(id, initial, base, 'writer-a'),
+      fixture.request(`/v1/fuse/files/${ id }/content/stream`, 'PUT', { body: Buffer.from(big),
+        headers: { 'if-match': `"${ initial }"`, 'x-sulla-source-hash': sha256(base) } }),
+    ]);
+    expect(responses.map(item => item.status).sort()).toEqual([200, 409]);
+    expect((await fixture.request(`/v1/fuse/files/${ id }/content`)).body).toBe(responses[0].status === 200 ? 'writer-a' : big);
+    expect((await fixture.pool.query('SELECT parent_version_id FROM file_versions WHERE file_id=$1 AND id<>$2', [id, initial])).rows)
+      .toEqual([{ parent_version_id: initial }]);
   });
 
-  it('merges a stale-base append into the latest text version', async() => {
-    // risk: data loss — a stale append must retain both the current writer and the stale writer.
-    const path = 'mount/stale-append.txt';
+  it('requires a pinned base for uploads and rejects an old base across a service restart', async() => {
+    // risk: lost updates at incident size — CAS state must come from Postgres, not an in-process lock.
+    const path = 'mount/restart.txt';
     const id = await fixture.createFile(path);
-    const base = `body of ${ path }`;
     const initial = (await current(id)).current_version_id;
-    expect((await write(id, initial, base, `${base}\ncurrent-writer\n`)).status).toBe(200);
-    expect((await write(id, initial, base, `${base}\nstale-writer\n`)).status).toBe(200);
-    const saved = (await fixture.request(`/v1/fuse/files/${ id }/content`)).body;
-    expect(saved).toContain('current-writer');
-    expect(saved).toContain('stale-writer');
+    const upload = `/v1/files/upload?collectionId=${ fixture.collectionId }&path=${ encodeURIComponent(path) }`;
+    const bytes = Buffer.alloc(1_572_865, 97);
+    expect((await fixture.request(upload, 'PUT', { body: bytes })).status).toBe(428);
+    expect((await fixture.request(`${ upload }&baseVersionId=null`, 'PUT', { body: bytes })).status).toBe(400);
+    const saved = await fixture.request(`${ upload }&baseVersionId=${ initial }`, 'PUT', { body: bytes });
+    expect(saved.status).toBe(201);
+    await fixture.restart();
+    expect((await fixture.request(`${ upload }&baseVersionId=${ initial }`, 'PUT', { body: Buffer.from('stale') })).status).toBe(409);
+    const content = await fixture.request(`/v1/fuse/files/${ id }/content`);
+    expect(content.headers.etag).toBe(`"${ saved.body.current_version_id }"`);
+    expect(sha256(content.body)).toBe(sha256(bytes.toString()));
+  });
+
+  it('keeps concurrent literal append operations and leaves history intact', async() => {
+    // risk: lost updates — reread and recompute the suffix after a CAS conflict.
+    const path = 'Projects/spec/TASKS.md';
+    const id = await fixture.createFile(path);
+    const initial = (await current(id)).current_version_id;
+    const endpoint = `/v1/agent-files/${ id }/append`;
+    const token = fixture.token({ agent_id: 'worker', job_id: 'job' });
+    const responses = await Promise.all(['\nfirst\n', '\nsecond\n'].map(text => fixture.request(endpoint, 'POST', { token, body: { text } })));
+    expect(responses.map(item => item.status)).toEqual([201, 201]);
+    const old = await fixture.request(`/v1/agent-files/${ id }?versionId=${ initial }`, 'GET', { token });
+    expect(Buffer.from(old.body.content_base64, 'base64').toString()).toBe(`body of ${ path }`);
+    const content = (await fixture.request(`/v1/fuse/files/${ id }/content`)).body;
+    expect(content.split('\n').filter(Boolean).slice(1).sort()).toEqual(['first', 'second']);
+    expect((await fixture.request(endpoint, 'POST', { token, body: { text: '' } })).status).toBe(400);
+  });
+
+  it('requires agent replacement preconditions but can replay the original write receipt', async() => {
+    // risk: data loss and duplicate versions — missing, null and stale updates may not move the head.
+    const path = 'Projects/spec/artifact.md';
+    const token = fixture.token({ job_id: 'artifact-run' });
+    const put = (details:object) => fixture.request('/v1/agent-files', 'POST', { token,
+      body: { path, collectionId: fixture.collectionId, content: 'initial', mime: 'text/markdown', ...details } });
+    const first = await put({ idempotencyKey: 'initial' });
+    expect(first.status).toBe(201);
+    expect((await put({ content: 'blind' })).status).toBe(428);
+    expect((await put({ expectedVersionId: null, content: 'blind' })).status).toBe(400);
+    const update = { expectedVersionId: first.body.versionId, idempotencyKey: 'edit', content: 'changed' };
+    const saved = await put(update);
+    expect(saved.status).toBe(201);
+    expect(await put(update)).toMatchObject({ status: 200, body: { versionId: saved.body.versionId } });
+    expect((await put({ ...update, idempotencyKey: 'different' })).status).toBe(409);
+    expect((await current(first.body.fileId)).current_version_id).toBe(saved.body.versionId);
   });
 
   // risk: data loss — failure of the optional request-audit dual-write must not roll back a successful file version.
@@ -166,7 +207,16 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     // risk: irreversible write — replace must carry the source bytes and retire the source exactly once.
     const target = await fixture.createFile('mount/target.bin'); const source = await fixture.createFile('mount/source.bin');
     expect(await fixture.request(`/v1/fuse/files/${ target }/replace`, 'POST', { body: { sourceFileId: target } })).toMatchObject({ status: 400, body: { error: 'replacement source must differ from target' } });
-    const replaced = await fixture.request(`/v1/fuse/files/${ target }/replace`, 'POST', { body: { sourceFileId: source } });
+    const endpoint = `/v1/fuse/files/${ target }/replace`;
+    const old = (await current(target)).current_version_id;
+    const sourceVersionId = (await current(source)).current_version_id;
+    expect((await fixture.request(endpoint, 'POST', { body: { sourceFileId: source } })).status).toBe(428);
+    const latest = await write(target, old, 'body of mount/target.bin', 'new target');
+    expect(latest.status).toBe(200);
+    const replace = (base:string) => fixture.request(endpoint, 'POST', { body: { sourceFileId: source, sourceVersionId }, headers: { 'if-match': `"${ base }"` } });
+    expect((await replace(old)).status).toBe(409);
+    expect((await current(source)).deleted_at).toBeNull();
+    const replaced = await replace(latest.body.versionId);
     expect(replaced).toMatchObject({ status: 200, body: { id: target, path: 'mount/target.bin' } });
     expect((await fixture.request(`/v1/fuse/files/${ target }/content`)).body).toBe('body of mount/source.bin');
     expect((await current(source)).deleted_at).not.toBeNull();

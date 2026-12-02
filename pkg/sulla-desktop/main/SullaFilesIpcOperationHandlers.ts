@@ -35,7 +35,7 @@ export class SullaFilesIpcOperationHandlers {
 
       return body as FilesSaveSuccess;
     });
-    ipc.handle('sulla-files:upload', (_event, input:{ collectionId:string; path:string; mime?:string; data:Uint8Array }) => json(`/v1/files/upload?collectionId=${ encodeURIComponent(input.collectionId) }&path=${ encodeURIComponent(input.path) }`, { method: 'PUT', headers: { 'content-type': input.mime ?? 'application/octet-stream' }, body: Buffer.from(input.data) }));
+    ipc.handle('sulla-files:upload', (_event, input:{ collectionId:string; path:string; mime?:string; baseVersionId?:string; data:Uint8Array }) => json(`/v1/files/upload?collectionId=${ encodeURIComponent(input.collectionId) }&path=${ encodeURIComponent(input.path) }${ input.baseVersionId ? `&baseVersionId=${ encodeURIComponent(input.baseVersionId) }` : '' }`, { method: 'PUT', headers: { 'content-type': input.mime ?? 'application/octet-stream' }, body: Buffer.from(input.data) }));
     ipc.handle('sulla-files:trash', (_event, input:{ fileId:string }) => json(`/v1/files/${ encodeURIComponent(input.fileId) }`, { method: 'DELETE' }));
     ipc.handle('sulla-files:trash-list', (_event, input:{ collectionId:string }) => json(`/v1/trash?collectionId=${ encodeURIComponent(input.collectionId) }`));
     ipc.handle('sulla-files:trash-restore', (_event, input:{ id:string; kind:FilesTrashItem['kind']; expectedRevision:string; currentTombstone:{ id:string; receiptId?:string } }) =>

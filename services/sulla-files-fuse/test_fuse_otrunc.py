@@ -30,6 +30,8 @@ class Api:
         self.chunk_key_mismatch = chunk_key_mismatch
         self.reads = 0
         self.writes = []
+        self.bases = []
+        self.conflict = False
 
     async def read_to_file(self, file_id, file):
         self.reads += 1
@@ -41,6 +43,9 @@ class Api:
         return "v1", hashlib.sha256(self.content).hexdigest()
 
     async def write(self, file_id, file, size, version_id, source_hash):
+        self.bases.append((version_id, source_hash))
+        if self.conflict:
+            raise OSError(errno.EAGAIN, "Files mount version changed")
         self.writes.append(os.pread(file.fileno(), size, 0))
         return {"versionId": f"v{len(self.writes) + 1}", "sourceHash": hashlib.sha256(self.writes[-1]).hexdigest(), "path": "p"}, False
 
@@ -90,6 +95,20 @@ class OTruncNoPrefetchTests(unittest.TestCase):
 
         self.assertEqual(api.reads, 0)
         self.assertEqual(api.writes, [b""])
+
+    # risk: release-only conflict errors can be lost; both flush and fsync must report it.
+    def test_truncate_only_conflict_surfaces_before_release_without_refreshing_base(self):
+        adapter, pyfuse3 = load_adapter()
+        api, ops, inode = make(adapter, b"old bytes")
+        info = asyncio.run(ops.open(inode, os.O_WRONLY | os.O_TRUNC, None))
+        ops.nodes[inode].update({"versionId": "winner", "sourceHash": "wrong revision"})
+        api.conflict = True
+        for call in (ops.flush(info.fh), ops.fsync(info.fh, False), ops.release(info.fh)):
+            with self.assertRaises(pyfuse3.FUSEError) as caught:
+                asyncio.run(call)
+            self.assertEqual(caught.exception.errno, errno.EAGAIN)
+        self.assertEqual(api.bases, [("v0", None)])
+        self.assertEqual(api.writes, [])
 
     # risk: data integrity. A non-truncating write-open must not fabricate content for an undecryptable chunk.
     def test_write_open_without_truncate_still_fails_with_eio_and_leaks_no_handle(self):

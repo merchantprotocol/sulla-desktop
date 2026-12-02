@@ -44,7 +44,7 @@ class ErrnoTableTests(unittest.TestCase):
             (404, {"error": "Files entry not found"}, errno.ENOENT),
             (409, {"error": "A file already occupies Stress/a.txt"}, errno.EEXIST),
             (409, {"error": "folder is not empty"}, errno.ENOTEMPTY),
-            (409, {"error": "Files mount version changed"}, errno.EPERM),
+            (409, {"error": "Files mount version changed"}, errno.EAGAIN),
             (413, {}, errno.EFBIG), (423, {}, errno.EROFS), (409, {"code": "FILE_LOCKED"}, errno.EROFS),
             (500, {}, errno.EIO), (503, {"code": "FILES_DB_RETRYABLE"}, errno.EIO),
             (408, {}, errno.EIO), (429, {}, errno.EIO),

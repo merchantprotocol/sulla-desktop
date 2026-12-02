@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { HttpError } from '../Http/HttpError.js';
 import type { TransactionRunner } from '../FilesTransaction.js';
 import type { SystemAreaIngestRepository, SystemAreaQueryable } from '../Repositories/SystemAreaIngestRepository.js';
 
@@ -13,6 +14,7 @@ export interface SystemAreaMirrorInput {
   path:            string;
   manifestHash:    string;
   skipSearchIndex: boolean;
+  baseVersionId?: string;
 }
 
 export interface SystemAreaMirrorSteps {
@@ -55,6 +57,9 @@ export class SystemAreaMirror {
       if (existing?.current_version_id && !existing.deleted_at && existing.manifest_hash === input.manifestHash) {
         return { id: existing.id, current_version_id: existing.current_version_id, unchanged: true };
       }
+      if (existing && !input.baseVersionId) throw new HttpError(428, 'An existing Files document requires the original base version');
+      if (input.baseVersionId && (existing?.current_version_id !== input.baseVersionId || existing?.deleted_at))
+        throw new HttpError(409, 'Files version changed while preparing the mirror');
       const inserted = await steps.insertVersion(client, existing ? { id: existing.id, current_version_id: existing.current_version_id } : undefined);
       if (input.skipSearchIndex) await this.repository.skipSearchIndex(client, inserted.id, inserted.current_version_id);
       return { id: inserted.id, current_version_id: inserted.current_version_id, unchanged: false };

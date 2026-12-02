@@ -79,6 +79,10 @@ export class LiveTextCoordinator {
     const request=this.writers.get(fileId);if(!request)throw new HttpError(403,'No authorized live writer');const actor=this.access.identity(request);
     for(let attempt=1;;attempt++){
       const current=await this.access.requireFile(request,fileId,'edit');
+      // A full replacement has no Automerge heads for its version. A session based
+      // on the previous document must not replay its stale snapshot over that head.
+      if (!await this.documents.versionHeads(this.db, current.current_version_id, fileId))
+        throw new HttpError(409, 'Files content was replaced; reopen the live editor');
       const latest=await this.documents.latest(fileId);
       if(latest)snapshot=Automerge.merge(snapshot,loadTextDocument(latest.document));
       const bytes=Buffer.from(snapshot.text);const existing=await loadFileContent(this.db,this.config,this.store,fileId,current.current_version_id);
