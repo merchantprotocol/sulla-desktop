@@ -49,6 +49,7 @@ CREATE TEMP TABLE agent_job_tasks (
   returned_at_ms BIGINT,
   wake_at_ms BIGINT,
   dismissed BOOLEAN NOT NULL DEFAULT FALSE,
+  visibility TEXT,
   summary TEXT,
   wait_reason TEXT,
   stopped_by JSONB,
