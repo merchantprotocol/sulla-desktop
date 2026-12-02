@@ -1977,6 +1977,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
     let reply: NormalizedResponse | null = null;
     const delegatedInputs = new Set<ChatMessage>();
+    let submittedDelegatedInput = false;
     try {
       const providerId = provider.getProviderId?.();
       TurnHopTiming.mark(state, 'provider.getAccountId.start');
@@ -2003,7 +2004,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         for (const candidate of candidates) {
           if (!messages.some(message => message.metadata === candidate.metadata)) continue;
           delegatedInputs.add(candidate);
-          const body = await admitDelegatedDecisionSteer(candidate);
+          const body = await admitDelegatedDecisionSteer(candidate, state);
           if (body !== undefined) admitted.set(candidate.metadata, body);
         }
         messages = messages.flatMap(message => message.metadata?.delegatedDecisionIntake !== true ? [message]
@@ -2029,6 +2030,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.
       TurnHopTiming.mark(state, 'provider.chatStream.start');
       nodeRunContext?.turnTiming?.markPreModelEnd();
+      submittedDelegatedInput = messages.some(message => message.metadata?.delegatedDecisionIntake === true);
       reply = await provider.chatStream(messages, {
         onToken, onActivity, onMessageBoundary: () => segments.providerBoundary(),
         onModelRequestStart: () => RunActivity.recordActionForMetadata(state.metadata, 'request_start'),
@@ -2050,9 +2052,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         const index = state.messages.indexOf(input);
         if (index >= 0) state.messages.splice(index, 1);
       }
-      // Once a provider-owned tool began, replaying this call could repeat a side effect,
-      // even when the provider later reported a result for that tool.
-      if (providerToolStarted && error && typeof error === 'object') (error as any).unsafeToFallback = true;
+      // Submission of private mail or the start of a provider-owned tool can
+      // already have caused side effects; do not enter a fallback on uncertainty.
+      if ((providerToolStarted || submittedDelegatedInput) && error && typeof error === 'object') (error as any).unsafeToFallback = true;
       throw error;
     } finally {
       await providerTools.interrupted(); toolActivity.close();

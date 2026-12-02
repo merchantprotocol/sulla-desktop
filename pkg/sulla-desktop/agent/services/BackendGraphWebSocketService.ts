@@ -999,7 +999,7 @@ export class BackendGraphWebSocketService {
     const task = job?.tasks[custody.taskIndex];
     return Boolean(job && job.jobId === custody.jobId && ['running', 'parked'].includes(job.status) &&
       task?.status === taskStatus && !task.returnedAt && task.threadId === custody.threadId &&
-      (task.generation ?? 1) === custody.generation && ((task.visibility ?? job.visibility) === 'tab' ? 'tab' : 'hidden') === visibility);
+      (task.generation ?? 1) === custody.generation && DelegatedDecisionWakeAdapter.receiverVisibility(job, task) === visibility);
   }
 
   private ownsDelegatedDecision(state: BaseThreadState, custody: DelegatedDecisionCustody): boolean {
@@ -1022,7 +1022,7 @@ export class BackendGraphWebSocketService {
       const task = job.tasks[custody.taskIndex];
       if (!['running', 'parked'].includes(job.status) || !task || task.status !== taskStatus || task.returnedAt ||
         task.threadId !== custody.threadId || (task.generation ?? 1) !== custody.generation ||
-        ((task.visibility ?? job.visibility) === 'tab' ? 'tab' : 'hidden') !== visibility) return undefined;
+        DelegatedDecisionWakeAdapter.receiverVisibility(job, task) !== visibility) return undefined;
       if (taskStatus === 'running') return job;
       return { ...job, waitingOnChildren: 0, tasks: job.tasks.map((item, index) =>
         index === custody.taskIndex ? { ...item, status: 'running' } : item) };
@@ -1052,36 +1052,51 @@ export class BackendGraphWebSocketService {
   private async injectDelegatedDecision(request: DelegatedDecisionWakeRequest, state: AgentGraphState,
     current: () => boolean, prepare?: () => Promise<boolean>): Promise<boolean> {
     const { mailId, custody } = request;
-    const owns = () => current() && this.ownsDelegatedDecision(state, custody);
+    const channel = state.metadata.wsChannel;
+    const owns = () => current() && state.metadata.wsChannel === channel && this.ownsDelegatedDecision(state, custody);
     if (!owns() || !await request.canDispatch() ||
       !this.matchesDelegatedRoute(request, await agentJobProvider.jobs.job(custody.jobId)) || !owns()) return false;
     const mailbox = agentJobProvider.messaging;
     const claim = await mailbox.claimDecisionMessage(mailId, custody, { taskStatus: request.taskStatus, visibility: request.visibility });
     if (!claim) return false;
     let offered = false;
+    let admitted = false;
+    const providerRoute = { taskStatus: prepare ? 'running' as const : request.taskStatus, visibility: request.visibility };
+    const releaseUnsubmitted = async() => {
+      if (!await mailbox.releaseUnsubmittedDecisionMessage(claim) || agentExecutionReadiness.draining ||
+          this.recoveryAbort.signal.aborted || this.decisionAnswerRetry) return;
+      // A long turn may outlive the retry that last saw pending mail.
+      this.decisionAnswerRetry = setTimeout(() => { void this.retryDecisionAnswers() }, 15_000);
+      this.decisionAnswerRetry.unref?.();
+    };
     try {
       if (!owns() || (prepare && !await prepare()) ||
-          await mailbox.decisionMessageState(mailId, custody) !== 'claimed' ||
-          !this.matchesDelegatedRoute(prepare ? { ...request, taskStatus: 'running' } : request,
+          !this.matchesDelegatedRoute({ ...request, ...providerRoute },
             await agentJobProvider.jobs.job(custody.jobId)) || !owns()) return false;
-      // From this point a provider may have seen the input. An interrupted or
-      // unverified submission is intentionally held, never released for replay.
-      offered = true;
       injectSteer(state, {
         id: nextMessageId(), role: 'user', content: '[A private decision answer is ready.]', timestamp: Date.now(),
         metadata: { source: 'delegated_decision_wake', inputSource: 'system', delegatedDecisionIntake: true, parentInputWait: [] },
       }, {
         delegatedDecision: {
-          admit: async() => owns() && await mailbox.decisionMessageState(mailId, custody) === 'claimed' && owns() ? claim.message : undefined,
-          releaseUnsubmitted: () => mailbox.releaseUnsubmittedDecisionMessage(claim),
+          admit: async receiver => {
+            admitted = receiver === state && owns() && await mailbox.canAdmitDecisionClaim(claim, providerRoute) && owns();
+            return admitted ? claim.message : undefined;
+          },
+          releaseUnsubmitted,
         },
         onConsumed: async() => {
-          if (owns()) await mailbox.consumeDecisionMessage(claim);
+          // A provider tool can return the contract (and close the tab) before
+          // this reply. The admitted token and same durable generation, not an
+          // open graph, authorize the receipt. They do not authorize new input.
+          if (admitted && !await mailbox.consumeDecisionMessage(claim)) {
+            console.warn('[BackendGraphWS] Delegated decision provider receipt no longer owns its claim.');
+          }
         },
       });
+      offered = true;
       return true;
     } finally {
-      if (!offered) await mailbox.releaseUnsubmittedDecisionMessage(claim);
+      if (!offered) await releaseUnsubmitted();
     }
   }
 
@@ -1106,7 +1121,7 @@ export class BackendGraphWebSocketService {
       }
     } catch { /* Durable records remain queued while storage reconnects. */ } finally { this.decisionAnswerRetrying = false }
     if (generation !== this.decisionAnswerGeneration) return;
-    if (pending && !agentExecutionReadiness.draining) {
+    if (pending && !agentExecutionReadiness.draining && !this.decisionAnswerRetry) {
       this.decisionAnswerRetry = setTimeout(() => { this.retryDecisionAnswers() }, 15_000);
       this.decisionAnswerRetry.unref?.();
     }
@@ -2642,7 +2657,7 @@ export class BackendGraphWebSocketService {
       // the job itself 'running' while this one task is individually parked.
       if (timerCustody && (!this.ownsDelegatedDecision(state, timerCustody) || !await this.canWakeDelegatedTimer(timerCustody))) return 'deferred';
       if (timerCustody && parkedIdentity) {
-        const visibility = (parkedIdentity.task.visibility ?? parkedIdentity.job.visibility) === 'tab' ? 'tab' : 'hidden';
+        const visibility = DelegatedDecisionWakeAdapter.receiverVisibility(parkedIdentity.job, parkedIdentity.task);
         if (!await this.beginDelegatedDecisionTurn({ custody: timerCustody, taskStatus: 'parked', visibility })) return 'deferred';
         delegatedDecisionTurnStarted = true;
       } else if (!delegatedDecision && parkedIdentity && parkedIdentity.task.status === 'parked') {

@@ -4,7 +4,7 @@
 
 import type { AgentJobMessagingRepository } from '../app/Repositories/AgentJobMessagingRepository';
 import type { DelegatedDecisionCustody } from '../database/models/AgentJobMessagingModel';
-import type { AgentJob } from '../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobTask } from '../tools/agents/jobRegistry';
 import type { HiddenWorkerResumeResult } from './HiddenAgentWakeRecovery';
 
 export interface DelegatedDecisionWakeRequest {
@@ -38,6 +38,11 @@ export class DelegatedDecisionWakeAdapter {
     private readonly readJob: (jobId: string) => Promise<AgentJob | undefined>,
     private readonly dispatch: Dispatch,
   ) {}
+
+  static receiverVisibility(job: AgentJob, task: AgentJobTask): 'tab' | 'hidden' {
+    // Promotion opens the same thread; it does not rewrite declared visibility.
+    return task.promotedToTab === true || (task.visibility ?? job.visibility) === 'tab' ? 'tab' : 'hidden';
+  }
 
   /**
    * Post-commit: call from LateDecisionAnswerHandler.handleJobAnswer's durable
@@ -80,12 +85,12 @@ export class DelegatedDecisionWakeAdapter {
     const task = job.tasks[custody.taskIndex];
     const { status: taskStatus } = task;
     if (taskStatus !== 'running' && taskStatus !== 'parked') return 'deferred';
-    const visibility = (task.visibility ?? job.visibility) === 'tab' ? 'tab' : 'hidden';
+    const visibility = DelegatedDecisionWakeAdapter.receiverVisibility(job, task);
     const canDispatch = async() => {
       const current = await this.readJob(custody.jobId);
       return Boolean(current && this.owns(current, custody)
         && current.tasks[custody.taskIndex].status === taskStatus
-        && ((current.tasks[custody.taskIndex].visibility ?? current.visibility) === 'tab' ? 'tab' : 'hidden') === visibility
+        && DelegatedDecisionWakeAdapter.receiverVisibility(current, current.tasks[custody.taskIndex]) === visibility
         && await this.mail.decisionMessageState(mailId, custody) === 'pending');
     };
     if (!await canDispatch()) return 'deferred';

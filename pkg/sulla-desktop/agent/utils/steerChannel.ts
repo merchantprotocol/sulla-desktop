@@ -32,7 +32,7 @@ const STEER_CONSUMED_CALLBACK = Symbol('steer-consumed-callback');
 const PARENT_INPUT_WAIT_RECORDER = Symbol('parent-input-wait-recorder');
 const DELEGATED_DECISION_ADMISSION = Symbol('delegated-decision-admission');
 type DelegatedDecisionAdmission = {
-  admit(): Promise<string | undefined>;
+  admit(receiver: object): Promise<string | undefined>;
   releaseUnsubmitted(): Promise<unknown>;
 };
 const STEER_CONSUMED_PROMISE = Symbol('steer-consumed-promise');
@@ -147,8 +147,19 @@ function offerSteer(state: object, message: ChatMessage): boolean {
 }
 
 /** One initial provider submission for a private delegated answer. No callback means no authority. */
-export async function admitDelegatedDecisionSteer(message: ChatMessage): Promise<string | undefined> {
-  return takeDelegatedDecisionAdmission(message)?.admit();
+export async function admitDelegatedDecisionSteer(message: ChatMessage, receiver: object): Promise<string | undefined> {
+  const admission = takeDelegatedDecisionAdmission(message);
+  if (!admission) return undefined;
+  let body: string | undefined;
+  try {
+    body = await admission.admit(receiver);
+    return body;
+  } finally {
+    // We took the one-shot hook before awaiting it. Only a refusal/lookup
+    // failure proves that this hook never handed a body to the provider path.
+    // A successful handoff stays held even if the provider later throws.
+    if (body === undefined) await admission.releaseUnsubmitted();
+  }
 }
 
 /** Removing a never-admitted placeholder proves this process did not submit its answer. */

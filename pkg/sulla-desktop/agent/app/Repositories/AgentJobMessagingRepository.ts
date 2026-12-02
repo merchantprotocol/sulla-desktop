@@ -9,9 +9,14 @@ import type { PoolClient } from 'pg';
 import { AgentJobMessage as AgentJobMessageModel } from '../Models/AgentJobMessage';
 import type { AgentJobTaskTarget, AgentJobMessage, AgentJobMessageKind, AgentJobCheckin, AgentJobCheckinReceipt, AgentJobTaskTelemetry, DelegatedDecisionClaim, DelegatedDecisionCustody, DelegatedDecisionMailState } from '../../database/models/AgentJobMessagingModel';
 
+type DecisionReceiverRoute = { taskStatus: 'running' | 'parked'; visibility: 'tab' | 'hidden' };
+
 export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel> {
   protected readonly model = AgentJobMessageModel;
   private static readonly TELEMETRY_TTL_MS = 5_000;
+  // Process-local authority to settle a provider receipt after return_result.
+  // A crash leaves the durable claim held, never eligible for replay.
+  private readonly providerAdmittedClaims = new WeakSet<DelegatedDecisionClaim>();
   private telemetryVersion = 0;
   private readonly telemetryReads = new Map<string, { expiresAt: number; version: number; value: Record<string, Record<number, AgentJobTaskTelemetry>> }>();
   private readonly telemetryInFlight = new Map<string, Promise<Record<string, Record<number, AgentJobTaskTelemetry>>>>();
@@ -81,13 +86,20 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
 
   // agent_jobs.tasks is the generation authority (including claimReopen). A
   // write must lock that job row before touching mail, not just read a snapshot.
-  private static readonly OPEN_DECISION_CUSTODY = `
+  private static readonly EXACT_DECISION_CUSTODY = `
     SELECT job_id FROM agent_jobs
-     WHERE job_id = $1 AND status IN ('running', 'parked')
-       AND tasks -> $2::int ->> 'status' IN ('queued', 'running', 'parked')
-       AND tasks -> $2::int ->> 'threadId' = $3
-       AND COALESCE(NULLIF(tasks -> $2::int -> 'generation', 'null'::jsonb), '1'::jsonb) = to_jsonb($4::int)
-       AND tasks -> $2::int ->> 'returnedAt' IS NULL`;
+     WHERE job_id = $1 AND tasks -> $2::int ->> 'threadId' = $3
+       AND COALESCE(NULLIF(tasks -> $2::int -> 'generation', 'null'::jsonb), '1'::jsonb) = to_jsonb($4::int)`;
+  private static readonly OPEN_DECISION_ROUTE = `
+    status IN ('running', 'parked')
+    AND tasks -> $2::int ->> 'status' IN ('queued', 'running', 'parked')
+    AND tasks -> $2::int ->> 'returnedAt' IS NULL`;
+  private static readonly OPEN_DECISION_CUSTODY = `
+    ${ AgentJobMessagingRepository.EXACT_DECISION_CUSTODY } AND (${ AgentJobMessagingRepository.OPEN_DECISION_ROUTE })`;
+  private static readonly MATCH_DECISION_ROUTE = `
+    AND ($7::text IS NULL OR tasks -> $2::int ->> 'status' = $7)
+    AND ($8::text IS NULL OR CASE WHEN tasks -> $2::int -> 'promotedToTab' = 'true'::jsonb
+      OR COALESCE(tasks -> $2::int ->> 'visibility', visibility) = 'tab' THEN 'tab' ELSE 'hidden' END = $8)`;
   private static readonly EXACT_DECISION_MAIL = `
     m.job_id = $1 AND m.task_index = $2::int AND m.thread_id = $3 AND m.generation = $4::int`;
 
@@ -173,14 +185,12 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
 
   /** Claim at intake, not when a wake or tab transport is accepted. */
   async claimDecisionMessage(id: string, custody: DelegatedDecisionCustody,
-    route?: { taskStatus: 'running' | 'parked'; visibility: 'tab' | 'hidden' }): Promise<DelegatedDecisionClaim | null> {
+    route?: DecisionReceiverRoute): Promise<DelegatedDecisionClaim | null> {
     const claimId = crypto.randomUUID();
     const bindings = this.decisionCustodyBindings(custody);
     const rows = await this.connection.select<{ message: string }>(`
       WITH owner AS (${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY }
-        AND ($7::text IS NULL OR tasks -> $2::int ->> 'status' = $7)
-        AND ($8::text IS NULL OR CASE WHEN COALESCE(tasks -> $2::int ->> 'visibility', visibility) = 'tab'
-             THEN 'tab' ELSE 'hidden' END = $8)
+        ${ AgentJobMessagingRepository.MATCH_DECISION_ROUTE }
         FOR UPDATE)
       UPDATE agent_job_decision_mail m SET claim_id = $6::uuid, claimed_at = now()
        FROM owner
@@ -193,7 +203,21 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     } : null;
   }
 
-  /** Only call after verified consumption, never merely after dispatch. */
+  /** Last durable fence before exposing the answer to the current provider. */
+  async canAdmitDecisionClaim(claim: DelegatedDecisionClaim, route: DecisionReceiverRoute): Promise<boolean> {
+    const rows = await this.connection.select<{ id: string }>(`
+      WITH owner AS (${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY }
+        ${ AgentJobMessagingRepository.MATCH_DECISION_ROUTE } FOR UPDATE)
+      SELECT m.id FROM owner CROSS JOIN agent_job_decision_mail m
+       WHERE ${ AgentJobMessagingRepository.EXACT_DECISION_MAIL }
+         AND m.id = $5 AND m.claim_id = $6::uuid AND m.consumed_at IS NULL
+       FOR UPDATE OF m`, [...this.decisionCustodyBindings(claim.custody), claim.id, claim.claimId, route.taskStatus, route.visibility]);
+    if (rows.length !== 1) return false;
+    this.providerAdmittedClaims.add(claim);
+    return true;
+  }
+
+  /** Only call for an admitted claim after verified provider consumption, not merely after dispatch. */
   async consumeDecisionMessage(claim: DelegatedDecisionClaim): Promise<boolean> {
     return this.finishDecisionClaim(claim, true);
   }
@@ -205,14 +229,19 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
 
   private async finishDecisionClaim(claim: DelegatedDecisionClaim, consumed: boolean): Promise<boolean> {
     const rows = await this.connection.select<{ id: string }>(`
-      WITH owner AS (${ AgentJobMessagingRepository.OPEN_DECISION_CUSTODY } FOR UPDATE)
+      WITH owner AS (${ AgentJobMessagingRepository.EXACT_DECISION_CUSTODY }
+        AND ((${ AgentJobMessagingRepository.OPEN_DECISION_ROUTE })
+          OR ($8::boolean AND tasks -> $2::int ->> 'returnedAt' IS NOT NULL)) FOR UPDATE)
       UPDATE agent_job_decision_mail m
          SET claim_id = NULL, claimed_at = NULL, consumed_at = CASE WHEN $7::boolean THEN now() ELSE NULL END
         FROM owner
        WHERE ${ AgentJobMessagingRepository.EXACT_DECISION_MAIL }
          AND m.id = $5 AND m.claim_id = $6::uuid AND m.consumed_at IS NULL
-       RETURNING m.id`, [...this.decisionCustodyBindings(claim.custody), claim.id, claim.claimId, consumed]);
-    return rows.length === 1;
+       RETURNING m.id`, [...this.decisionCustodyBindings(claim.custody), claim.id, claim.claimId, consumed,
+        consumed && this.providerAdmittedClaims.has(claim)]);
+    if (rows.length !== 1) return false;
+    this.providerAdmittedClaims.delete(claim);
+    return true;
   }
 
   async pendingMessagesForThread(threadId: string): Promise<AgentJobMessage[]> {

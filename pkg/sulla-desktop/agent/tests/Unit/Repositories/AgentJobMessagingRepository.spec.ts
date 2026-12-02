@@ -125,6 +125,49 @@ dbDescribe('AgentJobMessagingRepository', () => {
     await expect(messages.claimDecisionMessage(id, custody, { taskStatus: 'parked', visibility: 'tab' })).resolves.toMatchObject({ id, custody });
   });
 
+  it('fences exact claims by current status, promotion and token at provider admission', async() => {
+    // risk: disclosure after promotion or a different runtime reclaims the answer
+    const custody = await mailbox.open('provider-admission');
+    const { id } = await mailbox.enqueue('provider-admission', custody);
+    const hidden = { taskStatus: 'running', visibility: 'hidden' } as const;
+    const tab = { taskStatus: 'running', visibility: 'tab' } as const;
+    const first = (await messages.claimDecisionMessage(id, custody, hidden))!;
+    expect(await messages.canAdmitDecisionClaim(first, hidden)).toBe(true);
+    await database.query(`UPDATE agent_jobs SET tasks = jsonb_set(tasks, '{0,promotedToTab}', 'true') WHERE job_id = $1`, [custody.jobId]);
+    expect(await messages.canAdmitDecisionClaim(first, hidden)).toBe(false);
+    expect(await messages.releaseUnsubmittedDecisionMessage(first)).toBe(true);
+    expect(await messages.claimDecisionMessage(id, custody, hidden)).toBeNull();
+    const second = (await messages.claimDecisionMessage(id, custody, tab))!;
+    expect(await messages.canAdmitDecisionClaim(first, tab)).toBe(false);
+    expect(await messages.releaseUnsubmittedDecisionMessage(first)).toBe(false);
+    expect(await messages.canAdmitDecisionClaim(second, tab)).toBe(true);
+    await database.query(`UPDATE agent_jobs SET tasks = jsonb_set(tasks, '{0,status}', '"parked"') WHERE job_id = $1`, [custody.jobId]);
+    expect(await messages.canAdmitDecisionClaim(second, tab)).toBe(false);
+  });
+
+  it('allows only the admitted token to settle after the same generation returns and becomes terminal', async() => {
+    // risk: successful tool-loop delivery never records a receipt, or terminal intake accidentally reopens
+    const custody = await mailbox.open('terminal-receipt');
+    const { id } = await mailbox.enqueue('terminal-receipt', custody);
+    const pending = await mailbox.enqueue('terminal-pending', custody);
+    const unsubmitted = await mailbox.enqueue('terminal-unsubmitted', custody);
+    const route = { taskStatus: 'running', visibility: 'hidden' } as const;
+    const claim = (await messages.claimDecisionMessage(id, custody, route))!;
+    expect(await messages.canAdmitDecisionClaim(claim, route)).toBe(true);
+    const neverAdmitted = (await messages.claimDecisionMessage(unsubmitted.id, custody, route))!;
+    await database.query(`UPDATE agent_jobs SET status = 'completed',
+      tasks = jsonb_set(jsonb_set(tasks, '{0,status}', '"completed"'), '{0,returnedAt}', '42')
+      WHERE job_id = $1`, [custody.jobId]);
+    expect(await messages.canAdmitDecisionClaim(claim, route)).toBe(false);
+    expect(await messages.claimDecisionMessage(pending.id, custody)).toBeNull();
+    expect(await messages.consumeDecisionMessage(neverAdmitted)).toBe(false);
+    expect(await messages.consumeDecisionMessage({ ...claim, claimId: '00000000-0000-4000-a000-000000000000' })).toBe(false);
+    expect(await messages.consumeDecisionMessage({ ...claim, custody: { ...custody, generation: 2 } })).toBe(false);
+    expect(await messages.consumeDecisionMessage(claim)).toBe(true);
+    expect(await messages.decisionMessageState(id, custody)).toBe('consumed');
+    expect(await messages.pendingDecisionMessageIds(custody)).toEqual([]);
+  });
+
   it('reports a consumed receipt only to exact non-null custody', async() => {
     // risk: malformed or unrelated custody falsely acknowledges delivery
     const custody = await mailbox.open('consumed-custody');
@@ -171,7 +214,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(await messages.claimDecisionMessage(id, custody)).toBeNull();
   });
 
-  it('rejects generation replacement even with the same index/thread and never receipts a returned task', async() => {
+  it('rejects generation replacement and never receipts unadmitted mail after return', async() => {
     // risk: a successor inherits the original task's answer, or a late receipt settles its mail
     const original = await mailbox.open('replaced');
     const { id } = await mailbox.enqueue('replaced', original);
