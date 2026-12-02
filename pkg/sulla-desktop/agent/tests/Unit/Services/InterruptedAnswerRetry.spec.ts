@@ -11,13 +11,6 @@ import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
-/**
- * An expired any-authority question still held by an agent is answered by the human through
- * answerAsHuman, which persists status=answered before the durable delivery. If that delivery is
- * later recovered as interrupted (attention=active, answerDelivery=interrupted, status still
- * answered), the human must be able to retry exactly once: the shared predicate offers it, the
- * service accepts it, and the repository CAS admits a single re-queue.
- */
 const question = { question: 'Which region?', options: [{ label: 'us-east' }, { label: 'eu-west' }] };
 
 function interruptedRow(): DecisionRecord {
@@ -33,54 +26,30 @@ function interruptedRow(): DecisionRecord {
   };
 }
 
-/** Mirrors recordQuestionAnswer's interrupted-retry CAS: only an active, interrupted answered row is re-queued. */
-class InterruptedRowStore {
-  row = interruptedRow();
-  readonly recordQuestionAnswer = vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
-    const current = this.row;
-    if (current.id !== record.id || current.status !== 'answered' || current.attention !== 'active' ||
-      current.answerDelivery !== 'interrupted' || record.answeredBy?.kind !== 'human') return undefined;
-    this.row = { ...current, attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy };
-    return this.row;
+describe('an answer with unknown legacy delivery', () => {
+  it.each(['answered', 'pending', 'expired'] as const)('refuses to resend an interrupted %s record from Chat or Decide', async(status) => {
+    // risk: duplicate agent input — an interrupted legacy turn may already have accepted the original answer.
+    const original = { ...interruptedRow(), status };
+    const pending = {
+      findById: vi.fn(async() => structuredClone(original)),
+      settleAs: vi.fn(async() => false),
+      queueLateAnswer: vi.fn(),
+      recordQuestionAnswer: vi.fn(),
+      markQuestionAnswerDelivered: vi.fn(),
+    };
+    const send = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(pending, { find: async(id: string) => ({ id }) }, { send });
+    const service = new DecisionService(handler, { pendingDecisions: pending as any, decisions: {} as any });
+    const actionability = new DecisionActionability({ now: () => 10 });
+    const response = { id: original.id, conversationId: original.conversationId, action: 'answered' as const,
+      answers: [{ question: question.question, selected: ['eu-west'] }] };
+
+    expect(actionability.acceptsHumanAnswer(original)).toBe(false);
+    await expect(service.resolve(response, { kind: 'human' })).resolves.toMatchObject({ settled: false });
+    await expect(handler.handle(original, response)).resolves.toMatchObject({ settled: false });
+    expect(pending.recordQuestionAnswer).not.toHaveBeenCalled();
+    expect(pending.queueLateAnswer).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(original.answers?.[0].selected).toEqual(['us-east']);
   });
-
-  readonly pending = {
-    findById: vi.fn(async(id: string) => id === this.row.id ? structuredClone(this.row) : undefined),
-    settleAs: vi.fn(async() => false),
-    recordQuestionAnswer: this.recordQuestionAnswer,
-    markQuestionAnswerDelivered: vi.fn(async() => true),
-  };
-
-  readonly service = new DecisionService(
-    new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true }),
-    { pendingDecisions: this.pending as any, decisions: {} as any, cardWriter: { deliver: async() => true, replay: async() => [] } as any },
-  );
-}
-
-describe('retrying an answered question whose delivery was interrupted', () => {
-  it('offers the retry in the shared predicate and withdraws it once re-queued', () => {
-    // risk: user communication — Decide and chat must offer exactly the state the main process accepts.
-    const predicate = new DecisionActionability({ now: () => 10 });
-    expect(predicate.acceptsLateAnswer(interruptedRow())).toBe(true);
-    expect(predicate.acceptsHumanAnswer(interruptedRow())).toBe(true);
-    expect(predicate.acceptsLateAnswer({ ...interruptedRow(), attention: 'answered', answerDelivery: 'queued' })).toBe(false);
-    expect(predicate.acceptsLateAnswer({ ...interruptedRow(), answerDelivery: 'delivered' })).toBe(false);
-    expect(predicate.acceptsLateAnswer({ ...interruptedRow(), payload: { answerRoute: 'inbox', lateAnswerDelivered: 'true' } })).toBe(false);
-  });
-
-  it('re-queues the human retry once and refuses a second retry', async() => {
-    // risk: data accuracy — the interrupted answer is retried with the new choice exactly once; no double delivery.
-    const store = new InterruptedRowStore();
-    const answers = [{ question: question.question, selected: ['eu-west'] }];
-
-    const first = await store.service.resolve({ id: 'interrupted-1', conversationId: 'asker-chat', action: 'answered', answers }, { kind: 'human' });
-    const second = await store.service.resolve({ id: 'interrupted-1', conversationId: 'asker-chat', action: 'answered', answers }, { kind: 'human' });
-
-    expect(first.settled).toBe(true);
-    expect(second.settled).toBe(false);
-    expect(store.recordQuestionAnswer).toHaveBeenCalledTimes(1);
-    expect(store.row).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
-    expect(store.pending.settleAs).not.toHaveBeenCalled();
-  });
-
 });

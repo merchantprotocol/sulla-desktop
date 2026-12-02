@@ -61,14 +61,14 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
     expect(stored.record.route?.history.length).toBe(outcomes[0] ? 1 : 2);
   });
 
-  it('posts one inbound chat answer when two human settlements compete', async() => {
+  it.each([false, true])('posts one inbound answer across competing settlements (task card: %s)', async(taskCard) => {
     // risk: duplicate agent input — isolated requests contend on the real decision row, not on a process-local flag.
     const id = `decision-follow-up-${ randomUUID() }`;
     const record: DecisionRecord = {
       id, conversationId: 'original-asker', cardConversationId: 'visible-parent', channel: 'chat', title: 'Pick one',
       kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: 2,
       payload: { answerRoute: 'inbox' },
-      questions: [{ question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] }],
+      questions: [{ question: 'Pick one', ...(taskCard ? { task: true } : {}), options: [{ label: 'A' }, { label: 'B' }] }],
     };
     await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
       [id, 'decision-cas-test', record.status, JSON.stringify(record)]);
@@ -89,6 +89,11 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
       data: expect.objectContaining({ threadId: 'original-asker', content: expect.stringContaining('Answer: B') }) })]);
     await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'delivered', settledAt: expect.any(Number) });
     await expect(database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`])).resolves.toEqual([]);
+    // Legacy recovery can leave the transaction unsure whether the graph accepted its input.
+    // A stale caller with the original pending snapshot must not take a new delivery claim.
+    await database.query(`UPDATE human_decisions SET record=record || '{"attention":"active","answerDelivery":"interrupted"}'::jsonb WHERE id=$1`, [id]);
+    await expect(decide.handle(record, response)).resolves.toMatchObject({ settled: false });
+    expect(emitted).toHaveLength(1);
   });
 
   it('rejects agent answers to human-only questions and every agent approval action', async() => {

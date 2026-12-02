@@ -11,7 +11,7 @@ export interface RoutedQuestionRecoveryRepository {
   findById?(id: string): Promise<DecisionRecord | undefined>;
 }
 
-/** Requeues the crash window between an agent-held answer CAS and mailbox insertion. */
+/** Delivers an agent-held answer if settlement committed before the delivery claim. */
 export class RoutedQuestionAnswerRecovery {
   constructor(
     private readonly records: RoutedQuestionRecoveryRepository,

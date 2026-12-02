@@ -294,8 +294,8 @@ describe('DecisionService', () => {
     expect(changed).toEqual([expired]);
   });
 
-  it('requeues a routed human answer whose settlement crashed before mailbox delivery', async() => {
-    // risk: user communication — a process crash between answer settlement and durable mailbox insertion must not strand the asker.
+  it('posts a routed human answer whose settlement stopped before inbound delivery', async() => {
+    // risk: user communication — a process crash between answer settlement and inbound delivery must not strand the asker.
     let stored: any = {
       id: 'crash-window-answer', conversationId: 'child-thread', channel: 'sulla-desktop', title: 'Choose?', kind: 'question',
       status: 'answered', attention: 'answered', createdAt: 1, expiresAt: 10,
@@ -305,16 +305,17 @@ describe('DecisionService', () => {
       route: { authority: 'any', holderIndex: 0, chain: [{ threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' }, { threadId: 'root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' }], history: [] },
     };
     const jobMessages = { send: vi.fn(async() => true) };
+    const bus = { send: vi.fn(async() => true) };
     const pendingDecisions = {
       expireOpenDecisions: vi.fn(async() => []),
       answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [stored]),
       recordQuestionAnswer: vi.fn(async() => { stored = { ...stored, answerDelivery: 'queued' }; return stored }),
-      taskForThread: vi.fn(async() => null),
+      taskForThread: vi.fn(async() => ({ jobId: 'asker-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running' })),
       markQuestionAnswerDelivered: vi.fn(async() => { stored = { ...stored, answerDelivery: 'delivered' }; return true }),
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
     };
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn() }, bus, jobMessages);
     const service = new DecisionService(handler, { pendingDecisions: pendingDecisions as any, decisions: { listRecent: vi.fn() } as any });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));
@@ -322,7 +323,10 @@ describe('DecisionService', () => {
     await service.reconcileExpired();
 
     expect(pendingDecisions.recordQuestionAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledWith('asker-job', 0, expect.any(String));
+    expect(bus.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', {
+      type: 'inject_message', data: expect.objectContaining({ threadId: 'child-thread' }),
+    });
+    expect(jobMessages.send).not.toHaveBeenCalled();
     expect(pendingDecisions.markQuestionAnswerDelivered).toHaveBeenCalledWith('crash-window-answer');
     expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'delivered' }));
   });

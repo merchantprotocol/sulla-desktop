@@ -22,7 +22,7 @@ export class DecisionActionability {
   /** A live request is pending/deferred and has not reached its authoritative deadline. */
   isLive(record: DecisionRecord, now = this.clock.now()): boolean {
     if (record.supersededBy || ['answered', 'approved', 'denied', 'expired'].includes(record.status) ||
-      record.attention === 'dismissed' || record.attention === 'answered' || String(record.payload?.lateAnswerDelivered) === 'true') return false;
+      record.answerDelivery === 'interrupted' || record.attention === 'dismissed' || record.attention === 'answered' || String(record.payload?.lateAnswerDelivered) === 'true') return false;
     return ['pending', 'deferred'].includes(record.status) && !this.isExpired(record, now);
   }
 
@@ -58,24 +58,12 @@ export class DecisionActionability {
    * past its deadline without that mark may have lost its waiter, which the main process refuses.
    */
   acceptsLateAnswer(record: DecisionRecord, now = this.clock.now()): boolean {
-    if (this.isInterruptedHumanAnswer(record)) return true;
     if (record.kind !== 'question' || !this.isExpired(record, now) || record.attention !== 'active') return false;
-    // An interrupted delivery reopens attention and keeps the saved answers as an editable draft; the main process accepts a resubmit.
-    if (record.answers?.length && record.answerDelivery !== 'interrupted') return false;
+    // An interrupted legacy delivery may already have reached the graph; never submit it again.
+    if (record.answers?.length || record.answerDelivery === 'interrupted') return false;
     if (record.supersededBy || ['answered', 'approved', 'denied'].includes(record.status) ||
       String(record.payload?.lateAnswerDelivered) === 'true') return false;
     return record.status === 'expired' || this.routedToAgent(record);
-  }
-
-  /**
-   * An agent-held question the human already answered (status answered) whose durable delivery was
-   * recovered as interrupted: attention is reopened and the main process accepts one retry
-   * (answerAsHuman → queueLateAnswer CAS on attention active + answerDelivery interrupted).
-   */
-  isInterruptedHumanAnswer(record: DecisionRecord): boolean {
-    return record.kind === 'question' && record.status === 'answered' && record.attention === 'active' &&
-      record.answerDelivery === 'interrupted' && this.routedToAgent(record) && !record.supersededBy &&
-      String(record.payload?.lateAnswerDelivered) !== 'true';
   }
 
   /** Live human actions plus the narrow set of expired questions accepted by the main-process late-answer path. */

@@ -362,8 +362,8 @@ export class PendingDecisionRepository {
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $6::jsonb)) ELSE '{}'::jsonb END,updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$4
         AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$3::jsonb AND record->'answers'=$2::jsonb)
-          OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $3::jsonb->>'kind'='human'))
+          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$3::jsonb AND record->'answers'=$2::jsonb))
+        AND COALESCE(record->>'answerDelivery','') <> 'interrupted'
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed')) AND COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'
         AND ($3::jsonb->>'kind'='human' OR ($5::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$5 AND record#>>ARRAY['route','chain',$5::text,'threadId']=$7)) RETURNING record`,

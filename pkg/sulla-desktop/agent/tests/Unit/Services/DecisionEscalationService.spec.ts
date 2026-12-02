@@ -503,12 +503,13 @@ describe('DecisionEscalationService', () => {
     expect(answered).toMatchObject({ status: 'answered', answeredBy: { kind: 'human' }, answerDelivery: 'delivered', answers: [{ question: 'Which?', selected: ['A'] }] });
     expect(answered.route?.history).toEqual([expect.objectContaining({ threadId: 'root-chat', agentId: 'human', action: 'answered' })]);
     expect(harness.store.settleCalls).toEqual([{ id: requested.record.id, actor: { kind: 'human' }, status: 'answered' }]);
-    expect(harness.askerMessages).toEqual([{ jobId: 'asker-job', taskIndex: 2,
-      message: expect.stringContaining('Options:\n1. A\n2. B\nAnswer: A') }]);
+    expect(harness.askerMessages).toEqual([]);
+    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'inject_message' }]);
 
     await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: false });
-    expect(harness.askerMessages).toHaveLength(1);
+    expect(harness.chatAnswerWakes).toHaveLength(1);
+    expect(harness.askerMessages).toHaveLength(0);
     expect(harness.store.settleCalls).toHaveLength(1);
   });
 
