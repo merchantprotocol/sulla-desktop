@@ -4,7 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { AGENT_LAUNCH_DISK_FLOOR_BYTES, waitForDiskFloor } from '../../../services/AgentLaunchDiskFloor';
+import { waitForDiskFloor } from '../../../services/AgentLaunchDiskFloor';
 
 const GB = 1_000_000_000;
 const dfOutput = (freeBytes: number) => {
@@ -14,14 +14,12 @@ const dfOutput = (freeBytes: number) => {
 };
 
 describe('AgentLaunchDiskFloor', () => {
-  // risk: false launch blocking — sufficient data-disk space, including exactly the floor, must not delay a launch.
-  it.each([['at the exact decimal 3 GB floor', AGENT_LAUNCH_DISK_FLOOR_BYTES], ['above the floor', 4 * GB]] as const)('returns immediately %s', async(_label, freeBytes) => {
+  // risk: false launch blocking — the nearest representable df row above decimal 3 GB must not delay a launch.
+  it.each([['nearest KiB above decimal 3 GB', 3_000_000_512], ['well above the floor', 4 * GB]] as const)('returns immediately %s', async(_label, freeBytes) => {
     const execGuest = vi.fn(async() => dfOutput(freeBytes));
     const sleep = vi.fn(async() => {});
     const onWaiting = vi.fn();
-    const parser = { parseDfOutput: vi.fn(() => ({ state: 'ok' as const, totalBytes: 4 * GB, freeBytes, percentFree: 75 })) };
-
-    await waitForDiskFloor(undefined, onWaiting, { execGuest, parser, sleep });
+    await waitForDiskFloor(undefined, onWaiting, { execGuest, sleep });
 
     expect(execGuest).toHaveBeenCalledExactlyOnceWith(['df', '-P', '-k', '/mnt/data'], expect.any(AbortSignal));
     expect(sleep).not.toHaveBeenCalled();

@@ -293,6 +293,7 @@ describe('launcher disk-floor ordering', () => {
     const controller = new AbortController();
     let release!: () => void;
     const waiting = new Promise<void>(resolve => { release = resolve });
+    edges.waitForDiskFloor.mockClear();
     edges.waitForDiskFloor.mockImplementationOnce(() => waiting);
     edges.getApiToken.mockClear();
     edges.getGuestRuntimeIdentity.mockClear();

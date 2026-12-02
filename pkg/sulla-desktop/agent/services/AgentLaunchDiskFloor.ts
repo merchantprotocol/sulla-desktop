@@ -11,7 +11,6 @@ const MAX_RETRY_MS = 60_000;
 
 export interface AgentLaunchDiskFloorOptions {
   execGuest: (args: string[], signal: AbortSignal) => Promise<string>;
-  parser?:   Pick<DataDiskHealthParser, 'parseDfOutput'>;
   sleep?:    (ms: number, signal?: AbortSignal) => Promise<void>;
   random?:   () => number;
   warn?:     (message: string) => void;
@@ -25,7 +24,7 @@ export class AgentLaunchDiskFloor {
   private readonly warn: (message: string) => void;
 
   constructor(private readonly options: AgentLaunchDiskFloorOptions) {
-    this.parser = options.parser ?? new DataDiskHealthParser();
+    this.parser = new DataDiskHealthParser();
     this.sleep = options.sleep ?? AgentLaunchDiskFloor.abortableSleep;
     this.random = options.random ?? Math.random;
     this.warn = options.warn ?? (message => console.warn(`[AgentContainer] ${ message }`));
