@@ -199,6 +199,28 @@ describe('AgentContainerLauncher slot wiring', () => {
     await expect(birth).rejects.toMatchObject({ name: 'AbortError' });
   });
 
+  // risk: hard disk floor — all create/start edges must use the fresh disk-only dispatch gate and never dispatch below 3 GB.
+  it.each(['conflict retry create', 'persistent start retry', 'attached Docker-start spawn'] as const)(
+    'defers %s when the fresh disk check is below floor', async path => {
+      const fixture = new SlotFixture();
+      fixture.disk.freeBytes = 2.5 * 1024 ** 3;
+      const assertFresh = vi.fn();
+      const dispatch = vi.fn(async() => 'dispatched');
+      const listInventory = vi.spyOn(fixture.runtime, 'listAgentContainerIds');
+      const attempt = path === 'attached Docker-start spawn'
+        ? async() => {
+          await fixture.admission.assertDiskFloorForDispatch(undefined, assertFresh);
+          return await dispatch();
+        }
+        : () => fixture.admission.dispatchWithDiskFloor(undefined, assertFresh, dispatch);
+
+      await expect(attempt()).rejects.toMatchObject({ name: 'ContainerSlotDiskFloorDeferred' });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(assertFresh).toHaveBeenCalledOnce();
+      expect(listInventory).not.toHaveBeenCalled();
+    },
+  );
+
   // risk: restart replay integrity — a worker interrupted before first start must replay exactly once with its saved brief, contract, thread, and generation.
   it('replays a fresh pre-start interruption through the recovered-task dispatcher once', async() => {
     const fixture = new SlotFixture();

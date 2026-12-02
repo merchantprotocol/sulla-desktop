@@ -60,6 +60,24 @@ export interface ContainerSlotPosition {
   detail?:  string;
 }
 
+export interface ContainerSlotDiskFloorCheck {
+  state: 'available' | 'unknown' | 'below_floor';
+  freeBytes: number | null;
+  floorBytes: number;
+  detail?: string;
+  warningReason?: string;
+}
+
+/** A launch attempt must re-enter admission rather than retrying a side effect while disk is below floor. */
+export class ContainerSlotDiskFloorDeferred extends Error {
+  readonly code = 'AGENT_CONTAINER_DISK_FLOOR_DEFERRED';
+
+  constructor(readonly detail: string) {
+    super(`Agent container birth deferred: ${ detail }`);
+    this.name = 'ContainerSlotDiskFloorDeferred';
+  }
+}
+
 /** Adapts the existing VM data-disk health reader without coupling the gate to its executor. */
 export class DataDiskHealthFloorProbe implements DiskFloorProbe {
   constructor(private readonly health: Pick<DataDiskHealthService, 'read'>) {}

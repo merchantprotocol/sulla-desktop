@@ -33,6 +33,8 @@ export interface RetryIdempotentOptions {
   signal?: AbortSignal;
   /** Total wall-clock deadline across delays and attempts. */
   timeoutMs?: number;
+  /** A typed deferral is handled by admission, never wrapped or retried as an idempotent side effect. */
+  shouldRetry?: (error: unknown) => boolean;
 }
 
 export async function retryIdempotent<T>(
@@ -57,6 +59,7 @@ export async function retryIdempotent<T>(
       return await operation(Number.isFinite(deadlineAt) ? Math.max(1, deadlineAt - Date.now()) : undefined);
     } catch (error) {
       if (isAbortError(error)) throw error;
+      if (options.shouldRetry?.(error) === false) throw error;
       lastError = error;
       if (attempt + 1 < delaysMs.length && Date.now() < deadlineAt) {
         onRetry?.(`${ label } attempt ${ attempt + 1 }/${ delaysMs.length } failed: ${ (error as Error).message }`);

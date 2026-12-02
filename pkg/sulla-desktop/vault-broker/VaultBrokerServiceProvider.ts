@@ -14,6 +14,14 @@ const TOOLS_VAULT_ENDPOINT = 'https://sulla_vault:8787';
 const DESKTOP_VAULT_ENDPOINT = loopbackOrigin('https', 30135);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PRINCIPAL_TTL_MS = 60_000;
+const PRINCIPAL_LOOKUP_DEADLINE_MS = 15_000;
+
+interface PendingPrincipalLookup {
+  promise: Promise<string>;
+  controller: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+  settled: boolean;
+}
 
 export interface VaultBrokerIdentityContextInput {
   agentId: string; podId: string; credentialScope: NonNullable<ToolExecutionContext['credential_scope']>;
@@ -26,11 +34,12 @@ export class VaultBrokerServiceProvider {
   private configuredApproval: LocalVaultApprovalClient | null | undefined;
   private principalId: string | undefined;
   private principalExpiresAt = 0;
-  private principalPromise: Promise<string> | undefined;
+  private principalLookup: PendingPrincipalLookup | undefined;
 
   constructor(
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly electronMain: () => boolean = () => Boolean(process.versions.electron) && (process as NodeJS.Process & { type?: string }).type === 'browser',
+    private readonly principalLookupDeadlineMs = PRINCIPAL_LOOKUP_DEADLINE_MS,
   ) {}
 
   configureCredentialBroker(broker: LocalVaultBrokerClient | null): void { this.configuredBroker = broker; }
@@ -89,26 +98,49 @@ export class VaultBrokerServiceProvider {
   }
 
   private getOrStartPrincipalLookup(): Promise<string> {
-    if (this.principalPromise) return this.principalPromise;
-    let shared: Promise<string>;
-    shared = this.loadLocalVaultPrincipalId().then(principalId => {
-      if (this.principalPromise === shared) {
+    if (this.principalLookup) return this.principalLookup.promise;
+    let resolveLookup!: (principalId: string) => void;
+    let rejectLookup!: (error: unknown) => void;
+    const promise = new Promise<string>((resolve, reject) => { resolveLookup = resolve; rejectLookup = reject });
+    void promise.catch(() => {});
+    const pending: PendingPrincipalLookup = { promise, controller: new AbortController(), settled: false };
+    this.principalLookup = pending;
+    pending.timer = setTimeout(() => {
+      if (pending.settled || this.principalLookup !== pending) return;
+      pending.settled = true;
+      this.principalLookup = undefined;
+      const error = new VaultBrokerError('vault_unavailable', `Vault principal lookup timed out after ${ this.principalLookupDeadlineMs }ms`, 503);
+      pending.controller.abort(error);
+      rejectLookup(error);
+    }, this.principalLookupDeadlineMs);
+    if (typeof pending.timer === 'object' && pending.timer !== null && 'unref' in pending.timer) {
+      (pending.timer as { unref?: () => void }).unref?.();
+    }
+
+    void this.loadLocalVaultPrincipalId(pending.controller.signal).then(principalId => {
+      if (pending.settled || pending.controller.signal.aborted) return;
+      if (this.principalLookup === pending) {
         this.principalId = principalId;
         this.principalExpiresAt = Date.now() + PRINCIPAL_TTL_MS;
       }
-      return principalId;
-    }).catch(error => {
+      pending.settled = true;
+      if (pending.timer) clearTimeout(pending.timer);
+      if (this.principalLookup === pending) this.principalLookup = undefined;
+      resolveLookup(principalId);
+    }, error => {
+      if (pending.settled || pending.controller.signal.aborted) return;
       const e = error as { status?: number; code?: string };
-      if (this.principalPromise === shared &&
+      if (this.principalLookup === pending &&
         (e.status === 401 || e.status === 423 || e.code === 'vault_locked' || e.code === 'invalid_caller_identity')) {
         this.invalidatePrincipalCache();
       }
-      throw error;
-    }).finally(() => {
-      if (this.principalPromise === shared) this.principalPromise = undefined;
+      pending.settled = true;
+      if (pending.timer) clearTimeout(pending.timer);
+      if (this.principalLookup === pending) this.principalLookup = undefined;
+      rejectLookup(error);
     });
-    this.principalPromise = shared;
-    return shared;
+
+    return promise;
   }
 
   private waitForCaller<T>(shared: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -150,10 +182,12 @@ export class VaultBrokerServiceProvider {
     return error;
   }
 
-  private async loadLocalVaultPrincipalId(): Promise<string> {
+  private async loadLocalVaultPrincipalId(signal: AbortSignal): Promise<string> {
     // The process-wide lookup is independent of the first caller's lifetime;
-    // each caller may only cancel its own wait in waitForCaller().
-    const status = await this.requireConfiguredCredentialBroker().status();
+    // each caller may only cancel its own wait in waitForCaller(). The provider
+    // controller bounds identity, transport, response body and validation.
+    const status = await this.requireConfiguredCredentialBroker().status(signal);
+    if (signal.aborted) throw this.createAbortError(signal);
     if (!status.unlocked) throw new VaultBrokerError('vault_locked', 'Vault is locked', 423);
     if (typeof status.principalId !== 'string' || !UUID_PATTERN.test(status.principalId)) {
       throw new VaultBrokerError('invalid_caller_identity', 'Vault did not return an authenticated local principal', 503);

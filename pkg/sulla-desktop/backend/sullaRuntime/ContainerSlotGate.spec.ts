@@ -102,6 +102,7 @@ class GateFixture {
     diskState?: 'ok' | 'warning' | 'unknown';
     inventoryFailureTimeoutMs?: number;
     settingsReadTimeoutMs?: number;
+    diskFloorCheckTimeoutMs?: number;
   } = {}) {
     this.inventory.ids = options.ids ?? [];
     this.cap.value = options.cap ?? 24;
@@ -117,6 +118,7 @@ class GateFixture {
     this.gate = new ContainerSlotGate(
       this.inventory, this.cap, this.diskFloor, this.parentVerifier, this.disk, this.timer,
       DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS, options.inventoryFailureTimeoutMs, options.settingsReadTimeoutMs,
+      options.diskFloorCheckTimeoutMs,
     );
   }
 
@@ -461,6 +463,38 @@ describe('ContainerSlotGate', () => {
     await fixture.gate.reconcile();
     await expect(normal).resolves.toHaveProperty('reservationId');
     await expect(child).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: admission/cancellation — a verified child at the count cap still waits on disk, and canceling its requeue must remove it.
+  it('queues a live child behind the disk floor even at cap and removes its waiter on cancellation', async() => {
+    const fixture = new GateFixture({ ids: ['already-live'], cap: 1, diskFreeBytes: 2.5 * 1024 ** 3 });
+    const controller = new AbortController();
+    const child = fixture.gate.acquire({ ownerKey: 'canceled-live-child', parentLiveLifecycleId: 'parent-live', signal: controller.signal });
+    await fixture.gate.reconcile();
+
+    expect(fixture.parentVerifier.isLive).toHaveBeenCalledWith('parent-live');
+    expect(fixture.gate.positionOf('canceled-live-child')).toMatchObject({ reason: 'disk_floor' });
+    controller.abort();
+    await expect(child).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fixture.gate.positionOf('canceled-live-child')).toBeUndefined();
+    fixture.disk.status = { state: 'ok', totalBytes: 8 * 1024 ** 3, freeBytes: 4 * 1024 ** 3, percentFree: 50 };
+    await fixture.gate.reconcile();
+    expect(fixture.gate.positionOf('canceled-live-child')).toBeUndefined();
+  });
+
+  // risk: hard disk floor — dispatch checks must read only disk and must be bounded/abortable.
+  it('runs a fresh disk-only check without refreshing Docker inventory and aborts a hung probe', async() => {
+    const fixture = new GateFixture({ diskFreeBytes: 2 * 1024 ** 3, diskFloorCheckTimeoutMs: 10 });
+    const inventoryCalls = fixture.inventory.calls;
+    await expect(fixture.gate.checkDiskFloor()).resolves.toMatchObject({ state: 'below_floor', floorBytes: DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES });
+    expect(fixture.inventory.calls).toBe(inventoryCalls);
+
+    fixture.disk.read = () => new Promise(() => {});
+    await expect(fixture.gate.checkDiskFloor()).resolves.toMatchObject({ state: 'unknown', warningReason: expect.stringContaining('within 10ms') });
+    const controller = new AbortController();
+    const checking = fixture.gate.checkDiskFloor(controller.signal);
+    controller.abort();
+    await expect(checking).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   // risk: user-visible queue — the waiting caller receives the current disk reason and queue duration.

@@ -11,6 +11,8 @@ import {
   DEFAULT_AGENT_CONTAINER_CAP,
   DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES,
   type CapSettings,
+  ContainerSlotDiskFloorDeferred,
+  type ContainerSlotDiskFloorCheck,
   type DiskFloorSettings,
   type DiskFloorProbe,
   type DockerInventory,
@@ -64,6 +66,37 @@ export class AgentContainerSlotAdmission {
 
   async reconcile(): Promise<void> {
     await this.gate.reconcile();
+  }
+
+  checkDiskFloor(signal?: AbortSignal): Promise<ContainerSlotDiskFloorCheck> {
+    return this.gate.checkDiskFloor(signal);
+  }
+
+  /** Check immediately before dispatch, then invoke without another asynchronous gap. */
+  async dispatchWithDiskFloor<T>(
+    signal: AbortSignal | undefined,
+    assertCredentialsFresh: (() => void) | undefined,
+    dispatch: () => T | Promise<T>,
+    onUnknown?: (warning: string) => void,
+  ): Promise<T> {
+    await this.assertDiskFloorForDispatch(signal, assertCredentialsFresh, onUnknown);
+    return await dispatch();
+  }
+
+  async assertDiskFloorForDispatch(
+    signal: AbortSignal | undefined,
+    assertCredentialsFresh: (() => void) | undefined,
+    onUnknown?: (warning: string) => void,
+  ): Promise<void> {
+    const check = await this.gate.checkDiskFloor(signal);
+    if (signal?.aborted) {
+      const error = new Error('Agent container birth was aborted during disk-floor check');
+      error.name = 'AbortError';
+      throw error;
+    }
+    assertCredentialsFresh?.();
+    if (check.warningReason) onUnknown?.(check.warningReason);
+    if (check.state === 'below_floor') throw new ContainerSlotDiskFloorDeferred(check.detail ?? 'VM disk below floor');
   }
 
   stop(): void {

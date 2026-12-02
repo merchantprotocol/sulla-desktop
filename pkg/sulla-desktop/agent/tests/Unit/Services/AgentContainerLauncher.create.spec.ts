@@ -19,6 +19,7 @@ vi.mock('node:child_process', async(importActual) => {
   };
 });
 import { acquireAgentContainerNameLease, assertAgentContainerCapabilityFresh, createAgentContainer, GuestDockerRuntimeDriver, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer, startAgentContainerWithFreshCapability } from '../../../services/AgentContainerLauncher';
+import { ContainerSlotDiskFloorDeferred } from '@pkg/backend/sullaRuntime/ContainerSlotGate';
 
 const spec = { name: 'sulla-agent-chat-test-0', image: 'agent-image' } as any;
 const oldId = 'a'.repeat(64);
@@ -26,6 +27,11 @@ const cleanupCommand = ['exec', '--', 'sh', '-c', expect.stringContaining('/var/
 const birthForTest = () => ({
   admission: {
     acquire: vi.fn(async() => ({ reservationId: 'test-reservation' })),
+    dispatchWithDiskFloor: vi.fn(async(signal, assertFresh, dispatch) => {
+      if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      assertFresh?.();
+      return await dispatch();
+    }),
     bindContainer: vi.fn(async() => {}),
     release: vi.fn(async() => {}),
     releaseContainerReservation: vi.fn(async() => {}),
@@ -164,6 +170,7 @@ describe('createAgentContainer', () => {
     const grant = { reservationId: 'held-slot' };
     const admission = {
       acquire: vi.fn(async() => grant),
+      dispatchWithDiskFloor: birthForTest().admission.dispatchWithDiskFloor,
       bindContainer: vi.fn(async() => {}),
       release: vi.fn(async() => {}),
       releaseContainerReservation: vi.fn(async() => {}),
@@ -207,6 +214,49 @@ describe('createAgentContainer', () => {
       () => assertAgentContainerCapabilityFresh(expiresAt, nowMs), start,
     )).rejects.toMatchObject({ name: 'AgentLaunchError', retryable: true });
     expect(start).not.toHaveBeenCalled();
+  });
+
+  // risk: disk safety/capacity leak — a low-disk conflict retry must leave no second create, release its name lease and count reservation, then expose cancellable admission queueing.
+  it('defers a low-disk conflict retry outside the name lease and unlinks a canceled queued child', async() => {
+    const name = 'sulla-agent-chat-conflict-disk-deferred-0';
+    const grant = { reservationId: 'held-slot' };
+    const parentState = { metadata: { id: 'live-parent' } };
+    const abort = new AbortController();
+    let calls = 0;
+    const admission = {
+      acquire: vi.fn((_owner: string, state: unknown, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+        expect(state).toBe(parentState);
+        signal?.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { name: 'AbortError' })), { once: true });
+      })),
+      dispatchWithDiskFloor: vi.fn(async(_signal: AbortSignal | undefined, _assert: (() => void) | undefined, dispatch: () => unknown) => {
+        calls++;
+        if (calls === 2) throw new ContainerSlotDiskFloorDeferred('VM disk below floor (2.50 GB free)');
+        return await dispatch();
+      }),
+      bindContainer: vi.fn(async() => {}),
+      release: vi.fn(async() => {}),
+      releaseContainerReservation: vi.fn(async() => {}),
+    } as any;
+    const runtime = {
+      create: vi.fn().mockRejectedValueOnce(new Error('Conflict. name already in use')),
+      inspect: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn(),
+    } as any;
+    const birth = {
+      ...birthForTest(), admission, parentState, preAdmittedGrant: grant, signal: abort.signal,
+      ownerKey: 'child-task#0', incumbentRetired: true,
+    } as any;
+
+    const pending = createAgentContainer(runtime, { ...spec, name }, birth);
+    await vi.waitFor(() => expect(admission.acquire).toHaveBeenCalledOnce());
+    const releaseOtherBirth = await acquireAgentContainerNameLease(name);
+    releaseOtherBirth();
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(runtime.create).toHaveBeenCalledOnce();
+    expect(admission.release).toHaveBeenCalledExactlyOnceWith(grant.reservationId);
+    expect(admission.acquire).toHaveBeenCalledExactlyOnceWith('child-task#0', parentState, abort.signal, undefined, undefined);
   });
 
   // risk: lifecycle ownership — a concurrent birth must not remove a same-name container between create and start.

@@ -8,19 +8,20 @@ import {
   DEFAULT_AGENT_CONTAINER_CAP, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES, DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
   DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
   SystemContainerGateTimer,
-  type CapSettings, type ContainerGateTimer, type ContainerSlotPosition, type ContainerSlotRequest,
+  type CapSettings, type ContainerGateTimer, type ContainerSlotDiskFloorCheck, type ContainerSlotPosition, type ContainerSlotRequest,
   type DiskFloorProbe, type DiskFloorSettings, type DockerInventory, type LiveParentVerifier, type SlotGrant,
 } from './ContainerSlotGateContracts';
 export {
   DEFAULT_AGENT_CONTAINER_CAP, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES, DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
-  DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
+  DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS, ContainerSlotDiskFloorDeferred,
   DataDiskHealthFloorProbe, SystemContainerGateTimer,
   type CapSettings, type ContainerGateTimer, type ContainerSlotBlockCode, type ContainerSlotPosition,
-  type ContainerSlotRequest, type DiskFloorProbe, type DiskFloorSettings, type DockerInventory,
+  type ContainerSlotDiskFloorCheck, type ContainerSlotRequest, type DiskFloorProbe, type DiskFloorSettings, type DockerInventory,
   type LiveParentVerifier, type SlotGrant,
 } from './ContainerSlotGateContracts';
 type DiskAvailability = 'available' | 'unknown' | 'below_floor';
 const DEFAULT_SETTINGS_READ_TIMEOUT_MS = 1_000;
+const DEFAULT_DISK_FLOOR_CHECK_TIMEOUT_MS = 5_000;
 
 interface Reservation {
   dockerId?: string;
@@ -73,6 +74,7 @@ export class ContainerSlotGate {
     private readonly reconcileIntervalMs = DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
     private readonly inventoryFailureTimeoutMs = DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
     private readonly settingsReadTimeoutMs = DEFAULT_SETTINGS_READ_TIMEOUT_MS,
+    private readonly diskFloorCheckTimeoutMs = DEFAULT_DISK_FLOOR_CHECK_TIMEOUT_MS,
   ) {}
 
   /** Start the periodic reconcile loop and immediately refresh the process-local snapshot. */
@@ -207,6 +209,76 @@ export class ContainerSlotGate {
     }
 
     return this.#reconcileInFlight;
+  }
+
+  /** Fresh bounded disk-only check for a dispatch edge; it deliberately keeps the caller's count grant untouched. */
+  async checkDiskFloor(signal?: AbortSignal): Promise<ContainerSlotDiskFloorCheck> {
+    if (signal?.aborted) throw this.createAbortError();
+    const read = Promise.all([
+      this.readSettingWithTimeout(() => this.diskFloorSettings.readFloorBytes()),
+      this.diskProbe.read().catch(() => DataDiskHealthParser.unknown()),
+    ] as const);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let abortHandler: (() => void) | undefined;
+    let timedOut = false;
+    const result = await new Promise<Awaited<typeof read> | undefined>((resolve, reject) => {
+      let settled = false;
+      const finish = (value?: Awaited<typeof read>) => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        if (abortHandler) signal?.removeEventListener('abort', abortHandler);
+        resolve(value);
+      };
+      abortHandler = () => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        signal?.removeEventListener('abort', abortHandler);
+        reject(this.createAbortError());
+      };
+      timeout = setTimeout(() => {
+        timedOut = true;
+        finish();
+      }, this.diskFloorCheckTimeoutMs);
+      if (typeof timeout === 'object' && timeout !== null && 'unref' in timeout) {
+        (timeout as { unref?: () => void }).unref?.();
+      }
+      signal?.addEventListener('abort', abortHandler, { once: true });
+      if (signal?.aborted) {
+        abortHandler();
+        return;
+      }
+      read.then(value => finish(value), error => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        if (abortHandler) signal?.removeEventListener('abort', abortHandler);
+        reject(error);
+      });
+    });
+    if (signal?.aborted) throw this.createAbortError();
+
+    const [rawFloorBytes, status] = result ?? [undefined, DataDiskHealthParser.unknown()];
+    const floorBytes = Number.isSafeInteger(rawFloorBytes) && (rawFloorBytes as number) >= 0
+      ? rawFloorBytes as number
+      : this.#diskFloorBytes;
+    if (timedOut || status.state === 'unknown' || !Number.isSafeInteger(status.freeBytes) || status.freeBytes === null) {
+      return {
+        state: 'unknown', freeBytes: null, floorBytes,
+        warningReason: timedOut
+          ? `VM disk free space could not be checked within ${ this.diskFloorCheckTimeoutMs }ms; admission allowed fail-open.`
+          : 'VM disk free space is unknown; admission allowed fail-open.',
+      };
+    }
+    if (status.freeBytes < floorBytes) {
+      return {
+        state: 'below_floor', freeBytes: status.freeBytes, floorBytes,
+        detail: `VM disk below floor (${ (status.freeBytes / 1024 ** 3).toFixed(2) } GB free)`,
+      };
+    }
+
+    return { state: 'available', freeBytes: status.freeBytes, floorBytes };
   }
 
   /** Returns the first queued position for an owner, or undefined after it has a grant. */

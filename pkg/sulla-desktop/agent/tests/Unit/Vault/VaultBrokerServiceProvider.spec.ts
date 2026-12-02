@@ -134,7 +134,7 @@ describe('VaultBrokerServiceProvider principal cache', () => {
   it('detaches an aborted caller while another caller receives the shared principal lookup', async() => {
     const provider = new VaultBrokerServiceProvider({ SULLA_VAULT_BROKER_TOKEN: 'fixture', SULLA_VAULT_BROKER_SERVICE_ID: 'sulla-tools' }, () => false);
     let finishStatus!: (status: { unlocked: boolean; principalId: string }) => void;
-    const broker = { status: vi.fn(() => new Promise<{ unlocked: boolean; principalId: string }>(resolve => { finishStatus = resolve })) };
+    const broker = { status: vi.fn((_signal?: AbortSignal) => new Promise<{ unlocked: boolean; principalId: string }>(resolve => { finishStatus = resolve })) };
     provider.configureCredentialBroker(broker as never);
     const abortA = new AbortController();
     const first = provider.getLocalVaultPrincipalId(abortA.signal);
@@ -145,7 +145,8 @@ describe('VaultBrokerServiceProvider principal cache', () => {
     finishStatus({ unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174000' });
     await expect(second).resolves.toBe('123e4567-e89b-42d3-a456-426614174000');
     expect(broker.status).toHaveBeenCalledOnce();
-    expect(broker.status).toHaveBeenCalledWith();
+    expect(broker.status.mock.calls[0][0]).toBeInstanceOf(AbortSignal);
+    expect(broker.status.mock.calls[0][0]).not.toBe(abortA.signal);
   });
 
   // risk: request cancellation — an aborted caller must receive AbortError without cancelling the shared vault read.
@@ -163,5 +164,78 @@ describe('VaultBrokerServiceProvider principal cache', () => {
     finishStatus({ unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174001' });
     await expect(detached).resolves.toBe('123e4567-e89b-42d3-a456-426614174001');
     expect(broker.status).toHaveBeenCalledOnce();
+  });
+
+  // risk: permission/cache integrity — a hung shared status request must time out, free its slot, and never overwrite or invalidate a replacement cache entry.
+  it.each(['late success', 'late 401', 'late 423'] as const)(
+    'bounds the shared lookup and ignores %s after another caller caches a principal', async(lateResult) => {
+      vi.useFakeTimers();
+      try {
+        const provider = new VaultBrokerServiceProvider(
+          { SULLA_VAULT_BROKER_TOKEN: 'fixture', SULLA_VAULT_BROKER_SERVICE_ID: 'sulla-tools' }, () => false, 25,
+        );
+        let finishOld!: (status: { unlocked: boolean; principalId: string }) => void;
+        let failOld!: (error: Error) => void;
+        const broker = { status: vi.fn()
+          .mockImplementationOnce(() => new Promise<{ unlocked: boolean; principalId: string }>((resolve, reject) => {
+            finishOld = resolve;
+            failOld = reject;
+          }))
+          .mockResolvedValueOnce({ unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174002' }) };
+        provider.configureCredentialBroker(broker as never);
+        const callerAbort = new AbortController();
+        const callerA = provider.getLocalVaultPrincipalId(callerAbort.signal);
+        const callerB = provider.getLocalVaultPrincipalId();
+        const callerBResult = callerB.then(value => ({ value }), error => ({ error }));
+        callerAbort.abort();
+        await expect(callerA).rejects.toMatchObject({ name: 'AbortError' });
+        await vi.advanceTimersByTimeAsync(25);
+        await expect(callerBResult).resolves.toMatchObject({ error: { status: 503, code: 'vault_unavailable' } });
+
+        await expect(provider.getLocalVaultPrincipalId()).resolves.toBe('123e4567-e89b-42d3-a456-426614174002');
+        if (lateResult === 'late success') {
+          finishOld({ unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174003' });
+        } else {
+          failOld(Object.assign(new Error('late vault status failure'), {
+            status: lateResult === 'late 401' ? 401 : 423,
+            code: lateResult === 'late 401' ? 'invalid_caller_identity' : 'vault_locked',
+          }));
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+        await expect(provider.getLocalVaultPrincipalId()).resolves.toBe('123e4567-e89b-42d3-a456-426614174002');
+        expect(broker.status).toHaveBeenCalledTimes(2);
+      } finally { vi.useRealTimers(); }
+    },
+  );
+
+  // risk: permission/cache integrity — identity loading can outlive the deadline; it must not dispatch status after cancellation or evict the next successful cache.
+  it('does not dispatch status when the shared deadline expires during identity loading', async() => {
+    vi.useFakeTimers();
+    try {
+      const provider = new VaultBrokerServiceProvider(
+        { SULLA_VAULT_BROKER_TOKEN: 'fixture', SULLA_VAULT_BROKER_SERVICE_ID: 'sulla-tools' }, () => false, 25,
+      );
+      let finishIdentity!: (identity: { serviceId: string; serviceToken: string }) => void;
+      const identity = vi.fn()
+        .mockImplementationOnce(() => new Promise<{ serviceId: string; serviceToken: string }>(resolve => { finishIdentity = resolve }))
+        .mockResolvedValueOnce({ serviceId: 'sulla-tools', serviceToken: 'fixture' });
+      const transport = vi.fn(async() => Response.json({
+        unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174004',
+      }));
+      const broker = new LocalVaultBrokerClient('https://127.0.0.1:30135', identity, transport, transport, () => provider.invalidatePrincipalCache());
+      provider.configureCredentialBroker(broker);
+      const expired = provider.getLocalVaultPrincipalId();
+      const expiredResult = expired.then(value => ({ value }), error => ({ error }));
+      await vi.advanceTimersByTimeAsync(25);
+      await expect(expiredResult).resolves.toMatchObject({ error: { status: 503, code: 'vault_unavailable' } });
+      finishIdentity({ serviceId: 'sulla-tools', serviceToken: 'fixture' });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(transport).not.toHaveBeenCalled();
+
+      await expect(provider.getLocalVaultPrincipalId()).resolves.toBe('123e4567-e89b-42d3-a456-426614174004');
+      expect(transport).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
   });
 });

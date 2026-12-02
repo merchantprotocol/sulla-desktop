@@ -11,6 +11,7 @@ import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
+import { AgentContainerPreStart } from './AgentContainerPreStart';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
@@ -68,7 +69,7 @@ import { isSullaRuntimeActive } from '@pkg/backend/sullaRuntime/state';
 import { bundledImagesDir, currentBundledImageLock, ensureBundledImages, sullaRuntimeGuestDocker } from '@pkg/backend/bundledImages';
 import { resolveSullaServiceImage, shouldRefreshSullaServiceImage } from '@pkg/backend/sullaServiceImages';
 import {
-  AGENT_NETWORK, agentCaTrust, connectServiceNetworkCommand, ensureAgentNetworkCommand,
+  AGENT_NETWORK, agentCaTrust, ensureAgentNetworkCommand,
   THREAT_PROXY_PUBLIC_DIR,
 } from '@pkg/backend/threatProxyEgress';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
@@ -91,7 +92,7 @@ import { ContainerReplyStream, type ContainerReplyTextRouter } from './Container
 import { StreamSegmentPolicy } from './StreamSegmentPolicy';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
-import { DataDiskHealthFloorProbe } from '@pkg/backend/sullaRuntime/ContainerSlotGate';
+import { ContainerSlotDiskFloorDeferred, DataDiskHealthFloorProbe } from '@pkg/backend/sullaRuntime/ContainerSlotGate';
 import type { SlotGrant } from '@pkg/backend/sullaRuntime/ContainerSlotGate';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import {
@@ -361,28 +362,6 @@ async function lockedVaultError(): Promise<AgentLaunchError> {
   }
 }
 
-/**
- * Join the service network. A replayed connect is rejected by Docker, and a
- * lost response can hide a connect that worked, so a failure is checked
- * against the container's networks before it counts.
- */
-async function connectServiceNetwork(containerName: string): Promise<void> {
-  const connected = async() => (await guestExec([
-    'docker', 'inspect', '--format', '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}', containerName,
-  ])).stdout.split(/\s+/).includes('sulla_default');
-
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await guestExec(connectServiceNetworkCommand('sulla_default', containerName));
-
-      return;
-    } catch (error) {
-      if (await connected().catch(() => false)) return;
-      if (attempt >= 3) throw error;
-      await new Promise(resolve => setTimeout(resolve, 1_000 * attempt));
-    }
-  }
-}
 const RENEW_MS = 5 * 60_000;
 const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 interface TransportImage { image: string; version: '1' | '2' }
@@ -824,6 +803,11 @@ export interface AgentContainerBirthAdmission {
   incumbentRetired?: boolean;
   /** Prevent a delayed conflict retry from creating or booting with stale credentials. */
   assertCredentialsFresh?: () => void;
+  /** Allows the birth helper to release/reacquire its same-name lease around admission waits. */
+  releaseNameLease?: () => void;
+  acquireNameLease?: () => Promise<void>;
+  /** Refreshes the per-birth capability after a disk-floor queue wait. */
+  refreshCredentials?: () => Promise<void>;
 }
 
 function throwIfAgentContainerBirthAborted(signal?: AbortSignal): void {
@@ -888,9 +872,9 @@ async function createContainerOnce(
   let dockerId: string | undefined;
   let bound = false;
   try {
-    throwIfAgentContainerBirthAborted(birth.signal);
-    birth.assertCredentialsFresh?.();
-    dockerId = await runtime.create(spec);
+    const dispatch = () => runtime.create(spec);
+    dockerId = await birth.admission.dispatchWithDiskFloor(birth.signal, birth.assertCredentialsFresh, dispatch,
+      warning => log.warn(`[AgentContainer] ${ warning }`));
     await birth.admission.bindContainer(grant.reservationId, dockerId);
     bound = true;
     throwIfAgentContainerBirthAborted(birth.signal);
@@ -915,8 +899,22 @@ export async function createAgentContainer(
   birth: AgentContainerBirthAdmission,
 ): Promise<string> {
   const ownsNameLease = !birth.nameLeaseHeld;
-  const releaseNameLease = ownsNameLease ? await agentContainerNameLeases.acquire(spec.name, birth.signal) : undefined;
+  let releaseNameLease = ownsNameLease ? await agentContainerNameLeases.acquire(spec.name, birth.signal) : undefined;
   if (ownsNameLease) birth.nameLeaseHeld = true;
+  const releaseAttemptLease = () => {
+    if (ownsNameLease) {
+      birth.nameLeaseHeld = false;
+      releaseNameLease?.();
+      releaseNameLease = undefined;
+    } else birth.releaseNameLease?.();
+  };
+  const reacquireAttemptLease = async() => {
+    if (ownsNameLease) {
+      releaseNameLease = await agentContainerNameLeases.acquire(spec.name, birth.signal);
+      birth.nameLeaseHeld = true;
+    } else if (birth.acquireNameLease) await birth.acquireNameLease();
+    else throw new Error('Agent container disk deferral cannot reacquire its name lease');
+  };
   const owner: AgentContainerNameOwner = { generation: Symbol(spec.name), state: 'creating' };
   const retiredDockerIds = new Set<string>();
   // The lifecycle that supplied a pre-admitted grant owns its final release.
@@ -978,12 +976,29 @@ export async function createAgentContainer(
         owner.state = 'created';
         return id;
       } catch (retryError) {
+        if (retryError instanceof ContainerSlotDiskFloorDeferred) throw retryError;
         if ((retryError as Error)?.name === 'AbortError') throw retryError;
         if (retryError instanceof AgentLaunchError && retryError.detail.includes('safety margin')) throw retryError;
         throw new AgentLaunchError('Sulla could not start the assistant container because its previous instance is still being removed. Please retry.', true, (retryError as Error)?.message ?? String(retryError));
       }
     }
   } catch (error) {
+    if (error instanceof ContainerSlotDiskFloorDeferred) {
+      if (!owner.dockerId) clearAgentContainerNameOwner(spec.name, owner);
+      const queuedGrant = birth.preAdmittedGrant;
+      birth.preAdmittedGrant = undefined;
+      if (queuedGrant) await birth.admission.release(queuedGrant.reservationId).catch(() => {});
+      releaseAttemptLease();
+      birth.preAdmittedGrant = await birth.admission.acquire(
+        birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+      );
+      if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+      throwIfAgentContainerBirthAborted(birth.signal);
+      await reacquireAttemptLease();
+      await birth.refreshCredentials?.();
+      birth.assertCredentialsFresh?.();
+      return await createAgentContainer(runtime, spec, birth);
+    }
     if (!owner.dockerId) clearAgentContainerNameOwner(spec.name, owner);
     throw error;
   } finally {
@@ -1421,14 +1436,6 @@ async function removeContainerSecrets(secretDir: string): Promise<void> {
   await guestExec(['sh', '-c', 'if [ -d "$1" ]; then sudo find "$1" -maxdepth 1 -type f -delete; sudo rmdir "$1"; fi', 'sh', secretDir]);
 }
 
-async function registerSullaFilesActor(containerId: string, agentId: string | undefined, jobId: string): Promise<void> {
-  if (!agentId || /[\r\n:]/.test(agentId) || /[\r\n:]/.test(jobId) || !/^[a-f0-9]{64}$/.test(containerId)) return;
-  await guestExec(
-    ['sh', '-c', 'sudo install -d -m 0700 /var/lib/sulla/files-fuse/actors; umask 077; base64 -d | sudo tee "/var/lib/sulla/files-fuse/actors/$1" >/dev/null; sudo chmod 0400 "/var/lib/sulla/files-fuse/actors/$1"', 'sh', containerId],
-    Buffer.from(`${ agentId }:${ jobId }`).toString('base64'),
-  );
-}
-
 async function unregisterSullaFilesActor(containerId: string): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(containerId)) return;
   await guestExec(
@@ -1801,6 +1808,13 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     birth.nameLeaseHeld = false;
     release?.();
   };
+  const acquireContainerName = async() => {
+    releaseNameLease = await acquireAgentContainerNameLease(containerName, run.signal);
+    birth.nameLeaseHeld = true;
+  };
+  birth.releaseNameLease = releaseContainerName;
+  birth.acquireNameLease = acquireContainerName;
+  const preStart = new AgentContainerPreStart(guestExec);
   const capabilityJti = crypto.randomUUID();
   const lifecycleAbort = new AbortController();
   let leases: ContainerSessionLeases | undefined;
@@ -1825,8 +1839,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   let providerFiles: ContainerProviderFileTransport | undefined;
 
   try {
-    releaseNameLease = await acquireAgentContainerNameLease(containerName, run.signal);
-    birth.nameLeaseHeld = true;
+    await acquireContainerName();
     const launchStartedAt = Date.now();
     const phaseMs: Record<string, number> = {};
     const phase = async <T>(name: string, operation: () => Promise<T>): Promise<T> => {
@@ -1887,9 +1900,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     // Hold an admission reservation before workspace seeding, guest writes or
     // capability/session creation. A waiter spends no finite credentials while
     // the data disk is below its floor or the soft count cap is full.
+    releaseContainerName();
     birth.preAdmittedGrant = await phase('slotAdmission', () =>
       admission.acquire(birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait));
     throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
     const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
     const { image, version } = await phase('image', () => ensureAgentImage().catch((error) => {
       throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -1993,8 +2008,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     }
     const earlyGrant = birth.preAdmittedGrant;
     if (!earlyGrant) throw new Error('Agent container admission reservation was lost during workspace preparation');
+    releaseContainerName();
     birth.preAdmittedGrant = await phase('slotAdmissionRecheck', () =>
       admission.recheck(birth.ownerKey, birth.parentState ?? birth.state, earlyGrant, birth.signal, birth.onWaiting, birth.onQueueWait));
+    throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
     if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
     throwIfAgentContainerBirthAborted(run.signal);
     const installationSecret = getChatCompletionsServer().getApiToken();
@@ -2020,7 +2038,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       ...egress.binds,
       ...cliSettings.binds,
     ];
-    containerId = await phase('create', () => createAgentContainer(runtime, {
+    const containerSpec: ContainerSpec = {
       name:   containerName,
       image,
       labels: {
@@ -2060,40 +2078,78 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       memoryLimit: MEMORY,
       cpuLimit:    CPUS,
       oomScoreAdj: AGENT_OOM_SCORE_ADJ,
-    }, birth));
-    await Promise.all([
-      phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
-      phase('network', () => connectServiceNetwork(containerName)),
-    ]);
+    };
+    let filesActorAttemptId = crypto.randomUUID();
+    const createAndPrepareContainer = async() => {
+      containerSpec.labels!['com.sulla.capability-exp'] = String(issuer.expiresAt);
+      containerId = await phase('create', () => createAgentContainer(runtime, containerSpec, birth));
+      filesActorAttemptId = crypto.randomUUID();
+      // Files publication and network membership use one abortable wall-clock budget.
+      await phase('preStart', () => preStart.prepare(containerId!, agentId, run.jobId, filesActorAttemptId, run.signal));
+    };
+    birth.refreshCredentials = async() => {
+      if (!toolSession || !leases) return;
+      await leases.renew(toolSession.id, () => getMCPServerHost().rebindSession(
+        toolSession!.id, run.state, IDLE_MS + 5 * 60_000, binding,
+      ));
+    };
+    await createAndPrepareContainer();
     await phase('start', async() => {
-      try {
-        await retryIdempotent(
-          remainingMs => {
-            throwIfAgentContainerBirthAborted(run.signal);
-            return startAgentContainerWithFreshCapability(
-              birth.assertCredentialsFresh ?? (() => {}),
-              async() => {
-                await runtime.start(containerId!, { timeoutMs: remainingMs, signal: run.signal });
-                throwIfAgentContainerBirthAborted(run.signal);
-              },
-            );
-          }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`),
-          { signal: run.signal, timeoutMs: CONTAINER_START_DEADLINE_MS },
-        );
-      } catch (error) {
-        // A failed start has an uncertain outcome until the exact container ID is reconciled.
-        const aborted = error instanceof Error && error.name === 'AbortError';
-        const observed = containerId
-          ? await withOperationTimeout(() => runtime.inspect(containerId), 'reconcile assistant container start outcome').catch(() => undefined)
-          : undefined;
-        if (aborted) throw error;
-        if (observed?.State?.Running === true || observed?.State?.Status === 'running') {
-          // retryIdempotent wraps exhausted errors; restore the actionable expiry reason.
-          birth.assertCredentialsFresh?.();
+      for (;;) {
+        try {
+          await retryIdempotent(
+            remainingMs => admission.dispatchWithDiskFloor(
+              run.signal,
+              birth.assertCredentialsFresh,
+              () => runtime.start(containerId!, { timeoutMs: remainingMs, signal: run.signal }),
+              warning => log.warn(`[AgentContainer] ${ warning }`),
+            ), STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`),
+            {
+              signal: run.signal, timeoutMs: CONTAINER_START_DEADLINE_MS,
+              shouldRetry: error => !(error instanceof ContainerSlotDiskFloorDeferred),
+            },
+          );
           return;
+        } catch (error) {
+          if (!(error instanceof ContainerSlotDiskFloorDeferred)) {
+            // A failed start has an uncertain outcome until the exact ID is reconciled.
+            const aborted = error instanceof Error && error.name === 'AbortError';
+            const observed = containerId
+              ? await withOperationTimeout(() => runtime.inspect(containerId!), 'reconcile assistant container start outcome').catch(() => undefined)
+              : undefined;
+            if (!aborted && (observed?.State?.Running === true || observed?.State?.Status === 'running')) {
+              birth.assertCredentialsFresh?.();
+              return;
+            }
+            birth.assertCredentialsFresh?.();
+            throw error;
+          }
+
+          // A disk-floor deferral is not a successful start, even if an earlier
+          // start attempt had an ambiguous response. Reconcile and remove only
+          // this immutable ID before releasing capacity and joining admission.
+          const deferredId = containerId!;
+          const observed = await withOperationTimeout(
+            () => runtime.inspect(deferredId), 'reconcile deferred assistant container start',
+          ).catch(() => undefined);
+          if (observed?.State?.Running === true || observed?.State?.Status === 'running') {
+            log.warn(`[AgentContainer] Removing ambiguous running container ${ safeName(deferredId) } before disk-floor requeue`);
+          }
+          await preStart.fenceFilesActor(deferredId, filesActorAttemptId);
+          await removeAgentContainer(runtime, deferredId, containerName, 'disk-floor-deferral', 'createAgentContainerLifecycle.start');
+          await admission.releaseContainerReservation(deferredId).catch(() => {});
+          containerId = undefined;
+          releaseContainerName();
+          birth.preAdmittedGrant = await admission.acquire(
+            birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+          );
+          if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+          throwIfAgentContainerBirthAborted(run.signal);
+          await acquireContainerName();
+          await birth.refreshCredentials?.();
+          birth.assertCredentialsFresh?.();
+          await createAndPrepareContainer();
         }
-        birth.assertCredentialsFresh?.();
-        throw error;
       }
     });
     markAgentContainerStarted(containerName, containerId!);
@@ -2378,6 +2434,13 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     birth.nameLeaseHeld = false;
     release?.();
   };
+  const acquireContainerName = async() => {
+    releaseNameLease = await acquireAgentContainerNameLease(containerName, run.signal);
+    birth.nameLeaseHeld = true;
+  };
+  birth.releaseNameLease = releaseContainerName;
+  birth.acquireNameLease = acquireContainerName;
+  const preStart = new AgentContainerPreStart(guestExec);
   let image: string;
   let version: TransportImage['version'];
   let session: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
@@ -2391,8 +2454,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   let slotLifecycleId: string | undefined;
   const guestRuntimePaths: string[] = [];
   try {
-    releaseNameLease = await acquireAgentContainerNameLease(containerName, run.signal);
-    birth.nameLeaseHeld = true;
+    await acquireContainerName();
     const identity = await getGuestRuntimeIdentity();
     const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
     const deviceId = metadata.deviceId ?? await getDesktopDeviceId();
@@ -2405,11 +2467,13 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       deviceId, agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
     });
     birth.incumbentRetired = true;
+    releaseContainerName();
     birth.preAdmittedGrant = await admission.acquire(
       birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
     );
     if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
     throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
     ({ image, version } = await ensureAgentImage());
     await ensureHostRelay(image);
     const allowed = metadata.allowedToolNames;
@@ -2431,9 +2495,12 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     const egress = await prepareAgentEgress();
     const earlyGrant = birth.preAdmittedGrant;
     if (!earlyGrant) throw new Error('Agent container admission reservation was lost during workspace preparation');
+    releaseContainerName();
     birth.preAdmittedGrant = await admission.recheck(
       birth.ownerKey, birth.parentState ?? birth.state, earlyGrant, birth.signal, birth.onWaiting, birth.onQueueWait,
     );
+    throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
     if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
     throwIfAgentContainerBirthAborted(run.signal);
     const installationSecret = getChatCompletionsServer().getApiToken();
@@ -2444,6 +2511,12 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     session = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
     const token = issuer.issue(session.id);
     birth.assertCredentialsFresh = () => assertAgentContainerCapabilityFresh(issuer.expiresAt);
+    birth.refreshCredentials = async() => {
+      if (!session || !leases) return;
+      await leases.renew(session.id, () => getMCPServerHost().rebindSession(
+        session!.id, run.state, IDLE_MS + 5 * 60_000, toolBinding,
+      ));
+    };
     const configuration = containerEnvironment(run, token, session.id, 'http://sulla_tools:3000');
     secretDir = await provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, configuration.secrets, identity);
     const binds = [
@@ -2453,7 +2526,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ...sullaFilesGuestBinds(),
       ...egress.binds,
     ];
-    containerId = await createAgentContainer(runtime, {
+    const containerSpec: ContainerSpec = {
       name:   containerName,
       image,
       labels: {
@@ -2485,37 +2558,80 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       memoryLimit: MEMORY,
       cpuLimit:    CPUS,
       oomScoreAdj: AGENT_OOM_SCORE_ADJ,
-    }, birth);
-    await registerSullaFilesActor(containerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId);
-    await connectServiceNetwork(containerName);
+    };
+    let filesActorAttemptId = crypto.randomUUID();
+    const createAndPrepareContainer = async() => {
+      containerSpec.labels!['com.sulla.capability-exp'] = String(leases!.expiresAt);
+      containerId = await createAgentContainer(runtime, containerSpec, birth);
+      filesActorAttemptId = crypto.randomUUID();
+      await preStart.prepare(containerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId, filesActorAttemptId, run.signal);
+    };
+    await createAndPrepareContainer();
     const binding = { ...toolBinding, workspacePath };
-    unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
-    slotLifecycleId = admission.registerLiveLifecycle(run.state);
-    const startedContainerId = containerId;
+    for (;;) {
+      try {
+        // No await follows the freshness check before the attached Docker-start dispatch.
+        await admission.assertDiskFloorForDispatch(
+          run.signal, birth.assertCredentialsFresh, warning => log.warn(`[AgentContainer] ${ warning }`),
+        );
+        unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
+        slotLifecycleId = admission.registerLiveLifecycle(run.state);
+        break;
+      } catch (error) {
+        if (!(error instanceof ContainerSlotDiskFloorDeferred)) throw error;
+        const deferredId = containerId!;
+        const observed = await withOperationTimeout(
+          () => runtime.inspect(deferredId), 'reconcile deferred attached assistant start',
+        ).catch(() => undefined);
+        if (observed?.State?.Running === true || observed?.State?.Status === 'running') {
+          log.warn(`[AgentContainer] Removing ambiguous running container ${ safeName(deferredId) } before attached disk-floor requeue`);
+        }
+        unregisterRuntime?.();
+        unregisterRuntime = undefined;
+        if (slotLifecycleId) admission.unregisterLiveLifecycle(run.state, slotLifecycleId);
+        slotLifecycleId = undefined;
+        await preStart.fenceFilesActor(deferredId, filesActorAttemptId);
+        await removeAgentContainer(runtime, deferredId, containerName, 'disk-floor-deferral', 'runAgentContainer.start');
+        await admission.releaseContainerReservation(deferredId).catch(() => {});
+        containerId = undefined;
+        releaseContainerName();
+        birth.preAdmittedGrant = await admission.acquire(
+          birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+        );
+        if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+        throwIfAgentContainerBirthAborted(run.signal);
+        await acquireContainerName();
+        await birth.refreshCredentials?.();
+        birth.assertCredentialsFresh?.();
+        await createAndPrepareContainer();
+      }
+    }
+    const startedContainerId = containerId!;
 
     return await new Promise((resolve, reject) => {
-      const args = [
-        'exec', '--', 'docker', 'start', '--attach', '--interactive', startedContainerId,
-      ];
-      try {
-        throwIfAgentContainerBirthAborted(run.signal);
-        birth.assertCredentialsFresh?.();
-      } catch (error) {
-        reject(error);
-        return;
-      }
+      const args = ['exec', '--', 'docker', 'start', '--attach', '--interactive', startedContainerId];
       const proc = childProcess.spawn(paths.sullaRuntime, args, {
         env:   { ...process.env },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       proc.once('spawn', () => {
         void retryIdempotent(async() => {
-          const details = await runtime.inspect(containerName);
+          throwIfAgentContainerBirthAborted(run.signal);
+          const details = await withOperationTimeout(
+            () => runtime.inspect(startedContainerId), 'confirm attached assistant container start',
+          );
+          throwIfAgentContainerBirthAborted(run.signal);
           if (details?.State?.Running !== true && details?.State?.Status !== 'running') {
             throw new Error('Agent container has not reached the running state');
           }
-        }, STARTUP_RETRY_DELAYS_MS, 'agent container start confirmation', message => log.warn(`[AgentContainer] ${ message }`))
+        }, STARTUP_RETRY_DELAYS_MS, 'agent container start confirmation', message => log.warn(`[AgentContainer] ${ message }`),
+        { signal: run.signal, timeoutMs: CONTAINER_START_DEADLINE_MS })
           .then(() => {
+            if (run.signal?.aborted || liveAgentContainerNames.get(containerName)?.dockerId !== startedContainerId) {
+              const error = new Error('Attached agent container start confirmation arrived for a stale or canceled birth');
+              error.name = run.signal?.aborted ? 'AbortError' : 'AgentContainerGenerationError';
+              throw error;
+            }
             markAgentContainerStarted(containerName, startedContainerId);
             releaseContainerName();
           })
