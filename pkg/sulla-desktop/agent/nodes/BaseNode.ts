@@ -61,6 +61,7 @@ import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { turnProviderMemo } from './turnProviderMemo';
 import { templateSnapshotCache } from './TemplateSnapshotCache';
 import { LoopProviderResolution } from './LoopProviderResolution';
+import { GraphLocalPromptFileOverride, type GraphLocalPromptFileOverrideValue } from '../prompts/GraphLocalPromptFileOverride';
 import type { WebSocketMessageHandler } from '../services/WebSocketClientService';
 import type { ToolResult, ThreadState } from '../types';
 import '../prompts/sections/index'; // Register all sections on import
@@ -417,7 +418,12 @@ export async function buildAssignedSkillsSection(skillRefs: string[] | undefined
  * Files whose basename (minus .md) matches a registered section ID become overrides.
  * All other .md files are concatenated as generic prompt content.
  */
-export async function loadAgentPromptData(agentId: string, templateVarsPromise?: Promise<Record<string, string>>, definitionPromise?: Promise<any>): Promise<AgentPromptLoadResult | null> {
+export async function loadAgentPromptData(
+  agentId: string,
+  templateVarsPromise?: Promise<Record<string, string>>,
+  definitionPromise?: Promise<any>,
+  promptFileOverride?: GraphLocalPromptFileOverrideValue,
+): Promise<AgentPromptLoadResult | null> {
   if (!agentId) return null;
 
   try {
@@ -434,7 +440,8 @@ export async function loadAgentPromptData(agentId: string, templateVarsPromise?:
       provider:    definition.provider || undefined,
       model:       definition.model_slot || definition.model || undefined,
     } as AgentConfig;
-    const mdFiles = Object.entries(definition.prompt_files)
+    const promptFiles = (definition.prompt_files ?? {}) as Record<string, string>;
+    let mdFiles = Object.entries(promptFiles)
       .filter(([name]) => name.endsWith('.md') && name !== 'environment.md')
       .sort(([a], [b]) => (a === 'soul.md' ? -1 : b === 'soul.md' ? 1 : a.localeCompare(b)));
 
@@ -446,6 +453,10 @@ export async function loadAgentPromptData(agentId: string, templateVarsPromise?:
     if (!mdFiles.some(([, content]) => String(content).trim()) && definition.prompt_content) {
       mdFiles.push(['prompt_content', definition.prompt_content]);
     }
+
+    // Keep the approved Files snapshot on this graph only, overriding exactly prompt.md.
+    // Apply it after the legacy prompt_content fallback so every other prompt input stays intact.
+    mdFiles = new GraphLocalPromptFileOverride().applyToPromptFiles(agentId, mdFiles, promptFileOverride);
 
     for (const [fileName, rawContent] of mdFiles) {
       const content = String(rawContent).trim();
@@ -701,13 +712,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const templateVarsPromise = measured('templateVars', getTemplateVariables(String(state.metadata.threadId || 'unknown')));
     const definitionPromise = agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId)) : undefined;
+    const promptFileOverride = new GraphLocalPromptFileOverride().read(state, agentId || '');
 
     // These independent reads dominate prompt setup on cold turns. Start them
     // together; their results are still applied in the original order below.
     const [templateVars, agentData, llm, toolModeSetting, promptSectionRows] = await Promise.all([
       templateVarsPromise,
       agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID
-        ? measured('loadAgentPromptData', loadAgentPromptData(agentId, templateVarsPromise, definitionPromise))
+        ? measured('loadAgentPromptData', loadAgentPromptData(agentId, templateVarsPromise, definitionPromise, promptFileOverride))
         : Promise.resolve(null),
       measured('resolveLoopProvider', this.resolveLoopProvider(state)),
       measured('toolMode', SullaSettingsModel.get('toolMode', 'slim')),

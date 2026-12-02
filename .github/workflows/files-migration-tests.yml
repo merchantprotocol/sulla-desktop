@@ -38,6 +38,8 @@ jobs:
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Run Files migration regression on PostgreSQL
         run: yarn vitest run services/sulla-files/tests/SullaCollectionMigrationRepository.test.ts
+      - name: Verify publication receipts and pointer occurrences on PostgreSQL
+        run: yarn vitest run --no-file-parallelism services/sulla-files/tests/DocumentLifecycle.test.ts services/sulla-files/tests/FilesPublishRequestRouteOrder.test.ts
       - name: Verify Files replacements and appends against PostgreSQL
         run: yarn vitest run --no-file-parallelism services/sulla-files/tests/FilesFuseWriteRoutes.test.ts services/sulla-files/tests/FilesLiveTextAndAuditRoutes.test.ts services/sulla-files/tests/FolderMetadataLikeEscape.test.ts services/sulla-files/tests/FilesFolderGuidanceRoutes.test.ts
       - name: Prepare locked dependencies for the standalone Files child process

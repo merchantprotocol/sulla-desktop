@@ -23,6 +23,7 @@ import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { getPrimaryService } from '../languagemodels';
 import { buildIntegrationsIndex, getTemplateVariables, loadAgentPromptData, type AgentPromptLoadResult } from '../nodes/BaseNode';
 import { SystemPromptBuilder, type AgentConfig, type PromptBuildContext } from './SystemPromptBuilder';
+import type { GraphLocalPromptFileOverrideValue } from './GraphLocalPromptFileOverride';
 
 export interface BuildFullSystemPromptOptions {
   /** Agent identifier (used to pick up agent-specific .md overrides). Defaults to 'sulla-desktop'. */
@@ -37,6 +38,8 @@ export interface BuildFullSystemPromptOptions {
   agentAwareness?: boolean;
   /** Base prompt appended at the end of the built sections. */
   basePrompt?: string;
+  /** Ephemeral graph-local approved prompt.md; never loaded from serialized state. */
+  promptFileOverride?: GraphLocalPromptFileOverrideValue;
 }
 
 /**
@@ -67,7 +70,7 @@ export async function buildFullSystemPrompt(
   let agentConfig: AgentConfig | null = null;
 
   try {
-    const agentData: AgentPromptLoadResult | null = await loadAgentPromptData(agentId);
+    const agentData: AgentPromptLoadResult | null = await loadAgentPromptData(agentId, undefined, undefined, options.promptFileOverride);
     if (agentData) {
       agentSectionOverrides = agentData.sectionOverrides;
       excludeSections = new Set(agentData.excludeSections);

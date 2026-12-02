@@ -13,9 +13,11 @@ import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { TransactionRunner } from '../src/FilesTransaction.js';
 import { ChunkGcRepository } from '../src/Repositories/ChunkGcRepository.js';
-import { DocumentLifecycleRepository } from '../src/Repositories/DocumentLifecycleRepository.js';
+import { CODING_MANAGER_PROMPT_PATH, DocumentLifecycleRepository } from '../src/Repositories/DocumentLifecycleRepository.js';
+import { CanonicalPromptSnapshotReader } from '../src/Services/CanonicalPromptSnapshotReader.js';
 import { ChunkGcDrainer } from '../src/Services/ChunkGcDrainer.js';
 import { DocumentPublicationService } from '../src/Services/DocumentPublicationService.js';
+import { FilePreviewService } from '../src/Services/FilePreviewService.js';
 import { LifecycleRecordsService } from '../src/Services/LifecycleRecordsService.js';
 import type { FilesIdentity } from '../src/auth.js';
 
@@ -35,21 +37,26 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
   const publication = new DocumentPublicationService(lifecycle, transactions);
   const records = new LifecycleRecordsService(lifecycle, transactions);
   let collectionId = '';
+  let systemCollectionId = '';
 
   beforeAll(async() => {
     await admin.query(`CREATE SCHEMA ${ schema }`);
-    for (const name of ['001_sulla_files.sql', '024_document_lifecycle.sql', '035_files_publish_requests.sql']) await pool.query(migration(name));
+    // The legacy import migration reads compatibility_state and the protected-file table; keep
+    // their real key-authority prerequisites in this isolated schema before applying it.
+    for (const name of ['001_sulla_files.sql', '007_keychain_keys.sql', '008_agent_authority.sql', '012_legacy_import.sql', '024_document_lifecycle.sql', '030_system_areas.sql', '035_files_publish_requests.sql', '036_use_case_path_drafts.sql', '038_memory_publishes_immediately.sql', '074_decision_publication_receipts.sql']) await pool.query(migration(name));
   });
   afterAll(async() => { await pool.end(); await admin.query(`DROP SCHEMA IF EXISTS ${ schema } CASCADE`); await admin.end() });
   beforeEach(async() => {
-    await pool.query('TRUNCATE files_publish_requests, file_chunk_gc, audit_log, journal, chunks, manifests, file_versions, files, collections CASCADE');
+    await pool.query('TRUNCATE files_publish_decision_receipts, files_publish_requests, file_chunk_gc, audit_log, journal, chunks, manifests, file_versions, files, collections CASCADE');
     collectionId = (await pool.query(`INSERT INTO collections(owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext)
       VALUES('human-1','Docs','knowledge','desktop-only','{}','{}') RETURNING id`)).rows[0].id;
+    systemCollectionId = (await pool.query(`INSERT INTO collections(owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,system_area,published,legacy_source)
+      VALUES('human-1','Sulla','knowledge','desktop-only','{}','{}','sulla',TRUE,FALSE) RETURNING id`)).rows[0].id;
   });
 
-  async function addVersion(fileId:string, by:'user' | 'agent-run', manifestHash:string | null = null):Promise<string> {
+  async function addVersion(fileId:string, by:'user' | 'agent-run', manifestHash:string | null = null, chunkCollectionId = collectionId):Promise<string> {
     const id = (await pool.query(`INSERT INTO file_versions(file_id,chunk_collection_id,manifest_hash,size,created_by_type,created_by_id,device_id)
-      VALUES($1,$2,$3,1,$4,$5,'device-1') RETURNING id`, [fileId, collectionId, manifestHash, by, by === 'user' ? 'human-1' : 'agent-1'])).rows[0].id;
+      VALUES($1,$2,$3,1,$4,$5,'device-1') RETURNING id`, [fileId, chunkCollectionId, manifestHash, by, by === 'user' ? 'human-1' : 'agent-1'])).rows[0].id;
     await pool.query('UPDATE files SET current_version_id=$2 WHERE id=$1', [fileId, id]);
     return id;
   }
@@ -57,6 +64,16 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
   async function document() {
     const fileId = (await pool.query(`INSERT INTO files(collection_id,path,created_by_type,created_by_id) VALUES($1,$2,'user','human-1') RETURNING id`, [collectionId, `doc-${ randomUUID() }.md`])).rows[0].id as string;
     const v1 = await addVersion(fileId, 'user'); const v2 = await addVersion(fileId, 'agent-run');
+    return { fileId, v1, v2 };
+  }
+  async function promptDocument(path = CODING_MANAGER_PROMPT_PATH, targetCollection = systemCollectionId) {
+    const fileId = (await pool.query(`INSERT INTO files(collection_id,path,created_by_type,created_by_id) VALUES($1,$2,'user','human-1') RETURNING id`, [targetCollection, path])).rows[0].id as string;
+    const v1 = await addVersion(fileId, 'user', null, targetCollection);
+    // Migration 038 deliberately leaves every Sulla Use Cases version as a draft, including a
+    // human-created bootstrap version. Publish the base through the lifecycle transaction so
+    // receipt tests review the real published pointer and occurrence rather than an assumed v1.
+    await publication.publish(fileId, human, { explicitVersionId:v1 });
+    const v2 = await addVersion(fileId, 'agent-run', null, targetCollection);
     return { fileId, v1, v2 };
   }
   const version = async(id:string) => (await pool.query('SELECT * FROM file_versions WHERE id=$1', [id])).rows[0];
@@ -105,6 +122,130 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
     expect(decided.file.published_version_id).toBe(v2);
     expect((await version(v2)).publication_status).toBe('published');
     await expect(publication.decide(first.id, 'reject', human, null)).rejects.toMatchObject({ status: 409 });
+  });
+
+  // risk: permissions + scope — the explicit receipt capability is issued only for the one live Files-owned Sulla prompt.
+  it('issues receipt capability only for the exact canonical prompt and explicit opt-in', async() => {
+    const canonical = await promptDocument();
+    const canonicalRequest = await publication.requestPublication(canonical.fileId, canonical.v2, agent, null, true);
+    const reviewedFile = await file(canonical.fileId);
+    expect(canonicalRequest).toMatchObject({ receipt_capability:'exact-v1', reviewed_collection_id:systemCollectionId,
+      reviewed_path:CODING_MANAGER_PROMPT_PATH, reviewed_published_version_id:canonical.v1,
+      reviewed_occurrence_id:reviewedFile.publication_occurrence_id });
+
+    const wrongPath = await promptDocument('Use Cases/agents/coding-manager/other.md');
+    const wrongPathRequest = await publication.requestPublication(wrongPath.fileId, wrongPath.v2, agent, null, true);
+    expect(wrongPathRequest.receipt_capability).toBeNull();
+    expect(wrongPathRequest.reviewed_occurrence_id).toBeNull();
+
+    const wrongCollection = await promptDocument(CODING_MANAGER_PROMPT_PATH, collectionId);
+    const wrongCollectionRequest = await publication.requestPublication(wrongCollection.fileId, wrongCollection.v2, agent, null, true);
+    expect(wrongCollectionRequest.receipt_capability).toBeNull();
+
+    // Reuse the canonical file with a new draft version; collection/path is unique, so a second
+    // canonical file in the same system collection would be an invalid fixture.
+    const noOptInVersion = await addVersion(canonical.fileId, 'agent-run', null, systemCollectionId);
+    const ordinaryRequest = await publication.requestPublication(canonical.fileId, noOptInVersion, agent, null);
+    expect(ordinaryRequest.receipt_capability).toBeNull();
+  });
+
+  // risk: permissions + idempotency — Manage is checked in the locked transaction and a replay can only reconcile the exact committed receipt.
+  it('approves with a request-bound occurrence receipt and reconciles only an exact replay', async() => {
+    const { fileId, v1, v2 } = await promptDocument();
+    const request = await publication.requestPublication(fileId, v2, agent, 'review prompt', true);
+    const expected = { fileId, versionId:v2, path:CODING_MANAGER_PROMPT_PATH, publishedVersionId:v1,
+      collectionId:systemCollectionId, activeOccurrenceId:request.reviewed_occurrence_id, requestId:request.id,
+      decisionId:'decision-1', receiptCapability:'exact-v1' as const };
+    let manageChecks = 0;
+    const authorize = async(client:pg.PoolClient, authorizedFileId:string) => {
+      manageChecks++;
+      expect(authorizedFileId).toBe(fileId);
+      expect((await client.query('SELECT id FROM files WHERE id=$1', [authorizedFileId])).rows).toEqual([{ id:fileId }]);
+    };
+    const committed = await publication.decide(request.id, 'approve', human, null, () => {}, { expected, receiptCapable:true, authorize });
+    expect(committed.receipt).toMatchObject({ decision_id:'decision-1', request_id:request.id,
+      collection_id:systemCollectionId, file_id:fileId, version_id:v2,
+      reviewed_published_version_id:v1, reviewed_occurrence_id:request.reviewed_occurrence_id });
+    const originalActive = (await file(fileId)).publication_occurrence_id;
+    const initialJournalCount = (await pool.query("SELECT count(*)::int AS n FROM journal WHERE file_id=$1 AND op='put'", [fileId])).rows[0].n;
+
+    const replay = await publication.decide(request.id, 'approve', human, null, () => {}, { expected, receiptCapable:true, authorize });
+    expect(replay.replay).toBe(true);
+    expect(replay.receipt).toMatchObject({ decisionId:'decision-1', activeOccurrenceId:originalActive });
+    expect((await file(fileId)).publication_occurrence_id).toBe(originalActive);
+    expect((await pool.query("SELECT count(*)::int AS n FROM journal WHERE file_id=$1 AND op='put'", [fileId])).rows[0].n).toBe(initialJournalCount);
+    expect(manageChecks).toBe(2);
+    await expect(publication.decide(request.id, 'approve', human, null, () => {}, {
+      expected:{ ...expected, decisionId:'different-decision' }, receiptCapable:true, authorize,
+    })).rejects.toMatchObject({ status:409 });
+    expect((await file(fileId)).publication_occurrence_id).toBe(originalActive);
+  });
+
+  // risk: permissions — a failed in-transaction Manage check leaves request, pointer and versions untouched.
+  it('does not approve or issue a receipt when Manage is revoked', async() => {
+    const { fileId, v1, v2 } = await promptDocument();
+    const request = await publication.requestPublication(fileId, v2, agent, null, true);
+    const expected = { fileId, versionId:v2, path:CODING_MANAGER_PROMPT_PATH, publishedVersionId:v1,
+      collectionId:systemCollectionId, activeOccurrenceId:request.reviewed_occurrence_id, requestId:request.id,
+      decisionId:'decision-denied', receiptCapability:'exact-v1' as const };
+    await expect(publication.decide(request.id, 'approve', human, null, () => {}, { expected, receiptCapable:true,
+      authorize:async(client, authorizedFileId) => {
+        expect((await client.query('SELECT id FROM files WHERE id=$1', [authorizedFileId])).rows).toHaveLength(1);
+        throw Object.assign(new Error('access denied'), { status:403 });
+      },
+    })).rejects.toMatchObject({ status:403 });
+    expect((await pool.query('SELECT status FROM files_publish_requests WHERE id=$1', [request.id])).rows[0].status).toBe('pending');
+    expect((await file(fileId)).published_version_id).toBe(v1);
+    expect((await pool.query('SELECT count(*)::int AS n FROM files_publish_decision_receipts WHERE request_id=$1', [request.id])).rows[0].n).toBe(0);
+    expect((await version(v2)).publication_status).toBe('draft');
+  });
+
+  // risk: data accuracy — same-version writes and restore/supersession rotate the pointer occurrence; authorized snapshot reads only its captured immutable version.
+  it('invalidates receipts on same-version pointer writes and restores, and reads the authorized immutable snapshot', async() => {
+    const { fileId, v1, v2 } = await promptDocument();
+    const request = await publication.requestPublication(fileId, v2, agent, null, true);
+    const expected = { fileId, versionId:v2, path:CODING_MANAGER_PROMPT_PATH, publishedVersionId:v1,
+      collectionId:systemCollectionId, activeOccurrenceId:request.reviewed_occurrence_id, requestId:request.id,
+      decisionId:'decision-snapshot', receiptCapability:'exact-v1' as const };
+    await publication.decide(request.id, 'approve', human, null, () => {}, { expected, receiptCapable:true,
+      authorize:async(client, authorizedFileId) => { await client.query('SELECT id FROM files WHERE id=$1', [authorizedFileId]); },
+    });
+    const active = await file(fileId);
+    const config:any = { keyring:{ keys:async() => ({ data:Buffer.alloc(32, 9) }) } };
+    const preview = new FilePreviewService(pool, config, { get:async() => { throw new Error('empty prompt unexpectedly read a chunk'); } } as any);
+    const loaded:string[] = [];
+    const reader = new CanonicalPromptSnapshotReader(publication, { read:async(capturedFileId, capturedVersionId) => {
+      loaded.push(`${ capturedFileId }:${ capturedVersionId }`);
+      const content = await preview.loadFileContent(capturedFileId, capturedVersionId);
+      return content && { buffer:content.buffer, fileId:content.fileId, versionId:content.versionId };
+    } });
+    let manageChecked = false;
+    const prompt = await reader.read(async(client, authorizedFileId) => {
+      manageChecked = true;
+      expect((await client.query('SELECT id FROM files WHERE id=$1', [authorizedFileId])).rows).toHaveLength(1);
+    });
+    expect(manageChecked).toBe(true);
+    expect(prompt?.snapshot).toMatchObject({ file_id:fileId, collection_id:systemCollectionId, path:CODING_MANAGER_PROMPT_PATH,
+      published_version_id:v2, active_occurrence_id:active.publication_occurrence_id,
+      receipt_active_occurrence_id:active.publication_occurrence_id });
+    expect(loaded).toEqual([`${ fileId }:${ v2 }`]);
+
+    await pool.query('UPDATE files SET published_version_id=published_version_id WHERE id=$1', [fileId]);
+    const sameVersionOccurrence = (await file(fileId)).publication_occurrence_id;
+    expect(sameVersionOccurrence).not.toBe(active.publication_occurrence_id);
+    expect(await publication.readCanonicalCodingManagerPrompt(async() => undefined)).toBeNull();
+
+    await pool.query('UPDATE files SET published_version_id=$2 WHERE id=$1', [fileId, v1]);
+    await pool.query('UPDATE files SET published_version_id=$2 WHERE id=$1', [fileId, v2]);
+    expect((await file(fileId)).publication_occurrence_id).not.toBe(active.publication_occurrence_id);
+    expect(await publication.readCanonicalCodingManagerPrompt(async() => undefined)).toBeNull();
+
+    const lostReplyReplay = await publication.decide(request.id, 'approve', human, null, () => {}, { expected, receiptCapable:true,
+      authorize:async(client, authorizedFileId) => { await client.query('SELECT id FROM files WHERE id=$1', [authorizedFileId]); },
+    });
+    expect(lostReplyReplay.replay).toBe(true);
+    expect((await file(fileId)).published_version_id).toBe(v2);
+    expect((await file(fileId)).publication_occurrence_id).not.toBe(active.publication_occurrence_id);
   });
 
   // risk: data accuracy — a rejected request leaves the draft unpublished.

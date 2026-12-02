@@ -8,6 +8,7 @@ import { decisionService } from '../../services/DecisionService';
 import { PublishApprovalCoordinator } from './PublishApprovalCoordinator';
 import type { PublishApprovalRouter } from './PublishApprovalRouter';
 import { PublishApprovalPayloadBuilder } from './PublishApprovalPayloadBuilder';
+import { CODING_MANAGER_PROMPT_PATH } from '../../services/CanonicalCodingManagerPromptReader';
 import { toolRuntime } from '../toolRuntime';
 import type { ToolResponse } from '../base';
 import type { DecisionService } from '../../services/DecisionService';
@@ -53,21 +54,36 @@ export class FilesRequestPublishWorker extends FilesTool {
       publishedContentBase64 = published.content_base64;
     }
     const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 2000) : null;
-    const request = await this.containerJson<{ id?: string; requestId?: string }>(`/v1/files/${ encodeURIComponent(input.file_id) }/versions/${ encodeURIComponent(input.version_id) }/publish-request`, input, {
+    const exactPromptReviewRequested = path === CODING_MANAGER_PROMPT_PATH;
+    const requestResponse = await this.containerRequest(`/v1/files/${ encodeURIComponent(input.file_id) }/versions/${ encodeURIComponent(input.version_id) }/publish-request`, input, {
       method: 'POST',
+      headers: {
+        'content-type':'application/json',
+        ...(exactPromptReviewRequested ? { 'x-sulla-publish-review':'locked-v1', 'x-sulla-publish-receipt':'exact-v1' } : {}),
+      },
       body: JSON.stringify({ reason }),
     });
+    const request = await requestResponse.json() as {
+      id?:string; requestId?:string; receipt_capability?:string; reviewed_collection_id?:string;
+      reviewed_path?:string; reviewed_published_version_id?:string | null; reviewed_occurrence_id?:string;
+    };
     const requestId = request?.id || request?.requestId;
     if (!requestId) throw new Error('Files service did not return a publish request id');
+    const publicationReview = exactPromptReviewRequested ? this.exactPublicationReview(requestResponse, request) : undefined;
+    if (exactPromptReviewRequested && !publicationReview) {
+      throw new Error('Files did not negotiate an exact-v1 receipt for the coding-manager prompt; no approval was created. Update Files and retry.');
+    }
+    const reviewedPublishedVersionId = publicationReview ? publicationReview.publishedVersionId : publishedVersionId;
     const payload = await this.payloadBuilder.build({
       requestId,
       fileId: input.file_id,
       versionId: input.version_id,
       path,
       draftContentBase64: draft.content_base64,
-      publishedVersionId,
-      publishedContentBase64,
+      publishedVersionId:reviewedPublishedVersionId,
+      publishedContentBase64:publicationReview && publicationReview.publishedVersionId !== publishedVersionId ? undefined : publishedContentBase64,
       reason,
+      publicationReview,
     });
     const label = payload.itemKind
       ? `Activate ${ payload.itemKind } '${ payload.itemName }' ${ payload.draftVersionLabel }`
@@ -95,5 +111,26 @@ export class FilesRequestPublishWorker extends FilesTool {
     }, 7 * 24 * 60 * 60_000);
     // DecisionService saved this approval with its one chat card (in the nearest visible chat) and delivers it.
     return { successBoolean: true, responseString: JSON.stringify({ request_id: requestId, decision_id: record.id, status: 'pending' }) };
+  }
+
+  private exactPublicationReview(response:Response, request:Record<string, unknown>):{
+    receiptCapability:'exact-v1'; collectionId:string; path:string; publishedVersionId:string | null; activeOccurrenceId:string;
+  } | undefined {
+    const base = request.reviewed_published_version_id;
+    if (response.headers.get('x-sulla-publish-review') !== 'locked-v1'
+      || response.headers.get('x-sulla-publish-receipt') !== 'exact-v1'
+      || request.receipt_capability !== 'exact-v1'
+      || request.reviewed_path !== CODING_MANAGER_PROMPT_PATH
+      || typeof request.reviewed_collection_id !== 'string' || !request.reviewed_collection_id.trim()
+      || !Object.hasOwn(request, 'reviewed_published_version_id')
+      || !(base === null || typeof base === 'string' && base.trim().length > 0)
+      || typeof request.reviewed_occurrence_id !== 'string' || !request.reviewed_occurrence_id.trim()) return undefined;
+    return {
+      receiptCapability:'exact-v1',
+      collectionId:request.reviewed_collection_id,
+      path:CODING_MANAGER_PROMPT_PATH,
+      publishedVersionId:base as string | null,
+      activeOccurrenceId:request.reviewed_occurrence_id,
+    };
   }
 }

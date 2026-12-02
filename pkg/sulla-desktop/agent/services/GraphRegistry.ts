@@ -23,6 +23,9 @@ import { buildV7MemoryTranscriptMessage } from '../utils/v7MemoryTranscript';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { buildV7ElephantContext } from '../memory/V7SubjectMemoryWriter';
+import { CanonicalCodingManagerPromptReader } from './CanonicalCodingManagerPromptReader';
+import { GraphLocalPromptFileOverride } from '../prompts/GraphLocalPromptFileOverride';
+import { resolveAgentIdentity } from '../utils/agentIdentity';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -297,9 +300,35 @@ export const GraphRegistry = {
     const threadId = nextThreadId();
     const graph = createAgentGraph();
     const state = await buildAgentState(wsChannel, threadId, options);
+    await this.attachFreshCodingManagerPrompt(state);
 
     registry.set(threadId, { graph, state });
     return { graph, state, threadId };
+  },
+
+  /** A fresh graph may carry one immutable prompt.md snapshot; cache/restore paths never call this. */
+  attachFreshCodingManagerPrompt: async function(state: AgentGraphState): Promise<void> {
+    const agentId = resolveAgentIdentity(state.metadata);
+    if (agentId !== 'coding-manager') return;
+
+    const { filesContainerRequest } = await import('../files/containerClient');
+    const snapshot = await new CanonicalCodingManagerPromptReader({ request: filesContainerRequest }).read({
+      agent_id: agentId,
+      thread_id: String(state.metadata.threadId),
+      job_id: typeof (state.metadata as any).jobId === 'string' ? (state.metadata as any).jobId : undefined,
+    });
+    if (!snapshot) return;
+
+    new GraphLocalPromptFileOverride().attach(state, {
+      agentId,
+      fileName: 'prompt.md',
+      content: snapshot.content,
+      fileId: snapshot.fileId,
+      versionId: snapshot.publishedVersionId,
+      decisionId: snapshot.decisionId,
+      requestId: snapshot.requestId,
+      activeOccurrenceId: snapshot.activeOccurrenceId,
+    });
   },
 
   /**
@@ -332,6 +361,8 @@ export const GraphRegistry = {
   }> {
     if (registry.has(threadId)) {
       const cached = registry.get(threadId)!;
+      // Reusing an existing graph must return to its saved baseline, even if this object served a fresh launch.
+      new GraphLocalPromptFileOverride().clear(cached.state);
       if (stateIdentity.belongsTo(cached.state, wsChannel)) {
         console.log(`[GraphRegistry] getOrCreate() — cache HIT for threadId="${ threadId }"`);
         stateIdentity.adopt(cached.state, wsChannel);
@@ -349,6 +380,8 @@ export const GraphRegistry = {
     // Try to restore from ThreadStateStore (Redis / in-memory fallback)
     const saved = await loadThreadState(threadId);
     if (saved) {
+      // A restored state is never authorized to inherit a prior process's prompt snapshot.
+      new GraphLocalPromptFileOverride().clear(saved);
       if (!stateIdentity.belongsTo(saved, wsChannel)) {
         const graph = createAgentGraph();
         const state = await buildAgentState(wsChannel, threadId, options);
@@ -370,6 +403,8 @@ export const GraphRegistry = {
     console.log(`[GraphRegistry] getOrCreate() — agent graph created, building state...`);
     const state = await buildAgentState(wsChannel, threadId, options);
     console.log(`[GraphRegistry] getOrCreate() — state built: model="${ state.metadata.llmModel }", local=${ state.metadata.llmLocal }, agentName="${ state.metadata.agent?.name || '(none)' }"`);
+
+    await this.attachFreshCodingManagerPrompt(state);
 
     registry.set(threadId, { graph, state });
     return { graph, state };
