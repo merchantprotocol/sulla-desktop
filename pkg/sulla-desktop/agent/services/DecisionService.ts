@@ -624,6 +624,12 @@ export class DecisionService {
         this.waiting.delete(response.id);
         entry.settle({ status: action, answers, answeredBy: actor, ...(actor.kind === 'agent' && actor.note ? { note: actor.note } : {}) });
       }
+      if (record.kind === 'question' && action === 'answered' && actor.kind === 'human') {
+        const receipt = await this.lateAnswerHandler.handle(entry.record, {
+          id: response.id, conversationId: response.conversationId, action: 'answered', answers,
+        });
+        return { settled: receipt.settled, conversationId: record.conversationId, ...(receipt.reason ? { reason: receipt.reason } : {}) };
+      }
       return { settled: true, conversationId: entry.record.conversationId };
     } finally { entry.busy = false }
   }
