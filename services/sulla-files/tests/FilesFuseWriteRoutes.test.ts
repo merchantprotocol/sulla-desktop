@@ -100,15 +100,15 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     const ingestor = new WatchedFileIngestor(fixture.pool, fixture.config, fixture.store);
     const states = new WatchedFolderRepository(fixture.pool);
     await writeFile(native, 'initial');
-    expect(await ingestor.ingest(root, fixture.collectionId, path, 1, undefined, new Map())).toBe(true);
+    expect(await ingestor.ingest(root, fixture.unpublishedCollectionId, path, 1, undefined, new Map())).toBe(true);
     let base = (await states.rootStates(root.id)).find(row => row.path === path)!;
     await writeFile(native, 'local update');
-    expect(await ingestor.ingest(root, fixture.collectionId, path, 2, base, new Map())).toBe(true);
+    expect(await ingestor.ingest(root, fixture.unpublishedCollectionId, path, 2, base, new Map())).toBe(true);
     base = (await states.rootStates(root.id)).find(row => row.path === path)!;
     const winner = await write(base.file_id, (await current(base.file_id)).current_version_id, 'local update', 'remote update');
     expect(winner.status).toBe(200);
     await writeFile(native, 'other local update');
-    await expect(ingestor.ingest(root, fixture.collectionId, path, 3, base, new Map())).rejects.toMatchObject({ status: 409 });
+    await expect(ingestor.ingest(root, fixture.unpublishedCollectionId, path, 3, base, new Map())).rejects.toMatchObject({ status: 409 });
     expect((await fixture.request(`/v1/fuse/files/${ base.file_id }/content`)).body).toBe('remote update');
   });
 

@@ -227,24 +227,26 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual(caught.exception.errno, errno.EIO)
         self.assertEqual(attempts, ["POST"])
 
-    # risk: duplicate files — a create whose reply was lost must not fail or create twice on retry.
-    def test_create_replay_after_lost_reply_returns_the_empty_file_it_made(self):
-        api = self.adapter.FilesApi("http://files", "/unused")
-        calls = []
+    # risk: a lost reply cannot prove whether a file at the name belongs to this caller.
+    def test_ambiguous_create_does_not_retry_or_adopt_the_occupied_path(self):
+        for status in (None, 503):
+            with self.subTest(status=status):
+                api = self.adapter.FilesApi("http://files", "/unused")
+                calls = []
 
-        def send(path, method, body, headers, **_kwargs):
-            calls.append((method, path.split("?", 1)[0]))
-            if method == "POST" and len(calls) == 1:
-                raise failure(errno.EIO, None, transient=True)
-            if method == "POST":
-                raise failure(errno.EEXIST, 409, {"error": "A file already occupies Stress/a.txt"})
-            return 200, {}, json.dumps({"kind": "file", "id": "f1", "size": 0, "versionId": "v1"}).encode()
+                def send(path, method, body, headers, **_kwargs):
+                    calls.append(method)
+                    if len(calls) == 1:
+                        raise failure(errno.EIO, status, transient=status is None)
+                    if method == "POST":
+                        raise failure(errno.EEXIST, 409, {"error": "A file already occupies Stress/a.txt"})
+                    return 200, {}, json.dumps({"kind": "file", "id": "unproven", "size": 0, "versionId": "v1"}).encode()
 
-        api._send = send
-        row = api._create_sync("c1", "Stress/a.txt")
-        self.assertEqual(row["id"], "f1")
-        self.assertEqual(row["current_version_id"], "v1")
-        self.assertEqual(calls, [("POST", "/v1/fuse/files"), ("POST", "/v1/fuse/files"), ("GET", "/v1/fuse/entry")])
+                api._send = send
+                with self.assertRaises(OSError) as caught:
+                    api._create_sync("c1", "Stress/a.txt")
+                self.assertEqual(caught.exception.errno, errno.EIO)
+                self.assertEqual(calls, ["POST"])
 
     # risk: overwriting someone else's file — without an ambiguous first attempt, an occupied path stays EEXIST.
     def test_create_on_an_occupied_path_without_a_retry_is_eexist(self):
@@ -260,24 +262,6 @@ class TransientRetryTests(unittest.TestCase):
             api._create_sync("c1", "Stress/a.txt")
         self.assertEqual(caught.exception.errno, errno.EEXIST)
         self.assertEqual(calls, ["POST"])
-
-    # risk: data loss — a replayed create must not adopt a path someone already filled with content.
-    def test_create_replay_does_not_adopt_a_non_empty_file(self):
-        api = self.adapter.FilesApi("http://files", "/unused")
-        calls = []
-
-        def send(path, method, body, headers, **_kwargs):
-            calls.append(method)
-            if method == "POST" and len(calls) == 1:
-                raise failure(errno.EIO, 503)
-            if method == "POST":
-                raise failure(errno.EEXIST, 409, {"error": "A file already occupies Stress/a.txt"})
-            return 200, {}, json.dumps({"kind": "file", "id": "f1", "size": 12, "versionId": "v1"}).encode()
-
-        api._send = send
-        with self.assertRaises(OSError) as caught:
-            api._create_sync("c1", "Stress/a.txt")
-        self.assertEqual(caught.exception.errno, errno.EEXIST)
 
     # risk: duplicate versions — the PUT carries the new content hash so Files can recognise a replay.
     def test_write_sends_the_new_content_hash(self):
