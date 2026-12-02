@@ -8,7 +8,7 @@ import {
   type PluginBridgeErrorCode, type PluginBridgeEvent, type PluginBridgeResponse, type PluginBridgeTopic,
 } from '@pkg/shared/plugins/PluginBridgeProtocol';
 import type { PluginViewStatus, PluginViewStatusEvent } from '@pkg/shared/plugins/PluginHostIpc';
-import type { PluginSlot } from '@pkg/shared/plugins/PluginManifest';
+import { PLUGIN_VIEW_SLOTS, type PluginSlot } from '@pkg/shared/plugins/PluginManifest';
 
 import { PluginBridgeFailure, type PluginBridgeHandler } from './PluginBridgeHandler';
 import { PluginBridgeRequestParser } from './PluginBridgeRequestParser';
@@ -97,21 +97,18 @@ export class PluginViewRegistry {
   bind(input: BindPluginView): PluginViewInfo {
     const { viewId, pluginId, slot, threadId, guest, host } = input;
     if (typeof viewId !== 'string' || !VIEW_ID_PATTERN.test(viewId)) throw new Error('invalid viewId');
-    if (typeof threadId !== 'string' || !threadId || threadId.length > 256) throw new Error('invalid threadId');
+    if (!(PLUGIN_VIEW_SLOTS as readonly string[]).includes(slot)) throw new Error('slot has no view');
+    if (typeof threadId !== 'string' || threadId.length > 256) throw new Error('invalid threadId');
+    // Contract Amendment 3: only the chat side panel is tied to a chat; other views never see one.
+    if (slot === 'chat_side_panel' ? !threadId : threadId !== '') throw new Error(`threadId does not match slot ${ slot }`);
     if (!guest || guest.isDestroyed() || guest.getType() !== 'webview') throw new Error('view is not a live webview');
     if (guest.hostWebContents !== host) throw new Error('view is not embedded by this page');
     if (this.sessions.pluginIdForSession(guest.session) !== pluginId) throw new Error('view does not belong to this plugin');
 
     const existing = this.views.get(viewId);
-    if (existing && existing.guest !== guest) throw new Error('viewId is already bound to another view');
-    const sameGuest = [...this.views.values()].find(view => view.guest === guest && view.viewId !== viewId);
+    if (existing) throw new Error('viewId is already bound');
+    const sameGuest = [...this.views.values()].find(view => view.guest === guest);
     if (sameGuest) throw new Error('view is already bound under another viewId');
-    if (existing) {
-      existing.threadId = threadId;
-      existing.slot = slot;
-
-      return this.info(existing);
-    }
 
     const binding: ViewBinding = {
       viewId, pluginId, slot, threadId, guest, host,
@@ -228,6 +225,7 @@ export class PluginViewRegistry {
 
     const { id, method, params } = parsed.request;
     if (method === 'bridge.subscribe' || method === 'bridge.unsubscribe') return this.onSubscription(binding, id, method, params);
+    if (!binding.threadId && this.needsChat(method)) return this.respondError(binding, id, 'unavailable', 'this view is not attached to a chat');
     try {
       const result = await this.handler.handle({
         pluginId: binding.pluginId, viewId: binding.viewId, slot: binding.slot, threadId: binding.threadId, method, params,
@@ -251,9 +249,15 @@ export class PluginViewRegistry {
 
       return this.respond(binding, { id, ok: true, result: null });
     }
+    if (!binding.threadId && this.needsChat(known)) return this.respondError(binding, id, 'unavailable', 'this view is not attached to a chat');
     if (!this.isGranted(binding, known)) return this.respondError(binding, id, 'permission_denied', `not granted: ${ known }`);
     binding.topics.add(known);
     this.respond(binding, { id, ok: true, result: null });
+  }
+
+  /** chat.* and navigate.* only make sense for a view bound to a chat (Amendment 3). */
+  private needsChat(methodOrTopic: string): boolean {
+    return methodOrTopic.startsWith('chat.') || methodOrTopic.startsWith('navigate.');
   }
 
   private isGranted(binding: ViewBinding, topic: PluginBridgeTopic): boolean {
