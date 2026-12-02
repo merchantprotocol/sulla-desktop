@@ -114,9 +114,32 @@ export class PluginStore {
     return this.exclusive(async() => {
       const record = await this.require(id);
       if (!record.grants) return null;
-      const grants = { ...record.grants, permissions: record.grants.permissions.filter(item => item !== permission) };
+      const grants = {
+        ...record.grants,
+        consentedPermissions: record.grants.consentedPermissions ?? [...record.grants.permissions],
+        permissions: record.grants.permissions.filter(item => item !== permission),
+      };
       await this.state.put(id, { ...record, grants });
       return grants;
+    });
+  }
+
+  /** Restores only a grant that remains covered by the active version's original consent. */
+  restorePermission(id: string, permission: PluginPermission): Promise<PluginGrants> {
+    return this.exclusive(async() => {
+      const record = await this.require(id);
+      const active = record.versions[record.activeVersion];
+      const grants = record.grants;
+      const declared = active?.manifest.permissions.includes(permission) === true;
+      const consented = grants?.consentedPermissions?.includes(permission) === true;
+      if (!record.enabled || record.integrityError || !active || !grants || !declared || !consented
+        || grants.permHash !== active.permHash || grants.permHash !== this.hasher.hash(active.manifest)) {
+        throw new PluginError('permission_denied', 'Permission restore refused: this permission is not part of the active version’s stored consent.');
+      }
+      if (grants.permissions.includes(permission)) return grants;
+      const restored = { ...grants, permissions: [...grants.permissions, permission] };
+      await this.state.put(id, { ...record, grants: restored });
+      return restored;
     });
   }
 
@@ -158,7 +181,11 @@ export class PluginStore {
       activeVersion:  version,
       previousVersion,
       installedAt:    existing?.installedAt ?? now,
-      grants:         { permHash, permissions: [...grants.permissions] },
+      grants:         {
+        permHash,
+        permissions: [...grants.permissions],
+        consentedPermissions: [...(grants.consentedPermissions ?? grants.permissions)],
+      },
       integrityError: null,
       versions,
     });

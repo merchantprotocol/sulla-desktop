@@ -49,16 +49,32 @@ export class TrustedPluginPublisherKeysFile implements TrustedPluginKeySource {
   }
 }
 
-/** Which pinned keys this build trusts: production always; staging only when Cloud points away from production. */
+/** Production keys are universal; staging keys are enabled only for the explicit staging Cloud origin. */
 export class PluginTrustPolicy {
+  private static readonly STAGING_CLOUD_ORIGINS: ReadonlySet<string> = new Set([
+    'https://sulla-workers-staging.merchantprotocol.workers.dev',
+  ]);
+
   constructor(private readonly environment: PluginTrustEnvironment) {}
 
   static fromCloudOrigin(origin: string): PluginTrustPolicy {
-    return new PluginTrustPolicy(origin === PRODUCTION_CLOUD_ORIGIN ? 'production' : 'staging');
+    const normalized = PluginTrustPolicy.normalizedOrigin(origin);
+    const environment = normalized === PRODUCTION_CLOUD_ORIGIN
+      ? 'production'
+      : normalized && PluginTrustPolicy.STAGING_CLOUD_ORIGINS.has(normalized) ? 'staging' : 'production';
+    return new PluginTrustPolicy(environment);
   }
 
   trusts(key: TrustedPluginPublisherKey): boolean {
     return key.env === 'production' || (key.env === 'staging' && this.environment === 'staging');
+  }
+
+  private static normalizedOrigin(origin: string): string | null {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.pathname !== '/' || parsed.search || parsed.hash || parsed.username || parsed.password) return null;
+      return parsed.origin;
+    } catch { return null }
   }
 }
 

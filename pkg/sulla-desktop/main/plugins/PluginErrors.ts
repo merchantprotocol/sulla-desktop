@@ -10,6 +10,7 @@ export type PluginErrorCode =
   | 'integrity_mismatch'
   | 'not_a_plugin'
   | 'consent_mismatch'
+  | 'permission_denied'
   | 'not_installed'
   | 'invalid_state';
 

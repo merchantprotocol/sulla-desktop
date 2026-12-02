@@ -32,6 +32,7 @@ import { LazyBundleMarketplace, SullaBundleIpcController } from '../sullaBundleE
 import { SullaPatchIpcController } from '../sullaPatchEvents';
 import { SupportSessionCloudClient, SupportSessionIpcController } from '../supportSessionIpc';
 import { UsageIpcController } from '../usageEvents';
+import { PluginsProvider } from '../plugins/PluginsProvider';
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { getBrowserSession } from '@pkg/main/browserTabs/browserSession';
@@ -86,6 +87,7 @@ export class MainIpcControllersProvider {
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
   readonly sullaPatch:           SullaPatchIpcController;
+  readonly plugins:              PluginsProvider = new PluginsProvider();
 
   constructor(raw: IpcMainRegistrar = ipcMain as unknown as IpcMainRegistrar, proxy: IpcRegistrar = getIpcMainProxy(Logging.background) as unknown as IpcRegistrar) {
     initializeMainClaudeModelCatalogBoundary();

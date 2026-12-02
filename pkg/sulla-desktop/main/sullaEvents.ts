@@ -394,6 +394,7 @@ export function initSullaEvents(): void {
   initSullaFunctionEvents();
   initSullaApprovalEvents();
   ipcControllers.sullaPatch.register();
+  ipcControllers.plugins.register();
   initSullaRecipeDockerEvents();
   initRecipeRailApps();
 
