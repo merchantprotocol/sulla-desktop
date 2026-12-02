@@ -20,7 +20,7 @@ import { FilesRequestInput } from './FilesRequestInput.js';
  */
 export class FilesRequestPipeline {
   /** Streaming bodies the JSON parser must never buffer. */
-  private static readonly rawBodyPaths = ['/v1/files/import', '/v1/local/native-sources/ingest', '/v1/local/system-areas/ingest'];
+  private static readonly rawBodyPaths = ['/v1/files/upload', '/v1/files/import', '/v1/local/native-sources/ingest', '/v1/local/system-areas/ingest'];
   private readonly jsonParser = express.json({ limit: '20mb' });
 
   constructor(private readonly config:Config, private readonly ready:() => boolean) {}

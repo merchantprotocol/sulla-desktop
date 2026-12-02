@@ -6,8 +6,12 @@
 // Characterizes the Files-mount write routes moved out of app.ts (FuseFileRoutes, FuseContentRoutes,
 // FuseMetadataRoutes with FuseWriteRepository and FileMetadataRepository) on the real app and a real Postgres.
 import { createHash } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { WatchedFolderRepository } from '../src/Repositories/WatchedFolderRepository.js';
+import { WatchedFileIngestor } from '../src/WatchedFileIngestor.js';
 import { databaseUrl, FilesRoutesFixture } from './FilesAppFixture.js';
 
 vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class {}, GetObjectCommand:class {}, HeadObjectCommand:class {}, DeleteObjectCommand:class {}, ListObjectsV2Command:class {} }));
@@ -88,6 +92,26 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
     expect(sha256(content.body)).toBe(sha256(bytes.toString()));
   });
 
+  it('does not let the legacy watched root replace a head that differs from the last synced disk bytes', async() => {
+    // risk: cross-writer lost updates — legacy watchers must not use the newest head to bless stale bytes.
+    const path = 'watched.txt';
+    const root = fixture.config.fileRoots[0];
+    const native = join(root.path, path);
+    const ingestor = new WatchedFileIngestor(fixture.pool, fixture.config, fixture.store);
+    const states = new WatchedFolderRepository(fixture.pool);
+    await writeFile(native, 'initial');
+    expect(await ingestor.ingest(root, fixture.collectionId, path, 1, undefined, new Map())).toBe(true);
+    let base = (await states.rootStates(root.id)).find(row => row.path === path)!;
+    await writeFile(native, 'local update');
+    expect(await ingestor.ingest(root, fixture.collectionId, path, 2, base, new Map())).toBe(true);
+    base = (await states.rootStates(root.id)).find(row => row.path === path)!;
+    const winner = await write(base.file_id, (await current(base.file_id)).current_version_id, 'local update', 'remote update');
+    expect(winner.status).toBe(200);
+    await writeFile(native, 'other local update');
+    await expect(ingestor.ingest(root, fixture.collectionId, path, 3, base, new Map())).rejects.toMatchObject({ status: 409 });
+    expect((await fixture.request(`/v1/fuse/files/${ base.file_id }/content`)).body).toBe('remote update');
+  });
+
   it('keeps concurrent literal append operations and leaves history intact', async() => {
     // risk: lost updates — reread and recompute the suffix after a CAS conflict.
     const path = 'Projects/spec/TASKS.md';
@@ -160,7 +184,7 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
       const result = await original(...args);
       if (state.bumps < times && args[0] === 'SELECT * FROM files WHERE id=$1' && args[1]?.[0] === id) {
         state.bumps++;
-        await fixture.admin.query(`UPDATE "${ fixture.schema }".files SET operation_revision=operation_revision+1 WHERE id=$1`, [id]);
+        await original("UPDATE files SET operation_revision=operation_revision+1 WHERE id=$1", [id]);
       }
       return result;
     }) as any);

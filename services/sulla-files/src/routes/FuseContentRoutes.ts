@@ -56,7 +56,7 @@ export class FuseContentRoutes {
       let readVersionId:string | undefined;
       try {
         let file = await this.access.requireFile(request, request.params.id, 'view');
-        if(this.live.sessions.has(file.id)){await this.live.sessions.flush(file.id);file=await this.access.requireFile(request,file.id,'view');}
+        if(this.live.sessions.has(file.id)){await this.live.flushForRead(file.id);file=await this.access.requireFile(request,file.id,'view');}
         readVersionId = file.current_version_id;
         const stream = await streamFileContent(this.db,this.config,this.store,file.id,file.current_version_id,undefined,controller.signal);
         if (!stream) return response.sendStatus(404);

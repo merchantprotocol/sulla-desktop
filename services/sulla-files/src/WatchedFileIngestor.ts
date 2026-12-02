@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 
 import { TransactionRunner } from './FilesTransaction.js';
+import { HttpError } from './Http/HttpError.js';
+import { streamFileContent } from './fileStream.js';
 import { ManifestChunkRegistry } from './ManifestChunkRegistry.js';
 import { WatchedFolderRepository, type WatchedRow } from './Repositories/WatchedFolderRepository.js';
 import { TrackedPathFilter } from './TrackedPathFilter.js';
@@ -58,21 +60,45 @@ export class WatchedFileIngestor {
     if (total === 0) { const empty = Buffer.alloc(0); const id = chunkId(empty, keys.dedup); ids.push(id); chunks.push(await this.stageChunk(collectionId, id, empty, keys.data)) }
     const contentHash = whole.digest('hex'); if (old?.content_hash === contentHash) { await this.repository.refreshStat(collectionId, filePath, total, mtimeMs); return false }
     const renameFrom = !old ? missing.get(contentHash) : undefined; const manifestHash = createHash('sha256').update(JSON.stringify({ ids, size: total })).digest('hex');
-    const existing = !old && !renameFrom ? await this.repository.fileAtPath(collectionId, filePath) : undefined;
-    if (existing && !existing.deleted_at && existing.manifest_hash === manifestHash) {
-      await this.repository.upsertState(this.db, { collectionId, path: filePath, fileId: existing.id, contentHash, size: total, mtimeMs, rootId: root.id });
-      return false;
+    const prior = old ?? renameFrom;
+    const observed = await this.repository.fileAtPath(collectionId, prior?.path ?? filePath);
+    let expected:string | null = null;
+    if (prior) {
+      // Legacy watched state doesn't store a version id. Prove the last-synced local
+      // hash matches an immutable Files version, then CAS that version under row lock.
+      if (!observed || observed.id !== prior.file_id || observed.deleted_at || !observed.current_version_id)
+        throw new HttpError(409, 'Tracked Files source changed or was removed');
+      expected = observed.current_version_id;
+      const previous = await streamFileContent(this.db, this.config, this.store, observed.id, expected, undefined, new AbortController().signal);
+      const digest = createHash('sha256');
+      if (previous) for await (const chunk of previous.body) digest.update(chunk);
+      if (!previous || digest.digest('hex') !== prior.content_hash)
+        throw new HttpError(409, 'Tracked Files content and the last synced local version differ; reconcile before replacing');
+    } else if (observed && (observed.deleted_at || observed.manifest_hash !== manifestHash)) {
+      throw new HttpError(409, 'Tracked Files path already has independent content; reconcile before replacing');
     }
-    const { fileId, versionId } = await this.transactions.run('watched-file-ingest', async client => {
+    const result = await this.transactions.run('watched-file-ingest', async client => {
       await lockStoredNamespace(client, collectionId);
+      let fileId:string | undefined = observed?.id;
+      await assertStoredFilePath(client, collectionId, filePath, fileId);
+      if (fileId && observed) {
+        const file = await this.repository.lockCurrentVersion(client, fileId);
+        if (!file || file.current_version_id !== observed.current_version_id || file.deleted_at ||
+            file.path !== (prior?.path ?? filePath) || file.collection_id !== collectionId)
+          throw new HttpError(409, 'Tracked Files content changed during ingest');
+        if (!prior) {
+          await this.repository.upsertState(client, { collectionId, path: filePath, fileId, contentHash, size: total, mtimeMs, rootId: root.id });
+          return;
+        }
+        await this.repository.reopenForNewContent(client, fileId, filePath, mime(filePath), total);
+      } else {
+        fileId = await this.repository.createFile(client, collectionId, filePath, this.config.userId, mime(filePath), total);
+      }
       await this.repository.insertManifest(client, manifestHash, ids, total);
       for (const chunk of chunks) await this.repository.registerChunk(client, collectionId, chunk);
       await this.chunkRegistry.assertRegistered(client, collectionId, ids);
-      let fileId = old?.file_id ?? renameFrom?.file_id ?? existing?.id; let parent:string | null = null;
-      await assertStoredFilePath(client, collectionId, filePath, fileId);
-      if (fileId) { const file = await this.repository.lockCurrentVersion(client, fileId); parent = file!.current_version_id; await this.repository.reopenForNewContent(client, fileId, filePath, mime(filePath), total) } else fileId = await this.repository.createFile(client, collectionId, filePath, this.config.userId, mime(filePath), total);
       await ensureStoredFileParents(client, collectionId, filePath, { userId: this.config.userId, deviceId: this.config.deviceId, kind: 'capability' });
-      const versionId = await this.repository.createVersion(client, { fileId, collectionId, parent, manifestHash, size: total, userId: this.config.userId,
+      const versionId = await this.repository.createVersion(client, { fileId, collectionId, parent: expected, manifestHash, size: total, userId: this.config.userId,
         message: renameFrom ? `Renamed ${ renameFrom.path } to ${ filePath }` : 'Watched folder change', deviceId: this.config.deviceId });
       await this.repository.activateVersion(client, fileId, versionId, collectionId, ids);
       await this.repository.appendJournal(client, collectionId, fileId, versionId, renameFrom ? 'rename' : 'put');
@@ -80,6 +106,8 @@ export class WatchedFileIngestor {
       await this.repository.upsertState(client, { collectionId, path: filePath, fileId, contentHash, size: total, mtimeMs, rootId: root.id });
       return { fileId, versionId };
     });
+    if (!result) return false;
+    const { fileId, versionId } = result;
     this.indexer?.wake(); this.onVersionCommitted?.(collectionId); if (renameFrom) missing.delete(contentHash);
     if (root.primary && filePath.startsWith('Recordings/') && mime(filePath).startsWith('video/') && !/-(?:camera|mic|system-audio)\.[^/]+$/i.test(filePath)) {
       await this.repository.queueRecordingEnrichment(fileId, versionId).catch(error => console.warn('[SullaFiles] recording enrichment hook unavailable:', error));

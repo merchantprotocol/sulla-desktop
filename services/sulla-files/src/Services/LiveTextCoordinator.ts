@@ -20,6 +20,10 @@ import { lockStoredNamespace } from '../storedNamespace.js';
 import type { AutomergeTextStore } from './AutomergeTextStore.js';
 import type { VersionWriter } from './VersionWriter.js';
 
+class LiveBaseChanged extends HttpError {
+  constructor() { super(409, 'Files content was replaced; reopen the live editor'); }
+}
+
 /**
  * Live text sessions and their authorized writers (moved from app.ts). A session's document is
  * persisted by flush(): merging, reading and encrypting run outside any transaction, which only
@@ -74,6 +78,12 @@ export class LiveTextCoordinator {
     if(!this.sessions.has(file.id)) this.sessions.open(file.id,document,snapshot=>this.flush(file.id,snapshot));
   }
 
+  /** A conflicting editor must not block reading the currently committed file. */
+  async flushForRead(fileId:string):Promise<void> {
+    try { await this.sessions.flush(fileId); }
+    catch (error) { if (!(error instanceof LiveBaseChanged)) throw error; }
+  }
+
   /** Persists a live document. A concurrent writer in between makes the snapshot stale: redo (bounded). */
   async flush(fileId:string, snapshot:Automerge.Doc<TextDocument>):Promise<void> {
     const request=this.writers.get(fileId);if(!request)throw new HttpError(403,'No authorized live writer');const actor=this.access.identity(request);
@@ -82,7 +92,7 @@ export class LiveTextCoordinator {
       // A full replacement has no Automerge heads for its version. A session based
       // on the previous document must not replay its stale snapshot over that head.
       if (!await this.documents.versionHeads(this.db, current.current_version_id, fileId))
-        throw new HttpError(409, 'Files content was replaced; reopen the live editor');
+        throw new LiveBaseChanged();
       const latest=await this.documents.latest(fileId);
       if(latest)snapshot=Automerge.merge(snapshot,loadTextDocument(latest.document));
       const bytes=Buffer.from(snapshot.text);const existing=await loadFileContent(this.db,this.config,this.store,fileId,current.current_version_id);

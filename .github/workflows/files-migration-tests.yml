@@ -41,5 +41,6 @@ jobs:
       - name: Verify Files replacements and appends against PostgreSQL
         run: yarn vitest run services/sulla-files/tests/FilesFuseWriteRoutes.test.ts
       - name: Verify mount conflict, truncate and rename behavior
+        if: always()
         working-directory: services/sulla-files-fuse
         run: python3 -m unittest test_fuse_otrunc test_single_version_write test_errno_and_transient_retries test_soak_rename_efbig_create
