@@ -32,8 +32,9 @@ export class DecisionChatCardOutboxRepository {
   constructor(private readonly client: OutboxQueryClient) {}
 
   async undelivered(threadId?: string, limit = 200): Promise<DecisionChatCard[]> {
+    const scope = threadId === undefined ? '' : 'AND thread_id = $2';
     const rows = await this.client.query<OutboxRow>(`SELECT decision_id, channel, thread_id, kind, card FROM decision_chat_cards
-      WHERE delivered_at IS NULL AND ($1::text IS NULL OR thread_id = $1) ORDER BY created_at ASC LIMIT $2`, [threadId ?? null, limit]);
+      WHERE delivered_at IS NULL ${ scope } ORDER BY created_at ASC LIMIT $1`, threadId === undefined ? [limit] : [limit, threadId]);
     return rows.map(row => ({ decisionId: row.decision_id, channel: row.channel, threadId: row.thread_id, kind: row.kind, card: row.card }));
   }
 

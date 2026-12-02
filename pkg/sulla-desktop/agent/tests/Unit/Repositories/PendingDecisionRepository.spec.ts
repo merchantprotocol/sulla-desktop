@@ -172,6 +172,37 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
   }, 60_000);
   afterAll(async() => { await database.dispose() });
 
+  it('expires only the selected conversation or ranked IDs, without expiring live durable approvals or inbox questions', async() => {
+    // risk: authorization and Files side effects — reading one chat must not close another chat's request.
+    const root = `expiry-${ randomUUID() }`;
+    const makeRow = (id: string, conversationId: string, patch: Partial<DecisionRecord> = {}): DecisionRecord => ({
+      id: `${ root }-${ id }`, conversationId, kind: 'approval', status: 'pending', title: 'Request', channel: 'sulla-desktop',
+      createdAt: 100, expiresAt: 200, ...patch,
+    });
+    const direct = makeRow('direct', root);
+    const descendant = makeRow('descendant', `${ root }-child`, { relatedConversationIds: [root, `${ root }-child`] });
+    const unrelated = makeRow('unrelated', `${ root }-other`);
+    const durable = makeRow('durable', root, { expiresAt: 1_000, payload: { filesPublishRequestId: 'request-1' } });
+    const inbox = makeRow('inbox', root, { kind: 'question', payload: { answerRoute: 'inbox' } });
+    const records = [direct, descendant, unrelated, durable, inbox];
+
+    try {
+      for (const row of records) {
+        await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+          [row.id, 'previous-session', row.status, JSON.stringify(row)]);
+      }
+      const expired = await repository.expireOpenDecisions('current-session', 500, { conversationId: root });
+      expect(expired.map(row => row.id).sort()).toEqual([descendant.id, direct.id]);
+      await expect(repository.findById(unrelated.id)).resolves.toMatchObject({ status: 'pending' });
+      await expect(repository.expireOpenDecisions('current-session', 500, { ids: [unrelated.id, durable.id, inbox.id] }))
+        .resolves.toEqual([{ ...unrelated, status: 'expired' }]);
+      await expect(repository.findById(durable.id)).resolves.toMatchObject({ status: 'pending' });
+      await expect(repository.findById(inbox.id)).resolves.toMatchObject({ status: 'pending' });
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [records.map(row => row.id)]);
+    }
+  });
+
   it('resolves live and finished tasks, picks the newest duplicate thread, and returns null when missing', async() => {
     // risk: routing correctness — decision delivery must target the exact task row, including finished tasks, and never an older reused thread.
     const prefix = `indexed-decision-thread-${ randomUUID() }`;
