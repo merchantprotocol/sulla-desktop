@@ -84,10 +84,15 @@ export class Part2NormalBusyWave {
   }
 
   private async samplePool(samples: PoolMetricSample[], sampler: { running: boolean }): Promise<void> {
+    let previousSampleSequence = -1;
     while (sampler.running) {
       try {
         const metrics = await this.vault.readMetrics();
-        samples.push({ pgPoolWaiting: this.metricNumber(metrics.pgPoolWaiting), pgPoolIdle: this.metricNumber(metrics.pgPoolIdle) });
+        const sampleSequence = this.metricNumber(metrics.sampleSequence);
+        if ((sampleSequence === null || sampleSequence > 0) && sampleSequence !== previousSampleSequence) {
+          samples.push({ pgPoolWaiting: this.metricNumber(metrics.pgPoolWaiting), pgPoolIdle: this.metricNumber(metrics.pgPoolIdle) });
+          if (sampleSequence !== null) previousSampleSequence = sampleSequence;
+        }
       } catch { /* an unavailable sample stays absent rather than becoming a fabricated zero */ }
       await new Promise(resolveDelay => setTimeout(resolveDelay, Part2NormalBusyWave.sampleIntervalMs));
     }

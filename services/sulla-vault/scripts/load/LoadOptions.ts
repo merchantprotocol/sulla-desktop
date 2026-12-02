@@ -42,7 +42,7 @@ export class LoadOptionsParser {
   private static readonly protectedVaultEnvSegments = new Set(['DATABASE', 'TOKEN', 'TLS', 'CERT', 'KEY', 'SECRET', 'PASSWORD', 'ORIGIN', 'AUDIT', 'UID', 'GID', 'MODE', 'PORT']);
 
   static isProtectedVaultEnv(key: string): boolean {
-    if (/^(?:NODE_OPTIONS|UV_THREADPOOL_SIZE|SULLA_LOAD_)/.test(key)) return true;
+    if (/^(?:NODE_OPTIONS|NODE_EXTRA_CA_CERTS|UV_THREADPOOL_SIZE|SULLA_LOAD_|LOADTEST_SYNTHETIC_UPSTREAM$)/.test(key)) return true;
     if (!key.startsWith('SULLA_VAULT_')) return false;
     return key.split('_').some(segment => LoadOptionsParser.protectedVaultEnvSegments.has(segment));
   }

@@ -6,7 +6,7 @@
 import { readFile } from 'node:fs/promises';
 
 export const REQUIRED_VAULT_MEMORY_BYTES = 768 * 1024 * 1024;
-export const REQUIRED_VAULT_NODE_OPTIONS = '--max-old-space-size=256 --max-semi-space-size=2';
+export const REQUIRED_VAULT_NODE_OPTIONS = '--max-old-space-size=256 --max-semi-space-size=2 --import=/opt/loadtest/TestOnlyEgressPreload.mjs';
 export const REQUIRED_VAULT_UV_THREADPOOL_SIZE = '16';
 const REQUIRED_IMAGE = /^ghcr\.io\/merchantprotocol\/sulla-vault:(?:sha-[0-9a-f]{40})$|^ghcr\.io\/merchantprotocol\/sulla-vault@sha256:[0-9a-f]{64}$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;

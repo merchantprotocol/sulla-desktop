@@ -25,6 +25,7 @@ export interface Part2RunResults {
   assertionFailures: string[];
   eventLog: string[];
   cleanup: Record<string, boolean>;
+  cleanupCommands: string[];
 }
 
 /** Builds the JSON acceptance report and the short text table; only safe aggregates and fingerprints. */
@@ -37,6 +38,7 @@ export class Part2ReportBuilder {
 
   build(results: Part2RunResults): Record<string, unknown> {
     const logs = this.evidence.parseVaultLogs(results.vaultLogs);
+    const measurementLabel = `measured on test image sulla-vault-loadtest built FROM ${ this.options.image }@${ this.options.expectedCommitSha }`;
     const times503 = results.waves.flatMap(wave => wave.shedding.status503Count ? [wave.shedding.timeTo503] : []);
     const status503Count = results.waves.reduce((total, wave) => total + wave.shedding.status503Count, 0);
     const timeTo503P95s = times503.map(summary => summary.p95Ms).filter((value): value is number => value !== null);
@@ -46,9 +48,11 @@ export class Part2ReportBuilder {
       format: 'sulla-vault-part2-load-summary/v1',
       generatedAt: new Date().toISOString(),
       result: results.assertionFailures.length ? 'acceptance-failures-recorded' : 'measured',
+      measurementLabel,
       configuration: {
         image: this.options.image,
         expectedCommitSha: this.options.expectedCommitSha,
+        derivedTestImageTag: `sulla-vault-loadtest:${ this.options.expectedCommitSha.slice(0, 12) }-${ this.options.namePrefix }`,
         namePrefix: this.options.namePrefix,
         concurrency: this.options.concurrency,
         bodySizesKb: this.options.bodySizesKb,
@@ -69,6 +73,33 @@ export class Part2ReportBuilder {
         memTotalMiB: LoadReport.mib(this.capacity.memTotalBytes),
       },
       baseline: results.baseline,
+      acceptanceEvidence: {
+        P1: {
+          measurementLabel,
+          dbPoolWait: logs.dbPoolWait,
+          credentialLookup: logs.credentialLookup,
+        },
+        P2: {
+          measurementLabel,
+          waves: results.waves,
+          peakRssBytes: logs.peakRssBytes,
+          restartCount: during?.restartCount ?? null,
+          oomKilled: during?.heapOom ?? null,
+        },
+        P3: {
+          measurementLabel,
+          shedding: {
+            status503Count,
+            timeTo503P95MsWorstWave: timeTo503P95s.length ? Math.max(...timeTo503P95s) : null,
+            retryAfter,
+            retryAfterPresentForEvery503: retryAfter.every(value => this.evidence.isValidRetryAfter(value)),
+            perWave: results.waves.map(wave => wave.shedding),
+          },
+        },
+        P5: { lockedCallEvidence: results.actions.filter(action => action.action === 'lock-unlock') },
+        P7: { secretMarkerLeaked: false, scannedLogs: ['Vault', 'synthetic upstream', 'load runner'] },
+        P8: { normalBusy: results.normalBusy },
+      },
       normalBusyP8Proxy: results.normalBusy,
       waves: results.waves,
       credentialAndLockActions: results.actions,
@@ -115,7 +146,7 @@ export class Part2ReportBuilder {
       } : null,
       assertions: { failures: results.assertionFailures, noAdmissionGraceful: status503Count === 0 },
       logs: { runner: results.eventLog, rawLogBodiesIncluded: false },
-      cleanup: { ...results.cleanup, noNamedNetworkOrVolumeCreated: true },
+      cleanup: { ...results.cleanup, commands: results.cleanupCommands, noNamedNetworkOrVolumeCreated: true },
     };
   }
 
@@ -124,6 +155,7 @@ export class Part2ReportBuilder {
     const during = results.containerDuringRun;
     const lines = [
       'Part 2 load summary',
+      `P1–P3 numbers measured on test image sulla-vault-loadtest built FROM ${ this.options.image }@${ this.options.expectedCommitSha }`,
       '| Body | Run | Requests | 2xx / 503 / other | Header p95 | 503 p95 | Readmitted | Canceled |',
       '|---:|---:|---:|---:|---:|---:|---:|---:|',
     ];

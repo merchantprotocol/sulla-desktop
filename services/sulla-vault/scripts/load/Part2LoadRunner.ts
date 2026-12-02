@@ -8,6 +8,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 import { DesktopStreamClient } from './DesktopStreamClient.js';
+import { DerivedVaultTestImage } from './DerivedVaultTestImage.mjs';
 import { ImageBackedTestVaultInstance } from './ImageBackedTestVaultInstance.js';
 import { LoadContainerRuntime } from './LoadContainerRuntime.mjs';
 import { LoadOptionsParser, type LoadOptions } from './LoadOptions.js';
@@ -32,6 +33,7 @@ export class Part2LoadRunner {
   private static readonly timeTo503CeilingMs = 100;
 
   private readonly evidence = new Part2LoadEvidence();
+  private readonly derivedImageBuilder = new DerivedVaultTestImage();
   private readonly state = new Part2RunState();
   private readonly runtime: LoadContainerRuntime;
   private readonly scratchRoot: string;
@@ -54,7 +56,15 @@ export class Part2LoadRunner {
   private upstreamSnapshot: SyntheticUpstreamSnapshot | null = null;
   private vaultLogs = '';
   private upstreamLogs = '';
-  private readonly cleanup = { vaultStopped: false, allPrefixedContainersRemoved: false, scratchRemoved: false };
+  private readonly cleanup = {
+    vaultStopped: false,
+    allPrefixedContainersRemoved: false,
+    allPrefixedResourcesRemoved: false,
+    derivedImageRemoved: false,
+    prefixedNetworksRemoved: false,
+    prefixedVolumesRemoved: false,
+    scratchRemoved: false,
+  };
 
   constructor(private readonly options: LoadOptions, private readonly capacity: MachineCapacity) {
     if (!options.image || !options.namePrefix) throw new Error('Part 2 requires --image and --name-prefix');
@@ -89,10 +99,10 @@ export class Part2LoadRunner {
       upstream: this.upstreamLogs,
       runner: `${ JSON.stringify(this.state.eventLog) }\n${ summary ? JSON.stringify(summary) : '' }`,
     }, this.secretMarker);
-    if (!this.cleanup.allPrefixedContainersRemoved) process.stderr.write(`Cleanup warning: containers named ${ this.options.namePrefix }-* may remain\n`);
+    if (!this.cleanup.allPrefixedResourcesRemoved) process.stderr.write(`Cleanup warning: Docker resources named ${ this.options.namePrefix }-* or the derived image may remain\n`);
     if (failure) throw failure;
     process.stdout.write(`${ JSON.stringify(summary, null, 2) }\n\n${ builder.renderTable(results) }\n`);
-    if (this.state.assertionFailures.length || !this.cleanup.allPrefixedContainersRemoved) process.exitCode = 1;
+    if (this.state.assertionFailures.length || !this.cleanup.allPrefixedResourcesRemoved) process.exitCode = 1;
   }
 
   private async startEnvironment(): Promise<void> {
@@ -193,10 +203,28 @@ export class Part2LoadRunner {
         await this.vault.stop();
         this.cleanup.vaultStopped = true;
       } catch (error) { this.state.event(`cleanup-vault-error:${ error instanceof Error ? error.name : 'unknown' }`); }
+      const vaultCleanup = this.vault.cleanupStatus;
+      this.cleanup.allPrefixedContainersRemoved = vaultCleanup.containersRemoved;
+      this.cleanup.prefixedNetworksRemoved = vaultCleanup.networksRemoved;
+      this.cleanup.prefixedVolumesRemoved = vaultCleanup.volumesRemoved;
+      this.cleanup.derivedImageRemoved = vaultCleanup.imageRemoved;
       this.containerAfterStop = await this.vault.status().catch(() => null);
       this.vaultLogs = await this.vault.readContainerLogs().catch(() => '');
     }
-    this.cleanup.allPrefixedContainersRemoved = this.sweepPrefixedContainers();
+    const ownedImage = this.vault?.cleanupImageRef;
+    if (ownedImage) {
+      this.cleanup.allPrefixedContainersRemoved = this.sweepPrefixedContainers();
+      try {
+        const cleanup = this.runtime.cleanupOwnedResources(ownedImage);
+        this.cleanup.allPrefixedContainersRemoved = cleanup.containersRemoved;
+        this.cleanup.prefixedNetworksRemoved = cleanup.networksRemoved;
+        this.cleanup.prefixedVolumesRemoved = cleanup.volumesRemoved;
+        this.cleanup.derivedImageRemoved = cleanup.imageRemoved;
+        this.cleanup.allPrefixedResourcesRemoved = Object.values(cleanup).every(Boolean);
+      } catch {
+        this.cleanup.allPrefixedResourcesRemoved = false;
+      }
+    }
     if (this.upstream) {
       await this.upstream.stop().catch(() => undefined);
       this.upstreamLogs = this.upstream.capturedLogs();
@@ -236,6 +264,9 @@ export class Part2LoadRunner {
       assertionFailures: this.state.assertionFailures,
       eventLog: this.state.eventLog,
       cleanup: this.cleanup,
+      cleanupCommands: this.runtime.cleanupCommandList(
+        this.derivedImageBuilder.tag(this.options.expectedCommitSha, this.options.namePrefix),
+      ),
     };
   }
 

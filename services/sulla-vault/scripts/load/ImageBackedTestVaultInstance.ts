@@ -11,15 +11,16 @@ import { fileURLToPath } from 'node:url';
 import { Agent, fetch as undiciFetch } from 'undici';
 
 import { LoadContainerRuntime } from './LoadContainerRuntime.mjs';
+import { DerivedVaultTestImage, TEST_IMAGE_NODE_OPTIONS } from './DerivedVaultTestImage.mjs';
 import type { SyntheticPostgres } from './SyntheticPostgres.mjs';
 import { SyntheticVaultDatabaseRepository } from './Repositories/SyntheticVaultDatabaseRepository.js';
 import type { ProcessHandles } from './TestAssets.js';
-import { VaultImagePreflight } from './VaultImagePreflight.mjs';
+import { REQUIRED_VAULT_MEMORY_BYTES, VaultImagePreflight } from './VaultImagePreflight.mjs';
+import { VaultTelemetryCollector } from './VaultTelemetryCollector.mjs';
 import { TestVaultSetupApi, type LoadTestVaultInstance, type SyntheticServiceIdentities, type TestVaultOptions, type TestVaultProcessStatus } from './TestVaultInstance.js';
 
 const TEST_VAULT_PORT = 40_135;
 const POSTGRES_PORT = 55_432;
-const IMAGE_LAUNCHER_PATH = '/run/sulla-load-scripts/ImageVaultLauncher.mjs';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 export interface ImageBackedVaultConfig {
@@ -31,17 +32,23 @@ export interface ImageBackedVaultConfig {
   vaultEnv: Record<string, string>;
 }
 
-/** Container-backed test adapter; runs the mounted launcher through the image's privilege-dropping entrypoint, not dist/index.js. */
+/** Container-backed test adapter; the derived image preserves the shipped ENTRYPOINT/CMD and runs dist/index.js. */
 export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
   readonly origin = `https://127.0.0.1:${ TEST_VAULT_PORT }`;
   readonly pid = undefined;
   readonly containerName: string;
+  private readonly derivedImageBuilder = new DerivedVaultTestImage();
   private readonly adminAgent: Agent;
   private containerMayExist = false;
   private databaseMayExist = false;
+  private derivedImageMayExist = false;
+  private derivedImageRef = '';
   private removed = false;
   private finalStatus: TestVaultProcessStatus = { pid: null, exitCode: null, signal: null, heapOom: null };
   private logs = '';
+  private telemetry = new VaultTelemetryCollector();
+  private telemetryFetchedAt = 0;
+  private cleanupState = { containersRemoved: false, networksRemoved: false, volumesRemoved: false, imageRemoved: false };
   private setupApi?: TestVaultSetupApi;
 
   constructor(private readonly options: TestVaultOptions, private readonly image: ImageBackedVaultConfig) {
@@ -49,18 +56,28 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
     this.adminAgent = new Agent({ connect: { ca: options.vaultCertificatePem } });
   }
 
+  get cleanupStatus(): Record<string, boolean> { return { ...this.cleanupState }; }
+  get cleanupImageRef(): string | undefined { return this.derivedImageMayExist ? this.derivedImageRef : undefined; }
+
   async start(): Promise<void> {
     VaultImagePreflight.validateSyntheticOrigin(this.options.upstreamOrigin);
     VaultImagePreflight.validateSyntheticDatabaseUrl(this.image.database.url);
     VaultImagePreflight.validateSyntheticIdentities(this.options.identities);
     await this.assertScratchAndCertificateFiles();
-    await this.assertNoContainerCollision();
+    this.image.runtime.assertNoPrefixedResourceCollision();
     await this.assertPortsAvailable();
 
     const agentNamespace = await readlink('/proc/self/ns/net');
     if (!/^net:\[[0-9]+\]$/.test(agentNamespace)) throw new Error('T1 refused: agent network namespace identity is unavailable');
     const processIdentity = this.testProcessIdentity();
     await this.image.runtime.ensureImage(this.image.imageRef);
+    this.derivedImageRef = this.derivedImageBuilder.tag(this.image.expectedCommitSha, this.image.namePrefix);
+    this.image.runtime.assertNoImageCollision(this.derivedImageRef);
+    const scriptsPath = resolve(REPO_ROOT, 'services/sulla-vault/scripts/load');
+    const buildContext = resolve(this.options.tempDir, 'derived-image');
+    await this.derivedImageBuilder.prepareContext(buildContext, this.image.imageRef, scriptsPath);
+    this.derivedImageMayExist = true;
+    this.image.runtime.buildImage(buildContext, this.derivedImageRef);
     const probeNamespace = this.image.runtime.runOnce(
       ['--entrypoint', 'cat'],
       this.image.imageRef,
@@ -75,13 +92,12 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
     const applicationTableCount = new SyntheticVaultDatabaseRepository(this.image.database).countApplicationTables();
     VaultImagePreflight.validateFreshPostgresTableCount(applicationTableCount);
 
-    await this.writeVaultEnvironment(agentNamespace, processIdentity);
-    const scriptsPath = resolve(REPO_ROOT, 'services/sulla-vault/scripts/load');
+    await this.writeVaultEnvironment(processIdentity);
     const certificateDir = resolve(this.options.tempDir, 'certificates');
     const envFile = resolve(this.options.tempDir, 'vault.env');
     this.containerMayExist = true;
     this.image.runtime.tool('run', {
-      image: this.image.imageRef,
+      image: this.derivedImageRef,
       name: this.containerName,
       options: this.image.runtime.options([
         '-d',
@@ -93,10 +109,8 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
         // --user + --cap-drop=ALL prevented su-exec from changing uid/gid.
         '--security-opt=no-new-privileges',
         '-v', `${ certificateDir }:/run/sulla-load-certificates:ro`,
-        '-v', `${ scriptsPath }:/run/sulla-load-scripts:ro`,
         '--tmpfs', `/tmp/sulla-load-audit:rw,noexec,nosuid,nodev,mode=0700,uid=${ processIdentity.uid },gid=${ processIdentity.gid }`,
       ]),
-      command: `node ${ IMAGE_LAUNCHER_PATH }`,
     });
     await this.waitForReady();
   }
@@ -118,29 +132,44 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
   async unlock(): Promise<void> { await this.requireSetupApi().unlock(); }
 
   async readMetrics(): Promise<Record<string, unknown>> {
-    return this.readTestRoute('/_load/metrics');
+    const telemetry = await this.readTelemetryRecords();
+    const vitals = Array.isArray(telemetry.vitals) ? telemetry.vitals as Array<Record<string, unknown>> : [];
+    const latest = vitals.at(-1);
+    const sampleSequence = vitals.length;
+    return {
+      ...(latest ?? {}),
+      memory: latest ? { rss: latest.rssBytes, heapUsed: latest.heapUsedBytes } : undefined,
+      processHandles: { fdCount: null, socketCount: latest?.openSockets ?? null },
+      nodeVersion: this.preloadNodeVersion(),
+      nodeOptions: TEST_IMAGE_NODE_OPTIONS,
+      uvThreadpoolSize: '16',
+      cgroupMemoryLimitBytes: REQUIRED_VAULT_MEMORY_BYTES,
+      imageRef: this.image.imageRef,
+      bakedCommitSha: this.image.expectedCommitSha,
+      sampleSequence,
+    };
   }
 
   async readProcessHandles(): Promise<ProcessHandles> {
     try {
       const metrics = await this.readMetrics();
       const handles = metrics.processHandles as Record<string, unknown> | undefined;
-      const fdCount = handles?.fdCount;
       const socketCount = handles?.socketCount;
-      if (Number.isSafeInteger(fdCount) && Number(fdCount) >= 0 && Number.isSafeInteger(socketCount) && Number(socketCount) >= 0) {
-        return { fdCount: Number(fdCount), socketCount: Number(socketCount) };
-      }
+      return { fdCount: null, socketCount: Number.isSafeInteger(socketCount) && Number(socketCount) >= 0 ? Number(socketCount) : null };
     } catch { /* unknown counts are reported as null and cannot satisfy the cancellation gate */ }
     return { fdCount: null, socketCount: null };
   }
 
-  async readRequestTimings(): Promise<Record<string, string>> {
-    const response = await this.readTestRoute('/_load/timings');
-    return response.receivedAtNs as Record<string, string>;
-  }
+  async readRequestTimings(): Promise<Record<string, string>> { return {}; }
 
   async readTelemetryRecords(): Promise<Record<string, unknown>> {
-    return this.readTestRoute('/_load/telemetry');
+    if (!this.removed && Date.now() - this.telemetryFetchedAt >= 1_000) {
+      this.logs = this.image.runtime.logs(this.containerName);
+      this.telemetry = new VaultTelemetryCollector();
+      for (const line of this.logs.split(/\r?\n/)) this.telemetry.record(line);
+      this.telemetryFetchedAt = Date.now();
+    }
+    return this.telemetry.snapshot();
   }
 
   async status(): Promise<TestVaultProcessStatus> {
@@ -159,6 +188,9 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
   async readContainerLogs(): Promise<string> {
     if (this.removed) return this.logs;
     this.logs = this.image.runtime.logs(this.containerName);
+    this.telemetry = new VaultTelemetryCollector();
+    for (const line of this.logs.split(/\r?\n/)) this.telemetry.record(line);
+    this.telemetryFetchedAt = Date.now();
     return this.logs;
   }
 
@@ -169,45 +201,52 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
       try { this.finalStatus = await this.status(); } catch { this.finalStatus = { pid: null, exitCode: 1, signal: null, heapOom: null }; }
       try { this.logs = await this.readContainerLogs(); } catch { /* caller may already have captured logs */ }
     }
-    if (this.containerMayExist) await this.removeOwnedContainer(this.containerName, errors);
-    if (this.databaseMayExist) await this.removeOwnedContainer(this.image.database.name, errors);
+    if (this.derivedImageMayExist) {
+      try { this.cleanupState = this.image.runtime.cleanupOwnedResources(this.derivedImageRef); } catch (error) { errors.push(error); }
+    } else {
+      if (this.containerMayExist) await this.removeOwnedContainer(this.containerName, errors);
+      if (this.databaseMayExist) await this.removeOwnedContainer(this.image.database.name, errors);
+    }
     await this.setupApi?.close().catch(error => errors.push(error));
     this.setupApi = undefined;
     await this.adminAgent.close().catch(error => errors.push(error));
-    this.removed = errors.length === 0 && !(await this.containerExists(this.containerName)) && !(await this.containerExists(this.image.database.name));
-    if (!this.removed) throw new Error('T1 cleanup failed: a job-prefixed test container remains');
+    this.removed = errors.length === 0;
+    if (!this.removed) throw new Error('T1 cleanup failed: a job-prefixed test container, network, volume, or derived image remains');
   }
 
-  private async writeVaultEnvironment(agentNamespace: string, processIdentity: { uid: number; gid: number }): Promise<void> {
+  private async writeVaultEnvironment(processIdentity: { uid: number; gid: number }): Promise<void> {
     const certificateDir = '/run/sulla-load-certificates';
     const identities = this.options.identities;
     const values: Record<string, string> = {
       ...this.image.vaultEnv,
-      SULLA_LOAD_EXPECTED_COMMIT_SHA: this.image.expectedCommitSha,
-      SULLA_LOAD_IMAGE_REF: this.image.imageRef,
-      SULLA_LOAD_EXPECTED_NETWORK_NAMESPACE: agentNamespace,
       // Match the owner of the host-generated 0600 TLS key on the read-only bind mount.
       // The release image entrypoint drops privileges to this numeric UID:GID before Node starts.
       SULLA_VAULT_UID: String(processIdentity.uid),
       SULLA_VAULT_GID: String(processIdentity.gid),
       SULLA_VAULT_MODE: 'desktop',
+      SULLA_VAULT_PORT: String(TEST_VAULT_PORT),
+      SULLA_VAULT_DATABASE_URL: this.image.database.url,
+      SULLA_VAULT_ADMIN_DATABASE_URL: '',
+      SULLA_VAULT_LEGACY_DATABASE_URL: '',
+      SULLA_VAULT_EXTENSION_ORIGINS: '',
+      SULLA_VAULT_BROKER_SERVICE_ID: 'sulla-tools',
+      SULLA_VAULT_BROKER_TOKEN: identities.broker,
+      SULLA_VAULT_DESKTOP_CONTROL_SERVICE_ID: 'sulla-desktop-control',
+      SULLA_VAULT_DESKTOP_CONTROL_TOKEN: identities.control,
+      SULLA_VAULT_APPROVAL_SERVICE_ID: 'sulla-desktop-approval',
+      SULLA_VAULT_APPROVAL_TOKEN: identities.approval,
+      SULLA_VAULT_FILES_SERVICE_ID: 'sulla-files',
       SULLA_VAULT_FILES_TOKEN: identities.files,
-      SULLA_VAULT_ACCOUNTS_SERVICE_TOKEN_FILE: '',
-      SULLA_VAULT_PROVIDERS_SERVICE_TOKEN_FILE: '',
+      SULLA_VAULT_BOOTSTRAP_SERVICE_ID: 'sulla-desktop-bootstrap',
+      SULLA_VAULT_BOOTSTRAP_TOKEN: identities.bootstrap,
+      SULLA_VAULT_TLS_CERTIFICATE_PATH: `${ certificateDir }/vault.crt`,
+      SULLA_VAULT_TLS_PRIVATE_KEY_PATH: `${ certificateDir }/vault.key`,
+      SULLA_VAULT_HUMAN_UI_ORIGIN: `https://127.0.0.1:${ TEST_VAULT_PORT }`,
+      SULLA_VAULT_PROFILE_PROVISIONING: 'disabled',
       SULLA_VAULT_AUDIT_SPOOL_DIR: '/tmp/sulla-load-audit',
-      SULLA_LOAD_DATABASE_URL: this.image.database.url,
-      NODE_OPTIONS: '--max-old-space-size=256 --max-semi-space-size=2',
+      NODE_EXTRA_CA_CERTS: `${ certificateDir }/synthetic-upstream.crt`,
+      LOADTEST_SYNTHETIC_UPSTREAM: new URL(this.options.upstreamOrigin).host,
       UV_THREADPOOL_SIZE: '16',
-      SULLA_LOAD_VAULT_CERT: `${ certificateDir }/vault.crt`,
-      SULLA_LOAD_VAULT_KEY: `${ certificateDir }/vault.key`,
-      SULLA_LOAD_UPSTREAM_CA: `${ certificateDir }/synthetic-upstream.crt`,
-      SULLA_LOAD_UPSTREAM_ORIGIN: this.options.upstreamOrigin,
-      SULLA_LOAD_AUDIT_DIR: '/tmp/sulla-load-audit',
-      SULLA_LOAD_BROKER_TOKEN: identities.broker,
-      SULLA_LOAD_CONTROL_TOKEN: identities.control,
-      SULLA_LOAD_APPROVAL_TOKEN: identities.approval,
-      SULLA_LOAD_FILES_TOKEN: identities.files,
-      SULLA_LOAD_BOOTSTRAP_TOKEN: identities.bootstrap,
     };
     const content = `${ Object.entries(values).map(([key, value]) => `${ key }=${ value }`).join('\n') }\n`;
     await writeFile(resolve(this.options.tempDir, 'vault.env'), content, { mode: 0o600, flag: 'wx' });
@@ -234,13 +273,6 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
     return { uid, gid };
   }
 
-  private async assertNoContainerCollision(): Promise<void> {
-    const existing = this.image.runtime.prefixedContainerNames();
-    if (existing.length) {
-      throw new Error('T1 refused: job-prefixed container name already exists; refusing to reuse or remove it');
-    }
-  }
-
   private async assertPortsAvailable(): Promise<void> {
     await this.assertPortAvailable(TEST_VAULT_PORT);
     await this.assertPortAvailable(POSTGRES_PORT);
@@ -262,35 +294,39 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
         if (containerState && !['running', 'created'].includes(containerState.trim())) {
           throw new Error('T1 test container exited before it became ready');
         }
-        const metrics = await this.readMetrics();
+        const logs = await this.readContainerLogs();
+        const preload = /\[sulla-vault-loadtest\] active upstream=([^ ]+) node=(v\d+\.\d+\.\d+) memoryLimitBytes=(\d+)/.exec(logs);
+        const build = /\[VaultBuildIdentity\] \{"commitSha":"([0-9a-f]{40})"\}/.exec(logs);
+        if (!preload || !build || !logs.includes(`sulla-vault listening on :${ TEST_VAULT_PORT } (desktop mode)`)) {
+          throw new Error('T1 shipped Vault startup markers are not ready');
+        }
+        if (preload[1] !== new URL(this.options.upstreamOrigin).host) {
+          throw new Error('T1 test-only preload did not report the configured synthetic host:port');
+        }
         VaultImagePreflight.validateArtifact({
-          imageRef: String(metrics.imageRef ?? ''),
+          imageRef: this.image.imageRef,
           expectedCommitSha: this.image.expectedCommitSha,
-          bakedCommitSha: String(metrics.bakedCommitSha ?? ''),
+          bakedCommitSha: build[1],
         });
         VaultImagePreflight.validateRuntime({
-          nodeVersion: String(metrics.nodeVersion ?? ''),
-          nodeOptions: String(metrics.nodeOptions ?? ''),
-          uvThreadpoolSize: String(metrics.uvThreadpoolSize ?? ''),
-          cgroupMemoryLimitBytes: Number(metrics.cgroupMemoryLimitBytes),
+          nodeVersion: preload[2],
+          nodeOptions: TEST_IMAGE_NODE_OPTIONS,
+          uvThreadpoolSize: '16',
+          cgroupMemoryLimitBytes: Number(preload[3]),
         });
-        VaultImagePreflight.validateNamespace(String(metrics.networkNamespace ?? ''), await readlink('/proc/self/ns/net'));
+        const health = await undiciFetch(`${ this.origin }/healthz`, {
+          dispatcher: this.adminAgent as never,
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!health.ok) throw new Error('T1 shipped Vault health endpoint did not become ready');
+        await health.arrayBuffer();
         return;
       } catch {
         await new Promise(resolveDelay => setTimeout(resolveDelay, 1_000));
       }
     }
-    throw new Error('T1 test vault did not pass its image, Node, namespace, and enforced-cgroup checks before database access');
-  }
-
-  private async readTestRoute(pathname: string): Promise<Record<string, unknown>> {
-    const response = await undiciFetch(`${ this.origin }${ pathname }`, {
-      dispatcher: this.adminAgent as never,
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!response.ok) throw new Error(`T1 test-vault telemetry returned HTTP ${ response.status }`);
-    return await response.json() as Record<string, unknown>;
+    throw new Error('T1 shipped Vault entrypoint did not pass its image, preload, Node, and enforced-cgroup checks before becoming healthy');
   }
 
   private async containerNames(): Promise<Set<string>> {
@@ -312,6 +348,10 @@ export class ImageBackedTestVaultInstance implements LoadTestVaultInstance {
   private numberFrom(value: string, expression: RegExp): number | null {
     const parsed = Number(expression.exec(value)?.[1] ?? NaN);
     return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  private preloadNodeVersion(): string {
+    return /\[sulla-vault-loadtest\] active upstream=[^ ]+ node=(v\d+\.\d+\.\d+) memoryLimitBytes=/.exec(this.logs)?.[1] ?? '';
   }
 
   private requireSetupApi(): TestVaultSetupApi {

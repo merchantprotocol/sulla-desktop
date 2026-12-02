@@ -2,14 +2,32 @@
 
 One entrypoint, two modes:
 
-- **Part 2 (image-backed break-it charter):** pass `--image`. Runs the full charter against a disposable container started from a pinned `sulla-vault` image, with a synthetic HTTPS upstream and a tmpfs-only synthetic PostgreSQL.
-- **Part 1 (in-process synthetic Vault):** omit `--image`. Unchanged.
+- **Part 2 (`--image`):** runs the break-it charter against the shipped Vault image's own startup and `dist/index.js`.
+- **Part 1 (no `--image`):** the in-process synthetic Vault path; unchanged.
 
-Run from the repository root with the repository's normal dependencies already present (`tsx` from the root `node_modules`). The runner talks to Docker only through `sulla docker/*`. Run one heavy load at a time per machine.
+Run from the repository root with its normal dependencies already present (`tsx` from the root `node_modules`). The Part 2 runner requires Sulla's Docker tools plus the Docker CLI for cleanup; never run more than one heavy load on a machine.
+
+## Derived test image, not a modified release image
+
+For every Part 2 run, the harness locally builds `sulla-vault-loadtest:<commit12>-<name-prefix>` from the exact pinned `--image`:
+
+```dockerfile
+FROM ghcr.io/merchantprotocol/sulla-vault:sha-<commit>
+COPY TestOnlyEgressPolicy.mjs /opt/loadtest/TestOnlyEgressPolicy.mjs
+COPY TestOnlyEgressLoader.mjs /opt/loadtest/TestOnlyEgressLoader.mjs
+COPY TestOnlyEgressPreload.mjs /opt/loadtest/TestOnlyEgressPreload.mjs
+ENV NODE_OPTIONS="--max-old-space-size=256 --max-semi-space-size=2 --import=/opt/loadtest/TestOnlyEgressPreload.mjs"
+```
+
+It is never pushed, tagged `latest`, or written into `packaging/bundled-images.yaml`. The Vault test container has no `--entrypoint` or command override: the image's shipped entrypoint starts its normal `node dist/index.js`. Only the preload and loader are added in this disposable derived image.
+
+The preload uses Node's `register()` ESM loader hook. The loader intercepts only the shipped `dist/localAuthority/UpstreamHttpClient.js` module and replaces both initial and connect-retry `resolvePinnedAddresses(...)` calls with a `TestOnlyEgressPolicy` check. The configured `LOADTEST_SYNTHETIC_UPSTREAM=api.openai.com:<port>` is the only private destination it pins to `127.0.0.1`; every other target still uses the shipped resolver and its private/loopback rejection. A mismatch with either pinned module hook fails closed. One startup line reports the allowlisted host:port, Node version and enforced 768 MiB limit; it never prints request bodies or credentials.
+
+The container gets only generated test configuration: a fresh tmpfs-only synthetic PostgreSQL, synthetic TLS identity and upstream CA (`NODE_EXTRA_CA_CERTS`), synthetic Desktop service/bootstrap tokens, and `--vault-env` passthrough. The run keeps the 768 MiB memory cap and `--restart=no`. Do not add `--user` or `--cap-drop=ALL`; either can break the shipped privilege-dropping entrypoint.
 
 ## Exact commands
 
-Before run (main's pinned image, from `packaging/bundled-images.yaml`):
+Run the same charter against main's pinned image **before** the epic image. These are the exact current pins: main's `packaging/bundled-images.yaml` uses `3d8725...`; `epic/vault-constraint-part2` at `454ea40171e` uses `8f88ad...`:
 
 ```sh
 node_modules/.bin/tsx services/sulla-vault/scripts/load/test-load.ts \
@@ -17,82 +35,104 @@ node_modules/.bin/tsx services/sulla-vault/scripts/load/test-load.ts \
   --name-prefix vcp2-before-<job-id>
 ```
 
-After run (the epic image; same command, different pin and prefix; add the admission budget once the admission work names its variable):
+Run it against the pinned Part 2 epic image **after**:
 
 ```sh
 node_modules/.bin/tsx services/sulla-vault/scripts/load/test-load.ts \
-  --image ghcr.io/merchantprotocol/sulla-vault:sha-<epic-commit-40-hex> \
+  --image ghcr.io/merchantprotocol/sulla-vault:sha-8f88ad896cc4d592b2d32fe64f44167181158902 \
   --name-prefix vcp2-after-<job-id>
 ```
 
-Shedding probe (low admission budget; repeat `--vault-env` for more settings):
+Repeat the epic run with its admission budget set low to exercise shedding (replace the key/value with the admission setting used by the epic image):
 
 ```sh
 node_modules/.bin/tsx services/sulla-vault/scripts/load/test-load.ts \
-  --image ghcr.io/merchantprotocol/sulla-vault:sha-<epic-commit-40-hex> \
+  --image ghcr.io/merchantprotocol/sulla-vault:sha-8f88ad896cc4d592b2d32fe64f44167181158902 \
   --name-prefix vcp2-shed-<job-id> \
-  --vault-env <ADMISSION_BUDGET_KEY>=<low-value>
+  --vault-env SULLA_VAULT_MEMORY_BUDGET_BYTES=67108864
 ```
 
-Smoke (25 concurrent, 1 repeat, 20 KB; proves the harness end to end):
+At epic head `454ea40171e`, the package pin is still `8f88ad896cc4d592b2d32fe64f44167181158902`, before the in-flight memory-admission change is included in a published image. The command is ready for that P2 image; until the pin advances to an image that reads `SULLA_VAULT_MEMORY_BUDGET_BYTES`, expect `no 503 seen` rather than treating the override as exercised.
+
+One short smoke: 25 concurrent calls, one repeat, 20 KB bodies:
 
 ```sh
 node_modules/.bin/tsx services/sulla-vault/scripts/load/test-load.ts \
   --image ghcr.io/merchantprotocol/sulla-vault:sha-3d8725dbe68f8e629f81bad04f9747d00a3d0bfc \
   --name-prefix vcp2-smoke-<job-id> \
-  --concurrency 25 --repeats 1 --body-sizes 20 --cancel 5 --hold-seconds 15 --normal-busy-concurrency 10
+  --concurrency 25 --repeats 1 --body-sizes 20 --cancel 5 \
+  --hold-seconds 15 --normal-busy-concurrency 10
 ```
 
-After any run: `sulla docker/ps '{"all":true,"format":"{{.Names}}"}' | grep vcp2` must print nothing.
+Verify nothing with that prefix or derived image tag remains (substitute the exact smoke job id):
 
-### Options
+```sh
+set -euo pipefail
+PREFIX='vcp2-smoke-<job-id>'
+TAG="sulla-vault-loadtest:3d8725dbe68f-${PREFIX}"
+CONTAINERS="$(docker ps -a --format '{{.Names}}')"
+NETWORKS="$(docker network ls --format '{{.Name}}')"
+VOLUMES="$(docker volume ls --format '{{.Name}}')"
+IMAGES="$(docker image ls --format '{{.Repository}}:{{.Tag}}')"
+if printf '%s\n' "$CONTAINERS" | awk -v prefix="${PREFIX}-" 'index($0, prefix) == 1 { found=1 } END { exit !found }'; then
+  echo 'job-prefixed containers remain' >&2; exit 1
+fi
+if printf '%s\n' "$NETWORKS" | awk -v prefix="${PREFIX}-" 'index($0, prefix) == 1 { found=1 } END { exit !found }'; then
+  echo 'job-prefixed networks remain' >&2; exit 1
+fi
+if printf '%s\n' "$VOLUMES" | awk -v prefix="${PREFIX}-" 'index($0, prefix) == 1 { found=1 } END { exit !found }'; then
+  echo 'job-prefixed volumes remain' >&2; exit 1
+fi
+if printf '%s\n' "$IMAGES" | grep -Fxq "$TAG"; then
+  echo 'derived test image remains' >&2; exit 1
+fi
+```
+
+The harness runs the same scoped cleanup in `finally`, on `SIGINT` and on `SIGTERM`: remove only this run's prefixed containers, networks and volumes; then run `docker rmi -f <derived-tag>`; verify each resource is gone; and remove the run scratch directory. Existing prefixed resources or a colliding derived tag are refused before creation and are never removed as if they were ours.
+
+## Options
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--image` | (required for Part 2) | `ghcr.io/merchantprotocol/sulla-vault:sha-<40 hex>` or `@sha256:<digest>`; floating tags are refused |
-| `--expected-commit` | from the SHA tag | Required for digest pins; checked against the commit baked into the image |
-| `--name-prefix` | (required with `--image`) | Prefix for every container this run creates; use the job id |
-| `--concurrency` | 300 | Concurrent provider streams per wave |
-| `--body-sizes` | `20,350` | Request body sizes in KB; each size runs `--repeats` waves |
-| `--repeats` | 3 | Waves per body size |
-| `--cancel` | 100 | Mid-stream cancels per wave |
-| `--hold-seconds` | 30 | How long the synthetic upstream holds each stream open |
-| `--normal-busy-concurrency` | 30 | Size of the P8-proxy "normal busy" wave |
-| `--unlock-timeout-seconds` | 5 | Calls must succeed within this many seconds of unlock |
-| `--vault-env KEY=VALUE` | none | Repeatable passthrough to the Vault's environment. Values are never printed. Keys that would change the Vault's database, tokens, TLS, keys, secrets, ports, mode, audit sink, UID/GID, `NODE_OPTIONS`, `UV_THREADPOOL_SIZE` or `SULLA_LOAD_*` are refused |
+| `--image` | required for Part 2 | Pinned `ghcr.io/merchantprotocol/sulla-vault:sha-<40 hex>` or immutable `@sha256:<64 hex>` base image. |
+| `--expected-commit` | from SHA tag | Required for digest pins; checked against the normal Vault startup build-identity log. |
+| `--name-prefix` | required with `--image` | Unique prefix for containers and run-local derived image. |
+| `--concurrency` | 300 | Concurrent provider streams per wave. |
+| `--body-sizes` | `20,350` | Request body sizes in KB; each size runs `--repeats` waves. |
+| `--repeats` | 3 | Waves per body size. |
+| `--cancel` | 100 | Mid-stream cancels per wave. |
+| `--hold-seconds` | 30 | How long the synthetic upstream holds each stream. |
+| `--normal-busy-concurrency` | 30 | Size of the P8 proxy wave. |
+| `--vault-env KEY=VALUE` | none | Repeatable Vault setting passthrough; values are never printed. Database, identity, TLS, port, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, threadpool and test-only egress allowlist settings remain harness-owned. |
 
-## What one run does
+## What the run does and what its fields mean
 
-1. **Baseline:** 5 status + 5 credential-injected calls; every success must carry the initial credential's fingerprint.
-2. **Normal busy (P8 proxy):** about 30 concurrent mixed calls (vault/list-equivalent website metadata listing, credential-injected broker execute, desktop status) while sampling the Vault's live `pgPoolWaiting`/`pgPoolIdle` every 25 ms. Reports `pgPoolWaiting` p95/max, `pgPoolIdle` min, failures, `deadline_exceeded` and timeout counts.
-3. **Waves:** for each body size and repeat, `--concurrency` provider streams, 10 tool-execute + 10 status calls alongside, then `--cancel` mid-stream cancels of streams the upstream is actively serving.
-4. **Mid-load actions** (during the first wave, while its streams are still open):
-   - **rotate:** no call started after the change may reach the upstream with the old credential's fingerprint; successes must carry the new one.
-   - **revoke** and **policy deny:** no call after the change may succeed or reach the upstream; then recovery with a fresh value must succeed.
-   - **lock / unlock:** every call while locked must fail with a locked error within 1 s and never reach the upstream; after unlock, the seconds to the first success are reported and must be within `--unlock-timeout-seconds`.
-   - **malformed and oversized bodies:** both must get a 4xx; concurrent status and tool-execute p95 must stay at or under 500 ms.
-5. **Shedding:** every 503 is counted with its time-to-503 and `Retry-After` value. When 503s occur: `Retry-After` must be valid (seconds or HTTP-date), time-to-503 p95 must be at or under 100 ms, at least one admitted in-flight call must complete, and one call after the wave drains must be admitted again (readmission time reported). **A Vault without admission control (the base image) is reported as `no 503 seen`, not as a failure.**
+The JSON report has a root `measurementLabel` and labels every P1–P3 evidence group as `measured on test image sulla-vault-loadtest built FROM <base image ref>@<commit SHA>`. The `before` command uses main's pin; the `after` and `shed` commands use the epic pin.
 
-## Output
+| Acceptance | Report fields | Meaning |
+|---|---|---|
+| **P1 — DB pool / credential reads** | `acceptanceEvidence.P1`, `vaultTelemetry.dbPoolWait`, `vaultTelemetry.credentialLookup` | Measurements come from the shipped Vault's `[VaultCallTiming]` lines. Pool wait and credential lookup p50/p95/max are milliseconds; no launcher-composed API is used. |
+| **P2 — large bodies survive** | `acceptanceEvidence.P2.waves`, `peakRssBytes`, `container.duringRun` | Each body-size/repeat wave records success/503/other statuses, cancellations and request sizes. Peak RSS comes from shipped `[VaultVitals]` logs; restart count, exit and OOM state detect a dead test Vault. |
+| **P3 — shed, don't die** | `acceptanceEvidence.P3.shedding`, top-level `shedding` | Counts real 503s, their time-to-503 p95, every `Retry-After`, in-flight completions and post-drain readmission. `no 503 seen` is explicitly distinct from a failed harness run. |
+| **P5 — locked means locked** | `acceptanceEvidence.P5.lockedCallEvidence`, `credentialAndLockActions` | Calls during lock must fail fast as locked and must not carry a credential fingerprint; recovery latency and post-unlock calls are included. |
+| **P7 — no secret leaks** | `acceptanceEvidence.P7.secretMarkerLeaked`, `assertions.failures`, `cleanup` | The unique synthetic marker is scanned in Vault, upstream and runner logs; the report contains no marker or raw credential. Reaching a report means the scan found no leak. |
+| **P8 — normal busy proxy** | `acceptanceEvidence.P8.normalBusy`, `normalBusyP8Proxy.pgPoolPressure` | Mixes metadata, credential-injected execute and status calls. Pool samples come only from new Vault `[VaultVitals]` lines; `sampledMetrics` and the percentile `count` show how many actual samples were available. An empty count is `n/a`, not zero pressure. |
 
-A JSON report on stdout, then a short text table. The JSON includes:
+The normal `VaultVitals` sampler logs every 10 seconds. If a short P8 wave contains no new sample, its pool pressure is reported as `n/a`; no repeated stale metric is passed off as a new sample. `requestReceivedToUpstreamConnectMs` is unavailable on the shipped entrypoint because the harness-only ingress timing route is intentionally not installed; latency fields sourced from actual Vault call timings remain available.
 
-- `normalBusyP8Proxy.pgPoolPressure`: `pgPoolWaitingP95`, `pgPoolWaitingMax`, `pgPoolIdleMin`, plus `deadlineExceededCalls` and `timeoutCalls`.
-- `vaultTelemetry` (parsed from the Vault's own `[VaultCallTiming]` and `[VaultVitals]` lines in `docker logs`): DB pool wait p50/p95/max, credential lookup p50/p95, cache hit/miss counters if present, upstream-headers and total p50/p95, peak RSS.
-- `container.duringRun`: restart count, exit code and OOM state from `docker inspect` before the harness stops the Vault (any of these fails the run).
-- `shedding`: 503 count, worst-wave time-to-503 p95, every `Retry-After` value, in-flight completion and readmission per wave.
-- `credentialAndLockActions`: every call before and after each change, with only request ID, status, error code and the SHA-256 fingerprint the upstream received.
-- `assertions.failures`: every acceptance failure observed. Safety checks (stale credential, served while revoked/locked, secret leak) stop the run immediately; performance findings are recorded and set exit code 1 so before/after numbers stay comparable.
+## CI and local verification
 
-## Safety and hygiene
+The focused characterization coverage has three acceptance areas: (1) exact preload allowlisting for initial and connect-retry resolution plus fallback to the production resolver (including startup validation of Node flags and the memory cap), (2) private/loopback rejection by `ValidatedUpstreamResolver` without preload, and (3) a generated Dockerfile/tag/cleanup list that cannot point at `latest` or packaging. A separate cleanup behavior check proves that only this run's containers, networks, volumes and image are removed. Areas 1 and 3 fail against the prior launcher, which had no derived-image builder or preload hook; the cleanup test fails if its scoped cleanup API is missing or wrong. Area 2 is intentionally a control that also passes on the prior code; it goes red if the shipped resolver's private-address guard is removed. Keep them fast; the per-PR budget is 60 seconds.
 
-- **Synthetic secrets only.** Every synthetic credential contains a random `SYNTHETIC_SECRET_MARKER_<hex>`. The synthetic upstream stores only `sha256:` fingerprints of the `Authorization` value it received. On exit, the runner scans the Vault's container logs, the upstream's log and its own event log plus report for the marker and fails, naming only the log source, if it is found.
-- **Containers:** every container (Vault, PostgreSQL, one-shot `psql` and namespace probes) is named `<name-prefix>-*`, uses `--restart=no`, joins the runner's network namespace (no named network) and stores PostgreSQL data on tmpfs (no volume). The Vault runs with the shipped image's 768 MiB memory limit. Cleanup runs once on success, failure, Ctrl-C or SIGTERM: stop and remove the Vault and PostgreSQL, then force-remove anything still carrying the prefix, verify none remain, and delete the run's scratch folder under `/mnt/worktrees/_scratch/<name-prefix>`.
-- **Entrypoint:** the image's own entrypoint runs unchanged (root setup, then its privilege drop to the given UID:GID). The earlier `--user` + `--cap-drop=ALL` launcher broke that privilege drop; it is gone. Only `--security-opt=no-new-privileges` is added.
-- **No test-only preload.** No `NODE_OPTIONS --import` hook is used. Instead the container command is a mounted, read-only launcher (`ImageVaultLauncher.mjs`) that imports the image's own built `dist` modules and starts from the image's own `loadConfig()`, so every setting passed with `--vault-env` takes effect.
+| CI check | What it proves / disposition |
+|---|---|
+| `agent-tests` | Runs the focused Vault characterization specs with agent tests; required green on the final PR head. |
+| `Vault quick typecheck` | Type-checks the changed Vault load-harness sources; required green. |
+| `architecture-guard`, `license-scan`, `changes` | Repository boundary, source headers/license and change metadata checks; required green. |
+| `image` | Image workflow; must be read on the final head, but this PR does not edit the packaged image pin. |
+| `typecheck`, `agent-tests-full` | Known red on the main base; compare against the same-base run and do not attribute unchanged failures to this PR. |
+| `CLA` | Skipped by repository workflow selection for this PR. |
 
-### Why a launcher is still needed
+Read every check on the final PR head. Local focused Vitest runs and deliberate-break runs were not run in the worker because the sparse checkout has no `node_modules`; CI is the executable test path. Areas 1 and 3 fail against the old launcher (missing preload/derived-image behavior); the private-address control deliberately passes the old code and would fail only if its production guard were removed.
 
-The production entrypoint (`dist/index.js`) correctly refuses upstream targets that resolve to loopback or private addresses. The synthetic upstream must listen on loopback inside the test namespace, so the real entrypoint cannot reach it. The launcher replaces only that target validation (`TestOnlyUpstreamPolicy` routes the one `api.openai.com` origin to the synthetic listener), wraps the process in a deny-by-default socket boundary (`TestOnlyEgressBoundary`: only the synthetic upstream and the run's own PostgreSQL), and verifies the pinned image commit, Node runtime flags, network namespace and enforced 768 MiB cgroup before it opens the database.
-
-**Caveat for before/after comparisons:** the launcher composes the server from `dist/app.js` (`VaultApplication`) with its own HTTPS server. Anything the image wires only in `dist/index.js` (server-level timeouts, connection limits, admission attached to the raw server rather than the Express app) is not exercised. If Part 2 puts admission or limits there, move it into `VaultApplication` or extend the launcher before trusting the shedding numbers.
+Do not run a local full test suite, full typecheck or build. A Docker smoke may run only where the Sulla Docker tools and Docker CLI work; it uses synthetic resources only. The smoke was not run in this worker because no Docker CLI is available here. No real Vault container, Vault data, Desktop process, host Mac or production image is touched.
