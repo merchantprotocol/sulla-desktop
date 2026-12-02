@@ -71,7 +71,7 @@ describe('IpcController channel registration', () => {
     ['chat artifacts', ipc => new ChatArtifactsIpcController(ipc, { service: () => ({}) as any, readGuard: guard as any, getArtifactById: vi.fn(), getHistoryByThread: vi.fn() }), ['chat-artifacts:list', 'chat-artifacts:get', 'chat-artifacts:open-file', 'chat-artifacts:get-by-id', 'chat-artifacts:save', 'chat-artifacts:close', 'chat-artifacts:focus', 'chat-artifacts:reopen', 'chat-artifacts:retry-files-registration']],
     ['bookmarks', ipc => new BookmarksIpcController(ipc, { bookmarks: {} as any, configureArtifactSync: vi.fn(), listDockerLinks: vi.fn(), isAppWindow: () => true }), ['bookmarks:list', 'bookmarks:create', 'bookmarks:update', 'bookmarks:delete', 'bookmarks:move', 'bookmarks:docker-links']],
     ['message bus', ipc => new MessageBusIpcController(ipc, { bus: () => ({ dispatch: vi.fn(), setOutboundListener: vi.fn() }), allWebContents: () => [], send: vi.fn(), log: vi.fn() }), ['message-bus:connect']],
-    ['usage', ipc => new UsageIpcController(ipc, { summary: vi.fn(), activeContractorId: vi.fn() }), ['usage:summary']],
+    ['usage', ipc => new UsageIpcController(ipc, { summary: vi.fn(), agentThreadSummary: vi.fn(), activeContractorId: vi.fn() }), ['usage:summary', 'usage:agent-thread-summary']],
     ['bundles', ipc => new SullaBundleIpcController(ipc, { install: vi.fn(), publish: vi.fn() }, log), ['bundles-install-from-marketplace', 'bundles-publish', 'bundles-publish-bulk-from-dir']],
     ['patch revert', ipc => new SullaPatchIpcController(ipc, { readFile: vi.fn(), writeFile: vi.fn() }, log), ['patch:revert']],
   ];
@@ -300,6 +300,19 @@ describe('IpcController delegation', () => {
     new UsageIpcController(ipc, { summary, activeContractorId: async() => { throw new Error('offline') } }).register();
     expect(await ipc.invoke('usage:summary', {}, { hours: 24 })).toBe('ok');
     expect(summary).toHaveBeenCalledWith(24, 'default');
+  });
+
+  it('usage: resolves one agent-thread summary through its injected lookup', async() => {
+    const ipc = new FakeIpc();
+    const summary = {
+      threadId: 'agent-thread', provider: null, turns: 0, inputTokens: 0, freshInputTokens: 0,
+      cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0,
+      estimatedCostUsd: 0, cacheHitRate: 0, newSessions: 0, resumedSessions: 0,
+    };
+    const agentThreadSummary = vi.fn(async() => summary);
+    new UsageIpcController(ipc, { summary: vi.fn(), agentThreadSummary, activeContractorId: vi.fn() }).register();
+    expect(await ipc.invoke('usage:agent-thread-summary', {}, 'agent-thread')).toBe(summary);
+    expect(agentThreadSummary).toHaveBeenCalledExactlyOnceWith('agent-thread');
   });
 
   it('bundles: recipes publish by extensionId; install errors return { error }', async() => {

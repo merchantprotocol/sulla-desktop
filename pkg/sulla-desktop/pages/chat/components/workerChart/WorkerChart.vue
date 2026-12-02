@@ -91,6 +91,7 @@
         v-if="controller.isPopoverOpen"
         :id="controller.popoverId"
         :agent="controller.activePopoverAgent"
+        :usage-thread-id="controller.activePopoverAgent?.usageThreadId"
         :selected="controller.selected"
         :ready="controller.ready"
         :page-hidden="controller.hidden"

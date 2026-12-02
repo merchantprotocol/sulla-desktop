@@ -228,6 +228,20 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(mapper.chartRoot(projection, 'root')?.children?.[0].model).toBe('gpt-6.2-sol');
   });
 
+  it('maps usage lookups to the actual chat thread instead of the chart row key', () => {
+    // risk: thread isolation — jobId:taskIndex is a chart key, not the provider usage thread.
+    const rootWorker = new RowFactory().create('job-1:0', 'root-chat', null, 'worker-chat');
+    const child = new RowFactory().create('job-2:0', 'root-chat', rootWorker.key, 'child-chat');
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const projection = presenter.project(snapshot(1, [rootWorker, child]), 'root-chat', at);
+    const chart = mapper.chartRoot(projection, 'root-chat')!;
+
+    expect(chart).toMatchObject({ id: 'chat:root-chat', usageThreadId: 'root-chat' });
+    expect(chart.children?.[0]).toMatchObject({ id: 'job-1:0', usageThreadId: 'worker-chat' });
+    expect(chart.children?.[0].children?.[0]).toMatchObject({ id: 'job-2:0', usageThreadId: 'child-chat' });
+  });
+
   it('bins a recent first-observed count at the real last-action timestamp without blipping it', () => {
     // risk: recent work must not disappear when a popup opens, and must not become a live avatar burst
     vi.useFakeTimers();
