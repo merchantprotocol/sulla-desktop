@@ -99,7 +99,7 @@ export class LateDecisionAnswerHandler {
     const who = this.answererLabels.label(record.answeredBy ?? { kind: 'human' });
     const when = new Date(record.settledAt ?? Date.now()).toISOString();
     const questions = (record.questions ?? []).map((question, index) => {
-      const options = question.options.map((option, i) =>
+      const options = (question.options ?? []).map((option, i) =>
         `${ i + 1 }. ${ option.label }${ option.description ? ` — ${ option.description }` : '' }`);
       return [question.question, options.length ? `Options:\n${ options.join('\n') }` : 'Options: none',
         `Answer: ${ answers[index].selected.join(', ') }`].join('\n');
