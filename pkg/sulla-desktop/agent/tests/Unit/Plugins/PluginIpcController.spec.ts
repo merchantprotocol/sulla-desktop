@@ -21,9 +21,9 @@ class FakeIpc {
 let harness: PluginBridgeHarness;
 afterEach(() => harness?.cleanup());
 
-async function setup(extraFiles: Record<string, string> = {}) {
+async function setup(extraFiles: Record<string, string> = {}, declared: any[] = ['chat.agents.read'], granted?: any[]) {
   harness = new PluginBridgeHarness();
-  await harness.install(['chat.agents.read'], undefined, extraFiles);
+  await harness.install(declared, granted, extraFiles);
   const ipc = new FakeIpc();
   const trustedHosts = new Set<unknown>();
   const guests = new Map<number, PluginGuestCandidate>();
@@ -116,6 +116,25 @@ describe('PluginIpcController lifecycle', () => {
     await ipc.invoke('plugins:install', { sender: host }, { ticketId: 'preview-ticket-1' });
     expect(install).toHaveBeenCalledWith('preview-ticket-1');
     await expect(ipc.invoke('plugins:install', { sender: host }, { templateId: 'tpl-1', consentPermHash: 'sha256:forged' })).rejects.toThrow(/ticketId/);
+  });
+
+  // risk: permissions — Undo can restore only a declared permission from the stored consent set.
+  it('restores a previously consented grant and denies out-of-consent or inactive permissions', async() => {
+    const { ipc, host } = await setup({}, ['chat.agents.read', 'chat.results.read'], ['chat.agents.read']);
+    await ipc.invoke('plugins:grants-revoke', { sender: host }, { id: PLUGIN_ID, permission: 'chat.agents.read' });
+    expect(harness.permissions.check(PLUGIN_ID, 'chat.agents.read')).toBe(false);
+
+    await expect(ipc.invoke('plugins:grants-restore', { sender: host }, { id: PLUGIN_ID, permission: 'chat.results.read' }))
+      .rejects.toMatchObject({ code: 'permission_denied' });
+    const grants = await ipc.invoke('plugins:grants-restore', { sender: host }, { id: PLUGIN_ID, permission: 'chat.agents.read' }) as any;
+    expect(grants.permissions).toEqual(['chat.agents.read']);
+    expect(grants.consentedPermissions).toEqual(['chat.agents.read']);
+    expect(grants).toEqual(await ipc.invoke('plugins:grants-get', { sender: host }, { id: PLUGIN_ID }));
+    expect(harness.permissions.check(PLUGIN_ID, 'chat.agents.read')).toBe(true);
+
+    await ipc.invoke('plugins:set-enabled', { sender: host }, { id: PLUGIN_ID, enabled: false });
+    await expect(ipc.invoke('plugins:grants-restore', { sender: host }, { id: PLUGIN_ID, permission: 'chat.agents.read' }))
+      .rejects.toMatchObject({ code: 'permission_denied' });
   });
 
   // risk: irreversible side effects — uninstall stops the plugin, closes views, removes its files and storage

@@ -130,12 +130,13 @@ export class PluginEventHub {
       for (const topic of topics) {
         const targets = bound.filter(view => view.threadId === threadId && this.deliverable(view, topic));
         if (!targets.length) continue;
+        const generations = new Map(targets.map(view => [view.viewId, this.deps.permissions.generation(view.pluginId)]));
         let data: unknown;
         try { data = await this.load(topic, threadId) } catch (error) {
           logger.warn(`[PluginEventHub] ${ topic } refresh failed: ${ error instanceof Error ? error.message : String(error) }`);
           continue;
         }
-        for (const view of targets) this.send(view, topic, data, threadId);
+        for (const view of targets) this.send(view, topic, data, threadId, generations.get(view.viewId));
       }
     }
     if (this.themePending) {
@@ -185,9 +186,10 @@ export class PluginEventHub {
   }
 
   /** Re-checks the binding after the async load: the view may have been re-bound or revoked meanwhile. */
-  private send(view: PluginBoundView, topic: PluginBridgeTopic, data: unknown, threadId: string): void {
+  private send(view: PluginBoundView, topic: PluginBridgeTopic, data: unknown, threadId: string, expectedGeneration?: number): void {
     const current = this.deps.views.list(item => item.viewId === view.viewId)[0];
     if (!current || current.threadId !== threadId || current.pluginId !== view.pluginId || !this.deliverable(current, topic)) return;
+    if (expectedGeneration !== undefined && this.deps.permissions.generation(current.pluginId) !== expectedGeneration) return;
     const key = this.key(view.viewId, topic);
     const serialized = JSON.stringify(data);
     if (this.lastSent.get(key) === serialized) return;

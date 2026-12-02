@@ -89,6 +89,14 @@ export class PluginLifecycleService {
     }
   }
 
+  async restore(id: string, permission: PluginPermission): Promise<PluginGrants> {
+    try {
+      return await this.permissions.restore(id, permission);
+    } finally {
+      this.notifier.changed();
+    }
+  }
+
   preview(templateId: string): Promise<PluginInstallPreview> {
     return this.installer.preview(templateId);
   }

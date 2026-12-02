@@ -12,7 +12,10 @@ import type { PluginPermission } from './PluginPermissions';
 export interface PluginGrants {
   /** Permission-set hash of the manifest the user consented to. */
   permHash:    string;
+  /** Current effective grants, after user revocations. */
   permissions: PluginPermission[];
+  /** Original consent set; retained across revokes so Undo can restore only prior consent. */
+  consentedPermissions?: PluginPermission[];
 }
 
 export interface PluginListItem {
@@ -37,6 +40,7 @@ export interface PluginListItem {
 export interface PluginSetEnabledPayload { id: string; enabled: boolean }
 export interface PluginIdPayload { id: string }
 export interface PluginGrantRevokePayload { id: string; permission: PluginPermission }
+export interface PluginGrantRestorePayload { id: string; permission: PluginPermission }
 
 export interface PluginInstallPreviewPayload { templateId: string }
 export interface PluginInstallPreview {

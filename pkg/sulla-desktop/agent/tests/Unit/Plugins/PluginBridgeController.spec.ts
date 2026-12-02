@@ -12,6 +12,12 @@ import type { AgentRow, DecisionsList, FileItem } from '@pkg/shared/plugins/Plug
 let harness: PluginBridgeHarness;
 afterEach(() => harness?.cleanup());
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done });
+  return { promise, resolve };
+}
+
 async function setup(declared = ['chat.agents.read', 'chat.decisions.read', 'chat.files.read', 'chat.navigate', 'storage'] as any[], granted?: any[]) {
   harness = new PluginBridgeHarness();
   await harness.install(declared, granted);
@@ -171,6 +177,55 @@ describe('PluginBridgeController navigation', () => {
   it('rejects a missing id as invalid_params', async() => {
     const h = await setup();
     expect(await h.code('view-a', 'navigate.toMessage', {})).toBe('invalid_params');
+  });
+});
+
+describe('PluginBridgeController permission races', () => {
+  // risk: permissions — an in-flight read must not answer after revoke, even if Undo re-grants it.
+  it('denies a request whose permission generation changed while its data read was pending', async() => {
+    const h = await setup();
+    const pending = deferred<AgentRow[]>();
+    h.data.agents = () => pending.promise;
+    const request = h.call('view-a', 'chat.agents.list');
+
+    await h.lifecycle.revoke(PLUGIN_ID, 'chat.agents.read');
+    await h.lifecycle.restore(PLUGIN_ID, 'chat.agents.read');
+    pending.resolve([agentRow('job-a:0', THREAD_A)]);
+
+    await expect(request).rejects.toMatchObject({ code: 'permission_denied' });
+  });
+
+  // risk: permissions — revoke/restore during ownership lookup must not send a stale navigation.
+  it('does not navigate after its permission generation changed during ownership lookup', async() => {
+    const h = await setup();
+    let resolveOwnership!: (owned: boolean) => void;
+    h.data.owns = () => new Promise<boolean>(resolve => { resolveOwnership = resolve });
+    const request = h.call('view-a', 'navigate.toDecision', { decisionId: 'd1' });
+
+    await h.lifecycle.revoke(PLUGIN_ID, 'chat.navigate');
+    await h.lifecycle.restore(PLUGIN_ID, 'chat.navigate');
+    resolveOwnership(true);
+
+    await expect(request).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(h.host.sent).toEqual([]);
+  });
+
+  // risk: permissions — an async push must not leak stale data after revoke/restore.
+  it('suppresses a pending push across revoke and restore even after the guest resubscribes', async() => {
+    const h = await setup();
+    expect(h.registry.subscribe('view-a', 'chat.agents')).toBe('ok');
+    const pending = deferred<AgentRow[]>();
+    h.data.agents = () => pending.promise;
+    h.agentsChanged();
+    const flushing = h.events.flush();
+
+    await h.lifecycle.revoke(PLUGIN_ID, 'chat.agents.read');
+    await h.lifecycle.restore(PLUGIN_ID, 'chat.agents.read');
+    expect(h.registry.subscribe('view-a', 'chat.agents')).toBe('ok');
+    pending.resolve([agentRow('job-a:0', THREAD_A)]);
+    await flushing;
+
+    expect(h.registry.events.filter(event => event.topic === 'chat.agents')).toEqual([]);
   });
 });
 

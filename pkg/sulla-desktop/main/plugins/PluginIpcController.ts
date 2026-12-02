@@ -11,7 +11,7 @@ import type { PluginHostPage, PluginViewHosts } from './PluginViewHosts';
 
 import type { IpcController, IpcRegistrar } from '@pkg/main/ipc/IpcController';
 import type {
-  PluginBindViewPayload, PluginGrantRevokePayload, PluginIdPayload, PluginInstallPayload,
+  PluginBindViewPayload, PluginGrantRestorePayload, PluginGrantRevokePayload, PluginIdPayload, PluginInstallPayload,
   PluginInstallPreviewPayload, PluginProjectionPayload, PluginSetEnabledPayload, PluginUnbindViewPayload,
 } from '@pkg/shared/plugins/PluginHostIpc';
 import { PLUGIN_VIEW_SLOTS, type PluginViewSlot } from '@pkg/shared/plugins/PluginManifest';
@@ -73,6 +73,7 @@ export class PluginIpcController implements IpcController {
     this.handle('plugins:uninstall', (input: PluginIdPayload) => lifecycle.uninstall(this.id(input?.id)));
     this.handle('plugins:grants-get', (input: PluginIdPayload) => lifecycle.grants(this.id(input?.id)));
     this.handle('plugins:grants-revoke', (input: PluginGrantRevokePayload) => lifecycle.revoke(this.id(input?.id), input?.permission));
+    this.handle('plugins:grants-restore', (input: PluginGrantRestorePayload) => lifecycle.restore(this.id(input?.id), input?.permission));
     this.handle('plugins:install-preview', (input: PluginInstallPreviewPayload) => lifecycle.preview(this.text(input?.templateId, 'templateId')));
     this.handle('plugins:install', (input: PluginInstallPayload) => lifecycle.install(this.text(input?.ticketId, 'ticketId')));
     this.handle('plugins:bind-view', (input: PluginBindViewPayload, event) => { this.bind(input, event) });
