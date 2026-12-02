@@ -31,7 +31,8 @@
           <option v-for="option in options" :key="option.id" :value="option.id">{{ option.label }}</option>
         </select>
         <span v-else id="teams-agent-model">{{ agent.modelLabel ?? 'Default' }}</span>
-        <small v-if="agent.modelId && agent.modelStatus && agent.modelStatus !== 'ready'" class="model-status">Routing {{ agent.modelStatus }}</small>
+        <small v-if="agent.modelPending" class="model-status">Pending model change · not live</small>
+        <small v-else-if="agent.modelId && agent.modelStatus && agent.modelStatus !== 'ready'" class="model-status">Routing {{ agent.modelStatus }}</small>
       </section>
       <section>
         <strong>Cost tier</strong>

@@ -8,6 +8,8 @@ export interface TeamsGraphAgent {
   modelLabel?: string;
   /** Compact model name shown on the node; the full label remains in its tooltip and accessible name. */
   modelChipLabel?: string;
+  modelAvailability?: 'ready' | 'waiting' | 'unavailable';
+  modelPending?: boolean;
 }
 
 export interface TeamsGraphMembership {
@@ -52,6 +54,13 @@ export class TeamsGraphLayout {
     const label = node.modelChipLabel || node.modelLabel || (node.missing ? 'Missing' : 'Default');
     const visibleCharacters = 20;
     return label.length > visibleCharacters ? `${label.slice(0, visibleCharacters).trimEnd()}…` : label;
+  }
+
+  modelAvailabilityText(node: GraphNode): string {
+    if (node.modelPending) return 'Pending model change (not live)';
+    if (node.modelAvailability === 'waiting') return 'Model waiting';
+    if (node.modelAvailability === 'unavailable') return 'Model unavailable';
+    return '';
   }
 
   constructor(agents: readonly TeamsGraphAgent[], memberships: readonly TeamsGraphMembership[], visibleIds?: readonly string[]) {
