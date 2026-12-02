@@ -2,6 +2,9 @@
 <template>
   <section class="teams-list" aria-label="Teams">
     <p v-if="!teams.length" class="summary">No teams to show.</p>
+    <p v-if="!editsLocked && editUnavailableReason" class="summary edit-unavailable" role="status">
+      {{ editUnavailableReason }}
+    </p>
     <article
       v-for="team in teams"
       :key="team.leadSlug"
@@ -16,7 +19,7 @@
         <span class="status" :class="status(team.leadSlug)">{{ status(team.leadSlug) }}</span>
         <span v-if="editingLead === team.leadSlug" class="editing-label">Editing</span>
         <button
-          v-else-if="!editsLocked && editor.agent(team.leadSlug)?.editVersionId && !editor.isUnrestricted(team)"
+          v-else-if="!editsLocked && editor.editAvailability(team).canEdit"
           type="button"
           :aria-label="'Edit team ' + team.leadSlug"
           @click="setEditing(team.leadSlug)"
@@ -135,6 +138,7 @@ const emit = defineEmits<{
 }>();
 
 const editor = computed(() => new TeamsListEditor(props.agents, props.modelsByAgent));
+const editUnavailableReason = computed(() => editor.value.editUnavailableReason(props.teams));
 const editingLead = ref<string | null>(null);
 const addingMember = ref(false);
 const addPicker = ref<HTMLSelectElement[]>();
