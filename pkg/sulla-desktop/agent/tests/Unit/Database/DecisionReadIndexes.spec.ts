@@ -20,6 +20,10 @@ class DecisionIndexFixture {
     return index;
   }
 
+  async advisoryLocks() {
+    return (await this.db.query("SELECT objid FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()")).rows;
+  }
+
   async seed() {
     await this.db.exec(`
       INSERT INTO human_decisions (id, session_id, status, updated_at, record)
@@ -56,14 +60,22 @@ describe('concurrent decision read indexes', () => {
     await expect(fixture.db.exec(`CREATE UNIQUE INDEX CONCURRENTLY ${rank} ON human_decisions(status)`))
       .rejects.toMatchObject({ code: '23505' });
     expect(await fixture.index(rank)).toMatchObject({ valid: false });
-    await DecisionReadIndexes.up(fixture.client);
+    // An index expression error late in this attempt must not leave the session lock held.
+    await fixture.db.exec(`INSERT INTO human_decisions (id,session_id,status,record) VALUES
+      ('malformed','s','pending','{"kind":"question","createdAt":"invalid","route":{"authority":"any"}}')`);
+    await expect(DecisionReadIndexes.up(fixture.client)).rejects.toMatchObject({ code: '22P02' });
+    expect(await fixture.advisoryLocks()).toEqual([]);
     const built = await fixture.index(rank);
     expect(built).toMatchObject({ valid: true, unique: false });
+    await fixture.db.exec("DELETE FROM human_decisions WHERE id='malformed'");
     await DecisionReadIndexes.up(fixture.client);
+    expect(await fixture.advisoryLocks()).toEqual([]);
+    expect(await fixture.index('idx_human_decisions_open_routed')).toMatchObject({ valid: true });
     expect(await fixture.index(rank)).toEqual(built);
 
     await DecisionReadIndexes.down(fixture.client);
     await DecisionReadIndexes.down(fixture.client);
+    expect(await fixture.advisoryLocks()).toEqual([]);
     expect(await fixture.index(rank)).toBeUndefined();
     expect(await fixture.index('human_decisions_status')).toMatchObject({ valid: true });
     expect((await fixture.db.query('SELECT id FROM human_decisions ORDER BY id')).rows).toEqual([{ id: 'a' }, { id: 'b' }]);
