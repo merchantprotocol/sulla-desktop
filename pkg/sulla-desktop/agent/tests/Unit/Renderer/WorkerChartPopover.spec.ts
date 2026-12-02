@@ -44,7 +44,7 @@ const usageSummary = (threadId: string, cacheReadTokens = 8) => ({
   estimatedCostUsd: 0.2, cacheHitRate: 0.8, newSessions: 1, resumedSessions: 0,
 });
 
-const popoverProps = (usageThreadId: string) => ({
+const popoverProps = (usageThreadId?: string) => ({
   id: 'worker-chart-popover',
   agent: { id: 'job-1:0', usageThreadId, name: 'Worker', initials: 'W', state: 'working' as const },
   usageThreadId,
@@ -98,8 +98,8 @@ describe('WorkerChartPopover', () => {
     expect(usageInvoke).toHaveBeenCalledExactlyOnceWith('usage:agent-thread-summary', 'worker-thread');
   });
 
-  it('refreshes only the selected thread every 30 seconds and clears the timer on unmount', async() => {
-    // risk: freshness and resource lifecycle — selected usage must update within 30s without leaking a timer.
+  it('refreshes only the selected thread every 25 seconds and clears the timer on unmount', async() => {
+    // risk: freshness and resource lifecycle — selected usage refreshes with IPC headroom and leaves no timer behind.
     vi.useFakeTimers();
     usageInvoke.mockResolvedValue(usageSummary('worker-thread'));
     wrapper = mount(WorkerChartPopover, { props: popoverProps('worker-thread') });
@@ -107,7 +107,7 @@ describe('WorkerChartPopover', () => {
 
     expect(usageInvoke).toHaveBeenCalledExactlyOnceWith('usage:agent-thread-summary', 'worker-thread');
     expect(wrapper.find('.worker-chart__tokens-rows').text()).toContain('8');
-    vi.advanceTimersByTime(30_000);
+    vi.advanceTimersByTime(25_000);
     await flushPromises();
     expect(usageInvoke).toHaveBeenCalledTimes(2);
 
@@ -116,6 +116,20 @@ describe('WorkerChartPopover', () => {
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(60_000);
     expect(usageInvoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses an empty summary without querying or throwing when a chart node has no thread id', async() => {
+    // risk: missing identity — root or incomplete nodes must not dereference a null usage summary.
+    const errors: unknown[] = [];
+    wrapper = mount(WorkerChartPopover, {
+      props: popoverProps(undefined),
+      global: { config: { errorHandler: error => { errors.push(error) } } },
+    });
+    await flushPromises();
+
+    expect(wrapper.exists()).toBe(true);
+    expect(errors).toHaveLength(0);
+    expect(usageInvoke).not.toHaveBeenCalled();
   });
 
   it('ignores an older thread response after the selected chart node changes', async() => {

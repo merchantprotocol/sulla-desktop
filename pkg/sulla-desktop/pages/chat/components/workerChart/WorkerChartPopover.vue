@@ -134,7 +134,10 @@ const emptyUsage = computed(() => ({
   cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0,
   estimatedCostUsd: 0, cacheHitRate: 0, newSessions: 0, resumedSessions: 0,
 } satisfies AgentThreadTokenUsageSummary));
-const usage = computed(() => tokenUsage.value?.threadId === props.usageThreadId ? tokenUsage.value : emptyUsage.value);
+const usage = computed<AgentThreadTokenUsageSummary>(() => {
+  const current = tokenUsage.value;
+  return current && props.usageThreadId && current.threadId === props.usageThreadId ? current : emptyUsage.value;
+});
 const hasUsage = computed(() => usage.value.turns > 0);
 const isCodex = computed(() => usage.value.provider === 'codex');
 const isMixed = computed(() => usage.value.provider === 'mixed');
@@ -205,7 +208,7 @@ watch(() => [props.selected, props.usageThreadId] as const, ([selected, threadId
   tokenUsage.value = null;
   if (!selected || !threadId) return;
   void refreshUsage(threadId);
-  usageRefreshTimer = setInterval(() => { void refreshUsage(threadId) }, 30_000);
+  usageRefreshTimer = setInterval(() => { void refreshUsage(threadId) }, 25_000);
 }, { immediate: true });
 
 const stateLabel = computed(() => {
