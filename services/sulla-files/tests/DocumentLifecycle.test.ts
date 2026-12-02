@@ -68,7 +68,12 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
   }
   async function promptDocument(path = CODING_MANAGER_PROMPT_PATH, targetCollection = systemCollectionId) {
     const fileId = (await pool.query(`INSERT INTO files(collection_id,path,created_by_type,created_by_id) VALUES($1,$2,'user','human-1') RETURNING id`, [targetCollection, path])).rows[0].id as string;
-    const v1 = await addVersion(fileId, 'user', null, targetCollection); const v2 = await addVersion(fileId, 'agent-run', null, targetCollection);
+    const v1 = await addVersion(fileId, 'user', null, targetCollection);
+    // Migration 038 deliberately leaves every Sulla Use Cases version as a draft, including a
+    // human-created bootstrap version. Publish the base through the lifecycle transaction so
+    // receipt tests review the real published pointer and occurrence rather than an assumed v1.
+    await publication.publish(fileId, human, { explicitVersionId:v1 });
+    const v2 = await addVersion(fileId, 'agent-run', null, targetCollection);
     return { fileId, v1, v2 };
   }
   const version = async(id:string) => (await pool.query('SELECT * FROM file_versions WHERE id=$1', [id])).rows[0];
