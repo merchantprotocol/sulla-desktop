@@ -55,8 +55,8 @@ class PublisherClientTransport implements AgentStateTransport {
   private listener?: (event: unknown, snapshot: AgentStateSnapshot) => void;
   constructor(private readonly read: () => Promise<unknown>) {}
   invoke(channel: string): Promise<unknown> { return channel === 'agents:state-snapshot' ? this.read() : Promise.resolve({ ok: true }) }
-  on(_channel: string, listener: (event: unknown, snapshot: AgentStateSnapshot) => void): unknown { this.listener = listener }
-  removeListener(): unknown { this.listener = undefined }
+  on(_channel: string, listener: (event: unknown, snapshot: AgentStateSnapshot) => void): unknown { this.listener = listener; return undefined }
+  removeListener(): unknown { this.listener = undefined; return undefined }
   push(snapshot: AgentStateSnapshot): void { this.listener?.({}, snapshot) }
 }
 
