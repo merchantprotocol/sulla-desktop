@@ -136,7 +136,7 @@ describe('conversation_servers agent tools', () => {
     expect(fixture.calls.some(call => call.method === 'GET' && call.path === '/conversation-servers?scope=joined')).toBe(true);
     expect(fixture.calls.find(call => call.method === 'POST')).toMatchObject({
       path: '/conversation-servers/server-1/channels/channel-1/messages',
-      body: { senderAgentId: 'reg-agent-local', recipientAgentId: 'reg-remote', body: 'hello', kind: 'a2a' },
+      body: { agentId: 'reg-agent-local', recipientAgentId: 'reg-remote', body: 'hello', kind: 'a2a' },
     });
   });
 
