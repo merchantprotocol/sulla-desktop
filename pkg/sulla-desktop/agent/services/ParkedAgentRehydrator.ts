@@ -14,7 +14,7 @@ import type { LaunchModelPrecedence } from '../languagemodels/modelPrecedence';
 
 export interface ParkedAgentIdentity { job: AgentJob; task: AgentJobTask; taskIndex: number; agentId: string; modelPrecedence: LaunchModelPrecedence; }
 export interface RuntimeWakeRecoveryClaim { jobId: string; taskIndex: number; generation: number; threadId: string }
-export interface ParkedJobReader { findByTaskThread(threadId: string): Promise<AgentJob | undefined>; }
+export interface ParkedJobReader { findByTaskThread(threadId: string): Promise<AgentJob | undefined>; job?(jobId: string): Promise<AgentJob | undefined>; }
 export interface AgentDefinitionReader { findBySlug(slug: string): Promise<{ enabled?: boolean; status?: string; model_choice?: import('../languagemodels/modelRoutingTypes').AgentModelChoice | null } | null>; }
 
 /**
@@ -54,11 +54,13 @@ export class ParkedAgentRehydrator {
    * this task from rehydration (or vice versa — a sibling parking must not
    * stop a still-running task from being recognised as recovered).
    */
-  async resolve(threadId: string, deliveringDecision = false, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<ParkedAgentIdentity | null> {
-    const job = await this.jobs.findByTaskThread(threadId);
+  async resolve(threadId: string, deliveringDecision = false, wakeClaim?: RuntimeWakeRecoveryClaim, exact?: RuntimeWakeRecoveryClaim): Promise<ParkedAgentIdentity | null> {
+    const job = exact ? await this.jobs.job?.(exact.jobId) : await this.jobs.findByTaskThread(threadId);
     if (!job || ['stopped', 'failed', 'completed'].includes(job.status)) return null;
-    const taskIndex = job.tasks.findIndex(task => task.threadId === threadId);
+    const taskIndex = exact?.taskIndex ?? job.tasks.findIndex(task => task.threadId === threadId);
     const task = job.tasks[taskIndex];
+    if (exact && (job.jobId !== exact.jobId || task?.threadId !== exact.threadId || exact.threadId !== threadId ||
+      (task.generation ?? 1) !== exact.generation || task.returnedAt || task.status !== 'parked')) return null;
     const matchesWakeClaim = Boolean(wakeClaim && job.status === 'running' && job.visibility !== 'tab' && task &&
       task.status === 'running' && !task.returnedAt && (task.visibility ?? job.visibility) !== 'tab' &&
       wakeClaim.jobId === job.jobId && wakeClaim.taskIndex === taskIndex && wakeClaim.threadId === threadId &&
@@ -67,6 +69,7 @@ export class ParkedAgentRehydrator {
     const agentId = String(task.agentId || job.parentAgentId || '').trim();
     const definition = agentId ? await this.definitions.findBySlug(agentId) : null;
     if (!agentId || !definition || !definition.enabled || definition.status === 'archive') {
+      if (exact) return null; // Do not fail a job through a stale decision timer.
       const message = `Agent "${ agentId || '(missing)' }" was removed or disabled; this parked job cannot wake.`;
       await this.fail(job.jobId, message);
       this.notifyFailure(job, message);

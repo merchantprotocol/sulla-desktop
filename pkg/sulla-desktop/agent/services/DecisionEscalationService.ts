@@ -105,7 +105,8 @@ export class DecisionEscalationService {
     if (holder.kind !== 'agent') return false;
     const now = this.clock();
     if (reason === 'timeout' && (route.holderDeadline == null || route.holderDeadline > now)) return false;
-    if (reason === 'passed' && (!actor || actor.kind !== 'agent' || actor.threadId !== holder.threadId)) return false;
+    if (reason === 'passed' && (!actor || actor.kind !== 'agent' || actor.threadId !== holder.threadId ||
+      await this.holderLiveness(record, holder) !== 'available')) return false;
     const action = reason === 'passed' ? 'passed' : reason;
     const history = this.history(holder, action, now, note ?? (actor?.kind === 'agent' ? actor.note : undefined));
     const next = Math.min(route.holderIndex + 1, route.chain.length - 1);

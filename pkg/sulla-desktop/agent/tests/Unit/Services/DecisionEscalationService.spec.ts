@@ -302,21 +302,24 @@ describe('DecisionEscalationService', () => {
         questions: [{ question: 'Choose?', options: [{ label: 'A' }] }],
       });
       const current = (await harness.store.findById(requested.record.id))!;
-      expect(current.route).toMatchObject({ holderIndex: 1, history: [expect.objectContaining({ threadId: 'parent', action: 'unavailable' })] });
-      expect(harness.delivery.delivered.map(delivery => delivery.holder)).toEqual(['root-chat']);
-      expect(current.route!.holderDeadline).toBe(harness.now + DecisionEscalationService.DELIVERY_WINDOW_MS);
+      expect(current.route).toMatchObject({ holderIndex: 2, history: [
+        expect.objectContaining({ threadId: 'parent', action: 'unavailable' }),
+        expect.objectContaining({ threadId: 'root-chat', action: 'unavailable' }),
+      ] });
+      expect(harness.delivery.delivered).toHaveLength(0);
+      expect(current.route!.holderDeadline).toBeNull();
     }
   });
 
-  it('routes a delegated child question to its parent, wakes that holder, and delivers the parent answer to the child task', async() => {
-    // risk: identity and delivery — a child must not ask as the root chat, and its parent answer must reach the exact child job/task.
+  it('does not deliver or authorize a delegated parent replacement on the same thread', async() => {
+    // risk: authority — a matching thread and slot do not authenticate a reopened parent.
     const childTask: AgentJobTaskTarget = {
       jobId: 'child-job', taskIndex: 3, jobStatus: 'running', taskStatus: 'running', threadId: 'child-thread',
       parentThreadId: 'parent-thread', parentChannel: 'parent-channel', parentJobId: 'parent-job', parentTaskIndex: 1, agentId: 'codex-sol-worker', spawnMode: 'async',
     };
     const parentTask: AgentJobTaskTarget = {
       jobId: 'parent-job', taskIndex: 1, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread',
-      parentThreadId: 'root-chat', parentChannel: 'root-channel', agentId: 'coding-manager', parentJobId: null,
+      parentThreadId: 'root-chat', parentChannel: 'root-channel', agentId: 'coding-manager', parentJobId: null, generation: 1,
     };
     const tasks = new Map<string, AgentJobTaskTarget>([
       ['child-thread', childTask],
@@ -336,13 +339,16 @@ describe('DecisionEscalationService', () => {
       questions: [{ question: 'Which route?', options: [{ label: 'A' }, { label: 'B' }] }],
     });
     const record = (await harness.store.findById(requested.record.id))!;
-    expect(record.route).toMatchObject({ authority: 'any', holderIndex: 0 });
+    expect(record.route).toMatchObject({ authority: 'any', holderIndex: 2 });
     expect(record.route?.chain[0]).toMatchObject({
       threadId: 'parent-thread', channel: 'parent-channel', agentId: 'coding-manager', jobId: 'parent-job', taskIndex: 1, kind: 'agent',
     });
-    expect(harness.delivery.jobMessages).toHaveLength(1);
-    expect(harness.delivery.jobMessages[0]).toMatchObject({ jobId: 'parent-job', taskIndex: 1, waitForWake: false, messageKind: 'decision' });
-    expect(harness.delivery.jobMessages[0].message).toContain(`[Decision from codex-sol-worker (decision ${ record.id })]`);
+    expect(harness.delivery.jobMessages).toHaveLength(0);
+    expect(harness.delivery.delivered).toHaveLength(0);
+    // Simulate a persisted route from before the fix and reopen its parent in
+    // the same job, slot and thread. The registered tool must still refuse it.
+    tasks.set('parent-thread', { ...parentTask, generation: 2 });
+    harness.store.put({ ...record, route: { ...record.route!, holderIndex: 0, history: [], deliveredAt: 100 } });
 
     const registry = new ToolRegistry();
     registry.registerManifests(agentToolManifests.filter(manifest => manifest.name === 'answer_decision'));
@@ -364,17 +370,13 @@ describe('DecisionEscalationService', () => {
     try {
       const worker = await registry.createToolForCategory('agents', 'answer_decision');
       await expect(worker.callWithVerifiedSession('parent-thread', { decisionId: record.id, action: 'answer', answers }))
-        .resolves.toMatchObject({ success: true });
+        .resolves.toMatchObject({ success: false });
     } finally { resolvePort.mockRestore(); resolveAgentPort.mockRestore() }
     expect(await harness.store.findById(record.id)).toMatchObject({
-      status: 'answered', answerDelivery: 'delivered', answeredBy: { kind: 'agent', threadId: 'parent-thread' }, answers,
+      status: 'pending', route: { holderIndex: 2 },
     });
-    expect(harness.askerMessages).toHaveLength(1);
-    expect(harness.askerMessages[0]).toMatchObject({ jobId: 'child-job', taskIndex: 3 });
-    expect(JSON.parse(harness.askerMessages[0].message.split('\n')[1])).toMatchObject({
-      answeredBy: { kind: 'agent', agentId: 'coding-manager', threadId: 'parent-thread' },
-      questions: answers,
-    });
+    expect(harness.askerMessages).toHaveLength(0);
+    expect(harness.delivery.delivered).toHaveLength(0);
   });
 
   it('skips a holder without answer_decision, re-delivers a missing startup notice, and advances an overdue one', async() => {

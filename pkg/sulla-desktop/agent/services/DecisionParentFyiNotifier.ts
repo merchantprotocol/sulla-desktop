@@ -18,7 +18,7 @@ export interface DecisionParentFyiMailbox {
 
 export interface DecisionParentFyiDelivery {
   askerForThread(threadId: string): Promise<AgentJobTaskTarget | null>;
-  parentMailbox(asker: AgentJobTaskTarget, verified?: boolean): Promise<DecisionParentFyiMailbox | null>;
+  parentMailbox(asker: AgentJobTaskTarget): Promise<DecisionParentFyiMailbox | null>;
   queueAgentMessage(target: AgentJobTaskTarget, message: string, messageKind: 'decision-fyi'): Promise<void>;
   enqueueChatQuietly(channel: string, threadId: string, entry: PendingCompletion): boolean | Promise<boolean>;
 }
@@ -34,11 +34,14 @@ export class DecisionParentFyiNotifier {
   ) {}
 
   async notify(record: DecisionRecord, originalAsker?: AgentJobTaskTarget): Promise<void> {
+    // Verified question lineage is suitable for human card placement, not
+    // for delivering a private note into a thread- or slot-only mailbox.
+    if (record.questionOrigin === 'delegated' || record.askerCustody || originalAsker) return;
     if (!this.isHumanOnly(record) || !this.rememberAttempt(record.id)) return;
     try {
-      const asker = originalAsker ?? (record.questionOrigin ? null : await this.delivery.askerForThread(record.conversationId));
+      const asker = record.questionOrigin ? null : await this.delivery.askerForThread(record.conversationId);
       if (!asker || !this.isLive(asker) || !asker.parentChannel || !asker.parentThreadId) return;
-      const parent = await this.delivery.parentMailbox(asker, !!originalAsker);
+      const parent = await this.delivery.parentMailbox(asker);
       if (!parent?.seesOtherAgents) return;
       const notice = this.notice(record, asker);
       if (parent.task) {
@@ -98,7 +101,7 @@ class RuntimeDecisionParentFyiDelivery implements DecisionParentFyiDelivery {
     return AgentJobMessagingModel.taskForThread(threadId);
   }
 
-  async parentMailbox(asker: AgentJobTaskTarget, verified?: boolean): Promise<DecisionParentFyiMailbox | null> {
+  async parentMailbox(asker: AgentJobTaskTarget): Promise<DecisionParentFyiMailbox | null> {
     const parentThreadId = asker.parentThreadId;
     const channel = asker.parentChannel;
     if (!parentThreadId || !channel) return null;
@@ -106,20 +109,11 @@ class RuntimeDecisionParentFyiDelivery implements DecisionParentFyiDelivery {
     const { GraphRegistry } = await import('./GraphRegistry');
     const parentGraph = GraphRegistry.get(parentThreadId);
     const { AgentJobMessagingModel } = await import('../database/models/AgentJobMessagingModel');
-    let task: AgentJobTaskTarget | null = null;
-    if (!verified) task = await AgentJobMessagingModel.taskForThread(parentThreadId);
-    else if (asker.parentJobId && asker.parentTaskIndex != null) {
-      const { PendingDecisionRepository } = await import('../repositories/PendingDecisionRepository');
-      const { postgresClient } = await import('../database/PostgresClient');
-      task = await new PendingDecisionRepository(postgresClient).parentForDecision({
-        jobId: asker.parentJobId, taskIndex: asker.parentTaskIndex, threadId: parentThreadId,
-      });
-    }
-    if (verified && !task && asker.parentJobId !== null) return null;
+    const task = await AgentJobMessagingModel.taskForThread(parentThreadId);
     if (task && (!['running', 'parked'].includes(task.jobStatus) || !['running', 'parked'].includes(task.taskStatus))) return null;
     if (!task && !parentGraph) return null;
 
-    const runtimeAwareness = verified && task ? undefined : parentGraph?.state?.metadata?.agentAwareness;
+    const runtimeAwareness = parentGraph?.state?.metadata?.agentAwareness;
     let setting: { agent_awareness?: boolean | null; agentAwareness?: boolean | null } | null =
       typeof runtimeAwareness === 'boolean' ? { agent_awareness: runtimeAwareness } : null;
     const parentAgentId = task ? task.agentId : parentGraph?.state?.metadata?.agentId;

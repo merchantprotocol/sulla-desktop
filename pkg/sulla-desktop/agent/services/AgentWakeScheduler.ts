@@ -49,7 +49,9 @@ export class AgentWakeScheduler {
     const prior = this.timers.get(key);
     if (prior) clearTimeout(prior);
     const timer = setTimeout(() => {
-      this.fire(wait.jobId, wait.taskIndex).catch(err => console.error(`[AgentWakeScheduler] Wake for ${ key } failed:`, err));
+      if (this.timers.get(key) !== timer) return;
+      this.timers.delete(key);
+      this.fire(wait).catch(err => console.error(`[AgentWakeScheduler] Wake for ${ key } failed:`, err));
     }, Math.max(0, wait.wakeAt.getTime() - this.now()));
     timer.unref?.();
     this.timers.set(key, timer);
@@ -62,19 +64,29 @@ export class AgentWakeScheduler {
     this.timers.delete(key);
   }
 
-  private async fire(jobId: string, taskIndex: number): Promise<void> {
-    const key = `${ jobId }:${ taskIndex }`;
-    this.cancel(jobId, taskIndex);
+  private async fire(wait: AgentTaskWait): Promise<void> {
+    const { jobId, taskIndex, decision } = wait;
+    const slot = `${ jobId }:${ taskIndex }`;
+    const key = decision?.token ?? slot;
     const signal = this.stopping.signal;
     try { await this.beforeClaim(signal) } catch (error: any) {
       if (error?.name === 'AbortError' || signal.aborted) return;
       // No durable claim or attempt has been spent while infrastructure is unavailable.
-      this.schedule({ jobId, taskIndex, wakeAt: new Date(this.now() + AgentWakeScheduler.RETRY_DELAY_MS), reason: '', state: 'scheduled' });
+      if (!this.timers.has(slot)) this.schedule({ ...wait, wakeAt: new Date(this.now() + AgentWakeScheduler.RETRY_DELAY_MS) });
       return;
     }
     if (signal.aborted) return;
-    const claimed = await this.waits.claim(jobId, taskIndex);
-    if (!claimed) return;
+    const claimed = decision ? await this.waits.claim(jobId, taskIndex, decision) : await this.waits.claim(jobId, taskIndex);
+    if (!claimed) {
+      if (decision && !this.timers.has(slot)) {
+        const pending = await this.waits.pending(jobId, taskIndex);
+        // A local timer can fire just before the database clock reaches due time.
+        if (!signal.aborted && !this.timers.has(slot) && pending?.decision?.token === decision.token && pending.wakeAt.getTime() > this.now() - 1_000) {
+          this.schedule({ ...pending, wakeAt: new Date(Math.max(pending.wakeAt.getTime(), this.now() + 1_000)) });
+        }
+      }
+      return;
+    }
     let delivered = false;
     try {
       delivered = (await this.wake(claimed)) !== false;
@@ -89,7 +101,8 @@ export class AgentWakeScheduler {
     // keeping it claimed strands the parked task with nothing left to wake it.
     const attempts = (this.failedAttempts.get(key) ?? 0) + 1;
     const retryAt = new Date(this.now() + AgentWakeScheduler.RETRY_DELAY_MS * attempts);
-    const released = await this.waits.release(jobId, taskIndex, retryAt);
+    const released = decision ? await this.waits.release(jobId, taskIndex, retryAt, decision) : await this.waits.release(jobId, taskIndex, retryAt);
+    if (!released) { this.failedAttempts.delete(key); return }
     if (attempts >= AgentWakeScheduler.MAX_ATTEMPTS) {
       // Stop retrying in this process, but leave the wait scheduled so the
       // next app start tries again instead of losing it.
@@ -98,6 +111,6 @@ export class AgentWakeScheduler {
       return;
     }
     this.failedAttempts.set(key, attempts);
-    if (released) this.schedule(released);
+    if (!this.timers.has(slot)) this.schedule(released);
   }
 }

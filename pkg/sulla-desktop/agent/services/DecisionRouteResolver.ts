@@ -84,11 +84,12 @@ export class DecisionRouteResolver {
   /** Missing, finished, stopped or pruned parent jobs are unavailable at advance time. */
   async liveness(entry: DecisionRouteEntry, askerThreadId?: string, chain?: DecisionRouteEntry[], holderIndex?: number, origin?: 'ordinary' | 'delegated', custody?: DecisionAskerCustody): Promise<'available' | 'unavailable'> {
     if (entry.kind === 'human') return 'available';
+    // The persisted lineage can scope human cards, but an answer tool caller
+    // presents only a thread, not the original parent's execution identity.
+    if (origin === 'delegated' || custody) return 'unavailable';
     const child = holderIndex && holderIndex > 0 ? chain?.[holderIndex - 1] : undefined;
-    const childTask = origin
-      ? !child && custody ? await this.tasks.taskForCustody?.(custody) : null
-      : child?.kind === 'agent' ? await this.taskForThread(child.threadId)
-        : askerThreadId ? await this.taskForThread(askerThreadId) : null;
+    const childTask = origin ? null : child?.kind === 'agent' ? await this.taskForThread(child.threadId)
+      : askerThreadId ? await this.taskForThread(askerThreadId) : null;
     const childSpawnMode = child?.spawnMode ?? childTask?.spawnMode;
     if (childSpawnMode === 'sync') return 'unavailable';
     if (!entry.jobId) return 'available';

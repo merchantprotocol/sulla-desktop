@@ -73,7 +73,7 @@ function question(id: string, task: boolean): DecisionRecord {
 describe('DecisionParentFyiNotifier', () => {
   afterEach(() => { messaging.messages = []; vi.restoreAllMocks() });
 
-  it('queues one FYI for approvals, task questions, and consent, but none for a plain question', async() => {
+  it('keeps legacy approval and consent FYIs without mailing verified questions by slot', async() => {
     // risk: authority — parents must know a human-only decision is pending without gaining approval authority.
     const delivery = new FyiDelivery();
     const { service: decisionService, notifier } = serviceWith(delivery);
@@ -93,7 +93,19 @@ describe('DecisionParentFyiNotifier', () => {
     });
     await notifier.notify(approval(approvalRecord.id));
 
-    expect(delivery.queueAgentMessage).toHaveBeenCalledTimes(3);
+    expect(delivery.queueAgentMessage).toHaveBeenCalledTimes(2);
+    expect(delivery.enqueueChatQuietly).not.toHaveBeenCalled();
+  });
+
+  it('does not enqueue a verified decision FYI to a replacement on the same parent thread', async() => {
+    // risk: privacy — a new generation is not the original FYI recipient.
+    const delivery = new FyiDelivery();
+    delivery.parent = { ...delivery.parent!, task: { ...parentTask, generation: 2 } };
+    const notifier = new DecisionParentFyiNotifier(delivery);
+    await notifier.notify({ ...question('replacement-fyi', true), questionOrigin: 'delegated',
+      askerCustody: { jobId: asker.jobId, taskIndex: asker.taskIndex, threadId: 'child-thread', generation: 1 } },
+    { ...asker, parentJobId: parentTask.jobId, parentTaskIndex: parentTask.taskIndex });
+    expect(delivery.queueAgentMessage).not.toHaveBeenCalled();
     expect(delivery.enqueueChatQuietly).not.toHaveBeenCalled();
   });
 

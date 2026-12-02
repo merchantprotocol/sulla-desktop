@@ -177,6 +177,7 @@ describe('persistent questions', () => {
     expect(park).toHaveBeenCalledOnce();
     expect(park.mock.calls[0][0]).toEqual(custody);
     expect(park.mock.calls[0][1].reason).toContain(receipt.record.id);
+    expect(park.mock.calls[0][2]).toBe(receipt.record.id);
   });
   it('wakes a parked ask_user_question task through its durable job mailbox after an answer', async() => {
     const f = fixture(); let taskStatus = 'running'; let waitReason = '';

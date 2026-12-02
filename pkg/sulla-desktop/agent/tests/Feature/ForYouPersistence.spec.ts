@@ -31,6 +31,46 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   }
   beforeAll(async() => { await db.initialize() });
   afterAll(async() => { await db.dispose() });
+  it.each([true, false])('serializes a decision answer against park (answer first: %s)', async(answerFirst) => {
+    // risk: liveness — an already answered decision must not park the same generation.
+    const id = `decision-park-order-${ answerFirst }`;
+    const custody = { jobId: id, taskIndex: 0, threadId: id, generation: 1 };
+    const running = [{ threadId: id, status: 'running', generation: 1 }];
+    const parked = [{ ...running[0], status: 'parked' }];
+    const record = question(id, id, { status: 'pending', questionOrigin: 'delegated', askerCustody: custody, payload: { answerRoute: 'inbox' } });
+    await insert(record);
+    await db.query('INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES($1,$2,1,$3::jsonb)', [id, 'running', JSON.stringify(running)]);
+    const waits = new AgentTaskWaitRepository({ query: db.query.bind(db) } as any);
+    const wait = { jobId: id, taskIndex: 0, wakeAt: new Date(1), reason: 'decision wait', state: 'scheduled' as const,
+      decision: { id, token: id, threadId: id, generation: 1 } };
+    const park = (repository = waits) => repository.scheduleWithCustody(wait, custody, running, parked, 'parked');
+    const settle = (repository = decisions) => repository.recordJobAnswer(record, [{ question: 'Choose?', selected: ['A'] }]);
+
+    if (answerFirst) {
+      // Keep the answer uncommitted while park is submitted on another connection.
+      let parking!: Promise<boolean>;
+      await db.transaction(async tx => {
+        const repository = new PendingDecisionRepository({ query: async (sql, args) => (await tx.query(sql, args)).rows, transaction: db.transaction.bind(db) });
+        expect(await settle(repository)).toMatchObject({ status: 'answered' });
+        parking = park();
+      });
+      expect(await parking).toBe(false);
+      expect(await waits.pending(id, 0)).toBeNull();
+    } else {
+      let answering!: ReturnType<typeof settle>;
+      await db.transaction(async tx => {
+        const repository = new AgentTaskWaitRepository({ query: async (sql: string, args: unknown[]) => (await tx.query(sql, args)).rows } as any);
+        expect(await park(repository)).toBe(true);
+        answering = settle();
+      });
+      expect(await answering).toMatchObject({ status: 'answered' });
+      const claimed = await waits.claim(id, 0, wait.decision);
+      expect(claimed).toMatchObject({ state: 'claimed' });
+      expect(await waits.isCurrentDecisionWake(claimed!)).toBe(false);
+    }
+    expect(await db.query('SELECT status FROM agent_jobs WHERE job_id=$1', [id])).toEqual([{ status: answerFirst ? 'running' : 'parked' }]);
+  });
+
   it('does not change the timer or state when the observed asker generation has rolled over', async() => {
     // risk: custody — a delayed park must not suspend a replacement or overwrite its timer.
     const waits = new AgentTaskWaitRepository({ query: db.query.bind(db) } as any);
@@ -45,15 +85,36 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await waits.schedule(timer);
     // Supply the fresh row as the state mutation would, but retain the stale verified caller.
     const parked = [{ ...replacement[0], status: 'parked' }];
-    const request = { ...timer, reason: 'stale original' };
+    const decision = { id: 'park-rollover-decision', threadId: custody.threadId, generation: 1, token: 'old' };
+    await insert(question(decision.id, custody.threadId, { status: 'pending', askerCustody: custody }));
+    const request = { ...timer, reason: 'stale original', decision };
     expect(await waits.scheduleWithCustody(request, custody, replacement, parked, 'parked')).toBe(false);
     expect(await waits.pending(custody.jobId, 0)).toEqual(timer);
     expect(await db.query('SELECT status,tasks FROM agent_jobs WHERE job_id=$1', [custody.jobId])).toEqual([{ status: 'running', tasks: replacement }]);
-    expect(await waits.scheduleWithCustody({ ...timer, reason: 'verified replacement' }, { ...custody, generation: 2 }, replacement, parked, 'parked')).toBe(true);
-    expect((await waits.pending(custody.jobId, 0))?.reason).toBe('verified replacement');
-    expect(await db.query('SELECT status,tasks FROM agent_jobs WHERE job_id=$1', [custody.jobId])).toEqual([{ status: 'parked', tasks: parked }]);
+    const nextCustody = { ...custody, generation: 2 };
+    const nextDecision = { ...decision, id: 'park-rollover-new-decision', token: 'new', generation: 2 };
+    await insert(question(nextDecision.id, custody.threadId, { status: 'pending', askerCustody: nextCustody }));
+    expect(await waits.scheduleWithCustody({ ...timer, reason: 'verified replacement', decision: nextDecision }, nextCustody, replacement, parked, 'parked')).toBe(true);
+    expect(await waits.claim(custody.jobId, 0, decision)).toBeNull();
+    expect(await waits.claim(custody.jobId, 0)).toBeNull();
+    const claimed = await waits.claim(custody.jobId, 0, nextDecision);
+    expect(claimed).toMatchObject({ state: 'claimed', decision: nextDecision });
+    expect(await waits.release(custody.jobId, 0, timer.wakeAt, decision)).toBeNull();
+    expect(await waits.isCurrentDecisionWake(claimed!)).toBe(true);
+    expect(await waits.release(custody.jobId, 0, new Date(Date.now() + 60_000), nextDecision)).not.toBeNull();
+    expect(await waits.claim(custody.jobId, 0, nextDecision)).toBeNull();
+    const due = await waits.release(custody.jobId, 0, timer.wakeAt, nextDecision);
+    expect(due).toBeNull(); // release cannot modify a scheduled timer
+    await db.query('UPDATE agent_task_waits SET wake_at=$2 WHERE job_id=$1', [custody.jobId, timer.wakeAt]);
+    const inFlight = await waits.claim(custody.jobId, 0, nextDecision);
+    await db.query('UPDATE agent_jobs SET tasks=$2::jsonb WHERE job_id=$1', [custody.jobId, JSON.stringify([{ ...parked[0], generation: 3 }])]);
+    expect(await waits.isCurrentDecisionWake(inFlight!)).toBe(false);
+    expect(await waits.transitionDecisionWake(inFlight!, parked, replacement, 'running', 'parked')).toBe(false);
+    expect(await waits.release(custody.jobId, 0, timer.wakeAt, nextDecision)).not.toBeNull();
+    expect(await waits.claim(custody.jobId, 0, nextDecision)).toBeNull();
+
   });
-  it('keeps each question and FYI with its exact original parent, while an ordinary answer stays in the shared chat', async() => {
+  it('places each human card with its original parent chat without sending an unverified agent FYI', async() => {
     // risk: privacy — two delegated executions and an ordinary turn can share a thread ID.
     const threadId = 'aliased-question-chat';
     for (const [jobId, parent] of [['alias-a', 'parent-a'], ['alias-b', 'parent-b']]) {
@@ -80,7 +141,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(a).toMatchObject({ questionOrigin: 'delegated', cardConversationId: 'parent-a', cardChannel: 'parent-a-channel', relatedConversationIds: [threadId, 'parent-a'] });
     expect(b).toMatchObject({ questionOrigin: 'delegated', cardConversationId: 'parent-b', cardChannel: 'parent-b-channel', relatedConversationIds: [threadId, 'parent-b'] });
     expect(ordinary).toMatchObject({ questionOrigin: 'ordinary', cardConversationId: threadId, relatedConversationIds: [threadId] });
-    expect(queueFyi.mock.calls).toEqual([['parent-a-channel', 'parent-a', expect.any(Object)], ['parent-b-channel', 'parent-b', expect.any(Object)]]);
+    expect(queueFyi).not.toHaveBeenCalled();
     await decisions.preserveAncestry('parent-a');
     expect((await decisions.listForConversation('parent-a')).map(row => row.id)).toEqual([a.id]);
     expect((await decisions.listForConversation('parent-b')).map(row => row.id)).toEqual([b.id]);

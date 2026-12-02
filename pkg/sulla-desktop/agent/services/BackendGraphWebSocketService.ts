@@ -22,6 +22,7 @@ import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
+import type { AgentTaskWait } from '../app/Repositories/AgentTaskWaitRepository';
 import { agentWaitProvider } from './AgentWaitServices';
 import { RunActivity } from './RunActivity';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
@@ -366,6 +367,31 @@ export class BackendGraphWebSocketService {
       heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt,
     }, undefined, undefined, options);
     return receipt === 'accepted';
+  }
+
+  /** Decision timeouts cannot use the slot/thread-only generic wake path. */
+  async wakeDecisionTimer(wait: AgentTaskWait): Promise<boolean> {
+    const decision = wait.decision;
+    if (!decision) return true;
+    const { threadId, generation } = decision;
+    const job = await agentJobProvider.jobs.job(wait.jobId);
+    if (!job || !await agentWaitProvider.repository.isCurrentDecisionWake(wait)) return true;
+    const channel = job.parentChannel ?? 'sulla-desktop';
+    const message = `[Wait complete]\n${ wait.reason }`;
+    const state = GraphRegistry.get(threadId)?.state;
+    if (this.hasParentInputRun(channel, threadId, state)) {
+      const owner = state?.metadata?.modelDecisionTask;
+      if (!owner || owner.jobId !== wait.jobId || owner.taskIndex !== wait.taskIndex || owner.threadId !== threadId ||
+        owner.generation !== generation) return false;
+      const injected = this.injectActiveParentInput(channel, threadId, 'orchestrator', message,
+        { source: 'agent_wait_timer', inputSource: 'system', jobId: wait.jobId, taskIndex: wait.taskIndex }, []);
+      if (injected && (agentJobLifecycle.hasLiveWaiter(threadId) || state?.metadata?.delegatedRunActive)) agentJobLifecycle.wake(threadId);
+      return injected;
+    }
+    const receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
+      message, threadId, undefined, job.tasks[wait.taskIndex]?.agentId, 'system', { source: 'agent_wait_timer' },
+      undefined, undefined, undefined, wait);
+    return receipt === 'accepted' || !await agentWaitProvider.repository.isCurrentDecisionWake(wait);
   }
 
   /** Returns true when the wake actually dispatched a turn, false when a live run is already in flight. */
@@ -2181,7 +2207,7 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
+  private dispatchToAgent(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, decisionTimer?: AgentTaskWait): Promise<AgentInboxDeliveryReceipt> {
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
@@ -2233,7 +2259,7 @@ export class BackendGraphWebSocketService {
           ...heartbeat,
           canDispatch: () => !controller.signal.aborted && !agentExecutionReadiness.draining && heartbeat.canDispatch?.() === true,
         };
-        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat);
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat, decisionTimer);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
@@ -2250,12 +2276,12 @@ export class BackendGraphWebSocketService {
     return run;
   }
 
-  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
+  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, decisionTimer?: AgentTaskWait): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     let startedAnswers: DecisionAnswerDeliveryInput[] = [];
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
-    if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
+    if ((decisionTurn || decisionTimer) && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
     const automatedMessage = heartbeat || metadata?.source === 'orchestrator_job_message' ||
       (metadata?.source === 'agent_inbox' && inputSource === 'system');
     if (automatedMessage && threadIdFromMsg && await parkedAgentRehydrator.isTerminalDelegatedThread(threadIdFromMsg)) {
@@ -2331,9 +2357,9 @@ export class BackendGraphWebSocketService {
     // duration rather than lying 'parked' while it is actually executing.
     let wakeTurnToRepark: { jobId: string; taskIndex: number } | undefined;
 
-    const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
+    const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat || decisionTimer) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
     const assertDecisionOwner = () => {
-      if (relaySignal?.aborted || ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted))
+      if (relaySignal?.aborted || ((decisionTurn || restartTurn || decisionTimer) && (!isCurrentRun() || runAbort?.signal.aborted))
         || (heartbeat && runAbort?.signal.aborted)) {
         const interrupted = new Error(heartbeat ? 'Heartbeat interrupted' : 'Answer delivery interrupted'); interrupted.name = 'AbortError'; throw interrupted;
       }
@@ -2341,7 +2367,10 @@ export class BackendGraphWebSocketService {
 
     try {
       const wakeClaim = restartTurn ? metadata?.runtimeWakeRecovery as RuntimeWakeRecoveryClaim | undefined : undefined;
-      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim);
+      const timerOwner = decisionTimer?.decision && { jobId: decisionTimer.jobId, taskIndex: decisionTimer.taskIndex,
+        threadId: decisionTimer.decision.threadId, generation: decisionTimer.decision.generation };
+      const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim, timerOwner);
+      if (decisionTimer && (!timerOwner || !parkedIdentity || !await agentWaitProvider.repository.isCurrentDecisionWake(decisionTimer))) return 'deferred';
       const graphAgentId = parkedIdentity?.agentId ?? agentId;
       if (answerInputs.some(answer => answer.expectedMixedReceiver && answer.expectedMixedReceiver !== graphAgentId)) return 'deferred';
       if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
@@ -2351,10 +2380,17 @@ export class BackendGraphWebSocketService {
           || (metadata?.delegatedJobId
             ? parkedIdentity?.job.jobId !== metadata.delegatedJobId || parkedIdentity?.taskIndex !== metadata.delegatedTaskIndex
             : !!parkedIdentity))) return 'deferred';
+      const timerGraph = decisionTimer && GraphRegistry.get(threadId);
+      const existingTimerOwner = timerGraph && timerGraph.state.metadata.modelDecisionTask;
+      if (timerGraph && (!existingTimerOwner || existingTimerOwner.jobId !== timerOwner?.jobId ||
+        existingTimerOwner.taskIndex !== timerOwner?.taskIndex || existingTimerOwner.threadId !== timerOwner?.threadId ||
+        existingTimerOwner.generation !== timerOwner?.generation)) return 'deferred';
       const result = await GraphRegistry.getOrCreateAgentGraph(graphAgentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
-      if (decisionTurn || restartTurn) {
+      if (decisionTimer && (this.hasParentInputRun(channelId, threadId, state) ||
+        (timerGraph && timerGraph.state !== state) || GraphRegistry.get(threadId)?.state !== state)) return 'deferred';
+      if (decisionTurn || restartTurn || decisionTimer) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
         runAbort = new AbortService();
@@ -2373,6 +2409,12 @@ export class BackendGraphWebSocketService {
         }
       }
 
+      if (decisionTimer) {
+        if (!await agentWaitProvider.transitionDecisionWake(decisionTimer, 'parked')) return 'deferred';
+        wakeTurnToRepark = { jobId: decisionTimer.jobId, taskIndex: decisionTimer.taskIndex };
+        relayAbortBridge = new AbortSignalBridge(agentJobProvider.service.ensureTaskAbortSignal(decisionTimer.jobId, decisionTimer.taskIndex), runAbort!);
+        assertDecisionOwner();
+      }
       if (parkedIdentity) parkedAgentRehydrator.apply(state, parkedIdentity);
       this.observeDefaultSullaChat({
         channelId, threadId, agentId: parkedIdentity?.agentId ?? agentId, humanSend: !!metadata?.humanSend || metadata?.workerMappingNewHumanTurn === true,
@@ -2475,7 +2517,7 @@ export class BackendGraphWebSocketService {
       // block unless the turn completes the job via return_result. Checked
       // on the task, not the job's rollup status: a sibling task can keep
       // the job itself 'running' while this one task is individually parked.
-      if (parkedIdentity && parkedIdentity.task.status === 'parked') {
+      if (!decisionTimer && parkedIdentity && parkedIdentity.task.status === 'parked') {
         await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
         wakeTurnToRepark = { jobId: parkedIdentity.job.jobId, taskIndex: parkedIdentity.taskIndex };
         assertDecisionOwner();
@@ -2495,7 +2537,7 @@ export class BackendGraphWebSocketService {
       // tabs sharing the same WebSocket channel can run in parallel.
       // Rapid double-sends from the same tab still get coalesced because
       // they share a thread id.
-      if ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted)) return 'deferred';
+      if ((decisionTurn || restartTurn || decisionTimer) && (!isCurrentRun() || runAbort?.signal.aborted)) return 'deferred';
       const prior = this.activeAborts.get(abortKey);
       if (prior && prior !== runAbort) {
         try {
@@ -2582,6 +2624,13 @@ export class BackendGraphWebSocketService {
       const humanSend = metadata?.humanSend as HumanSendDispatch | undefined;
       if (humanSend && this.cancelledHumanSend(channelId, threadId, humanSend)) return 'deferred';
 
+      if (decisionTimer && timerOwner) {
+        const job = await agentJobProvider.jobs.job(timerOwner.jobId);
+        const task = job?.tasks[timerOwner.taskIndex];
+        assertDecisionOwner();
+        if (task?.status !== 'running' || task.threadId !== threadId || (task.generation ?? 1) !== timerOwner.generation ||
+          task.returnedAt || GraphRegistry.get(threadId)?.state !== state) return 'deferred';
+      }
       DeferredStallInput.beginDispatch(state);
       if (deferredStalls.length) state.messages.push({
         id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
@@ -2795,7 +2844,14 @@ export class BackendGraphWebSocketService {
             // only acts while the job is still 'running', so this is a no-op then).
             // A return_result made during the turn is settled and delivered here
             // instead: no spawn_agent runner is left to hand it to the parent.
-            if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
+            if (wakeTurnToRepark && decisionTimer?.decision) {
+              const current = await agentJobProvider.jobs.job(decisionTimer.jobId);
+              const task = current?.tasks[decisionTimer.taskIndex];
+              if (task && task.threadId === decisionTimer.decision.threadId && (task.generation ?? 1) === decisionTimer.decision.generation) {
+                if (!task.returnedAt || !await returnedTaskSettlement.settle(decisionTimer.jobId, decisionTimer.taskIndex))
+                  await agentWaitProvider.transitionDecisionWake(decisionTimer, 'running');
+              }
+            } else if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
           } finally {
             // Settlement can fail, and ordinary turns can be superseded
             // during its awaits. Only release this turn's own bookkeeping.

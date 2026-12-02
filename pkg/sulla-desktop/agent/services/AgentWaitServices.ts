@@ -6,7 +6,7 @@ import { waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { AgentTaskParkingService } from './AgentTaskParkingService';
 import { AgentWakeScheduler } from './AgentWakeScheduler';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
-import { AgentTaskWaitRepository } from '../app/Repositories/AgentTaskWaitRepository';
+import { AgentTaskWaitRepository, type AgentTaskWait } from '../app/Repositories/AgentTaskWaitRepository';
 import { postgresClient } from '../database/PostgresClient';
 import { getJob } from '../tools/agents/jobRegistry';
 
@@ -19,6 +19,10 @@ export class AgentWaitServiceProvider {
   constructor() {
     this.repository = new AgentTaskWaitRepository(postgresClient);
     this.scheduler = new AgentWakeScheduler(this.repository, async(wait) => {
+      if (wait.decision) {
+        const { getBackendGraphWebSocketService } = await import('./BackendGraphWebSocketService');
+        return getBackendGraphWebSocketService().wakeDecisionTimer(wait);
+      }
       const job = await getJob(wait.jobId);
       const task = job?.tasks[wait.taskIndex];
       // Nothing left to wake: the task already resumed, settled or was stopped.
@@ -36,6 +40,18 @@ export class AgentWaitServiceProvider {
         return AgentTaskParkingService.parkedJob(current, wait);
       }, next => this.repository.scheduleWithCustody(wait, custody, previousTasks, next.tasks, next.status)));
     });
+  }
+
+  async transitionDecisionWake(wait: AgentTaskWait, from: 'parked' | 'running'): Promise<boolean> {
+    let previousTasks: unknown[] = [];
+    return Boolean(await agentJobProvider.states.mutateJob(wait.jobId, current => {
+      const task = current.tasks[wait.taskIndex];
+      if (task?.status !== from || task.threadId !== wait.decision?.threadId ||
+        (task.generation ?? 1) !== wait.decision?.generation || task.returnedAt) return undefined;
+      previousTasks = current.tasks;
+      const status = from === 'parked' ? 'running' : 'parked';
+      return { ...current, waitingOnChildren: 0, tasks: current.tasks.map((entry, index) => index === wait.taskIndex ? { ...entry, status } : entry) };
+    }, next => this.repository.transitionDecisionWake(wait, previousTasks, next.tasks, next.status, from)));
   }
 
   async cancel(jobId: string, taskIndex: number): Promise<boolean> {

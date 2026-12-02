@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
 import type { DelegatedDecisionCustody } from '../database/models/AgentJobMessagingModel';
 import type { AgentTaskWait, AgentTaskWaitRepository } from '../app/Repositories/AgentTaskWaitRepository';
 import type { AgentWaitRequest } from './AgentWaitRequest';
@@ -28,10 +29,12 @@ export class AgentTaskParkingService {
   constructor(private readonly waits: AgentTaskWaitRepository, private readonly parkTask: (wait: AgentTaskWaitRepository extends never ? never : { jobId: string; taskIndex: number; reason: string; wakeAt: Date }) => Promise<boolean>, private readonly scheduler: AgentWakeScheduler,
     private readonly parkWithCustody?: (wait: AgentTaskWait, custody: DelegatedDecisionCustody) => Promise<boolean>) {}
 
-  async parkVerified(custody: DelegatedDecisionCustody, request: AgentWaitRequest): Promise<boolean> {
+  async parkVerified(custody: DelegatedDecisionCustody, request: AgentWaitRequest, decisionId: string): Promise<boolean> {
     const wait = { jobId: custody.jobId, taskIndex: custody.taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
-    if (!await this.parkWithCustody?.(wait, custody)) return false;
-    this.scheduler.schedule(wait);
+    const decision = { token: randomUUID(), id: decisionId, threadId: custody.threadId, generation: custody.generation };
+    const verifiedWait = { ...wait, decision };
+    if (!await this.parkWithCustody?.(verifiedWait, custody)) return false;
+    this.scheduler.schedule(verifiedWait);
     return true;
   }
 

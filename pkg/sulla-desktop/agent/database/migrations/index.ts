@@ -41,6 +41,7 @@ import { up as up_0176, down as down_0176 } from './0176_subject_memory_item_ret
 import { up as up_0178, down as down_0178 } from './0178_retire_thread_prefix_duplicate_messages';
 import { up as up_0179, down as down_0179 } from './0179_add_decision_agent_inbox_kind';
 import { up as up_0180, down as down_0180 } from './0180_delegated_decision_mail';
+import { up as up_0181_decision_timers, down as down_0181_decision_timers } from './0181_decision_timer_identity';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -336,4 +337,5 @@ export const migrationsRegistry = [
   { name: '0178_retire_thread_prefix_duplicate_messages', up: up_0178, down: down_0178 },
   { name: '0179_add_decision_agent_inbox_kind', up: up_0179, down: down_0179 },
   { name: '0180_delegated_decision_mail', up: up_0180, down: down_0180 },
+  { name: '0181_decision_timer_identity', up: up_0181_decision_timers, down: down_0181_decision_timers },
 ] as const;

@@ -26,6 +26,6 @@ export class DecisionAskerWaiter implements DecisionQuestionAskerWaiter {
   async parkQuestionAsker(asker: DelegatedDecisionCustody, decisionId: string): Promise<boolean> {
     const parking = typeof this.parking === 'function' ? await this.parking() : this.parking;
     const request = AgentWaitRequest.create(AgentWaitRequest.MAX_SECONDS, `Waiting for decision ${ decisionId }`);
-    return parking.parkVerified(asker, request);
+    return parking.parkVerified(asker, request, decisionId);
   }
 }
