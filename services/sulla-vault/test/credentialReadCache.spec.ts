@@ -264,7 +264,8 @@ describe('broker credential read cache', () => {
       await harness.read();
       const ciphertext = { marker: `synthetic-write-${index}` };
       await harness.authority.runTransaction(async client => {
-        await client.query(statement as never, [ciphertext, ITEM_ID]);
+        const query = typeof statement === 'string' ? statement : { ...statement, values: [ciphertext, ITEM_ID] };
+        await client.query(query as never, [ciphertext, ITEM_ID]);
       });
       const acquisitionsBeforeRead = harness.database.acquisitions;
       const next = await harness.read();
