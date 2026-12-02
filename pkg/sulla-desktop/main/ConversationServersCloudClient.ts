@@ -165,6 +165,18 @@ export class ConversationServersCloudClient {
     return { ...result, messages: Array.isArray(result.messages) ? result.messages as ConversationChannelMessage[] : [] };
   }
 
+  /** Fetches the thread root by its Cloud id; the route returns the root alongside its paged replies. */
+  async threadRoot(serverId: string, channelId: string, threadRootId: string): Promise<ConversationChannelMessage | null> {
+    const path = `/conversation-servers/${encodeURIComponent(serverId)}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(threadRootId)}/thread?limit=1`;
+    const result = await this.request('GET', path);
+    const root = result.root;
+    if (root === null || root === undefined) return null;
+    if (typeof root !== 'object' || Array.isArray(root) || typeof (root as Record<string, unknown>).id !== 'string' || typeof (root as Record<string, unknown>).seq !== 'number') {
+      throw new Error('Cloud returned an invalid conversation thread root');
+    }
+    return root as ConversationChannelMessage;
+  }
+
   /** Registers one local agent for an org. Cloud upserts on (user, org, device, localAgentId). */
   async registerAgent(orgId: string, localAgentId: string, displayName: string): Promise<AgentRegistration> {
     const body = await this.a2aRequest('PUT', '/conversation-servers/agent-registrations', { orgId, localAgentId, displayName });

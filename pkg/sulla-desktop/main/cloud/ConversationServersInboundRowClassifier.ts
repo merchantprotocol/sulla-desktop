@@ -48,4 +48,7 @@ export interface ConversationServersHumanRowHandler {
   isHumanRootedThread(serverId: string, channelId: string, threadRootId: string): Promise<boolean>;
   /** Sees every agent-authored root so a later human reply in that thread can reach its local author. */
   observeAgentRoot(serverId: string, channelId: string, message: ConversationServersA2aMessage): Promise<void>;
+  /** Optional channel handler hooks for recovering root authorship after a no-history baseline. */
+  hasKnownThreadRoot?(serverId: string, channelId: string, threadRootId: string): Promise<boolean>;
+  observeThreadRoot?(serverId: string, channelId: string, threadRootId: string, message: ConversationServersA2aMessage): Promise<void>;
 }

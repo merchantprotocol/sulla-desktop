@@ -79,6 +79,10 @@ class FakeCloud implements ConversationServersA2aChannelSource, ConversationServ
     const rows = this.channelRows.get(channelId) ?? [];
     return { messages: rows.filter(row => row.seq > after), hasMore: false, latestSeq: rows.length };
   }
+
+  async getThreadRoot(_serverId: string, channelId: string, threadRootId: string): Promise<ConversationServersA2aMessage | null> {
+    return (this.channelRows.get(channelId) ?? []).find(row => row.id === threadRootId) ?? null;
+  }
 }
 
 /** This device's registrar: two local agents registered in org-1. */
@@ -229,6 +233,34 @@ describe('Human messages in conversation channels', () => {
 
     expect(sink.enqueued).toHaveLength(1);
     expect(sink.enqueued[0]).toMatchObject({ cloudMessageId: 'h-reply', threadRootId: 'agent-root', recipientLocalAgentId: 'sulla' });
+  });
+
+  it('resolves a pre-baseline local-agent root on demand before routing a human reply', async() => { // risk: missed delivery; first-watch history is skipped but its reply authorship must remain resolvable
+    const { cloud, sink, listener } = build();
+    cloud.post('general', 'old-agent-root', { authorAgentId: 'reg-sulla', authorKind: 'agent', body: 'Deploy finished.' });
+    await listener.onConnected();
+    cloud.post('general', 'new-human-reply', { threadRootId: 'old-agent-root', body: 'thanks, did the migrations run?' });
+
+    await listener.onChannelChanged('general');
+
+    expect(sink.enqueued).toHaveLength(1);
+    expect(sink.enqueued[0]).toMatchObject({ cloudMessageId: 'new-human-reply', threadRootId: 'old-agent-root', recipientLocalAgentId: 'sulla' });
+  });
+
+  it('resolves a pre-baseline human root before routing an agent row in that thread', async() => { // risk: agent wake; a human-rooted thread must remain display-only across the first-watch baseline
+    const { cloud, sink, listener } = build();
+    cloud.post('general', 'old-human-root', { authorKind: 'human', body: '@writer please take a look' });
+    await listener.onConnected();
+    cloud.post('general', 'new-agent-row', {
+      kind: 'a2a', threadRootId: 'old-human-root', authorAgentId: 'reg-remote', authorKind: 'agent',
+      recipientAgentId: 'reg-writer', originDeviceId: 'remote-device', a2aHopCount: 1,
+      agentCard: { registrationId: 'reg-remote', displayName: 'Remote', ownerDisplayName: 'Remote Person', deviceId: 'remote-device', deviceLabel: null },
+      body: 'This stays display-only.',
+    });
+
+    await listener.onChannelChanged('general');
+
+    expect(sink.enqueued).toHaveLength(0);
   });
 
   it('delivers a human reply in a joined public-server thread started by a local agent', async() => { // risk: delivery; public-server replies to a local agent must reach its thread

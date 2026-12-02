@@ -71,6 +71,8 @@ export interface ConversationServersA2aMessageSource {
     after: number,
     options: { includeReplies: true; limit: 100 },
   ): Promise<ConversationServersA2aMessagePage>;
+  /** Optional Cloud thread route used to recover authorship for roots predating this device's cursor. */
+  getThreadRoot?(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServersA2aMessage | null>;
 }
 
 /** Structural match for ConversationServersCloudClient.list() and .channels(). */
@@ -456,6 +458,9 @@ export class ConversationServersA2aListener {
     const rowKind = this.rowClassifier.classify(message);
     if (rowKind === 'other') return `not an agent message (kind ${ String(message.kind).slice(0, 32) })`;
     const humanRows = this.dependencies.humanRows;
+    if (message.threadRootId && (rowKind === 'human' || rowKind === 'a2a')) {
+      await this.ensureThreadRootObserved(serverId, channelId, message.threadRootId);
+    }
     if (rowKind === 'agent_text') {
       await humanRows?.observeAgentRoot(serverId, channelId, message);
       return 'agent-authored text is display-only';
@@ -480,6 +485,18 @@ export class ConversationServersA2aListener {
     if (!this.isHopLimitStop(message)) return 'system row with no local action';
     await this.processStopNotice(serverId, channelId, threadRootId, cloudMessageId, message);
     return null;
+  }
+
+  /** First-watch baselines intentionally skip history; recover only the referenced root before routing a reply. */
+  private async ensureThreadRootObserved(serverId: string, channelId: string, threadRootId: string): Promise<void> {
+    const humanRows = this.dependencies.humanRows;
+    if (!humanRows?.hasKnownThreadRoot || !humanRows.observeThreadRoot) return;
+    if (await humanRows.hasKnownThreadRoot(serverId, channelId, threadRootId)) return;
+    const fetchRoot = this.dependencies.messageSource.getThreadRoot;
+    if (!fetchRoot) throw new Error('A2A message source cannot resolve an unknown thread root');
+    const root = await fetchRoot.call(this.dependencies.messageSource, serverId, channelId, threadRootId);
+    if (!root) throw new Error('Cloud did not return the referenced conversation thread root');
+    await humanRows.observeThreadRoot(serverId, channelId, threadRootId, root);
   }
 
   private orgIdFor(serverId: string, channelId: string): string | null {

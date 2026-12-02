@@ -11,7 +11,7 @@ import type {
 
 /** Adapts the brokered Cloud client to the listener without rewriting Cloud DTO fields. */
 export class ConversationServersA2aCloudMessageSource implements ConversationServersA2aMessageSource {
-  constructor(private readonly cloud: Pick<ConversationServersCloudClient, 'messages'>) {}
+  constructor(private readonly cloud: Pick<ConversationServersCloudClient, 'messages' | 'threadRoot'>) {}
 
   async listAfter(
     serverId: string,
@@ -31,5 +31,9 @@ export class ConversationServersA2aCloudMessageSource implements ConversationSer
       hasMore: page.hasMore,
       latestSeq: page.latestSeq!,
     };
+  }
+
+  async getThreadRoot(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServersA2aMessage | null> {
+    return await this.cloud.threadRoot(serverId, channelId, threadRootId) as ConversationServersA2aMessage | null;
   }
 }

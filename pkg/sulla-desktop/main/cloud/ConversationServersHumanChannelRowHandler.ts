@@ -7,6 +7,7 @@ import type { ConversationServersHumanRowContext, ConversationServersHumanRowHan
 import type { ConversationServersHumanMessageDelivery, ConversationServersHumanMessageLog } from './ConversationServersHumanMessageDelivery';
 import type { ConversationServersHumanThreadRepository } from './ConversationServersHumanThreadRepository';
 import { ConversationServersMentionMatcher, type ConversationServersMentionCandidate } from './ConversationServersMentionMatcher';
+import { ConversationServersInboundRowClassifier } from './ConversationServersInboundRowClassifier';
 
 /** Every registration a person in this channel could mean by an @mention. */
 export interface ConversationServersMentionRoster {
@@ -52,6 +53,8 @@ export class ConversationServersChannelMentionRoster implements ConversationServ
  * unambiguously, or when it replies in a thread whose root that local agent authored.
  */
 export class ConversationServersHumanChannelRowHandler implements ConversationServersHumanRowHandler {
+  private readonly rowClassifier = new ConversationServersInboundRowClassifier();
+
   constructor(private readonly dependencies: {
     roster: ConversationServersMentionRoster;
     humanThreads: Pick<ConversationServersHumanThreadRepository, 'rememberHumanRoot' | 'isHumanRoot' | 'rememberAgentRoot' | 'agentRootAuthor'>;
@@ -78,6 +81,25 @@ export class ConversationServersHumanChannelRowHandler implements ConversationSe
 
   async isHumanRootedThread(serverId: string, channelId: string, threadRootId: string): Promise<boolean> {
     return this.dependencies.humanThreads.isHumanRoot(serverId, channelId, threadRootId);
+  }
+
+  async hasKnownThreadRoot(serverId: string, channelId: string, threadRootId: string): Promise<boolean> {
+    return await this.dependencies.humanThreads.isHumanRoot(serverId, channelId, threadRootId) ||
+      !!await this.dependencies.humanThreads.agentRootAuthor(serverId, channelId, threadRootId);
+  }
+
+  async observeThreadRoot(serverId: string, channelId: string, threadRootId: string, message: ConversationServersA2aMessage): Promise<void> {
+    if (message.id !== threadRootId || message.threadRootId) throw new Error('Cloud returned a mismatched conversation thread root');
+    const kind = this.rowClassifier.classify(message);
+    if (kind === 'human') {
+      await this.dependencies.humanThreads.rememberHumanRoot(serverId, channelId, threadRootId);
+      return;
+    }
+    if ((kind === 'a2a' || kind === 'agent_text') && message.authorAgentId) {
+      await this.dependencies.humanThreads.rememberAgentRoot(serverId, channelId, threadRootId, message.authorAgentId);
+      return;
+    }
+    throw new Error('Cloud returned a thread root with unknown authorship');
   }
 
   async observeAgentRoot(serverId: string, channelId: string, message: ConversationServersA2aMessage): Promise<void> {
