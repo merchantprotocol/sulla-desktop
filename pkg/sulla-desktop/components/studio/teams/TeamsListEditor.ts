@@ -8,6 +8,8 @@ export interface TeamsListAgent {
   modelId?: string | null;
   modelLabel?: string | null;
   modelChipLabel?: string | null;
+  modelAvailability?: 'ready' | 'waiting' | 'unavailable';
+  modelPending?: boolean;
   costTier?: string | null;
   isCodex?: boolean;
 }
@@ -61,10 +63,12 @@ export class TeamsListEditor {
   }
 
   editUnavailableReason(teams: readonly TeamsListTeam[]): string | undefined {
-    const editableCandidates = teams.filter(team => !this.isUnrestricted(team));
+    const explicitCandidates = teams.filter(team => !this.isUnrestricted(team));
 
-    if (!editableCandidates.length || teams.some(team => this.agent(team.leadSlug)?.editVersionId)) return;
-    return this.filesBackedEditReason;
+    if (!explicitCandidates.length) return;
+    return explicitCandidates.find(team => this.editAvailability(team).canEdit)
+      ? undefined
+      : explicitCandidates.map(team => this.editAvailability(team).reason).find(Boolean) ?? this.filesBackedEditReason;
   }
 
   candidates(team: TeamsListTeam): TeamsListAgent[] {

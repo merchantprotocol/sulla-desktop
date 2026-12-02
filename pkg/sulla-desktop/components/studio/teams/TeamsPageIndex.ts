@@ -40,6 +40,8 @@ export class TeamsPageIndex {
       enabled: agent.enabled,
       modelLabel: agent.modelLabel ?? undefined,
       modelChipLabel: agent.modelChipLabel ?? undefined,
+      modelAvailability: agent.modelAvailability,
+      modelPending: agent.modelPending,
     }));
     this.teams = this.agents.map(agent => {
       const memberSlugs = agent.canCall.includes('*') ? ['*'] : [...new Set(agent.canCall.filter(Boolean))];

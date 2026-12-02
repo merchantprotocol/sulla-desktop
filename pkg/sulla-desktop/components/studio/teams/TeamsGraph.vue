@@ -48,7 +48,7 @@
           tabindex="0"
           role="button"
           :aria-pressed="selectedId === node.id"
-          :aria-label="`${node.name}, ${node.missing ? 'missing' : node.enabled ? 'on' : 'off'}, ${node.modelLabel || (node.missing ? 'missing agent' : 'Default')}`"
+          :aria-label="[node.name, node.missing ? 'missing' : node.enabled ? 'on' : 'off', node.modelLabel || (node.missing ? 'missing agent' : 'Default'), layout.modelAvailabilityText(node)].filter(Boolean).join(', ')"
           @pointerenter="hoveredId = node.id"
           @pointerleave="hoveredId = null"
           @focus="focusedId = node.id; reveal(node)"
@@ -57,16 +57,24 @@
           @keydown.enter.prevent="emit('select', node.id)"
           @keydown.space.prevent="emit('select', node.id)"
         >
-          <title>{{ node.name }} ({{ node.id }}) · {{ node.modelLabel || (node.missing ? 'Missing agent' : 'Default') }}</title>
+          <title>{{ node.name }} ({{ node.id }}) · {{ node.modelLabel || (node.missing ? 'Missing agent' : 'Default') }}{{ layout.modelAvailabilityText(node) ? ` · ${layout.modelAvailabilityText(node)}` : '' }}</title>
           <rect class="card" :width="NODE_WIDTH" :height="NODE_HEIGHT" rx="10" />
           <g :clip-path="`url(#${uid}-name)`">
             <text class="name" x="12" y="22">{{ node.name }}</text>
             <text v-if="node.id !== node.name" class="slug" x="12" y="36">{{ node.id }}</text>
           </g>
-          <rect class="model-chip" :class="{ placeholder: !node.modelLabel }" x="12" y="42" width="144" height="17" rx="8" />
+          <rect
+            class="model-chip"
+            :class="{ placeholder: !node.modelLabel, waiting: !node.modelPending && node.modelAvailability === 'waiting', unavailable: !node.modelPending && node.modelAvailability === 'unavailable', pending: node.modelPending }"
+            x="12" y="42" width="144" height="17" rx="8"
+          />
           <g :clip-path="`url(#${uid}-model)`">
-            <title>{{ node.modelLabel || node.modelChipLabel || (node.missing ? 'Missing agent' : 'Default model') }}</title>
-            <text class="model-label" x="18" y="54">{{ layout.modelChipText(node) }}</text>
+            <title>{{ node.modelLabel || node.modelChipLabel || (node.missing ? 'Missing agent' : 'Default model') }}{{ layout.modelAvailabilityText(node) ? ` · ${layout.modelAvailabilityText(node)}` : '' }}</title>
+            <text
+              class="model-label"
+              :class="{ waiting: !node.modelPending && node.modelAvailability === 'waiting', unavailable: !node.modelPending && node.modelAvailability === 'unavailable' }"
+              x="18" y="54"
+            >{{ layout.modelChipText(node) }}</text>
           </g>
           <text class="status" x="212" y="54" text-anchor="end">{{ node.missing ? '● Missing' : node.enabled ? '● On' : '● Off' }}</text>
         </g>
@@ -256,7 +264,12 @@ onUnmounted(() => observer?.disconnect());
 .slug { fill: var(--text-muted); font: 10px monospace; }
 .model-chip { fill: var(--bg-hover); stroke: var(--border-subtle); }
 .model-chip.placeholder { stroke-dasharray: 2 2; }
+.model-chip.waiting { fill: var(--status-warning-soft); stroke: var(--border-warning); }
+.model-chip.unavailable { fill: color-mix(in srgb, var(--status-error) 8%, transparent); stroke: var(--status-error); }
+.model-chip.pending { stroke: var(--border-warning); stroke-dasharray: 3 2; }
 .model-label { fill: var(--text-secondary); font-size: 10.5px; }
+.model-label.waiting { fill: var(--text-muted); }
+.model-label.unavailable { fill: var(--status-error); }
 .status { fill: var(--status-success); font-size: 11px; }
 .off .status { fill: var(--status-error); }
 .edge { fill: none; stroke: var(--text-muted); stroke-width: 1.25; opacity: .65; }
