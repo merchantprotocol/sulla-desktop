@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeferredStallInput } from '../../app/Services/DeferredStallInput';
 import { injectSteer } from '../../utils/steerChannel';
 import type { BaseThreadState } from '../../nodes/Graph';
+import { GraphLocalPromptFileOverride } from '../../prompts/GraphLocalPromptFileOverride';
 
 const boundary = vi.hoisted(() => {
   const redisValues = new Map<string, string>();
@@ -134,6 +135,26 @@ describe('ThreadStateStore characterization', () => {
     expect(restored?.messages.map(message => message.content)).toEqual(['keep this history', 'child returned normally']);
     expect(restored?.messages[1].metadata?.steerPending).toBe(true);
     await store.deleteThreadState('thread-stall-restart');
+  });
+
+  it('never serializes or restores a graph-local approved prompt snapshot', async() => {
+    // risk: prompt privacy and state isolation — approved prompt bytes exist only on the live graph, never in saved thread data.
+    const store = await import('../../nodes/ThreadStateStore');
+    const state = makeState('thread-approved-prompt') as BaseThreadState;
+    const prompt = 'SYNTHETIC GRAPH-LOCAL PROMPT — fixture only';
+    new GraphLocalPromptFileOverride().attach(state, {
+      agentId: 'coding-manager', fileName: 'prompt.md', content: prompt,
+      fileId: 'file-fixture', versionId: 'version-fixture', decisionId: 'decision-fixture',
+      requestId: 'request-fixture', activeOccurrenceId: 'occurrence-fixture',
+    });
+
+    await store.saveThreadState(state);
+    const restored = await store.loadThreadState('thread-approved-prompt');
+
+    expect([...boundary.redisValues.values()].join('\n')).not.toContain(prompt);
+    expect(JSON.stringify(restored)).not.toContain(prompt);
+    expect(new GraphLocalPromptFileOverride().read(restored ?? undefined, 'coding-manager')).toBeUndefined();
+    await store.deleteThreadState('thread-approved-prompt');
   });
 
 });

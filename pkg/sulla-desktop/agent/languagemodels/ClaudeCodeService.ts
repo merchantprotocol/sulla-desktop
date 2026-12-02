@@ -33,6 +33,7 @@ import {
 } from './cliFaultRecovery';
 import { legacyProviderFailure, VaultLocked } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
+import { GraphLocalPromptFileOverride } from '../prompts/GraphLocalPromptFileOverride';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { ChannelTagStreamFilter } from '../controllers/ChannelTagExtractor';
@@ -102,6 +103,17 @@ function logClaudeRetry(error: CliFaultError, attempt: number, messages: ChatMes
 // latency instrumentation routes here via the Logging facility (NOT console.log,
 // which never lands in a readable file) so timing is greppable in one place.
 const perf = Logging.perf;
+
+interface ClaudeSystemPromptFileTransport {
+  files: {
+    write(input: {
+      context: ProviderTransportContext;
+      purpose: 'system-prompt';
+      suggestedName: string;
+      data: string;
+    }): Promise<ProviderFileRef>;
+  };
+}
 
 /**
  * ClaudeCodeService — runs `claude -p` inside the Sulla VM and streams the
@@ -1054,15 +1066,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const disallowedTools = this.toolPolicy.disallowedToolsFor(options.state?.metadata as any);
     // The caller-built system prompt (primary chat, observer, trainer…),
     // falling back to the full Sulla prompt for callers that bypass BaseNode.
-    const systemPromptFile: ProviderFileRef = await transport.files.write({
-      context:       transportContext,
-      purpose:       'system-prompt',
-      suggestedName: `claude-system-${ crypto.randomUUID() }.md`,
-      data:          new SupportSessionPolicy().appendSupportContext(
-        systemPromptFromMessages(messages) || await this.fallbackSystemPrompt(options.state),
-        options.state?.metadata?.supportContext,
-      ),
-    });
+    const systemPromptFile = await this.writeSystemPromptFile(transport, transportContext, messages, options.state);
     const systemPromptPath = systemPromptFile.path;
     markPhase('systemPromptFile');
     const pidFile = newRemotePidFile();
@@ -2100,16 +2104,34 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
   private async fallbackSystemPrompt(state?: BaseThreadState): Promise<string> {
     try {
       const { buildFullSystemPrompt } = await import('../prompts/buildFullSystemPrompt');
+      const agentId = resolveAgentIdentity(state?.metadata ?? {} as any);
       return (await buildFullSystemPrompt({
         provider: 'anthropic',
-        agentId: resolveAgentIdentity(state?.metadata ?? {} as any),
+        agentId,
         agentAwareness: typeof (state?.metadata as any)?.agentAwareness === 'boolean'
           ? (state?.metadata as any).agentAwareness
           : undefined,
+        promptFileOverride: state ? new GraphLocalPromptFileOverride().read(state, agentId) : undefined,
       })) || '';
     } catch {
       return '';
     }
+  }
+
+  /** The final Claude boundary writes exactly the assembled prompt bytes to the provider transport. */
+  private async writeSystemPromptFile(
+    transport: ClaudeSystemPromptFileTransport,
+    context: ProviderTransportContext,
+    messages: ChatMessage[],
+    state?: BaseThreadState,
+  ): Promise<ProviderFileRef> {
+    const systemPrompt = systemPromptFromMessages(messages) || await this.fallbackSystemPrompt(state);
+    return transport.files.write({
+      context,
+      purpose: 'system-prompt',
+      suggestedName: `claude-system-${ crypto.randomUUID() }.md`,
+      data: new SupportSessionPolicy().appendSupportContext(systemPrompt, state?.metadata?.supportContext),
+    });
   }
 
   /**
