@@ -206,6 +206,8 @@ describe('Vault /healthz under CPU starvation', () => {
       const held = new HeldPing();
       monitor = new DatabaseHealthMonitor(held.probe, { intervalMs: 1_000, timeoutMs: 100, stalenessMs: 30_000 });
       const started = monitor.start();
+      // trackPing starts the database probe in a microtask; let that real async boundary run before asserting.
+      await Promise.resolve();
       expect(held.calls).toBe(1);
 
       await vi.advanceTimersByTimeAsync(100);
