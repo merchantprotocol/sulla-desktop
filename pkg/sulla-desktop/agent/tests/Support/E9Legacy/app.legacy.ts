@@ -482,14 +482,17 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
   });
   app.post('/v1/broker/execute-stream', async(request, response) => {
     const identity = serviceIdentity(request);
-    await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
-      start: (status, headers) => { response.status(status); for (const [name, value] of Object.entries(headers)) response.setHeader(name, value); response.flushHeaders(); },
-      write: chunk => response.write(chunk),
-      onceDrain: callback => { response.once('drain', callback) },
-      end: () => response.end(),
-      destroy: error => response.destroy(error),
-      onAbort: callback => response.once('close', callback),
-    });
+    const sink = {
+      start: (status: number, headers: Record<string, string>) => { response.status(status); for (const [name, value] of Object.entries(headers)) response.setHeader(name, value); response.flushHeaders(); },
+      write: (chunk: Uint8Array) => response.write(chunk),
+      onceDrain: (callback: () => void) => { response.once('drain', callback); },
+      // Present in newer BrokerStreamSink contracts; the legacy fixture has no bounded-memory pressure.
+      reserveResponseBytes: (_bytes: number) => true,
+      end: () => { response.end(); },
+      destroy: (error: Error) => { response.destroy(error); },
+      onAbort: (callback: () => void) => { response.once('close', callback); },
+    };
+    await localAuthority.executeStream(request.body, identity.serviceId, identity.token, sink);
   });
   app.post('/v1/broker/relay/session', async(request, response) => {
     const identity = serviceIdentity(request);

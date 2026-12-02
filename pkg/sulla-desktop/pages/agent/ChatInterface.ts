@@ -46,6 +46,7 @@ export class ChatInterface {
   private readonly stopHumanSendReceipt: () => void;
   private readonly messageWindow = new MessageWindow();
   private queueDrainSuspended = false;
+  declare private skipNextTranscriptTrim: boolean;
 
   readonly query = ref('');
   readonly transcriptEl = ref<HTMLElement | null>(null);

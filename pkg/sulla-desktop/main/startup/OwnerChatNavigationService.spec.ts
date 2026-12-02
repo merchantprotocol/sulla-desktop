@@ -16,7 +16,7 @@ class FakeIpc {
 }
 
 class FakeConversationHistoryRepository {
-  constructor(private readonly records: ConversationHistoryRecord[]) {}
+  constructor(private readonly records: readonly ConversationHistoryRecord[]) {}
   async getById(id: string): Promise<ConversationHistoryRecord | null> { return this.records.find(record => record.id === id) ?? null; }
   async listByThread(threadId: string): Promise<ConversationHistoryRecord[]> { return this.records.filter(record => record.thread_id === threadId); }
 }
@@ -26,7 +26,7 @@ const historyRecord = (overrides: Partial<ConversationHistoryRecord> = {}): Conv
   pinned: false, archived: false, unread_count: 0, hidden: false, title: 'Root chat', ...overrides,
 });
 
-function setup(records = [historyRecord()], timeoutMs = 100) {
+function setup(records: readonly ConversationHistoryRecord[] = [historyRecord()], timeoutMs = 100) {
   const sender = { isDestroyed: () => false } as unknown as Electron.WebContents;
   const foreignSender = { isDestroyed: () => false } as unknown as Electron.WebContents;
   const ownerContents = { isDestroyed: () => false, send: vi.fn() } as unknown as Electron.WebContents;
@@ -53,7 +53,7 @@ describe('OwnerChatNavigationService', () => {
     ['archived', [historyRecord({ archived: true, status: 'archived' })], { ok: false, reason: 'archived' }],
   ] as const)('returns %s for an unavailable target before sending to the owner', async(_name, records, expected) => {
     // risk: Decide reports success while targeting a chat the user cannot open
-    const { ipc, sender, ownerContents } = setup(records as ConversationHistoryRecord[]);
+    const { ipc, sender, ownerContents } = setup(records);
     await expect(ipc.handlers.get(OWNER_CHAT_OPEN_CHANNEL)!({ sender }, { conversationId: 'root-chat', title: 'Root' })).resolves.toEqual(expected);
     expect(ownerContents.send).not.toHaveBeenCalled();
   });

@@ -19,6 +19,8 @@ import { clerkToolManifests } from '@pkg/agent/tools/clerk/manifests';
 import { VaultApprovalRequiredError } from '../vault-broker';
 
 import type { ClerkCaller } from '@pkg/agent/integrations/clerk/ClerkClient';
+import type { DecisionOutcome, DecisionRecord } from '@pkg/shared/decisions';
+import type { ToolDecisionHandle, ToolDecisionRequest } from '@pkg/agent/tools/toolDecisionPort';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import type { ToolSession } from './mcpToolSessions';
 
@@ -183,20 +185,22 @@ describe('Clerk tool-session authorization', () => {
     const f = fixture(first);
     const operationId = 'B'.repeat(43);
     const saved: any = {};
-    const approval = () => ({
+    const approval = (): DecisionRecord => ({
       id:             'decision-id',
       kind:           'approval',
       toolName:       'clerk',
+      title:          'Clerk operation approval',
       conversationId: 'thread-a',
       channel:        'sulla-desktop',
       payload:        { clerkOperationId: operationId, callerIdentity: saved.callerIdentity, requestHash: saved.requestHash },
       status:         'pending',
+      createdAt:      Date.now(),
       expiresAt:      Date.now() + 60_000,
     });
     const decisions = {
-      request:                vi.fn((input: any) => {
+      request:                vi.fn((input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
         Object.assign(saved, input.payload);
-        return Promise.resolve({ record: approval() });
+        return Promise.resolve({ record: approval(), result: new Promise<DecisionOutcome>(() => undefined) });
       }),
       findApprovalForPayload: vi.fn((key: string, value: string) => Promise.resolve(key === 'clerkOperationId' && value === operationId
         ? { ...approval(), status: saved.status ?? 'pending' } as any
@@ -554,15 +558,17 @@ describe('forwarded Clerk session binding', () => {
     const deleteTool = 'clerk_delete_user';
     const f = await fixture({ allowed: [name, deleteTool], scopes: [name, deleteTool] });
     const operationId = 'A'.repeat(43);
-    let decision: any;
+    let decision: DecisionRecord | undefined;
     const decisions = {
-      request: vi.fn(async(input: any) => {
-        decision = { ...input, id: 'decision-id', status: 'pending', expiresAt: Date.now() + 60_000 };
-        return { record: decision, result: Promise.resolve({ status: 'approved', answers: [] }) };
+      request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
+        const record: DecisionRecord = { ...input, id: 'decision-id', createdAt: Date.now(), status: 'pending', expiresAt: Date.now() + 60_000 };
+        decision = record;
+        const outcome: DecisionOutcome = { status: 'approved', answers: [] };
+        return { record, result: Promise.resolve(outcome) };
       }),
       findApprovalForPayload: vi.fn(async(key: string, value: string) => decision?.payload?.[key] === value ? decision : undefined),
     };
-    const upstream = vi.fn(async() => ({ status: 200, headers: {}, body: {} }));
+    const upstream = vi.fn(async(_request: unknown) => ({ status: 200, headers: {}, body: {} }));
     const approvalContext = {
       selectedEnvironment: 'production',
       effectiveEnvironment: 'production',
@@ -602,6 +608,7 @@ describe('forwarded Clerk session binding', () => {
       expect(decisions.request).toHaveBeenCalledTimes(1);
       expect(broker.execute).toHaveBeenCalledTimes(1);
 
+      if (!decision) throw new Error('Expected the request mock to retain its pending decision');
       decision = { ...decision, status: 'approved' };
       f.session.revoke();
       await expect(client.named('delete_user', { ...args, operationId }, caller))
