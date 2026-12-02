@@ -2,7 +2,7 @@
 
 import type { ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import type { AgentDefinitionResponse } from '@pkg/main/agentsIpc';
-import type { TeamDirectoryEntry } from '@pkg/shared/teamDirectory';
+import type { TeamDirectoryEntry, TeamModelSummary } from '@pkg/shared/teamDirectory';
 
 import { AgentModelConfiguration } from '../AgentModelConfiguration';
 import { choiceLabel, modelName, providerName, resolveChoice, shortModelName, type ChoiceResolution } from '@pkg/components/settings/sections/modelRouting/routingLogic';
@@ -73,7 +73,7 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
         ? shortModelName(modelName(routing, provider, model))
         : definition ? choiceLabel(choice, routing) : 'Unavailable';
       const modelAvailability = resolved?.availability ?? 'unavailable';
-      const modelStatus = modelAvailability === 'ready' ? 'ready' : modelAvailability === 'waiting' ? 'waiting' : 'blocked';
+      const modelStatus: TeamModelSummary['status'] = modelAvailability === 'ready' ? 'ready' : modelAvailability === 'waiting' ? 'waiting' : 'blocked';
 
       return {
         slug: entry.slug,
