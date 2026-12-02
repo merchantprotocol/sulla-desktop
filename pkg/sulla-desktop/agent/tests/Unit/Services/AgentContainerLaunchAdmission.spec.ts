@@ -51,7 +51,8 @@ describe('stateless agent-container admission', () => {
     const backoff = { wait: vi.fn(async() => { rows = rows.slice(1) }) };
 
     const result = await AgentReadinessStatus.wait(
-      (_signal, waiting) => acquireWhenReady(async() => { await admission.assertInitialAdmission(); return 'created' }, waiting, undefined, backoff as any),
+      (_signal, waiting) => acquireWhenReady(async() => { await admission.assertInitialAdmission(); return 'created' }, waiting, undefined,
+        { admissionMode: 'admission-only', admissionBackoff: backoff as any }),
       undefined,
       async(content, state) => { status.push({ content, state: state.readinessState }) },
     );
@@ -64,8 +65,19 @@ describe('stateless agent-container admission', () => {
     expect(status[0].content).toContain('24 agent-container slots');
   });
 
-  it('keeps ordinary launch failures retryable on the established 10s cadence and message', async() => {
-    // risk: wrapping launch paths for admission drops the existing transient startup retry behavior
+  it('requires an explicit admission-only mode before retrying a capacity deferral', async() => {
+    // risk: an acquisition path silently drops typed capacity deferrals instead of waiting for a fresh probe
+    const { admission, runtime } = admissionFor(() => liveInventory(MAX_LIVE_AGENT_CONTAINERS), MIN_FREE_AGENT_DISK_BYTES);
+    const backoff = { wait: vi.fn(async() => undefined) };
+
+    await expect(acquireWhenReady(() => admission.assertInitialAdmission(), vi.fn(), undefined, { admissionBackoff: backoff as any }))
+      .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError' });
+    expect(runtime.list).toHaveBeenCalledOnce();
+    expect(backoff.wait).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary launch failures on the established 10s cadence and message in admission-only mode', async() => {
+    // risk: enabling capacity retries drops the existing transient startup retry behavior
     vi.useFakeTimers();
     try {
       const launchError = Object.assign(new Error('Sulla is still loading its assistant'), {
@@ -75,7 +87,7 @@ describe('stateless agent-container admission', () => {
         .mockRejectedValueOnce(launchError)
         .mockResolvedValue('lifecycle');
       const waiting = vi.fn();
-      const pending = acquireWhenReady(acquire, waiting);
+      const pending = acquireWhenReady(acquire, waiting, undefined, { admissionMode: 'admission-only' });
 
       await Promise.resolve();
       expect(acquire).toHaveBeenCalledOnce();
@@ -215,7 +227,8 @@ describe('stateless agent-container admission', () => {
     const controller = new AbortController();
     const { admission, runtime } = admissionFor(() => liveInventory(24), MIN_FREE_AGENT_DISK_BYTES);
     const backoff = { wait: vi.fn(async() => { controller.abort(); throw Object.assign(new Error('cancelled'), { name: 'AbortError' }) }) };
-    await expect(acquireWhenReady(() => admission.assertInitialAdmission(), vi.fn(), controller.signal, backoff as any))
+    await expect(acquireWhenReady(() => admission.assertInitialAdmission(), vi.fn(), controller.signal,
+      { admissionMode: 'admission-only', admissionBackoff: backoff as any }))
       .rejects.toMatchObject({ name: 'AbortError' });
     expect(runtime.list).toHaveBeenCalledOnce();
 

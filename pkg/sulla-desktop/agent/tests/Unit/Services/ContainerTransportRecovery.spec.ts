@@ -215,7 +215,6 @@ describe('session registration authority', () => {
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
 function guestLauncher(version: '1' | '2') {
   const files = new Map<string, string>();
-  const commands: string[] = [];
   let created = false;
   let detach: (() => void) | undefined;
   let notifyAttached!: () => void;
@@ -226,7 +225,6 @@ function guestLauncher(version: '1' | '2') {
   edges.spawn.mockImplementation((_cmd, argv: string[]) => {
     const p = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
     const args = argv.slice(2);
-    commands.push(args.join(' '));
     if (args.includes('sulla-container-secrets')) {
       p.stdin.on('data', chunk => {
         for (const line of String(chunk).trimEnd().split('\n')) {
@@ -243,9 +241,7 @@ function guestLauncher(version: '1' | '2') {
       return p;
     }
     queueMicrotask(() => {
-      if (args[0] === 'df' && args[1] === '-P' && args[2] === '-k' && args[3] === '/mnt/data') {
-        p.stdout.write('Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/data 52428800 1 52428799 1% /mnt/data\n');
-      } else if (args.slice(0, 3).join(' ') === 'docker image inspect' && args[3] === 'fixture:v1') {
+      if (args.slice(0, 3).join(' ') === 'docker image inspect' && args[3] === 'fixture:v1') {
         p.stdout.write(JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': version } } }]));
       } else if (args[0] === 'docker' && args[1] === 'create') {
         created = args.includes('sha256:' + '1'.repeat(64)) || args.includes('fixture:v1');
@@ -259,25 +255,18 @@ function guestLauncher(version: '1' | '2') {
     });
     return p;
   });
-  return { files, attached, detach: () => detach?.(), created: () => created, commands };
+  return { files, attached, detach: () => detach?.(), created: () => created };
 }
 
 describe('launcher compatibility', () => {
   it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(
     'creates a %s container on a v1-only image with an ordinary, non-Clerk capability', async(_kind, launch) => {
-      const { files, created, commands } = guestLauncher('1');
+      const { files, created } = guestLauncher('1');
       const port = host['port']; host['port'] = 1;
       try {
         const failure = await launch({ kind: 'chat', jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture' } as never)
           .then(() => '', (error: Error) => error.message);
         expect(created(), failure).toBe(true);
-        const inventoryCheck = commands.findIndex(command => command.startsWith('docker ps --all') && command.includes('com.sulla.workload=agent'));
-        const agentCreate = commands.findIndex(command => command.startsWith('docker create') && command.includes('--label com.sulla.workload=agent'));
-        const diskChecks = commands.flatMap((command, index) => command === 'df -P -k /mnt/data' ? [index] : []);
-        expect(inventoryCheck).toBeGreaterThanOrEqual(0);
-        expect(inventoryCheck).toBeLessThan(agentCreate);
-        expect(diskChecks.length).toBeGreaterThanOrEqual(2);
-        expect(diskChecks[diskChecks.length - 1]).toBe(agentCreate - 1);
         const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
         expect(proof.tool_session_generation).toBeUndefined();
         await expect(resolver.bindForwarded(worker(), 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),

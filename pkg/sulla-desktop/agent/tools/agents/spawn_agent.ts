@@ -869,7 +869,7 @@ export class SpawnAgentWorker extends BaseTool {
             persistenceKey: delegatedThreadPersistenceKey(threadId),
           });
           const acquireLifecycle = () => AgentReadinessStatus.wait(
-            (_signal, waiting) => acquireWhenReady(createLifecycle, waiting, launchSignal),
+            (_signal, waiting) => acquireWhenReady(createLifecycle, waiting, launchSignal, { admissionMode: 'admission-only' }),
             launchSignal,
             async(content, status) => {
               const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');

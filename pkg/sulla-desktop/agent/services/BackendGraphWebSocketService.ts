@@ -627,7 +627,7 @@ export class BackendGraphWebSocketService {
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
     const runSignal = signal ?? state.metadata.options?.abort?.signal;
     const acquire = (factory: () => Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>) => AgentReadinessStatus.wait(
-      (_signal, waiting) => acquireWhenReady(() => { assertOwner(); return factory() }, waiting, runSignal),
+      (_signal, waiting) => acquireWhenReady(() => { assertOwner(); return factory() }, waiting, runSignal, { admissionMode: 'admission-only' }),
       runSignal,
       async(content, status) => {
         if (!this.publishReadinessStatus(channelId, threadId, content, status) && content) onProgress?.(content);

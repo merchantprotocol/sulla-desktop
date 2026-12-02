@@ -1917,14 +1917,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
 }
 
 export async function runAgentContainer(run: AgentContainerRun): Promise<AgentContainerResult> {
-  const runtime = new GuestDockerRuntimeDriver();
-  const admission = new AgentContainerLaunchAdmission(runtime, new DataDiskHealthService({
-    execCommand: async(options: { capture: true; expectFailure?: boolean; signal?: AbortSignal }, ...command: string[]) =>
-      (await guestExec(command, undefined, { signal: options.signal, timeoutMs: AGENT_ADMISSION_PROBE_TIMEOUT_MS })).stdout,
-  }), agentContainerRuntimeRegistry);
-  await admission.assertInitialAdmission(run.signal);
   const { image, version } = await ensureAgentImage();
   await ensureHostRelay(image);
+  const runtime = new GuestDockerRuntimeDriver();
   const containerName = `sulla-agent-${ safeName(run.jobId) }-${ run.taskIndex }`;
   let session: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
   let secretDir: string | undefined;
@@ -1977,7 +1972,6 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ...sullaFilesGuestBinds(),
       ...egress.binds,
     ];
-    await admission.assertDiskBeforeCreate(run.signal);
     containerId = await runtime.create({
       name:   containerName,
       image,

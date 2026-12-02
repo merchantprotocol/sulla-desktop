@@ -46,22 +46,30 @@ export class AgentLaunchRetryBackoff {
   }
 }
 
+export interface ContainerLifecycleRecoveryOptions {
+  /** Opt in to resource-free retries for typed capacity deferrals; startup retries remain unchanged. */
+  admissionMode?: 'disabled' | 'admission-only';
+  admissionBackoff?: Pick<AgentContainerAdmissionBackoff, 'wait'>;
+  launchBackoff?: Pick<AgentLaunchRetryBackoff, 'wait'>;
+}
+
 /**
- * Acquire the conversation's container, retrying while the launch fails only
- * because part of Sulla is still starting (an AgentLaunchError marked
- * retryable). The user's message stays queued in this turn; `onWaiting` tells
- * them why it is taking a while, once per reason.
+ * Acquire an agent container. Callers opt into the admission-only retry mode
+ * for typed capacity deferrals; ordinary retryable startup failures retain
+ * the established 10-second cadence and 8-minute budget. No lifecycle is
+ * retained while either retry delay runs.
  */
 export async function acquireWhenReady<T>(
   acquire: () => Promise<T>,
   onWaiting: (message: string) => void,
   signal?: AbortSignal,
-  backoff: Pick<AgentContainerAdmissionBackoff, 'wait'> = new AgentContainerAdmissionBackoff(),
-  launchBackoff: Pick<AgentLaunchRetryBackoff, 'wait'> = new AgentLaunchRetryBackoff(),
+  options: ContainerLifecycleRecoveryOptions = {},
 ): Promise<T> {
   const deadline = Date.now() + LAUNCH_RETRY_BUDGET_MS;
   let lastReason = '';
   let attempt = 0;
+  const admissionBackoff = options.admissionBackoff ?? new AgentContainerAdmissionBackoff();
+  const launchBackoff = options.launchBackoff ?? new AgentLaunchRetryBackoff();
 
   for (;;) {
     AgentLaunchRetryBackoff.throwIfAborted(signal);
@@ -71,14 +79,16 @@ export async function acquireWhenReady<T>(
       const launch = error as { name?: string; retryable?: boolean; message?: string; detail?: string };
 
       const capacityDeferral = launch?.name === 'AgentContainerAdmissionDeferredError';
-      if ((!capacityDeferral && launch?.name !== 'AgentLaunchError') || !launch.retryable || signal?.aborted || (!capacityDeferral && Date.now() >= deadline)) throw error;
+      const admissionRetryEnabled = options.admissionMode === 'admission-only';
+      if ((capacityDeferral && !admissionRetryEnabled) || (!capacityDeferral && launch?.name !== 'AgentLaunchError') ||
+          !launch.retryable || signal?.aborted || (!capacityDeferral && Date.now() >= deadline)) throw error;
       console.warn(`[AgentContainer] Launch not ready (${ launch.message }); retrying: ${ launch.detail ?? '' }`);
       firstRunTrace('chat', 'agent launch not ready; retrying', { shown: launch.message, detail: launch.detail });
       if (launch.message !== lastReason) {
         lastReason = launch.message ?? '';
         onWaiting(capacityDeferral ? lastReason : `${ lastReason } - retrying…`);
       }
-      if (capacityDeferral) await backoff.wait(attempt++, signal);
+      if (capacityDeferral) await admissionBackoff.wait(attempt++, signal);
       else await launchBackoff.wait(signal);
     }
   }
