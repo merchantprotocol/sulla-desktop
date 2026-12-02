@@ -142,8 +142,10 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
     const wrongCollectionRequest = await publication.requestPublication(wrongCollection.fileId, wrongCollection.v2, agent, null, true);
     expect(wrongCollectionRequest.receipt_capability).toBeNull();
 
-    const noOptIn = await promptDocument();
-    const ordinaryRequest = await publication.requestPublication(noOptIn.fileId, noOptIn.v2, agent, null);
+    // Reuse the canonical file with a new draft version; collection/path is unique, so a second
+    // canonical file in the same system collection would be an invalid fixture.
+    const noOptInVersion = await addVersion(canonical.fileId, 'agent-run', null, systemCollectionId);
+    const ordinaryRequest = await publication.requestPublication(canonical.fileId, noOptInVersion, agent, null);
     expect(ordinaryRequest.receipt_capability).toBeNull();
   });
 
