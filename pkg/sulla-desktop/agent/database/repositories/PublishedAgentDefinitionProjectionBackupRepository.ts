@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import type { PoolClient } from 'pg';
+
+import { postgresClient } from '../PostgresClient';
+
+export interface ExistingAgentProjection {
+  id: string;
+  source_kind: string;
+  removed_from_editor: boolean;
+  use_case_file_id: string | null;
+  use_case_version_id: string | null;
+  updated_at: string;
+}
+
+export interface ProjectionBackupDatabase {
+  transaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T>;
+}
+
+export interface ProjectionTarget {
+  agent: ExistingAgentProjection;
+  fileId: string;
+  versionId: string;
+}
+
+/** Transaction-bound before-images for local agent rows projected from published Files versions. */
+export class PublishedAgentDefinitionProjectionBackupRepository {
+  constructor(private readonly database: ProjectionBackupDatabase = postgresClient) {}
+
+  async captureBeforeProjection(client: PoolClient, target: ProjectionTarget): Promise<boolean> {
+    const selected = await client.query<ExistingAgentProjection & { before_image: Record<string, unknown> }>(
+      `SELECT a.id,a.source_kind,a.config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,
+              a.use_case_file_id,a.use_case_version_id,a.updated_at::text AS updated_at,to_jsonb(a) AS before_image
+         FROM agent_definitions a WHERE a.id=$1 FOR UPDATE`,
+      [target.agent.id],
+    );
+    const current = selected.rows[0];
+    if (!current || current.updated_at !== target.agent.updated_at || current.source_kind !== target.agent.source_kind ||
+        current.use_case_file_id !== target.agent.use_case_file_id || current.use_case_version_id !== target.agent.use_case_version_id ||
+        current.removed_from_editor || !['local', 'user'].includes(current.source_kind)) {
+      throw new Error(`Agent ${ target.agent.id } changed during activation; the newer definition was preserved`);
+    }
+    if (current.use_case_file_id === target.fileId && current.use_case_version_id === target.versionId) return false;
+
+    await client.query(
+      `INSERT INTO agent_definition_projection_backups
+         (agent_definition_id,projected_file_id,projected_version_id,before_image)
+       VALUES($1,$2,$3,$4::jsonb)
+       ON CONFLICT(agent_definition_id,projected_file_id,projected_version_id) DO NOTHING`,
+      [target.agent.id, target.fileId, target.versionId, JSON.stringify(current.before_image)],
+    );
+    return true;
+  }
+
+  async markProjected(client: PoolClient, target: ProjectionTarget): Promise<void> {
+    await client.query(
+      `UPDATE agent_definition_projection_backups b
+          SET projected_updated_at=a.updated_at
+         FROM agent_definitions a
+        WHERE b.agent_definition_id=$1 AND b.projected_file_id=$2 AND b.projected_version_id=$3
+          AND a.id=b.agent_definition_id`,
+      [target.agent.id, target.fileId, target.versionId],
+    );
+  }
+
+  /** Restore only if this projection is still the current row revision; later owner edits win. */
+  async restoreProjection(agentId: string, fileId: string, versionId: string): Promise<boolean> {
+    return this.database.transaction(async(client) => {
+      const selected = await client.query<{ before_image: Record<string, unknown>; projected_updated_at: string | null }>(
+        `SELECT before_image,projected_updated_at FROM agent_definition_projection_backups
+          WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3 FOR UPDATE`,
+        [agentId, fileId, versionId],
+      );
+      const backup = selected.rows[0];
+      if (!backup?.projected_updated_at) return false;
+
+      const restored = await client.query(
+        `UPDATE agent_definitions AS current SET
+            (name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,status,enabled,
+             config,prompt_content,goals_content,prompt_files,provider,model,model_slot,when_to_call,when_not_to_call,
+             send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice,updated_at)
+          = (source.name,source.description,source.system_prompt,source.soul_content,source.allowed_tools,source.skill_refs,
+             source.routine_refs,source.status,source.enabled,source.config,source.prompt_content,source.goals_content,
+             source.prompt_files,source.provider,source.model,source.model_slot,source.when_to_call,source.when_not_to_call,
+             source.send,source.returns,source.cost_tier,source.can_call,source.front_door,source.use_case_file_id,
+             source.use_case_version_id,source.agent_awareness,source.model_choice,source.updated_at)
+         FROM jsonb_populate_record(NULL::agent_definitions,$1::jsonb) AS source
+        WHERE current.id=$2 AND current.use_case_file_id=$3 AND current.use_case_version_id=$4
+          AND current.updated_at=$5::timestamptz
+        RETURNING current.id`,
+        [JSON.stringify(backup.before_image), agentId, fileId, versionId, backup.projected_updated_at],
+      );
+      if (!restored.rows.length) return false;
+      await client.query(
+        `UPDATE agent_definition_projection_backups SET restored_at=now()
+          WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`,
+        [agentId, fileId, versionId],
+      );
+      return true;
+    });
+  }
+}
