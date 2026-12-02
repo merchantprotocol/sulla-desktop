@@ -6,7 +6,7 @@ import type { cloudRequest } from './cloud/cloudFetch';
 import { ConversationServerIdRule } from '../shared/conversationDiscoveryContract';
 import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
-import { ConversationServerThreadRootCloudClient } from './ConversationServerThreadRootCloudClient';
+import { ConversationServersAgentReplyCloudClient } from './ConversationServersAgentReplyCloudClient';
 import { ConversationDiscoverRowProjector } from './ConversationDiscoverRowProjector';
 import type {
   ConversationA2aPostResult,
@@ -52,7 +52,7 @@ export class ConversationServersCloudClient {
   private static readonly INVITE_TOKEN = /^[0-9a-f-]{72}$/;
   private static readonly SERVER_IDS = new ConversationServerIdRule();
   private readonly loggedA2aCauses = new Set<string>();
-  private readonly threadRootClient: ConversationServerThreadRootCloudClient;
+  readonly agentReplyClient: ConversationServersAgentReplyCloudClient;
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
@@ -61,7 +61,10 @@ export class ConversationServersCloudClient {
     private readonly logger: Pick<Console, 'warn'> = console,
     private readonly discoverRows: ConversationDiscoverRowProjector = new ConversationDiscoverRowProjector(),
   ) {
-    this.threadRootClient = new ConversationServerThreadRootCloudClient(path => this.request('GET', path));
+    this.agentReplyClient = new ConversationServersAgentReplyCloudClient({
+      get: path => this.request('GET', path),
+      post: (path, body, clientMessageId) => this.postAgentReplyAtPath(path, body, clientMessageId),
+    });
   }
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
@@ -169,9 +172,6 @@ export class ConversationServersCloudClient {
     return { ...result, messages: Array.isArray(result.messages) ? result.messages as ConversationChannelMessage[] : [] };
   }
 
-  /** Fetches the thread root by its Cloud id; the route returns the root alongside its paged replies. */
-  threadRoot(serverId: string, channelId: string, threadRootId: string): Promise<ConversationChannelMessage | null> { return this.threadRootClient.get(serverId, channelId, threadRootId); }
-
   /** Registers one local agent for an org. Cloud upserts on (user, org, device, localAgentId). */
   async registerAgent(orgId: string, localAgentId: string, displayName: string): Promise<AgentRegistration> {
     const body = await this.a2aRequest('PUT', '/conversation-servers/agent-registrations', { orgId, localAgentId, displayName });
@@ -244,18 +244,16 @@ export class ConversationServersCloudClient {
     return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
   }
 
-  /** An agent's kind='text' reply in a person's channel thread (`/:rootId/thread`; the top-level route drops threadRootId). One attempt. */
-  async postAgentText(request: { serverId: string; channelId: string; threadRootId: string; body: string; senderAgentId: string; clientMessageId: string }): Promise<ConversationA2aPostResult> {
-    const path = `/conversation-servers/${encodeURIComponent(request.serverId)}/channels/${encodeURIComponent(request.channelId)}/messages/${encodeURIComponent(request.threadRootId)}/thread`;
+  private async postAgentReplyAtPath(path: string, body: unknown, clientMessageId: string): Promise<ConversationA2aPostResult> {
     try {
-      const response = await this.requestRaw('POST', path, { kind: 'text', body: request.body, agentId: request.senderAgentId, clientMessageId: request.clientMessageId });
+      const response = await this.requestRaw('POST', path, body);
       const payload = response.ok ? await this.readObject(response) : {};
       if (response.ok && this.isConversationMessage(payload.message)) return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
       const failure = response.ok ? null : await this.mapHttpError(response);
       if (failure && failure.code !== 'cloud_unreachable') return this.postFailure(failure);
-      return this.unknownPostResult(request.clientMessageId, failure ? this.unknownReasonFor(failure) : `Cloud returned an invalid success response (HTTP ${ response.status })`, response.status);
+      return this.unknownPostResult(clientMessageId, failure ? this.unknownReasonFor(failure) : `Cloud returned an invalid success response (HTTP ${ response.status })`, response.status);
     } catch (error) {
-      return this.unknownPostResult(request.clientMessageId, this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed');
+      return this.unknownPostResult(clientMessageId, this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed');
     }
   }
 

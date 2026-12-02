@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { A2aBodyPolicy } from '../../../shared/conversationServerA2a';
 import type { AgentDmErrorCode, ChannelAgent } from '../../../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServersCloudClient, type ConversationA2aPostResult, type ConversationServerSummary } from '../../../main/ConversationServersCloudClient';
+import type { ConversationServersAgentReplyCloudClient } from '../../../main/ConversationServersAgentReplyCloudClient';
 import { AgentDmCloudError } from '../../../main/cloud/AgentDmCloudError';
 import type { ConversationAgentDmsCloudClient } from '../../../main/cloud/ConversationAgentDmsCloudClient';
 import { conversationAgentRegistrarProvider, type ConversationAgentRegistrarProvider } from '../../../main/cloud/ConversationAgentRegistrarProvider';
@@ -17,10 +18,10 @@ import type { ConversationServersHumanThreadRepository } from '../../../main/clo
 import type { ToolResponse } from '../base';
 import type { AgentDirectoryCache } from './AgentDirectoryCache';
 
-export type ConversationServersCloud = Pick<ConversationServersCloudClient, 'list' | 'listChannelAgents' | 'postA2a'> & Partial<Pick<ConversationServersCloudClient, 'listJoined'>>;
+export type ConversationServersCloud = Pick<ConversationServersCloudClient, 'list' | 'listChannelAgents' | 'postA2a'> & Partial<Pick<ConversationServersCloudClient, 'listJoined' | 'agentReplyClient'>>;
 export type ConversationAgentDmsCloud = Pick<ConversationAgentDmsCloudClient, 'listDirectory' | 'postDm'>;
 /** The agent's channel-thread text reply to a person (human-message path). */
-export type ConversationServersTextReplyCloud = Pick<ConversationServersCloudClient, 'list' | 'postAgentText'>;
+export type ConversationServersTextReplyCloud = Pick<ConversationServersAgentReplyCloudClient, 'postAgentText'>;
 /** Persisted reply grants: an agent may answer a person only in a thread it was delivered. */
 export type ConversationServersHumanReplyGrants = Pick<ConversationServersHumanThreadRepository, 'grantFor'>;
 export type ConversationAgentRegistrationLookup = Pick<ConversationAgentRegistrar, 'ensureRegistration'> & Partial<Pick<ConversationAgentRegistrar, 'registrationsAcrossOrgs'>>;
@@ -195,7 +196,9 @@ export class ConversationServersToolSupport {
   }
 
   textReplyCloud(): ConversationServersTextReplyCloud {
-    return this.dependencies.textReplyCloud ?? (this.cloud() as unknown as ConversationServersTextReplyCloud);
+    const client = this.dependencies.textReplyCloud ?? this.cloud().agentReplyClient;
+    if (!client) throw new Error('Agent reply Cloud client is not configured.');
+    return client;
   }
 
   /** Loaded lazily so the tool module does not pull the settings database in at import time. */

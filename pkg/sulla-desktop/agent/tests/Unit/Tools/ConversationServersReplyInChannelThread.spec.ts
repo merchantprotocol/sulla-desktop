@@ -49,7 +49,7 @@ function fixture(visibility: 'organization' | 'public' = 'organization', joinedP
     return new Response('{}', { status: 200 });
   }, async() => 'device-1', async() => undefined);
   const grants = new ConversationServersHumanThreadRepository(new MemorySettings());
-  const tool = new ConversationServersReplyInChannelThreadTool({ cloud, textReplyCloud: cloud, humanReplyGrants: grants });
+  const tool = new ConversationServersReplyInChannelThreadTool({ cloud, textReplyCloud: cloud.agentReplyClient, humanReplyGrants: grants });
   tool.setState({ metadata: { agentId: 'agent-local', threadId: 'local-thread' } } as any);
   return { calls, tool, grants };
 }

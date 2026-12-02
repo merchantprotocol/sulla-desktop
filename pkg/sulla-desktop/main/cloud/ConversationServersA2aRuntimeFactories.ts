@@ -107,7 +107,7 @@ export class ConversationServersA2aListenerFactory {
     });
     const channels = new ConversationServersA2aListener({
       ...shared,
-      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud),
+      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud, this.dependencies.cloud.agentReplyClient),
       channelSource: this.dependencies.cloud,
       cursors: new ConversationServerA2aCursorRepository(),
       scheduler: new TimeoutConversationServersA2aScheduler(),
