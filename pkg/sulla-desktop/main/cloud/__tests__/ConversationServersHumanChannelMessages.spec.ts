@@ -38,6 +38,7 @@ class FakeCloud implements ConversationServersA2aChannelSource, ConversationServ
   readonly channelRows = new Map<string, ConversationServersA2aMessage[]>();
   readonly pagedChannels: string[] = [];
   remoteChannelAgents: Array<{ registrationId: string; localAgentId: string; displayName: string }> = [];
+  channelAgentFailuresRemaining = 0;
 
   async list(): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>> {
     return [{ id: 'server-1', visibility: 'organization', orgId: 'org-1' }];
@@ -52,6 +53,10 @@ class FakeCloud implements ConversationServersA2aChannelSource, ConversationServ
   }
 
   async listChannelAgents(): Promise<Array<{ registrationId: string; localAgentId: string; displayName: string }>> {
+    if (this.channelAgentFailuresRemaining > 0) {
+      this.channelAgentFailuresRemaining--;
+      throw new Error('Channel agent roster unavailable');
+    }
     return this.remoteChannelAgents;
   }
 
@@ -169,6 +174,23 @@ describe('Human messages in conversation channels', () => {
 
     await listener.onChannelChanged('general');
 
+    expect(sink.enqueued).toHaveLength(0);
+    expect(lines).toContain('[A2A] Human message ignored (ambiguous mention @sulla)');
+    expect(await cursors.load('server-1', 'general')).toBe(1);
+  });
+
+  it('holds the cursor when the remote mention roster fails, then ignores the now-known ambiguous mention', async() => { // risk: wrong-recipient execution; incomplete rosters must never wake a local agent
+    const { cloud, sink, lines, listener, cursors } = build();
+    cloud.channelAgentFailuresRemaining = 1;
+    cloud.remoteChannelAgents = [{ registrationId: 'reg-other-person-sulla', localAgentId: 'sulla', displayName: 'Sulla' }];
+    await listener.onConnected();
+    cloud.post('general', 'h-roster-retry', { body: '@sulla what is the status?' });
+
+    await expect(listener.onChannelChanged('general')).rejects.toThrow('Channel agent roster unavailable');
+    expect(sink.enqueued).toHaveLength(0);
+    expect(await cursors.load('server-1', 'general')).toBe(0);
+
+    await listener.onChannelChanged('general');
     expect(sink.enqueued).toHaveLength(0);
     expect(lines).toContain('[A2A] Human message ignored (ambiguous mention @sulla)');
     expect(await cursors.load('server-1', 'general')).toBe(1);

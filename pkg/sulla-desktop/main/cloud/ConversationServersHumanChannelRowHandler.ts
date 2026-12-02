@@ -34,9 +34,11 @@ export class ConversationServersChannelMentionRoster implements ConversationServ
     for (const registration of registrations) {
       byId.set(registration.registrationId, { registrationId: registration.registrationId, handle: registration.localAgentId, displayName: registration.displayName });
     }
-    let remote: ReadonlyArray<{ registrationId: string; localAgentId: string; displayName: string }> = [];
-    try { remote = await this.cloud.listChannelAgents(serverId, channelId) } catch { remote = [] }
-    for (const agent of Array.isArray(remote) ? remote : []) {
+    // A partial (local-only) roster can turn an ambiguous mention into a local dispatch.
+    // Let Cloud errors propagate so the listener keeps its cursor and retries with a full roster.
+    const remote = await this.cloud.listChannelAgents(serverId, channelId);
+    if (!Array.isArray(remote)) throw new Error('Cloud returned an invalid channel-agent roster');
+    for (const agent of remote) {
       if (agent?.registrationId && !byId.has(agent.registrationId)) {
         byId.set(agent.registrationId, { registrationId: agent.registrationId, handle: agent.localAgentId ?? null, displayName: agent.displayName ?? null });
       }
