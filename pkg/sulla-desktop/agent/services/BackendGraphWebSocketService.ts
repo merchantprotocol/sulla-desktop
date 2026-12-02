@@ -46,6 +46,7 @@ import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
+import { AgentQueuePositionProjector } from '../app/Services/AgentQueuePositionProjector';
 import { agentQueuedTaskPacket, agentRestartResumePacket } from './AgentRestartResumePacket';
 import { budgetPolicyService } from './BudgetPolicyService';
 import { budgetWorkerAdmission, type AdmissionLimitSnapshot } from './BudgetWorkerAdmission';
@@ -1640,25 +1641,29 @@ export class BackendGraphWebSocketService {
       const currentJob = await agentJobProvider.jobs.job(job.jobId) ?? job;
       const parent = currentJob.parentJobId ? await agentJobProvider.jobs.job(currentJob.parentJobId) : undefined;
       const parentTask = parent?.tasks[currentJob.parentTaskIndex ?? -1];
-      const nestedSync = claimedTask.spawnMode === 'sync' && parentTask?.status === 'running';
-      const limits = async(): Promise<{ allowance: number | null; running: number; limits: AdmissionLimitSnapshot[] }> => {
+      const parentWaitOwnerKey = claimedTask.spawnMode === 'sync' && parentTask?.status === 'running'
+        && currentJob.parentJobId && currentJob.parentTaskIndex !== undefined
+        ? `${ currentJob.parentJobId }#${ currentJob.parentTaskIndex }` : undefined;
+      const queueOrder = { jobId: currentJob.jobId, taskIndex, createdAt: currentJob.createdAt };
+      const limits = async(): Promise<{ allowance: number | null; running: number; limits: AdmissionLimitSnapshot[]; queuePosition?: number }> => {
         const policy = await budgetPolicyService.read();
         const liveWorkers = await agentJobProvider.service.budgetWorkerCount();
         const machineAllowance = policy?.machine?.max_concurrent_workers ?? null;
+        const queuePositions = new AgentQueuePositionProjector().project(await agentJobProvider.service.queuedAgentTasks());
         const limits: AdmissionLimitSnapshot[] = [{
           key: 'workers',
-          allowance: machineAllowance == null || !nestedSync ? machineAllowance : machineAllowance + currentJob.tasks.length,
+          allowance: machineAllowance,
           running: Math.max(0, liveWorkers - budgetWorkerAdmission.reserved('workers')),
         }];
         if (claimedTask.runLocation !== 'vm') {
           const liveContainers = await agentJobProvider.service.runningContainerWorkerCount();
           limits.push({
             key: 'containers',
-            allowance: await budgetPolicyService.containerAgentCap() + (nestedSync ? currentJob.tasks.length : 0),
+            allowance: await budgetPolicyService.containerAgentCap(),
             running: Math.max(0, liveContainers - budgetWorkerAdmission.reserved('containers')),
           });
         }
-        return { allowance: null, running: 0, limits };
+        return { allowance: null, running: 0, limits, queuePosition: queuePositions.get(`${ currentJob.jobId }#${ taskIndex }`) };
       };
       return budgetWorkerAdmission.run(limits, async() => {
         let dispatchJob = await agentJobProvider.jobs.job(job.jobId);
@@ -1668,12 +1673,13 @@ export class BackendGraphWebSocketService {
         initialQueuedDispatch = latest.status === 'queued' || (latest.status === 'running' && !latest.startedAt);
         dispatchJob = await agentJobProvider.service.claimRecoverableTask(job.jobId, taskIndex, threadId);
         if (!dispatchJob) return false; // Fresh spawn or another recovery already owns this task's dispatch.
+        await budgetWorkerAdmission.slotMayHaveFreed();
         try {
           return await dispatcher.dispatchIfRunning(dispatchJob, taskIndex, () => Promise.resolve(), expected);
         } finally {
           agentJobProvider.service.releaseTaskDispatchClaim(job.jobId, taskIndex);
         }
-      }, admissionSignal, nestedSync ? 1 : 0, true);
+      }, admissionSignal, true, `${ job.jobId }#${ taskIndex }`, queueOrder, parentWaitOwnerKey);
     })();
     this.dispatchedRuns.add(run);
     return run.then((dispatched): HiddenWorkerResumeResult => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch((error): HiddenWorkerResumeResult => {

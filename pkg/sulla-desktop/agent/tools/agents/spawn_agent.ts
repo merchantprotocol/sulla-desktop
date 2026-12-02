@@ -64,6 +64,7 @@ import { trackHiddenAgentRun } from '../../services/HiddenAgentRuns';
 import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
 import { budgetWorkerAdmission } from '../../services/BudgetWorkerAdmission';
+import { AgentQueuePositionProjector } from '../../app/Services/AgentQueuePositionProjector';
 import type { AdmissionLimitSnapshot } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
 import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
@@ -642,6 +643,10 @@ export class SpawnAgentWorker extends BaseTool {
 
     const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
+    const parentMetadata = (this.state as any)?.metadata;
+    const parentAdmissionOwnerKey = typeof parentMetadata?.delegatedJobId === 'string'
+      && Number.isInteger(parentMetadata?.delegatedTaskIndex)
+      ? `${ parentMetadata.delegatedJobId }#${ parentMetadata.delegatedTaskIndex }` : undefined;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
     const jobTasks: AgentJobTask[] = await Promise.all(tasks.map(async(task, index) => {
@@ -887,6 +892,10 @@ export class SpawnAgentWorker extends BaseTool {
             persistenceKey: delegatedThreadPersistenceKey(threadId),
           });
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
+          input.admission?.setWaitHooks({
+            park: async() => { await containerLifecycle?.park(); },
+            resume: async() => { await containerLifecycle?.resume(); },
+          });
         }
 
         // Execute and settle every delegated turn through one policy loop.
@@ -1150,32 +1159,35 @@ export class SpawnAgentWorker extends BaseTool {
         const job = activityJobId ? await getJob(activityJobId) : undefined;
         const parent = job?.parentJobId ? await getJob(job.parentJobId) : undefined;
         const parentTask = parent?.tasks[job?.parentTaskIndex ?? -1];
-        const nestedSync = jobTasks[index].spawnMode === 'sync' && parentTask?.status === 'running';
+        const parentWaitOwnerKey = jobTasks[index].spawnMode === 'sync' && parentTask?.status === 'running'
+          && job?.parentJobId && job.parentTaskIndex !== undefined
+          ? `${ job.parentJobId }#${ job.parentTaskIndex }` : undefined;
+        const queueOrder = activityJobId && job
+          ? { jobId: activityJobId, taskIndex: index, createdAt: job.createdAt } : undefined;
         const result = await budgetWorkerAdmission.run(async() => {
           const policy = await budgetPolicyService.read();
           const liveRunning = await getBudgetWorkerCount();
           const liveContainers = jobTasks[index].runLocation === 'vm' ? 0 : await getRunningContainerWorkerCount();
           const machineAllowance = policy?.machine?.max_concurrent_workers ?? null;
           const containerAllowance = await budgetPolicyService.containerAgentCap();
+          const queuePositions = new AgentQueuePositionProjector().project(await agentJobProvider.service.queuedAgentTasks());
           const limits: AdmissionLimitSnapshot[] = [{
             key: 'workers',
-            allowance: machineAllowance == null || !nestedSync ? machineAllowance : machineAllowance + jobTasks.length,
+            allowance: machineAllowance,
             // Running tasks held by this gate have reserved a slot but may not
             // yet have persisted status=running. Don't count them twice.
             running: Math.max(0, liveRunning - budgetWorkerAdmission.reserved('workers')),
           }];
           if (jobTasks[index].runLocation !== 'vm') limits.push({
             key: 'containers',
-            // A synchronous child is awaited inside its live parent turn. Give
-            // the whole child batch an escape capacity credit or a full queue
-            // can hold the parent and every child forever.
-            allowance: containerAllowance + (nestedSync ? jobTasks.length : 0),
+            allowance: containerAllowance,
             running: Math.max(0, liveContainers - budgetWorkerAdmission.reserved('containers')),
           });
           return {
             allowance: null,
             running: 0,
             limits,
+            queuePosition: activityJobId ? queuePositions.get(`${ activityJobId }#${ index }`) : undefined,
           };
         }, async lease => {
           turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
@@ -1191,9 +1203,12 @@ export class SpawnAgentWorker extends BaseTool {
             const taskClaim = await agentJobProvider.service.claimQueuedTask(activityJobId, index, threadId);
             if (!taskClaim) throw Object.assign(new Error('Task dispatch was claimed by runtime recovery.'), { runtimeInterrupted: true });
             freshTaskDispatchClaims.add(index);
+            // Removing this row from the durable queue can admit the next task.
+            await budgetWorkerAdmission.slotMayHaveFreed();
           }
           return taskRunner.run(taskRun);
-        }, taskAbortSignals[index], nestedSync ? 1 : 0, true);
+        }, taskAbortSignals[index], true,
+        activityJobId ? `${ activityJobId }#${ index }` : undefined, queueOrder, parentWaitOwnerKey);
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
         return result;
       } catch (reason) {
@@ -1324,7 +1339,8 @@ export class SpawnAgentWorker extends BaseTool {
     for (let index = 0; index < tasks.length; index++) taskAbortSignals[index] = getTaskAbortSignal(jobId, index)!;
     let results: AgentJobResult[];
     try {
-      results = await trackHiddenAgentRun(executeAll());
+      results = await budgetWorkerAdmission.waitWhileOwnerReleased(parentAdmissionOwnerKey,
+        () => trackHiddenAgentRun(executeAll()), tasks.length);
     } catch (err) {
       if ((err as any)?.runtimeInterrupted || agentExecutionReadiness.draining) throw executionAbort();
       failJob(syncJob.jobId, (err as Error).message);

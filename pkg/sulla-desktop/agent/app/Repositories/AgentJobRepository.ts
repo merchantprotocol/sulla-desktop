@@ -376,13 +376,13 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   /** Durable admission queue order, independent of in-memory admission waiters. */
   async queuedAgentTasks(): Promise<Array<{ jobId: string; taskIndex: number; createdAt: number }>> {
     const rows = await this.connection.select(`SELECT task.job_id, task.task_index,
-        (extract(epoch from job.created_at) * 1000)::bigint AS created_at_ms
+        floor(extract(epoch from job.created_at) * 1000)::bigint AS created_at_ms
       FROM agent_job_tasks task
       JOIN agent_jobs job ON job.job_id = task.job_id
       WHERE task.task_status = 'queued'
         AND job.status IN ('running', 'parked')
         AND COALESCE(job.visibility, 'hidden') <> 'tab'
-      ORDER BY job.created_at ASC, task.task_index ASC, task.job_id ASC`);
+      ORDER BY created_at_ms ASC, task.task_index ASC, task.job_id ASC`);
     return rows.map(row => ({ jobId: String(row.job_id), taskIndex: Number(row.task_index), createdAt: Number(row.created_at_ms) || 0 }));
   }
 
