@@ -75,7 +75,7 @@ export class VaultAutofillWorker extends BaseTool {
     try {
       tabRegistry.assertCanAccess(assetId, TabCaller.fromToolState(this.state));
     } catch {
-      return { successBoolean: false, responseString: TabAccessPolicy.refusalMessage, error: TabAccessPolicy.refusalMessage };
+      return { successBoolean: false, responseString: TabAccessPolicy.refusalMessage };
     }
 
     try {

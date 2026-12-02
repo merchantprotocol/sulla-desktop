@@ -20,7 +20,7 @@ import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 
 class VaultAutofillProbe extends VaultAutofillWorker {
-  call(input: unknown) { return this._validatedCall(input); }
+  runValidation(input: unknown) { return this._validatedCall(input); }
 }
 
 describe('vault/autofill caller-scoped tabs', () => {
@@ -49,15 +49,14 @@ describe('vault/autofill caller-scoped tabs', () => {
     worker.setState({ metadata: { threadId: 'autofill-agent', agentId: 'synthetic-agent' } });
 
     for (const assetId of ['human-login', 'other-agent-login']) {
-      const refusal = await worker.call({ assetId });
+      const refusal = await worker.runValidation({ assetId });
       expect(refusal.successBoolean).toBe(false);
       expect(refusal.responseString).toBe('Browser tab is not available to this caller.');
-      expect(refusal.error).toBe('Browser tab is not available to this caller.');
     }
     expect(service.initialize).not.toHaveBeenCalled();
     expect(handler.handle).not.toHaveBeenCalled();
 
-    const ownTab = await worker.call({ assetId: 'caller-own-login' });
+    const ownTab = await worker.runValidation({ assetId: 'caller-own-login' });
     expect(ownTab.successBoolean).toBe(true);
     expect(handler.handle).toHaveBeenCalledWith(expect.objectContaining({ tabId: 'caller-own-login' }));
   });
