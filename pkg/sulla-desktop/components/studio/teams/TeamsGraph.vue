@@ -247,7 +247,7 @@ onUnmounted(() => observer?.disconnect());
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
-  background-color: var(--bg-surface-alt);
+  background-color: var(--bg-page);
   background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
   background-size: 20px 20px;
   cursor: grab;
