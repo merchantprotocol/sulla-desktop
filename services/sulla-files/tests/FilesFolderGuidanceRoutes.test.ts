@@ -49,10 +49,33 @@ describe.skipIf(!databaseUrl)('Files folder guidance and collection settings rou
   it('updates folder guidance and refuses unknown folders', async() => {
     // risk: CRUD — the guidance update must land on the right folder and clear needsDescription.
     const projects = (await folders()).body.find((row:any) => row.path === 'projects');
-    const updated = await fixture.request(`/v1/folders/${ projects.folderId }/description`, 'PATCH', { body: { description: 'All client projects' } });
+    const updated = await fixture.request(`/v1/folders/${ projects.folderId }/description`, 'PATCH', { body: { description: 'All client projects', expectedRevision: projects.revision } });
     expect(updated).toMatchObject({ status: 200, body: { folderId: projects.folderId, path: 'projects', description: 'All client projects', namingHint: null, needsDescription: false } });
     expect((await fixture.request(`/v1/folders/${ randomUUID() }/description`, 'PATCH', { body: { description: 'x' } })).status).toBe(404);
     expect((await fixture.request(`/v1/folders/${ projects.folderId }/description`, 'PATCH', { body: { description: 'x'.repeat(2001) } })).status).toBe(400);
+  });
+
+  it('rejects stale folder metadata in both the mounted and guidance routes', async() => {
+    // risk: lost updates — two APIs mutate the same description and naming hint.
+    const path = 'guidance-cas';
+    expect((await createFolder({ path, description: 'original' })).status).toBe(201);
+    const entry = (await folders()).body.find((row:any) => row.path === path);
+    const mountRead = () => fixture.request(`/v1/fuse/metadata?collectionId=${ fixture.collectionId }&path=${ path }`);
+    const guidance = (body:object) => fixture.request(`/v1/folders/${ entry.folderId }/description`, 'PATCH', { body });
+    const mountWrite = (baseRevision:number) => fixture.request('/v1/fuse/metadata/cas', 'PUT', { body: {
+      collectionId: fixture.collectionId, path, targetId: entry.folderId, baseRevision, set: { description: 'mount', naming_hint: 'mount hint' },
+    } });
+    const old = await mountRead();
+    expect((await guidance({ description: 'blind' })).status).toBe(428);
+    const selected = await guidance({ description: 'guidance', namingHint: 'guidance hint', expectedRevision: entry.revision });
+    expect(selected.status).toBe(200);
+    expect((await mountWrite(old.body.revision)).status).toBe(409);
+    const fresh = await mountRead();
+    expect(fresh.body).toMatchObject({ revision: old.body.revision + 1, metadata: { description: 'guidance', naming_hint: 'guidance hint' } });
+    expect((await mountWrite(fresh.body.revision)).status).toBe(200);
+    expect((await guidance({ description: 'stale guidance', expectedRevision: selected.body.revision })).status).toBe(409);
+    expect((await mountRead()).body).toMatchObject({ revision: old.body.revision + 2, metadata: { description: 'mount', naming_hint: 'mount hint' } });
+    expect((await createFolder({ path, description: 'blind via create' })).status).toBe(409);
   });
 
   it('changes collection guidance and keep-on-computer, validating the flag', async() => {

@@ -94,7 +94,7 @@ export interface FilesDataSource {
   uploadPaths(paths:string[], destination?:string): Promise<number>;
   uploadDroppedFiles?(files:File[], destination?:string): Promise<number>;
   createFolder(path:string): Promise<void>;
-  updateFolderDescription?(folderId:string, description:string, namingHint?:string):Promise<void>;
+  updateFolderDescription?(folderId:string, expectedRevision:string, description:string, namingHint?:string):Promise<void>;
   setCollectionCloudSync?(collectionId:string, enabled:boolean):Promise<void>;
   setCloudBackup?(collectionId:string, enabled:boolean):Promise<void>;
   listCloudCollections?():Promise<{ collectionId:string; bytes:number; updatedAt:string }[]>;

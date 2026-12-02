@@ -15,7 +15,7 @@ export class FuseWriteRepository {
   }
 
   async describeNewFolders(client:pg.PoolClient, collectionId:string, paths:string[], description:string):Promise<void> {
-    await client.query(`UPDATE file_folders SET description=$3,updated_at=NOW() WHERE collection_id=$1 AND path=ANY($2::text[]) AND description IS NULL`, [collectionId, paths, description]);
+    await client.query(`UPDATE file_folders SET description=$3,metadata_revision=metadata_revision+1,updated_at=NOW() WHERE collection_id=$1 AND path=ANY($2::text[]) AND description IS NULL AND deleted_at IS NULL`, [collectionId, paths, description]);
   }
 
   async folderHasLiveFiles(client:pg.PoolClient, collectionId:string, folderPath:string):Promise<boolean> {
