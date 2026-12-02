@@ -17,6 +17,7 @@ export const up = `
   );
 `;
 
-export const down = `
-  DROP TABLE IF EXISTS agent_definition_projection_backups;
-`;
+// Before-images must survive an application rollback so the prior row can still be restored.
+// The runtime also fences a restored exact publication via restored_at; a new Files version is
+// required before that projection can be retried.
+export const down = 'SELECT 1;';

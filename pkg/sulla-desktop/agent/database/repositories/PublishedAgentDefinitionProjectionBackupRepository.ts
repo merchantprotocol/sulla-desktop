@@ -22,6 +22,11 @@ export interface ProjectionTarget {
   versionId: string;
 }
 
+/** A restored projection is intentionally fenced until a new Files version is published. */
+export class ProjectionRollbackProtected extends Error {
+  constructor() { super('This exact Files version was rolled back; publish a new version before projecting it again.') }
+}
+
 /** Transaction-bound before-images for local agent rows projected from published Files versions. */
 export class PublishedAgentDefinitionProjectionBackupRepository {
   constructor(private readonly database: ProjectionBackupDatabase = postgresClient) {}
@@ -41,11 +46,21 @@ export class PublishedAgentDefinitionProjectionBackupRepository {
     }
     if (current.use_case_file_id === target.fileId && current.use_case_version_id === target.versionId) return false;
 
+    // Keep the same agent→backup lock order as restoreProjection. A rollback must not race an
+    // activation into erasing its fence or recreating the rejected projection.
+    const previous = await client.query<{restored_at:string|null}>(
+      `SELECT restored_at::text AS restored_at FROM agent_definition_projection_backups
+        WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3 FOR UPDATE`,
+      [target.agent.id, target.fileId, target.versionId],
+    );
+    if (previous.rows[0]?.restored_at) throw new ProjectionRollbackProtected();
+
     await client.query(
       `INSERT INTO agent_definition_projection_backups
          (agent_definition_id,projected_file_id,projected_version_id,before_image)
        VALUES($1,$2,$3,$4::jsonb)
-       ON CONFLICT(agent_definition_id,projected_file_id,projected_version_id) DO NOTHING`,
+       ON CONFLICT(agent_definition_id,projected_file_id,projected_version_id) DO UPDATE
+         SET before_image=EXCLUDED.before_image,captured_at=now(),projected_updated_at=NULL,restored_at=NULL`,
       [target.agent.id, target.fileId, target.versionId, JSON.stringify(current.before_image)],
     );
     return true;
@@ -65,8 +80,11 @@ export class PublishedAgentDefinitionProjectionBackupRepository {
   /** Restore only if this projection is still the current row revision; later owner edits win. */
   async restoreProjection(agentId: string, fileId: string, versionId: string): Promise<boolean> {
     return this.database.transaction(async(client) => {
+      // Lock in the same order as captureBeforeProjection: agent first, backup second.
+      const agent = await client.query<{id:string}>('SELECT id FROM agent_definitions WHERE id=$1 FOR UPDATE', [agentId]);
+      if (!agent.rows.length) return false;
       const selected = await client.query<{ before_image: Record<string, unknown>; projected_updated_at: string | null }>(
-        `SELECT before_image,projected_updated_at FROM agent_definition_projection_backups
+        `SELECT before_image,projected_updated_at::text AS projected_updated_at FROM agent_definition_projection_backups
           WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3 FOR UPDATE`,
         [agentId, fileId, versionId],
       );
