@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { up as createDecisions } from '../../../database/migrations/0098_create_decisions';
 import { DecisionReadIndexes } from '../../../database/migrations/0182_index_decision_reads';
+import { DecisionRouteTransitionSqlBuilder } from '../../../repositories/DecisionRouteTransitionSqlBuilder';
 
 class DecisionIndexFixture {
   readonly db = new PGlite();
@@ -32,14 +33,15 @@ class DecisionIndexFixture {
         jsonb_build_object('conversationId', 'thread-' || n, 'kind', 'question', 'createdAt', n,
           'relatedConversationIds', jsonb_build_array('root-' || (n % 2000)),
           'answerDelivery', CASE WHEN n % 101 = 0 THEN NULL ELSE 'delivered' END,
-          'route', jsonb_build_object('authority', 'any'),
-          'payload', jsonb_build_object('answerRoute', CASE WHEN n % 101 = 0 THEN 'direct' ELSE 'inbox' END))
+          'route', jsonb_build_object('authority', 'any', 'holderDeadline', n),
+          'payload', jsonb_build_object('answerRoute', CASE WHEN n % 101 = 0 THEN 'direct' ELSE 'inbox' END,
+            'blockerDecision', n % 103 = 0, 'blockerJobId', 'job-' || (n % 1000), 'blockerTaskIndex', n % 10))
       FROM generate_series(1, 16000) n;
       ANALYZE human_decisions;`);
   }
 
-  async plan(sql: string, params: unknown[]) {
-    const { rows } = await this.db.query<Record<'QUERY PLAN', string>>(`EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) ${sql}`, params);
+  async plan(sql: string, params: unknown[], analyze = true) {
+    const { rows } = await this.db.query<Record<'QUERY PLAN', string>>(`EXPLAIN (${analyze ? 'ANALYZE, BUFFERS, ' : ''}COSTS OFF) ${sql}`, params);
     return rows.map(row => row['QUERY PLAN']).join('\n');
   }
 }
@@ -60,14 +62,18 @@ describe('concurrent decision read indexes', () => {
     await expect(fixture.db.exec(`CREATE UNIQUE INDEX CONCURRENTLY ${rank} ON human_decisions(status)`))
       .rejects.toMatchObject({ code: '23505' });
     expect(await fixture.index(rank)).toMatchObject({ valid: false });
-    // An index expression error late in this attempt must not leave the session lock held.
+    // A later index name collision must not leave the session lock held. Rows
+    // qualifying for routed, recovery, blocker and backfill may have bad legacy timestamps.
     await fixture.db.exec(`INSERT INTO human_decisions (id,session_id,status,record) VALUES
-      ('malformed','s','pending','{"kind":"question","createdAt":"invalid","route":{"authority":"any"}}')`);
-    await expect(DecisionReadIndexes.up(fixture.client)).rejects.toMatchObject({ code: '22P02' });
+      ('legacy-open','s','pending','{"kind":"question","createdAt":"invalid","route":{"authority":"any"},"payload":{"blockerDecision":true}}'),
+      ('legacy-answered','s','answered','{"kind":"question","createdAt":"9999999999999999999999","route":{}}');
+      CREATE TABLE unrelated (id text);
+      CREATE INDEX idx_human_decisions_open_routed ON unrelated(id)`);
+    await expect(DecisionReadIndexes.up(fixture.client)).rejects.toMatchObject({ code: '42P07' });
     expect(await fixture.advisoryLocks()).toEqual([]);
     const built = await fixture.index(rank);
     expect(built).toMatchObject({ valid: true, unique: false });
-    await fixture.db.exec("DELETE FROM human_decisions WHERE id='malformed'");
+    await fixture.db.exec("DROP TABLE unrelated");
     await DecisionReadIndexes.up(fixture.client);
     expect(await fixture.advisoryLocks()).toEqual([]);
     expect(await fixture.index('idx_human_decisions_open_routed')).toMatchObject({ valid: true });
@@ -78,7 +84,7 @@ describe('concurrent decision read indexes', () => {
     expect(await fixture.advisoryLocks()).toEqual([]);
     expect(await fixture.index(rank)).toBeUndefined();
     expect(await fixture.index('human_decisions_status')).toMatchObject({ valid: true });
-    expect((await fixture.db.query('SELECT id FROM human_decisions ORDER BY id')).rows).toEqual([{ id: 'a' }, { id: 'b' }]);
+    expect((await fixture.db.query('SELECT id FROM human_decisions ORDER BY id')).rows).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'legacy-answered' }, { id: 'legacy-open' }]);
   });
 
   it('uses naturally chosen plans for bounded rank and selective decision reads without changing results', async () => {
@@ -88,6 +94,10 @@ describe('concurrent decision read indexes', () => {
       ["SELECT record FROM human_decisions ORDER BY (status IN ('pending', 'deferred')) DESC, updated_at DESC LIMIT 500", [], rank],
       ["SELECT record FROM human_decisions WHERE record->>'conversationId'=$1", ['thread-16000'], 'idx_human_decisions_conversation'],
       ["SELECT record FROM human_decisions WHERE COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1", ['root-12'], 'idx_human_decisions_related'],
+      [`SELECT record FROM human_decisions WHERE record->>'kind'='question'
+        AND record#>>'{payload,blockerDecision}'='true' AND record#>>'{payload,blockerJobId}'=$1
+        AND record#>>'{payload,blockerTaskIndex}'=$2
+        ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, ['job-103', '3'], 'idx_human_decisions_blocker_task'],
       [`SELECT record FROM human_decisions WHERE record->>'kind'='question' AND record#>>'{route,authority}'='any'
         AND status IN ('pending','deferred') AND COALESCE(record->>'attention','active')='active'
         ORDER BY (record->>'createdAt')::bigint ASC`, [], 'idx_human_decisions_open_routed'],
@@ -108,6 +118,12 @@ describe('concurrent decision read indexes', () => {
           ORDER BY (d.record->>'createdAt')::bigint ASC NULLS LAST, d.id LIMIT $2`, [1000, 50], 'idx_human_decisions_card_backfill'],
     ];
     await fixture.db.exec("CREATE TABLE decision_chat_cards (decision_id TEXT PRIMARY KEY); INSERT INTO decision_chat_cards VALUES ('100')");
+    const holder = new DecisionRouteTransitionSqlBuilder().advanceHolder(
+      'question', '100', -1, { kind: 'system', threadId: 'thread-100' }, { holderIndex: 0 },
+      { threadId: 'thread-100', agentId: 'agent', action: 'timeout', at: 100 }, 100,
+    );
+    const holderBaseline = await fixture.plan(holder.sql, holder.params, false);
+    expect(holderBaseline).toContain('Index Scan using human_decisions_pkey');
     const before = [];
     for (const [sql, params] of queries) {
       before.push({
@@ -125,11 +141,14 @@ describe('concurrent decision read indexes', () => {
       else expect(rows.map(row => JSON.stringify(row)).sort()).toEqual(before[i].rows.map(row => JSON.stringify(row)).sort());
       if (before[i].plan) console.info(`${index}\nBEFORE\n${before[i].plan}\nAFTER\n${plan}`);
     }
+    const holderAfter = await fixture.plan(holder.sql, holder.params, false);
+    expect(holderAfter).toContain('Index Scan using human_decisions_pkey');
     if (process.env.SULLA_EXPLAIN_DECISION_INDEXES) {
+      console.info('Actual holder UPDATE (before/after):', holderBaseline, holderAfter);
       console.info('Recursive OR scope (after):', await fixture.plan(`WITH RECURSIVE threads(id) AS (
         SELECT $1::text UNION SELECT threads.id || '-child' FROM threads WHERE threads.id=$1
       ) SELECT record FROM human_decisions WHERE record->>'conversationId' IN (SELECT id FROM threads)
         OR COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, ['root-12']));
     }
-  }, 30_000);
+  }, 60_000);
 });
