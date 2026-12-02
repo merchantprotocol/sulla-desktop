@@ -157,7 +157,7 @@ onBeforeUnmount(() => {
           />
         </template>
         <ConversationPeoplePane v-else-if="ui.section === 'people'" v-bind="people" @update:query="store.setQuery($event)" @message="page.messagePerson($event)" />
-        <ConversationChannelPane v-else-if="agentDmPane" :key="`agent-dm:${page.agentDms.state.selectedDmId}`" v-bind="agentDmPane" @load-older="page.loadOlderAgentDm()" @retry="page.retryAgentDm()" />
+        <ConversationChannelPane v-else-if="agentDmPane" :key="`agent-dm:${page.agentDms.state.selectedDmId}`" v-bind="agentDmPane" @update:draft="page.updateAgentDmDraft($event)" @send="page.sendAgentDm($event)" @load-older="page.loadOlderAgentDm()" @retry="page.retryAgentDm()" />
         <ConversationChannelPane v-else-if="dmPane" v-bind="dmPane" @update:draft="page.updateDmDraft($event)" @send="page.sendDm($event)" />
         <ConversationEmptyPane
           v-else

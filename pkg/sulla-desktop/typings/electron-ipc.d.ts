@@ -340,6 +340,7 @@ export interface IpcMainInvokeEvents {
   // Read-only agent DMs (D14): the session's DMs and one DM's messages; the renderer sends only a dmId.
   'conversation-agent-dms:list': () => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmListOutcome;
   'conversation-agent-dms:messages': (input: import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesRequest) => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesOutcome;
+  'conversation-agent-dms:send': (input: import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmHumanMessageRequest) => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmSendOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };

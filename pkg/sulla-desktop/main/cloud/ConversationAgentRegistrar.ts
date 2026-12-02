@@ -182,6 +182,18 @@ export class ConversationAgentRegistrar {
     return this.registrationsByPair.get(this.pairKey(orgId, localAgentId)) ?? null;
   }
 
+  /** This device's active registrations in one org (empty until the snapshot is ready). */
+  registrationsInOrg(orgId: string): AgentRegistration[] {
+    if (!this.snapshotReady || !orgId) return [];
+    return [...this.registrationsByPair.values()].filter(registration => registration.orgId === orgId && registration.status === 'active');
+  }
+
+  /** This device's active registrations across its member organizations (used for joined public servers). */
+  registrationsAcrossOrgs(): AgentRegistration[] {
+    if (!this.snapshotReady) return [];
+    return [...this.registrationsByPair.values()].filter(registration => registration.status === 'active');
+  }
+
   localAgentForRegistration(registrationId: string): LocalAgentRegistration | null {
     return this.localAgentsByRegistration.get(registrationId) ?? null;
   }

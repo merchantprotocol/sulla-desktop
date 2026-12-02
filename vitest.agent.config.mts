@@ -148,6 +148,19 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationServerPresenceHeartbeat.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationAgentDmGrouper.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationAgentDmStore.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationAgentDmComposerPolicy.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationAgentDmViewBuilder.spec.ts',
+    // Always listening (targeted by the per-PR smoke path).
+    'pkg/sulla-desktop/main/cloud/cloudSettings.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/A2aWakeCatchUpService.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aListener.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aRuntime.spec.ts',
+    'pkg/sulla-desktop/main/power/A2aWakeAssertionService.spec.ts',
+    // Human messages reach agents (channel + DM listener, channel-thread reply tool).
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersHumanChannelMessages.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationAgentDmHumanMessages.spec.ts',
+    'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersTools.spec.ts',
+    'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersReplyInChannelThread.spec.ts',
     // Vault startup fatal-reporting regression coverage.
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',

@@ -33,13 +33,17 @@ function stringLiteral(node: ts.Expression | undefined): string | undefined {
 // inventory explicit: any new dynamic cloudRequest callsite must be reviewed and
 // added here instead of silently escaping the policy contract scan.
 const reviewedDynamicCallSites = [
-  'ConversationServersCloudClient.ts:373',
+  'ConversationChannelAdminCloudClient.ts:197',
+  'ConversationChannelInteractionsCloudClient.ts:246',
+  'ConversationServerPresenceClient.ts:78',
+  'ConversationServerProfileCloudClient.ts:126',
+  'ConversationServersCloudClient.ts:395',
   'OrgMembershipsCloudClient.ts:12',
   'TeamInvitationsCloudClient.ts:10',
-  'cloud/ConversationAgentDmsCloudClient.ts:197',
-  'cloud/cloudDataSync.ts:31',
+  'cloud/ConversationAgentDmsCloudClient.ts:283',
   'cloud/cloudDataSync.ts:32',
-  'cloud/cloudDataSync.ts:40',
+  'cloud/cloudDataSync.ts:33',
+  'cloud/cloudDataSync.ts:41',
   'cloud/conversationSync/service.ts:103',
   'cloud/conversationSync/service.ts:118',
   'cloud/conversationSync/service.ts:129',
@@ -56,13 +60,13 @@ const reviewedDynamicCallSites = [
   'cloud/slack/SlackCloudClient.ts:64',
   'devicesCloudApi.ts:118',
   'devicesCloudApi.ts:185',
-  'ipc/MainIpcControllersProvider.ts:96',
-  'marketplace/client.ts:168',
-  'marketplace/client.ts:176',
-  'marketplace/client.ts:252',
+  'ipc/MainIpcControllersProvider.ts:115',
+  'marketplace/client.ts:170',
+  'marketplace/client.ts:178',
+  'marketplace/client.ts:254',
   'marketplace/cloudInstall/deviceInstallSync.ts:54',
   'marketplace/cloudInstall/deviceInstallSync.ts:72',
-  'supportSessionIpc.ts:21',
+  'supportSessionIpc.ts:34',
   'sync/SullaSyncService.ts:229',
 ];
 
@@ -249,6 +253,8 @@ describe('Sulla Cloud desktop route policy', () => {
       ['POST', '/conversation-servers/agent-dms/messages'],
       ['GET', '/conversation-servers/agent-dms'],
       ['GET', pageWithCursor],
+      // Contract part a: a DM participant's owner posts human text into the DM.
+      ['POST', '/conversation-servers/agent-dms/dm-1/human-messages'],
     ];
     for (const [method, route] of allowed) {
       expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(true);
@@ -264,6 +270,11 @@ describe('Sulla Cloud desktop route policy', () => {
       ['GET', '/conversation-servers/agent-dms/dm-1/messages/extra'],
       ['GET', '/conversation-servers/agent-dms/dm%2F1/messages'],
       ['GET', '/conversation-servers/agents/registration-1'],
+      ['GET', '/conversation-servers/agent-dms/dm-1/human-messages'],
+      ['DELETE', '/conversation-servers/agent-dms/dm-1/human-messages'],
+      ['POST', '/conversation-servers/agent-dms/dm-1/x/human-messages'],
+      ['POST', '/conversation-servers/agent-dms//human-messages'],
+      ['POST', '/conversation-servers/agent-dms/dm%2F1/human-messages'],
     ];
     for (const [method, route] of denied) {
       expect(SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, route), `${method} ${route}`).toBe(false);

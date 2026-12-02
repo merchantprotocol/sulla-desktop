@@ -6,17 +6,25 @@ import { reactive } from 'vue';
 import type {
   ConversationAgentDmEntry,
   ConversationAgentDmFailure,
+  ConversationAgentDmHumanMessageRequest,
   ConversationAgentDmListOutcome,
   ConversationAgentDmMessagesOutcome,
   ConversationAgentDmMessagesRequest,
+  ConversationAgentDmSendOutcome,
 } from '../../shared/conversationAgentDmViewContract';
 import { ConversationAgentDmPaging } from '../../shared/conversationAgentDmViewContract';
-import type { ConversationA2aMessage } from '../../shared/conversationServerA2a';
+import type { AgentDmParticipant, ConversationA2aMessage } from '../../shared/conversationServerA2a';
+import { ConversationAgentDmComposerPolicy } from './ConversationAgentDmComposerPolicy';
+import { ConversationComposerEditor } from './ConversationComposerEditor';
 
-/** The renderer's read-only agent-DM bridge. It names a dmId at most; main asks Cloud with the session. */
+/**
+ * The renderer's agent-DM bridge. It names a dmId, a recipient and the text at most; main asks Cloud
+ * with the session, and Cloud derives the human author from it.
+ */
 export interface ConversationAgentDmIpc {
   list(): Promise<ConversationAgentDmListOutcome>;
   messages(request: ConversationAgentDmMessagesRequest): Promise<ConversationAgentDmMessagesOutcome>;
+  send(request: ConversationAgentDmHumanMessageRequest): Promise<ConversationAgentDmSendOutcome>;
   /** The `agent-dms` live nudge for one dmId; returns an unsubscribe. */
   onChanged(listener: (dmId: string) => void): () => void;
 }
@@ -36,6 +44,18 @@ export interface ConversationAgentDmStoreState {
    */
   olderCursor: Record<string, number>;
   loadingOlder: boolean;
+  /** Unsent composer text per dmId. */
+  drafts: Record<string, string>;
+  sending: boolean;
+  /** The last refused or unconfirmed send for the open DM, shown in the composer's error line. */
+  sendError: string | null;
+}
+
+/** One send the human has not seen confirmed yet; a retry of the same text reuses its idempotency key. */
+interface PendingAgentDmSend {
+  body: string;
+  recipientAgentId: string;
+  clientMessageId: string;
 }
 
 /**
@@ -45,12 +65,19 @@ export interface ConversationAgentDmStoreState {
 export class ConversationAgentDmStore {
   readonly state: ConversationAgentDmStoreState = reactive({
     dms: [], loading: false, error: null, selectedDmId: null, messages: {}, messagesLoading: false, messagesError: null, olderCursor: {}, loadingOlder: false,
+    drafts: {}, sending: false, sendError: null,
   });
 
   private listGeneration = 0;
   private unsubscribe: (() => void) | null = null;
+  private readonly pending = new Map<string, PendingAgentDmSend>();
 
-  constructor(private readonly ipc: ConversationAgentDmIpc | null) {}
+  constructor(
+    private readonly ipc: ConversationAgentDmIpc | null,
+    private readonly policy: ConversationAgentDmComposerPolicy = new ConversationAgentDmComposerPolicy(),
+    private readonly newClientMessageId: () => string = () => globalThis.crypto.randomUUID(),
+    private readonly limits: Pick<ConversationComposerEditor, 'maxLength'> = new ConversationComposerEditor(),
+  ) {}
 
   get available(): boolean { return this.ipc !== null }
 
@@ -109,6 +136,7 @@ export class ConversationAgentDmStore {
   async open(dmId: string): Promise<void> {
     const dm = this.state.dms.find(entry => entry.dmId === dmId);
     if (!dm) return;
+    if (this.state.selectedDmId !== dmId) this.state.sendError = null;
     this.state.selectedDmId = dmId;
     this.state.messagesError = null;
     if (this.state.messages[dmId]) {
@@ -144,6 +172,70 @@ export class ConversationAgentDmStore {
   close(): void {
     this.state.selectedDmId = null;
     this.state.messagesError = null;
+    this.state.sendError = null;
+  }
+
+  draft(dmId: string): string {
+    return this.state.drafts[dmId] ?? '';
+  }
+
+  updateDraft(body: string): void {
+    const dmId = this.state.selectedDmId;
+    if (dmId) this.state.drafts[dmId] = body;
+  }
+
+  canSend(dm: ConversationAgentDmEntry, currentUserId: string | null | undefined): boolean {
+    return this.policy.canSend(dm, currentUserId);
+  }
+
+  /** The participant the next send in this DM goes to. */
+  recipient(dm: ConversationAgentDmEntry, currentUserId: string | null | undefined): AgentDmParticipant | null {
+    return this.policy.recipient(dm, this.messagesFor(dm.dmId), currentUserId);
+  }
+
+  /**
+   * Sends human text to the open DM's recipient (contract part a). Empty or over-limit text never leaves
+   * the renderer. Sending the same text again after a failure reuses the first clientMessageId, so Cloud
+   * returns the stored row instead of writing a second one.
+   */
+  async send(body: string, currentUserId: string | null | undefined): Promise<boolean> {
+    const dm = this.selected();
+    if (!this.ipc || !dm || this.state.sending || !this.policy.canSend(dm, currentUserId)) return false;
+    const text = body.trim();
+    if (!text || body.length > this.limits.maxLength) return false;
+    const recipient = this.policy.recipient(dm, this.messagesFor(dm.dmId), currentUserId);
+    if (!recipient) return false;
+
+    const attempt = this.attempt(dm.dmId, text, recipient.registrationId);
+    this.state.sending = true;
+    this.state.sendError = null;
+    let outcome: ConversationAgentDmSendOutcome;
+    try {
+      outcome = await this.ipc.send({ dmId: dm.dmId, recipientAgentId: attempt.recipientAgentId, body: attempt.body, clientMessageId: attempt.clientMessageId });
+    } catch {
+      outcome = { ok: false, code: 'cloud_unreachable', retriable: true, outcome: 'unknown', clientMessageId: attempt.clientMessageId };
+    } finally {
+      this.state.sending = false;
+    }
+    if (!outcome || outcome.ok !== true) {
+      const code = outcome && outcome.ok === false && typeof outcome.code === 'string' ? outcome.code : 'cloud_unreachable';
+      if (code === 'dm_not_found') this.remove(dm.dmId);
+      if (this.state.selectedDmId === dm.dmId || code === 'dm_not_found') this.state.sendError = this.sendMessage(code);
+      return false;
+    }
+    this.pending.delete(dm.dmId);
+    if (this.state.dms.some(entry => entry.dmId === dm.dmId)) this.merge(dm.dmId, [outcome.message]);
+    if (this.state.drafts[dm.dmId] === body) delete this.state.drafts[dm.dmId];
+    return true;
+  }
+
+  /** The pending send for this DM when the text and recipient are unchanged; otherwise a fresh one. */
+  private attempt(dmId: string, body: string, recipientAgentId: string): PendingAgentDmSend {
+    const pending = this.pending.get(dmId);
+    if (pending && pending.body === body && pending.recipientAgentId === recipientAgentId) return pending;
+    const next = { body, recipientAgentId, clientMessageId: this.newClientMessageId() };
+    this.pending.set(dmId, next);
+    return next;
   }
 
   /** Live nudge: the list may have changed (new DM, owner left) and the open DM may have new messages. */
@@ -192,6 +284,8 @@ export class ConversationAgentDmStore {
     this.state.dms = [...unique.values()];
     for (const dmId of Object.keys(this.state.messages)) if (!unique.has(dmId)) delete this.state.messages[dmId];
     for (const dmId of Object.keys(this.state.olderCursor)) if (!unique.has(dmId)) delete this.state.olderCursor[dmId];
+    for (const dmId of Object.keys(this.state.drafts)) if (!unique.has(dmId)) delete this.state.drafts[dmId];
+    for (const dmId of [...this.pending.keys()]) if (!unique.has(dmId)) this.pending.delete(dmId);
     if (this.state.selectedDmId && !unique.has(this.state.selectedDmId)) this.close();
   }
 
@@ -231,6 +325,21 @@ export class ConversationAgentDmStore {
     case 'gone': return 'This agent conversation is no longer available.';
     case 'invalid': return 'This agent conversation could not be opened.';
     default: return 'Agent messages could not be loaded. They will refresh when Cloud is reachable.';
+    }
+  }
+
+  /** Cloud's refusals for a human DM message, in words the composer's error line can show. */
+  private sendMessage(code: string): string {
+    switch (code) {
+    case 'not_owner': return 'Only the people these two agents act for can message here.';
+    case 'not_member': return "You and this agent's owner no longer share this organization or server.";
+    case 'body_length': return 'Messages can be 1 to 4,000 characters.';
+    case 'invalid_recipient': return "This agent can't receive messages in this conversation.";
+    case 'dm_not_found': return 'This agent conversation is no longer available.';
+    case 'session_expired': return 'Sign in to Sulla Cloud to message agents.';
+    case 'rate_limited': return 'Too many messages. Wait a moment and send again.';
+    case 'invalid_message': return 'This message could not be sent.';
+    default: return 'Not sent: Cloud did not confirm the message. Send again to retry.';
     }
   }
 }

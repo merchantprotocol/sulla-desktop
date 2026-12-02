@@ -56,5 +56,5 @@ export async function setCloudPreferences(patch:Partial<Record<keyof CloudPrefer
 }
 export function onCloudPreferencesChanged(listener:Listener){listeners.push(listener);return()=>{const i=listeners.indexOf(listener);if(i>=0)listeners.splice(i,1)}}
 export function isCloudKindEnabled(prefs:CloudPreferences,kind:CloudDataKind){return prefs.enabled&&prefs[kind]}
-export const PROTECTED_SETTING_PREFIXES=['cloudSync','cloudRemoteAccess','secureChannel','pairedMobileUserId'];
+export const PROTECTED_SETTING_PREFIXES=['cloudSync','cloudRemoteAccess','cloudA2a','secureChannel','pairedMobileUserId'];
 export function isProtectedSetting(property:string){return PROTECTED_SETTING_PREFIXES.some(p=>property===p||property.startsWith(p))}
