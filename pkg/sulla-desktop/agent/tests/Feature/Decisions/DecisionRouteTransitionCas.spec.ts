@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
 import type { DecisionRecord, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
@@ -60,6 +61,36 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
     expect(stored.record.route?.history.length).toBe(outcomes[0] ? 1 : 2);
   });
 
+  it('posts one inbound chat answer when two human settlements compete', async() => {
+    // risk: duplicate agent input — isolated requests contend on the real decision row, not on a process-local flag.
+    const id = `decision-follow-up-${ randomUUID() }`;
+    const record: DecisionRecord = {
+      id, conversationId: 'original-asker', cardConversationId: 'visible-parent', channel: 'chat', title: 'Pick one',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: 2,
+      payload: { answerRoute: 'inbox' },
+      questions: [{ question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] }],
+    };
+    await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
+      [id, 'decision-cas-test', record.status, JSON.stringify(record)]);
+    const emitted: { channel: string; type: string; data: Record<string, unknown> }[] = [];
+    const bus = { send: async(channel: string, message: { type: string; data: Record<string, unknown> }) => {
+      emitted.push({ channel, ...message });
+      return true;
+    } };
+    const chats = { find: async(conversationId: string) => ({ id: conversationId }) };
+    const chat = new LateDecisionAnswerHandler(repository, chats, bus);
+    const decide = new LateDecisionAnswerHandler(new PendingDecisionRepository(database as any), chats, bus);
+    const response = { id, conversationId: record.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Pick one', selected: ['B'] }] };
+
+    await Promise.all([chat.handle(record, response), decide.handle(record, response)]);
+
+    expect(emitted).toEqual([expect.objectContaining({ channel: 'chat', type: 'inject_message',
+      data: expect.objectContaining({ threadId: 'original-asker', content: expect.stringContaining('Answer: B') }) })]);
+    await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'delivered', settledAt: expect.any(Number) });
+    await expect(database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`])).resolves.toEqual([]);
+  });
+
   it('rejects agent answers to human-only questions and every agent approval action', async() => {
     // risk: authorization — even a future caller that bypasses DecisionAuthorityPolicy cannot answer human-only questions or deny/pass/approve approvals.
     const questionId = `decision-human-only-${ randomUUID() }`;
@@ -111,7 +142,7 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
 
     const answers = [{ question: 'Color?', selected: ['Blue'] }];
     await expect(repository.queueLateAnswer(chatRecord, answers, 'Parent answer')).resolves.toBeUndefined();
-    await expect(repository.recordJobAnswer(jobRecord, answers)).resolves.toBeUndefined();
+    await expect(repository.recordQuestionAnswer(jobRecord, answers)).resolves.toBeUndefined();
     const stored = await database.query<{ id: string; record: DecisionRecord }>(
       'SELECT id, record FROM human_decisions WHERE id IN ($1, $2) ORDER BY id', [chatId, jobId]);
     expect(stored).toHaveLength(2);

@@ -5,6 +5,7 @@
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import { DecisionFollowUpSender } from './DecisionFollowUpSender';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 
 export interface LateAnswerConversationRepository {
@@ -23,9 +24,9 @@ interface LateAnswerDecisionRepository {
   queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
   taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
-  recordJobAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined>;
-  markJobAnswerUnavailable?(id: string): Promise<void>;
-  markJobAnswerDelivered(id: string): Promise<boolean>;
+  recordQuestionAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined>;
+  markQuestionAnswerUnavailable?(id: string): Promise<void>;
+  markQuestionAnswerDelivered(id: string): Promise<boolean>;
 }
 
 export interface LateAnswerReceipt {
@@ -36,10 +37,7 @@ export interface LateAnswerReceipt {
   reason?: string;
 }
 
-/** Queue one decision-keyed human answer in the existing durable mailbox.
- * The original running turn is preserved; its normal inbox drain handles the answer.
- * A committed queue receipt survives a process interruption before the wake signal.
- */
+/** The existing settlement CAS admits one delivery to the original asker. */
 export class LateDecisionAnswerHandler {
   private readonly answererLabels = new DecisionAnswererLabel();
 
@@ -57,7 +55,6 @@ export class LateDecisionAnswerHandler {
     const actor = record.answeredBy ?? { kind: 'human' as const };
     const answerText = answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ');
     const envelope = `[Decision answered by ${ this.answererLabels.label(actor) ?? 'agent' }]\n${ record.title }\n${ answerText }`;
-    const body = actor.kind === 'human' ? `My answers to your earlier question "${ record.title }": ${ answerText }` : envelope;
     const asker = await this.decisions.taskForThread?.(record.conversationId);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
@@ -66,7 +63,8 @@ export class LateDecisionAnswerHandler {
     if (!conversation) {
       return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The original chat is no longer available. Your request is still here; dismiss it when you no longer need it.' };
     }
-    const queued = await this.decisions.queueLateAnswer(record, answers, body);
+    if (actor.kind === 'human') return this.handleHumanChatAnswer(record, answers);
+    const queued = await this.decisions.queueLateAnswer(record, answers, envelope);
     if (!queued) {
       const existing = await this.decisions.findById(record.id);
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, actor, answers)) return { settled: true, conversationId: record.conversationId, late: true, reason: existing.answerDelivery === 'unavailable' ? 'The answer is recorded, but its original asker is no longer available.' : 'Answer queued in the original chat.' };
@@ -77,10 +75,42 @@ export class LateDecisionAnswerHandler {
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the original chat.' };
   }
 
+  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): Promise<LateAnswerReceipt> {
+    if (!this.decisions.recordQuestionAnswer) throw new Error('Decision repository cannot record chat answers.');
+    const saved = await this.decisions.recordQuestionAnswer(record, answers);
+    const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
+    if (!saved) {
+      const existing = await this.decisions.findById(record.id);
+      if (existing?.attention === 'answered' && this.isSameAnswer(existing, { kind: 'human' }, answers)) return receipt;
+      return { ...receipt, settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
+    }
+    const message = this.humanMessage(saved, answers);
+    const sent = await new DecisionFollowUpSender(this.sender)
+      .send(record.channel, record.conversationId, message).catch(() => false);
+    if (!sent) {
+      await this.decisions.markQuestionAnswerUnavailable?.(record.id);
+      return { ...receipt, reason: 'The answer is recorded, but the original chat could not be reached.' };
+    }
+    await this.decisions.markQuestionAnswerDelivered(record.id);
+    return receipt;
+  }
+
+  private humanMessage(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): string {
+    const who = this.answererLabels.label(record.answeredBy ?? { kind: 'human' });
+    const when = new Date(record.settledAt ?? Date.now()).toISOString();
+    const questions = (record.questions ?? []).map((question, index) => {
+      const options = question.options.map((option, i) =>
+        `${ i + 1 }. ${ option.label }${ option.description ? ` — ${ option.description }` : '' }`);
+      return [question.question, options.length ? `Options:\n${ options.join('\n') }` : 'Options: none',
+        `Answer: ${ answers[index].selected.join(', ') }`].join('\n');
+    });
+    return [`[Human decision] ${ who } answered (decision ${ record.id }) at ${ when }.`, ...questions].join('\n\n');
+  }
+
   private async handleJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
     jobId: string, taskIndex: number, asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
-    if (!this.decisions.recordJobAnswer) throw new Error('Decision repository cannot record delegated answers.');
-    const saved = await this.decisions.recordJobAnswer(record, answers);
+    if (!this.decisions.recordQuestionAnswer) throw new Error('Decision repository cannot record delegated answers.');
+    const saved = await this.decisions.recordQuestionAnswer(record, answers);
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
       const actor = record.answeredBy ?? { kind: 'human' as const };
@@ -90,14 +120,15 @@ export class LateDecisionAnswerHandler {
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
     if (asker && (asker.jobId !== jobId || asker.taskIndex !== taskIndex || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus))) {
-      await this.decisions.markJobAnswerUnavailable?.(record.id);
+      await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
     }
-    if (!await this.jobMessages.send(jobId, taskIndex, body)) {
-      await this.decisions.markJobAnswerUnavailable?.(record.id);
+    const message = record.answeredBy?.kind === 'agent' ? body : this.humanMessage(saved, answers);
+    if (!await this.jobMessages.send(jobId, taskIndex, message)) {
+      await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the delegated task is no longer available to receive it.' };
     }
-    await this.decisions.markJobAnswerDelivered(record.id);
+    await this.decisions.markQuestionAnswerDelivered(record.id);
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the delegated task mailbox.' };
   }
 

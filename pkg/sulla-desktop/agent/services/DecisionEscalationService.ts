@@ -87,7 +87,7 @@ export class DecisionEscalationService {
       return { ...receipt, settled: receipt.settled, conversationId: record.conversationId };
     }
     const history = this.historyForAction(record, actor, 'answered', response.note);
-    const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers };
+    const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers, settledAt: history[0]?.at ?? this.clock() };
     if (!await this.records.settleAs(record.id, route.holderIndex, actor, 'answered', patch, history)) {
       return { settled: false, reason: 'This question was already answered or dismissed.' };
     }

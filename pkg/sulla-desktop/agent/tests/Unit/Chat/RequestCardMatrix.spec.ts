@@ -147,14 +147,14 @@ class InMemoryDecisionDatabase {
     listDescendantTranscriptHistory: async() => [],
     dismiss: async() => undefined,
     queueLateAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
-    recordJobAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
-    markJobAnswerDelivered: async(id: string) => {
+    recordQuestionAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
+    markQuestionAnswerDelivered: async(id: string) => {
       const row = this.rows.get(id);
       if (!row || row.answerDelivery !== 'queued') return false;
       this.rows.set(id, { ...row, answerDelivery: 'delivered' });
       return true;
     },
-    markJobAnswerUnavailable: async() => undefined,
+    markQuestionAnswerUnavailable: async() => undefined,
   };
 
   readonly outbox: DecisionCardOutbox = {

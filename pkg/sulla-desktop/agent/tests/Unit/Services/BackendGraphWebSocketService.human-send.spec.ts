@@ -53,6 +53,23 @@ describe('human message acceptance during an active run', () => {
     expect(receipts.every(item => item.msg.data.sendId === 'hs-one' && item.msg.data.route === 'steer')).toBe(true);
   });
 
+  it('dispatches an ordinary decision follow-up to the idle asking thread', async() => {
+    // risk: agent continuity — a registered but idle conversation must start a turn, not silently absorb the answer.
+    const { service, state, handle } = await createIntakeHarness();
+    const { DecisionFollowUpSender } = await import('../../../services/DecisionFollowUpSender');
+    service.activeAborts.clear();
+    const sender = new DecisionFollowUpSender({
+      send: async(_channel, packet) => { await handle(packet.type, packet.data); return true },
+    });
+    const content = '[Human decision] your human answered (decision d1).';
+
+    await expect(sender.send(channelId, threadId, content)).resolves.toBe(true);
+
+    expect(state.messages).toHaveLength(0);
+    expect(service.dispatchToAgent).toHaveBeenCalledOnce();
+    expect(service.dispatchToAgent.mock.calls[0].slice(0, 4)).toEqual([channelId, channelId, content, threadId]);
+  });
+
   it('cancels a not-yet-accepted send id before a queued packet can append it', async() => {
     // risk: Stop racing an unaccepted packet must leave it in the composer queue, not inject or restart a run
     const { service, state, sent, handle } = await createIntakeHarness();

@@ -308,9 +308,9 @@ describe('DecisionService', () => {
     const pendingDecisions = {
       expireOpenDecisions: vi.fn(async() => []),
       answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [stored]),
-      recordJobAnswer: vi.fn(async() => { stored = { ...stored, answerDelivery: 'queued' }; return stored }),
+      recordQuestionAnswer: vi.fn(async() => { stored = { ...stored, answerDelivery: 'queued' }; return stored }),
       taskForThread: vi.fn(async() => null),
-      markJobAnswerDelivered: vi.fn(async() => { stored = { ...stored, answerDelivery: 'delivered' }; return true }),
+      markQuestionAnswerDelivered: vi.fn(async() => { stored = { ...stored, answerDelivery: 'delivered' }; return true }),
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
     };
@@ -321,9 +321,9 @@ describe('DecisionService', () => {
 
     await service.reconcileExpired();
 
-    expect(pendingDecisions.recordJobAnswer).toHaveBeenCalledOnce();
+    expect(pendingDecisions.recordQuestionAnswer).toHaveBeenCalledOnce();
     expect(jobMessages.send).toHaveBeenCalledWith('asker-job', 0, expect.any(String));
-    expect(pendingDecisions.markJobAnswerDelivered).toHaveBeenCalledWith('crash-window-answer');
+    expect(pendingDecisions.markQuestionAnswerDelivered).toHaveBeenCalledWith('crash-window-answer');
     expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'delivered' }));
   });
 

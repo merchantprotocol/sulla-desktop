@@ -153,13 +153,13 @@ describe('persistent questions', () => {
     const jobMessages = { send: vi.fn(async() => true) };
     const repository = {
       ...f.pending,
-      recordJobAnswer: vi.fn(async(record: any, answers: any[]) => {
+      recordQuestionAnswer: vi.fn(async(record: any, answers: any[]) => {
         const stored = f.records.find(item => item.id === record.id)!;
         Object.assign(stored, { status: 'answered', attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy });
         return stored;
       }),
-      markJobAnswerDelivered: vi.fn(async() => true),
-      markJobAnswerUnavailable: vi.fn(async() => undefined),
+      markQuestionAnswerDelivered: vi.fn(async() => true),
+      markQuestionAnswerUnavailable: vi.fn(async() => undefined),
     };
     const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
@@ -170,9 +170,9 @@ describe('persistent questions', () => {
     expect(waitReason).toContain(request.record.id);
     await expect(service.resolveAs({ kind: 'human' }, { id: request.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }))
       .resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
-    expect(repository.recordJobAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, '[Decision answered by your human]\nChoose a scope\nWhich scope?: A');
-    expect(repository.markJobAnswerDelivered).toHaveBeenCalledWith(request.record.id);
+    expect(repository.recordQuestionAnswer).toHaveBeenCalledOnce();
+    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, expect.stringContaining('Which scope?\nOptions:\n1. A\n2. B\nAnswer: A'));
+    expect(repository.markQuestionAnswerDelivered).toHaveBeenCalledWith(request.record.id);
   });
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {
     // risk: user communication — a task ending between question persistence and parking must not lose the saved question or its UI update.

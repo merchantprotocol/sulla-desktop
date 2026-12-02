@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { DecisionFollowUpSender } from '../../services/DecisionFollowUpSender';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { PublishApprovalRouter } from './PublishApprovalRouter';
 
@@ -23,7 +24,7 @@ export class PublishApprovalOutcomeDelivery implements PublishApprovalOutcomeSen
   constructor(
     private readonly router: Pick<PublishApprovalRouter, 'outcomeTarget'>,
     private readonly jobs: JobMessageSender = new SullaJobMessageSender(),
-    private readonly chats: ChatFollowUpSender = new SullaChatFollowUpSender(),
+    private readonly chats: ChatFollowUpSender = new DecisionFollowUpSender(),
   ) {}
 
   async deliver(record: DecisionRecord, message: string): Promise<boolean> {
@@ -37,19 +38,5 @@ class SullaJobMessageSender implements JobMessageSender {
   async send(jobId: string, taskIndex: number, message: string): Promise<boolean> {
     const { sendJobMessage } = await import('../agents/send_job_message');
     return (await sendJobMessage({ jobId, taskIndex, message })).successBoolean;
-  }
-}
-
-class SullaChatFollowUpSender implements ChatFollowUpSender {
-  async send(channel: string, threadId: string, message: string): Promise<boolean> {
-    const { getWebSocketClientService } = await import('../../services/WebSocketClientService');
-    return getWebSocketClientService().send(channel, {
-      type: 'inject_message',
-      data: {
-        threadId,
-        content: message,
-        metadata: { source: 'decision_follow_up', inputSource: 'system' },
-      },
-    });
   }
 }

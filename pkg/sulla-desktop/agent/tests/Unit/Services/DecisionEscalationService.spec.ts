@@ -56,7 +56,7 @@ class MemoryDecisionStore {
     this.lateChatAnswers.push(structuredClone(answered));
     return structuredClone(answered);
   }
-  async recordJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
+  async recordQuestionAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
     if (this.refuseNextJobAnswer) { this.refuseNextJobAnswer = false; return undefined }
     const current = this.records.get(record.id);
     if (!current) return undefined;
@@ -78,7 +78,7 @@ class MemoryDecisionStore {
     return structuredClone(answered);
   }
   async find(conversationId: string): Promise<{ id: string } | null> { return { id: conversationId } }
-  async markJobAnswerDelivered(id: string): Promise<boolean> {
+  async markQuestionAnswerDelivered(id: string): Promise<boolean> {
     const current = this.records.get(id);
     if (!current || current.answerDelivery !== 'queued') return false;
     this.put({ ...current, answerDelivery: 'delivered' });
@@ -504,7 +504,7 @@ describe('DecisionEscalationService', () => {
     expect(answered.route?.history).toEqual([expect.objectContaining({ threadId: 'root-chat', agentId: 'human', action: 'answered' })]);
     expect(harness.store.settleCalls).toEqual([{ id: requested.record.id, actor: { kind: 'human' }, status: 'answered' }]);
     expect(harness.askerMessages).toEqual([{ jobId: 'asker-job', taskIndex: 2,
-      message: '[Decision answered by your human]\nWhich option?\nWhich?: A' }]);
+      message: expect.stringContaining('Options:\n1. A\n2. B\nAnswer: A') }]);
 
     await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: false });
@@ -529,8 +529,8 @@ describe('DecisionEscalationService', () => {
     expect(harness.askerMessages).toHaveLength(0);
   });
 
-  it('keeps the existing inbox settlement path after a question reaches the human level', async() => {
-    // risk: compatibility — escalation must not change the existing durable inbox path once the human already holds the question.
+  it('delivers to the asking chat after a question reaches the human level', async() => {
+    // risk: compatibility — escalation must not redirect delivery away from the asker once the human holds the question.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
     const requested = await harness.decisions.requestQuestion({ conversationId: 'asker', channel: 'chat', title: 'Which option?',
@@ -541,8 +541,8 @@ describe('DecisionEscalationService', () => {
       answers: [{ question: 'Which?', selected: ['B'] }] }, { kind: 'human' })).resolves.toMatchObject({ settled: true, late: true });
     expect((await harness.store.findById(requested.record.id))?.route).toMatchObject({ holderIndex: 1 });
     expect(harness.store.settleCalls).toEqual([]);
-    expect(harness.store.lateChatAnswers).toHaveLength(1);
-    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'decision_answer_queued' }]);
+    expect(harness.store.lateChatAnswers).toHaveLength(0);
+    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'inject_message' }]);
   });
 
   it('answers a legacy inbox question with no route through the existing chat path', async() => {
@@ -556,8 +556,8 @@ describe('DecisionEscalationService', () => {
     await expect(harness.decisions.resolve({ id: legacy.id, conversationId: legacy.conversationId, action: 'answered',
       answers: [{ question: 'Which?', selected: ['A'] }] }, { kind: 'human' })).resolves.toMatchObject({ settled: true, late: true });
     expect((await harness.store.findById(legacy.id))?.route).toBeUndefined();
-    expect(harness.store.lateChatAnswers).toHaveLength(1);
-    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'decision_answer_queued' }]);
+    expect(harness.store.lateChatAnswers).toHaveLength(0);
+    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'inject_message' }]);
   });
 
   it('authorizes the new holder after a timeout using the persisted route, not the waiter snapshot', async() => {

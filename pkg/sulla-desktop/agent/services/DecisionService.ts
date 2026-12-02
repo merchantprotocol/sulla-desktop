@@ -41,7 +41,7 @@ export interface BlockerDecisionInput {
 }
 
 /** Durable human requests retain their context after execution waiters expire.
- * Late question answers enter the original chat mailbox; expired approvals fail closed.
+ * Late question answers return to the original asker; expired approvals fail closed.
  * No tool arguments or credentials are copied into cloud snapshots.
  *
  * This is the only creator of human decisions and their chat cards. request and
@@ -243,7 +243,7 @@ export class DecisionService {
     }, undefined, { reuseOpenQuestion: false, parkAsker: false });
   }
 
-  /** Human questions outlive tool transports; answers always use the durable mailbox. */
+  /** Human questions outlive the tool invocation that created them. */
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
     options: { reuseOpenQuestion?: boolean; parkAsker?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
     const operation = this.questionWrites.then(async() => {

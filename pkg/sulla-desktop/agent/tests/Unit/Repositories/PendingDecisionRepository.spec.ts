@@ -118,7 +118,7 @@ describe('PendingDecisionRepository', () => {
     const query = vi.fn(async() => []);
     const repository = new PendingDecisionRepository({ query });
     await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer');
-    await repository.recordJobAnswer(record, [{ question: 'Color?', selected: ['Blue'] }]);
+    await repository.recordQuestionAnswer(record, [{ question: 'Color?', selected: ['Blue'] }]);
 
     expect(query).toHaveBeenCalledTimes(2);
     const [chatSql] = query.mock.calls[0];
@@ -143,7 +143,7 @@ describe('PendingDecisionRepository', () => {
     // risk: user communication — a successful job-mailbox send must not leave a permanently queued decision receipt.
     const query = vi.fn(async() => [{ id: 'decision-1' }]);
     const repository = new PendingDecisionRepository({ query });
-    await expect(repository.markJobAnswerDelivered('decision-1')).resolves.toBe(true);
+    await expect(repository.markQuestionAnswerDelivered('decision-1')).resolves.toBe(true);
     expect(query).toHaveBeenCalledOnce();
     const [sql, params] = query.mock.calls[0];
     expect(sql).toContain("jsonb_set(record,'{answerDelivery}','\"delivered\"')");
@@ -249,7 +249,7 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     expect(settled).toMatchObject({ status: 'answered', attention: 'answered', answeredBy: { kind: 'human' }, answers });
     expect(settled?.answerDelivery).toBeUndefined();
 
-    await expect(repository.recordJobAnswer(settled!, answers)).resolves.toMatchObject({
+    await expect(repository.recordQuestionAnswer(settled!, answers)).resolves.toMatchObject({
       status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers,
     });
   });

@@ -292,14 +292,14 @@ class DecisionStore {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))),
     latestBlockerForTask: vi.fn(async() => undefined),
     findConversation: vi.fn(async(id: string) => ({ id })),
-    queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
+    recordQuestionAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
       const row = this.rows.get(record.id);
       if (!row || row.attention === 'answered') return undefined;
       const next = { ...row, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
       this.rows.set(record.id, next);
       return next;
     }),
-    markJobAnswerDelivered: vi.fn(async() => true),
+    markQuestionAnswerDelivered: vi.fn(async() => true),
   };
 
   readonly outbox: DecisionCardOutbox = {
