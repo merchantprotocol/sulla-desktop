@@ -337,7 +337,10 @@ export class RemoteChatSession {
 
   /** The device never took send `pendingId`: put the binding back without recording a deliberate clear. */
   private rollbackBinding(pendingId: string | undefined, previous: RemoteThreadBinding | undefined): void {
-    const prior = this.tentative?.pendingId === pendingId ? this.tentative.prior : this.chat.recordedRemote();
+    // Only a recorded tentative bind for this exact send can supply the prior; with no
+    // tentative, undefined === undefined must not match (it would read a missing record).
+    const tentative = this.tentative;
+    const prior = tentative && tentative.pendingId === pendingId ? tentative.prior : this.chat.recordedRemote();
     this.tentative = undefined;
     this.chat.rollbackRemote(previous, prior);
     this.chat.persistThread();
