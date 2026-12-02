@@ -17,6 +17,7 @@ import paths from '@pkg/utils/paths';
 
 import { GuestCommandRunner, type GuestExecFile } from './GuestCommandRunner';
 import { GuestDiskFullError } from './GuestDiskFullError';
+import { GuestRuntimeAtomicFileWriter } from './GuestRuntimeAtomicFileWriter';
 import { GuestWorkspaceCleanupInspector, type GuestWorkspaceCleanupDecision } from './GuestWorkspaceCleanupInspector';
 
 export const GUEST_RUNTIME_ROOT = '/mnt/data/sulla/runtime';
@@ -249,52 +250,8 @@ export async function seedGitWorktreeIntoStableGuest(source: string, target: str
   return assertGuestPath(workspace, [GUEST_AGENT_WORKSPACES_ROOT]);
 }
 
-export class GuestRuntimeAtomicFileWriter {
-  constructor(
-    private readonly runGuestCommand: typeof runGuest = runGuest,
-    private readonly trustedRoots: readonly string[] = GUEST_PATH_ROOTS,
-  ) {}
-
-  async write(target: string, data: string | Buffer, mode = 0o600, expectedParent?: string): Promise<void> {
-    const boundedTarget = assertGuestPath(target, this.trustedRoots);
-    const trustedRoot = this.trustedRoots.map(root => path.posix.resolve(root))
-      .find(root => boundedTarget === root || boundedTarget.startsWith(root + '/'));
-    if (!trustedRoot) throw new Error('Guest file path has no trusted root');
-    if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new Error('Invalid guest file mode');
-    const boundedExpectedParent = expectedParent === undefined
-      ? ''
-      : assertGuestPath(expectedParent, [trustedRoot]);
-    if (boundedExpectedParent && path.posix.dirname(boundedTarget) !== boundedExpectedParent) {
-      throw new Error('Guest file parent does not match expected parent');
-    }
-    await this.runGuestCommand([
-      'sh', '-c',
-      [
-        'set -eu',
-        'umask 077',
-        'parent=$(realpath "$(dirname "$1")")',
-        'case "$parent" in "$3"|"$3"/*) ;; *) exit 73;; esac',
-        '[ -z "$4" ] || [ "$parent" = "$4" ]',
-        'cd "$parent"',
-        'current=$(pwd -P)',
-        'case "$current" in "$3"|"$3"/*) ;; *) exit 73;; esac',
-        '[ -z "$4" ] || [ "$current" = "$4" ]',
-        'name=$(basename "$1")',
-        '[ ! -L "$name" ] && [ ! -d "$name" ]',
-        'next=$(mktemp ./.sulla-write.XXXXXXXX)',
-        'trap "rm -f -- $next" EXIT',
-        'cat > "$next"',
-        'chmod "$2" "$next"',
-        'mv -f -- "$next" "$name"',
-        'trap - EXIT',
-      ].join('; '),
-      'sulla-guest-write', boundedTarget, mode.toString(8), trustedRoot, boundedExpectedParent,
-    ], data);
-  }
-}
-
 export async function writeGuestFileAtomic(target: string, data: string | Buffer, mode = 0o600, expectedParent?: string): Promise<void> {
-  await new GuestRuntimeAtomicFileWriter().write(target, data, mode, expectedParent);
+  await new GuestRuntimeAtomicFileWriter(runGuest, GUEST_PATH_ROOTS).write(target, data, mode, expectedParent);
 }
 
 export async function chmodGuestPath(target: string, mode: number): Promise<void> {

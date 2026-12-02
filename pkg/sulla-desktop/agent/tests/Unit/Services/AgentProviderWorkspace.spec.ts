@@ -22,10 +22,10 @@ import {
   ProviderWorkspaceSessionDetector,
   type ProviderWorkspaceLayoutMarkerStore,
 } from '../../../services/AgentProviderWorkspace';
+import { GuestRuntimeAtomicFileWriter } from '../../../services/GuestRuntimeAtomicFileWriter';
 import {
   GUEST_AGENT_WORKSPACES_ROOT,
   GUEST_CONVERSATIONS_ROOT,
-  GuestRuntimeAtomicFileWriter,
 } from '../../../services/GuestRuntimeTransport';
 
 class MemoryWorkspaceLayoutMarkerStore implements ProviderWorkspaceLayoutMarkerStore {
@@ -275,7 +275,7 @@ describe('stable agent provider workspace aliases', () => {
       const runLocal = async(args: string[], input?: string | Buffer): Promise<string> => {
         const command = args[0];
         if (!command) throw new Error('Missing guest command executable');
-        return childProcess.execFileSync(command, args.slice(1), { input, encoding: 'utf8' });
+        return childProcess.execFileSync(command, args.slice(1), { input, encoding: 'utf8', timeout: 5_000 });
       };
       const writer = new GuestRuntimeAtomicFileWriter(runLocal, [trustedRoot]);
       const markerName = '.provider-workspace-layout-test.marker';
