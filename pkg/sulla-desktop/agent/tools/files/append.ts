@@ -6,12 +6,10 @@
 import { FilesTool } from './common';
 import type { ToolResponse } from '../base';
 
-interface AppendInput { path: string; text: string }
-
 export class FilesAppendWorker extends FilesTool {
   name = '';
   description = '';
-  protected async _validatedCall(input: AppendInput): Promise<ToolResponse> {
+  protected override async _validatedCall(input: Record<string, unknown>): Promise<ToolResponse> {
     const resolved = await this.resolvePath(input);
     if (!resolved?.fileId || resolved.kind !== 'file') throw new Error('Append requires an existing Files document');
     try {

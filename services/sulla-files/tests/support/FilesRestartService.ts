@@ -22,13 +22,16 @@ class FilesRestartService {
 
     const pool = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: 4, options: `-csearch_path=${ TEST_SCHEMA },public` });
     const keys = async() => ({ data: Buffer.alloc(32, 1), dedup: Buffer.alloc(32, 2) });
+    // Check the fixture's limited key API without bootstrapping a real keyring.
+    const keyring = { unlocked: true, keys, keysFresh: keys } satisfies
+      Pick<NonNullable<Config['keyring']>, 'unlocked' | 'keys' | 'keysFresh'>;
     const filesRoot = join(TEST_STORAGE_ROOT, 'files');
     const config:Config = {
       port: 0, databaseUrl: TEST_DATABASE_URL, dataRoot: TEST_STORAGE_ROOT, filesRoot,
       chunkRoot: join(TEST_STORAGE_ROOT, 'chunks'), modelDir: TEST_STORAGE_ROOT, caseInsensitiveRoot: false,
       capabilitySigningKey: Buffer.alloc(32, 7), localToken: 'test-local', mode: 'desktop',
       deviceId: 'restart-device', userId: 'restart-user', cloudUrl: '', paused: true, fuseExperiment: true,
-      keyring: { unlocked: true, keys, keysFresh: keys } as Config['keyring'],
+      keyring: keyring as unknown as Config['keyring'],
       fileRoots: [{ id: 'default', name: 'Files', path: filesRoot, syncMode: 'local', paused: true, exclusions: [], primary: true }],
     };
     const store = new Store(config.chunkRoot);
