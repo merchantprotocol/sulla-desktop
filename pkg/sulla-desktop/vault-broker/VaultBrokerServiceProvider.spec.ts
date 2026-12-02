@@ -129,4 +129,39 @@ describe('VaultBrokerServiceProvider principal cache', () => {
       expect(broker.status).toHaveBeenCalledTimes(2);
     } finally { vi.useRealTimers(); }
   });
+
+  // risk: cancellation isolation — one birth abort must not cancel another caller's shared principal lookup.
+  it('detaches an aborted caller while another caller receives the shared principal lookup', async() => {
+    const provider = new VaultBrokerServiceProvider({ SULLA_VAULT_BROKER_TOKEN: 'fixture', SULLA_VAULT_BROKER_SERVICE_ID: 'sulla-tools' }, () => false);
+    let finishStatus!: (status: { unlocked: boolean; principalId: string }) => void;
+    const broker = { status: vi.fn(() => new Promise<{ unlocked: boolean; principalId: string }>(resolve => { finishStatus = resolve })) };
+    provider.configureCredentialBroker(broker as never);
+    const abortA = new AbortController();
+    const first = provider.getLocalVaultPrincipalId(abortA.signal);
+    const second = provider.getLocalVaultPrincipalId();
+    abortA.abort();
+
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    finishStatus({ unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174000' });
+    await expect(second).resolves.toBe('123e4567-e89b-42d3-a456-426614174000');
+    expect(broker.status).toHaveBeenCalledOnce();
+    expect(broker.status).toHaveBeenCalledWith();
+  });
+
+  // risk: request cancellation — an aborted caller must receive AbortError without cancelling the shared vault read.
+  it('surfaces an individual caller abort while leaving the shared principal lookup available', async() => {
+    const provider = new VaultBrokerServiceProvider({ SULLA_VAULT_BROKER_TOKEN: 'fixture', SULLA_VAULT_BROKER_SERVICE_ID: 'sulla-tools' }, () => false);
+    let finishStatus!: (status: { unlocked: boolean; principalId: string }) => void;
+    const broker = { status: vi.fn(() => new Promise<{ unlocked: boolean; principalId: string }>(resolve => { finishStatus = resolve })) };
+    provider.configureCredentialBroker(broker as never);
+    const abortB = new AbortController();
+    const cancelled = provider.getLocalVaultPrincipalId(abortB.signal);
+    const detached = provider.getLocalVaultPrincipalId();
+    abortB.abort();
+
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    finishStatus({ unlocked: true, principalId: '123e4567-e89b-42d3-a456-426614174001' });
+    await expect(detached).resolves.toBe('123e4567-e89b-42d3-a456-426614174001');
+    expect(broker.status).toHaveBeenCalledOnce();
+  });
 });

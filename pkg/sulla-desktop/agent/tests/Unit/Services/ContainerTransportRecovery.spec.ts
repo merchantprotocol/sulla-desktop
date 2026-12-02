@@ -417,6 +417,28 @@ describe('shared container birth cancellation', () => {
     }
   });
 
+  // risk: cancellation semantics — a Claude birth abort must not be reclassified as a locked vault.
+  it('preserves AbortError from the Claude principal lookup', async() => {
+    const manager = getServiceLifecycleManager();
+    const vaultReady = vi.spyOn(manager, 'isVaultUnlocked').mockReturnValue(true);
+    const abort = Object.assign(new Error('caller stopped'), { name: 'AbortError' });
+    const principal = vi.spyOn(configuredVaultBrokerProvider, 'getLocalVaultPrincipalId').mockRejectedValue(abort);
+    const port = host['port']; host['port'] = 1;
+    vaultAuthority.enabled = true;
+
+    try {
+      const starting = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'claude-aborted-principal', taskIndex: 0, state, provider: 'claude-code',
+      });
+      await expect(starting).rejects.toBe(abort);
+    } finally {
+      vaultAuthority.enabled = false;
+      vaultReady.mockRestore(); principal.mockRestore();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  });
+
   // risk: container ownership — aborting a hung docker start must preserve AbortError and release the name lease.
   it('aborts a hung Docker start, reconciles by container ID, and releases the same-name lease', async() => {
     const guest = guestLauncher('2', { hangStart: true });

@@ -1850,7 +1850,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
           throw new VaultLocked('claude-code', { cause: 'Vault not ready after the startup grace period' });
         }
-        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => { throw new VaultLocked('claude-code', { cause: error }) });
+        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => {
+          if (error instanceof Error && error.name === 'AbortError') throw error;
+          throw new VaultLocked('claude-code', { cause: error });
+        });
       }
 
       if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
