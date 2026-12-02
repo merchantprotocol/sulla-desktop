@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { PluginNavigationHandler, type PluginNavigateIpc, type PluginNavigationTarget } from '@pkg/pages/chat/plugins/PluginNavigationHandler';
+import { PluginDecisionNavigation, PluginNavigationHandler, type PluginNavigateIpc, type PluginNavigationTarget } from '@pkg/pages/chat/plugins/PluginNavigationHandler';
 import type { PluginHostNavigateEvent } from '@pkg/shared/plugins/PluginHostIpc';
 
 type Listener = (event: unknown, payload: PluginHostNavigateEvent) => void;
@@ -17,8 +17,13 @@ class FakeIpc implements PluginNavigateIpc {
   emit(payload: PluginHostNavigateEvent) { this.listener?.({}, payload) }
 }
 
-function setup(overrides: { threadId?: string; active?: boolean } = {}) {
+function setup(overrides: { threadId?: string; active?: boolean; drawerEnabled?: boolean } = {}) {
   const calls: string[] = [];
+  const decisionNavigation = new PluginDecisionNavigation({
+    drawerEnabled: () => overrides.drawerEnabled !== false,
+    showForYou: id => calls.push(`for-you:${ id }`),
+    openDecide: id => calls.push(`decide:${ id }`),
+  });
   const target: PluginNavigationTarget = {
     threadId:      () => overrides.threadId ?? 'thread-A',
     isActive:      () => overrides.active ?? true,
@@ -33,7 +38,7 @@ function setup(overrides: { threadId?: string; active?: boolean } = {}) {
     ] as any,
     artifacts:     () => [{ id: 'art-1', name: 'Report' }] as any,
     jumpToMessage: id => calls.push(`jump:${ id }`),
-    showDecision:  id => calls.push(`for-you:${ id }`),
+    showDecision:  id => { decisionNavigation.open(id) },
     openAgent:     t => { calls.push(`agent:${ t.threadId }:${ t.agentId }`); return true },
     showArtifact:  a => calls.push(`artifact:${ a.id }`),
     openFile:      id => calls.push(`file:${ id }`),
@@ -80,6 +85,13 @@ describe('PluginNavigationHandler', () => {
     ipc.emit({ threadId: 'thread-A', kind: 'decision', id: 'dec-linked' });
     ipc.emit({ threadId: 'thread-A', kind: 'decision', id: 'dec-unknown' });
     expect(calls).toEqual(['jump:msg-q', 'jump:msg-a', 'for-you:dec-here', 'agent:thread-agent:worker']);
+  });
+
+  // risk: business logic — the optional drawer must not intercept a decision jump when disabled.
+  it('opens the real Decide screen for a decision without a transcript card when the drawer is off', () => {
+    const { ipc, calls } = setup({ drawerEnabled: false });
+    ipc.emit({ threadId: 'thread-A', kind: 'decision', id: 'dec-here' });
+    expect(calls).toEqual(['decide:dec-here']);
   });
 
   it('stops handling after stop()', () => {

@@ -5,7 +5,14 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="page" :style="{ '--kind-color': kindInfo?.color }">
+  <PluginMarketplaceDetail
+    v-if="row.kind === 'plugin'"
+    :row="row"
+    :manifest="manifest"
+    :source="source"
+    @close="emit('close')"
+  />
+  <div v-else class="page" :style="{ '--kind-color': kindInfo?.color }">
     <button
       type="button"
       class="back"
@@ -484,6 +491,7 @@ import { Background, BackgroundVariant } from '@vue-flow/background';
 import { VueFlow, type Edge, type Node } from '@vue-flow/core';
 import { computed, provide, reactive, ref } from 'vue';
 import MarketplaceListingFacts from './MarketplaceListingFacts.vue';
+import PluginMarketplaceDetail from '@pkg/components/plugins/install/PluginMarketplaceDetail.vue';
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import '@vue-flow/core/dist/style.css';

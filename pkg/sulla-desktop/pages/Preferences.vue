@@ -24,6 +24,7 @@ import GeneralSection from '@pkg/components/settings/sections/GeneralSection.vue
 import HeartbeatSection from '@pkg/components/settings/sections/HeartbeatSection.vue';
 import ModelsSection from '@pkg/components/settings/sections/ModelsSection.vue';
 import PersonalitySection from '@pkg/components/settings/sections/PersonalitySection.vue';
+import PluginsSection from '@pkg/components/settings/sections/PluginsSection.vue';
 import SecuritySection from '@pkg/components/settings/sections/SecuritySection.vue';
 import ThreatProtectionSection from '@pkg/components/settings/sections/ThreatProtectionSection.vue';
 import VoiceSection from '@pkg/components/settings/sections/VoiceSection.vue';
@@ -58,6 +59,7 @@ const SECTIONS: Record<PreferencesSectionId, unknown> = {
   voice:       VoiceSection,
   workflows:   WorkflowsSection,
   extensions:  ExtensionsSection,
+  plugins:     PluginsSection,
   account:     AccountSection,
   files:       FilesSection,
   security:    SecuritySection,
@@ -77,6 +79,7 @@ const KEYWORDS: Record<PreferencesSectionId, string> = {
   voice:       'microphone mic transcription whisper speech voice tts kokoro speaker loopback secretary gateway',
   workflows:   'workers concurrency',
   extensions:  'permissions hooks integrations use cases activity grants',
+  plugins:     'marketplace sandbox permissions install uninstall grants versions',
   account:     'profile email cloud sign in remote access phone servers master password vault passwords',
   files:       'folders sync finder backups exclusions',
   security:    'host access telemetry usage sandbox vault password encryption approvals rules audit',

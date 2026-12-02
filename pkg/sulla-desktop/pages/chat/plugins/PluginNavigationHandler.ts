@@ -24,7 +24,7 @@ export interface PluginNavigationTarget {
   artifacts(): readonly Artifact[];
   /** The transcript's existing `chat:jump-to-message` path. */
   jumpToMessage(messageId: string): void;
-  /** The existing For You path: select the card (decisionStore.show) and show the For You tab. */
+  /** The chat-local decision path: For You when enabled, otherwise the real Decide screen. */
   showDecision(decisionId: string): void;
   /** The existing AgentResultActions.openAgent path for a decision raised in a linked agent's chat. */
   openAgent(target: { agentId?: string; label: string; threadId?: string }): boolean;
@@ -32,6 +32,24 @@ export interface PluginNavigationTarget {
   showArtifact(artifact: Artifact): void;
   /** The existing `files-ui:open-file` path. */
   openFile(fileId: string): void;
+}
+
+/** Routes chat-local decision jumps around the optional built-in drawer without changing its setting. */
+export interface PluginDecisionNavigationTarget {
+  drawerEnabled(): boolean;
+  showForYou(decisionId: string): void;
+  openDecide(decisionId: string): void;
+}
+
+export class PluginDecisionNavigation {
+  constructor(private readonly target: PluginDecisionNavigationTarget) {}
+
+  open(decisionId: string): boolean {
+    if (typeof decisionId !== 'string' || !decisionId.trim()) return false;
+    if (this.target.drawerEnabled()) this.target.showForYou(decisionId);
+    else this.target.openDecide(decisionId);
+    return true;
+  }
 }
 
 /** Routes a plugin's `chat.navigate` request (relayed by main as `plugin-host:navigate`) into core UI. */

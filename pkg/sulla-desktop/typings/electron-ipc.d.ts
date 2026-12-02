@@ -27,7 +27,7 @@ import type { Direction, RecursivePartial } from '@pkg/utils/typeUtils';
  */
 export interface MarketplaceBrowseRow {
   id:                   string;
-  kind:                 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+  kind:                 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration' | 'plugin';
   slug:                 string;
   name:                 string;
   description?:         string | null;

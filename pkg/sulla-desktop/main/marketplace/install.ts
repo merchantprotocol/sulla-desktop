@@ -141,6 +141,12 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
   const detail = await fetchPublicTemplate(templateId);
   if (!MARKETPLACE_KINDS.includes(detail.kind)) throw new Error(`Unknown marketplace kind "${ detail.kind }"`);
 
+  // Plugins must go through the dedicated plugins:install-preview / plugins:install
+  // consent flow, which verifies the bundled manifest hash in PluginInstaller.
+  if (detail.kind === 'plugin') {
+    throw new Error('Plugin installation requires permission review through plugins:install-preview and plugins:install.');
+  }
+
   if (detail.kind === 'package') {
     verifySelfContainedMarketplaceArtifact(detail.manifest);
     const { installPackageManifest } = await import('./databaseInstaller');
