@@ -440,7 +440,8 @@ export async function loadAgentPromptData(
       provider:    definition.provider || undefined,
       model:       definition.model_slot || definition.model || undefined,
     } as AgentConfig;
-    let mdFiles = Object.entries(definition.prompt_files ?? {})
+    const promptFiles = (definition.prompt_files ?? {}) as Record<string, string>;
+    let mdFiles = Object.entries(promptFiles)
       .filter(([name]) => name.endsWith('.md') && name !== 'environment.md')
       .sort(([a], [b]) => (a === 'soul.md' ? -1 : b === 'soul.md' ? 1 : a.localeCompare(b)));
 

@@ -139,6 +139,28 @@ export class DocumentLifecycleRepository {
       WHERE f.id=$1`, [fileId])).rows[0];
   }
 
+  /** Finds one original request's decision receipt while resolving scope from the live canonical file. */
+  async canonicalPublishDecisionReceiptSnapshot(client:Queryable, requestId:string, decisionId:string):Promise<any> {
+    return (await client.query(`SELECT f.id AS canonical_file_id,f.collection_id AS canonical_collection_id,f.path AS canonical_path,
+        f.deleted_at AS canonical_deleted_at,c.system_area AS canonical_system_area,c.published AS canonical_collection_published,
+        c.legacy_source AS canonical_collection_legacy_source,
+        p.id AS request_id,p.file_id AS request_file_id,p.version_id AS request_version_id,p.status AS request_status,
+        p.reviewed_collection_id AS request_reviewed_collection_id,p.reviewed_path AS request_reviewed_path,
+        p.reviewed_published_version_id AS request_reviewed_published_version_id,
+        p.reviewed_occurrence_id AS request_reviewed_occurrence_id,p.receipt_capability AS request_receipt_capability,
+        EXISTS(SELECT 1 FROM files_publish_decision_receipts any_receipt WHERE any_receipt.request_id=p.id) AS request_has_receipt,
+        r.decision_id AS receipt_decision_id,r.request_id AS receipt_request_id,r.collection_id AS receipt_collection_id,
+        r.file_id AS receipt_file_id,r.path AS receipt_path,r.version_id AS receipt_version_id,
+        r.reviewed_published_version_id AS receipt_reviewed_published_version_id,
+        r.reviewed_occurrence_id AS receipt_reviewed_occurrence_id,r.active_occurrence_id AS receipt_active_occurrence_id,
+        r.committed_at AS receipt_committed_at,p.status AS receipt_request_status
+      FROM files f JOIN collections c ON c.id=f.collection_id AND c.system_area='sulla'
+      LEFT JOIN files_publish_requests p ON p.id=$1
+      LEFT JOIN files_publish_decision_receipts r ON r.request_id=p.id AND r.decision_id=$2
+      WHERE f.path=$3 AND f.deleted_at IS NULL AND c.published=TRUE AND c.legacy_source=FALSE`,
+    [requestId,decisionId,CODING_MANAGER_PROMPT_PATH])).rows[0];
+  }
+
   /** One MVCC snapshot of the sole canonical prompt, its live pointer, occurrence and matching receipt. */
   async canonicalCodingManagerPromptSnapshot(client:Queryable):Promise<any> {
     return (await client.query(`SELECT f.id AS file_id,f.collection_id,f.path,f.deleted_at,f.published_version_id,

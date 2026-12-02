@@ -67,6 +67,11 @@ export interface TransactionObserver {
   slowTransaction(name:string, milliseconds:number):void;
 }
 
+export interface TransactionOptions {
+  /** A stable MVCC snapshot for authorization-coupled read-only routes. */
+  readOnlyRepeatableRead?: boolean;
+}
+
 /**
  * Runs one short database transaction. Slow work (chunk encryption, fsync, Vault, hashing,
  * reads through the pool) belongs before `run`, never inside `work`: a transaction that
@@ -92,7 +97,7 @@ export class TransactionRunner {
     private readonly metrics?:FilesMetrics,
   ) {}
 
-  async run<T>(name:string, work:(client:pg.PoolClient) => Promise<T>):Promise<T> {
+  async run<T>(name:string, work:(client:pg.PoolClient) => Promise<T>, options:TransactionOptions = {}):Promise<T> {
     TransactionScope.assertOutside('starting a nested transaction');
     let client:pg.PoolClient;
     const waitStarted = performance.now();
@@ -100,7 +105,9 @@ export class TransactionRunner {
     finally { this.metrics?.observePoolWait(performance.now() - waitStarted) }
     let began = 0; let committing = false; let beganAt = 0;
     try {
-      await this.control.begin(client); began = Date.now(); beganAt = performance.now();
+      if (options.readOnlyRepeatableRead) await this.control.beginReadOnlyRepeatableRead(client);
+      else await this.control.begin(client);
+      began = Date.now(); beganAt = performance.now();
       if (this.durability.usesAsynchronousCommit(name)) {
         await this.control.useAsynchronousCommit(client);
       }

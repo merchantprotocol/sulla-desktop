@@ -36,6 +36,14 @@ export interface DecisionPayload extends Record<string, unknown> {
   draftVersionLabel?: string;
   publishedVersionId?: string | null;
   publishedVersionLabel?: string | null;
+  /** Files' locked exact-v1 review tuple; only the canonical coding-manager prompt uses it. */
+  publicationReview?: {
+    receiptCapability: 'exact-v1';
+    collectionId: string;
+    path: string;
+    publishedVersionId: string | null;
+    activeOccurrenceId: string;
+  };
   reason?: string | null;
   publishApprovalStatus?: 'pending' | 'published' | 'declined' | 'superseded' | 'expired' | 'failed';
   /** retryable: Files gave no definitive answer, so a later start may try again. */

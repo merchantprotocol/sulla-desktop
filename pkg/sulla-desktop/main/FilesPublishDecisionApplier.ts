@@ -20,11 +20,19 @@ export interface PublishDecisionSource {
   markPublishRejectedInFiles(id: string): Promise<boolean>;
 }
 
-type FilesResponse = { ok: boolean; status: number; json?: () => Promise<unknown> };
+type FilesResponse = { ok: boolean; status: number; headers?: Pick<Headers,'get'>; json?: () => Promise<unknown> };
 
 export interface FilesPublishClient {
-  request(path: string, options: { method: string; headers?: Record<string, string>; body?: string }): Promise<FilesResponse>;
+  request(path: string, options: { method: string; headers?: Record<string, string>; body?: string; cache?:RequestCache }): Promise<FilesResponse>;
 }
+
+type ExactPublishReview = {
+  fileId:string; versionId:string; path:string; publishedVersionId:string | null;
+  collectionId:string; activeOccurrenceId:string; requestId:string; decisionId:string;
+  receiptCapability:'exact-v1';
+};
+type PublishReviewMode = { kind:'legacy' } | { kind:'exact'; expected:ExactPublishReview } | { kind:'invalid' };
+type HistoricalReceiptResult = { kind:'hit' } | { kind:'miss' } | { kind:'uncertain'; message:string };
 
 /** How often and how long an uncertain Files result is retried in this process before it is saved as failed. */
 export class FilesPublishRetryPolicy {
@@ -133,16 +141,108 @@ export class FilesPublishDecisionApplier {
     }
   }
 
+  private reviewMode(record:DecisionRecord):PublishReviewMode {
+    const raw = record.payload?.publicationReview;
+    if (raw === undefined) return { kind:'legacy' };
+    if (!raw || typeof raw !== 'object') return { kind:'invalid' };
+    const review = raw as Record<string, unknown>;
+    const payload = record.payload ?? {};
+    const publishedVersionId = review.publishedVersionId;
+    if (review.receiptCapability !== 'exact-v1' || review.path !== 'Use Cases/agents/coding-manager/prompt.md'
+      || !Object.hasOwn(review, 'publishedVersionId') || !(publishedVersionId === null || typeof publishedVersionId === 'string' && publishedVersionId.trim())
+      || !Object.hasOwn(payload, 'publishedVersionId') || payload.publishedVersionId !== publishedVersionId
+      || typeof review.collectionId !== 'string' || !review.collectionId.trim()
+      || typeof review.activeOccurrenceId !== 'string' || !review.activeOccurrenceId.trim()
+      || typeof payload.filesPublishRequestId !== 'string' || !payload.filesPublishRequestId.trim()
+      || typeof payload.fileId !== 'string' || !payload.fileId.trim()
+      || typeof payload.versionId !== 'string' || !payload.versionId.trim()
+      || payload.path !== review.path || !record.id.trim()) return { kind:'invalid' };
+    return { kind:'exact', expected:{
+      decisionId:record.id,
+      requestId:payload.filesPublishRequestId,
+      fileId:payload.fileId,
+      versionId:payload.versionId,
+      path:review.path,
+      publishedVersionId:publishedVersionId as string | null,
+      collectionId:review.collectionId,
+      activeOccurrenceId:review.activeOccurrenceId,
+      receiptCapability:'exact-v1',
+    } };
+  }
+
+  private async historicalReceipt(client:FilesPublishClient, expected:ExactPublishReview):Promise<HistoricalReceiptResult> {
+    let response:FilesResponse;
+    try {
+      response = await client.request('/v1/system/coding-manager-prompt/publication/receipt', {
+        method:'POST',
+        headers:{ 'content-type':'application/json', 'x-sulla-publish-receipt':'exact-v1' },
+        body:JSON.stringify({ expectedReview:expected }),
+        cache:'no-store',
+      });
+    } catch {
+      return { kind:'uncertain', message:'Files could not confirm the exact publication receipt; the approval remains retryable.' };
+    }
+    if (!response.ok || response.status !== 200 || response.headers?.get('x-sulla-publish-receipt') !== 'exact-v1' || !response.json) {
+      return { kind:'uncertain', message:`Files did not return an exact-v1 receipt result (HTTP ${ response.status }); the approval remains retryable.` };
+    }
+    let value:unknown;
+    try { value = await response.json() } catch {
+      return { kind:'uncertain', message:'Files returned a malformed exact-v1 receipt result; the approval remains retryable.' };
+    }
+    if (!value || typeof value !== 'object') return { kind:'uncertain', message:'Files returned a malformed exact-v1 receipt result; the approval remains retryable.' };
+    const result = value as Record<string, unknown>;
+    if (result.protocol !== 'exact-v1') return { kind:'uncertain', message:'Files did not echo the exact-v1 receipt protocol; the approval remains retryable.' };
+    if (result.result === 'miss' && !Object.hasOwn(result, 'receipt')) return { kind:'miss' };
+    if (result.result === 'hit' && this.matchesHistoricalReceipt(result.receipt, expected)) return { kind:'hit' };
+    return { kind:'uncertain', message:'Files returned an ineligible exact-v1 receipt result; the approval remains retryable.' };
+  }
+
+  private matchesHistoricalReceipt(value:unknown, expected:ExactPublishReview):boolean {
+    if (!value || typeof value !== 'object') return false;
+    const receipt = value as Record<string, unknown>;
+    const reviewedBase = Object.hasOwn(receipt, 'reviewedPublishedVersionId') ? receipt.reviewedPublishedVersionId : receipt.reviewed_published_version_id;
+    const activeOccurrenceId = receipt.activeOccurrenceId ?? receipt.active_occurrence_id;
+    return (receipt.decisionId ?? receipt.decision_id) === expected.decisionId
+      && (receipt.requestId ?? receipt.request_id) === expected.requestId
+      && (receipt.fileId ?? receipt.file_id) === expected.fileId
+      && (receipt.collectionId ?? receipt.collection_id) === expected.collectionId
+      && receipt.path === expected.path && (receipt.versionId ?? receipt.version_id) === expected.versionId
+      && reviewedBase === expected.publishedVersionId
+      && (receipt.reviewedOccurrenceId ?? receipt.reviewed_occurrence_id) === expected.activeOccurrenceId
+      && typeof activeOccurrenceId === 'string' && activeOccurrenceId.trim().length > 0;
+  }
+
+  private async recordExactPublication(record:DecisionRecord):Promise<AttemptResult> {
+    if (await this.saveOutcome(record.id, { state:'published' })) {
+      this.handled.add(record.id);
+      return { done:true };
+    }
+    return { done:false, message:'Files confirmed the exact publication, but Desktop could not save the decision outcome; it remains retryable.' };
+  }
+
   private async approve(client: FilesPublishClient, record: DecisionRecord): Promise<AttemptResult> {
+    const review = this.reviewMode(record);
+    if (review.kind === 'invalid') return { done:false, message:'The exact Files publication review is incomplete; approval remains retryable and was not applied.' };
+    const expected = review.kind === 'exact' ? review.expected : undefined;
+    if (expected) {
+      const history = await this.historicalReceipt(client, expected);
+      if (history.kind === 'hit') return this.recordExactPublication(record);
+      if (history.kind === 'uncertain') return { done:false, message:history.message };
+      // Only an explicit exact-v1 MISS permits this approval to continue toward its locked write.
+    }
     const newer = await this.decisions.newerPublishApproval(record);
-    if (newer) return this.supersede(client, record, {
-      decisionId: newer.id,
-      versionId: this.text(newer.payload?.versionId),
-      versionLabel: this.text(newer.payload?.draftVersionLabel) || 'draft',
-    });
+    if (newer) {
+      if (expected) return { done:false, message:'Files has no exact receipt yet and a newer approval exists; the original approval remains retryable to avoid misclassifying a concurrent commit.' };
+      return this.supersede(client, record, {
+        decisionId: newer.id,
+        versionId: this.text(newer.payload?.versionId),
+        versionLabel: this.text(newer.payload?.draftVersionLabel) || 'draft',
+      });
+    }
     const draft = await this.draftState(client, record);
     if (draft.kind === 'uncertain') return { done: false, message: draft.message };
     if (draft.kind === 'gone') {
+      if (expected) return { done:false, message:'Files has no exact receipt and the reviewed file changed; the approval remains retryable without a rejection write.' };
       await this.rejectQuietly(client, record);
       this.reportFailure(draft.message);
       await this.saveOutcome(record.id, { state: 'failed', error: draft.message, retryable: false });
@@ -150,10 +250,14 @@ export class FilesPublishDecisionApplier {
     }
     const overtaken = this.overtakenBy(record, draft.publishedVersionId);
     // No newer decision here (Files changed its published state elsewhere): an empty decisionId says so.
-    if (overtaken) return this.supersede(client, record, {
-      decisionId: '', versionId: overtaken.versionId ?? '', versionLabel: 'draft',
-    });
-    const response = await this.post(client, record, 'approve');
+    if (overtaken) {
+      if (expected) return { done:false, message:'Files has no exact receipt and its publication base changed; the approval remains retryable without a mutation.' };
+      return this.supersede(client, record, {
+        decisionId: '', versionId: overtaken.versionId ?? '', versionLabel: 'draft',
+      });
+    }
+    const response = await this.post(client, record, 'approve', expected);
+    if (expected) return this.finishExactApproval(client, record, expected, response);
     if (response.ok || await this.alreadyPublished(response)) {
       if (await this.saveOutcome(record.id, { state: 'published' })) this.handled.add(record.id);
       return { done: true };
@@ -167,6 +271,21 @@ export class FilesPublishDecisionApplier {
     this.reportFailure(message);
     await this.saveOutcome(record.id, { state: 'failed', error: message, retryable: false });
     return { done: true };
+  }
+
+  private async finishExactApproval(client:FilesPublishClient, record:DecisionRecord, expected:ExactPublishReview, response:FilesResponse):Promise<AttemptResult> {
+    if (response.ok && response.status === 200 && response.headers?.get('x-sulla-publish-receipt') === 'exact-v1' && response.json) {
+      try {
+        const body = await response.json() as Record<string, unknown>;
+        if (body && typeof body === 'object' && this.matchesHistoricalReceipt(body.receipt, expected)) return this.recordExactPublication(record);
+      } catch { /* A committed response may be lost or malformed; the read-only lookup below decides. */ }
+    }
+    // A write reply is never used as a probe or inferred from generic HTTP 409 text.
+    const history = await this.historicalReceipt(client, expected);
+    if (history.kind === 'hit') return this.recordExactPublication(record);
+    return { done:false, message:history.kind === 'uncertain'
+      ? history.message
+      : `Files did not return a matching exact publication receipt (HTTP ${ response.status }); the approval remains retryable.` };
   }
 
   private async reject(client: FilesPublishClient, record: DecisionRecord): Promise<AttemptResult> {
@@ -256,9 +375,10 @@ export class FilesPublishDecisionApplier {
     return { kind: 'uncertain', message: DRAFT_UNVERIFIABLE };
   }
 
-  private async post(client: FilesPublishClient, record: DecisionRecord, action: 'approve' | 'reject'): Promise<FilesResponse> {
+  private async post(client: FilesPublishClient, record: DecisionRecord, action: 'approve' | 'reject', expected?:ExactPublishReview): Promise<FilesResponse> {
     return client.request(`/v1/files/publish-requests/${ encodeURIComponent(String(record.payload?.filesPublishRequestId)) }/${ action }`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      method: 'POST', headers: { 'content-type': 'application/json', ...(expected ? { 'x-sulla-publish-receipt':'exact-v1' } : {}) },
+      body: expected ? JSON.stringify({ expectedReview:expected }) : '{}',
     });
   }
 

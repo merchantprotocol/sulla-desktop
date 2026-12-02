@@ -17,6 +17,9 @@ export class FilesTransactionAbortedError extends Error {
 
 export class TransactionControlRepository {
   begin(client:pg.PoolClient):Promise<pg.QueryResult> { return client.query('BEGIN') }
+  beginReadOnlyRepeatableRead(client:pg.PoolClient):Promise<pg.QueryResult> {
+    return client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  }
   async commit(client:pg.PoolClient):Promise<pg.QueryResult> {
     const result = await client.query('COMMIT');
     if (result.command === 'ROLLBACK') throw new FilesTransactionAbortedError();

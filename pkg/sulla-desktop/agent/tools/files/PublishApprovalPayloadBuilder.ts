@@ -15,6 +15,15 @@ export interface PublishApprovalPayloadInput {
   publishedVersionId: string | null;
   publishedContentBase64?: string;
   reason: string | null;
+  publicationReview?: DecisionReview;
+}
+
+export interface DecisionReview {
+  receiptCapability:'exact-v1';
+  collectionId:string;
+  path:string;
+  publishedVersionId:string | null;
+  activeOccurrenceId:string;
 }
 
 export interface PublishApprovalPayload extends Record<string, unknown> {
@@ -28,6 +37,7 @@ export interface PublishApprovalPayload extends Record<string, unknown> {
   publishedVersionId: string | null;
   publishedVersionLabel: string | null;
   reason: string | null;
+  publicationReview?: DecisionReview;
 }
 
 /** Builds metadata-only approval payloads from Files version descriptors. */
@@ -61,6 +71,7 @@ export class PublishApprovalPayloadBuilder {
       publishedVersionId: input.publishedVersionId,
       publishedVersionLabel,
       reason: input.reason,
+      ...(input.publicationReview ? { publicationReview:input.publicationReview } : {}),
     };
   }
 

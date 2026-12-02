@@ -34,6 +34,22 @@ export interface ExpectedPublishReview {
   receiptCapability?: 'exact-v1';
 }
 
+export interface HistoricalPublishReceiptReview {
+  fileId:string;
+  versionId:string;
+  path:string;
+  publishedVersionId:string | null;
+  collectionId:string;
+  activeOccurrenceId:string;
+  requestId:string;
+  decisionId:string;
+  receiptCapability:'exact-v1';
+}
+
+export type HistoricalPublishReceiptResolution =
+  | { kind:'hit'; receipt:any }
+  | { kind:'miss' };
+
 export interface CheckinInput { versionId?:unknown; kind?:unknown; comment?:string | null }
 
 /**
@@ -118,7 +134,13 @@ export class DocumentPublicationService {
         this.requireReceiptReview(publication, expected, requestId);
         const snapshot = await this.lifecycle.publishDecisionSnapshot(client, requestId, expected.decisionId!);
         const receipt = this.receiptFrom(snapshot);
-        if (this.exactReceipt(snapshot, expected)) return { file, request: publication, receipt, replay: true };
+        if (this.exactReceipt(snapshot, expected)) {
+          if (file.collection_id !== expected.collectionId || file.path !== CODING_MANAGER_PROMPT_PATH || file.deleted_at
+            || !await this.lifecycle.isCanonicalCodingManagerPrompt(client, file.id)) {
+            throw LifecycleHttpError.of(409, 'canonical prompt scope changed');
+          }
+          return { file, request: publication, receipt, replay: true };
+        }
       }
       if (publication.status !== 'pending') throw LifecycleHttpError.of(409, `publish request is ${publication.status}`);
 
@@ -182,6 +204,28 @@ export class DocumentPublicationService {
     });
   }
 
+  /** Reads one authorized historical receipt (or eligible pending miss) without touching publication state. */
+  readCanonicalPublishDecisionReceipt(expected:HistoricalPublishReceiptReview,
+    authorize:(client:pg.PoolClient, fileId:string)=>Promise<unknown>):Promise<HistoricalPublishReceiptResolution> {
+    return this.transactions.run('document-canonical-prompt-receipt-read', async client => {
+      const snapshot = await this.lifecycle.canonicalPublishDecisionReceiptSnapshot(client, expected.requestId, expected.decisionId);
+      if (!snapshot) throw LifecycleHttpError.of(404, 'canonical prompt not found');
+      // Current human authorization and canonical scope are observed on this transaction's same MVCC snapshot.
+      await authorize(client, snapshot.canonical_file_id);
+      if (!this.matchesHistoricalReview(snapshot, expected)) throw LifecycleHttpError.of(409, 'publication receipt review does not match');
+      if (snapshot.request_status === 'approved') {
+        if (!snapshot.request_has_receipt || !this.exactReceipt(snapshot, expected)) {
+          throw LifecycleHttpError.of(409, 'approved request has no exact publication receipt');
+        }
+        const receipt = this.receiptFrom(snapshot);
+        if (!receipt) throw LifecycleHttpError.of(409, 'publication receipt is unavailable');
+        return { kind:'hit', receipt };
+      }
+      if (snapshot.request_status === 'pending' && !snapshot.request_has_receipt && !snapshot.receipt_decision_id) return { kind:'miss' };
+      throw LifecycleHttpError.of(409, 'publication request is not eligible for receipt replay');
+    }, { readOnlyRepeatableRead:true });
+  }
+
   private requireReceiptReview(publication:any, expected:ExpectedPublishReview | undefined, requestId:string): asserts expected is ExpectedPublishReview & {
     collectionId:string; activeOccurrenceId:string; requestId:string; decisionId:string; receiptCapability:'exact-v1';
   } {
@@ -207,6 +251,28 @@ export class DocumentPublicationService {
       && snapshot.request_file_id === expected.fileId && snapshot.request_version_id === expected.versionId
       && snapshot.request_status === 'approved' && snapshot.receipt_request_status === 'approved'
       && typeof snapshot.receipt_active_occurrence_id === 'string' && snapshot.receipt_active_occurrence_id.length > 0);
+  }
+
+  private matchesHistoricalReview(snapshot:any, expected:HistoricalPublishReceiptReview):boolean {
+    return expected.receiptCapability === 'exact-v1'
+      && expected.path === CODING_MANAGER_PROMPT_PATH
+      && Object.hasOwn(expected, 'publishedVersionId')
+      && (expected.publishedVersionId === null || typeof expected.publishedVersionId === 'string')
+      && snapshot.canonical_file_id === expected.fileId
+      && snapshot.canonical_collection_id === expected.collectionId
+      && snapshot.canonical_path === CODING_MANAGER_PROMPT_PATH
+      && snapshot.canonical_deleted_at === null
+      && snapshot.canonical_system_area === 'sulla'
+      && snapshot.canonical_collection_published === true
+      && snapshot.canonical_collection_legacy_source === false
+      && snapshot.request_id === expected.requestId
+      && snapshot.request_file_id === expected.fileId
+      && snapshot.request_version_id === expected.versionId
+      && snapshot.request_reviewed_collection_id === expected.collectionId
+      && snapshot.request_reviewed_path === expected.path
+      && snapshot.request_reviewed_published_version_id === expected.publishedVersionId
+      && snapshot.request_reviewed_occurrence_id === expected.activeOccurrenceId
+      && snapshot.request_receipt_capability === 'exact-v1';
   }
 
   private isActiveCanonicalReceipt(snapshot:any):boolean {

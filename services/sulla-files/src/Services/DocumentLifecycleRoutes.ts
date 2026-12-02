@@ -5,12 +5,12 @@
 
 import { TransactionRunner } from '../FilesTransaction.js';
 import { ChunkGcRepository } from '../Repositories/ChunkGcRepository.js';
-import { DocumentLifecycleRepository } from '../Repositories/DocumentLifecycleRepository.js';
+import { CODING_MANAGER_PROMPT_PATH, DocumentLifecycleRepository } from '../Repositories/DocumentLifecycleRepository.js';
 import { FilePurgeRepository } from '../Repositories/FilePurgeRepository.js';
 import { ChunkGcDrainer, type DeleteChunk } from './ChunkGcDrainer.js';
 import { CanonicalPromptSnapshotReader } from './CanonicalPromptSnapshotReader.js';
 import { DocumentLifecycleView } from './DocumentLifecycleView.js';
-import { DocumentPublicationService } from './DocumentPublicationService.js';
+import { DocumentPublicationService, type HistoricalPublishReceiptReview } from './DocumentPublicationService.js';
 import { FilePurgeService, type DisposeTrashReceipt } from './FilePurgeService.js';
 import { LifecycleHttpError } from './LifecycleHttpError.js';
 import { LifecycleRecordsService } from './LifecycleRecordsService.js';
@@ -64,6 +64,19 @@ export class DocumentLifecycleRoutes {
   }
 
   private human(request:RequestWithIdentity):FilesIdentity { return LifecycleHttpError.requireHuman(this.deps.identity(request)) }
+
+  private isHistoricalReceiptReview(value:unknown):value is HistoricalPublishReceiptReview {
+    if (!value || typeof value !== 'object') return false;
+    const review = value as Record<string, unknown>;
+    const uuid = (input:unknown) => typeof input === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(input);
+    return review.receiptCapability === 'exact-v1'
+      && review.path === CODING_MANAGER_PROMPT_PATH
+      && typeof review.decisionId === 'string' && review.decisionId.trim().length > 0 && review.decisionId.length <= 256
+      && Object.hasOwn(review, 'publishedVersionId')
+      && (review.publishedVersionId === null || uuid(review.publishedVersionId))
+      && uuid(review.fileId) && uuid(review.versionId) && uuid(review.collectionId)
+      && uuid(review.activeOccurrenceId) && uuid(review.requestId);
+  }
 
   /** Publish after a `manage` check; the human check runs inside the transaction, as before. */
   private async publish(request:RequestWithIdentity, requireExpected:boolean, releaseCheckout = false, explicitVersionId?:string):Promise<any> {
@@ -132,8 +145,20 @@ export class DocumentLifecycleRoutes {
         receipt:{ decisionId:snapshot.receipt_decision_id, requestId:snapshot.receipt_request_id,
           reviewedPublishedVersionId:snapshot.receipt_reviewed_published_version_id,
           reviewedOccurrenceId:snapshot.receipt_reviewed_occurrence_id, activeOccurrenceId:snapshot.receipt_active_occurrence_id },
-        contentBase64:content.buffer.toString('base64'),
+        contentBase64:content.toString('base64'),
       });
+    }));
+    app.post('/v1/system/coding-manager-prompt/publication/receipt', this.route(async(request, response) => {
+      this.human(request);
+      const expected = request.body?.expectedReview;
+      if (request.get('x-sulla-publish-receipt') !== 'exact-v1' || !this.isHistoricalReceiptReview(expected)) {
+        throw LifecycleHttpError.of(400, 'exact publication receipt review required');
+      }
+      const resolution = await this.publication.readCanonicalPublishDecisionReceipt(expected,
+        (client, fileId) => deps.requireFile(request, fileId, 'manage', client));
+      response.set('Cache-Control', 'private, no-store');
+      response.set('x-sulla-publish-receipt', 'exact-v1');
+      response.json({ protocol:'exact-v1', result:resolution.kind, ...(resolution.kind === 'hit' ? { receipt:resolution.receipt } : {}) });
     }));
     app.get('/v1/files/publish-requests', this.route(async(request, response) => {
       this.human(request); const status = typeof request.query.status === 'string' ? request.query.status : 'pending';
@@ -160,6 +185,7 @@ export class DocumentLifecycleRoutes {
       };
       const result = await this.publication.decide(request.params.requestId, decision, actor,
         request.body?.comment ?? null, fileId => { request.params.id = fileId }, review);
+      if (review?.receiptCapable && expected?.receiptCapability === 'exact-v1') response.set('x-sulla-publish-receipt', 'exact-v1');
       if (!result.replay) {
         if (decision === 'approve') await deps.audit(request, 'publish', {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});
         await deps.audit(request, decision === 'approve' ? 'publish-request-approve' : 'publish-request-reject',
