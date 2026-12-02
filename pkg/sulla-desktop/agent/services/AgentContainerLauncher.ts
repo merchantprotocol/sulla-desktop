@@ -274,12 +274,15 @@ export class AgentLaunchError extends Error {
   }
 }
 
-function withOperationTimeout<T>(operation: Promise<T>, action: string, timeoutMs = CONTAINER_OPERATION_TIMEOUT_MS): Promise<T> {
+function withOperationTimeout<T>(operation: () => PromiseLike<T> | T, action: string, timeoutMs = CONTAINER_OPERATION_TIMEOUT_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new AgentLaunchError(
       `Sulla could not ${ action } within ${ timeoutMs / 1000 } seconds. Please retry.`, true, `${ action } timed out`,
     )), timeoutMs);
-    operation.then(value => { clearTimeout(timeout); resolve(value) }, error => { clearTimeout(timeout); reject(error) });
+    Promise.resolve().then(() => operation()).then(
+      value => { clearTimeout(timeout); resolve(value) },
+      error => { clearTimeout(timeout); reject(error) },
+    );
   });
 }
 
@@ -590,24 +593,24 @@ export class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
     if (spec.user) args.push('--user', spec.user);
     args.push(spec.image, ...(spec.command ?? []));
     return (await withOperationTimeout(
-      this.runGuestExec(args, undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'create assistant container',
+      () => this.runGuestExec(args, undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'create assistant container',
     )).stdout.trim();
   }
 
   async start(id: string, options: ContainerRuntimeStartOptions = {}): Promise<void> {
     const timeoutMs = Math.min(options.timeoutMs ?? CONTAINER_START_DEADLINE_MS, CONTAINER_START_DEADLINE_MS);
     await withOperationTimeout(
-      this.runGuestExec(['docker', 'start', id], undefined, { timeoutMs, signal: options.signal }), 'start assistant container', timeoutMs,
+      () => this.runGuestExec(['docker', 'start', id], undefined, { timeoutMs, signal: options.signal }), 'start assistant container', timeoutMs,
     );
   }
   async inspect(id: string): Promise<any> {
     return JSON.parse((await withOperationTimeout(
-      this.runGuestExec(['docker', 'inspect', id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'inspect assistant container',
+      () => this.runGuestExec(['docker', 'inspect', id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'inspect assistant container',
     )).stdout)[0];
   }
   async remove(id: string, force = true): Promise<void> {
     await withOperationTimeout(
-      this.runGuestExec(['docker', 'rm', ...(force ? ['--force'] : []), id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'remove assistant container',
+      () => this.runGuestExec(['docker', 'rm', ...(force ? ['--force'] : []), id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'remove assistant container',
     ).catch(error => {
       if (!String(error).includes('No such container')) throw error;
     });
@@ -717,8 +720,8 @@ export async function removeAgentContainer(
   log.info(`[AgentContainer] remove name=${ safeName(name) } reason=${ safeName(reason) } caller=${ safeName(caller) }`);
   const ownerAtRemoval = liveAgentContainerNames.get(name);
   try {
-    await withOperationTimeout(runtime.remove(id), 'remove the previous assistant container');
-    await withOperationTimeout(getAgentContainerSlotAdmission()?.notifyRemoved(id) ?? Promise.resolve(), 'confirm assistant container removal').catch(error => {
+    await withOperationTimeout(() => runtime.remove(id), 'remove the previous assistant container');
+    await withOperationTimeout(() => getAgentContainerSlotAdmission()?.notifyRemoved(id) ?? Promise.resolve(), 'confirm assistant container removal').catch(error => {
       log.warn(`[AgentContainer] Slot inventory did not confirm removal of ${ safeName(id) }: ${ (error as Error)?.message ?? error }`);
     });
   } finally {
@@ -729,7 +732,7 @@ export async function removeAgentContainer(
 async function revokeStaleContainerCapability(labels: Record<string, string>): Promise<void> {
   const jti = labels['com.sulla.capability-jti'];
   if (jti) await withOperationTimeout(
-    redisClient.set(`sulla:capability:revoked:${ jti }`, '1', Math.ceil(LEASE_MS / 1000)),
+    () => redisClient.set(`sulla:capability:revoked:${ jti }`, '1', Math.ceil(LEASE_MS / 1000)),
     'revoke the previous assistant capability',
   );
 }
@@ -873,6 +876,7 @@ async function createContainerOnce(
   runtime: ContainerRuntimeDriver,
   spec: ContainerSpec,
   birth: AgentContainerBirthAdmission,
+  preserveUnboundGrantForCaller: boolean,
 ): Promise<string> {
   throwIfAgentContainerBirthAborted(birth.signal);
   const preAdmittedGrant = birth.preAdmittedGrant;
@@ -894,12 +898,12 @@ async function createContainerOnce(
     return dockerId;
   } catch (error) {
     const retryNameConflict = !dockerId && /conflict|already in use/i.test((error as Error)?.message ?? String(error));
-    if (retryNameConflict) birth.preAdmittedGrant = grant;
+    if (retryNameConflict || (preserveUnboundGrantForCaller && !dockerId)) birth.preAdmittedGrant = grant;
     if (dockerId) {
       await removeAgentContainer(runtime, dockerId, spec.name, 'container-birth-aborted', 'createAgentContainerLifecycle').catch(() => {});
     }
     if (bound && dockerId) await birth.admission.releaseContainerReservation(dockerId).catch(() => {});
-    if (!retryNameConflict) await birth.admission.release(grant.reservationId).catch(() => {});
+    if (!retryNameConflict && !(preserveUnboundGrantForCaller && !dockerId)) await birth.admission.release(grant.reservationId).catch(() => {});
 
     throw error;
   }
@@ -915,6 +919,8 @@ export async function createAgentContainer(
   if (ownsNameLease) birth.nameLeaseHeld = true;
   const owner: AgentContainerNameOwner = { generation: Symbol(spec.name), state: 'creating' };
   const retiredDockerIds = new Set<string>();
+  // The lifecycle that supplied a pre-admitted grant owns its final release.
+  const preserveUnboundGrantForCaller = birth.preAdmittedGrant !== undefined;
   try {
     try {
       if (!birth.incumbentRetired) {
@@ -922,7 +928,7 @@ export async function createAgentContainer(
         if (retiredId) retiredDockerIds.add(retiredId);
       }
       liveAgentContainerNames.set(spec.name, owner);
-      const id = await createContainerOnce(runtime, spec, birth);
+      const id = await createContainerOnce(runtime, spec, birth, preserveUnboundGrantForCaller);
       owner.dockerId = id;
       owner.state = 'created';
       return id;
@@ -931,7 +937,7 @@ export async function createAgentContainer(
       if (!/conflict|already in use/i.test(message)) throw error;
       let existing: any;
       try {
-        existing = await withOperationTimeout(runtime.inspect(spec.name), 'inspect the previous assistant container');
+        existing = await withOperationTimeout(() => runtime.inspect(spec.name), 'inspect the previous assistant container');
       } catch (inspectError) {
         const inspectMessage = (inspectError as Error)?.message ?? String(inspectError);
         if (!/not found|no such (container|object)|does not exist/i.test(inspectMessage)) {
@@ -961,13 +967,13 @@ export async function createAgentContainer(
           if (!existing.Id || !retiredDockerIds.has(existing.Id)) {
             await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
             await withOperationTimeout(
-              removeAgentContainer(runtime, existing.Id ?? spec.name, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle'),
+              () => removeAgentContainer(runtime, existing.Id ?? spec.name, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle'),
               'remove the previous assistant container',
             );
-            if (existing.Id) await withOperationTimeout(unregisterSullaFilesActor(existing.Id), 'remove the previous assistant Files actor');
+            if (existing.Id) await withOperationTimeout(() => unregisterSullaFilesActor(existing.Id), 'remove the previous assistant Files actor');
           }
         }
-        const id = await createContainerOnce(runtime, spec, birth);
+        const id = await createContainerOnce(runtime, spec, birth, preserveUnboundGrantForCaller);
         owner.dockerId = id;
         owner.state = 'created';
         return id;
@@ -2078,7 +2084,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         // A failed start has an uncertain outcome until the exact container ID is reconciled.
         const aborted = error instanceof Error && error.name === 'AbortError';
         const observed = containerId
-          ? await withOperationTimeout(runtime.inspect(containerId), 'reconcile assistant container start outcome').catch(() => undefined)
+          ? await withOperationTimeout(() => runtime.inspect(containerId), 'reconcile assistant container start outcome').catch(() => undefined)
           : undefined;
         if (aborted) throw error;
         if (observed?.State?.Running === true || observed?.State?.Status === 'running') {

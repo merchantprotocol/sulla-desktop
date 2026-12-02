@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
-import { VaultBrokerServiceProvider } from './VaultBrokerServiceProvider';
-import { LocalVaultBrokerClient } from './index';
+import { VaultBrokerServiceProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
+import { LocalVaultBrokerClient } from '@pkg/vault-broker';
 
 describe('LocalVaultBrokerClient stream routing', () => {
   it('sends relay event responses through the stream transport', async() => {

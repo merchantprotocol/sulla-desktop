@@ -47,6 +47,15 @@ describe('createAgentContainer', () => {
     ], undefined, { timeoutMs: 5_000 });
   });
 
+  // risk: lifecycle reliability — synchronous guest adapters must not bypass operation timeout handling.
+  it('normalizes synchronous guest operation values and throws under the timeout wrapper', async() => {
+    const runtime = new GuestDockerRuntimeDriver((() => undefined) as any);
+    await expect(runtime.remove('container-id')).resolves.toBeUndefined();
+
+    const throwingRuntime = new GuestDockerRuntimeDriver((() => { throw new Error('synchronous guest failure') }) as any);
+    await expect(throwingRuntime.remove('container-id')).rejects.toThrow('synchronous guest failure');
+  });
+
   // risk: slot lease — a stalled Docker inspection in the conflict-retry path must not hold the same-name lease forever.
   it('bounds a hung Docker inspect before retrying a name conflict', async() => {
     vi.useFakeTimers();
@@ -366,7 +375,7 @@ describe('prepareAgentContainerWorkspace', () => {
           },
         };
       }),
-      remove: vi.fn((id: string) => { events.push(`remove:${ id[0] }`) }),
+      remove: vi.fn((id: string) => { events.push(`remove:${ id[0] }`); return Promise.resolve(); }),
     } as any;
 
     await expect(prepareAgentContainerWorkspace(runtime, 'delegated', identity, 'chat-worker-thread', () => {
