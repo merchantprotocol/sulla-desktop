@@ -97,6 +97,23 @@ describe('AgentContainerLauncher slot wiring', () => {
     await expect(birth).rejects.toMatchObject({ name: 'AbortError' });
   });
 
+  // risk: prepared-birth FIFO — a recheck must retain its original grant ahead of queued births.
+  it('revalidates an existing grant without releasing it to a later waiter', async() => {
+    const fixture = new SlotFixture();
+    const prepared = await fixture.admission.acquire('prepared#0', fixture.state);
+    const later = fixture.admission.acquire('later#0', fixture.state);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const result = await Promise.race([
+      fixture.admission.recheck('prepared#0', fixture.state, prepared).then(grant => grant.reservationId),
+      new Promise<string>(resolve => setTimeout(() => resolve('grant-lost-to-fifo'), 50)),
+    ]);
+    expect(result).toBe(prepared.reservationId);
+    expect(fixture.admission.status('later#0')).toBe('queued: position 1 of 1');
+    await fixture.admission.release(prepared.reservationId);
+    await expect(later).resolves.toHaveProperty('reservationId');
+  });
+
   // risk: in-flight cancellation — aborting after slot grant but during Docker create removes the unstarted container and releases its slot.
   it('removes and releases a container when cancellation arrives during Docker create', async() => {
     const fixture = new SlotFixture();

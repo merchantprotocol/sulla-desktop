@@ -103,9 +103,22 @@ export class AgentContainerSlotAdmission {
     onWaiting?: (message: string) => void,
     onQueueWait?: (durationMs: number) => void,
   ): Promise<SlotGrant> {
-    await this.release(earlyGrant.reservationId);
+    const parentLiveLifecycleId = this.lifecycleIdsByState.get(state as object);
+    void this.gate.start().catch(() => {});
 
-    return await this.acquire(ownerKey, state, signal, onWaiting, onQueueWait);
+    return await this.gate.revalidate(earlyGrant.reservationId, {
+      ownerKey,
+      parentLiveLifecycleId,
+      signal,
+      onQueueWait,
+      onWaiting: position => {
+        if (position.reason === 'disk_floor') {
+          onWaiting?.(`Waiting for agent container capacity: ${ position.detail ?? 'VM disk below floor' }.`);
+          return;
+        }
+        onWaiting?.(`Waiting for agent container capacity: count cap, position ${ position.position } of ${ position.of }.`);
+      },
+    });
   }
 
   async bindContainer(reservationId: string, dockerId: string): Promise<void> {

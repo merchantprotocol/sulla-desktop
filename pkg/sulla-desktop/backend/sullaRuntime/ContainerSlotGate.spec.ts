@@ -101,6 +101,7 @@ class GateFixture {
     diskFreeBytes?: number | null;
     diskState?: 'ok' | 'warning' | 'unknown';
     inventoryFailureTimeoutMs?: number;
+    settingsReadTimeoutMs?: number;
   } = {}) {
     this.inventory.ids = options.ids ?? [];
     this.cap.value = options.cap ?? 24;
@@ -115,7 +116,7 @@ class GateFixture {
     }
     this.gate = new ContainerSlotGate(
       this.inventory, this.cap, this.diskFloor, this.parentVerifier, this.disk, this.timer,
-      DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS, options.inventoryFailureTimeoutMs,
+      DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS, options.inventoryFailureTimeoutMs, options.settingsReadTimeoutMs,
     );
   }
 
@@ -307,6 +308,20 @@ describe('ContainerSlotGate', () => {
     await expect(next).resolves.toHaveProperty('reservationId');
   });
 
+  // risk: prepared-birth FIFO — revalidation must retain the original grant ahead of later waiters.
+  it('revalidates a reservation in place without releasing it to a queued birth', async() => {
+    const fixture = new GateFixture({ cap: 1 });
+    const prepared = await fixture.gate.acquire({ ownerKey: 'prepared' });
+    const { promise: later } = await fixture.enqueue('later');
+
+    const revalidated = await fixture.gate.revalidate(prepared.reservationId, { ownerKey: 'prepared' });
+    expect(revalidated.reservationId).toBe(prepared.reservationId);
+    expect(fixture.gate.positionOf('later')).toMatchObject({ position: 1, reason: 'count_cap' });
+
+    await fixture.gate.release(prepared.reservationId);
+    await expect(later).resolves.toHaveProperty('reservationId');
+  });
+
   // risk: slot leak — failed create/start must release its reservation so the next FIFO request can proceed.
   it('releases the reservation when container creation or start fails', async() => {
     const fixture = new GateFixture({ cap: 1 });
@@ -327,6 +342,14 @@ describe('ContainerSlotGate', () => {
     fixture.inventory.ids = [];
     await expect(fixture.gate.notifyRemoved('live-agent')).resolves.toBe(true);
     await expect(waiter).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: reservation-index cleanup — every fresh absent snapshot confirms the named ID is gone.
+  it('confirms an absent ID even when the previous snapshot already omitted it', async() => {
+    const fixture = new GateFixture();
+    await fixture.gate.reconcile();
+
+    await expect(fixture.gate.notifyRemoved('already-absent-agent')).resolves.toBe(true);
   });
 
   // risk: capacity policy — raising the cap drains FIFO while lowering it never stops existing grants.
@@ -364,6 +387,23 @@ describe('ContainerSlotGate', () => {
     fixture.cap.value = 2;
     await fixture.gate.reconcile();
     await expect(waiter).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: stuck settings provider — a hung cap or floor read must not block Docker admission indefinitely.
+  it('bounds settings reads and falls back to the last known thresholds', async() => {
+    const fixture = new GateFixture({ cap: 1, settingsReadTimeoutMs: 10 });
+    await fixture.gate.reconcile();
+    fixture.inventory.ids = ['occupied'];
+    fixture.cap.readCap = () => new Promise<unknown>(() => {});
+    fixture.diskFloor.readFloorBytes = () => new Promise<unknown>(() => {});
+    const waiter = fixture.gate.acquire({ ownerKey: 'bounded-settings' });
+    const startedAt = Date.now();
+    await fixture.gate.reconcile();
+
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(fixture.gate.positionOf('bounded-settings')).toMatchObject({ reason: 'count_cap' });
+    fixture.gate.stop();
+    await expect(waiter).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   // risk: parent-child scheduling — a verified live child bypasses only count, then occupies capacity for unrelated work.

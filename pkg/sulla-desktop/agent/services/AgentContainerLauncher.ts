@@ -151,7 +151,24 @@ export class AgentContainerChannelTagStream implements ContainerReplyTextRouter 
 const AGENT_OOM_SCORE_ADJ = 500;
 const LEASE_MS = 15 * 60_000;
 type AgentContainerNameOwner = { generation: symbol; dockerId?: string; state: 'creating' | 'created' | 'started' };
-const liveAgentContainerNames = new Map<string, AgentContainerNameOwner>();
+class AgentContainerNameOwnerRegistry {
+  private readonly owners = new Map<string, AgentContainerNameOwner>();
+
+  get(name: string): AgentContainerNameOwner | undefined { return this.owners.get(name) }
+
+  set(name: string, owner: AgentContainerNameOwner): void { this.owners.set(name, owner) }
+
+  clear(name: string, owner: AgentContainerNameOwner): void {
+    if (this.owners.get(name) === owner) this.owners.delete(name);
+  }
+
+  markStarted(name: string, dockerId: string): void {
+    const owner = this.owners.get(name);
+    if (owner?.dockerId === dockerId) owner.state = 'started';
+  }
+}
+
+const liveAgentContainerNames = new AgentContainerNameOwnerRegistry();
 const SLOT_PROBE_TIMEOUT_MS = 5_000;
 
 interface ContainerNameWaiter {
@@ -227,12 +244,11 @@ export function acquireAgentContainerNameLease(name: string, signal?: AbortSigna
 }
 
 function clearAgentContainerNameOwner(name: string, owner: AgentContainerNameOwner): void {
-  if (liveAgentContainerNames.get(name) === owner) liveAgentContainerNames.delete(name);
+  liveAgentContainerNames.clear(name, owner);
 }
 
 function markAgentContainerStarted(name: string, dockerId: string): void {
-  const owner = liveAgentContainerNames.get(name);
-  if (owner?.dockerId === dockerId) owner.state = 'started';
+  liveAgentContainerNames.markStarted(name, dockerId);
 }
 
 /**
@@ -638,14 +654,14 @@ export async function removeAgentContainer(
   caller: string,
 ): Promise<void> {
   log.info(`[AgentContainer] remove name=${ safeName(name) } reason=${ safeName(reason) } caller=${ safeName(caller) }`);
+  const ownerAtRemoval = liveAgentContainerNames.get(name);
   try {
     await runtime.remove(id);
     await getAgentContainerSlotAdmission()?.notifyRemoved(id).catch(error => {
       log.warn(`[AgentContainer] Slot inventory did not confirm removal of ${ safeName(id) }: ${ (error as Error)?.message ?? error }`);
     });
   } finally {
-    const owner = liveAgentContainerNames.get(name);
-    if (owner?.dockerId === id) liveAgentContainerNames.delete(name);
+    if (ownerAtRemoval?.dockerId === id) clearAgentContainerNameOwner(name, ownerAtRemoval);
   }
 }
 
@@ -2207,15 +2223,15 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
       }, workspaceClaim)).catch(cleanupError => {
       if (containerId) void admission.releaseContainerReservation(containerId).catch(() => {});
-      releaseContainerName();
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
-    releaseContainerName();
     if (containerId) await admission.releaseContainerReservation(containerId).catch(() => {});
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }
     throw error;
+  } finally {
+    releaseContainerName();
   }
 }
 
@@ -2370,8 +2386,17 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       proc.once('spawn', () => {
-        markAgentContainerStarted(containerName, startedContainerId);
-        releaseContainerName();
+        void retryIdempotent(async() => {
+          const details = await runtime.inspect(containerName);
+          if (details?.State?.Running !== true && details?.State?.Status !== 'running') {
+            throw new Error('Agent container has not reached the running state');
+          }
+        }, STARTUP_RETRY_DELAYS_MS, 'agent container start confirmation', message => log.warn(`[AgentContainer] ${ message }`))
+          .then(() => {
+            markAgentContainerStarted(containerName, startedContainerId);
+            releaseContainerName();
+          })
+          .catch(error => proc.emit('error', error));
       });
       let output = '';
       let providerBuffer = '';
@@ -2597,15 +2622,15 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       name: containerName, reason: 'job-startup-failed', caller: 'runAgentContainer.catch',
     }, workspaceClaim).catch(cleanupError => {
       if (containerId) void admission.releaseContainerReservation(containerId).catch(() => {});
-      releaseContainerName();
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
-    releaseContainerName();
     if (containerId) await admission.releaseContainerReservation(containerId).catch(() => {});
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }
     throw error;
+  } finally {
+    releaseContainerName();
   }
 }
 

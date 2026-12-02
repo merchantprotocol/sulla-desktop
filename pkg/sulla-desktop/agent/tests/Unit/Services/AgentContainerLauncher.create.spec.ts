@@ -150,16 +150,16 @@ describe('createAgentContainer', () => {
       inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'stale-id', Name: `/${ name }`, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
       remove: vi.fn(() => new Promise<void>(resolve => { finishRemove = resolve })),
     } as any;
-    const birth = { ...birthForTest(), admission } as any;
+    const birth = { ...birthForTest(), admission, preAdmittedGrant: grant } as any;
     const containerSpec = { ...spec, name, env: { SULLA_API_TOKEN: 'issued-after-admission' } };
     const starting = createAgentContainer(runtime, containerSpec, birth);
     await vi.waitFor(() => expect(runtime.remove).toHaveBeenCalledOnce());
-    expect(admission.acquire).toHaveBeenCalledOnce();
+    expect(admission.acquire).not.toHaveBeenCalled();
     expect(admission.release).not.toHaveBeenCalled();
 
     finishRemove();
     await expect(starting).resolves.toBe('replacement-id');
-    expect(admission.acquire).toHaveBeenCalledOnce();
+    expect(admission.acquire).not.toHaveBeenCalled();
     expect(admission.release).not.toHaveBeenCalled();
     expect(runtime.create).toHaveBeenNthCalledWith(2, containerSpec);
   });

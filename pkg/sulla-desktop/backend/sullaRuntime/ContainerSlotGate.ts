@@ -20,6 +20,7 @@ export {
   type LiveParentVerifier, type SlotGrant,
 } from './ContainerSlotGateContracts';
 type DiskAvailability = 'available' | 'unknown' | 'below_floor';
+const DEFAULT_SETTINGS_READ_TIMEOUT_MS = 1_000;
 
 interface Reservation {
   dockerId?: string;
@@ -33,6 +34,7 @@ interface Deferred<T> {
 
 interface Waiter {
   request:       ContainerSlotRequest;
+  reservationId?: string;
   deferred:      Deferred<SlotGrant>;
   queuedAtMs:    number;
   inventoryDeadlineAt: number;
@@ -70,6 +72,7 @@ export class ContainerSlotGate {
     private readonly timer: ContainerGateTimer = new SystemContainerGateTimer(),
     private readonly reconcileIntervalMs = DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
     private readonly inventoryFailureTimeoutMs = DEFAULT_CONTAINER_SLOT_INVENTORY_FAILURE_TIMEOUT_MS,
+    private readonly settingsReadTimeoutMs = DEFAULT_SETTINGS_READ_TIMEOUT_MS,
   ) {}
 
   /** Start the periodic reconcile loop and immediately refresh the process-local snapshot. */
@@ -122,6 +125,41 @@ export class ContainerSlotGate {
     return waiter.deferred.promise;
   }
 
+  /** Revalidate a prepared birth without releasing its grant or losing its FIFO priority. */
+  revalidate(reservationId: string, request: ContainerSlotRequest): Promise<SlotGrant> {
+    if (!request.ownerKey) return Promise.reject(new TypeError('ownerKey is required'));
+    const waiter = this.createWaiter(request, reservationId);
+    waiter.abortHandler = () => this.removeAbortedWaiter(waiter);
+    if (request.signal?.aborted) {
+      this.removeAbortedWaiter(waiter);
+      return waiter.deferred.promise;
+    }
+    request.signal?.addEventListener('abort', waiter.abortHandler, { once: true });
+
+    void this.serialize(async() => {
+      if (waiter.state !== 'queued') return;
+      if (!this.#reservations.has(reservationId)) {
+        waiter.state = 'failed';
+        this.cleanupAbortListener(waiter);
+        waiter.deferred.reject(new Error(`Unknown or released container reservation: ${ reservationId }`));
+        return;
+      }
+      // The caller already owns a slot; insert it ahead of queued births while
+      // retaining that reservation, so workspace preparation cannot lose FIFO.
+      this.#waiters.unshift(waiter);
+      await this.refreshAndDrain();
+    }).catch(error => {
+      if (waiter.state !== 'queued') return;
+      this.removeWaiter(waiter);
+      waiter.state = 'failed';
+      this.cleanupAbortListener(waiter);
+      this.notifyQueueWait(waiter);
+      waiter.deferred.reject(error);
+    });
+
+    return waiter.deferred.promise;
+  }
+
   /** Bind a granted slot to its Docker ID exactly once; the inventory later replaces its reservation count. */
   async bindContainer(reservationId: string, dockerId: string): Promise<void> {
     await this.serialize(() => {
@@ -145,9 +183,6 @@ export class ContainerSlotGate {
   /** A removal notification is only a hint; a successful inventory must verify disappearance. */
   async notifyRemoved(dockerId: string): Promise<boolean> {
     return this.serialize(async() => {
-      const wasPresent = this.#liveContainerIds.has(dockerId);
-      const hadReservation = Array.from(this.#reservations.values()).some(reservation => reservation.dockerId === dockerId);
-
       await this.refreshInputs();
       const confirmedAbsent = this.#inventoryFresh && !this.#liveContainerIds.has(dockerId);
       if (confirmedAbsent) {
@@ -158,7 +193,7 @@ export class ContainerSlotGate {
       await this.drainWaiters();
       this.rejectExpiredInventoryWaiters();
 
-      return confirmedAbsent && (wasPresent || hadReservation);
+      return confirmedAbsent;
     });
   }
 
@@ -190,7 +225,7 @@ export class ContainerSlotGate {
     };
   }
 
-  private createWaiter(request: ContainerSlotRequest): Waiter {
+  private createWaiter(request: ContainerSlotRequest, reservationId?: string): Waiter {
     let resolveWaiter!: (grant: SlotGrant) => void;
     let rejectWaiter!: (reason: unknown) => void;
     const promise = new Promise<SlotGrant>((resolve, reject) => {
@@ -204,6 +239,7 @@ export class ContainerSlotGate {
 
     return {
       request,
+      reservationId,
       deferred: { promise, resolve: resolveWaiter, reject: rejectWaiter },
       queuedAtMs: Date.now(),
       inventoryDeadlineAt: Date.now() + this.inventoryFailureTimeoutMs,
@@ -249,8 +285,8 @@ export class ContainerSlotGate {
     this.#inventoryFresh = false;
     const [containerIds, rawCap, rawDiskFloorBytes, diskStatus] = await Promise.all([
       this.listInventoryWithRetry(),
-      this.capSettings.readCap().catch(() => undefined),
-      this.diskFloorSettings.readFloorBytes().catch(() => undefined),
+      this.readSettingWithTimeout(() => this.capSettings.readCap()),
+      this.readSettingWithTimeout(() => this.diskFloorSettings.readFloorBytes()),
       this.diskProbe.read().catch(() => DataDiskHealthParser.unknown()),
     ]);
 
@@ -279,6 +315,25 @@ export class ContainerSlotGate {
     } else {
       this.#diskAvailability = 'available';
       this.#diskBlockDetail = undefined;
+    }
+  }
+
+  private async readSettingWithTimeout(read: () => Promise<unknown>): Promise<unknown> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(read),
+        new Promise<undefined>(resolve => {
+          timeout = setTimeout(() => resolve(undefined), this.settingsReadTimeoutMs);
+          if (typeof timeout === 'object' && timeout !== null && 'unref' in timeout) {
+            (timeout as { unref?: () => void }).unref?.();
+          }
+        }),
+      ]);
+    } catch {
+      return undefined;
+    } finally {
+      if (timeout) clearTimeout(timeout);
     }
   }
 
@@ -312,7 +367,7 @@ export class ContainerSlotGate {
       }
 
       if (!this.#inventoryFresh) {
-        const blocked = this.blockReason(false);
+        const blocked = this.blockReason(false, waiter.reservationId);
         if (blocked) this.setWaiterBlocks(blocked);
 
         return;
@@ -331,7 +386,7 @@ export class ContainerSlotGate {
         continue;
       }
 
-      const blocked = this.blockReason(exempt);
+      const blocked = this.blockReason(exempt, waiter.reservationId);
       if (blocked) {
         // A verified-live parent must be able to start its child at a full pool
         // even if an ordinary waiter arrived first. Inventory freshness is a
@@ -344,7 +399,7 @@ export class ContainerSlotGate {
         if (bypassIndex >= 0) {
           waiter = this.#waiters[bypassIndex];
           exempt = this.isVerifiedLiveChild(waiter.request.parentLiveLifecycleId);
-          if (waiter.request.signal?.aborted || !exempt || this.blockReason(exempt)) continue;
+          if (waiter.request.signal?.aborted || !exempt || this.blockReason(exempt, waiter.reservationId)) continue;
         } else {
           this.setWaiterBlocks(blocked);
 
@@ -365,9 +420,13 @@ export class ContainerSlotGate {
       waiter.state = 'granted';
       this.cleanupAbortListener(waiter);
       this.notifyQueueWait(waiter);
-      const reservationId = `agent-slot-${ ++this.#nextReservationId }`;
-
-      this.#reservations.set(reservationId, {});
+      const reservationId = waiter.reservationId ?? `agent-slot-${ ++this.#nextReservationId }`;
+      if (waiter.reservationId && !this.#reservations.has(waiter.reservationId)) {
+        waiter.state = 'failed';
+        waiter.deferred.reject(new Error(`Unknown or released container reservation: ${ waiter.reservationId }`));
+        continue;
+      }
+      if (!waiter.reservationId) this.#reservations.set(reservationId, {});
       waiter.deferred.resolve({
         reservationId,
         ...(this.#diskAvailability === 'unknown'
@@ -386,11 +445,11 @@ export class ContainerSlotGate {
     }
   }
 
-  private blockReason(exempt: boolean): ContainerSlotPosition | undefined {
+  private blockReason(exempt: boolean, excludingReservationId?: string): ContainerSlotPosition | undefined {
     if (this.#diskAvailability === 'below_floor') {
       return { position: 0, of: this.#waiters.length, reason: 'disk_floor', detail: this.#diskBlockDetail };
     }
-    if (!this.#inventoryFresh || (!exempt && this.occupancy() >= this.#cap)) {
+    if (!this.#inventoryFresh || (!exempt && this.occupancy(excludingReservationId) >= this.#cap)) {
       return {
         position: 0,
         of:       this.#waiters.length,
@@ -402,9 +461,9 @@ export class ContainerSlotGate {
     return undefined;
   }
 
-  private occupancy(): number {
-    const unmatchedReservations = Array.from(this.#reservations.values()).filter(reservation =>
-      !reservation.dockerId || !this.#liveContainerIds.has(reservation.dockerId),
+  private occupancy(excludingReservationId?: string): number {
+    const unmatchedReservations = Array.from(this.#reservations.entries()).filter(([reservationId, reservation]) =>
+      reservationId !== excludingReservationId && (!reservation.dockerId || !this.#liveContainerIds.has(reservation.dockerId)),
     ).length;
 
     return this.#liveContainerIds.size + unmatchedReservations;

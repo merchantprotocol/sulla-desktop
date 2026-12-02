@@ -26,12 +26,14 @@ import * as runner from '../../../tools/util/CommandRunner';
 
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
+import { getServiceLifecycleManager } from '../../../services/ServiceLifecycleManager';
 import { deriveCapabilitySigningKey, verifyCapabilityToken, issueCapabilityToken } from '@pkg/runtime/capabilityToken';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
 const edges = vi.hoisted(() => ({ spawn: vi.fn() }));
+const vaultAuthority = vi.hoisted(() => ({ enabled: false }));
 const guestPreparation = vi.hoisted(() => ({
   createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
   seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
@@ -59,7 +61,7 @@ vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: a
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
   ContainerProviderFileTransport: { create: async() => ({ bindMount: 'fixture', dispose: async() => {} }) },
 }));
-vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
+vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => vaultAuthority.enabled }));
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
 
@@ -360,6 +362,50 @@ describe('early slot admission', () => {
       admission.stop();
       host['port'] = port;
       vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  });
+});
+
+describe('shared container birth cancellation', () => {
+  // risk: credential readiness — aborting one subscriber must not cancel the shared birth's vault lookup for another subscriber.
+  it('uses the shared birth signal during vault readiness and principal resolution', async() => {
+    const manager = getServiceLifecycleManager();
+    const priorListeners = manager.listenerCount('vault:state');
+    const vaultReady = vi.spyOn(manager, 'isVaultUnlocked').mockReturnValue(false);
+    const principal = vi.spyOn(configuredVaultBrokerProvider, 'getLocalVaultPrincipalId').mockImplementation(async(signal?: AbortSignal) => {
+      if (signal?.aborted) throw new Error('shared birth was aborted');
+      return 'owner';
+    });
+    const subscriberAbort = new AbortController();
+    const sharedBirthAbort = new AbortController();
+    const turnState = {
+      ...state,
+      metadata: { ...state.metadata, options: { abort: { signal: subscriberAbort.signal } } },
+    } as BaseThreadState;
+    const guest = guestLauncher('2');
+    const port = host['port']; host['port'] = 1;
+    vaultAuthority.enabled = true;
+
+    try {
+      const starting = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'vault-shared-birth', taskIndex: 0, state: turnState,
+        provider: 'claude-code', signal: sharedBirthAbort.signal,
+      });
+      await vi.waitFor(() => expect(manager.listenerCount('vault:state')).toBeGreaterThan(priorListeners));
+      subscriberAbort.abort();
+      manager.emit('vault:state', true);
+
+      const lifecycle = await starting;
+      expect(principal).toHaveBeenCalledWith(sharedBirthAbort.signal);
+      expect(guest.created()).toBe(true);
+      expect(lifecycle.closed).toBe(false);
+      await lifecycle.close();
+    } finally {
+      vaultAuthority.enabled = false;
+      vaultReady.mockRestore(); principal.mockRestore();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      guestPreparation.createGuestRuntimeDirectory.mockClear();
     }
   });
 });
