@@ -135,7 +135,16 @@ class RequestPrefixProjector {
     const messagesField = provider === 'claude-code' ? request.messages : request.input;
     const rawTools = request.tools;
     if (typeof request.model !== 'string' || systemField === undefined || messagesField === undefined || !Array.isArray(rawTools)) {
-      throw new Error('unsupported provider request schema');
+      const schemaIndicators = new Map<string, boolean>([
+        ['model_string', typeof request.model === 'string'],
+        ['system', request.system !== undefined],
+        ['instructions', request.instructions !== undefined],
+        ['messages_array', Array.isArray(request.messages)],
+        ['input_array', Array.isArray(request.input)],
+        ['tools_array', Array.isArray(request.tools)],
+      ]);
+      const present = [...schemaIndicators].filter(([, exists]) => exists).map(([name]) => name).join(',') || 'none';
+      throw new Error(`unsupported provider request schema; present=${ present }`);
     }
 
     const toolNames = rawTools.map(tool => {
@@ -262,7 +271,9 @@ class LoopbackProviderReceiver {
     if (!capture || request.method !== 'POST' || path !== expectedPath) {
       request.resume();
       response.writeHead(403).end();
-      if (capture) this.settle(new Error('provider used an unsupported endpoint; capture refused'));
+      if (capture) {
+        this.settle(new Error(`provider used an unsupported endpoint; route=${ this.safeRouteCategory(path) }; method=${ this.safeMethodCategory(request.method) }`));
+      }
       return;
     }
 
@@ -319,6 +330,25 @@ class LoopbackProviderReceiver {
     clearTimeout(pending.timer);
     if (error) pending.reject(error);
     else if (value) pending.resolve(value);
+  }
+
+  private safeRouteCategory(path: string): string {
+    if (path === '/v1/messages') return 'v1_messages';
+    if (path === '/messages') return 'messages';
+    if (path === '/v1/responses') return 'v1_responses';
+    if (path === '/responses') return 'responses';
+    if (path === '/v1/models') return 'v1_models';
+    if (path === '/models') return 'models';
+    if (path.endsWith('/messages')) return 'messages_subroute';
+    if (path.endsWith('/responses')) return 'responses_subroute';
+    if (path.endsWith('/models')) return 'models_subroute';
+    return path === '/' ? 'root' : 'other';
+  }
+
+  private safeMethodCategory(method: string): string {
+    if (method === 'GET') return 'get';
+    if (method === 'POST') return 'post';
+    return 'other';
   }
 }
 
@@ -655,6 +685,10 @@ class StartupRequestCaptureSuite {
   private safeFailureCode(error: unknown): string {
     if (!(error instanceof Error)) return 'non_error_failure';
     const message = error.message;
+    const schemaShape = message.match(/unsupported provider request schema; present=([a-z_,]+)/);
+    if (schemaShape) return `unsupported_request_schema_present_${ schemaShape[1].replaceAll(',', '_') }`;
+    const endpointShape = message.match(/unsupported endpoint; route=(v1_messages|messages|v1_responses|responses|v1_models|models|messages_subroute|responses_subroute|models_subroute|root|other); method=(get|post|other)/);
+    if (endpointShape) return `unsupported_endpoint_${ endpointShape[1] }_${ endpointShape[2] }`;
     if (message.includes('unsupported provider request schema')) return 'unsupported_request_schema';
     if (message.includes('unsupported provider tool schema')) return 'unsupported_tool_schema';
     if (message.includes('unsupported provider metadata schema')) return 'unsupported_metadata_schema';
