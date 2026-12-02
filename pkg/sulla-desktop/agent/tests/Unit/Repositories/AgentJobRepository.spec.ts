@@ -170,7 +170,7 @@ dbDescribe('AgentJobRepository', () => {
     const healthy = job('list-sparse-healthy', base - 2_000);
     for (const input of [live, done, healthy]) await repository.insertJob(input);
     await repository.complete({ ...done, status: 'completed', finishedAt: Date.now() });
-    const kept = { agentId: 'worker', label: 'second', prompt: 'work', status: 'running', result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } };
+    const kept = { agentId: 'worker', label: 'second', prompt: 'work', threadId: 'list-live-thread', status: 'running', result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } };
     await database.query('UPDATE agent_jobs SET tasks = $2::jsonb, task_count = 2 WHERE job_id = ANY($1::text[])',
       [[live.jobId, done.jobId], JSON.stringify([null, kept])]);
 
@@ -178,16 +178,16 @@ dbDescribe('AgentJobRepository', () => {
     expect(listed.map(row => row.jobId)).toEqual([live.jobId, done.jobId, healthy.jobId]);
     for (const row of listed.slice(0, 2)) {
       expect(row.tasks).toHaveLength(2);
-      // The gap stays at index 0 as an entry without fields; the real task stays at index 1.
-      expect(row.tasks[0]).toMatchObject({ agentId: null, label: null, status: null });
-      expect(row.tasks[1]).toMatchObject({ agentId: 'worker', label: 'second', status: 'running' });
+      // A JSON null stays a sparse slot; the real task and its thread stay at index 1.
+      expect(row.tasks[0]).toBeNull();
+      expect(row.tasks[1]).toMatchObject({ agentId: 'worker', label: 'second', threadId: 'list-live-thread', status: 'running' });
       expect(row.tasks[1]).not.toHaveProperty('result');
     }
     expect(listed[2].tasks).toEqual([expect.objectContaining({ agentId: 'worker', label: 'lane', status: 'running' })]);
     // Startup recovery and the active-work readers use the same query without finished jobs.
     const active = await repository.activeJobs();
     expect(active.map(row => row.jobId)).toEqual([live.jobId, healthy.jobId]);
-    expect(active.find(row => row.jobId === live.jobId)?.tasks[0].threadId).toBe('list-live-thread');
+    expect(active.find(row => row.jobId === live.jobId)?.tasks[1].threadId).toBe('list-live-thread');
   });
 
   it('loads only the requested thread lineage for the subagent directory', async() => {
