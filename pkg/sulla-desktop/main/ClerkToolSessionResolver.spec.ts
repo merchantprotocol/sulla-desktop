@@ -462,7 +462,7 @@ describe('forwarded Clerk session binding', () => {
         requestContexts.push(execution);
         return { ...input, context: execution };
       }),
-      execute: vi.fn((request: unknown) => upstream(request)),
+      execute: vi.fn((_request: unknown) => upstream()),
       integrationMetadata: vi.fn(async() => ({
         accounts: [{ accountId: 'default', connected: true, properties: {
           staging_instance_id: 'ins_stage', staging_publishable_key: 'pk_test_FAKE',
