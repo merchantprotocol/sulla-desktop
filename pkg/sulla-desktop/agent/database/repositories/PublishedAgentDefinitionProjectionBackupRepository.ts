@@ -82,6 +82,16 @@ export class PublishedAgentDefinitionProjectionBackupRepository {
    * This is intentionally row-only: modelRouting worker bindings live separately and remain
    * unchanged. Owners can edit that binding in Studio → Agents → [agent] → Model; Preferences →
    * AI Models changes shared defaults, not an individual worker binding.
+   *
+   * The only row-recovery entry point is this exact (agentId, fileId, versionId) repository call;
+   * there is no UI, IPC, or CLI rollback command. The projection before-image does not contain
+   * workerBindings or their provenance, so current state cannot establish whether the prior route
+   * was never explicit, owner-owned, or an earlier file-owned route; exact effective-route rollback
+   * is not safe or available. Studio → Agents → [agent] → Model can still apply a new desired route
+   * or explicitly return this exact agent to shared routing through modelRouter's token/revision
+   * CAS, preserving a newer edit. That is a safe owner-directed change, not restoration of an
+   * unknown prior route; the restored row's model_choice alone is not authoritative while a binding
+   * remains active.
    */
   async restoreProjection(agentId: string, fileId: string, versionId: string): Promise<boolean> {
     return this.database.transaction(async(client) => {

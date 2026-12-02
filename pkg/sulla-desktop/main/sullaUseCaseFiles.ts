@@ -36,6 +36,7 @@ const ROOT = 'Use Cases';
 /** Files tags the owner's home collection, where Use Cases live, as the 'sulla' system area (HomeSystemFileRepository.systemAreas). */
 const OWNER_HOME_AREA = 'sulla';
 const TYPES = ['agents', 'skills', 'workflows', 'functions', 'recipes'] as const;
+const AGENT_ROOT_NAMES = ['agent.json', 'agent.yaml', 'agent.yml'] as const;
 type UseCaseType = typeof TYPES[number];
 type FilesRow = { id:string; path:string; current_version_id?:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
 type Request = (endpoint:string, init?:RequestInit) => Promise<Response>;
@@ -160,13 +161,48 @@ export class SullaUseCaseFiles {
    * see, so a partial list must never be returned: past the cap the scan fails instead.
    * Memory is bounded by the Use Cases folder (USE_CASE_ROW_LIMIT rows), not the collection.
    */
-  private async list(collectionId:string):Promise<FilesRow[]> {
+  private async list(collectionId:string, path = ROOT):Promise<FilesRow[]> {
     const rows:FilesRow[] = [];
-    for await (const page of FilesListingPager.pages<FilesRow>(url => this.requestFiles(url), '/v1/files', { collectionId, path: ROOT })) {
-      if (rows.length + page.length > USE_CASE_ROW_LIMIT) throw new Error(`Use Cases folder exceeds ${ USE_CASE_ROW_LIMIT } files; nothing was activated or disabled`);
+    for await (const page of FilesListingPager.pages<FilesRow>(url => this.requestFiles(url), '/v1/files', { collectionId, path })) {
+      if (rows.length + page.length > USE_CASE_ROW_LIMIT) throw new Error(`${ path } exceeds ${ USE_CASE_ROW_LIMIT } files; nothing was activated or disabled`);
       rows.push(...page);
     }
     return rows;
+  }
+
+  /**
+   * Fail closed unless this exact canonical root is still the active published winner.
+   * JSON is highest precedence, so it only needs its exact metadata read. A YAML winner needs a
+   * fresh listing of just this package to detect a newly-published higher-precedence root.
+   * Files and Postgres/modelRouting do not share a transaction: a winner may change just after
+   * this last read. The stale projection can be transient in that cross-store window; the next
+   * serialized scan re-evaluates the effective winner and converges to the current publication.
+   */
+  private async verifyEffectiveAgentRoot(slug:string, anchor:FilesRow, versionId:string):Promise<void> {
+    const folder = `${ ROOT }/agents/${ slug }`;
+    const prefix = `${ folder }/`;
+    const rootName = anchor.path.startsWith(prefix) ? anchor.path.slice(prefix.length) : '';
+    const canonicalName = AGENT_ROOT_NAMES.find(name => name === rootName);
+    if (!canonicalName || anchor.path !== `${ prefix }${ canonicalName }` || activePublishedVersion(anchor) !== versionId) {
+      throw new Error(`agents/${ slug } is not anchored to the exact canonical published root`);
+    }
+
+    const response = await this.requestFiles(`/v1/files/${ encodeURIComponent(anchor.id) }`);
+    if (!response.ok) throw new Error(`Files could not confirm the current publication (${ response.status })`);
+    const current = await response.json() as FilesRow;
+    if (current.deleted_at || current.id !== anchor.id || current.path !== anchor.path || activePublishedVersion(current) !== versionId) {
+      throw new Error(`agents/${ slug } has a newer file publication. Its model settings will be checked again.`);
+    }
+
+    if (canonicalName === AGENT_ROOT_NAMES[0]) return;
+    const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
+    if (!area) throw new Error('Files home collection is unavailable while validating the agent root');
+    const liveRows = (await this.list(area.id, folder)).filter(row => !row.deleted_at);
+    const selected = liveRows.filter(row => row.id === anchor.id && row.path === anchor.path && activePublishedVersion(row) === versionId);
+    const effective = SullaUseCaseFiles.rootAgentAnchors(slug, liveRows)[0];
+    if (selected.length !== 1 || effective?.id !== anchor.id || effective.path !== anchor.path || activePublishedVersion(effective) !== versionId) {
+      throw new Error(`agents/${ slug } no longer has the same effective published root; activation will retry the current root`);
+    }
   }
 
   private async content(file:FilesRow, versionId:string):Promise<Buffer> {
@@ -367,7 +403,7 @@ export class SullaUseCaseFiles {
       }
     };
     let projected = false;
-    let verifyVersion:(() => Promise<void>) | undefined;
+    let verifyRoot:(() => Promise<void>) | undefined;
     try {
       if (kind === 'agent' && agentId) {
         const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
@@ -376,14 +412,8 @@ export class SullaUseCaseFiles {
         // A same-version read cannot undo or warn on a subsequent owner edit.
         if (observedAgent?.use_case_file_id !== anchor.id || observedAgent.use_case_version_id !== versionId) {
           const declared = agentPackageModels(manifest);
-          verifyVersion = async() => {
-            const response = await this.requestFiles(`/v1/files/${ encodeURIComponent(anchor.id) }`);
-            if (!response.ok) throw new Error(`Files could not confirm the current publication (${ response.status })`);
-            const current = await response.json() as FilesRow;
-            if (current.deleted_at || current.id !== anchor.id || current.path !== anchor.path || activePublishedVersion(current) !== versionId) {
-              throw new Error(`agents/${ slug } has a newer file publication. Its model settings will be checked again.`);
-            }
-          };
+          const verifyVersion = async() => this.verifyEffectiveAgentRoot(packageSlug, anchor, versionId);
+          verifyRoot = verifyVersion;
           const result = await workerModelRouting.reconcilePublishedPackageBinding(slug, agentId, declared, publication, {
             pending:pendingRegistration, verifyVersion, ...(!pendingRegistration ? { project } : {}),
           });
@@ -400,7 +430,10 @@ export class SullaUseCaseFiles {
       if (!projected) {
         // Reconciliation may return unchanged/conflict without running its write-time callback.
         // Recheck the exact approved root on every fallback path immediately before projection.
-        await verifyVersion?.();
+        if (kind === 'agent') {
+          if (!verifyRoot) throw new Error(`agents/${ slug } cannot be projected without an effective-root validator`);
+          await verifyRoot();
+        }
         await postgresClient.transaction(project);
       }
     } catch (error) {
@@ -439,7 +472,7 @@ export class SullaUseCaseFiles {
 
   /** The first published root wins content; any live root can prove package ownership. */
   private static rootAgentAnchors(slug:string, packageRows:FilesRow[]):FilesRow[] {
-    const roots = ['agent.json', 'agent.yaml', 'agent.yml'].map(name =>
+    const roots = AGENT_ROOT_NAMES.map(name =>
       packageRows.find(row => row.path === `${ ROOT }/agents/${ slug }/${ name }` && activePublishedVersion(row)));
     return roots.filter((row): row is FilesRow => !!row);
   }
@@ -475,6 +508,10 @@ export class SullaUseCaseFiles {
     const unresolved:string[] = [];
     for (const entry of await workerModelRouting.pendingPublicationBindings()) {
       const row = await postgresClient.queryOne<{id:string;use_case_file_id:string|null;use_case_version_id:string|null}>('SELECT id,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1', [entry.slug]);
+      // A first-registration marker without its row is preserved: only the same approved
+      // publication may reuse it during retry. A changed publication is deliberately not allowed
+      // to appropriate an orphaned mapping. There is no established UI recovery for this rowless
+      // case; it requires exact-marker recovery through the model-routing authority.
       if (!row) continue;
       const created = { editToken:entry.editToken, revision:entry.revision };
       if (row.id !== entry.agentId) await workerModelRouting.removeBindingForDefinition(entry.slug, entry.agentId, created);
@@ -553,6 +590,7 @@ export class SullaUseCaseFiles {
       // the exact root file/version the human approved.
       if (!anchor || anchor.id !== fileId || activePublishedVersion(anchor) !== versionId) return;
       if (!await this.approvedPublication(anchor)) throw new Error(`Files no longer confirms approval for agents/${ slug } version ${ versionId }`);
+      await this.verifyEffectiveAgentRoot(slug, anchor, versionId);
 
       const renamed = await this.renamedPublications.find(slug, roots.map(row => row.id));
       if (renamed?.split) return;

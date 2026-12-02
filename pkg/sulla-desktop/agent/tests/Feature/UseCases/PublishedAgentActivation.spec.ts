@@ -173,9 +173,20 @@ dbDescribe('published agent activation on real Postgres', () => {
     const previousPrompt = 'The pre-publication owner prompt.';
     await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,prompt_content)
       VALUES($1,$2,'Legacy reviewer','user','draft',FALSE,$3,$3)`, [agentId, name, previousPrompt]);
+    const beforeImage = (await database.query<{before_image:Record<string,unknown>}>(
+      'SELECT to_jsonb(a) AS before_image FROM agent_definitions a WHERE id=$1', [agentId]))[0].before_image;
     publish(publishedFileId, name, versionId, manifest(name, 'grok-4.7', 'The approved published prompt.'));
     await new SullaUseCaseFiles(files).scan();
     expect(await agent(name)).toMatchObject({ id:agentId, source_kind:'user', system_prompt:'The approved published prompt.', use_case_version_id:versionId });
+    const beforeImages = await database.query<{before_image:Record<string,unknown>; projected_updated_at:string|null; restored_at:string|null}>(
+      `SELECT before_image,projected_updated_at,restored_at FROM agent_definition_projection_backups
+        WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`, [agentId,publishedFileId,versionId]);
+    expect(beforeImages).toHaveLength(1);
+    expect(beforeImages[0].before_image).toEqual(beforeImage);
+    expect(beforeImages[0].before_image).toMatchObject({ id:agentId, source_kind:'user', status:'draft', enabled:false,
+      system_prompt:previousPrompt, prompt_content:previousPrompt, use_case_file_id:null, use_case_version_id:null });
+    expect(beforeImages[0].projected_updated_at).toBeTruthy();
+    expect(beforeImages[0].restored_at).toBeNull();
     const projectedBinding = await readBinding(name);
     expect(projectedBinding).toMatchObject({ agentId, candidates:[grok], filePublication:{ fileId:publishedFileId, versionId } });
 
@@ -183,6 +194,11 @@ dbDescribe('published agent activation on real Postgres', () => {
     const backups = new PublishedAgentDefinitionProjectionBackupRepository();
     expect(await backups.restoreProjection(agentId, publishedFileId, versionId)).toBe(true);
     expect(await agent(name)).toMatchObject({ id:agentId, source_kind:'user', status:'draft', enabled:false, system_prompt:previousPrompt, use_case_version_id:null });
+    const fence = await database.query<{restored_at:string|null}>(
+      `SELECT restored_at FROM agent_definition_projection_backups WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`,
+      [agentId,publishedFileId,versionId]);
+    expect(fence).toHaveLength(1);
+    expect(fence[0].restored_at).toBeTruthy();
     // Worker bindings are not included in the row before-image; owners can edit/clear them separately through Studio → Agents → Model.
     expect(await readBinding(name)).toEqual(projectedBinding);
 
@@ -190,6 +206,21 @@ dbDescribe('published agent activation on real Postgres', () => {
     await new SullaUseCaseFiles(files).scan();
     expect(await agent(name)).toMatchObject({ id:agentId, source_kind:'user', system_prompt:previousPrompt, use_case_version_id:null });
     expect(await readBinding(name)).toEqual(projectedBinding);
+
+    const nextVersion = randomUUID();
+    publish(publishedFileId, name, nextVersion, manifest(name, 'grok-4.5', 'The next approved version after rollback.'));
+    approveVersion(publishedFileId, name, nextVersion);
+    await new SullaUseCaseFiles(files).projectApprovedAgent(publishedFileId, nextVersion);
+    expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:'The next approved version after rollback.', use_case_version_id:nextVersion });
+    const nextBackup = await database.query<{before_image:Record<string,unknown>; restored_at:string|null}>(
+      `SELECT before_image,restored_at FROM agent_definition_projection_backups
+        WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`, [agentId,publishedFileId,nextVersion]);
+    expect(nextBackup).toHaveLength(1);
+    expect(nextBackup[0].before_image).toMatchObject({ system_prompt:previousPrompt, use_case_file_id:null, use_case_version_id:null });
+    expect(nextBackup[0].restored_at).toBeNull();
+    expect((await database.query<{restored_at:string|null}>(
+      `SELECT restored_at FROM agent_definition_projection_backups WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`,
+      [agentId,publishedFileId,versionId]))[0].restored_at).toBeTruthy();
   });
 
   it('refuses row rollback after an owner edits the projected definition', async() => {
@@ -203,10 +234,17 @@ dbDescribe('published agent activation on real Postgres', () => {
 
     const ownerPrompt = 'The owner edited this after projection.';
     await database.query(`UPDATE agent_definitions SET system_prompt=$2,prompt_content=$2,updated_at=updated_at+INTERVAL '1 second' WHERE id=$1`, [agentId, ownerPrompt]);
+    const ownerRevision = (await database.query<{after_owner_edit:Record<string,unknown>}>(
+      'SELECT to_jsonb(a) AS after_owner_edit FROM agent_definitions a WHERE id=$1', [agentId]))[0].after_owner_edit;
     const { PublishedAgentDefinitionProjectionBackupRepository } = await import('../../../database/repositories/PublishedAgentDefinitionProjectionBackupRepository');
     const backups = new PublishedAgentDefinitionProjectionBackupRepository();
     expect(await backups.restoreProjection(agentId, publishedFileId, versionId)).toBe(false);
     expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:ownerPrompt, use_case_version_id:versionId });
+    expect((await database.query<{after_refusal:Record<string,unknown>}>(
+      'SELECT to_jsonb(a) AS after_refusal FROM agent_definitions a WHERE id=$1', [agentId]))[0].after_refusal).toEqual(ownerRevision);
+    expect((await database.query<{restored_at:string|null}>(
+      `SELECT restored_at FROM agent_definition_projection_backups WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`,
+      [agentId,publishedFileId,versionId]))[0].restored_at).toBeNull();
   });
 
   it('projects a human-approved root before a fresh spawn reads the Postgres agent row', async() => {
