@@ -44,7 +44,10 @@ CREATE TEMP TABLE agent_jobs (
 ) ON COMMIT PRESERVE ROWS;
 
 CREATE TEMP TABLE agent_job_tasks (
-  job_id TEXT NOT NULL REFERENCES agent_jobs(job_id) ON DELETE CASCADE,
+  -- Deliberately omit the synthetic seed FK: row-by-row FK checks made large fixtures
+  -- timeout in the isolated replay. The explicit post-seed orphan assertion below
+  -- preserves the benchmark's fixture-integrity guarantee without trigger overhead.
+  job_id TEXT NOT NULL,
   task_index INTEGER NOT NULL,
   task_status TEXT NOT NULL CHECK (task_status IN ('queued', 'running', 'parked', 'lost', 'completed', 'blocked', 'error', 'stopped')),
   thread_id TEXT,
@@ -163,6 +166,18 @@ SELECT j.job_id, (task.ordinality - 1)::integer, COALESCE(task.value->>'status',
   COALESCE((task.value->>'dismissed')::boolean, FALSE), task.value->>'summary', task.value->>'waitReason',
   task.value->'stoppedBy', task.value->>'stopReason', task.value#>>'{completion,status}'
 FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality);
+
+DO $seed_integrity$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM agent_job_tasks task
+    LEFT JOIN agent_jobs job ON job.job_id = task.job_id
+    WHERE job.job_id IS NULL
+  ) THEN
+    RAISE EXCEPTION 'Synthetic agent_job_tasks fixture contains orphan rows';
+  END IF;
+END
+$seed_integrity$;
 
 ANALYZE agent_jobs;
 ANALYZE agent_job_tasks;
@@ -555,6 +570,24 @@ CREATE TEMP TABLE agent_roster_benchmark_stats (
 );
 \o /dev/null
 
+-- Cold means the first projection read after a stats reset, not a cold PostgreSQL
+-- buffer/page cache: setup and EXPLAIN above have already touched the synthetic rows.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id';
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'desktop-projection-cold-first-read', 61, 0, 1, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_desktop_10m%';
+
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_fleet_5m ORDER BY created_at, job_id';
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'fleet-projection-cold-first-read', 2, 0, 1, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_fleet_5m%';
+
 -- Existing Desktop behavior: ~61 snapshot requests/min all reach SQL. The focused cache test
 -- proves same-version hits and expires the projection at 30,001ms: two SQL misses/minute without writes.
 SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
@@ -597,12 +630,29 @@ SELECT 'desktop-new-60-writes', 61, 60, 61, calls, rows, total_plan_time, total_
 FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
   AND query LIKE 'SELECT * FROM bench_projection_desktop_10m%';
 
+-- These 0/2/10 rows exercise the Fleet scheduler's jobsForProjection(liveChildren=true)
+-- path, not the separate on-demand Fleet history/list(scope=all) query above.
 -- Fleet's scheduler interval is 30 seconds (2 calls/min); a write between ticks makes that tick a miss.
+-- Zero calls models an idle/disabled scheduler window; there is no SQL statement to time.
+INSERT INTO agent_roster_benchmark_stats (
+  workload, modeled_requests_per_minute, modeled_durable_writes_per_minute,
+  expected_db_calls, actual_db_calls, returned_rows, total_plan_ms, total_exec_ms
+) VALUES ('fleet-live-children-0-reads', 0, 0, 0, 0, 0, 0, 0);
+
 SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
 SELECT 'SELECT * FROM bench_projection_fleet_5m ORDER BY created_at, job_id' FROM generate_series(1, 2);
 \gexec
 INSERT INTO agent_roster_benchmark_stats
 SELECT 'fleet-live-children-2-reads', 2, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_fleet_5m%';
+
+-- Higher-cadence sensitivity: ten scheduler query calls per minute, not a production schedule.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_fleet_5m ORDER BY created_at, job_id' FROM generate_series(1, 10);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'fleet-live-children-10-reads', 10, 0, 10, calls, rows, total_plan_time, total_exec_time
 FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
   AND query LIKE 'SELECT * FROM bench_projection_fleet_5m%';
 
@@ -663,8 +713,8 @@ FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname 
 \o
 DO $stats$
 BEGIN
-  IF (SELECT count(*) FROM agent_roster_benchmark_stats) <> 11 THEN
-    RAISE EXCEPTION 'Expected 11 measured workload rows, got %', (SELECT count(*) FROM agent_roster_benchmark_stats);
+  IF (SELECT count(*) FROM agent_roster_benchmark_stats) <> 15 THEN
+    RAISE EXCEPTION 'Expected 15 measured workload rows, got %', (SELECT count(*) FROM agent_roster_benchmark_stats);
   END IF;
   IF EXISTS (SELECT 1 FROM agent_roster_benchmark_stats WHERE actual_db_calls <> expected_db_calls) THEN
     RAISE EXCEPTION 'pg_stat_statements call count mismatch: %',
@@ -674,9 +724,55 @@ BEGIN
 END
 $stats$;
 
+\echo 'Projection-cold first reads (projection snapshot absent; PostgreSQL buffer/page cache remains warm):'
+SELECT workload, actual_db_calls AS read_count, returned_rows,
+  round(total_plan_ms::numeric, 3) AS plan_ms,
+  round(total_exec_ms::numeric, 3) AS exec_ms,
+  round((total_plan_ms + total_exec_ms)::numeric, 3) AS total_plan_plus_exec_ms
+FROM agent_roster_benchmark_stats
+WHERE workload IN ('desktop-projection-cold-first-read', 'fleet-projection-cold-first-read')
+ORDER BY workload;
+
 \echo 'Measured PostgreSQL totals (planning/execution milliseconds; no EXPLAIN estimates):'
 SELECT workload, modeled_requests_per_minute, modeled_durable_writes_per_minute,
   actual_db_calls, returned_rows, round(total_plan_ms::numeric, 3) AS plan_ms,
   round(total_exec_ms::numeric, 3) AS exec_ms,
-  round((total_exec_ms / actual_db_calls)::numeric, 3) AS mean_exec_ms
-FROM agent_roster_benchmark_stats ORDER BY workload;
+  round((total_plan_ms + total_exec_ms)::numeric, 3) AS total_plan_plus_exec_ms,
+  CASE WHEN actual_db_calls = 0 THEN NULL
+    ELSE round((total_exec_ms / actual_db_calls)::numeric, 3) END AS mean_exec_ms
+FROM agent_roster_benchmark_stats
+WHERE workload NOT IN ('desktop-projection-cold-first-read', 'fleet-projection-cold-first-read')
+ORDER BY workload;
+
+\echo 'Three matched one-minute Desktop windows: one shared 61-poll/min activity stream plus 1 or 3 staggered 60s renderer resyncs over the same cache. Modeled totals are additive DB planning/execution, not concurrent wall time.'
+-- The resyncs add cache lookups, not independent caches or a multiplier on the shared
+-- activity stream. Cached reads stay at the measured shared-cache count; legacy read
+-- totals add one SQL call per resync using the measured per-call planning/execution average.
+WITH modeled_windows(window_name, write_profile, cached_workload) AS (
+  VALUES
+    ('desktop-idle', '0 durable writes/min', 'desktop-new-idle-2-reads'),
+    ('desktop-sustained', '10 sustained durable writes/min', 'desktop-new-10-writes'),
+    ('desktop-burst', '60 burst durable writes/min', 'desktop-new-60-writes')
+), resync_arrivals(resync_requests_per_minute, arrival_offsets) AS (
+  VALUES (1, '0s'), (3, '0s / 20s / 40s')
+)
+SELECT window_name, write_profile, 60 AS window_seconds,
+  61 AS shared_activity_requests_per_minute,
+  resync_requests_per_minute, arrival_offsets,
+  61 + resync_requests_per_minute AS modeled_total_service_requests_per_minute,
+  old_reads.actual_db_calls + resync_requests_per_minute AS legacy_read_count,
+  round(((old_reads.total_plan_ms / old_reads.actual_db_calls)
+    * (old_reads.actual_db_calls + resync_requests_per_minute))::numeric, 3) AS legacy_plan_ms,
+  round(((old_reads.total_exec_ms / old_reads.actual_db_calls)
+    * (old_reads.actual_db_calls + resync_requests_per_minute))::numeric, 3) AS legacy_exec_ms,
+  round((((old_reads.total_plan_ms + old_reads.total_exec_ms) / old_reads.actual_db_calls)
+    * (old_reads.actual_db_calls + resync_requests_per_minute))::numeric, 3) AS legacy_total_plan_plus_exec_ms,
+  cached_reads.actual_db_calls AS cached_read_count,
+  round(cached_reads.total_plan_ms::numeric, 3) AS cached_plan_ms,
+  round(cached_reads.total_exec_ms::numeric, 3) AS cached_exec_ms,
+  round((cached_reads.total_plan_ms + cached_reads.total_exec_ms)::numeric, 3) AS cached_total_plan_plus_exec_ms
+FROM modeled_windows w
+JOIN agent_roster_benchmark_stats old_reads ON old_reads.workload = 'desktop-old-61-reads'
+JOIN agent_roster_benchmark_stats cached_reads ON cached_reads.workload = w.cached_workload
+CROSS JOIN resync_arrivals
+ORDER BY w.window_name, resync_requests_per_minute;
