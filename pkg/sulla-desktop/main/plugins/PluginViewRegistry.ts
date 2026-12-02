@@ -52,11 +52,20 @@ export interface PluginViewScheduler {
   clearTimeout(handle: unknown): void;
 }
 
+/** Main-process fingerprint of the active version and effective granted permission set. */
+export interface PluginBindingSnapshot { activeVersion: string; permissionHash: string }
+
+export interface PluginViewBindingState {
+  current(pluginId: string): PluginBindingSnapshot | null;
+}
+
 export interface BindPluginView {
   viewId:   string;
   pluginId: string;
   slot:     PluginSlot;
   threadId: string;
+  activeVersion: string;
+  permissionHash: string;
   guest:    PluginGuestContents;
   host:     PluginHostContents;
 }
@@ -65,6 +74,8 @@ export interface BindPluginView {
 export interface PluginViewInfo { viewId: string; pluginId: string; slot: PluginSlot; threadId: string }
 
 interface ViewBinding extends PluginViewInfo {
+  activeVersion: string;
+  permissionHash: string;
   guest:      PluginGuestContents;
   host:       PluginHostContents;
   limiter:    PluginRequestRateLimiter;
@@ -91,14 +102,18 @@ export class PluginViewRegistry {
     private readonly handler: PluginBridgeHandler,
     private readonly scheduler: PluginViewScheduler,
     private readonly logger: PluginSessionPolicyLogger,
+    private readonly bindingState: PluginViewBindingState,
   ) {}
 
   /** Bind a guest. Throws when the guest isn't that plugin's webview embedded by `host`. */
   bind(input: BindPluginView): PluginViewInfo {
-    const { viewId, pluginId, slot, threadId, guest, host } = input;
+    const { viewId, pluginId, slot, threadId, activeVersion, permissionHash, guest, host } = input;
     if (typeof viewId !== 'string' || !VIEW_ID_PATTERN.test(viewId)) throw new Error('invalid viewId');
     if (!(PLUGIN_VIEW_SLOTS as readonly string[]).includes(slot)) throw new Error('slot has no view');
     if (typeof threadId !== 'string' || threadId.length > 256) throw new Error('invalid threadId');
+    if (typeof activeVersion !== 'string' || !activeVersion || activeVersion.length > 128) throw new Error('invalid active version');
+    if (typeof permissionHash !== 'string' || !permissionHash || permissionHash.length > 128) throw new Error('invalid permission hash');
+    if (!this.isCurrent(pluginId, activeVersion, permissionHash)) throw new Error('plugin binding is stale');
     // Contract Amendment 3: only the chat side panel is tied to a chat; other views never see one.
     if (slot === 'chat_side_panel' ? !threadId : threadId !== '') throw new Error(`threadId does not match slot ${ slot }`);
     if (!guest || guest.isDestroyed() || guest.getType() !== 'webview') throw new Error('view is not a live webview');
@@ -111,7 +126,7 @@ export class PluginViewRegistry {
     if (sameGuest) throw new Error('view is already bound under another viewId');
 
     const binding: ViewBinding = {
-      viewId, pluginId, slot, threadId, guest, host,
+      viewId, pluginId, slot, threadId, activeVersion, permissionHash, guest, host,
       limiter:   new PluginRequestRateLimiter(() => this.scheduler.now()),
       topics:    new Set(),
       hangTimer: undefined,
@@ -145,6 +160,10 @@ export class PluginViewRegistry {
   pushEvent(viewId: string, topic: PluginBridgeTopic, data: unknown): boolean {
     const binding = this.views.get(viewId);
     if (!binding || binding.guest.isDestroyed() || !binding.topics.has(topic)) return false;
+    if (!this.isCurrent(binding.pluginId, binding.activeVersion, binding.permissionHash)) {
+      this.kill(binding, 'disabled');
+      return false;
+    }
     if (!this.isGranted(binding, topic)) return false;
     this.sendEvent(binding, { topic, data });
 
@@ -212,6 +231,10 @@ export class PluginViewRegistry {
   private async onRequest(binding: ViewBinding, event: { sender?: unknown; senderFrame?: unknown } | undefined, payload: unknown): Promise<void> {
     if (this.views.get(binding.viewId) !== binding) return;
     if (!this.isFromBoundGuest(binding, event)) return;
+    if (!this.isCurrent(binding.pluginId, binding.activeVersion, binding.permissionHash)) {
+      this.kill(binding, 'disabled');
+      return;
+    }
 
     const decision = binding.limiter.take();
     if (decision === 'flood') {
@@ -266,6 +289,15 @@ export class PluginViewRegistry {
   private isGranted(binding: ViewBinding, topic: PluginBridgeTopic): boolean {
     try {
       return this.handler.isTopicGranted(this.info(binding), topic) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isCurrent(pluginId: string, activeVersion: string, permissionHash: string): boolean {
+    try {
+      const current = this.bindingState.current(pluginId);
+      return Boolean(current && current.activeVersion === activeVersion && current.permissionHash === permissionHash);
     } catch {
       return false;
     }

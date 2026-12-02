@@ -195,7 +195,7 @@ class RegistryHarness {
   readonly handler = new FakeHandler();
   readonly scheduler = new FakeScheduler();
   readonly host = new FakeHost();
-  readonly registry = new PluginViewRegistry(this.sessions, this.handler, this.scheduler, { warn: () => undefined });
+  readonly registry = new PluginViewRegistry(this.sessions, this.handler, this.scheduler, { warn: () => undefined }, { current: () => ({ activeVersion: '1.0.0', permissionHash: 'sha256:fixture' }) });
 
   guest(host: FakeHost = this.host, session: unknown = this.sessions.createPluginSession()): FakeGuest {
     return new FakeGuest(session, host);
@@ -207,6 +207,8 @@ class RegistryHarness {
       pluginId: options.pluginId ?? PLUGIN_ID,
       slot: options.slot ?? 'chat_side_panel',
       threadId: options.threadId ?? 'thread-1',
+      activeVersion: '1.0.0',
+      permissionHash: 'sha256:fixture',
       guest,
       host: options.host ?? this.host,
     });

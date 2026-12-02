@@ -8,7 +8,7 @@ import type { PluginNetworkGrants } from './PluginNetworkPolicy';
 import type { PluginVersionDirectory, PluginVersionIntegrity } from './PluginProtocolHandler';
 import { PluginSessionManager, type PluginSessionFactory } from './PluginSessionManager';
 import type { PluginSessionPolicyLogger } from './PluginSessionPolicy';
-import { PluginViewRegistry, type PluginViewScheduler } from './PluginViewRegistry';
+import { PluginViewRegistry, type PluginViewBindingState, type PluginViewScheduler } from './PluginViewRegistry';
 import { PluginWebviewGuard, type PluginWebviewApp } from './PluginWebviewGuard';
 
 export interface PluginSandboxHostDependencies {
@@ -29,6 +29,8 @@ export interface PluginSandboxHostDependencies {
   /** Bridge controller (sub-PR 3). */
   bridge:       PluginBridgeHandler;
   scheduler:    PluginViewScheduler;
+  /** Synchronous snapshot of the active version and effective grants, kept current by the store lifecycle. */
+  bindingState: PluginViewBindingState;
   logger:       PluginSessionPolicyLogger;
 }
 
@@ -45,7 +47,7 @@ export class PluginSandboxHost {
 
   constructor(deps: PluginSandboxHostDependencies) {
     this.partitions = new PluginSessionManager(deps.sessions, deps.versions, deps.grants, deps.integrity, deps.userDataDir, deps.logger);
-    this.views = new PluginViewRegistry(this.partitions, deps.bridge, deps.scheduler, deps.logger);
+    this.views = new PluginViewRegistry(this.partitions, deps.bridge, deps.scheduler, deps.logger, deps.bindingState);
     this.guard = new PluginWebviewGuard(deps.app, this.partitions, deps.versions, deps.preloadPath, deps.logger);
   }
 
@@ -53,9 +55,14 @@ export class PluginSandboxHost {
     this.guard.install();
   }
 
+  /** Stop and unbind every guest for a plugin before its active state or permissions change. */
+  closePlugin(pluginId: string): void {
+    this.views.closePlugin(pluginId, 'disabled');
+  }
+
   /** Stop a plugin everywhere (disable/uninstall/integrity failure), then wipe its storage when uninstalling. */
   async shutdownPlugin(pluginId: string, options: { clearStorage: boolean }): Promise<void> {
-    this.views.closePlugin(pluginId, 'disabled');
+    this.closePlugin(pluginId);
     if (options.clearStorage) await this.partitions.clean(pluginId);
   }
 }
