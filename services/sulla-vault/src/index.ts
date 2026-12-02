@@ -18,6 +18,8 @@ import { VaultRepositories } from './repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactory.js';
 import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
 import { VaultVitals } from './observability/VaultVitals.js';
+import { DatabaseHealthMonitor } from './health/DatabaseHealthMonitor.js';
+import { PostgresVaultHealthRepository } from './repositories/PostgresVaultHealthRepository.js';
 
 class VaultStartup {
   private readonly failureReporter = new StartupFailureReporter();
@@ -29,6 +31,7 @@ class VaultStartup {
       onFatal: (reason, error) => this.failureReporter.reportFatal(reason, error),
     }).catchCrashes();
     let startupStage: StartupFailureStage = 'config';
+    let healthMonitor: DatabaseHealthMonitor | undefined;
 
     try {
       const config = loadConfig();
@@ -47,7 +50,10 @@ class VaultStartup {
       const callInstrumentation = new VaultCallInstrumentation();
 
       startupStage = 'startup';
-      const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha });
+      // Probe in the background so /healthz never waits for a pool client under CPU starvation.
+      healthMonitor = new DatabaseHealthMonitor(new PostgresVaultHealthRepository(db));
+      await healthMonitor.start();
+      const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha, healthCheck: healthMonitor });
       // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
       void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
 
@@ -81,6 +87,7 @@ class VaultStartup {
 
       // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
       guard.handleSignals(async() => {
+        healthMonitor?.stop();
         vitals.stop();
         server.closeIdleConnections();
         server.close();
@@ -88,6 +95,7 @@ class VaultStartup {
         await db.end();
       });
     } catch (error) {
+      healthMonitor?.stop();
       this.failureReporter.report(error, startupStage);
     }
   }

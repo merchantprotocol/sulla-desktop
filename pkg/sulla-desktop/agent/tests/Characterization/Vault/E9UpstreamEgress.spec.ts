@@ -76,13 +76,14 @@ const PHASES = ['dns', 'connect', 'tls', 'socket'] as const;
 describe('E9 upstreamEgress: decisions equal legacy copy', () => {
   it('exports the same timing constants', () => {
     // risk: availability — retry windows and caller back-off must not drift.
-    expect(current.UPSTREAM_CONNECT_TIMEOUT_MS).toBe(legacy.UPSTREAM_CONNECT_TIMEOUT_MS);
+    // Hotfix (CPU starvation): the default connect deadline was raised on purpose from the legacy 3 s to 10 s.
+    expect([legacy.UPSTREAM_CONNECT_TIMEOUT_MS, current.UPSTREAM_CONNECT_TIMEOUT_MS]).toEqual([3000, 10_000]);
     expect(current.UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS).toBe(legacy.UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS);
     expect(current.UPSTREAM_RETRY_ATTEMPT_FAMILY_TIMEOUT_MS).toBe(legacy.UPSTREAM_RETRY_ATTEMPT_FAMILY_TIMEOUT_MS);
     expect(current.UPSTREAM_RETRY_DELAYS_MS).toEqual(legacy.UPSTREAM_RETRY_DELAYS_MS);
     expect(current.UPSTREAM_MAX_ATTEMPTS).toBe(legacy.UPSTREAM_MAX_ATTEMPTS);
     expect(current.UPSTREAM_RETRY_AFTER_SECONDS).toBe(legacy.UPSTREAM_RETRY_AFTER_SECONDS);
-    expect([current.UPSTREAM_CONNECT_TIMEOUT_MS, current.UPSTREAM_MAX_ATTEMPTS, current.UPSTREAM_RETRY_AFTER_SECONDS]).toEqual([3000, 3, 5]);
+    expect([current.UPSTREAM_CONNECT_TIMEOUT_MS, current.UPSTREAM_MAX_ATTEMPTS, current.UPSTREAM_RETRY_AFTER_SECONDS]).toEqual([10_000, 3, 5]);
   });
 
   it('classifies, describes and decides retries identically for every error shape', () => {
