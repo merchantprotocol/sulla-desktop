@@ -109,11 +109,9 @@ export class DatabaseHealthMonitor implements VaultHealthCheck {
   /** Starts the ping and marks it pending until it settles; a synchronous throw becomes a rejection. */
   private trackPing(): Promise<void> {
     this.pingPending = true;
-    return new Promise<void>((resolve, reject) => {
-      this.probe.ping().then(
-        () => { this.pingPending = false; resolve() },
-        (error: unknown) => { this.pingPending = false; reject(error) },
-      );
-    });
+    return Promise.resolve().then(() => this.probe.ping()).then(
+      () => { this.pingPending = false },
+      (error: unknown) => { this.pingPending = false; throw error },
+    );
   }
 }
