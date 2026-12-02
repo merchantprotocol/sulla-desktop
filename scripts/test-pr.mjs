@@ -4,8 +4,7 @@
 
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { ChangedFileSelector } from './changed-file-selector.mjs';
 
 class ProcessRunner {
   constructor({ spawnProcess = spawn, clock = performance, output = console } = {}) {
@@ -44,43 +43,6 @@ class ProcessRunner {
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(`${ command } exited ${ code }`)));
     });
-  }
-}
-
-export class ChangedFileSelector {
-  constructor(
-    processRunner,
-    baseRef = process.env.TEST_PR_BASE_REF ?? 'origin/main',
-    headRef = process.env.TEST_PR_HEAD_REF ?? 'HEAD',
-  ) {
-    this.processRunner = processRunner;
-    this.baseRef = baseRef;
-    this.headRef = headRef;
-  }
-
-  async select() {
-    const mergeBase = await this.processRunner.capture('git', ['merge-base', this.baseRef, this.headRef]);
-    const diffBase = await this.resolveDiffBase(mergeBase);
-    const outputs = await Promise.all([
-      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', diffBase, this.headRef, '--']),
-      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', '--']),
-      this.processRunner.capture('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '--']),
-    ]);
-    return [...new Set(outputs.flatMap(value => value.split('\n')).filter(Boolean))].sort();
-  }
-
-  async resolveDiffBase(mergeBase) {
-    const mergeCommits = await this.processRunner.capture('git', [
-      'rev-list', '--first-parent', '--merges', `${mergeBase}..${this.headRef}`,
-    ]);
-    for (const mergeCommit of mergeCommits.split('\n').filter(Boolean)) {
-      const parents = (await this.processRunner.capture('git', ['rev-list', '--parents', '-n', '1', mergeCommit])).split(' ');
-      const [, firstParent, secondParent] = parents;
-      // A sync PR's head is a merge commit whose first parent is the PR base. Its second parent
-      // is already tested on main, so select the branch-side delta and avoid replaying main's suite.
-      if (firstParent === mergeBase && secondParent) return secondParent;
-    }
-    return mergeBase;
   }
 }
 
@@ -133,6 +95,4 @@ class PerPrTestRunner {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await new PerPrTestRunner().run();
-}
+await new PerPrTestRunner().run();

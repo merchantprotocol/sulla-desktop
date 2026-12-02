@@ -15,7 +15,7 @@ images:
   - { name: sulla-postgres, source: ghcr.io/merchantprotocol/sulla-postgres:sha-0d3b8b5560c706fb1c1e80b479891e3183a0f11a }
   - { name: redis, source: redis:7-alpine }
   - { name: sulla-accounts, source: ghcr.io/merchantprotocol/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
-  - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-fcb03d0bdd0c2eecb1007bd735ce3d71cd2dea22 }
+  - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-b32d5d3861349e2eda76c6224a7fec0e7b5d3511 }
   - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-f71d5e7a6567641778ca6ec89e38dc74a43aa630 }
   - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-c5f5accbd60ecc3911d4bac1402f0a5ec0ef3715 }
   - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-c5f5accbd60ecc3911d4bac1402f0a5ec0ef3715 }

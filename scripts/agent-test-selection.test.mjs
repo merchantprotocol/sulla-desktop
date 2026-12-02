@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { AgentTestChangeClassifier } from './agent-test-selection.mjs';
-import { ChangedFileSelector } from './test-pr.mjs';
+import { ChangedFileSelector } from './changed-file-selector.mjs';
 
 const classifier = new AgentTestChangeClassifier();
 
