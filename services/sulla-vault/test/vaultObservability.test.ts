@@ -123,7 +123,7 @@ class SyntheticStreamHarness {
     chunks: readonly Buffer[],
   ) {
     this.chunks = chunks;
-    this.response = new SyntheticIncomingMessage(statusCode, responseHeaders, this.chunks);
+    this.response = new SyntheticIncomingMessage(statusCode, responseHeaders, this.chunks) as unknown as IncomingMessage;
     Object.assign(this.request, {
       destroy: (error?: Error) => {
         if (error && !this.requestDestroyed) {
@@ -261,7 +261,11 @@ describe('vault call observability', () => {
     await completed;
     timeline.finish(200);
 
-    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as Record<string, unknown>;
+    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as {
+      upstreamSocketAssignmentMs: number;
+      upstreamSocketAssignmentOutcomes: unknown;
+      upstreamHeadersMs: number;
+    };
     expect(payload.upstreamSocketAssignmentMs).toBeGreaterThanOrEqual(10);
     expect(payload.upstreamSocketAssignmentOutcomes).toEqual([{ attempt: 1, outcome: 'assigned' }]);
     expect(payload.upstreamHeadersMs).toBeLessThan(payload.upstreamSocketAssignmentMs);

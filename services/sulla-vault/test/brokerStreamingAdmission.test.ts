@@ -82,7 +82,7 @@ function vaultApp(options: {
   new VaultRequestPipeline({
     extensionOrigins: [],
     maxRequestBodyBytes: options.bodyLimit ?? 36 * 1024 * 1024,
-  } as VaultConfig, calls, options.admission).register(app);
+  } as unknown as VaultConfig, calls, options.admission).register(app);
   return { app, calls };
 }
 
@@ -327,7 +327,7 @@ describe('broker streaming and memory admission', () => {
         _token: string | undefined,
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: Readable,
+        requestBody: IncomingMessage,
         signal?: AbortSignal,
       ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
@@ -400,7 +400,7 @@ describe('broker streaming and memory admission', () => {
         _token: string | undefined,
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: Readable,
+        requestBody: IncomingMessage,
         signal?: AbortSignal,
       ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
@@ -473,7 +473,7 @@ describe('broker streaming and memory admission', () => {
         _token: string | undefined,
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: Readable,
+        requestBody: IncomingMessage,
         signal?: AbortSignal,
       ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
@@ -602,15 +602,16 @@ describe('broker streaming and memory admission', () => {
     const admitted: Array<{ reserve: (bytes: number) => boolean; response: (typeof responses)[number] }> = [];
 
     for (let index = 0; index < 50; index++) {
+      const requestHeaders: Record<string, string> = {
+        'content-type': 'application/vnd.sulla.broker-stream',
+        'x-sulla-broker-request': JSON.stringify(streamMetadata()),
+        'content-length': '0',
+      };
       const request = Object.assign(new EventEmitter(), {
         method: 'POST',
         path: '/v1/broker/execute-stream',
-        headers: {
-          'content-type': 'application/vnd.sulla.broker-stream',
-          'x-sulla-broker-request': JSON.stringify(streamMetadata()),
-          'content-length': '0',
-        },
-        header(name: string) { return this.headers[name.toLowerCase()]; },
+        headers: requestHeaders,
+        header(name: string) { return requestHeaders[name.toLowerCase()]; },
         pause() {},
       });
       const response = Object.assign(new EventEmitter(), {
@@ -702,7 +703,7 @@ describe('broker streaming and memory admission', () => {
         _token: string | undefined,
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: Readable,
+        requestBody: IncomingMessage,
         signal?: AbortSignal,
       ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
@@ -799,7 +800,7 @@ describe('broker streaming and memory admission', () => {
         _token: string | undefined,
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: Readable,
+        requestBody: IncomingMessage,
         signal?: AbortSignal,
       ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
@@ -864,7 +865,7 @@ describe('broker streaming and memory admission', () => {
         _token: string | undefined,
         sink: BrokerStreamSink,
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: Readable,
+        requestBody: IncomingMessage,
         signal?: AbortSignal,
       ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
     } as unknown as LocalVaultAuthority;
