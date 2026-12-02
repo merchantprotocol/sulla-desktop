@@ -2,8 +2,16 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-type AdmissionSnapshot = { allowance: number | null; running: number };
-type WaitingTask = { resolve: (release: () => void) => void; snapshot: () => Promise<AdmissionSnapshot> };
+export interface AdmissionLimitSnapshot { key: string; allowance: number | null; running: number }
+export interface AdmissionSnapshot { key?: string; allowance: number | null; running: number; limits?: AdmissionLimitSnapshot[] }
+export interface AdmissionLease { release(): void; reacquire(): Promise<void> }
+type WaitingTask = {
+  resolve: (release: () => void) => void;
+  reject: (error: Error) => void;
+  snapshot: () => Promise<AdmissionSnapshot>;
+  signal?: AbortSignal;
+  abort?: () => void;
+};
 
 /** Count hidden running tasks, excluding managers that currently own child jobs. */
 export function countBudgetWorkers(jobs: Array<{ jobId: string; visibility?: string; parentJobId?: string | null; parentTaskIndex?: number | null; tasks: Array<{ status: string }> }>): number {
@@ -23,32 +31,53 @@ export function countBudgetWorkers(jobs: Array<{ jobId: string; visibility?: str
 
 /** FIFO admission gate; queued tasks are never rejected or preempted. */
 export class BudgetWorkerAdmission {
-  private active = 0;
+  private readonly active = new Map<string, number>();
   private waiting: WaitingTask[] = [];
   private draining = false;
   private drainRequested = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   get queued(): number { return this.waiting.length; }
-  get running(): number { return this.active; }
+  get running(): number { return this.active.get('workers') ?? 0; }
 
-  async run<T>(snapshot: () => Promise<AdmissionSnapshot>, operation: () => Promise<T>): Promise<T> {
-    const release = await this.acquire(snapshot);
-    try { return await operation(); } finally { release(); }
+  async run<T>(snapshot: () => Promise<AdmissionSnapshot>, operation: (lease: AdmissionLease) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    let release: (() => void) | undefined = await this.acquire(snapshot, signal);
+    const lease: AdmissionLease = {
+      release: () => { release?.(); release = undefined; },
+      reacquire: async() => { if (!release) release = await this.acquire(snapshot, signal); },
+    };
+    try { return await operation(lease); } finally { lease.release(); }
   }
 
   /** Call on every task settlement, including tasks started outside this gate. */
   async slotMayHaveFreed(): Promise<void> { await this.drain(); }
 
-  private async acquire(snapshot: () => Promise<AdmissionSnapshot>): Promise<() => void> {
-    return new Promise(resolve => {
-      this.waiting.push({ resolve, snapshot });
+  private async acquire(snapshot: () => Promise<AdmissionSnapshot>, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) throw Object.assign(new Error('Agent task was stopped while queued.'), { name: 'AbortError' });
+    return new Promise((resolve, reject) => {
+      const waiter: WaitingTask = { resolve, reject, snapshot, signal };
+      if (signal) {
+        waiter.abort = () => {
+          const index = this.waiting.indexOf(waiter);
+          if (index >= 0) this.waiting.splice(index, 1);
+          signal.removeEventListener('abort', waiter.abort!);
+          reject(Object.assign(new Error('Agent task was stopped while queued.'), { name: 'AbortError' }));
+          void this.drain();
+        };
+        signal.addEventListener('abort', waiter.abort, { once: true });
+      }
+      this.waiting.push(waiter);
       void this.drain();
     });
   }
 
-  private releaseHandle(): () => void {
+  private releaseHandle(keys: string[]): () => void {
     let released = false;
-    return () => { if (released) return; released = true; this.active--; void this.drain(); };
+    return () => {
+      if (released) return;
+      released = true;
+      for (const key of keys) this.active.set(key, Math.max(0, (this.active.get(key) ?? 0) - 1));
+      void this.drain();
+    };
   }
 
   private async drain(): Promise<void> {
@@ -61,14 +90,22 @@ export class BudgetWorkerAdmission {
       const first = this.waiting[0];
       let state: AdmissionSnapshot;
       try { state = await first.snapshot(); } catch { state = { allowance: null, running: 0 }; }
-      const limit = state.allowance == null ? Number.MAX_SAFE_INTEGER : Math.max(0, Math.floor(state.allowance));
-      if (this.active + Math.max(0, state.running) >= limit) {
+      if (this.waiting[0] !== first || first.signal?.aborted) continue;
+      const limits = state.limits?.length ? state.limits : [{ key: state.key ?? 'workers', allowance: state.allowance, running: state.running }];
+      const blocked = limits.some(limit => {
+        const reserved = this.active.get(limit.key) ?? 0;
+        const allowance = limit.allowance == null ? Number.MAX_SAFE_INTEGER : Math.max(0, Math.floor(limit.allowance));
+        return Math.max(reserved, Math.max(0, limit.running)) >= allowance;
+      });
+      if (blocked) {
         this.scheduleRetry();
         return;
       }
       this.waiting.shift();
-      this.active++;
-      first.resolve(this.releaseHandle());
+      const keys = [...new Set(limits.map(limit => limit.key))];
+      for (const key of keys) this.active.set(key, (this.active.get(key) ?? 0) + 1);
+      if (first.abort) first.signal?.removeEventListener('abort', first.abort);
+      first.resolve(this.releaseHandle(keys));
     }
     } finally {
       this.draining = false;

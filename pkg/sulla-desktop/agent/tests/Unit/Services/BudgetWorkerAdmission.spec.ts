@@ -101,4 +101,71 @@ describe('BudgetWorkerAdmission', () => {
     ]);
     expect(order).toEqual(['first', 'second']);
   });
+
+  it('uses one FIFO admission queue for machine and container limits; a parked parent releases both dimensions', async() => {
+    // risk: resource bounds and deadlock — a manager waiting on children must not pin the only container slot.
+    const admission = new BudgetWorkerAdmission();
+    const snapshot = async() => ({ limits: [
+      { key: 'workers', allowance: null, running: 0 },
+      { key: 'containers', allowance: 1, running: 0 },
+    ] });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    let releaseParent!: () => void;
+    let parentLease!: import('../../../services/BudgetWorkerAdmission').AdmissionLease;
+    const parent = admission.run(snapshot, async lease => {
+      parentLease = lease;
+      await new Promise<void>(resolve => { releaseParent = resolve; });
+    });
+    await flush();
+    parentLease.release(); // Parent parked and closed its container.
+    let childStarted = false;
+    await admission.run(snapshot, async() => { childStarted = true; });
+    expect(childStarted).toBe(true);
+    releaseParent();
+    await parent;
+  });
+
+  it('drains existing FIFO work when the configured cap is raised without preempting running work when lowered', async() => {
+    // risk: runtime policy changes must not strand queued work or kill live workers.
+    const admission = new BudgetWorkerAdmission();
+    let cap = 1;
+    const state = async() => ({ limits: [{ key: 'containers', allowance: cap, running: 0 }] });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    let finish!: () => void;
+    const first = admission.run(state, () => new Promise<void>(resolve => { finish = resolve; }));
+    await flush();
+    let secondStarted = false;
+    const second = admission.run(state, async() => { secondStarted = true; });
+    await flush();
+    expect(secondStarted).toBe(false);
+    cap = 2;
+    await admission.slotMayHaveFreed();
+    await second;
+    expect(secondStarted).toBe(true);
+    cap = 0;
+    finish();
+    await first;
+    expect(admission.running).toBe(0);
+  });
+
+  it('removes an aborted queued task so it cannot start after a slot frees', async() => {
+    // risk: stop semantics — stopped queued work must not consume capacity later.
+    const admission = new BudgetWorkerAdmission();
+    const controller = new AbortController();
+    let finish!: () => void;
+    const state = async() => ({ allowance: 1, running: 0 });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const first = admission.run(state, () => new Promise<void>(resolve => { finish = resolve; }));
+    await flush();
+    let queuedStarted = false;
+    const queued = admission.run(state, async() => { queuedStarted = true; }, controller.signal);
+    await flush();
+    expect(admission.queued).toBe(1);
+    controller.abort();
+    await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admission.queued).toBe(0);
+    finish();
+    await first;
+    expect(queuedStarted).toBe(false);
+  });
 });
