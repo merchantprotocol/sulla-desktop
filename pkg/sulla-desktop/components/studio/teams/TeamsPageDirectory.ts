@@ -5,14 +5,19 @@ import type { AgentDefinitionResponse } from '@pkg/main/agentsIpc';
 import type { TeamDirectoryEntry } from '@pkg/shared/teamDirectory';
 
 import { AgentModelConfiguration } from '../AgentModelConfiguration';
-import { choiceLabel, modelName, providerName, resolveChoice, shortModelName } from '@pkg/components/settings/sections/modelRouting/routingLogic';
+import { choiceLabel, modelName, providerName, resolveChoice, shortModelName, type ChoiceResolution } from '@pkg/components/settings/sections/modelRouting/routingLogic';
 
 import type { TeamsListModel } from './TeamsListEditor';
 import type { TeamsPageAgent } from './TeamsPageIndex';
 
 export interface TeamsPageSnapshot {
-  agents: TeamsPageAgent[];
+  agents: TeamsDirectoryAgent[];
   modelsByAgent: Readonly<Record<string, readonly TeamsListModel[]>>;
+}
+
+/** Resolver availability is separate from whether a pinned model identity can still be displayed. */
+export interface TeamsDirectoryAgent extends TeamsPageAgent {
+  modelAvailability: ChoiceResolution['availability'];
 }
 
 export interface TeamsDirectoryReader {
@@ -50,13 +55,12 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
       })),
     );
     const agents = entries.map(entry => {
-      const { modelSummary: { status } } = entry;
       const definition = definitionsBySlug.get(entry.slug);
       const fallbackChoice = definition?.modelChoice ?? { mode: 'list' as const };
-      const choice = definition && routing
-        ? new AgentModelConfiguration(definition.id, definition.slug, routing, definition.modelChoice).choice(fallbackChoice)
-        : fallbackChoice;
-      const resolved = routing ? resolveChoice(routing, choice) : undefined;
+      const choice = definition
+        ? routing ? new AgentModelConfiguration(definition.id, definition.slug, routing, definition.modelChoice).choice(fallbackChoice) : fallbackChoice
+        : undefined;
+      const resolved = definition && routing && choice ? resolveChoice(routing, choice) : undefined;
       const provider = resolved?.provider;
       const model = resolved?.model;
       const modelId = provider && model ? `${provider}/${model}` : null;
@@ -66,8 +70,10 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
           ? `${choiceLabel(choice, routing)} · ${resolved?.text ?? 'model routing unavailable'}`
           : 'Agent model settings unavailable';
       const modelChipLabel = model && provider && routing
-        ? shortModelName(modelName(routing, provider, model))
+        ? `${providerName(routing, provider)} · ${shortModelName(modelName(routing, provider, model))}`
         : definition ? choiceLabel(choice, routing) : 'Unavailable';
+      const modelAvailability = resolved?.availability ?? 'unavailable';
+      const modelStatus = modelAvailability === 'ready' ? 'ready' : modelAvailability === 'waiting' ? 'waiting' : 'blocked';
 
       return {
         slug: entry.slug,
@@ -81,7 +87,8 @@ export class TeamsPageDirectory implements TeamsDirectoryReader {
         modelId,
         modelLabel,
         modelChipLabel,
-        modelStatus: status,
+        modelStatus,
+        modelAvailability,
       };
     });
 
