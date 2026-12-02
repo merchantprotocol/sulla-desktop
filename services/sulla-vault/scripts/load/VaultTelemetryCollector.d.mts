@@ -41,7 +41,7 @@ export interface VaultVitalsRecord {
   activeHandles: number | null;
 }
 
-export interface VaultTelemetrySnapshot {
+export interface VaultTelemetrySnapshot extends Record<string, unknown> {
   callTimings: VaultCallTimingRecord[];
   vitals: VaultVitalsRecord[];
   droppedCallTimings: number;
