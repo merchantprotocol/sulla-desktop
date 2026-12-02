@@ -245,12 +245,12 @@ export class SullaUseCaseFiles {
     if (!recorded.ok) throw new Error(`Files could not record the model settings conflict (${ recorded.status })`);
     this.reportedModelConflicts.add(key);
     console.warn(`[UseCases] model mapping conflict: ${ detail }`);
-    if (Notification.isSupported()) new Notification({ title:'Use Case model settings need review', body:detail.slice(0, 240) }).show();
+    if (Notification.isSupported()) new Notification({ title:'Ability model settings need review', body:detail.slice(0, 240) }).show();
   }
 
   private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string):Promise<void> {
     await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:file?.id, versionId, action:'use-case-index-error', details:{ message } }) }).catch(() => undefined);
-    if (Notification.isSupported()) new Notification({ title:'Use Case wasn\'t activated', body:message.slice(0, 240) }).show();
+    if (Notification.isSupported()) new Notification({ title:'Ability wasn\'t activated', body:message.slice(0, 240) }).show();
   }
 
   /**
@@ -289,7 +289,7 @@ export class SullaUseCaseFiles {
         `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug]) ?? null;
       if (observedAgent?.removed_from_editor) return;
       if (observedAgent && !['local', 'user'].includes(observedAgent.source_kind)) throw new Error(`agents/${ slug } conflicts with an existing ${ observedAgent.source_kind } agent; the existing definition was preserved`);
-      if (observedAgent && pending) throw new Error(`agents/${ slug } already has a definition; it was preserved until the Use Cases migration runs`);
+      if (observedAgent && pending) throw new Error(`agents/${ slug } already has a definition; it was preserved until the Abilities files migration runs`);
       agentId = observedAgent?.id ?? publishedAgentId(slug, anchor.id);
     }
     const project = async(client:PoolClient) => {
@@ -486,7 +486,7 @@ export class SullaUseCaseFiles {
     }
     if (unresolvedMappings.length) throw new Error(`An unsettled model mapping from a different publication needs the owner's decision in AI Models for: ${ unresolvedMappings.join(', ') }`);
     if (cleanupPending.length) throw new Error(`A new model mapping could not be removed yet and will be retried for: ${ cleanupPending.join(', ') }`);
-    if (failedPackages.length) throw new Error(`Use Case activation will retry for: ${ failedPackages.join(', ') }`);
+    if (failedPackages.length) throw new Error(`Ability activation will retry for: ${ failedPackages.join(', ') }`);
     if (deferred.length) console.info(`[UseCases] waiting for the Use Cases migration: ${ deferred.join(', ') }`);
     await postgresClient.query('UPDATE use_case_files_state SET last_error=NULL WHERE singleton=TRUE');
     // Cache only a settled listing: a deferred package can become eligible without any Files change.
@@ -496,7 +496,7 @@ export class SullaUseCaseFiles {
   async scan():Promise<void> {
     if (this.running) return; this.running = true;
     try {
-      const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA); if (!area) throw new Error('Files reported no owner home area for Use Cases');
+      const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA); if (!area) throw new Error('Files reported no owner home area for Abilities files');
       const state = await postgresClient.queryOne('SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
       if (!state?.initial_export_completed_at) return await this.scanPendingMigration(area.id, await this.settlePendingRegistrations());
       let rows = await this.list(area.id); await this.initialExport(area.id, rows); rows = await this.list(area.id);
@@ -552,7 +552,7 @@ export class SullaUseCaseFiles {
       const activePackSlugs = new Set(enabledPackSkills.map(row => row.slug));
       for (const pack of await listPacks()) if (!activePackSlugs.has(String(pack.slug))) await uninstallPack(String(pack.slug));
       const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry'); await skillsRegistry.invalidate();
-      if (failedPackages.length) throw new Error(`Use Case activation will retry for: ${ failedPackages.join(', ') }`);
+      if (failedPackages.length) throw new Error(`Ability activation will retry for: ${ failedPackages.join(', ') }`);
       await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
       this.lastSignature = signature;
       console.info(`[UseCases] scan ok: ${ activated } activated`);

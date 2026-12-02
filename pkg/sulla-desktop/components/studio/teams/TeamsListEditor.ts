@@ -25,10 +25,17 @@ export interface TeamsListModel {
   provider?: string;
 }
 
+export interface TeamsListEditAvailability {
+  canEdit: boolean;
+  reason: string | null;
+}
+
 /** Computes edit intents without mutating the parent's directory or draft state. */
 export class TeamsListEditor {
   private readonly agents: Map<string, TeamsListAgent>;
   private readonly modelsByAgent: Readonly<Record<string, readonly TeamsListModel[]>>;
+  private readonly filesBackedEditReason =
+    'Editing needs an agent saved in Abilities files. Built-in agents and agents made in the Agents editor can\'t be edited here yet.';
 
   constructor(
     agents: readonly TeamsListAgent[],
@@ -44,6 +51,20 @@ export class TeamsListEditor {
 
   isUnrestricted(team: TeamsListTeam): boolean {
     return team.memberSlugs.includes('*');
+  }
+
+  editAvailability(team: TeamsListTeam): TeamsListEditAvailability {
+    const lead = this.agent(team.leadSlug);
+
+    if (!lead?.editVersionId) return { canEdit: false, reason: this.filesBackedEditReason };
+    return { canEdit: !this.isUnrestricted(team), reason: null };
+  }
+
+  editUnavailableReason(teams: readonly TeamsListTeam[]): string | undefined {
+    const editableCandidates = teams.filter(team => !this.isUnrestricted(team));
+
+    if (!editableCandidates.length || teams.some(team => this.agent(team.leadSlug)?.editVersionId)) return;
+    return this.filesBackedEditReason;
   }
 
   candidates(team: TeamsListTeam): TeamsListAgent[] {

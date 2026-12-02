@@ -320,7 +320,7 @@ function createAgentWindow(name = 'main-agent', windowKey = 'main', requestedBou
       window,
       { ...CommandOrControl, key: '4' },
       () => window.webContents.send('agent-command', { command: 'open-tab', mode: 'marketplace' }),
-      'open use cases',
+      'open abilities',
     );
 
     Shortcuts.register(
