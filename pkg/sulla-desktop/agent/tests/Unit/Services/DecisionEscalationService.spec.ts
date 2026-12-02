@@ -333,7 +333,7 @@ describe('DecisionEscalationService', () => {
       answers: [{ question: 'Which route?', selected: ['B'] }],
     });
     expect(harness.askerMessages).toEqual([{
-      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by coding-manager]'),
+      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by agent coding-manager]'),
     }]);
   });
 
@@ -513,8 +513,8 @@ describe('DecisionEscalationService', () => {
     expect(harness.store.settleCalls).toHaveLength(1);
   });
 
-  it('does not claim a human override was delivered when the asker mailbox rejects it', async() => {
-    // risk: user communication — a settled answer with no durable mailbox row must not be reported as delivered.
+  it('does not claim a human override was delivered when no delivery CAS won', async() => {
+    // risk: user communication — an already-settled row lacking a delivery claim must not produce a successful outbound receipt.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
     harness.store.askerTask = { jobId: 'asker-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'asker',
@@ -528,6 +528,7 @@ describe('DecisionEscalationService', () => {
       .resolves.toMatchObject({ settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' });
     expect((await harness.store.findById(requested.record.id))?.status).toBe('answered');
     expect(harness.askerMessages).toHaveLength(0);
+    expect(harness.chatAnswerWakes).toHaveLength(0);
   });
 
   it('delivers to the asking chat after a question reaches the human level', async() => {

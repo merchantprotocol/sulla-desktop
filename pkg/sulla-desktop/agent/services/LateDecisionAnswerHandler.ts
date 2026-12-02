@@ -91,7 +91,8 @@ export class LateDecisionAnswerHandler {
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
-      if (existing?.attention === 'answered' && this.isSameAnswer(existing, { kind: 'human' }, answers)) return receipt;
+      if (existing?.attention === 'answered' && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') &&
+        this.isSameAnswer(existing, { kind: 'human' }, answers)) return receipt;
       return { ...receipt, settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
     if (delegated && (!asker || asker.jobId !== delegated.jobId || asker.taskIndex !== delegated.taskIndex ||
