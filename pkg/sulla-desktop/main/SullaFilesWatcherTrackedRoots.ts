@@ -110,11 +110,11 @@ export class SullaFilesWatcherTrackedRoots {
         }
         this.fingerprintsLoaded = true;
       }
-      const current = new Map<string, number>();
+      const current = new Map<string, { size:number; current_version_id?:string }>();
       const query = new URLSearchParams({ collectionId: root.collectionId, path: '', trash: 'false' });
-      for await (const rows of FilesListingPager.pages<{path:string;size:number}>(url => this.context.requestFiles(url), '/v1/files', query)) {
+      for await (const rows of FilesListingPager.pages<{path:string;size:number;current_version_id?:string}>(url => this.context.requestFiles(url), '/v1/files', query)) {
         if (current.size + rows.length > 100_000) throw new Error('Tracked collection exceeds the 100,000-file reconciliation safety limit');
-        for (const file of rows) current.set(file.path, Number(file.size));
+        for (const file of rows) current.set(file.path, file);
       }
       const walk = async(directory:string):Promise<void> => {
         for (const entry of await fs.promises.readdir(directory, { withFileTypes:true })) {
@@ -130,19 +130,26 @@ export class SullaFilesWatcherTrackedRoots {
           if (stat.size > 2 * 1024 * 1024 * 1024) throw new Error(`${ relative } exceeds the 2 GB tracked-file limit`);
           const key = `${ id }:${ relative }`;
           const stamp = `${ stat.size }:${ stat.mtimeMs }`;
-          if (this.fingerprints.get(key)?.startsWith(`${ stamp }:`) && current.get(relative) === stat.size) continue;
+          const previous = this.fingerprints.get(key);
+          const baseVersionId = previous?.split(':')[3];
+          const remote = current.get(relative);
+          if (previous?.startsWith(`${ stamp }:`) && Number(remote?.size) === stat.size) continue;
           const bytes = await fs.promises.readFile(absolute);
           const fingerprint = `${ stamp }:${ crypto.createHash('sha256').update(bytes).digest('hex') }`;
-          if (this.fingerprints.get(key)?.split(':').pop() === fingerprint.split(':').pop() && current.get(relative) === stat.size) {
-            this.fingerprints.set(key, fingerprint);
+          if (previous?.split(':')[2] === fingerprint.split(':').pop() && Number(remote?.size) === stat.size) {
+            this.fingerprints.set(key, baseVersionId ? `${ fingerprint }:${ baseVersionId }` : fingerprint);
             continue;
           }
-          const response = await this.context.requestFiles(`/v1/files/upload?collectionId=${ encodeURIComponent(root.collectionId) }&path=${ encodeURIComponent(relative) }`, {
+          if (remote && (!baseVersionId || remote.current_version_id !== baseVersionId))
+            throw new Error(`Could not index ${ relative }: Files has no matching previously synced version; save a copy or reconcile the two versions`);
+          const base = remote && baseVersionId ? `&baseVersionId=${ encodeURIComponent(baseVersionId) }` : '';
+          const response = await this.context.requestFiles(`/v1/files/upload?collectionId=${ encodeURIComponent(root.collectionId) }&path=${ encodeURIComponent(relative) }${ base }`, {
             method:'PUT', headers:{ 'content-type': trackedMime(relative) }, body:bytes,
           });
           if (!response.ok) throw new Error(`Could not index ${ relative } (${ response.status })`);
-          this.fingerprints.set(key, fingerprint);
-          current.set(relative, stat.size);
+          const saved = await response.json() as { current_version_id:string };
+          this.fingerprints.set(key, `${ fingerprint }:${ saved.current_version_id }`);
+          current.set(relative, { size: stat.size, ...saved });
         }
       };
       await walk(rootPath);

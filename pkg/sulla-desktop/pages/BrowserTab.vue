@@ -464,7 +464,7 @@ const MODE_TITLES: Record<BrowserTabMode, string> = {
   account:       'My Account',
   history:       'History',
   routines:      'Workflows',
-  marketplace:   'Use Cases',
+  marketplace:   'Abilities',
   labs:          'Labs',
   'file-editor': 'Editor',
   terminal:      'Terminal',

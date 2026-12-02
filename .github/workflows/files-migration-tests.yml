@@ -3,10 +3,10 @@ name: Files migration tests
 
 on:
   pull_request:
-    paths: ['services/sulla-files/**', '.github/workflows/files-migration-tests.yml', 'yarn.lock']
+    paths: ['services/sulla-files/**', 'services/sulla-files-fuse/**', '.github/workflows/files-migration-tests.yml', 'yarn.lock']
   push:
     branches: [main]
-    paths: ['services/sulla-files/**', '.github/workflows/files-migration-tests.yml', 'yarn.lock']
+    paths: ['services/sulla-files/**', 'services/sulla-files-fuse/**', '.github/workflows/files-migration-tests.yml', 'yarn.lock']
 
 permissions: { contents: read }
 
@@ -38,3 +38,16 @@ jobs:
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Run Files migration regression on PostgreSQL
         run: yarn vitest run services/sulla-files/tests/SullaCollectionMigrationRepository.test.ts
+      - name: Verify Files replacements and appends against PostgreSQL
+        run: yarn vitest run --no-file-parallelism services/sulla-files/tests/FilesFuseWriteRoutes.test.ts services/sulla-files/tests/FilesLiveTextAndAuditRoutes.test.ts services/sulla-files/tests/FolderMetadataLikeEscape.test.ts services/sulla-files/tests/FilesFolderGuidanceRoutes.test.ts
+      - name: Prepare locked dependencies for the standalone Files child process
+        run: |
+          npm --prefix packages/vault-crypto ci --ignore-scripts
+          npm --prefix packages/vault-crypto run build
+          npm --prefix services/sulla-files ci --ignore-scripts
+      - name: Verify stale writes across Files service process restart
+        run: yarn vitest run services/sulla-files/tests/FilesServiceRestart.test.ts
+      - name: Verify mount conflict, truncate and rename behavior
+        if: always()
+        working-directory: services/sulla-files-fuse
+        run: python3 -m unittest test_fuse_otrunc test_single_version_write test_errno_and_transient_retries test_soak_rename_efbig_create

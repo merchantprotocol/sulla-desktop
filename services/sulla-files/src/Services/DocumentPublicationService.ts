@@ -21,6 +21,8 @@ export interface PublishOptions {
   releaseCheckout?:boolean;
 }
 
+export interface ExpectedPublishReview { fileId: string; versionId: string; path: string; publishedVersionId: string | null }
+
 export interface CheckinInput { versionId?:unknown; kind?:unknown; comment?:string | null }
 
 /**
@@ -84,13 +86,18 @@ export class DocumentPublicationService {
   }
 
   /** Approves (publishes) or rejects a pending request. `onResolved` receives the request's file id. */
-  decide(requestId:string, decision:'approve' | 'reject', actor:FilesIdentity, comment:string | null, onResolved:(fileId:string)=>void = () => {}):Promise<{ file:any; request:any }> {
+  decide(requestId:string, decision:'approve' | 'reject', actor:FilesIdentity, comment:string | null, onResolved:(fileId:string)=>void = () => {}, review?:{ expected: ExpectedPublishReview; authorize?: (client:pg.PoolClient, fileId:string)=>Promise<unknown> }):Promise<{ file:any; request:any }> {
     return this.transactions.run('document-publish-decision', async client => {
       const publication = await this.lifecycle.lockPublishRequest(client, requestId);
       if (!publication) throw LifecycleHttpError.of(404, 'publish request not found');
       if (publication.status !== 'pending') throw LifecycleHttpError.of(409, `publish request is ${publication.status}`);
       onResolved(publication.file_id);
       let file:any = await this.lockedFile(client, publication.file_id);
+      const expected = review?.expected;
+      if (expected && (publication.file_id !== expected.fileId || publication.version_id !== expected.versionId
+        || file.deleted_at || file.path !== expected.path || file.draft_version_id !== expected.versionId
+        || file.published_version_id !== expected.publishedVersionId)) throw LifecycleHttpError.of(409, 'reviewed draft changed');
+      if (review?.authorize) await review.authorize(client, publication.file_id);
       if (decision === 'approve') file = await this.publishLocked(client, publication.file_id, actor, publication.version_id, comment);
       const decided = await this.lifecycle.decidePublishRequest(client, publication.id, decision === 'approve' ? 'approved' : 'rejected', actor.userId);
       return { file, request: decided };

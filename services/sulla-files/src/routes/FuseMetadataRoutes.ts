@@ -28,19 +28,27 @@ export class FuseMetadataRoutes {
     app.get('/v1/fuse/metadata',async(request:RequestWithIdentity,response,next)=>{try{
       const collectionId=String(request.query.collectionId??''); const path=cleanPath(request.query.path);
       const target=await this.metadataTarget(request,collectionId,path,'view');
-      response.json({path,kind:target.kind,metadata:this.metadataValue(target.row,target.kind==='folder'),revision:Number(target.row.metadata_revision)});
+      response.json({path,id:target.row.id,kind:target.kind,metadata:this.metadataValue(target.row,target.kind==='folder'),revision:Number(target.row.metadata_revision)});
     }catch(error){next(error)}});
-    app.put('/v1/fuse/metadata',async(request:RequestWithIdentity,response,next)=>{try{
+    app.put(['/v1/fuse/metadata', '/v1/fuse/metadata/cas'],async(request:RequestWithIdentity,response,next)=>{try{
       const collectionId=String(request.body.collectionId??''); const path=cleanPath(request.body.path); const actor=this.access.identity(request);
       const set=request.body.set??{},unset=request.body.unset??[];
       if(!set||typeof set!=='object'||Array.isArray(set)||!Array.isArray(unset)||unset.some((key:unknown)=>typeof key!=='string')) throw new HttpError(400,'set must be an object and unset must be a string array');
       const keys=[...Object.keys(set),...unset];
       if(keys.some(key=>!key||key.length>128||key.includes('\0'))) throw new HttpError(400,'invalid metadata key');
       if(keys.some(key=>!this.canWriteMetadata(actor,key))) throw new HttpError(403,'metadata field is not writable by this actor');
-      const updatedTarget=await this.transactions.run('metadata-write',async client=>{ const target=await this.metadataTarget(request,collectionId,path,'edit',client);
-      if(request.body.baseRevision!==undefined&&Number(request.body.baseRevision)!==Number(target.row.metadata_revision)) throw new HttpError(409,'metadata revision changed');
+      const { baseRevision, targetId } = request.body;
+      if (!Number.isSafeInteger(baseRevision) || baseRevision < 0 || typeof targetId !== 'string' || !FilesRequestInput.UUID.test(targetId))
+        throw new HttpError(428, 'Metadata write requires its original targetId and revision');
+      const updatedTarget=await this.transactions.run('metadata-write',async client=>{
+      const observed=await this.metadataTarget(request,collectionId,path,'edit',client);
+      const table:MetadataTable=observed.kind==='file'?'files':'file_folders';
+      if(observed.row.id!==targetId) throw new HttpError(409,'metadata target changed');
+      await this.metadata.lockRow(client,table,targetId);
+      const target=await this.metadataTarget(request,collectionId,path,'edit',client);
+      if(target.row.id!==targetId||target.kind!==observed.kind||baseRevision!==Number(target.row.metadata_revision))
+        throw new HttpError(409,'metadata revision changed');
       const old=this.metadataValue(target.row,target.kind==='folder'); const next={...old,...set}; for(const key of unset) delete next[key];
-      const table:MetadataTable=target.kind==='file'?'files':'file_folders';
       if(target.kind==='folder'){
         const description=Object.hasOwn(next,'description')?next.description:null,namingHint=Object.hasOwn(next,'naming_hint')?next.naming_hint:null;
         if(description!==null&&typeof description!=='string'||namingHint!==null&&typeof namingHint!=='string') throw new HttpError(400,'folder description and naming_hint must be strings');

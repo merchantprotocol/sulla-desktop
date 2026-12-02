@@ -23,6 +23,7 @@ export class AutomergeYjsBridge {
   readonly ytext = this.ydoc.getText('text');
   readonly undoManager:Y.UndoManager;
   private current:A.Doc<TextDoc>;
+  private editingBlocked=false;
 
   constructor(doc:A.Doc<TextDoc>, private readonly onLocalChange:() => void = () => {}) {
     this.current = doc;
@@ -30,6 +31,11 @@ export class AutomergeYjsBridge {
     this.undoManager = new Y.UndoManager(this.ytext, { trackedOrigins: new Set([LOCAL_ORIGIN]) });
     this.ytext.observe((event, transaction) => {
       if (transaction.origin === AUTOMERGE_ORIGIN) return;
+      if (this.editingBlocked) {
+        // Binding callbacks may still run before the view applies its read-only prop.
+        this.ydoc.transact(()=>this.replace(this.current.text??''),AUTOMERGE_ORIGIN);
+        return;
+      }
       let index = 0;
       const next = A.change(this.current, draft => {
         if (typeof draft.text !== 'string') draft.text = '';
@@ -68,6 +74,18 @@ export class AutomergeYjsBridge {
     }, AUTOMERGE_ORIGIN);
     this.reconcile();
     return true;
+  }
+
+  blockEditing(blocked:boolean):void {
+    this.editingBlocked=blocked;
+    if (!blocked) this.undoManager.clear();
+  }
+
+  /** Detach an unrelated CRDT while keeping the editor's binding instance. */
+  reset(doc:A.Doc<TextDoc>):void {
+    this.current=doc;
+    this.ydoc.transact(()=>this.replace(doc.text??''),AUTOMERGE_ORIGIN);
+    this.undoManager.clear();
   }
 
   /** Replaces the text through Yjs with a minimal edit, so it is undoable and synced like typing. */

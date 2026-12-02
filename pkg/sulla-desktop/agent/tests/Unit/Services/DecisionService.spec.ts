@@ -83,12 +83,16 @@ describe('DecisionService', () => {
       preserveAncestry: vi.fn(async() => undefined),
       listForConversation: vi.fn(async() => stored ? [stored] : []),
       findById: vi.fn(async() => stored),
+      answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => []),
     };
+    const escalation = { reconcile: vi.fn(async() => undefined) };
+    const cardWriter = { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) };
     const service = new DecisionService(undefined, {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
       parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
-      escalation: { reconcile: vi.fn(async() => undefined) } as any,
+      escalation: escalation as any,
+      cardWriter: cardWriter as any,
     });
     const { record, result } = await service.request({
       kind: 'approval', title: 'Run the migration?', toolName: 'run_migration', conversationId: 'root-thread', channel: 'chat',
@@ -97,8 +101,11 @@ describe('DecisionService', () => {
     await expect(service.listForConversation('root-thread')).resolves.toEqual([record]);
     await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
     await expect(result).resolves.toMatchObject({ status: 'approved' });
-    expect(pendingDecisions.expireOpenDecisions).toHaveBeenCalledWith(expect.any(String), expect.any(Number));
+    expect(pendingDecisions.expireOpenDecisions).toHaveBeenCalledWith(expect.any(String), expect.any(Number), { conversationId: 'root-thread' });
     expect(decisions.expirePending).not.toHaveBeenCalled();
+    expect(cardWriter.replay).toHaveBeenCalledExactlyOnceWith('root-thread');
+    expect(pendingDecisions.answeredRoutedQuestionsWithoutDelivery).not.toHaveBeenCalled();
+    expect(escalation.reconcile).not.toHaveBeenCalled();
   });
 
   it('expires a generic approval from a previous backend session before projecting it as history', async() => {
@@ -280,18 +287,36 @@ describe('DecisionService', () => {
     await expect(result).resolves.toMatchObject({ status: 'approved' });
   });
 
-  it('emits expired persisted publish decisions during reconciliation', async() => {
-    // risk: irreversible side effects — expiry discovered after restart must reach Files and the inline card as an event.
-    const expired = { id: 'expired-publish', conversationId: 'child-thread', kind: 'approval', status: 'expired', payload: { filesPublishRequestId: 'request-1' } } as any;
-    const pendingDecisions = { expireOpenDecisions: vi.fn(async() => [expired]) };
-    const decisions = { listRecent: vi.fn(async() => [expired]) };
-    const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: pendingDecisions as any });
+  it('expires a visible durable approval, emits the Files event, and fetches the new top 500', async() => {
+    // risk: irreversible side effects and data accuracy — expiry must reach Files, and a pending
+    // row promoted across the limit must not be lost by patching the old array in place.
+    const expired = { id: 'expired-publish', conversationId: 'child-thread', kind: 'approval', status: 'expired',
+      expiresAt: Date.now() - 1_000, payload: { filesPublishRequestId: 'request-1' } } as any;
+    const inbox = Array.from({ length: 500 }, (_, i) => ({
+      id: `inbox-${ i }`, kind: 'question', status: 'pending', payload: { answerRoute: 'inbox' },
+    }));
+    let ranked = [{ ...expired, status: 'pending' }, ...inbox.slice(0, 499)];
+    const pendingDecisions = {
+      expireOpenDecisions: vi.fn(async() => { ranked = inbox; return [expired] }),
+      answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => []),
+    };
+    const decisions = { listRecent: vi.fn(async() => ranked) };
+    const escalation = { reconcile: vi.fn(async() => undefined) };
+    const cardWriter = { replay: vi.fn(async() => []) };
+    const service = new DecisionService(undefined, {
+      decisions: decisions as any, pendingDecisions: pendingDecisions as any, escalation: escalation as any, cardWriter: cardWriter as any,
+    });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));
 
-    await expect(service.list()).resolves.toEqual([expired]);
-    expect(pendingDecisions.expireOpenDecisions).toHaveBeenCalledWith(expect.any(String), expect.any(Number));
+    await expect(service.list()).resolves.toEqual(inbox);
+    expect(pendingDecisions.expireOpenDecisions).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String), expect.any(Number), { ids: [expired.id] },
+    );
     expect(changed).toEqual([expired]);
+    expect(pendingDecisions.answeredRoutedQuestionsWithoutDelivery).not.toHaveBeenCalled();
+    expect(escalation.reconcile).not.toHaveBeenCalled();
+    expect(cardWriter.replay).not.toHaveBeenCalled();
   });
 
   it('requeues a routed human answer whose settlement crashed before mailbox delivery', async() => {

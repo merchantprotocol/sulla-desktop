@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DatabaseUnavailableClassifier } from '@pkg/agent/database/DatabaseAvailability';
+import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRouter';
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { DatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 
@@ -67,5 +68,75 @@ describe('agent-definitions:list during a database outage', () => {
     vi.spyOn(agentDefinitionService, 'list').mockRejectedValue(new Error('column "slug" does not exist'));
     await expect(listAgentDefinitions()).rejects.toThrow('column "slug" does not exist');
     await expect(listAgentDefinitions({ strict: true })).rejects.toThrow('column "slug" does not exist');
+  });
+});
+
+describe('published Teams directory', () => {
+  it('keeps disabled agents and unresolved roster references but omits archived rows and private definition data', async() => {
+    // risk: published roster accuracy and disclosure across renderer IPC
+    vi.spyOn(agentDefinitionService, 'list').mockResolvedValue([
+      { ...row('lead'), can_call: ['id-off', 'id-missing'], config: { type: 'manager', privateValue: 'not for Teams' } },
+      { ...row('off'), enabled: false },
+      { ...row('archived'), status: 'archive' },
+    ] as any);
+    const settings = recommendedState();
+    const read = vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(settings);
+    vi.spyOn(modelRouter, 'providerInfo').mockResolvedValue([]);
+    const resolve = vi.spyOn(modelRouter, 'resolve').mockResolvedValue([{ provider: 'grok', model: 'grok-primary' }]);
+
+    await expect(listAgentDefinitions({ teams: true })).resolves.toEqual([
+      { id: 'id-lead', slug: 'lead', name: 'lead', enabled: true, canCall: ['id-off', 'id-missing'], costTier: null,
+        whenToCall: '', type: 'manager', modelSummary: { status: 'ready', provider: 'grok', model: 'grok-primary' } },
+      { id: 'id-off', slug: 'off', name: 'off', enabled: false, canCall: [], costTier: null,
+        whenToCall: '', type: null, modelSummary: { status: 'ready', provider: 'grok', model: 'grok-primary' } },
+    ]);
+    expect(read.mock.calls).toEqual([[true]]);
+    expect(resolve.mock.calls).toEqual([
+      ['agents', { mode: 'list' }, settings],
+      ['agents', { mode: 'list' }, settings],
+    ]);
+  });
+
+  it('displays explicit and legacy pins but uses the saved list when a primary slot suppresses the legacy pin', async() => {
+    // risk: unusable exact models shown as default or replaced with a different model
+    const explicit = { mode: 'pin', provider: 'grok', model: 'grok-explicit' } as const;
+    const legacy = { mode: 'pin', provider: 'grok', model: 'grok-retired' } as const;
+    const list = { mode: 'list' } as const;
+    const legacyFields = { provider: legacy.provider, model: legacy.model, model_choice: list };
+    vi.spyOn(agentDefinitionService, 'list').mockResolvedValue([
+      { ...row('explicit'), model_choice: explicit },
+      { ...row('legacy'), ...legacyFields, model_slot: null },
+      { ...row('primary'), ...legacyFields, model_slot: 'primary' },
+    ] as any);
+    const settings = recommendedState();
+    vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(settings);
+    vi.spyOn(modelRouter, 'providerInfo').mockResolvedValue([{
+      id: 'grok', name: 'Grok', connected: true, local: false, subscription: true,
+      status: 'ready', coolingUntil: null, lastError: null, models: [],
+    }]);
+    const resolve = vi.spyOn(modelRouter, 'resolve').mockResolvedValueOnce([{ provider: explicit.provider, model: explicit.model }])
+      .mockRejectedValueOnce(new Error('Provider internals: unavailable'))
+      .mockResolvedValueOnce([{ provider: 'grok', model: 'grok-primary' }]);
+    const result = await listAgentDefinitions({ teams: true });
+    expect(result.map(agent => agent.modelSummary)).toEqual([
+      { status: 'ready', provider: 'grok', model: 'grok-explicit' },
+      { status: 'blocked', provider: 'grok', model: 'grok-retired' },
+      { status: 'ready', provider: 'grok', model: 'grok-primary' },
+    ]);
+    expect(resolve.mock.calls).toEqual([['agents', explicit, settings], ['agents', legacy, settings], ['agents', list, settings]]);
+  });
+
+  it('does not return a false empty roster when the catalog is unavailable', async() => {
+    // risk: treating a temporary outage as a real empty directory
+    vi.spyOn(agentDefinitionService, 'list').mockRejectedValue(refused());
+    await expect(listAgentDefinitions({ teams: true })).rejects.toThrow(/temporarily unavailable/);
+  });
+
+  it('returns a safe routing error when settings cannot be loaded', async() => {
+    // risk: settings failure being mislabeled as defaults or leaking through IPC
+    vi.spyOn(agentDefinitionService, 'list').mockResolvedValue([row('lead')] as any);
+    vi.spyOn(modelRouter, 'providerInfo').mockResolvedValue([]);
+    vi.spyOn(modelRouter, 'getEditableState').mockRejectedValue(new Error('settings backend internals'));
+    await expect(listAgentDefinitions({ teams: true })).rejects.toThrow(/^Teams model routing is temporarily unavailable\.$/);
   });
 });

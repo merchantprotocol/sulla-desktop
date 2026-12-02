@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { AmbiguousAgentInboxTargetError, DurableAgentInboxReceiverResolver, NoAgentInboxTargetError } from '../../../services/AgentInboxReceiverResolver';
 
 describe('DurableAgentInboxReceiverResolver', () => {
-  const jobs = { allJobs: async () => [
+  const jobs = { activeJobs: async () => [
     { jobId: 'job-a', createdAt: 2, parentAgentId: 'coding-manager', status: 'parked', parentThreadId: 'manager-a', tasks: [] },
     { jobId: 'job-b', createdAt: 1, parentAgentId: 'coding-manager', status: 'parked', parentThreadId: 'manager-b', tasks: [] },
   ] } as any;
@@ -24,7 +24,7 @@ describe('DurableAgentInboxReceiverResolver', () => {
   });
 
   it('honors an explicit parent thread even when the channel has multiple live sessions', async () => { // risk: cross-session message isolation
-    const resolver = new DurableAgentInboxReceiverResolver({ allJobs: async () => [] }, () => [
+    const resolver = new DurableAgentInboxReceiverResolver({ activeJobs: async () => [] }, () => [
       { channel: 'sulla-desktop', threadId: 'session-a', label: 'chat' },
       { channel: 'sulla-desktop', threadId: 'session-b', label: 'chat' },
     ]);
@@ -38,7 +38,7 @@ describe('DurableAgentInboxReceiverResolver', () => {
   });
 
   it('keeps legacy latest-thread routing for multiple idle cached chats', async () => { // risk: peer delivery availability
-    const resolver = new DurableAgentInboxReceiverResolver({ allJobs: async () => [] }, () => [
+    const resolver = new DurableAgentInboxReceiverResolver({ activeJobs: async () => [] }, () => [
       { channel: 'sulla-desktop', threadId: 'old', label: 'chat' },
       { channel: 'sulla-desktop', threadId: 'latest', label: 'chat' },
       { channel: 'sulla-desktop', threadId: 'newest', label: 'chat' },
@@ -47,7 +47,7 @@ describe('DurableAgentInboxReceiverResolver', () => {
   });
 
   it('uses an executing graph in preference to idle cached chats', async () => { // risk: peer delivery availability
-    const resolver = new DurableAgentInboxReceiverResolver({ allJobs: async () => [] }, () => [
+    const resolver = new DurableAgentInboxReceiverResolver({ activeJobs: async () => [] }, () => [
       { channel: 'sulla-desktop', threadId: 'idle', label: 'chat' },
       { channel: 'sulla-desktop', threadId: 'live', label: 'chat', executing: true },
     ]);
@@ -55,7 +55,7 @@ describe('DurableAgentInboxReceiverResolver', () => {
   });
 
   it('prefers a job-bound task over a different executing graph chat', async () => { // risk: peer delivery routes to an unrelated running chat
-    const resolver = new DurableAgentInboxReceiverResolver({ allJobs: async () => [{
+    const resolver = new DurableAgentInboxReceiverResolver({ activeJobs: async () => [{
       jobId: 'job-bound', createdAt: 1, parentAgentId: 'coding-manager', status: 'running',
       tasks: [{ agentId: 'sulla-desktop', threadId: 'job-thread', label: 'delegated task', status: 'running' }],
     }] } as any, () => [
@@ -65,7 +65,7 @@ describe('DurableAgentInboxReceiverResolver', () => {
   });
 
   it('returns a typed no-match error for an invalid explicit address', async () => { // risk: peer delivery recovery
-    const resolver = new DurableAgentInboxReceiverResolver({ allJobs: async () => [] }, () => []);
+    const resolver = new DurableAgentInboxReceiverResolver({ activeJobs: async () => [] }, () => []);
     await expect(resolver.resolve('coding-manager', 'missing')).rejects.toBeInstanceOf(NoAgentInboxTargetError);
   });
 
@@ -75,7 +75,7 @@ describe('DurableAgentInboxReceiverResolver', () => {
   });
 
   it('ignores a reply thread from another channel and uses normal routing', async () => { // risk: dropped peer replies
-    const resolver = new DurableAgentInboxReceiverResolver({ allJobs: async () => [] }, () => [{ channel: 'sulla-desktop', threadId: 'chat', label: 'chat' }]);
+    const resolver = new DurableAgentInboxReceiverResolver({ activeJobs: async () => [] }, () => [{ channel: 'sulla-desktop', threadId: 'chat', label: 'chat' }]);
     await expect(resolver.resolve('sulla-desktop', undefined, 'heartbeat-thread')).resolves.toMatchObject({ threadId: 'chat' });
   });
 });
