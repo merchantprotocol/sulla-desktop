@@ -8,6 +8,8 @@ import { resultTracking, type ResultActivityRecord } from '../../../shared/agent
 
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 import type { AgentJobFailureObserver } from './AgentJobFailureLogger';
+import { AgentLineageReadCache } from './AgentLineageReadCache';
+import { AgentStateReadSnapshots } from './AgentStateReadSnapshots';
 
 
 /** A blocked task is live only while its blocker is open; a returned blocked result is settled. */
@@ -15,13 +17,14 @@ function isOpenBlocker(task: AgentJobTask): boolean { return task.status === 'bl
 function isLiveTask(task: AgentJobTask): boolean { return ['queued', 'running', 'parked'].includes(task.status) || isOpenBlocker(task); }
 export interface AgentStateStore {
   resultTrackingForParentThread?(owner: string): Promise<ResultActivityRecord[]>;
-  allJobs(): Promise<AgentJob[]>;
   /** Running/parked jobs only (bounded working set). Optional so test doubles may omit it. */
   liveJobs?(): Promise<AgentJob[]>;
+  /** Compact running/parked roster projection; unlike UI lists it retains dismissed live jobs. */
+  jobsForRoster?(): Promise<AgentJob[]>;
   jobsForParentThread?(parentThreadId: string): Promise<AgentJob[]>;
-  lineageForParentThread?(parentThreadId: string, limit?: number): Promise<AgentJob[]>;
+  lineageForParentThread?(parentThreadId: string, limit?: number, includeReports?: boolean): Promise<AgentJob[]>;
   job(jobId: string): Promise<AgentJob | undefined>;
-  jobsForList(limit: number, includeFinished: boolean): Promise<AgentJob[]>;
+  jobsForList(limit: number, includeFinished: boolean, includeReports?: boolean): Promise<AgentJob[]>;
   jobsForProjection?(recentMs: number, options?: { liveChildren?: boolean }): Promise<AgentJob[]>;
   insertJob(job: AgentJob): Promise<void>;
   replaceState(job: AgentJob): Promise<void>;
@@ -56,21 +59,28 @@ export class AgentJobMutationQueue {
 export class AgentStateService {
   private versionValue: number;
   private readonly clock:() => number;
-  private readonly descendantReads = new Map<string, { expiresAt:number; storedAt:number; writeVersion:number; jobs:AgentJob[] }>();
-  private readonly descendantInFlight = new Map<string, Promise<AgentJob[]>>();
   /** Bumped only when a durable job row is actually written; gates the lineage read cache. */
   private writeVersion = 0;
-  private refreshInFlight?: Promise<AgentJob[]>;
   private liveRefreshInFlight?: Promise<AgentJob[]>;
+  /** Liveness reconciliation runs every 30s; reuse its snapshot until a durable job write lands. */
+  private liveSnapshot?: { writeVersion: number; jobs: AgentJob[] };
   private readonly changes = new EventEmitter();
   private readiness:            () => Promise<void> = () => Promise.resolve();
   private readonly pendingTerminalWrites = new Set<string>();
   private readonly pendingTerminalPromises = new Map<string, Promise<void>>();
+  private readonly readSnapshots: AgentStateReadSnapshots;
+  private readonly lineageReads: AgentLineageReadCache;
 
   constructor(private readonly store: AgentStateStore, private readonly cache: AgentStateCache, now: () => number = Date.now,
     private readonly mutations = new AgentJobMutationQueue(), private readonly failures?: AgentJobFailureObserver) {
     this.versionValue = now();
     this.clock = now;
+    this.readSnapshots = new AgentStateReadSnapshots(store, this.clock, () => this.writeVersion, job => this.withDerivedStatus(job));
+    this.lineageReads = new AgentLineageReadCache(store, this.clock, () => this.writeVersion,
+      job => this.withDerivedStatus(job), jobs => {
+        for (const job of jobs) this.cache.jobs.set(job.jobId, job);
+        this.trimTerminalCache();
+      });
   }
 
   get version(): number { return this.versionValue; }
@@ -90,24 +100,29 @@ export class AgentStateService {
     return () => this.changes.off('job', listener);
   }
 
-  private refreshUnsafe(live = false): Promise<AgentJob[]> {
-    const useLive = live && Boolean(this.store.liveJobs);
-    const slot = useLive ? 'liveRefreshInFlight' : 'refreshInFlight';
-    if (this[slot]) return this[slot]!;
-    const refresh = this.loadJobs(useLive).finally(() => {
-      if (this[slot] === refresh) this[slot] = undefined;
+  private refreshLiveUnsafe(): Promise<AgentJob[]> {
+    if (this.liveSnapshot?.writeVersion === this.writeVersion) return Promise.resolve(this.liveSnapshot.jobs.map(job => structuredClone(job)));
+    if (this.liveRefreshInFlight) return this.liveRefreshInFlight;
+    const readVersion = this.writeVersion;
+    const refresh = this.loadLiveJobs().then(jobs => {
+      if (this.writeVersion === readVersion) this.liveSnapshot = { writeVersion: readVersion, jobs: jobs.map(job => structuredClone(job)) };
+      return jobs;
+    }).finally(() => {
+      if (this.liveRefreshInFlight === refresh) this.liveRefreshInFlight = undefined;
     });
-    this[slot] = refresh;
+    this.liveRefreshInFlight = refresh;
     return refresh;
   }
 
-  /** `live` reads only running/parked rows; a full read parses every job ever run (tens of MB). */
-  private async loadJobs(live = false): Promise<AgentJob[]> {
-    const durable = live ? await this.store.liveJobs!() : await this.store.allJobs();
+  /** Reconciliation is intentionally scoped to the live working set. */
+  private async loadLiveJobs(): Promise<AgentJob[]> {
+    const durable = this.store.liveJobs
+      ? await this.store.liveJobs()
+      : await this.store.jobsForList(100, false);
     const durableIds = new Set(durable.map(job => job.jobId));
     for (const [cachedId, cached] of this.cache.jobs) {
       // A live read says nothing about terminal rows, which stay cached until trimmed.
-      if (!durableIds.has(cachedId) && (!live || ['running', 'parked'].includes(cached.status))) this.cache.jobs.delete(cachedId);
+      if (!durableIds.has(cachedId) && ['running', 'parked'].includes(cached.status)) this.cache.jobs.delete(cachedId);
     }
     const jobs: AgentJob[] = [];
     for (const persisted of durable) {
@@ -133,21 +148,23 @@ export class AgentStateService {
   }
 
   /** Reconciliation-only read, used to establish the readiness gate itself. */
-  async jobsBeforeReady(): Promise<AgentJob[]> { return this.refreshUnsafe(true); }
-  async refresh(): Promise<AgentJob[]> { await this.ready(); return this.refreshUnsafe(); }
-  /** Bounded refresh of the running/parked working set; use instead of refresh() on hot paths. */
-  async refreshLive(): Promise<AgentJob[]> { await this.ready(); return this.refreshUnsafe(true); }
-  async jobs(): Promise<AgentJob[]> { return this.refresh(); }
+  async jobsBeforeReady(): Promise<AgentJob[]> { return this.refreshLiveUnsafe(); }
+  /** Bounded refresh of the running/parked working set. */
+  async refreshLive(): Promise<AgentJob[]> { await this.ready(); return this.refreshLiveUnsafe(); }
   /** Visible jobs launched from one conversation: one indexed read, never the whole table. */
   async jobsForParentThread(parentThreadId: string): Promise<AgentJob[]> {
     await this.ready();
-    if (!this.store.jobsForParentThread) return (await this.jobs()).filter(job => job.parentThreadId === parentThreadId && !job.dismissedAt);
-    return (await this.store.jobsForParentThread(parentThreadId)).map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt);
+    const jobs = this.store.jobsForParentThread
+      ? await this.store.jobsForParentThread(parentThreadId)
+      : (await this.store.jobsForList(100, true)).filter(job => job.parentThreadId === parentThreadId);
+    return jobs.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt);
   }
 
   async resultTrackingForParentThread(owner: string): Promise<ResultActivityRecord[]> {
     if (this.store.resultTrackingForParentThread) return this.store.resultTrackingForParentThread(owner);
-    const jobs = this.store.jobsForParentThread ? await this.store.jobsForParentThread(owner) : await this.store.allJobs();
+    const jobs = this.store.jobsForParentThread
+      ? await this.store.jobsForParentThread(owner)
+      : (await this.store.jobsForList(100, true)).filter(job => job.parentThreadId === owner);
     return jobs.filter(job => job.parentThreadId === owner).flatMap(job => job.tasks.map((task, taskIndex) => ({
       jobId:    job.jobId,
       taskIndex,
@@ -163,8 +180,13 @@ export class AgentStateService {
    * load every historical job. Status is derived in memory only; reconciliation still owns persisted changes.
    */
   async jobsForProjection(recentMs: number, options: { liveChildren?: boolean } = {}): Promise<AgentJob[]> {
-    if (!this.store.jobsForProjection) return this.jobsBeforeReady();
-    return (await this.store.jobsForProjection(recentMs, options)).map(job => this.withDerivedStatus(job));
+    return this.readSnapshots.jobsForProjection(recentMs, options);
+  }
+
+  /** Bounded compact live task ownership for the turn roster, including dismissed live jobs. */
+  async jobsForRoster(): Promise<AgentJob[]> {
+    await this.ready();
+    return this.readSnapshots.jobsForRoster();
   }
   async job(jobId: string): Promise<AgentJob | undefined> { await this.ready(); return this.loadJob(jobId); }
   private async loadJob(jobId: string): Promise<AgentJob | undefined> {
@@ -190,51 +212,14 @@ export class AgentStateService {
    * write-version check never hit, so every poll re-ran the recursive lineage query. Callers that need
    * exact state (kill, fleet decisions) omit it and keep the strict behaviour.
    */
-  async descendants(parentThreadId: string, options?: { maxStaleMs?: number }): Promise<AgentJob[]> {
+  async descendants(parentThreadId: string, options?: { maxStaleMs?: number; includeReports?: boolean }): Promise<AgentJob[]> {
     await this.ready();
-    if (this.store.lineageForParentThread) {
-      const cached = this.descendantReads.get(parentThreadId);
-      if (cached && options?.maxStaleMs && this.clock() - cached.storedAt <= options.maxStaleMs) return cached.jobs;
-      if (cached && cached.expiresAt > this.clock() && cached.writeVersion === this.writeVersion) return cached.jobs;
-      // Single-flight: concurrent identical lineage reads share one recursive query.
-      const running = this.descendantInFlight.get(parentThreadId);
-      if (running) return running;
-      const read = this.readLineage(parentThreadId).finally(() => { if (this.descendantInFlight.get(parentThreadId) === read) this.descendantInFlight.delete(parentThreadId); });
-      this.descendantInFlight.set(parentThreadId, read);
-      return read;
-    }
-    const jobs = await this.jobs(); const threadIds = new Set([parentThreadId]); const descendants: AgentJob[] = [];
-    let added = true;
-    while (added) { added = false; for (const job of jobs) {
-      if (descendants.includes(job) || !job.parentThreadId || !threadIds.has(job.parentThreadId)) continue;
-      descendants.push(job); for (const task of job.tasks) if (task.threadId) threadIds.add(task.threadId); added = true;
-    } }
-    return descendants.sort((a, b) => a.createdAt - b.createdAt);
+    return this.lineageReads.descendants(parentThreadId, options);
   }
 
-  private async readLineage(parentThreadId: string): Promise<AgentJob[]> {
-    const startedAt = this.writeVersion;
-    const persisted = await this.store.lineageForParentThread!(parentThreadId, 100);
-    const jobs = persisted.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt);
-    // Always remember the read, tagged with the write version it started at: strict readers still reject
-    // it once any write overtook it (version mismatch), tolerant readers may reuse it for maxStaleMs.
-    if (this.descendantReads.size >= 128 && !this.descendantReads.has(parentThreadId)) this.descendantReads.delete(this.descendantReads.keys().next().value!);
-    this.descendantReads.set(parentThreadId, { expiresAt: this.clock() + 6_000, storedAt: this.clock(), writeVersion: startedAt, jobs });
-    for (const job of jobs) this.cache.jobs.set(job.jobId, job);
-    this.trimTerminalCache();
-    return jobs;
-  }
-
-  async list(limit = 25, includeFinished = true): Promise<AgentJob[]> {
+  async list(limit = 25, includeFinished = true, includeReports = false): Promise<AgentJob[]> {
     await this.ready();
-    const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit) || 25));
-    const compact = await this.store.jobsForList(safeLimit, includeFinished);
-    // Compact rows are presentation-only: never cache or persist them as whole jobs.
-    const jobs = compact.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt).sort((a, b) => b.createdAt - a.createdAt);
-    const active = jobs.filter(job => ['running', 'parked'].includes(job.status));
-    if (!includeFinished) return active;
-    const terminal = jobs.filter(job => !['running', 'parked'].includes(job.status)).slice(0, safeLimit);
-    return [...active, ...terminal].sort((a, b) => b.createdAt - a.createdAt);
+    return this.readSnapshots.list(limit, includeFinished, includeReports);
   }
 
   isLive(job: AgentJob, task: AgentJobTask): boolean { return ['running', 'parked'].includes(job.status) && ['queued', 'running', 'parked', 'blocked'].includes(task.status); }
@@ -370,4 +355,5 @@ export class AgentStateService {
     return taskFinishes.length > 0 ? Math.max(...taskFinishes) : this.clock();
   }
   private emitChange(): void { this.versionValue = Math.max(this.versionValue + 1, Date.now()); this.changes.emit('change', this.versionValue); }
+
 }

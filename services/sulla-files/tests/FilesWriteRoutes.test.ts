@@ -92,13 +92,13 @@ describe.skipIf(!databaseUrl)('Files API write routes (real app, real Postgres)'
     // risk: irreversible write — restore must bring back the old bytes as a new version and keep history.
     const id = await fixture.createFile('crud/restore.txt'); const v1 = (await row(id)).current_version_id;
     expect((await fixture.request(`/v1/files/${ id }/content`, 'PUT', { body: { baseVersionId: v1, content: 'changed' } })).status).toBe(200);
-    const restored = await fixture.request(`/v1/files/${ id }/restore`, 'POST', { body: { versionId: v1 } });
+    const restored = await fixture.request(`/v1/files/${ id }/restore`, 'POST', { body: { versionId: v1, expectedVersionId: (await row(id)).current_version_id } });
     expect(restored).toMatchObject({ status: 200, body: { ok: true } });
     expect((await row(id)).current_version_id).toBe(restored.body.versionId);
     expect(await read(id)).toBe('body of crud/restore.txt');
     expect((await fixture.pool.query('SELECT message,manifest_hash=(SELECT manifest_hash FROM file_versions WHERE id=$2) AS same FROM file_versions WHERE id=$1', [restored.body.versionId, v1])).rows[0]).toEqual({ message: 'Restored version', same: true });
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM journal WHERE file_id=$1 AND op='restore'", [id])).rows[0].n).toBe(1);
-    expect([403, 404]).toContain((await fixture.request(`/v1/files/${ id }/restore`, 'POST', { body: { versionId: randomUUID() } })).status);
+    expect([403, 404]).toContain((await fixture.request(`/v1/files/${ id }/restore`, 'POST', { body: { versionId: randomUUID(), expectedVersionId: restored.body.versionId } })).status);
     expect((await fixture.request(`/v1/files/${ id }`, 'DELETE')).status).toBe(204);
     expect((await row(id)).deleted_at).not.toBeNull();
   });

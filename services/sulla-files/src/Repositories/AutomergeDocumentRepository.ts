@@ -11,6 +11,10 @@ type Queryable = Pick<pg.Pool, 'query'> | pg.PoolClient;
 export class AutomergeDocumentRepository {
   constructor(private readonly db:Pick<pg.Pool, 'query'>) {}
 
+  async lockFile(client:pg.PoolClient, fileId:string):Promise<void> {
+    await client.query('SELECT id FROM files WHERE id=$1 FOR UPDATE', [fileId]);
+  }
+
   /** Saves the file's current document and the version's heads (payload stays NULL; retention trims history). */
   async saveVersion(client:pg.PoolClient, fileId:string, versionId:string, document:Buffer, heads:string):Promise<void> {
     await client.query(`INSERT INTO file_automerge_docs(file_id,document,heads,updated_at) VALUES($1,$2,$3,NOW())

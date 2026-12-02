@@ -51,12 +51,13 @@ describe('intentional kill semantics', () => {
 
   it('kills descendants through grandchildren', async() => {
     // risk: runaway nested fleet survives a human kill
-    const jobs = [job('child', 'root', 'child-thread'), job('grandchild', 'child-thread', 'grandchild-thread')];
+    const jobs = vi.fn(async() => [job('child', 'root', 'child-thread'), job('grandchild', 'child-thread', 'grandchild-thread')]);
     const stopped: string[] = [];
     const turnStopper = { stop: vi.fn().mockResolvedValue(undefined) };
-    const service = new AgentKillService({ allJobs: async() => jobs }, async(id) => { stopped.push(id); return 'stopped'; }, vi.fn().mockResolvedValue(undefined), turnStopper, vi.fn().mockResolvedValue(undefined));
+    const service = new AgentKillService({ activeJobs: jobs }, async(id) => { stopped.push(id); return 'stopped'; }, vi.fn().mockResolvedValue(undefined), turnStopper, vi.fn().mockResolvedValue(undefined));
     await expect(service.killTree('root')).resolves.toEqual({ ok: true, killedJobs: 2 });
     expect(stopped).toEqual(['child', 'grandchild']);
+    expect(jobs).toHaveBeenCalledOnce();
   });
 
 

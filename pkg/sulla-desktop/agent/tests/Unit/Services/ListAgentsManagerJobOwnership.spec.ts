@@ -7,11 +7,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const sources = vi.hoisted(() => ({
   jobs: [] as any[],
-  getAllJobs: vi.fn(async() => sources.jobs),
+  getAllJobs: vi.fn(async() => { throw new Error('unbounded job reads are forbidden') }),
+  getLiveJobsForRoster: vi.fn(async() => sources.jobs),
   getAllAgents: vi.fn(async() => []),
 }));
 
-vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getAllJobs: sources.getAllJobs }));
+vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getAllJobs: sources.getAllJobs, getLiveJobsForRoster: sources.getLiveJobsForRoster }));
 vi.mock('@pkg/agent/services/ActiveAgentsRegistry', () => ({
   getActiveAgentsRegistry: () => ({ getAllAgents: sources.getAllAgents }),
 }));
@@ -25,7 +26,10 @@ class TestableListAgentsWorker extends ListAgentsWorker {
 describe('list_agents job ownership', () => {
   beforeEach(() => {
     sources.jobs = [];
-    sources.getAllJobs.mockImplementation(async() => sources.jobs);
+    sources.getAllJobs.mockClear();
+    sources.getLiveJobsForRoster.mockClear();
+    sources.getAllJobs.mockRejectedValue(new Error('unbounded job reads are forbidden'));
+    sources.getLiveJobsForRoster.mockImplementation(async() => sources.jobs);
     sources.getAllAgents.mockResolvedValue([]);
   });
 
@@ -45,6 +49,8 @@ describe('list_agents job ownership', () => {
     expect(manager).toMatchObject({ name: 'Manager account-manager', threadId: 'parent-thread' });
     expect(manager).not.toHaveProperty('jobId');
     expect(child).toMatchObject({ threadId: 'child-thread', jobId: 'child-job' });
+    expect(sources.getLiveJobsForRoster).toHaveBeenCalledTimes(1);
+    expect(sources.getAllJobs).not.toHaveBeenCalled();
   });
 
   it('keeps a delegated manager thread bound only to the job task that owns it', async() => {
@@ -66,5 +72,22 @@ describe('list_agents job ownership', () => {
     const manager = JSON.parse(result.responseString).agents.find((item: any) => item.threadId === 'manager-thread');
 
     expect(manager).toMatchObject({ threadId: 'manager-thread', jobId: 'manager-own-job' });
+    expect(sources.getLiveJobsForRoster).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists a dismissed worker while it is still running', async() => {
+    // risk: the bounded UI directory drops dismissed-but-live agents before they settle.
+    sources.jobs = [{
+      jobId: 'dismissed-job', status: 'running', createdAt: 30, dismissedAt: 99,
+      parentAgentId: 'account-manager', parentThreadId: 'manager-thread',
+      tasks: [{ threadId: 'dismissed-thread', label: 'Dismissed worker', agentId: 'worker', status: 'running', dismissed: true }],
+    }];
+
+    const result = await new TestableListAgentsWorker().run();
+    const child = JSON.parse(result.responseString).agents.find((item: any) => item.threadId === 'dismissed-thread');
+
+    expect(child).toMatchObject({ jobId: 'dismissed-job', status: 'running' });
+    expect(sources.getLiveJobsForRoster).toHaveBeenCalledTimes(1);
+    expect(sources.getAllJobs).not.toHaveBeenCalled();
   });
 });

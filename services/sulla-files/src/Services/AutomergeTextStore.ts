@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type * as Automerge from '@automerge/automerge';
+import * as Automerge from '@automerge/automerge';
 import type pg from 'pg';
 
 import { loadTextDocument, saveTextDocument, textDocumentHeads, type TextDocument } from '../automergeText.js';
@@ -24,11 +24,18 @@ export class AutomergeTextStore {
     // their heads remain available for stale-base merges.
   }
 
-  async current(queryable:Queryable, fileId:string, versionId:string):Promise<Automerge.Doc<TextDocument> | undefined> {
+  async current(queryable:Queryable, fileId:string, versionId:string, expectedText:string):Promise<Automerge.Doc<TextDocument> | undefined> {
+    const version = await this.documents.versionHeads(queryable, versionId, fileId);
+    if (!version) return;
     const stored = await this.documents.currentDocument(queryable, fileId);
-    if (stored) return loadTextDocument(stored.document);
-    // One-time compatibility bridge for rows written before migration 063.
-    const legacy = await this.documents.legacyVersionDocument(queryable, versionId, fileId);
-    return legacy ? loadTextDocument(legacy.document) : undefined;
+    const legacy = !stored && await this.documents.legacyVersionDocument(queryable, versionId, fileId);
+    if (!stored && !legacy) return;
+    const backing = stored || legacy;
+    if (!backing) return;
+    const document = loadTextDocument(backing.document);
+    const heads = Array.isArray(version.heads) ? version.heads : JSON.parse(version.heads);
+    if (!Automerge.hasHeads(document, heads)) return;
+    const snapshot = Automerge.view(document, heads);
+    return snapshot.text === expectedText ? Automerge.clone(snapshot) : undefined;
   }
 }

@@ -20,6 +20,8 @@ import { VaultCallInstrumentation } from './observability/VaultCallInstrumentati
 import { VaultVitals } from './observability/VaultVitals.js';
 import { EventLoopLagMonitor } from './observability/EventLoopLagMonitor.js';
 import { AdmissionController } from './http/AdmissionController.js';
+import { DatabaseHealthMonitor } from './health/DatabaseHealthMonitor.js';
+import { PostgresVaultHealthRepository } from './repositories/PostgresVaultHealthRepository.js';
 
 class VaultStartup {
   private readonly failureReporter = new StartupFailureReporter();
@@ -31,6 +33,8 @@ class VaultStartup {
       onFatal: (reason, error) => this.failureReporter.reportFatal(reason, error),
     }).catchCrashes();
     let startupStage: StartupFailureStage = 'config';
+    let healthMonitor: DatabaseHealthMonitor | undefined;
+    let vitals: VaultVitals | undefined;
 
     try {
       const config = loadConfig();
@@ -56,7 +60,10 @@ class VaultStartup {
         eventLoopLagThresholdMs: config.brokerEventLoopLagThresholdMs,
       });
 
-      const app = createApp(db, config, { localAuthority, callInstrumentation, admissionController, buildCommitSha });
+      // Probe in the background so /healthz never waits for a pool client under CPU starvation.
+      healthMonitor = new DatabaseHealthMonitor(new PostgresVaultHealthRepository(db));
+      await healthMonitor.start();
+      const app = createApp(db, config, { localAuthority, callInstrumentation, admissionController, buildCommitSha, healthCheck: healthMonitor });
       // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
       void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
 
@@ -70,7 +77,7 @@ class VaultStartup {
       startupStage = 'startup';
       const server = https.createServer({ cert: certificate, key: privateKey }, app);
       callInstrumentation.attach(server);
-      const vitals = new VaultVitals(db, callInstrumentation.metrics, undefined, 10_000, admissionController, eventLoopLag).start();
+      vitals = new VaultVitals(db, callInstrumentation.metrics, undefined, 10_000, admissionController, eventLoopLag).start();
       console.info(`[VaultBuildIdentity] ${ JSON.stringify({ commitSha: buildCommitSha }) }`);
 
       startupStage = 'listen';
@@ -90,13 +97,16 @@ class VaultStartup {
 
       // Always exits: before, an open keep-alive connection kept the process up until Docker killed it.
       guard.handleSignals(async() => {
-        vitals.stop();
+        healthMonitor?.stop();
+        vitals?.stop();
         server.closeIdleConnections();
         server.close();
         await localAuthority.outboundAuditSink.close();
         await db.end();
       });
     } catch (error) {
+      healthMonitor?.stop();
+      vitals?.stop();
       this.failureReporter.report(error, startupStage);
     }
   }

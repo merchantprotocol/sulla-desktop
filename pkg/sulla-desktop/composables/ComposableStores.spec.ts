@@ -65,6 +65,72 @@ describe('DecisionsStore', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('uses a bounded idle reconciliation to recover a missed event', async() => {
+    // risk: data accuracy — a dropped notification may not leave Decide stale indefinitely.
+    let rows = [{ id: 'old' }];
+    const ipc = fakeIpc(() => rows);
+    const store = new DecisionsStore(ipc);
+    store.attach();
+    await vi.advanceTimersByTimeAsync(0);
+    rows = [{ id: 'missed' }];
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(ipc.invoke).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.records.value).toEqual(rows);
+    store.detach();
+  });
+
+  it('coalesces hints during a read and accepts the authoritative next-rank entrant', async() => {
+    // risk: data accuracy — dropping the dirty tail loses a promotion at the rank cutoff.
+    const top = Array.from({ length: 500 }, (_, index) => ({ id: String(index) }));
+    const reranked = [...top.slice(1), { id: 'next-rank' }];
+    let finish!: (rows: typeof top) => void;
+    const first = new Promise<typeof top>(resolve => { finish = resolve });
+    let read = 0;
+    const ipc = fakeIpc(() => ++read === 1 ? first : reranked);
+    const store = new DecisionsStore(ipc);
+    store.attach();
+    const hint = ipc.on.mock.calls[0][1];
+    for (let index = 0; index < 20; index++) hint(undefined, { id: '0', status: 'approved' });
+
+    finish(top);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.records.value).toEqual(reranked);
+    expect(ipc.invoke).toHaveBeenCalledTimes(2);
+    store.detach();
+  });
+
+  it('does not let a detached lifetime overwrite a reattached snapshot', async() => {
+    // risk: data accuracy — a stale reply must not reopen a resolved decision after remount.
+    let finish!: (rows: { id: string }[]) => void;
+    const first = new Promise<{ id: string }[]>(resolve => { finish = resolve });
+    let read = 0;
+    const ipc = fakeIpc(() => ++read === 1 ? first : [{ id: 'new' }]);
+    const store = new DecisionsStore(ipc);
+    store.attach();
+    store.detach();
+    store.attach();
+    await vi.advanceTimersByTimeAsync(0);
+    finish([{ id: 'stale' }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.records.value).toEqual([{ id: 'new' }]);
+    store.detach();
+  });
+
+  it('refreshes a visible durable approval at its deadline without waiting for an event', async() => {
+    // risk: irreversible side effects — a deadline must not leave an expired approval actionable.
+    const expiresAt = Date.now() + 1_200;
+    const row = { id: 'approval', kind: 'approval', status: 'pending', expiresAt };
+    const ipc = fakeIpc(() => [{ ...row, status: Date.now() >= expiresAt ? 'expired' : 'pending' }]);
+    const store = new DecisionsStore(ipc);
+    store.attach();
+    await vi.advanceTimersByTimeAsync(1_199);
+    expect(store.records.value[0].status).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.records.value[0].status).toBe('expired');
+    store.detach();
+  });
+
   it('keeps the last records and sets a friendly error when the list fails', async() => {
     const ipc = fakeIpc(() => { throw new Error('db down') });
     const store = new DecisionsStore(ipc);
