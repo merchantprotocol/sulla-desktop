@@ -545,6 +545,34 @@ describe('decision entry-point contract — (b) one row and one card per decisio
     live.service = undefined;
   });
 
+  it('lets a request waiter consume an OrgContact answer without sending a second chat message', async() => {
+    // risk: duplicate agent input — the waiter already consumes this human answer, so it must not also arrive as a user message.
+    const resolveHeld = vi.fn(async() => []);
+    const shown = vi.fn(async() => undefined);
+    const decisionStore = {
+      request: (input: any, timeoutMs: number) => store.service.request(input, timeoutMs),
+    };
+    const prompter = new OrgContactRequestDecisionPrompter(decisionStore as any);
+
+    await prompter.request({
+      orgId: 'org-1', senderUserId: 'sender-1', senderName: 'Dana', orgName: 'Acme', shown, resolve: resolveHeld,
+      messages: [{ data: { orgId: 'org-1', conversationId: 'org-conversation' } }],
+    } as any);
+    await vi.waitFor(() => expect(store.rows.size).toBe(1));
+    await vi.waitFor(() => expect(shown).toHaveBeenCalledOnce());
+
+    const [record] = [...store.rows.values()];
+    expect(record).toBeDefined();
+    if (!record) throw new Error('The OrgContact decision was not saved.');
+    await expect(store.service.resolve({ id: record.id, conversationId: record.conversationId, action: 'answered', answers: [
+      { question: record.questions![0].question, selected: ['Just this once'] },
+    ] }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+    await vi.waitFor(() => expect(resolveHeld).toHaveBeenCalledExactlyOnceWith('just_this_once'));
+
+    expect(store.answerBus.send).not.toHaveBeenCalled();
+    expect(store.rows.get(record.id)).toMatchObject({ status: 'answered', attention: 'answered' });
+  });
+
   it.each(ENTRY_POINTS.map(entry => [entry.name, entry] as const))('%s', async(_name, entry) => {
     // risk: data accuracy — every decision is both a Decide row and a card in its nearest visible chat thread, with one shared id.
     for (const [thread, hop] of Object.entries(entry.hops ?? {})) store.hops.set(thread, hop);

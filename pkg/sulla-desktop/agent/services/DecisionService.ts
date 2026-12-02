@@ -619,7 +619,6 @@ export class DecisionService {
         ...entry.record, status: action,
         ...(action !== 'deferred' ? { attention: 'answered' as const, answeredBy: actor } : {}),
         ...(answers.length ? { answers } : {}),
-        ...(action === 'answered' && actor.kind === 'human' && entry.record.kind === 'question' && entry.record.route && !entry.record.payload?.workflowHumanInput ? { answerDelivery: 'processing' as const } : {}),
         ...(routeHistory.length && entry.record.route ? { route: { ...entry.record.route, history: [...entry.record.route.history, ...routeHistory] } } : {}),
       };
       const { route: _route, ...patch } = next;
@@ -634,15 +633,6 @@ export class DecisionService {
         clearTimeout(entry.timer);
         this.waiting.delete(response.id);
         entry.settle({ status: action, answers, answeredBy: actor, ...(actor.kind === 'agent' && actor.note ? { note: actor.note } : {}) });
-      }
-      if (action === 'answered' && actor.kind === 'human' && entry.record.kind === 'question' && !entry.record.payload?.workflowHumanInput) {
-        const delivered = await this.lateAnswerHandler.deliverHumanAnswer(entry.record);
-        const updated = await this.pendingDecisions.findById?.(entry.record.id);
-        if (updated) { entry.record = updated; this.changed(updated) }
-        return {
-          settled: true, conversationId: entry.record.conversationId,
-          ...(!delivered ? { reason: 'The answer is recorded, but the original chat could not be reached.' } : {}),
-        };
       }
       return { settled: true, conversationId: entry.record.conversationId };
     } finally { entry.busy = false }
