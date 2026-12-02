@@ -5,6 +5,7 @@
 
 import type { VaultConfig } from '../config.js';
 import type { PostgresDesktopAccountRepository } from '../repositories/PostgresDesktopAccountRepository.js';
+import { DesktopAccountKeyMaterialError } from './DesktopAccountKeyMaterialError.js';
 import type { VaultLoginVerifier } from './VaultLoginVerifier.js';
 
 /** Creates the single desktop account from the bootstrap configuration when the vault has no users yet. */
@@ -19,7 +20,7 @@ export class DesktopAccountBootstrapper {
       return;
     }
     if (!config.desktopPublicKey || !config.desktopEncryptedPrivateKey || !config.desktopEncryptedUserKey || !config.desktopKdf) {
-      throw new Error('Desktop bootstrap requires public key, wrapped private key, wrapped user key, and KDF settings');
+      throw new DesktopAccountKeyMaterialError('Desktop bootstrap requires public key, wrapped private key, wrapped user key, and KDF settings');
     }
     if (await this.accounts.anyUserExists()) {
       return;

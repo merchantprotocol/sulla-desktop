@@ -5,6 +5,7 @@
 
 import type express from 'express';
 
+import { BufferedGitHubAdmission } from './BufferedGitHubAdmission.js';
 import type { LocalVaultAuthority } from '../localAuthority.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
@@ -17,6 +18,7 @@ export class BrokerExecutionRoutes {
     private readonly localAuthority: LocalVaultAuthority,
     private readonly input: VaultRequestInput,
     private readonly calls: VaultCallInstrumentation,
+    private readonly githubAdmission = new BufferedGitHubAdmission(),
   ) {}
 
   register(app: express.Express): void {
@@ -25,6 +27,7 @@ export class BrokerExecutionRoutes {
 
     app.post('/v1/broker/execute', async(request, response) => {
       const timeline = this.timeline(request);
+      let githubLease: ReturnType<BufferedGitHubAdmission['enter']> | undefined;
       try {
         const identity = timeline
           ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
@@ -32,6 +35,20 @@ export class BrokerExecutionRoutes {
         if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
         else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
         this.calls.trustAuthenticatedCorrelation(request, response);
+        if (this.githubAdmission.handles(request.body)) {
+          const lease = this.githubAdmission.enter(response);
+          githubLease = lease;
+          await lease.run(async() => {
+            const result = await localAuthority.execute(request.body, identity.serviceId, identity.token, timeline, lease.signal);
+            lease.requireActive();
+            const payload = Buffer.from(JSON.stringify(result));
+            lease.requireActive();
+            response.setHeader('content-type', 'application/json; charset=utf-8');
+            response.setHeader('content-length', payload.byteLength);
+            response.end(payload);
+          });
+          return;
+        }
         const controller = request.body?.operation === 'clerk.backend' ? new AbortController() : undefined;
         if (controller) response.once('close', () => {
           if (!response.writableFinished) controller.abort();
@@ -41,6 +58,7 @@ export class BrokerExecutionRoutes {
         ));
       } catch (error) {
         timeline?.fail(error);
+        if (githubLease && response.destroyed) return;
         throw error;
       }
     });

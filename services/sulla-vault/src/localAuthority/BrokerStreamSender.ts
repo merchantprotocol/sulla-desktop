@@ -212,6 +212,7 @@ export class BrokerStreamSender {
             maxBytes: streamLimit,
             maxBufferedBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
             bufferUntilComplete: bufferJsonUntilInspected,
+            guardBuffersUntilComplete: bufferJsonUntilInspected,
             beforeFinish: () => this.host.requireGeneration(prepared.generation),
             onStarted: () => { outputStarted = true; },
           }).then(() => {

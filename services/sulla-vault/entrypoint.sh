@@ -36,4 +36,5 @@ if [ "$audit_dir" = /var/lib/sulla-vault ]; then
     echo "sulla-vault: could not prepare audit spool directory $audit_dir; audit file writes may fail" >&2
   fi
 fi
+# Keep Node stdout/stderr attached to the container log streams and propagate its exit status.
 exec su-exec "$run_as" "$@"

@@ -23,6 +23,8 @@ export interface BrokerResponseStreamScanOptions {
   maxBufferedBytes?: number;
   /** Delay response headers until a whole-body inspector has approved its bounded output. */
   bufferUntilComplete?: boolean;
+  /** A whole-body guard owns the raw buffer and emits only approved output at finish. */
+  guardBuffersUntilComplete?: boolean;
   beforeFinish?(): void;
   onStarted(): void;
 }
@@ -60,10 +62,22 @@ export class BrokerResponseStreamScanner {
           callback(new LocalVaultError('response_too_large', 502, 'Broker stream exceeded the size limit'));
           return;
         }
+        if (buffered && options.guardBuffersUntilComplete && receivedBytes > maxBufferedBytes) {
+          callback(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit'));
+          return;
+        }
         let safeChunks: Buffer[];
         try { safeChunks = options.guard ? options.guard.push(chunk) : [chunk]; }
         catch (error) { callback(error as Error); return; }
         if (buffered) {
+          if (options.guardBuffersUntilComplete) {
+            if (safeChunks.length) {
+              callback(new Error('A whole-body response guard emitted data before inspection completed'));
+              return;
+            }
+            callback();
+            return;
+          }
           callback(collect(safeChunks));
           return;
         }
@@ -77,11 +91,24 @@ export class BrokerResponseStreamScanner {
         }
         catch (error) { callback(error as Error); return; }
         if (buffered) {
-          const tooLarge = collect(safeChunks);
-          if (tooLarge) { callback(tooLarge); return; }
-          options.headers['content-length'] = String(bufferedBytes);
+          let output: readonly Buffer[];
+          let outputBytes: number;
+          if (options.guardBuffersUntilComplete) {
+            output = safeChunks;
+            outputBytes = safeChunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+            if (outputBytes > maxBufferedBytes) {
+              callback(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit'));
+              return;
+            }
+          } else {
+            const tooLarge = collect(safeChunks);
+            if (tooLarge) { callback(tooLarge); return; }
+            output = bufferedChunks;
+            outputBytes = bufferedBytes;
+          }
+          options.headers['content-length'] = String(outputBytes);
           start();
-          this.writeChunks(bufferedChunks, options.sink, options.signal, error => {
+          this.writeChunks(output, options.sink, options.signal, error => {
             if (error) { callback(error); return; }
             options.sink.end();
             callback();

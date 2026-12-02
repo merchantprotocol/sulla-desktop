@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <div class="use-cases" :class="{ 'showing-detail': Boolean(pk.detail.value) && isUseCaseView }">
+  <div class="use-cases" :class="{ 'teams-section': view === 'teams', 'showing-detail': Boolean(pk.detail.value) && isUseCaseView }">
     <aside class="rail">
       <div class="brand"><span class="brand-mark">S</span><div><b>Sulla</b><small>Studio</small></div></div>
       <nav class="nav-list">
@@ -18,6 +18,7 @@
         <button :class="{ selected: view === 'workflows' }" @click="showSection('workflows')"><UseCaseIcon name="workflow" /><span>Workflows</span></button>
         <button :class="{ selected: view === 'skills' }" @click="showSection('skills')"><UseCaseIcon name="skill" /><span>Saved Skills</span></button>
         <button :class="{ selected: view === 'agents' }" @click="showSection('agents')"><UseCaseIcon name="agent" /><span>Agents</span></button>
+        <button :class="{ selected: view === 'teams' }" @click="showSection('teams')"><UseCaseIcon name="manager" /><span>Teams</span></button>
         <button :class="{ selected: view === 'recipes' }" @click="showSection('recipes')"><UseCaseIcon name="recipe" /><span>Recipes</span></button>
       </nav>
       <hr class="rail-separator">
@@ -34,8 +35,8 @@
     <section v-else class="workspace">
       <header class="topbar">
         <div class="crumbs">
-          <template v-if="pk.detail.value"><button @click="showBrowse">Use Cases</button><span>›</span><button v-if="pk.detail.value.row.topic" @click="selectTopic(pk.detail.value.row.topic)">{{ topicLabel(pk.detail.value.row.topic) }}</button><span>›</span><b>{{ pk.detail.value.row.title }}</b></template>
-          <b v-else>{{ view === 'browse' ? 'Use Cases' : view === 'library' ? 'My Library' : 'Updates' }}</b>
+          <template v-if="pk.detail.value"><button @click="showBrowse">Abilities</button><span>›</span><button v-if="pk.detail.value.row.topic" @click="selectTopic(pk.detail.value.row.topic)">{{ topicLabel(pk.detail.value.row.topic) }}</button><span>›</span><b>{{ pk.detail.value.row.title }}</b></template>
+          <b v-else>{{ view === 'browse' ? 'Abilities' : view === 'library' ? 'My Library' : 'Updates' }}</b>
         </div>
         <div class="search-wrap">
           <UseCaseIcon name="search" /><input v-model="query" type="search" placeholder="Search use cases — try “estimate” or “inbox”" @focus="searchFocused = true" @blur="onSearchBlur"><kbd>⌘K</kbd>
@@ -60,7 +61,7 @@
         <div v-else-if="pk.detailError.value" class="empty"><b>Couldn't open that use case</b><p>{{ pk.detailError.value }}</p><button class="button" @click="pk.clearDetail()">Back</button></div>
 
         <template v-else-if="view === 'browse'">
-          <div class="toolbar"><h1>{{ selectedTopic ? topicLabel(selectedTopic) : 'Use Cases' }}</h1><span>{{ browseSubtitle }}</span></div>
+          <div class="toolbar"><h1>{{ selectedTopic ? topicLabel(selectedTopic) : 'Abilities' }}</h1><span>{{ browseSubtitle }}</span></div>
           <div v-if="pk.error.value" class="empty"><b>Couldn't load use cases</b><p>{{ pk.error.value }}</p><button class="button" @click="pk.load()">Try again</button></div>
           <div v-else-if="pk.isLoading.value" class="empty">Loading use cases…</div>
           <div v-else-if="filtered.length === 0" class="empty"><b>No use cases found</b><p>Try different words or another topic.</p></div>
@@ -78,16 +79,16 @@
         </template>
 
         <template v-else-if="view === 'updates'">
-          <div class="toolbar"><h1>Updates</h1><span>Use cases with a newer version in Use Cases.</span><div class="toolbar-actions"><button v-if="updateCount" class="button primary" :disabled="Boolean(pk.busySlug.value)" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button></div></div>
+          <div class="toolbar"><h1>Updates</h1><span>Use cases with a newer version in Abilities.</span><div class="toolbar-actions"><button v-if="updateCount" class="button primary" :disabled="Boolean(pk.busySlug.value)" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button></div></div>
           <div v-if="libraryRows.length === 0" class="empty card"><b>Everything is up to date</b><p>Updating keeps your settings and data.</p></div>
           <div v-else class="card table-card"><table><thead><tr><th>Use case</th><th>Installed</th><th>Available</th><th>Updated</th><th /></tr></thead><tbody>
             <tr v-for="item in libraryRows" :key="item.slug" class="item-row" @click="openInstalled(item.slug)"><td><div class="name-cell"><span class="feature-icon" :class="topicTone(marketplaceRow(item.slug)?.topic || '')"><UseCaseIcon :name="marketplaceRow(item.slug) ? packageIcon(marketplaceRow(item.slug)!) : 'box'" /></span><span><b>{{ item.title }}</b><small>{{ marketplaceRow(item.slug)?.publisher || 'Sulla' }}</small></span></div></td><td><code>{{ item.version }}</code></td><td><code class="available">{{ marketplaceRow(item.slug)?.version }}</code></td><td>{{ dateLabel(marketplaceRow(item.slug)?.updatedAt || '') }}</td><td class="row-action"><button class="button small" :disabled="Boolean(pk.busySlug.value)" @click.stop="onUpdate(item)"><UseCaseIcon name="up" /> Update</button></td></tr>
           </tbody></table></div>
         </template>
         <template v-else>
-          <div class="toolbar"><h1>{{ view === 'updates' ? 'Updates' : 'My Library' }}</h1><span>Use cases installed on this Desktop. Only active ones run.</span><div class="toolbar-actions"><button v-if="updateCount" class="button" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button><button class="button" @click="showBrowse"><UseCaseIcon name="grid" /> Browse Use Cases</button></div></div>
+          <div class="toolbar"><h1>{{ view === 'updates' ? 'Updates' : 'My Library' }}</h1><span>Use cases installed on this Desktop. Only active ones run.</span><div class="toolbar-actions"><button v-if="updateCount" class="button" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button><button class="button" @click="showBrowse"><UseCaseIcon name="grid" /> Browse Abilities</button></div></div>
           <div v-if="pk.installedError.value" class="empty card"><b>Couldn't load your library</b><p>{{ pk.installedError.value }}</p><button class="button" @click="pk.loadInstalled()">Try again</button></div>
-          <div v-else-if="libraryRows.length === 0" class="empty card"><b>{{ view === 'updates' ? 'Everything is up to date' : 'Your library is empty' }}</b><p v-if="view !== 'updates'">Browse Use Cases and pull one down.</p></div>
+          <div v-else-if="libraryRows.length === 0" class="empty card"><b>{{ view === 'updates' ? 'Everything is up to date' : 'Your library is empty' }}</b><p v-if="view !== 'updates'">Browse Abilities and pull one down.</p></div>
           <div v-else class="library-panes">
             <div class="card table-card"><table><thead><tr><th>Use case</th><th>Version</th><th>Source</th><th>Status</th></tr></thead><tbody>
               <template v-if="activeRows.length"><tr class="section-row"><td colspan="4">Active <span>{{ activeRows.length }}</span></td></tr><tr v-for="item in activeRows" :key="item.slug" class="item-row" :class="{ selected: selectedSlug === item.slug }" @click="selectedSlug = item.slug"><td><div class="name-cell"><span class="feature-icon" :class="topicTone(marketplaceRow(item.slug)?.topic || '')"><UseCaseIcon :name="marketplaceRow(item.slug) ? packageIcon(marketplaceRow(item.slug)!) : 'box'" /></span><div><b>{{ item.title }}</b><small>{{ marketplaceRow(item.slug) ? includesLine(marketplaceRow(item.slug)!) : item.name }}</small></div></div></td><td><code>{{ item.version }}</code></td><td><span>Installed package</span><small>{{ marketplaceRow(item.slug)?.publisher }}</small></td><td><span class="state" :class="{ active: item.active }"><i />{{ item.active ? 'Active' : 'Off' }}</span></td></tr></template>
@@ -245,4 +246,19 @@ button, input { font: inherit; }.rail { display: flex; flex-direction: column; p
 .content { flex: 1; min-height: 0; overflow: auto; }
 .section-host { overflow: hidden; }
 .available { color: var(--uc-accent); }
+@media (max-width: 620px) {
+  .use-cases.teams-section { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .teams-section .rail {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    border-right: 0;
+    border-bottom: 1px solid var(--uc-line);
+  }
+  .teams-section .rail .brand, .teams-section .rail-separator, .teams-section .rail-spacer { display: none; }
+  .teams-section .nav-list { display: flex; flex-wrap: wrap; gap: 2px; }
+  .teams-section .nav-list button { padding: 4px 6px; gap: 4px; }
+}
 </style>
