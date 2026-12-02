@@ -18,4 +18,4 @@ jobs:
       - name: Install Vault dependencies
         run: cd services/sulla-vault && npm install --ignore-scripts
       - name: Run broker streaming and observability specs
-        run: npx --yes vitest@3.2.7 run services/sulla-vault/test/brokerStreamingAdmission.test.ts services/sulla-vault/test/vaultObservability.test.ts
+        run: npx --yes vitest@3.2.7 run services/sulla-vault/test/brokerStreamingAdmission.spec.ts services/sulla-vault/test/vaultObservability.spec.ts
