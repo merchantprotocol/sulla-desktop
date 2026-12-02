@@ -58,7 +58,7 @@ export class DataDiskHealthParser {
     }
 
     // df's accounting can include reserved-block slack, but larger mismatches are malformed.
-    if ((BigInt(usedKiB) + BigInt(freeKiB)) * 20n > BigInt(totalKiB) * 21n) {
+    if ((BigInt(usedKiB) + BigInt(freeKiB)) * BigInt(20) > BigInt(totalKiB) * BigInt(21)) {
       return DataDiskHealthParser.unknown();
     }
 

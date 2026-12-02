@@ -469,9 +469,9 @@ function privateAddress(address: string): boolean {
   const expanded = expandIpv6(value);
   if (!expanded) return true;
   const first = expanded[0];
-  const first32 = (BigInt(expanded[0]) << 16n) | BigInt(expanded[1]);
+  const first32 = (BigInt(expanded[0]) << BigInt(16)) | BigInt(expanded[1]);
   // Accept only global-unicast 2000::/3 and reject documentation space.
-  return (first & 0xe000) !== 0x2000 || first32 === 0x20010db8n;
+  return (first & 0xe000) !== 0x2000 || first32 === BigInt(0x20010db8);
 }
 
 function expandIpv6(value: string): number[] | null {
