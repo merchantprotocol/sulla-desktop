@@ -27,7 +27,7 @@ export class FilesRequestPipeline {
 
   /** JSON bodies up to 20 MB, except the streamed upload routes. */
   readonly json:express.RequestHandler = (request, response, next) => FilesRequestPipeline.rawBodyPaths.includes(request.path) ||
-    /^\/v1\/fuse\/files\/[0-9a-f-]+\/content\/stream$/i.test(request.path) ? next() : this.jsonParser(request, response, next);
+    /^\/v1\/fuse\/files\/[0-9a-f-]+\/content\/stream(?:-cas)?$/i.test(request.path) ? next() : this.jsonParser(request, response, next);
 
   /** /healthz is open; audit events and /v1/local/* need the local service token; everything else a Files identity. */
   readonly authenticate = (request:RequestWithIdentity, response:express.Response, next:express.NextFunction) => {

@@ -270,6 +270,7 @@ class TransientRetryTests(unittest.TestCase):
 
         def request(path, method, body, headers):
             seen.update(headers)
+            seen["path"] = path
             return 200, {}, b'{"versionId":"v2","sourceHash":"h"}'
 
         api._request = request
@@ -277,6 +278,7 @@ class TransientRetryTests(unittest.TestCase):
             spool.write(b"hello")
             spool.flush()
             api._write_sync("f1", spool, 5, "v1", "base")
+        self.assertEqual(seen["path"], "/v1/fuse/files/f1/content-cas")
         self.assertEqual(seen["X-Sulla-Content-Hash"], "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
 
 

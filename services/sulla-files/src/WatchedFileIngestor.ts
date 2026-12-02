@@ -61,37 +61,19 @@ export class WatchedFileIngestor {
     const contentHash = whole.digest('hex'); if (old?.content_hash === contentHash) { await this.repository.refreshStat(collectionId, filePath, total, mtimeMs); return false }
     const renameFrom = !old ? missing.get(contentHash) : undefined; const manifestHash = createHash('sha256').update(JSON.stringify({ ids, size: total })).digest('hex');
     const prior = old ?? renameFrom;
-    const observed = await this.repository.fileAtPath(collectionId, prior?.path ?? filePath);
-    let expected:string | null = null;
-    if (prior) {
-      // Legacy watched state doesn't store a version id. Prove the last-synced local
-      // hash matches an immutable Files version, then CAS that version under row lock.
-      if (!observed || observed.id !== prior.file_id || observed.deleted_at || !observed.current_version_id)
-        throw new HttpError(409, 'Tracked Files source changed or was removed');
-      expected = observed.current_version_id;
-      const previous = await streamFileContent(this.db, this.config, this.store, observed.id, expected, undefined, new AbortController().signal);
-      const digest = createHash('sha256');
-      if (previous) for await (const chunk of previous.body) digest.update(chunk);
-      if (!previous || digest.digest('hex') !== prior.content_hash)
-        throw new HttpError(409, 'Tracked Files content and the last synced local version differ; reconcile before replacing');
-    } else if (observed && (observed.deleted_at || observed.manifest_hash !== manifestHash)) {
-      throw new HttpError(409, 'Tracked Files path already has independent content; reconcile before replacing');
-    }
+    const expected = prior ? await this.expectedWatchedVersion(prior) : null;
     const result = await this.transactions.run('watched-file-ingest', async client => {
       await lockStoredNamespace(client, collectionId);
-      let fileId:string | undefined = observed?.id;
-      await assertStoredFilePath(client, collectionId, filePath, fileId);
-      if (fileId && observed) {
-        const file = await this.repository.lockCurrentVersion(client, fileId);
-        if (!file || file.current_version_id !== observed.current_version_id || file.deleted_at ||
-            file.path !== (prior?.path ?? filePath) || file.collection_id !== collectionId)
-          throw new HttpError(409, 'Tracked Files content changed during ingest');
-        if (!prior) {
-          await this.repository.upsertState(client, { collectionId, path: filePath, fileId, contentHash, size: total, mtimeMs, rootId: root.id });
-          return;
-        }
+      let fileId:string;
+      await assertStoredFilePath(client, collectionId, filePath, prior?.file_id);
+      if (prior && expected) {
+        if (prior.collection_id !== collectionId || prior.root_id !== root.id) throw new HttpError(409, 'Tracked Files custody changed');
+        await this.lockWatchedBase(client, prior, expected);
+        fileId = prior.file_id;
         await this.repository.reopenForNewContent(client, fileId, filePath, mime(filePath), total);
       } else {
+        // Fresh scans may create a file but cannot adopt independent content, even
+        // if its bytes happen to match the local file in this scan.
         fileId = await this.repository.createFile(client, collectionId, filePath, this.config.userId, mime(filePath), total);
       }
       await this.repository.insertManifest(client, manifestHash, ids, total);
@@ -106,7 +88,6 @@ export class WatchedFileIngestor {
       await this.repository.upsertState(client, { collectionId, path: filePath, fileId, contentHash, size: total, mtimeMs, rootId: root.id });
       return { fileId, versionId };
     });
-    if (!result) return false;
     const { fileId, versionId } = result;
     this.indexer?.wake(); this.onVersionCommitted?.(collectionId); if (renameFrom) missing.delete(contentHash);
     if (root.primary && filePath.startsWith('Recordings/') && mime(filePath).startsWith('video/') && !/-(?:camera|mic|system-audio)\.[^/]+$/i.test(filePath)) {
@@ -115,11 +96,35 @@ export class WatchedFileIngestor {
     return true;
   }
 
-  /** The file left the tracked root: record a Trash version and forget its watched custody. */
+  /** Legacy watched state persists a SHA-256 of the last synced bytes, not a version id.
+   * Prove this exact immutable version has those bytes and carry its id into the lock. */
+  private async expectedWatchedVersion(prior:WatchedRow):Promise<string> {
+    const observed = await this.repository.fileAtPath(prior.collection_id, prior.path);
+    if (!observed || observed.id !== prior.file_id || observed.deleted_at || !observed.current_version_id)
+      throw new HttpError(409, 'Tracked Files source changed or was removed');
+    const previous = await streamFileContent(this.db, this.config, this.store, observed.id, observed.current_version_id, undefined, new AbortController().signal);
+    const digest = createHash('sha256');
+    if (previous) for await (const chunk of previous.body) digest.update(chunk);
+    if (!previous || digest.digest('hex') !== prior.content_hash)
+      throw new HttpError(409, 'Tracked Files content and the last synced local version differ; reconcile before replacing');
+    return observed.current_version_id;
+  }
+
+  private async lockWatchedBase(client:pg.PoolClient, prior:WatchedRow, expected:string):Promise<void> {
+    const file = await this.repository.lockCurrentVersion(client, prior.file_id);
+    const live = await this.repository.lockState(client, prior);
+    if (!file || file.current_version_id !== expected || file.deleted_at || file.path !== prior.path || file.collection_id !== prior.collection_id ||
+        !live || live.file_id !== prior.file_id || live.root_id !== prior.root_id || live.content_hash !== prior.content_hash)
+      throw new HttpError(409, 'Tracked Files content or its synced base changed during ingest');
+  }
+
+  /** The file left the tracked root: record a Trash version only at the proven synced head. */
   async softDelete(row:WatchedRow):Promise<void> {
+    const expected = await this.expectedWatchedVersion(row);
     await this.transactions.run('watched-file-trash', async client => {
-      const file = await this.repository.lockCurrentVersion(client, row.file_id); if (!file) return;
-      const versionId = await this.repository.createDeleteVersion(client, row, file.current_version_id, this.config.userId, this.config.deviceId);
+      await lockStoredNamespace(client, row.collection_id);
+      await this.lockWatchedBase(client, row, expected);
+      const versionId = await this.repository.createDeleteVersion(client, row, expected, this.config.userId, this.config.deviceId);
       await this.repository.trashFile(client, row, versionId);
     });
   }

@@ -50,6 +50,7 @@ export class FuseContentRoutes {
   ) {}
 
   register(app:express.Express):void {
+    app.get('/v1/fuse/write-capabilities', (_request, response) => response.json({ strictContentCas: 1 }));
     app.get('/v1/fuse/files/:id/content', async(request:RequestWithIdentity, response, next) => {
       const controller = new AbortController(); const abort = () => controller.abort();
       request.once('aborted', abort); response.once('close', abort);
@@ -73,7 +74,7 @@ export class FuseContentRoutes {
         else if (!controller.signal.aborted) response.destroy(error as Error);
       } finally { request.off('aborted',abort); response.off('close',abort) }
     });
-    app.put('/v1/fuse/files/:id/content/stream', async(request:RequestWithIdentity, response, next) => {
+    app.put(['/v1/fuse/files/:id/content/stream', '/v1/fuse/files/:id/content/stream-cas'], async(request:RequestWithIdentity, response, next) => {
       const uploadId=randomUUID();
       try {
         const file=await this.access.requireFile(request,request.params.id,'edit');
@@ -126,7 +127,7 @@ export class FuseContentRoutes {
         response.json({id:result.id,collectionId:result.collection_id,path:result.path,mime:result.mime,size:result.size,versionId:result.current_version_id,sourceHash:hash,mtimeMs:Date.now()});
       } catch(error) { next(error) }
     });
-    app.put('/v1/fuse/files/:id/content', express.raw({ type: '*/*', limit: '64mb' }), async(request:RequestWithIdentity, response, next) => { try {
+    app.put(['/v1/fuse/files/:id/content', '/v1/fuse/files/:id/content-cas'], express.raw({ type: '*/*', limit: '64mb' }), async(request:RequestWithIdentity, response, next) => { try {
       const routeStarted = performance.now();
       const match = request.header('if-match')?.match(/^"([0-9a-f-]+)"$/i)?.[1];
       const sourceHash = request.header('x-sulla-source-hash');

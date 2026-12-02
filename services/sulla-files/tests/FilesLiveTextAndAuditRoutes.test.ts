@@ -5,6 +5,7 @@
 
 // Characterizes the live text routes (LiveTextRoutes + LiveTextCoordinator) and the service audit-event
 // spool (AuditEventRoutes) moved out of app.ts, on the real app and a real Postgres.
+import { createHash } from 'node:crypto';
 import * as Automerge from '@automerge/automerge';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -73,6 +74,36 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='live-edit'", [fileId])).rows[0].n).toBe(1);
     const content = await fixture.request(`/v1/fuse/files/${ fileId }/content`);
     expect(content.body).toBe('edited live');
+  });
+
+  it('refuses a stale live flush after replacement, then saves new web and live edits without old state', async() => {
+    // risk: a CRDT session from a prior backing document must not resurrect replaced bytes.
+    const fileId = await fixture.createFile('live/external.md');
+    const text = 'body of live/external.md';
+    const url = `/v1/files/${ fileId }`;
+    const contentUrl = `/v1/fuse/files/${ fileId }/content`;
+    const opened = await fixture.request(`${ url }/live`, 'POST', { body: {} });
+    const peer = opened.body.peerId;
+    const client = await sync(fileId, peer, Automerge.init<TextDocument>(), Automerge.initSyncState());
+    const replacement = await fixture.request(contentUrl, 'PUT', { body: Buffer.from('external'),
+      headers: { 'content-type':'text/plain', 'if-match': `"${ opened.body.versionId }"`,
+        'x-sulla-source-hash': createHash('sha256').update(text).digest('hex') },
+    });
+    expect(replacement.status).toBe(200);
+    await sync(fileId, peer, editTextDocument(client.doc, 'obsolete edits'), client.state);
+    expect((await fixture.request(`${ url }/live/${ peer }`, 'DELETE')).status).toBe(409);
+    expect((await fixture.request(contentUrl)).body).toBe('external');
+    const web = await fixture.request(`${ url }/content`, 'PUT', {
+      body: { baseVersionId: replacement.body.versionId, content: 'external + web' },
+    });
+    expect(web).toMatchObject({ status:200, body:{ content:'external + web' } });
+    const fresh = await fixture.request(`${ url }/live`, 'POST', { body: {} });
+    expect(fresh.status).toBe(200);
+    const next = await sync(fileId, fresh.body.peerId, Automerge.init<TextDocument>(), Automerge.initSyncState());
+    expect(next.doc.text).toBe('external + web');
+    await sync(fileId, fresh.body.peerId, editTextDocument(next.doc, 'external + web + live'), next.state);
+    expect((await fixture.request(`${ url }/live/${ fresh.body.peerId }`, 'DELETE')).status).toBe(204);
+    expect((await fixture.request(contentUrl)).body).toBe('external + web + live');
   });
 
   it('spools service audit events behind the local token', async() => {

@@ -769,7 +769,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:preview':         (input: { fileId: string; versionId?: string; thumbnail?: boolean }) => { mime: string; data: Uint8Array };
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
   'sulla-files:history':         (input: { fileId: string }) => any[];
-  'sulla-files:restore-version': (input: { fileId: string; versionId: string }) => { ok: boolean; versionId: string };
+  'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId: string }) => { ok: boolean; versionId: string };
   'sulla-files:lifecycle': (input: { fileId: string; settings: import('@pkg/sulla-desktop/pages/files/types').FilesVersioningSettings }) => void;
   'sulla-files:checkout': (input: { fileId: string; force?: boolean }) => void;
   'sulla-files:checkin': (input: { fileId: string; versionId: string; kind: 'major' | 'minor'; comment: string; publish: boolean }) => void;

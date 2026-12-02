@@ -420,12 +420,12 @@ For appending notes, use `sulla files/append '{"path":"Projects/example/NOTES.md
 It adds exactly the supplied text, including any newline, to the current UTF-8
 content under the same CAS. It rereads and reapplies the suffix on conflicts.
 A lost response after an ambiguous network error is not a receipt: check the
-file before issuing another append. Do not use a read-plus-full-write or shell
+file before issuing another append. If the server loses its commit response, it returns `APPEND_OUTCOME_UNKNOWN`; the tool explicitly warns against a blind retry. The append API does not yet offer request deduplication. Do not use a read-plus-full-write or shell
 redirection for shared-file appends.
 
 The mount pins the base for each open handle. Configure editors that save via
 temporary file + rename-over to save in place on the mount, or use the Files
-editor: a POSIX rename does not provide the destination edit base, so the
+editor (open the document in Files and use its version-aware Save or live editor): a POSIX rename does not provide the destination edit base, so the
 mount refuses it and leaves the temporary file intact. Changes that depend on
 a prior read must keep their original editing session or use a version-checked
 API; a separate new open alone cannot carry that intent.
@@ -433,5 +433,9 @@ API; a separate new open alone cannot carry that intent.
 Release both Files API and FUSE revisions together. Verify the API SHA and FUSE
 SHA independently in `packaging/bundled-images.yaml` and in the running image
 identities after integration. Do not infer deployed behavior from a Desktop
-commit alone. An old API still admits old unversioned writes; an old mount
-against the corrected API can receive 428 on replace or truncate.
+commit alone. The new mount checks for `strictContentCas` before writable opens and commits
+only to CAS-specific URLs an old service does not accept. An old mount against
+the corrected API can receive 428 on replace, truncate or metadata updates.
+Old mount + old API remain unprotected: roll out the server first, then the mount.
+Virtual folder metadata YAML is read-only until aggregate edits can commit as one
+revision-checked transaction. Single xattr changes still use per-row CAS.

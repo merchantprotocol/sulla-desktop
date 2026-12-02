@@ -59,6 +59,11 @@ export class WatchedFolderRepository {
     await this.db.query('UPDATE watched_folder_state SET size=$3,mtime_ms=$4 WHERE collection_id=$1 AND path=$2', [collectionId, path, size, Math.trunc(mtimeMs)]);
   }
 
+  async lockState(client:pg.PoolClient, row:WatchedRow):Promise<WatchedRow | undefined> {
+    return (await client.query<WatchedRow>('SELECT * FROM watched_folder_state WHERE collection_id=$1 AND path=$2 FOR UPDATE',
+      [row.collection_id, row.path])).rows[0];
+  }
+
   async fileAtPath(collectionId:string, path:string):Promise<{ id:string; current_version_id:string | null; deleted_at:Date | null; manifest_hash:string | null } | undefined> {
     return (await this.db.query(`SELECT f.id,f.current_version_id,f.deleted_at,v.manifest_hash FROM files f LEFT JOIN file_versions v ON v.id=f.current_version_id
       WHERE f.collection_id=$1 AND f.path=$2`, [collectionId, path])).rows[0];

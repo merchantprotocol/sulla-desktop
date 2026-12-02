@@ -118,7 +118,7 @@ export interface FilesDataSource {
   listStars(collectionId:string):Promise<{ fileId?:string; folderPath?:string }[]>;
   setStar(collectionId:string, target:{ fileId?:string; folderPath?:string }, starred:boolean):Promise<void>;
   operate(action:'move' | 'copy', collectionId:string, items:{ fileId?:string; folderPath?:string; targetPath:string }[]):Promise<void>;
-  restoreVersion(fileId:string, versionId:string): Promise<void>;
+  restoreVersion(fileId:string, versionId:string, expectedVersionId:string): Promise<void>;
   keepConflictCopies?(file:FilesItem): Promise<void>;
   updateLifecycle?(fileId:string, settings:FilesVersioningSettings): Promise<void>;
   checkout?(fileId:string, force?:boolean): Promise<void>;

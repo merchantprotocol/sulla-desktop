@@ -9,7 +9,7 @@ import type express from 'express';
 import type pg from 'pg';
 
 import type { Config } from '../config.js';
-import type { TransactionRunner } from '../FilesTransaction.js';
+import { RetryableDatabaseError, type TransactionRunner } from '../FilesTransaction.js';
 import type { FilesAccessGate, RequestWithIdentity } from '../Http/FilesAccessGate.js';
 import { FilesRequestInput } from '../Http/FilesRequestInput.js';
 import { HttpError } from '../Http/HttpError.js';
@@ -118,7 +118,11 @@ export class AgentWriteRoutes {
       if (typeof text !== 'string' || !text.length || text.includes('\0')) throw new HttpError(400, 'Nonempty append text is required');
       const file = await this.append(request, request.params.id, Buffer.from(text, 'utf8'));
       response.status(201).json({ fileId: file.id, versionId: file.current_version_id, path: file.path });
-    } catch (error) { next(error) } });
+    } catch (error) {
+      if (error instanceof RetryableDatabaseError && error.commitOutcomeUnknown)
+        return response.status(503).json({ code: 'APPEND_OUTCOME_UNKNOWN', error: 'Append may have committed. Check the current document before attempting another append; do not retry blindly.' });
+      next(error);
+    } });
     app.post('/v1/agent-files/ensure', async(request:RequestWithIdentity, response, next) => { try {
       const actor = this.access.identity(request); if (!actor.jobId) throw new HttpError(400, 'job identity is required');
       const collection = await this.ensureCollection(request); response.status(201).json({ collectionId: collection.id });

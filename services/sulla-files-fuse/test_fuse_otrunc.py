@@ -78,7 +78,7 @@ class OTruncNoPrefetchTests(unittest.TestCase):
         self.assertEqual(api.reads, 0)
 
         asyncio.run(ops.write(info.fh, 0, b"new bytes"))
-        asyncio.run(ops.flush(info.fh))  # truncateOnly is cleared by the write, so flush commits
+        asyncio.run(ops.flush(info.fh))
         asyncio.run(ops.release(info.fh))
 
         self.assertEqual(api.reads, 0)
@@ -110,6 +110,40 @@ class OTruncNoPrefetchTests(unittest.TestCase):
         self.assertEqual(api.bases, [("v0", None)])
         self.assertEqual(api.writes, [])
 
+    # risk: a pending truncate on another handle is not a committed zero-length file.
+    def test_speculative_setattr_does_not_suppress_other_handles_truncate(self):
+        adapter, pyfuse3 = load_adapter()
+        api, ops, inode = make(adapter, b"base")
+        first = asyncio.run(ops.open(inode, os.O_RDWR, None))
+        flags = types.SimpleNamespace(update_size=True, update_mode=False, update_uid=False,
+                                      update_gid=False, update_atime=False, update_mtime=False)
+        asyncio.run(ops.setattr(inode, types.SimpleNamespace(st_size=0), flags, first.fh, None))
+        second = asyncio.run(ops.open(inode, os.O_WRONLY | os.O_TRUNC, None))
+        asyncio.run(ops.flush(second.fh))
+        asyncio.run(ops.release(second.fh))
+        self.assertEqual(api.writes, [b""])
+        ops.handles.pop(first.fh)["file"].close()
+
+    # risk: no write may be sent to a server that still merges buffered full replacements.
+    def test_old_service_rejects_buffered_and_truncating_writable_open_before_read(self):
+        adapter, pyfuse3 = load_adapter()
+        _, ops, inode = make(adapter, b"base")
+        api = adapter.FilesApi("http://old-files", "/unused")
+        requests = []
+        def send(path, method, *_args, **_kwargs):
+            requests.append((path, method))
+            missing = OSError(errno.ENOENT, "Unknown endpoint")
+            missing.status = 404
+            raise missing
+        api._send = send
+        ops.api = api
+        for flags in (os.O_RDWR, os.O_WRONLY | os.O_TRUNC):
+            with self.assertRaises(pyfuse3.FUSEError) as caught:
+                asyncio.run(ops.open(inode, flags, None))
+            self.assertEqual(caught.exception.errno, errno.EROFS)
+        self.assertEqual(requests, [("/v1/fuse/write-capabilities", "GET")] * 2)
+        self.assertEqual(ops.handles, {})
+
     # risk: data integrity. A non-truncating write-open must not fabricate content for an undecryptable chunk.
     def test_write_open_without_truncate_still_fails_with_eio_and_leaks_no_handle(self):
         adapter, pyfuse3 = load_adapter()
@@ -131,7 +165,7 @@ class OTruncNoPrefetchTests(unittest.TestCase):
         info = asyncio.run(ops.open(inode, os.O_WRONLY | os.O_TRUNC, None))
 
         self.assertEqual(api.reads, 0)
-        self.assertTrue(ops.handles[info.fh]["truncateOnly"])
+        self.assertTrue(ops.handles[info.fh]["dirty"])
         self.assertEqual(ops.handles[info.fh]["size"], 0)
 
     # risk: data integrity. An empty file truncated by O_TRUNC is not a write, so it must not create a version.
@@ -196,17 +230,13 @@ class VirtualMetadataOpenTests(unittest.TestCase):
         self.assertNotIn(info.fh, ops.handles)
 
     # risk: data integrity. O_TRUNC on the virtual node must open without NameError and leave an empty spool.
-    def test_opening_virtual_metadata_with_o_trunc_does_not_raise_and_empties_the_spool(self):
+    def test_unbased_virtual_metadata_replacement_is_read_only(self):
         adapter, pyfuse3, api, ops, inode = self._folder_metadata_node()
-
-        info = asyncio.run(ops.open(inode, os.O_WRONLY | os.O_TRUNC, None))
-
-        handle = ops.handles[info.fh]
-        self.assertEqual(api.reads, 0)
-        self.assertEqual(handle["size"], 0)
-        self.assertIsNotNone(handle["metadata"])
-        # Not released: the commit path for a truncated metadata document needs Files' metadata writer,
-        # which this stub does not model. The open itself is what this spec covers.
+        with self.assertRaises(pyfuse3.FUSEError) as caught:
+            asyncio.run(ops.open(inode, os.O_WRONLY | os.O_TRUNC, None))
+        self.assertEqual(caught.exception.errno, errno.EROFS)
+        self.assertEqual(api.writes, [])
+        self.assertEqual(ops.handles, {})
 
 
 if __name__ == "__main__":

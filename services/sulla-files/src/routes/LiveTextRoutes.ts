@@ -22,8 +22,8 @@ export class LiveTextRoutes {
       await this.access.visibleVersion(request,file,file.current_version_id);
       let editable=true;try{await this.access.requireFile(request,file.id,'edit')}catch(error){if((error as HttpError).status!==403)throw error;editable=false;}
       const actor=this.access.identity(request);
+      await this.live.open(request,file);
       if(editable)this.live.authorize(file.id,request);
-      if(!live.has(file.id)) await this.live.open(request,file);
       const peer=live.join(file.id,{owner:this.live.owner(request),editable,name:actor.agentId??actor.jobId??actor.userId,kind:actor.agentId||actor.jobId?'agent':'user'});
       response.json({...peer,versionId:file.current_version_id,events:`${liveBase(file.id)}/${peer.peerId}/events`});
     }catch(error){next(error)}});

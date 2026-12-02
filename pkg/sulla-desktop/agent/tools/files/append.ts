@@ -14,10 +14,15 @@ export class FilesAppendWorker extends FilesTool {
   protected async _validatedCall(input: AppendInput): Promise<ToolResponse> {
     const resolved = await this.resolvePath(input);
     if (!resolved?.fileId || resolved.kind !== 'file') throw new Error('Append requires an existing Files document');
-    const result = await this.containerJson(`/v1/agent-files/${ encodeURIComponent(resolved.fileId) }/append`, input, {
-      method: 'POST',
-      body: JSON.stringify({ text: input.text }),
-    });
-    return { successBoolean: true, responseString: JSON.stringify(result) };
+    try {
+      const result = await this.containerJson(`/v1/agent-files/${ encodeURIComponent(resolved.fileId) }/append`, input, {
+        method: 'POST',
+        body: JSON.stringify({ text: input.text }),
+      });
+      return { successBoolean: true, responseString: JSON.stringify(result) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Append not confirmed: ${ message } Check the current document before another append. Do not retry blindly.`, { cause: error });
+    }
   }
 }
