@@ -16,3 +16,26 @@ Both phases use 50 read-only sessions, 50,000 identical seeded rows, the baselin
 Each phase runs on its own temporary `postgres:16-alpine` container, sharing only the agent container's network namespace. There are no published ports, app data mounts, persistent data volumes, or restart policies. PostgreSQL data lives in tmpfs. The runner verifies the randomly generated database and user names before creating the fixture, and attempts to remove the database container in `finally`. No external database target or user-supplied SQL is accepted.
 
 Warm-up requests aren't counted. Replay sessions flush their statistics after each query and close before the collector samples the counters. The comparison rejects different fixture data, query hashes, result hashes or measurement windows. The primary counters are `human_decisions.seq_scan` and `human_decisions.seq_tup_read`; the report also includes index fetches and a database-level tuple count that includes PostgreSQL catalog reads.
+
+## Recorded replay — 2026-12-02 UTC
+
+PostgreSQL 16.16, seed `20261202`, 50,000 rows (2,500 open), 50 synthetic readers. Both phases returned the same 500 ordered records per request.
+
+| `human_decisions` metric | Baseline: 3s, original indexes | Candidate: 30s, migration applied |
+| --- | ---: | ---: |
+| Actual elapsed | 61.084 s | 60.000 s |
+| Ranked SELECT requests | 1,000 | 100 |
+| Sequential scan starts | 2,879 | 0 |
+| Sequential scan starts/min | 2,827.91 | 0 |
+| Sequential tuples read | 50,000,000 | 0 |
+| Sequential tuples read/min | 49,112,697.27 | 0 |
+| Index scans | 0 | 100 |
+| Heap tuples fetched through indexes | 0 | 50,000 |
+| Client query latency, p95 | 565.43 ms | 33.99 ms |
+
+Rates divide the raw counters by actual elapsed minutes; scan starts are PostgreSQL relation counters, not query counts. The candidate still fetched rows through the index. This one replay does not isolate the effects of polling and indexing or estimate production load.
+
+- Dataset fingerprint: `1703dd5ff8b0800e3597554568f7a1ba`
+- Ranked SQL SHA-256: `ce3b5825de519d7ce7d9520d09302c3686ccb910c320695f2e7d324283018262`
+- Ordered result SHA-256: `6711778bd96e14caddfa73b0bb333dcf261e47eb35267fdf5843d20fa441c0cc`
+- Migration source SHA-256: `0d3ccfd8c80f3de61a3e97b911c02e2f08e977e6a4cb5a4dc162d4fba57cf2d1`

@@ -126,7 +126,7 @@ class DecisionsSeqScanBenchmark {
       comparison,
       baseline: baselinePhase,
       candidate: candidatePhase,
-      statsLagPolicy: 'Each replay backend forces a stats flush and is closed before measurement; the collector calls pg_stat_clear_snapshot() and waits for two consecutive identical counter snapshots (10s maximum).',
+      statsLagPolicy: 'Each replay backend forces a stats flush and is closed before measurement; the collector calls pg_stat_clear_snapshot() and waits for two consecutive identical relation-counter snapshots (10s maximum).',
     };
   }
 }
