@@ -311,6 +311,8 @@ export class BrokerRequestPreparer {
   }
 
   async loadBrokerItem(input: BrokerExecuteRequest, host: string | null, bypassAgentPolicy = false, timeline?: CallTimeline): Promise<ItemRow> {
+    this.host.requireKeys();
+    const vaultGeneration = this.host.generation;
     const ref = input.ref ?? {};
     const scope = input.claims.credential_scope;
     const validateReference = () => {
@@ -338,17 +340,34 @@ export class BrokerRequestPreparer {
     else validateReference();
     const integrationRef = ref.integrationId ? `${ ref.integrationId }/${ ref.accountId ?? 'default' }` : null;
     const values = [input.claims.sub, ref.itemId ?? null, integrationRef];
-    const lookup = () => this.host.itemRepository.findBrokerCredential<ItemRow>(values);
-    const timedLookup = () => this.host.db.withPoolQuery
-      ? this.host.db.withPoolQuery(client => this.host.itemRepository.findBrokerCredential<ItemRow>(values, client), {
-        onPoolWait: elapsedMs => timeline?.recordDuration('credentialLookupPoolWaitMs', elapsedMs),
-        onQuery: elapsedMs => timeline?.recordDuration('credentialLookupQueryMs', elapsedMs),
-      })
-      : lookup();
-    const result = timeline
-      ? await timeline.measureAsync('credentialLookupMs', timedLookup)
-      : await timedLookup();
-    const item = result.rows[0];
+    const profile = this.host.profileContext;
+    const cacheKey = JSON.stringify({
+      profileId: profile.profileId,
+      profileGeneration: profile.generation.value,
+      principalId: input.claims.sub,
+      agentId: input.claims.agent_id,
+      operation: input.operation,
+      itemId: ref.itemId ?? null,
+      integrationRef,
+      host: host?.toLowerCase() ?? null,
+      repository: scope?.repository?.replace(/\.git$/i, '').toLowerCase() ?? null,
+      policyBypass: bypassAgentPolicy || isTrustedFilesCloudCall(input),
+    });
+    const load = async(): Promise<ItemRow | undefined> => {
+      this.host.requireGeneration(vaultGeneration);
+      const result = this.host.db.withPoolQuery
+        ? await this.host.db.withPoolQuery(client => this.host.itemRepository.findBrokerCredential<ItemRow>(values, client), {
+          onPoolWait: elapsedMs => timeline?.recordDuration('credentialLookupPoolWaitMs', elapsedMs),
+          onQuery: elapsedMs => timeline?.recordDuration('credentialLookupQueryMs', elapsedMs),
+        })
+        : await this.host.itemRepository.findBrokerCredential<ItemRow>(values);
+      return result.rows[0];
+    };
+    const read = () => this.host.credentialReadCache.getOrLoad(cacheKey, load);
+    const cached = timeline ? await timeline.measureAsync('credentialLookupMs', read) : await read();
+    timeline?.recordCredentialCacheOutcome(cached.cacheHit);
+    this.host.requireGeneration(vaultGeneration);
+    const item = cached.value;
     const validateItem = () => {
       const personal = item?.owner_user_id === input.claims.sub;
       // Local authority has only the personal user key in memory. It must never

@@ -6,6 +6,7 @@
 import { SubjectMemorySentModel } from '../database/models/SubjectMemorySentModel';
 import { WorkflowCheckpointModel } from '../database/models/WorkflowCheckpointModel';
 import { AgentJobRetentionRepository } from '../app/Repositories/AgentJobRetentionRepository';
+import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
 import { postgresClient } from '../database/PostgresClient';
 
@@ -47,7 +48,8 @@ export class DatabaseRetentionService {
       const deadline = Date.now() + 20_000;
       await this.drainBatches(() => this.sentLedger.deleteExpiredBatch(), 500, deadline);
       await this.drainBatches(() => WorkflowCheckpointModel.deleteExpiredBatch(), 250, deadline);
-      await this.agentJobs.drainExpired();
+      const deletedJobs = await this.agentJobs.drainExpired();
+      if (deletedJobs > 0) agentJobProvider.states.touch();
     } catch (error) {
       console.warn('[DatabaseRetention] Bounded retention pass failed:', error);
     } finally {

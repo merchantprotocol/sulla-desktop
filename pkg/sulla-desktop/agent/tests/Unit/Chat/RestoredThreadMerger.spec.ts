@@ -46,4 +46,33 @@ describe('a chat opened under an existing thread id', () => {
     chat.mergeCanonicalHistory([message('u1'), { id: asMessageId('r1'), kind: 'sulla', createdAt: 1, text: 'old reply' } as any]);
     expect(ids(chat.messages.value)).toEqual(['u1']);
   });
+
+  const REMOTE = { accountId: 'acc', workspaceId: 'ws', threadId: 'remote_1', deviceId: 'd1', name: 'iMac' };
+  const state = (over: Record<string, unknown> = {}, thread: Record<string, unknown> = {}) => ({
+    thread: { id: 't', title: 'Stored', messages: [], ...thread }, model: { id: 'opus' }, queue: [], staged: [], artifacts: [], ...over,
+  }) as any;
+
+  // risk: data loss — a remote binding the live chat set during the read was dropped by the merge.
+  it('keeps a remote binding the live chat set, and drops one it cleared', () => {
+    const bound = new RestoredThreadMerger().state(state(), state({ settingsPatch: { remote: REMOTE } }, { title: 'New chat' }));
+    expect(bound.thread.remote).toEqual(REMOTE);
+    expect(bound.thread.title).toBe('Stored');
+    expect(bound).not.toHaveProperty('settingsPatch');
+    const cleared = new RestoredThreadMerger().state(state({}, { remote: REMOTE }), state({ settingsPatch: { remote: null } }));
+    expect(cleared.thread).not.toHaveProperty('remote');
+  });
+
+  // risk: data loss — queued sends, staged attachments and artifacts made during the read were dropped or resurrected.
+  it('merges queue, staged and artifacts by id and keeps live removals removed', () => {
+    const stored = state({ queue: [message('q-old'), message('q-sent')], staged: [message('s-old')], artifacts: [message('a-old')] });
+    const live = state({
+      queue: [message('q-new')], staged: [message('s-new')], artifacts: [message('a-old', 'edited'), message('a-new')],
+      settingsPatch: { removed: { queue: ['q-sent'] } },
+    });
+    const merged = new RestoredThreadMerger().state(stored, live);
+    expect(ids(merged.queue)).toEqual(['q-old', 'q-new']);
+    expect(ids(merged.staged)).toEqual(['s-old', 's-new']);
+    expect(ids(merged.artifacts)).toEqual(['a-old', 'a-new']);
+    expect((merged.artifacts[0] as any).text).toBe('edited');
+  });
 });

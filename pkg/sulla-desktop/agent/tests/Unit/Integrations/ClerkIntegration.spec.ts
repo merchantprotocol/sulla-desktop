@@ -41,6 +41,7 @@ import { getMCPServerHost, MCPServerHost } from '../../../../main/MCPServerHost'
 import { toolRegistry } from '../../../tools/registry';
 import type { BaseThreadState } from '../../../nodes/Graph';
 import { startLocalToolTunnel, stopLocalToolTunnel, startRelayToolTunnel, stopRelayToolTunnel } from '../../../../main/relayToolTunnel';
+import type { RelayToolExecutionContext } from '../../../../runtime/relayProtocol';
 import { RelayToolTunnel } from '../../../../runtime/relayTunnelClient';
 import { ClerkApiRoute } from '../../../../main/ClerkApiRoute';
 import { configuredVaultBrokerProvider, LocalVaultBrokerClient } from '../../../../vault-broker';
@@ -74,6 +75,23 @@ const context = {
   scopes:           ['clerk/*'],
   credential_scope: { integration_id: 'clerk', account_id: 'default' },
 } as ToolExecutionContext;
+
+const relayToolContext: RelayToolExecutionContext = {
+  v: 1,
+  iss: 'sulla-desktop',
+  aud: 'sulla-tools',
+  sub: context.sub,
+  agent_id: context.agent_id,
+  pod_id: context.pod_id,
+  thread_id: context.thread_id,
+  job_id: context.job_id,
+  credential_scope: { integration_id: 'clerk', account_id: 'default' },
+  scopes: context.scopes,
+  iat: 0,
+  exp: context.exp,
+  jti: context.jti,
+  request_id: context.request_id,
+};
 
 const policy = { mode: 'agents', level: 'autofill', agents: [] as string[], sites: ['api.clerk.com'], expiresAt: null, askFirst: false, allowServerAgents: false };
 const ok = (body: unknown = {}): BrokerExecuteResponse => ({ status: 200, headers: {}, body });
@@ -537,7 +555,7 @@ describe('Clerk guarded egress', () => {
   it('E-A3: refuses a malformed approval summary from the vault before persisting a decision', async() => {
     const f = fixture();
     const { VaultApprovalRequiredError } = await import('../../../../vault-broker');
-    const approvalContext = {
+    const approvalContext: NonNullable<ConstructorParameters<typeof VaultApprovalRequiredError>[3]> = {
       selectedEnvironment: 'production',
       effectiveEnvironment: 'production',
       instanceId: 'ins_live',
@@ -545,7 +563,7 @@ describe('Clerk guarded egress', () => {
       path: '/v1/users/user_a',
       query: '',
       options: {},
-      requesterAgentId: context.agent_id,
+      requesterAgentId: context.agent_id ?? 'test-agent',
       jobId: context.job_id ?? null,
       threadId: context.thread_id ?? null,
       action: 'clerk_raw_request',
@@ -564,7 +582,7 @@ describe('Clerk guarded egress', () => {
   it('E-A3: refuses an unapproved field value from the vault before persisting a decision', async() => {
     const f = fixture();
     const { VaultApprovalRequiredError } = await import('../../../../vault-broker');
-    const approvalContext = {
+    const approvalContext: NonNullable<ConstructorParameters<typeof VaultApprovalRequiredError>[3]> = {
       selectedEnvironment: 'production',
       effectiveEnvironment: 'production',
       instanceId: 'ins_live',
@@ -572,7 +590,7 @@ describe('Clerk guarded egress', () => {
       path: '/v1/users/user_a',
       query: '',
       options: {},
-      requesterAgentId: context.agent_id,
+      requesterAgentId: context.agent_id ?? 'test-agent',
       jobId: context.job_id ?? null,
       threadId: context.thread_id ?? null,
       action: 'clerk_raw_request',
@@ -1135,13 +1153,17 @@ describe('Clerk guarded egress', () => {
     const server = new ChatCompletionsServer();
     server['apiToken'] = serviceBearer;
     const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
-      layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
+      layer.route?.path === '/internal/desktop-executor/:category/:tool')?.route?.stack[0]?.handle;
+    if (!endpoint) throw new Error('Desktop executor route handler is not registered');
     const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
-      const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
-        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
+      const req = Object.assign(proxyRequest(JSON.parse(String(init?.body))), {
+        params: { category, tool },
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)),
+      });
       const res = proxyResponse();
-      const result = await endpoint(req, res);
+      const result = await endpoint(req, res, () => {});
       return fetchedReply(res, result);
     } });
     try {
@@ -1220,13 +1242,17 @@ describe('Clerk guarded egress', () => {
     server['apiToken'] = serviceBearer;
     // Invoke the mounted private Express handler with serialized HTTP bytes, without listening or starting service storage.
     const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
-      layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
+      layer.route?.path === '/internal/desktop-executor/:category/:tool')?.route?.stack[0]?.handle;
+    if (!endpoint) throw new Error('Desktop executor route handler is not registered');
     const http = new HttpDesktopExecutor('http://fixture.invalid', serviceBearer, { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
-      const req = { params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
-        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) };
+      const req = Object.assign(proxyRequest(JSON.parse(String(init?.body))), {
+        params: { category, tool },
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)),
+      });
       const res = proxyResponse();
-      const result = await endpoint(req, res);
+      const result = await endpoint(req, res, () => {});
       return fetchedReply(res, result);
     } });
     const call = async(lease: string, session?: string) => {
@@ -2161,8 +2187,8 @@ describe('Desktop relay dispatch', () => {
     try {
       const execute = startRelayToolTunnel()!['options'].execute;
       const signal = new AbortController().signal;
-      expect(await execute(context, 'meta', 'fixture_ping', {}, signal)).toEqual({ success: true, result: 'pong' });
-      expect(await execute(context, 'clerk', 'fixture_ping', {}, signal)).toEqual({ success: true, result: 'pong' });
+      expect(await execute(relayToolContext, 'meta', 'fixture_ping', {}, signal)).toEqual({ success: true, result: 'pong' });
+      expect(await execute(relayToolContext, 'clerk', 'fixture_ping', {}, signal)).toEqual({ success: true, result: 'pong' });
       expect(load).toHaveBeenCalledTimes(2);
     } finally { stopRelayToolTunnel(); start.mockRestore(); vi.unstubAllEnvs(); }
   });
@@ -2260,17 +2286,43 @@ describe('Agent-local dispatch from container callers', () => {
     ['mismatched job', { ...caller, job_id: 'job-other' }],
     ['missing pod', { ...caller, pod_id: undefined }],
   ];
+  const relayCallerContext: RelayToolExecutionContext = {
+    v: 1,
+    iss: 'sulla-desktop',
+    aud: 'sulla-tools',
+    sub: binding.subject,
+    agent_id: binding.agentId,
+    pod_id: binding.podId,
+    thread_id: binding.threadId,
+    job_id: binding.jobId,
+    device_id: binding.deviceId,
+    scopes: ['*'],
+    iat: 0,
+    exp: Number.MAX_SAFE_INTEGER,
+    jti: 'fixture-relay-jti',
+    request_id: 'fixture-relay-request',
+  };
+  const relayCallers: [string, RelayToolExecutionContext][] = callers.map(([label, callerContext]) => [label, {
+    ...relayCallerContext,
+    pod_id: callerContext.pod_id,
+    job_id: callerContext.job_id,
+  }]);
 
   it('runs forwarded agent-local work only inside the verified calling container (private HTTP executor)', async() => {
     const server = new ChatCompletionsServer();
     server['apiToken'] = 'fixture-desktop';
     const endpoint = server['app'].router.stack.find((layer: { route?: { path?: string } }) =>
-      layer.route?.path === '/internal/desktop-executor/:category/:tool').route.stack[0].handle;
+      layer.route?.path === '/internal/desktop-executor/:category/:tool')?.route?.stack[0]?.handle;
+    if (!endpoint) throw new Error('Desktop executor route handler is not registered');
     const http = new HttpDesktopExecutor('http://fixture.invalid', 'fixture-desktop', { fetchImpl: async(url, init) => {
       const [, , , category, tool] = new URL(String(url)).pathname.split('/');
       const res = proxyResponse();
-      const result = await endpoint({ params: { category, tool }, socket: { remoteAddress: '127.0.0.1' },
-        headers: Object.fromEntries(new Headers(init?.headers)), body: JSON.parse(String(init?.body)) }, res);
+      const req = Object.assign(proxyRequest(JSON.parse(String(init?.body))), {
+        params: { category, tool },
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: Object.fromEntries(new Headers(init?.headers)),
+      });
+      const result = await endpoint(req, res, () => {});
       return fetchedReply(res, result);
     } });
     const decisions = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
@@ -2295,8 +2347,8 @@ describe('Agent-local dispatch from container callers', () => {
     try {
       const execute = startRelayToolTunnel()!['options'].execute;
       const signal = new AbortController().signal;
-      await expect(execute(caller, 'fs', 'runtime_probe', {}, signal)).resolves.toMatchObject({ success: true });
-      for (const [label, ctx] of callers) {
+      await expect(execute(relayCallerContext, 'fs', 'runtime_probe', {}, signal)).resolves.toMatchObject({ success: true });
+      for (const [label, ctx] of relayCallers) {
         const outcome = await execute(ctx, 'fs', 'runtime_probe', {}, signal).catch((error: Error) => ({ success: false, error: { code: (error as { reason?: string }).reason ?? error.message } }));
         expect(outcome, label).toMatchObject({ success: false });
       }
