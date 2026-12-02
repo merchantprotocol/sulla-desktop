@@ -1,0 +1,81 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { BlockerParentNotifier } from '../../../app/Services/BlockerParentNotifier';
+import type { AgentJobCheckinReceipt, AgentJobTaskTarget } from '../../../database/models/AgentJobMessagingModel';
+
+describe('BlockerParentNotifier', () => {
+  const receipt = (overrides: Partial<AgentJobTaskTarget> = {}): AgentJobCheckinReceipt => ({
+    target: {
+      jobId: 'child-job', taskIndex: 2, threadId: 'child-thread', parentJobId: 'parent-job',
+      parentThreadId: 'parent-thread', label: 'worker', ...overrides,
+    },
+    checkin: { step: 'blocked', summary: 'Waiting', blockers: ['Choose the schema'], filesTouched: [], createdAt: 10 },
+    blockersChanged: true,
+  });
+
+  it('routes one durable update to the exact open parent task without making a decision card', async() => {
+    // risk: isolation — a blocker must reach only the delegated task owning the parent thread.
+    const taskForThread = vi.fn(async(): Promise<AgentJobTaskTarget> => ({
+      jobId: 'parent-job', taskIndex: 4, threadId: 'parent-thread', jobStatus: 'parked', taskStatus: 'parked',
+    }));
+    const send = vi.fn(async(_input: { jobId: string; taskIndex: number; message: string; waitForWake: false }) => ({ successBoolean: true, responseString: '' }));
+    const notifier = new BlockerParentNotifier({ taskForThread }, { send });
+
+    await notifier.notify(receipt());
+
+    expect(taskForThread).toHaveBeenCalledTimes(1);
+    expect(taskForThread).toHaveBeenCalledWith('parent-thread');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith({
+      jobId: 'parent-job', taskIndex: 4,
+      message: expect.stringContaining('[Blocker update from worker (child-job task 2)] is blocked:'),
+      waitForWake: false,
+    });
+    expect(send.mock.calls[0][0].message).toContain('- Choose the schema');
+  });
+
+  it('keeps the check-in status-only when there is no parent job', async() => {
+    // risk: routing — root workers must not fall back to a human or fabricate a parent recipient.
+    const taskForThread = vi.fn();
+    const send = vi.fn();
+    const notifier = new BlockerParentNotifier({ taskForThread }, { send });
+
+    await notifier.notify(receipt({ parentJobId: null }));
+
+    expect(taskForThread).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not route to a sibling task with a different parent thread', async() => {
+    // risk: isolation — a stale or mismatched thread lookup must not deliver to a sibling agent.
+    const taskForThread = vi.fn(async(): Promise<AgentJobTaskTarget> => ({
+      jobId: 'parent-job', taskIndex: 3, threadId: 'sibling-thread', jobStatus: 'running', taskStatus: 'running',
+    }));
+    const send = vi.fn();
+    const notifier = new BlockerParentNotifier({ taskForThread }, { send });
+
+    await notifier.notify(receipt());
+
+    expect(taskForThread).toHaveBeenCalledTimes(1);
+    expect(taskForThread).toHaveBeenCalledWith('parent-thread');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not route when the parent thread resolves to a different job', async() => {
+    // risk: isolation — parentThreadId and parentJobId must identify the same exact task.
+    const taskForThread = vi.fn(async(): Promise<AgentJobTaskTarget> => ({
+      jobId: 'sibling-job', taskIndex: 4, threadId: 'parent-thread', jobStatus: 'running', taskStatus: 'running',
+    }));
+    const send = vi.fn();
+    const notifier = new BlockerParentNotifier({ taskForThread }, { send });
+
+    await notifier.notify(receipt());
+
+    expect(taskForThread).toHaveBeenCalledWith('parent-thread');
+    expect(send).not.toHaveBeenCalled();
+  });
+});
