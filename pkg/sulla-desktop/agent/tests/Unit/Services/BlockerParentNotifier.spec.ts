@@ -78,4 +78,21 @@ describe('BlockerParentNotifier', () => {
     expect(taskForThread).toHaveBeenCalledWith('parent-thread');
     expect(send).not.toHaveBeenCalled();
   });
+
+  it('retries an identical blocker check-in after send failure even when blockersChanged is false', async() => {
+    // risk: liveness — report_progress persists the failed attempt, so the retry may be marked unchanged.
+    const taskForThread = vi.fn(async(): Promise<AgentJobTaskTarget> => ({
+      jobId: 'parent-job', taskIndex: 4, threadId: 'parent-thread', jobStatus: 'parked', taskStatus: 'parked',
+    }));
+    const send = vi.fn(async(_input: { jobId: string; taskIndex: number; message: string; waitForWake: false }) => ({ successBoolean: true, responseString: '' }));
+    send.mockRejectedValueOnce(new Error('queue unavailable'));
+    const notifier = new BlockerParentNotifier({ taskForThread }, { send });
+    const firstCheckin = receipt();
+
+    await expect(notifier.notify(firstCheckin)).rejects.toThrow('queue unavailable');
+    await expect(notifier.notify({ ...firstCheckin, blockersChanged: false })).resolves.toBeUndefined();
+
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
+  });
 });

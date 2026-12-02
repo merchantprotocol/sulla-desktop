@@ -12,7 +12,7 @@ export interface BlockerParentMessageSender {
   send(input: { jobId: string; taskIndex: number; message: string; waitForWake: false }): Promise<{ successBoolean: boolean; responseString: string }>;
 }
 
-/** Delivers changed child blockers only to the exact delegated task that owns the parent thread. */
+/** Routes non-empty child blocker updates and retries only to the task owning the parent thread. */
 export class BlockerParentNotifier {
   constructor(
     private readonly tasks: BlockerParentTaskResolver,
@@ -22,7 +22,7 @@ export class BlockerParentNotifier {
   async notify(receipt: AgentJobCheckinReceipt): Promise<void> {
     const { target, checkin } = receipt;
     const { parentJobId, parentThreadId } = target;
-    if (!receipt.blockersChanged || checkin.blockers.length === 0 || !parentJobId || !parentThreadId) return;
+    if (checkin.blockers.length === 0 || !parentJobId || !parentThreadId) return;
 
     const parent = await this.tasks.taskForThread(parentThreadId);
     if (!parent || parent.jobId !== parentJobId || parent.threadId !== parentThreadId ||
