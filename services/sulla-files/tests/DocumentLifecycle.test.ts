@@ -41,7 +41,7 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
 
   beforeAll(async() => {
     await admin.query(`CREATE SCHEMA ${ schema }`);
-    for (const name of ['001_sulla_files.sql', '024_document_lifecycle.sql', '030_system_areas.sql', '035_files_publish_requests.sql', '074_decision_publication_receipts.sql']) await pool.query(migration(name));
+    for (const name of ['001_sulla_files.sql', '012_legacy_import.sql', '024_document_lifecycle.sql', '030_system_areas.sql', '035_files_publish_requests.sql', '074_decision_publication_receipts.sql']) await pool.query(migration(name));
   });
   afterAll(async() => { await pool.end(); await admin.query(`DROP SCHEMA IF EXISTS ${ schema } CASCADE`); await admin.end() });
   beforeEach(async() => {
