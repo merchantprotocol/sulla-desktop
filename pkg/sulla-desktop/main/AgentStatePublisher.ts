@@ -10,6 +10,7 @@ import type { ActivityDiagnosticPort } from '@pkg/agent/services/ActivityDiagnos
 import { AgentModelStatusRegistry } from '@pkg/agent/services/AgentModelStatusRegistry';
 import { RunActivity } from '@pkg/agent/services/RunActivity';
 import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { AgentStateSnapshotRevisionOrder } from '@pkg/services/agentState/AgentStateSnapshotRevisionOrder';
 
 export interface AgentStateActivitySource {
   onChange(listener: (keys: readonly string[]) => void): () => void;
@@ -82,7 +83,12 @@ export class AgentStatePublisher {
       const snapshot = await this.snapshot();
       if (this.disposed) return;
       // An IPC reader may have started before the change that scheduled this publish.
-      if (snapshot.version < this.states.version) this.dirty = true;
+      // Never label its old rows as the current generation; the coalesced trailing
+      // build will use a fresh token and the current durable-read cache version.
+      if (AgentStateSnapshotRevisionOrder.sourceGeneration(snapshot) < this.states.version) {
+        this.dirty = true;
+        return;
+      }
       // Finished rows stay in snapshots; only live ones are traced so cleared keys are not re-added.
       for (const row of snapshot.rows) if (AgentStatePublisher.liveStates.has(row.state)) this.diagnostics.publishRow(`${ row.jobId }#${ row.taskIndex }`, row.actionCount ?? 0, snapshot.version);
       for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send(AGENT_STATE_CHANGED_EVENT, snapshot);

@@ -33,6 +33,7 @@ const DEFAULT_CONFIG: AgentProjectionConfig = { quietAfterMs: 5 * 60_000, termin
 export class AgentStateProjector {
   private readonly config: AgentProjectionConfig;
   private inFlight?: Promise<AgentStateSnapshot>;
+  private snapshotSequence = 0;
   constructor(private readonly states: AgentStateService, private readonly telemetry: AgentStateTelemetry,
     private readonly clock: () => number = Date.now, config: Partial<AgentProjectionConfig> = {},
     private readonly activity = new AgentTaskActivityProjector({ lastActivityAt: () => undefined }, clock, config.quietAfterMs ?? DEFAULT_CONFIG.quietAfterMs),
@@ -51,12 +52,12 @@ export class AgentStateProjector {
   }
 
   private async buildSnapshot(): Promise<AgentStateSnapshot> {
+    // Capture both parts of the ordering token before any durable read can yield.
+    // Every joiner shares this build and therefore the same source generation/sequence.
+    const sourceGeneration = this.states.version;
+    const sequence = ++this.snapshotSequence;
     // Bounded read that never waits on container inventory; includes ancestors so root threads resolve.
     const jobs = await this.states.jobsForProjection(this.config.terminalTtlMs * 5);
-    // A change while telemetry loads must retain its own later version so the
-    // renderer can accept the following snapshot instead of discarding it.
-    const version = this.states.version;
-    const now = this.clock();
     const jobIds = [...new Set(jobs.map(job => job.jobId))];
     const agentIds = [...new Set(jobs.flatMap(job => job.tasks.map(task => task.agentId).filter(Boolean)))];
     const [latestByJob, answeredByJob] = await Promise.all([
@@ -66,6 +67,21 @@ export class AgentStateProjector {
     const launchableAgentIds = this.launchCapabilities
       ? await this.launchCapabilities.launchableAgentIds(agentIds).catch(() => new Set<string>())
       : new Set<string>();
+    // Keep the legacy serial fallback, but finish every asynchronous enrichment
+    // before applying the display-window cutoff to terminal rows.
+    const latestByTask = new Map<string, AgentTaskCheckin | null>();
+    if (!latestByJob) {
+      const enrichmentStartedAt = this.clock();
+      for (const job of jobs) for (const [taskIndex, task] of job.tasks.entries()) {
+        const endedAt = task.finishedAt ?? job.finishedAt;
+        // Old ancestry/stranded rows remain in the lineage maps, but should not
+        // trigger serial telemetry reads once their terminal display window passed.
+        if (endedAt && enrichmentStartedAt - endedAt > this.config.terminalTtlMs) continue;
+        latestByTask.set(`${ job.jobId }:${ taskIndex }`, await this.telemetry.latest(job.jobId, taskIndex));
+      }
+    }
+    // A terminal row can age out while either the durable read or enrichment waits.
+    const now = this.clock();
     const jobById = new Map(jobs.map(job => [job.jobId, job]));
     const taskByKey = new Map(jobs.flatMap(job => job.tasks.map((task, taskIndex) => [`${ job.jobId }:${ taskIndex }`, task] as const)));
     const waitingByThread = new Map<string, number>();
@@ -82,7 +98,7 @@ export class AgentStateProjector {
       const lineage = this.lineage(job, jobById, taskByKey);
       const checkin = latestByJob
         ? latestByJob[job.jobId]?.[taskIndex] ?? null
-        : await this.telemetry.latest(job.jobId, taskIndex);
+        : latestByTask.get(`${ job.jobId }:${ taskIndex }`) ?? null;
       const live = this.states.isLive(job, task);
       const { lastActivityAt, actionCount, state, runtimeAlive, lastAction } = this.taskActivity(job, task, taskIndex, checkin, answeredByJob?.[job.jobId]?.[taskIndex] ?? null, now);
       const stoppedBy = task.stoppedBy ?? job.stoppedBy;
@@ -111,7 +127,12 @@ export class AgentStateProjector {
         runtimeAlive,
         canMessage: live, canStop: live, canOpen: Boolean(task.threadId) });
     }
-    return { version, generatedAt: new Date(now).toISOString(), rows };
+    return {
+      version: sourceGeneration,
+      revision: { sourceGeneration, sequence },
+      generatedAt: new Date(now).toISOString(),
+      rows,
+    };
   }
 
   taskActivity(job: AgentJob, task: AgentJobTask, taskIndex: number, checkin: AgentTaskCheckin | null, answeredAt: number | null, now = this.clock()) {
