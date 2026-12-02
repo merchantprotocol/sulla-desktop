@@ -117,9 +117,9 @@ watch([drawer, () => props.slug], () => {
   min-width: 0;
   box-sizing: border-box;
   align-self: start;
-  border: 1px solid var(--uc-line);
+  border: 1px solid var(--border-subtle);
   border-radius: 12px;
-  background: var(--uc-card);
+  background: var(--bg-elevated);
   padding: 16px;
   overflow-wrap: anywhere;
 }
@@ -127,15 +127,15 @@ header, .row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px
 header { justify-content: space-between; }
 header > div { flex: 1; min-width: 0; }
 h2 { margin: 0; font-size: 18px; }
-small, p { color: var(--uc-muted); }
+small, p { color: var(--text-muted); }
 p { margin: 0 0 4px; }
-section { border-top: 1px solid var(--uc-line); margin-top: 12px; padding-top: 10px; }
+section { border-top: 1px solid var(--border-subtle); margin-top: 12px; padding-top: 10px; }
 strong, label { display: block; font-size: 12px; margin-bottom: 5px; }
 button, select {
   font: inherit;
-  color: var(--uc-text);
-  background: var(--uc-card);
-  border: 1px solid var(--uc-line-strong);
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   min-height: 30px;
   max-width: 100%;
@@ -146,6 +146,6 @@ select { width: 100%; }
 .model-status { display: block; margin-top: 5px; }
 .on, .off { font-weight: 600; }
 .on { color: var(--status-success); }
-.off { color: var(--status-danger); }
-.open { display: block; margin: 14px 0 4px; color: var(--uc-accent); }
+.off { color: var(--status-error); }
+.open { display: block; margin: 14px 0 4px; color: var(--accent); }
 </style>
