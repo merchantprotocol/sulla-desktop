@@ -52,7 +52,32 @@ describe('AgentStateProjector concurrent reads', () => {
     expect(jobs).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps an older snapshot version while telemetry waits so a trailing update remains usable', async() => {
+  it('captures a shared ordered token before the durable read and advances it on a fresh build', async() => {
+    // risk: a durable write can land while the first query waits and old rows can be labeled current.
+    const pending = deferred<AgentJob[]>();
+    const jobs = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue([]);
+    const states = { jobsForProjection: jobs, version: 1 } as unknown as AgentStateService;
+    const projector = new AgentStateProjector(states, { latest: async() => null });
+
+    const first = projector.snapshot();
+    const joiner = projector.snapshot();
+    expect(joiner).toBe(first);
+    expect(jobs).toHaveBeenCalledTimes(1);
+    states.version = 2;
+    pending.resolve([]);
+
+    const [joinedSnapshot, firstSnapshot] = await Promise.all([joiner, first]);
+    expect(joinedSnapshot.revision).toEqual({ sourceGeneration: 1, sequence: 1 });
+    expect(firstSnapshot.revision).toEqual(joinedSnapshot.revision);
+    expect(firstSnapshot.version).toBe(1);
+
+    const fresh = await projector.snapshot();
+    expect(fresh.revision).toEqual({ sourceGeneration: 2, sequence: 2 });
+    expect(fresh.version).toBe(2);
+    expect(jobs).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the build-start source generation while telemetry waits and exposes a newer following revision', async() => {
     const pendingTelemetry = deferred<null>();
     const latest = vi.fn().mockReturnValueOnce(pendingTelemetry.promise).mockResolvedValue(null);
     const states = { jobsForProjection: vi.fn().mockResolvedValue([activeJob]), version: 1, isLive: () => true };
@@ -63,7 +88,8 @@ describe('AgentStateProjector concurrent reads', () => {
     expect(projector.snapshot()).toBe(first);
     pendingTelemetry.resolve(null);
     expect((await first).version).toBe(1);
+    expect((await first).revision).toEqual({ sourceGeneration: 1, sequence: 1 });
 
-    expect((await projector.snapshot()).version).toBe(2);
+    expect(await projector.snapshot()).toMatchObject({ version: 2, revision: { sourceGeneration: 2, sequence: 2 } });
   });
 });
