@@ -19,7 +19,7 @@ images:
   - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-f71d5e7a6567641778ca6ec89e38dc74a43aa630 }
   - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-4c6957c6f09f258f7f7757dd6092ffa603218ff2 }
   - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-3678da58ca7ba424711cb75956cf04109e84e42b }
-  - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-4b20233d2b50ba460a263bb352b3f9eb5cf7c21c }
+  - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-73143c28b25b5ecb0b68b4bda1804e3f2426406e }
   - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:latest }
   - { name: sulla-threat-proxy, source: ghcr.io/merchantprotocol/sulla-threat-proxy:sha-e2628eb3c0735cb92e15d4c8fcb0c394b640f661 }
   - { name: sulla-python-runtime, source: ghcr.io/merchantprotocol/sulla-python-runtime:latest }

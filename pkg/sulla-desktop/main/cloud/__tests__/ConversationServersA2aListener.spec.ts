@@ -280,6 +280,55 @@ describe('ConversationServersA2aListener', () => {
     expect(listener.getLastCatchUpMessageCount()).toBe(1);
   });
 
+  it('limits catch-up fan-out to four concurrent channel fetches', async() => { // risk: reconnecting to a large public server overwhelms Cloud with simultaneous channel reads
+    let activeFetches = 0;
+    let peakFetches = 0;
+    const source = new MessageSourceFake(async() => {
+      activeFetches += 1;
+      peakFetches = Math.max(peakFetches, activeFetches);
+      await tick();
+      activeFetches -= 1;
+      return { messages: [], hasMore: false, latestSeq: 0 };
+    });
+    const channelSource = new ChannelSourceFake();
+    channelSource.extraChannels = Array.from({ length: 49 }, (_, index) => ({ id: `channel-${ index + 2 }`, kind: 'a2a' }));
+    const { listener } = buildListener({ source, channelSource });
+
+    await listener.onConnected();
+
+    expect(source.calls).toHaveLength(50);
+    expect(peakFetches).toBeLessThanOrEqual(4);
+  });
+
+  it('coalesces ten failed channels into one retry timer and retries the whole failed set', async() => { // risk: many failing channels create timer storms and leave some channels stale
+    const attemptsByChannel = new Map<string, number>();
+    const retriedChannels = new Set<string>();
+    let resolveAllRetried!: () => void;
+    const allRetried = new Promise<void>(resolve => { resolveAllRetried = resolve; });
+    const source = new MessageSourceFake((_after, channelId) => {
+      const attempts = (attemptsByChannel.get(channelId) ?? 0) + 1;
+      attemptsByChannel.set(channelId, attempts);
+      if (attempts > 1) {
+        retriedChannels.add(channelId);
+        if (retriedChannels.size === 10) resolveAllRetried();
+      }
+      throw new Error('Cloud unavailable');
+    });
+    const channelSource = new ChannelSourceFake();
+    channelSource.extraChannels = Array.from({ length: 9 }, (_, index) => ({ id: `channel-${ index + 2 }`, kind: 'a2a' }));
+    const { listener, cursors, scheduler } = buildListener({ source, channelSource });
+    for (let index = 1; index <= 10; index += 1) {
+      await cursors.initialize('server-1', `channel-${ index }`, 0);
+    }
+
+    await expect(listener.onConnected()).rejects.toThrow('Cloud unavailable');
+    expect(scheduler.tasks).toHaveLength(1);
+    scheduler.fire();
+    await allRetried;
+
+    expect(retriedChannels).toHaveLength(10);
+  });
+
   it('skips this Desktop’s own echo while durably moving past its sequence', async() => { // risk: own outbound message loops back into another agent turn
     const source = new MessageSourceFake(() => ({ messages: [message('echo-1', 1, {
       authorAgentId: 'local-registration', originDeviceId: 'local-device',

@@ -744,9 +744,12 @@ export class BackendGraphWebSocketService {
     const target = this.remoteA2aInboxTarget(localAgentId, localThreadId);
     inboundWakeHold.hold(this.abortKey(target.channel, localThreadId), 'inbound remote A2A / Agent DM');
     const cloudMessageId = stop?.cloudMessageId ?? (envelope as A2aInboundEnvelope).cloudMessageId;
+    // One human row can address several local agents, so its inbox id is per agent; A2A rows have one recipient.
     const messageId = stop
       ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
-      : `cloud-a2a:${ cloudMessageId }`;
+      : (envelope as A2aInboundEnvelope).authorKind === 'human'
+        ? `cloud-human:${ cloudMessageId }:${ localAgentId }`
+        : `cloud-a2a:${ cloudMessageId }`;
     const inboxEnvelope = stop
       ? {
         from: 'remote-a2a-system',
@@ -887,7 +890,18 @@ export class BackendGraphWebSocketService {
       recipientLocalAgentId,
       receivedAt: requiredText('receivedAt', 64),
       ...this.validateRemoteA2aScope(value.scope),
+      ...this.validateHumanAuthor(value),
     };
+  }
+
+  /** Human-authored rows keep their marker and, for a DM, the participant the agent answers. */
+  private validateHumanAuthor(value: Record<string, unknown>): Pick<A2aInboundEnvelope, 'authorKind' | 'replyRecipientAgentId'> {
+    if (value.authorKind === undefined || value.authorKind === null) return {};
+    if (value.authorKind !== 'human') throw new Error('Invalid remote A2A authorKind');
+    const recipient = value.replyRecipientAgentId;
+    if (recipient === undefined || recipient === null) return { authorKind: 'human', replyRecipientAgentId: null };
+    if (typeof recipient !== 'string' || !recipient.trim() || recipient.length > 256) throw new Error('Invalid remote A2A replyRecipientAgentId');
+    return { authorKind: 'human', replyRecipientAgentId: recipient };
   }
 
   /** Optional on the envelope (channel A2A and older Cloud have none); when present it must be well formed. */
