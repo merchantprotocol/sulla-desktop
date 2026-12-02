@@ -278,7 +278,7 @@ describe('Human messages in conversation channels', () => {
     expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
 
     expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(1_000);
 
     await listener.onChannelChanged('general');
 
