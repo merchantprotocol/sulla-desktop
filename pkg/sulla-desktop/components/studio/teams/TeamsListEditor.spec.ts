@@ -86,7 +86,7 @@ describe('Teams model availability projection', () => {
     const stagedGraph = new TeamsGraphLayout(stagedIndex.graphAgents, stagedIndex.memberships);
 
     expect(stagedIndex.agents[0]).toMatchObject({
-      modelId: 'new-choice', modelLabel: 'Claude Opus 5.5 through Claude Code', modelChipLabel: 'Opus 5.5',
+      modelId: 'new-choice', modelLabel: 'claude-opus-5-5 through Claude Code', modelChipLabel: 'Opus 5.5',
       modelAvailability: undefined, modelPending: true,
     });
     expect(stagedGraph.byId.get('worker')).toMatchObject({ modelChipLabel: 'Opus 5.5', modelPending: true });
@@ -138,7 +138,7 @@ describe('Teams page directory', () => {
 
     expect(requests).toEqual([{ teams: true, strict: true }]);
     expect(snapshot.agents[0]).toMatchObject({
-      slug: 'configured', modelId: 'connected-provider/model-id', modelLabel: 'Model through Connected',
+      slug: 'configured', modelId: 'connected-provider/model-id', modelLabel: 'model-id through Connected',
       modelChipLabel: 'Model', modelAvailability: 'ready', canCall: ['gone'],
     });
     expect(snapshot.modelsByAgent.configured).toEqual([{

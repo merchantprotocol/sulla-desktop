@@ -63,6 +63,6 @@ export class TeamsEditOverlay {
     const fullModelName = modelName(routing, provider, model);
     const fullProviderName = providerName(routing, provider);
 
-    return { full: `${fullModelName} through ${fullProviderName}`, chip: shortModelName(fullModelName) };
+    return { full: `${model} through ${fullProviderName}`, chip: shortModelName(fullModelName) };
   }
 }
