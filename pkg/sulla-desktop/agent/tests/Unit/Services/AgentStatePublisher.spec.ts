@@ -125,12 +125,11 @@ describe('AgentStatePublisher', () => {
     await requested;
     await vi.advanceTimersByTimeAsync(10);
     expect(read).toHaveBeenCalledTimes(2);
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0][1].version).toBe(states.version);
+    expect(send.mock.calls.map(call => call[1].version)).toEqual([1, states.version]);
     publisher.dispose();
   });
 
-  it('retries an older IPC snapshot when the change arrived before publish started', async() => {
+  it('publishes an older IPC snapshot with its captured revision before retrying the latest', async() => {
     vi.useFakeTimers();
     const states = new AgentStateService(new PublisherStore([]), { jobs: new Map() }, () => 1);
     const projector = new AgentStateProjector(states, { latest: async() => null });
@@ -147,12 +146,16 @@ describe('AgentStatePublisher', () => {
     await requested;
     await vi.advanceTimersByTimeAsync(10);
     expect(read).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls.map(call => call[1].version)).toEqual([states.version]);
+    expect(send.mock.calls.map(call => call[1].version)).toEqual([1, states.version]);
+    expect(send.mock.calls.map(call => call[1].revision)).toEqual([
+      undefined,
+      { sourceGeneration: states.version, sequence: 1 },
+    ]);
     publisher.dispose();
   });
 
-  it('suppresses an IPC read that began before a durable write and sends one fresh trailing snapshot', async() => {
-    // risk: stale rows are published as current when a scheduled refresh joins an older IPC read.
+  it('publishes an old IPC read honestly then sends one fresh trailing snapshot after a durable write', async() => {
+    // risk: relabeling old rows as current misleads renderer ordering and hides a durable transition.
     vi.useFakeTimers();
     vi.setSystemTime(new Date(10_000));
     const initial = makeJob('publish-race', 'publish-race-thread');
@@ -181,12 +184,17 @@ describe('AgentStatePublisher', () => {
     expect(staleIpc.revision).toEqual({ sourceGeneration: initialGeneration, sequence: 1 });
     expect(staleIpc.rows[0].state).toBe('working');
     await vi.advanceTimersByTimeAsync(0);
-    expect(send).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1]).toMatchObject({
+      version: initialGeneration,
+      revision: { sourceGeneration: initialGeneration, sequence: 1 },
+      rows: [expect.objectContaining({ jobId: initial.jobId, state: 'working' })],
+    });
 
     await vi.advanceTimersByTimeAsync(10);
     expect(durableReads).toHaveBeenCalledTimes(2);
-    expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0][1]).toMatchObject({
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toMatchObject({
       version: currentGeneration,
       revision: { sourceGeneration: currentGeneration, sequence: 2 },
       rows: [expect.objectContaining({ jobId: initial.jobId, state: 'parked' })],
@@ -218,16 +226,73 @@ describe('AgentStatePublisher', () => {
     const first = await ipcPending;
     expect(first.revision?.sourceGeneration).toBe(initialGeneration);
     await vi.advanceTimersByTimeAsync(0);
-    expect(send).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1]).toMatchObject({
+      version: initialGeneration,
+      revision: { sourceGeneration: initialGeneration, sequence: 1 },
+    });
 
     await vi.advanceTimersByTimeAsync(10);
     expect(latestForJobs).toHaveBeenCalledTimes(2);
     expect(durableReads).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0][1]).toMatchObject({
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toMatchObject({
       version: currentGeneration,
       revision: { sourceGeneration: currentGeneration, sequence: 2 },
     });
+    publisher.dispose();
+  });
+
+  it('publishes increasing revisions through slow builds, then settles on one latest push without extra durable reads', async() => {
+    // risk: transient activity that outpaces serial projection builds starves every renderer push.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(25_000));
+    const store = new PublisherStore([makeJob('starving-publisher', 'starving-thread')]);
+    const durableReads = vi.spyOn(store, 'jobsForList');
+    const states = new AgentStateService(store, { jobs: new Map() }, () => 25_000);
+    const telemetry = [deferred<Record<string, Record<number, null>>>(), deferred<Record<string, Record<number, null>>>(), deferred<Record<string, Record<number, null>>>()];
+    let telemetryIndex = 0;
+    const latestForJobs = vi.fn(() => telemetry[telemetryIndex++].promise);
+    const projector = new AgentStateProjector(states, { latest: async() => null, latestForJobs }, () => Date.now());
+    const publisher = new AgentStatePublisher(states, projector, 10);
+    publisher.register();
+
+    states.notifyPresentationChange();
+    const firstGeneration = states.version;
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledTimes(1));
+    states.notifyPresentationChange();
+    const secondGeneration = states.version;
+    telemetry[0].resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1].revision).toEqual({ sourceGeneration: firstGeneration, sequence: 1 });
+
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledTimes(2));
+    states.notifyPresentationChange();
+    const latestGeneration = states.version;
+    telemetry[1].resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1].revision).toEqual({ sourceGeneration: secondGeneration, sequence: 2 });
+
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledTimes(3));
+    telemetry[2].resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][1].revision).toEqual({ sourceGeneration: latestGeneration, sequence: 3 });
+    expect(send.mock.calls.map(call => call[1].revision.sourceGeneration)).toEqual([
+      firstGeneration, secondGeneration, latestGeneration,
+    ]);
+    expect(durableReads).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(latestForJobs).toHaveBeenCalledTimes(3);
+    expect(durableReads).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
     publisher.dispose();
   });
 

@@ -26,6 +26,7 @@ export class AgentStatePublisher {
   private snapshotInFlight?:  Promise<AgentStateSnapshot>;
   private publishing = false;
   private dirty = false;
+  private lastPushedSnapshot?: AgentStateSnapshot;
   private disposed = false;
   private unsubscribe?: () => void;
   private unsubscribeModels?: () => void;
@@ -82,16 +83,17 @@ export class AgentStatePublisher {
     try {
       const snapshot = await this.snapshot();
       if (this.disposed) return;
-      // An IPC reader may have started before the change that scheduled this publish.
-      // Never label its old rows as the current generation; the coalesced trailing
-      // build will use a fresh token and the current durable-read cache version.
-      if (AgentStateSnapshotRevisionOrder.sourceGeneration(snapshot) < this.states.version) {
-        this.dirty = true;
-        return;
-      }
+      // Keep the build-start token honest. If the source advanced while this build
+      // was in flight, retain one trailing build rather than dropping every push
+      // during sustained activity.
+      if (AgentStateSnapshotRevisionOrder.sourceGeneration(snapshot) < this.states.version) this.dirty = true;
+      // An earlier IPC read can resolve after a newer push. Never move renderers
+      // backwards, using the same lexicographic order as their IPC/action paths.
+      if (this.lastPushedSnapshot && AgentStateSnapshotRevisionOrder.compare(snapshot, this.lastPushedSnapshot) <= 0) return;
       // Finished rows stay in snapshots; only live ones are traced so cleared keys are not re-added.
       for (const row of snapshot.rows) if (AgentStatePublisher.liveStates.has(row.state)) this.diagnostics.publishRow(`${ row.jobId }#${ row.taskIndex }`, row.actionCount ?? 0, snapshot.version);
       for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send(AGENT_STATE_CHANGED_EVENT, snapshot);
+      this.lastPushedSnapshot = snapshot;
     } finally {
       this.publishing = false;
       if (this.dirty && !this.disposed) this.schedule();
