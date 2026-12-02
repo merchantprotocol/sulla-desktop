@@ -860,6 +860,7 @@ export class SpawnAgentWorker extends BaseTool {
             providerCliSnapshot: input.task.providerCliSnapshot,
             workspacePath:  task.workspacePath,
             state: subState,
+            parentState: this.state,
             signal: combined?.signal ?? taskAbortSignal,
             // A scheduled wait may exceed the container idle limit. Recreated
             // runtimes must resume the same workspace and provider home.

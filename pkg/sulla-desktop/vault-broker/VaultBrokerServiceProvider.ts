@@ -14,6 +14,14 @@ const TOOLS_VAULT_ENDPOINT = 'https://sulla_vault:8787';
 const DESKTOP_VAULT_ENDPOINT = loopbackOrigin('https', 30135);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PRINCIPAL_TTL_MS = 60_000;
+const PRINCIPAL_LOOKUP_DEADLINE_MS = 15_000;
+
+interface PendingPrincipalLookup {
+  promise: Promise<string>;
+  controller: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+  settled: boolean;
+}
 
 export interface VaultBrokerIdentityContextInput {
   agentId: string; podId: string; credentialScope: NonNullable<ToolExecutionContext['credential_scope']>;
@@ -26,11 +34,12 @@ export class VaultBrokerServiceProvider {
   private configuredApproval: LocalVaultApprovalClient | null | undefined;
   private principalId: string | undefined;
   private principalExpiresAt = 0;
-  private principalPromise: Promise<string> | undefined;
+  private principalLookup: PendingPrincipalLookup | undefined;
 
   constructor(
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly electronMain: () => boolean = () => Boolean(process.versions.electron) && (process as NodeJS.Process & { type?: string }).type === 'browser',
+    private readonly principalLookupDeadlineMs = PRINCIPAL_LOOKUP_DEADLINE_MS,
   ) {}
 
   configureCredentialBroker(broker: LocalVaultBrokerClient | null): void { this.configuredBroker = broker; }
@@ -77,20 +86,10 @@ export class VaultBrokerServiceProvider {
   }
 
   async getLocalVaultPrincipalId(signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) throw this.createAbortError(signal);
     if (this.principalId && this.principalExpiresAt > Date.now()) return this.principalId;
     this.invalidatePrincipalCache();
-    if (this.principalPromise) return this.principalPromise;
-    this.principalPromise = this.loadLocalVaultPrincipalId(signal);
-    try {
-      this.principalId = await this.principalPromise;
-      this.principalExpiresAt = Date.now() + PRINCIPAL_TTL_MS;
-      return this.principalId;
-    }
-    catch (error) {
-      const e = error as { status?: number; code?: string };
-      if (e.status === 401 || e.status === 423 || e.code === 'vault_locked' || e.code === 'invalid_caller_identity') this.invalidatePrincipalCache();
-      throw error;
-    } finally { this.principalPromise = undefined; }
+    return this.waitForCaller(this.getOrStartPrincipalLookup(), signal);
   }
 
   invalidatePrincipalCache(): void {
@@ -98,8 +97,97 @@ export class VaultBrokerServiceProvider {
     this.principalExpiresAt = 0;
   }
 
-  private async loadLocalVaultPrincipalId(signal?: AbortSignal): Promise<string> {
+  private getOrStartPrincipalLookup(): Promise<string> {
+    if (this.principalLookup) return this.principalLookup.promise;
+    let resolveLookup!: (principalId: string) => void;
+    let rejectLookup!: (error: unknown) => void;
+    const promise = new Promise<string>((resolve, reject) => { resolveLookup = resolve; rejectLookup = reject });
+    void promise.catch(() => {});
+    const pending: PendingPrincipalLookup = { promise, controller: new AbortController(), settled: false };
+    this.principalLookup = pending;
+    pending.timer = setTimeout(() => {
+      if (pending.settled || this.principalLookup !== pending) return;
+      pending.settled = true;
+      this.principalLookup = undefined;
+      const error = new VaultBrokerError('vault_unavailable', `Vault principal lookup timed out after ${ this.principalLookupDeadlineMs }ms`, 503);
+      pending.controller.abort(error);
+      rejectLookup(error);
+    }, this.principalLookupDeadlineMs);
+    if (typeof pending.timer === 'object' && pending.timer !== null && 'unref' in pending.timer) {
+      (pending.timer as { unref?: () => void }).unref?.();
+    }
+
+    void this.loadLocalVaultPrincipalId(pending.controller.signal).then(principalId => {
+      if (pending.settled || pending.controller.signal.aborted) return;
+      if (this.principalLookup === pending) {
+        this.principalId = principalId;
+        this.principalExpiresAt = Date.now() + PRINCIPAL_TTL_MS;
+      }
+      pending.settled = true;
+      if (pending.timer) clearTimeout(pending.timer);
+      if (this.principalLookup === pending) this.principalLookup = undefined;
+      resolveLookup(principalId);
+    }, error => {
+      if (pending.settled || pending.controller.signal.aborted) return;
+      const e = error as { status?: number; code?: string };
+      if (this.principalLookup === pending &&
+        (e.status === 401 || e.status === 423 || e.code === 'vault_locked' || e.code === 'invalid_caller_identity')) {
+        this.invalidatePrincipalCache();
+      }
+      pending.settled = true;
+      if (pending.timer) clearTimeout(pending.timer);
+      if (this.principalLookup === pending) this.principalLookup = undefined;
+      rejectLookup(error);
+    });
+
+    return promise;
+  }
+
+  private waitForCaller<T>(shared: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return shared;
+    if (signal.aborted) return Promise.reject(this.createAbortError(signal));
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(this.createAbortError(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      shared.then(value => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      }, error => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      });
+    });
+  }
+
+  private createAbortError(signal?: AbortSignal): Error {
+    const reason = signal?.reason;
+    if (reason instanceof Error && reason.name === 'AbortError') return reason;
+    const error = new Error('Vault principal lookup was aborted', { cause: reason });
+    error.name = 'AbortError';
+    return error;
+  }
+
+  private async loadLocalVaultPrincipalId(signal: AbortSignal): Promise<string> {
+    // The process-wide lookup is independent of the first caller's lifetime;
+    // each caller may only cancel its own wait in waitForCaller(). The provider
+    // controller bounds identity, transport, response body and validation.
     const status = await this.requireConfiguredCredentialBroker().status(signal);
+    if (signal.aborted) throw this.createAbortError(signal);
     if (!status.unlocked) throw new VaultBrokerError('vault_locked', 'Vault is locked', 423);
     if (typeof status.principalId !== 'string' || !UUID_PATTERN.test(status.principalId)) {
       throw new VaultBrokerError('invalid_caller_identity', 'Vault did not return an authenticated local principal', 503);

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import '../../Support/TestHomeEnv';
+
 import crypto from 'node:crypto';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -213,10 +215,13 @@ describe('conversation container persistence key after a parked delegated wake',
     service.conversationContainerStarts = new Map();
     const state = chatState('recover-chat');
     const first = await service.conversationContainer('sulla-desktop', 'recover-chat', 'codex', state);
-    const recovery = await service.recoverConversationContainer('sulla-desktop', 'recover-chat', 'codex', state, first);
+    const controller = new AbortController();
+    const recovery = await service.recoverConversationContainer('sulla-desktop', 'recover-chat', 'codex', state, first, controller.signal);
 
     expect(recovery).not.toBe(first);
     expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].providerCliSnapshot).toEqual(CURRENT_CLI);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].signal).not.toBe(controller.signal);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].signal.aborted).toBe(false);
     expect(captureProviderCliSnapshot).toHaveBeenCalledTimes(1);
     for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
   });
@@ -257,6 +262,61 @@ describe('conversation container persistence key after a parked delegated wake',
     ]);
     expect(first).toBe(second);
     expect(createAgentContainerLifecycle).toHaveBeenCalledTimes(1);
+    for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
+  });
+
+  it('lets an aborted coalesced caller leave without cancelling the live start owner', async() => {
+    // risk: ownership — a stopped secondary turn must not cancel another channel's shared container birth.
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const service = Object.create(BackendGraphWebSocketService.prototype);
+    service.conversationContainers = new Map();
+    service.conversationContainerStarts = new Map();
+    service.activeAborts = new Map();
+    let finishFirst!: (lifecycle: any) => void;
+    const lifecycle = { closed: false, close: vi.fn(async() => {}) };
+    createAgentContainerLifecycle.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve }) as any);
+    const state = chatState('coalesced-abort-thread');
+    const first = service.conversationContainer('desktop', 'coalesced-abort-thread', 'codex', state);
+    await vi.waitFor(() => expect(typeof finishFirst).toBe('function'));
+
+    const controller = new AbortController();
+    const secondary = service.conversationContainer('mobile-relay', 'coalesced-abort-thread', 'codex', state, undefined, controller.signal);
+    controller.abort();
+    await expect(secondary).rejects.toMatchObject({ name: 'AbortError' });
+    expect(createAgentContainerLifecycle).toHaveBeenCalledTimes(1);
+
+    finishFirst(lifecycle);
+    await expect(first).resolves.toBe(lifecycle);
+    expect(createAgentContainerLifecycle).toHaveBeenCalledTimes(1);
+    for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
+  });
+
+  it('keeps a shared conversation lifecycle alive when its first owner aborts after creation', async() => {
+    // risk: one API/chat request disconnect closes a container another caller is using.
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const service = Object.create(BackendGraphWebSocketService.prototype);
+    service.conversationContainers = new Map();
+    service.conversationContainerStarts = new Map();
+    service.activeAborts = new Map();
+    let finishStart!: (lifecycle: any) => void;
+    const lifecycle = { closed: false, close: vi.fn(async() => {}) };
+    createAgentContainerLifecycle.mockImplementationOnce(() => new Promise(resolve => { finishStart = resolve }) as any);
+    const firstSignal = new AbortController();
+    const secondSignal = new AbortController();
+    const state = chatState('shared-abort-after-create');
+    const first = service.conversationContainer('desktop', 'shared-abort-after-create', 'codex', state, undefined, firstSignal.signal);
+    await vi.waitFor(() => expect(typeof finishStart).toBe('function'));
+    const second = service.conversationContainer('mobile-relay', 'shared-abort-after-create', 'codex', state, undefined, secondSignal.signal);
+    await Promise.resolve();
+
+    finishStart(lifecycle);
+    const [firstLifecycle, secondLifecycle] = await Promise.all([first, second]);
+    firstSignal.abort();
+
+    expect(firstLifecycle).toBe(secondLifecycle);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].signal).not.toBe(firstSignal.signal);
+    expect(createAgentContainerLifecycle.mock.calls.at(-1)![0].signal.aborted).toBe(false);
+    expect(lifecycle.close).not.toHaveBeenCalled();
     for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
   });
 

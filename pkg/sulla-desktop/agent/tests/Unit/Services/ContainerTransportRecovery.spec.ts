@@ -12,7 +12,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
-import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { acquireAgentContainerNameLease, createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { AgentContainerSlotAdmission, getAgentContainerSlotAdmission } from '../../../services/AgentContainerSlotAdmission';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
@@ -25,12 +26,21 @@ import * as runner from '../../../tools/util/CommandRunner';
 
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
+import { getServiceLifecycleManager } from '../../../services/ServiceLifecycleManager';
 import { deriveCapabilitySigningKey, verifyCapabilityToken, issueCapabilityToken } from '@pkg/runtime/capabilityToken';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
 const edges = vi.hoisted(() => ({ spawn: vi.fn() }));
+const vaultAuthority = vi.hoisted(() => ({ enabled: false }));
+const guestPreparation = vi.hoisted(() => ({
+  createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
+  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedGitWorktreeIntoGuest: vi.fn(async() => undefined),
+  chownGuestPaths: vi.fn(async() => {}),
+}));
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: () => 'fixture-desktop' }) }));
@@ -39,15 +49,19 @@ vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: 
 vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, applyCurrentEgressPolicy: async() => {} }));
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
-  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => '/fixture/work',
-  seedContentAddressedDirectoryIntoGuest: async() => '/fixture/memory', seedDirectoryIntoGuest: async() => '/fixture/memory',
-  chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }),
+  createGuestRuntimeDirectory: guestPreparation.createGuestRuntimeDirectory,
+  seedContentAddressedDirectoryIntoGuest: guestPreparation.seedContentAddressedDirectoryIntoGuest,
+  seedDirectoryIntoGuest: guestPreparation.seedDirectoryIntoGuest,
+  seedGitWorktreeIntoGuest: guestPreparation.seedGitWorktreeIntoGuest,
+  chownGuestPaths: guestPreparation.chownGuestPaths,
+  removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
   ContainerProviderFileTransport: { create: async() => ({ bindMount: 'fixture', dispose: async() => {} }) },
 }));
-vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
+vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => vaultAuthority.enabled }));
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
 
@@ -213,9 +227,11 @@ describe('session registration authority', () => {
 });
 
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
-function guestLauncher(version: '1' | '2') {
+function guestLauncher(version: '1' | '2', options: { hangStart?: boolean } = {}) {
   const files = new Map<string, string>();
+  const commands: string[][] = [];
   let created = false;
+  const agentNamesInspected = new Set<string>();
   let detach: (() => void) | undefined;
   let notifyAttached!: () => void;
   const attached = new Promise<void>(resolve => { notifyAttached = resolve });
@@ -224,7 +240,9 @@ function guestLauncher(version: '1' | '2') {
   vi.stubGlobal('fetch', () => Promise.resolve(Response.json({})));
   edges.spawn.mockImplementation((_cmd, argv: string[]) => {
     const p = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    (p as any).kill = () => { queueMicrotask(() => p.emit('close', 143)); return true };
     const args = argv.slice(2);
+    commands.push(args);
     if (args.includes('sulla-container-secrets')) {
       p.stdin.on('data', chunk => {
         for (const line of String(chunk).trimEnd().split('\n')) {
@@ -238,8 +256,12 @@ function guestLauncher(version: '1' | '2') {
     if (args.includes('--attach')) {
       p.stdin.once('data', notifyAttached);
       detach = () => p.emit('close', 0);
+      // Match Node's ChildProcess contract so the launcher can confirm start
+      // and release its same-name birth lease before the attached run ends.
+      queueMicrotask(() => p.emit('spawn'));
       return p;
     }
+    if (options.hangStart && args[0] === 'docker' && args[1] === 'start') return p;
     queueMicrotask(() => {
       if (args.slice(0, 3).join(' ') === 'docker image inspect' && args[3] === 'fixture:v1') {
         p.stdout.write(JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': version } } }]));
@@ -249,14 +271,199 @@ function guestLauncher(version: '1' | '2') {
       } else if (version === '1' && args[2]?.includes('files-fuse/actors;')) {
         p.emit('close', 1); return;
       } else if (args[0] === 'docker' && args[1] === 'inspect') {
+        if (args[2]?.startsWith('sulla-agent-') && !agentNamesInspected.has(args[2])) {
+          agentNamesInspected.add(args[2]);
+          p.stderr.write(`Error: No such object: ${ args[2] }`);
+          p.emit('close', 1); return;
+        }
         p.stdout.write(JSON.stringify([{ State: { Running: true } }]));
       }
       p.emit('close', 0);
     });
     return p;
   });
-  return { files, attached, detach: () => detach?.(), created: () => created };
+  return { files, commands, attached, detach: () => detach?.(), created: () => created };
 }
+
+describe('early slot admission', () => {
+  it('does not seed guest data or mint a token while below the disk floor', async() => {
+    const freeDisk = {
+      state: 'ok' as const,
+      totalBytes: 8 * 1024 ** 3,
+      freeBytes: 2 * 1024 ** 3,
+      percentFree: 25,
+    };
+    const admission = getAgentContainerSlotAdmission(() => new AgentContainerSlotAdmission({
+      inventory: { listAgentContainerIds: async() => [] },
+      capSettings: { readCap: async() => 24 },
+      diskFloorSettings: { readFloorBytes: async() => 3 * 1024 ** 3 },
+      diskProbe: { read: async() => freeDisk },
+    }))!;
+    const guest = guestLauncher('2');
+    guestPreparation.createGuestRuntimeDirectory.mockClear();
+    guestPreparation.seedContentAddressedDirectoryIntoGuest.mockClear();
+    guestPreparation.seedGitWorktreeIntoGuest.mockClear();
+    const port = host['port']; host['port'] = 1;
+    const caller = new AbortController();
+    const starting = createAgentContainerLifecycle({ kind: 'chat', jobId: 'disk-wait', taskIndex: 0, state, provider: 'codex', signal: caller.signal });
+    let status: string | undefined;
+
+    for (let attempt = 0; attempt < 200 && !status; attempt++) {
+      status = admission.status('disk-wait#0');
+      if (!status) await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    if (!status) {
+      const premature = await starting;
+      await premature.close();
+    }
+    expect(status).toContain('VM disk below floor');
+    expect(guestPreparation.createGuestRuntimeDirectory).not.toHaveBeenCalled();
+    expect(guestPreparation.seedContentAddressedDirectoryIntoGuest).not.toHaveBeenCalled();
+    expect(guestPreparation.seedGitWorktreeIntoGuest).not.toHaveBeenCalled();
+    expect(guest.files.has('SULLA_API_TOKEN')).toBe(false);
+    expect(guest.commands.some(args => args.includes('sulla-container-secrets'))).toBe(false);
+    // M1 resolves identity before admission; the only allowed pre-admission
+    // guest command is the read-only by-name inspect used to retire an exact
+    // stale incumbent. No disk-heavy preparation or secrets may precede grant.
+    expect(guest.commands).toEqual([['docker', 'inspect', 'sulla-agent-disk-wait-0']]);
+
+    freeDisk.freeBytes = 4 * 1024 ** 3;
+    freeDisk.percentFree = 50;
+    await admission.reconcile();
+    let lifecycle: Awaited<typeof starting> | undefined;
+    try {
+      lifecycle = await starting;
+      expect(guestPreparation.seedContentAddressedDirectoryIntoGuest).toHaveBeenCalled();
+      expect(guest.files.has('SULLA_API_TOKEN')).toBe(true);
+      caller.abort();
+      expect(lifecycle.closed).toBe(false);
+      await lifecycle.close();
+      lifecycle = undefined;
+
+      guest.files.delete('SULLA_API_TOKEN');
+      guest.commands.length = 0;
+      guestPreparation.seedContentAddressedDirectoryIntoGuest.mockImplementationOnce(async() => {
+        freeDisk.freeBytes = 2 * 1024 ** 3;
+        freeDisk.percentFree = 25;
+        return '/fixture/memory';
+      });
+      const preparingWhileDiskFalls = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'disk-falls-during-prep', taskIndex: 0, state, provider: 'codex',
+      });
+      let finalAdmissionStatus: string | undefined;
+      for (let attempt = 0; attempt < 200 && !finalAdmissionStatus; attempt++) {
+        finalAdmissionStatus = admission.status('disk-falls-during-prep#0');
+        if (!finalAdmissionStatus) await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      if (!finalAdmissionStatus) lifecycle = await preparingWhileDiskFalls;
+      expect(finalAdmissionStatus).toContain('VM disk below floor');
+      expect(guest.files.has('SULLA_API_TOKEN')).toBe(false);
+      expect(guest.commands.some(args => args.includes('sulla-container-secrets'))).toBe(false);
+
+      freeDisk.freeBytes = 4 * 1024 ** 3;
+      freeDisk.percentFree = 50;
+      await admission.reconcile();
+      lifecycle = await preparingWhileDiskFalls;
+      expect(guest.files.has('SULLA_API_TOKEN')).toBe(true);
+    } finally {
+      await lifecycle?.close();
+      admission.stop();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  });
+});
+
+describe('shared container birth cancellation', () => {
+  // risk: credential readiness — aborting one subscriber must not cancel the shared birth's vault lookup for another subscriber.
+  it('uses the shared birth signal during vault readiness and principal resolution', async() => {
+    const manager = getServiceLifecycleManager();
+    const priorListeners = manager.listenerCount('vault:state');
+    const vaultReady = vi.spyOn(manager, 'isVaultUnlocked').mockReturnValue(false);
+    const principal = vi.spyOn(configuredVaultBrokerProvider, 'getLocalVaultPrincipalId').mockImplementation(async(signal?: AbortSignal) => {
+      if (signal?.aborted) throw new Error('shared birth was aborted');
+      return 'owner';
+    });
+    const subscriberAbort = new AbortController();
+    const sharedBirthAbort = new AbortController();
+    const turnState = {
+      ...state,
+      metadata: { ...state.metadata, options: { abort: { signal: subscriberAbort.signal } } },
+    } as BaseThreadState;
+    const guest = guestLauncher('2');
+    const port = host['port']; host['port'] = 1;
+    vaultAuthority.enabled = true;
+
+    try {
+      const starting = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'vault-shared-birth', taskIndex: 0, state: turnState,
+        provider: 'claude-code', signal: sharedBirthAbort.signal,
+      });
+      await vi.waitFor(() => expect(manager.listenerCount('vault:state')).toBeGreaterThan(priorListeners));
+      subscriberAbort.abort();
+      manager.emit('vault:state', true);
+
+      const lifecycle = await starting;
+      expect(principal).toHaveBeenCalledWith(sharedBirthAbort.signal);
+      expect(guest.created()).toBe(true);
+      expect(lifecycle.closed).toBe(false);
+      await lifecycle.close();
+    } finally {
+      vaultAuthority.enabled = false;
+      vaultReady.mockRestore(); principal.mockRestore();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      guestPreparation.createGuestRuntimeDirectory.mockClear();
+    }
+  });
+
+  // risk: cancellation semantics — a Claude birth abort must not be reclassified as a locked vault.
+  it('preserves AbortError from the Claude principal lookup', async() => {
+    const manager = getServiceLifecycleManager();
+    const vaultReady = vi.spyOn(manager, 'isVaultUnlocked').mockReturnValue(true);
+    const abort = Object.assign(new Error('caller stopped'), { name: 'AbortError' });
+    const principal = vi.spyOn(configuredVaultBrokerProvider, 'getLocalVaultPrincipalId').mockRejectedValue(abort);
+    const port = host['port']; host['port'] = 1;
+    vaultAuthority.enabled = true;
+
+    try {
+      const starting = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'claude-aborted-principal', taskIndex: 0, state, provider: 'claude-code',
+      });
+      await expect(starting).rejects.toBe(abort);
+    } finally {
+      vaultAuthority.enabled = false;
+      vaultReady.mockRestore(); principal.mockRestore();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  });
+
+  // risk: container ownership — aborting a hung docker start must preserve AbortError and release the name lease.
+  it('aborts a hung Docker start, reconciles by container ID, and releases the same-name lease', async() => {
+    const guest = guestLauncher('2', { hangStart: true });
+    const caller = new AbortController();
+    const port = host['port']; host['port'] = 1;
+    const name = 'sulla-agent-abort-hung-start-0';
+
+    try {
+      const starting = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'abort-hung-start', taskIndex: 0, state, provider: 'codex', signal: caller.signal,
+      });
+      await vi.waitFor(() => expect(guest.commands.some(args => args[0] === 'docker' && args[1] === 'start')).toBe(true));
+      caller.abort();
+
+      await expect(starting).rejects.toMatchObject({ name: 'AbortError' });
+      expect(guest.commands).toContainEqual(['docker', 'inspect', 'a'.repeat(64)]);
+      const releaseName = await acquireAgentContainerNameLease(name);
+      releaseName();
+    } finally {
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      guestPreparation.createGuestRuntimeDirectory.mockClear();
+    }
+  });
+});
 
 describe('launcher compatibility', () => {
   it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(

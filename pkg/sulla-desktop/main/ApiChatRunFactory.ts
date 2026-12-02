@@ -57,10 +57,16 @@ export class ApiChatRunFactory {
   constructor(
     private readonly ownerUserId: () => Promise<string>,
     private readonly registerSession: (state: BaseThreadState) => ApiChatSession,
-    private readonly runOwnerRuntime: <T>(state: AgentGraphState, operation: () => Promise<T>) => Promise<T> = (_state, operation) => operation(),
+    private readonly runOwnerRuntime: <T>(state: AgentGraphState, operation: () => Promise<T>, signal?: AbortSignal, onProgress?: (message: string) => void) => Promise<T> = (_state, operation) => operation(),
   ) {}
 
-  async run<T>(state: AgentGraphState, runAsOwner: boolean, operation: () => Promise<T>): Promise<T> {
+  async run<T>(
+    state: AgentGraphState,
+    runAsOwner: boolean,
+    operation: () => Promise<T>,
+    signal?: AbortSignal,
+    onProgress?: (message: string) => void,
+  ): Promise<T> {
     if (!runAsOwner) return operation();
     const userId = await this.ownerUserId();
     if (!userId) throw new OwnerIdentityUnavailableError();
@@ -70,7 +76,7 @@ export class ApiChatRunFactory {
     try {
       binding.bind(userId);
       session = this.registerSession(state);
-      return await this.runOwnerRuntime(state, operation);
+      return await this.runOwnerRuntime(state, operation, signal, onProgress);
     } finally {
       try {
         session?.revoke();

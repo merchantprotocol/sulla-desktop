@@ -28,6 +28,8 @@ export interface FleetTaskView {
   taskId?: string;
   status: string;
   lifecycleStatus?: string;
+  /** Volatile read-only container admission overlay; never a lifecycle/job state. */
+  statusText?: string;
   state: string;
   returned: boolean;
   startedAt: string;

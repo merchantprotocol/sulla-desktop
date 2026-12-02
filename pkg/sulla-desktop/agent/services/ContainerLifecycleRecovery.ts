@@ -20,16 +20,18 @@ const LAUNCH_RETRY_DELAY_MS = 10_000;
  * them why it is taking a while, once per reason.
  */
 export async function acquireWhenReady<T>(
-  acquire: () => Promise<T>,
+  acquire: (onQueueWait?: (durationMs: number) => void, onQueueWaiting?: (message: string) => void) => Promise<T>,
   onWaiting: (message: string) => void,
   signal?: AbortSignal,
 ): Promise<T> {
-  const deadline = Date.now() + LAUNCH_RETRY_BUDGET_MS;
+  let deadline = Date.now() + LAUNCH_RETRY_BUDGET_MS;
   let lastReason = '';
 
   for (;;) {
     try {
-      return await acquire();
+      return await acquire((durationMs) => {
+        if (Number.isFinite(durationMs) && durationMs > 0) deadline += durationMs;
+      }, onWaiting);
     } catch (error) {
       const launch = error as { name?: string; retryable?: boolean; message?: string; detail?: string };
 

@@ -108,6 +108,86 @@ export function mapInboxReceiptToA2aStatus(receipt: AgentInboxDeliveryReceipt | 
   return { status: 'delivered' };
 }
 const CONVERSATION_CONTAINER_IDLE_MS = 30 * 60_000;
+
+/** Abort only this caller's wait; a coalesced start remains owned by its creator. */
+function waitForSharedConversationStart<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(Object.assign(new Error('Conversation container wait was aborted'), { name: 'AbortError' }));
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(Object.assign(new Error('Conversation container wait was aborted'), { name: 'AbortError' }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(value => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, error => {
+      signal.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+  });
+}
+
+/** Owns one coalesced launch while giving every waiting turn independent cancellation. */
+interface SharedConversationStartCallbacks {
+  onWaiting?: (message: string) => void;
+  onQueueWait?: (durationMs: number) => void;
+}
+
+class SharedConversationStart<T> {
+  readonly controller = new AbortController();
+  readonly promise: Promise<T>;
+  #waiters = 0;
+  #settled = false;
+  #callbacks = new Set<SharedConversationStartCallbacks>();
+
+  constructor(start: (signal: AbortSignal, callbacks: SharedConversationStartCallbacks) => Promise<T>) {
+    const callbacks: SharedConversationStartCallbacks = {
+      onWaiting: message => { for (const listener of this.#callbacks) listener.onWaiting?.(message) },
+      onQueueWait: durationMs => { for (const listener of this.#callbacks) listener.onQueueWait?.(durationMs) },
+    };
+    this.promise = start(this.controller.signal, callbacks).finally(() => { this.#settled = true });
+    void this.promise.catch(() => {});
+  }
+
+  wait(signal?: AbortSignal, callbacks: SharedConversationStartCallbacks = {}): Promise<T> {
+    if (signal?.aborted) {
+      if (!this.#settled && this.#waiters === 0) this.controller.abort();
+      return Promise.reject(this.abortError());
+    }
+    this.#waiters++;
+    this.#callbacks.add(callbacks);
+
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return false;
+        finished = true;
+        signal?.removeEventListener('abort', onAbort);
+        this.#callbacks.delete(callbacks);
+        this.#waiters--;
+        if (!this.#settled && this.#waiters === 0) this.controller.abort();
+
+        return true;
+      };
+      const onAbort = () => {
+        if (finish()) reject(this.abortError());
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.promise.then(value => {
+        if (finish()) resolve(value);
+      }, error => {
+        if (finish()) reject(error);
+      });
+    });
+  }
+
+  private abortError(): Error {
+    return Object.assign(new Error('Conversation container wait was aborted'), { name: 'AbortError' });
+  }
+}
 const CONVERSATION_CONTAINER_SWITCH_WAIT_MS = 10 * 60_000;
 
 class ConversationContainerBusyError extends Error {
@@ -248,7 +328,7 @@ export class BackendGraphWebSocketService {
     lifecycle:         import('./AgentContainerLauncher').AgentContainerLifecycle;
     idleTimer:         ReturnType<typeof setTimeout>;
   }>();
-  private conversationContainerStarts = new Map<string, Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
+  private conversationContainerStarts = new Map<string, SharedConversationStart<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -617,8 +697,11 @@ export class BackendGraphWebSocketService {
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
     return executeWithContainerLifecycleRecovery(
-      () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
-      lost => { assertOwner(); return this.recoverConversationContainer(channelId, threadId, provider, state, lost) },
+      () => acquireWhenReady((onQueueWait, onQueueWaiting) => {
+        assertOwner();
+        return this.conversationContainer(channelId, threadId, provider, state, undefined, signal, onQueueWaiting, onQueueWait);
+      }, message => onProgress?.(message), signal),
+      lost => { assertOwner(); return this.recoverConversationContainer(channelId, threadId, provider, state, lost, signal) },
       action,
     );
   }
@@ -1230,6 +1313,9 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
+    signal?: AbortSignal,
+    onWaiting?: (message: string) => void,
+    onQueueWait?: (durationMs: number) => void,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const agentId = String((state.metadata as any).agentId ?? state.metadata.wsChannel ?? '');
@@ -1238,7 +1324,7 @@ export class BackendGraphWebSocketService {
       if (existing && !existing.lifecycle.closed && existing.agentId !== agentId && this.hasActiveRunOnAnotherChannel(channelId, threadId)) {
         // Do not kill or lend another agent's lifecycle to a parallel channel turn.
         // Wait outside the creation lock so the existing run can still reacquire its container.
-        await this.waitForOtherChannelRun(channelId, threadId);
+        await waitForSharedConversationStart(this.waitForOtherChannelRun(channelId, threadId), signal);
         continue;
       }
       const starting = this.conversationContainerStarts.get(key);
@@ -1249,18 +1335,22 @@ export class BackendGraphWebSocketService {
             [...this.activeAborts.keys()].some(activeKey => activeKey.endsWith(`|${ threadId }`))) {
           return existing.lifecycle;
         }
-        await starting.catch(() => undefined);
+        await starting.wait(signal, { onWaiting, onQueueWait }).catch(error => {
+          if (signal?.aborted) throw error;
+        });
         continue;
       }
-      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot);
+      const start = new SharedConversationStart((sharedSignal, callbacks) =>
+        this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot, sharedSignal, callbacks));
       this.conversationContainerStarts.set(key, start);
+      void start.promise.finally(() => {
+        if (this.conversationContainerStarts.get(key) === start) this.conversationContainerStarts.delete(key);
+      }).catch(() => {});
       try {
-        return await start;
+        return await start.wait(signal, { onWaiting, onQueueWait });
       } catch (error) {
         if (error instanceof ConversationContainerBusyError) continue;
         throw error;
-      } finally {
-        if (this.conversationContainerStarts.get(key) === start) this.conversationContainerStarts.delete(key);
       }
     }
   }
@@ -1268,6 +1358,8 @@ export class BackendGraphWebSocketService {
   private async createOrReuseConversationContainer(
     channelId: string, threadId: string, provider: string, state: AgentGraphState, key: string,
     recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
+    signal?: AbortSignal,
+    callbacks: SharedConversationStartCallbacks = {},
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const existing = this.conversationContainers.get(key);
     const metadata = state.metadata as any;
@@ -1355,6 +1447,9 @@ export class BackendGraphWebSocketService {
       recoverExistingWorkspace,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey: conversationPersistenceKey(channelId, threadId, state),
+      signal: signal ?? metadata.options?.abort?.signal,
+      onWaiting: callbacks.onWaiting,
+      onQueueWait: callbacks.onQueueWait,
     });
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
@@ -1367,6 +1462,7 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     lost: import('./AgentContainerLauncher').AgentContainerLifecycle,
+    signal?: AbortSignal,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const current = this.conversationContainers.get(key);
@@ -1378,7 +1474,8 @@ export class BackendGraphWebSocketService {
     await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
       .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
     console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot,
+      signal ?? (state.metadata as any).options?.abort?.signal);
   }
 
   /**

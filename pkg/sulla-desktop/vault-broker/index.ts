@@ -140,7 +140,12 @@ export class LocalVaultBrokerClient {
   }
 
   async status(signal?: AbortSignal): Promise<{ state: string; unlocked: boolean; principalId?: string }> {
-    const response = await this.request('/v1/broker/status', 'GET', undefined, signal);
+    // The service provider owns this shared status lookup's deadline. A canceled
+    // lookup must not observe a late 401/423 and invalidate a newer cache entry.
+    const response = await this.request('/v1/broker/status', 'GET', undefined, signal, this.transport, this.identity, {
+      suppressAbortedObservations: true,
+    });
+    if (signal?.aborted) throw Object.assign(new Error('Vault status lookup was aborted'), { name: 'AbortError' });
     return response.json() as Promise<{ state: string; unlocked: boolean; principalId?: string }>;
   }
 
@@ -310,19 +315,27 @@ export class LocalVaultBrokerClient {
     signal?: AbortSignal,
     transport = this.transport,
     identityProvider: VaultBrokerServiceIdentity | VaultBrokerIdentityProvider = this.identity,
+    options: { suppressAbortedObservations?: boolean } = {},
   ): Promise<Response> {
+    const shouldObserve = () => !options.suppressAbortedObservations || !signal?.aborted;
     try {
+      const headers = await this.serviceHeaders(body !== undefined, identityProvider);
+      // Identity resolution is asynchronous; do not dispatch a lookup that
+      // expired while its OS-protected transport identity was being loaded.
+      if (options.suppressAbortedObservations && signal?.aborted) {
+        throw Object.assign(new Error('Vault status lookup was aborted'), { name: 'AbortError' });
+      }
       const response = await transport(`${ this.endpoint }${ path }`, {
         method,
-        headers: await this.serviceHeaders(body !== undefined, identityProvider),
+        headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal,
       });
-      this.observeResponse(response);
-      if (!response.ok) await this.throwRelayResponse(response);
+      if (shouldObserve()) this.observeResponse(response);
+      if (!response.ok) await this.throwRelayResponse(response, shouldObserve);
       return response;
     } catch (error) {
-      this.observeError(error);
+      if (shouldObserve()) this.observeError(error);
       throw error;
     }
   }
@@ -378,9 +391,9 @@ export class LocalVaultBrokerClient {
     };
   }
 
-  private async throwRelayResponse(response: Response): Promise<never> {
+  private async throwRelayResponse(response: Response, shouldObserve: () => boolean = () => true): Promise<never> {
     const error = LocalVaultBrokerClientSupport.brokerError(await LocalVaultBrokerClientSupport.errorBody(response), response.status);
-    this.observeError(error);
+    if (shouldObserve()) this.observeError(error);
     throw error;
   }
 

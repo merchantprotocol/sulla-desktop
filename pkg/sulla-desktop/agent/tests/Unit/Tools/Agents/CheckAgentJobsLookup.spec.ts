@@ -4,16 +4,23 @@
 
 import { tmpdir } from 'node:os';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CheckAgentJobsWorker } from '../../../../tools/agents/check_agent_jobs';
 import type { AgentFleetProjectionService } from '../../../../app/Services/AgentFleetProjectionService';
+import { AgentContainerSlotAdmission, agentContainerSlotOwnerKey, getAgentContainerSlotAdmission } from '../../../../services/AgentContainerSlotAdmission';
 
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
   runValidated(input: unknown) { return this._validatedCall(input); }
 }
+
+let activeAdmission: AgentContainerSlotAdmission | undefined;
+afterEach(() => {
+  activeAdmission?.stop();
+  activeAdmission = undefined;
+});
 
 class FakeFleet {
   constructor(private readonly jobs: Record<string, Record<string, unknown>>) {}
@@ -34,6 +41,7 @@ function harness() {
     stopped:   view('stopped', 'stopped', [{ status: 'stopped' }]),
     blocked:   view('blocked', 'completed', [{ status: 'blocked' }]),
     completed: view('completed', 'completed', [{ status: 'completed' }]),
+    running: view('running', 'running', [{ status: 'running' }]),
   });
   return new CheckAgentJobsHarness(fleet as unknown as AgentFleetProjectionService);
 }
@@ -60,5 +68,25 @@ describe('check_agent_jobs by-id lookup', () => {
     const response = await harness().runValidated({ jobId: 'agent-job-missing' });
     expect(response.successBoolean).toBe(false);
     expect(response.responseString).toContain('agent-job-missing');
+  });
+
+  it('adds volatile queue text to job status reads without changing the running lifecycle status', async() => {
+    // risk: status truth — a queued launch must be visible without writing a fake queued state to durable jobs.
+    const state = { metadata: {} } as any;
+    const admission = getAgentContainerSlotAdmission(() => new AgentContainerSlotAdmission({
+      inventory: { listAgentContainerIds: async() => ['live-container'] },
+      capSettings: { readCap: async() => 1 },
+      diskFloorSettings: { readFloorBytes: async() => 3 * 1024 ** 3 },
+      diskProbe: { read: async() => ({ state: 'ok', totalBytes: 8 * 1024 ** 3, freeBytes: 4 * 1024 ** 3, percentFree: 50 }) },
+    }))!;
+    activeAdmission = admission;
+    const controller = new AbortController();
+    const waiting = admission.acquire(agentContainerSlotOwnerKey('running', 0), state, controller.signal);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const payload = JSON.parse((await harness().runValidated({ jobId: 'running' })).responseString);
+    expect(payload.tasks[0]).toMatchObject({ status: 'running', statusText: 'queued: position 1 of 1' });
+    controller.abort();
+    await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

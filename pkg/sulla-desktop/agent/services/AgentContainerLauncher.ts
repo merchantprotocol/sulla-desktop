@@ -11,6 +11,7 @@ import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
+import { AgentContainerPreStart } from './AgentContainerPreStart';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
@@ -68,7 +69,7 @@ import { isSullaRuntimeActive } from '@pkg/backend/sullaRuntime/state';
 import { bundledImagesDir, currentBundledImageLock, ensureBundledImages, sullaRuntimeGuestDocker } from '@pkg/backend/bundledImages';
 import { resolveSullaServiceImage, shouldRefreshSullaServiceImage } from '@pkg/backend/sullaServiceImages';
 import {
-  AGENT_NETWORK, agentCaTrust, connectServiceNetworkCommand, ensureAgentNetworkCommand,
+  AGENT_NETWORK, agentCaTrust, ensureAgentNetworkCommand,
   THREAT_PROXY_PUBLIC_DIR,
 } from '@pkg/backend/threatProxyEgress';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
@@ -82,7 +83,7 @@ import { RecoveredContainerLeaseAuthority } from './RecoveredContainerLeaseAutho
 import { ContainerSessionLeases, type SessionLeaseFiles } from './ContainerSessionLeases';
 import { ToolStepRecorder } from './ToolStepRecorder';
 import { deriveCapabilitySigningKey } from '@pkg/runtime/capabilityToken';
-import type { ContainerRuntimeDriver, ContainerSpec } from '@pkg/runtime/containerRuntime';
+import type { ContainerRuntimeDriver, ContainerRuntimeStartOptions, ContainerSpec } from '@pkg/runtime/containerRuntime';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 
@@ -90,6 +91,14 @@ import type { BaseThreadState } from '../nodes/Graph';
 import { ContainerReplyStream, type ContainerReplyTextRouter } from './ContainerReplyStream';
 import { StreamSegmentPolicy } from './StreamSegmentPolicy';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
+import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+import { ContainerSlotDiskFloorDeferred, DataDiskHealthFloorProbe } from '@pkg/backend/sullaRuntime/ContainerSlotGate';
+import type { SlotGrant } from '@pkg/backend/sullaRuntime/ContainerSlotGate';
+import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import {
+  AGENT_CONTAINER_SLOT_SETTINGS, AgentContainerSlotAdmission, agentContainerSlotOwnerKey,
+  getAgentContainerSlotAdmission,
+} from './AgentContainerSlotAdmission';
 
 const log = Logging.background;
 const perf = Logging.perf;
@@ -97,6 +106,9 @@ const IDLE_MS = 30 * 60_000;
 const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
+const CONTAINER_OPERATION_TIMEOUT_MS = 15_000;
+const CONTAINER_START_DEADLINE_MS = 30_000;
+const CONTAINER_CREDENTIAL_SAFETY_MARGIN_MS = 60_000;
 
 /** The routing half of ChannelTagExtractor that a container stream needs. */
 export type AgentContainerChannelRouter = Pick<ChannelTagExtractor, 'processChunk' | 'flushStream'>;
@@ -142,7 +154,106 @@ export class AgentContainerChannelTagStream implements ContainerReplyTextRouter 
  */
 const AGENT_OOM_SCORE_ADJ = 500;
 const LEASE_MS = 15 * 60_000;
-const liveAgentContainerNames = new Set<string>();
+type AgentContainerNameOwner = { generation: symbol; dockerId?: string; state: 'creating' | 'created' | 'started' };
+class AgentContainerNameOwnerRegistry {
+  private readonly owners = new Map<string, AgentContainerNameOwner>();
+
+  get(name: string): AgentContainerNameOwner | undefined { return this.owners.get(name) }
+
+  set(name: string, owner: AgentContainerNameOwner): void { this.owners.set(name, owner) }
+
+  clear(name: string, owner: AgentContainerNameOwner): void {
+    if (this.owners.get(name) === owner) this.owners.delete(name);
+  }
+
+  markStarted(name: string, dockerId: string): void {
+    const owner = this.owners.get(name);
+    if (owner?.dockerId === dockerId) owner.state = 'started';
+  }
+}
+
+const liveAgentContainerNames = new AgentContainerNameOwnerRegistry();
+const SLOT_PROBE_TIMEOUT_MS = 5_000;
+
+interface ContainerNameWaiter {
+  resolve(release: () => void): void;
+  reject(error: Error): void;
+  signal?: AbortSignal;
+  abortHandler?: () => void;
+}
+
+/** Serializes same-name replacement through Docker start, with cancellable FIFO waiters. */
+class AgentContainerNameLeaseRegistry {
+  private readonly names = new Map<string, { held: boolean; waiters: ContainerNameWaiter[] }>();
+
+  acquire(name: string, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(this.abortError());
+    let entry = this.names.get(name);
+    if (!entry) {
+      entry = { held: false, waiters: [] };
+      this.names.set(name, entry);
+    }
+    if (!entry.held) {
+      entry.held = true;
+      return Promise.resolve(this.createRelease(name, entry));
+    }
+
+    return new Promise((resolve, reject) => {
+      const waiter: ContainerNameWaiter = { resolve, reject, signal };
+      waiter.abortHandler = () => {
+        const index = entry!.waiters.indexOf(waiter);
+        if (index < 0) return;
+        entry!.waiters.splice(index, 1);
+        signal?.removeEventListener('abort', waiter.abortHandler!);
+        reject(this.abortError());
+        if (!entry!.held && entry!.waiters.length === 0) this.names.delete(name);
+      };
+      signal?.addEventListener('abort', waiter.abortHandler, { once: true });
+      entry!.waiters.push(waiter);
+    });
+  }
+
+  private createRelease(name: string, entry: { held: boolean; waiters: ContainerNameWaiter[] }): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = entry.waiters.shift();
+      if (next) {
+        if (next.abortHandler) next.signal?.removeEventListener('abort', next.abortHandler);
+        if (next.signal?.aborted) {
+          next.reject(this.abortError());
+          this.createRelease(name, entry)();
+          return;
+        }
+        next.resolve(this.createRelease(name, entry));
+      } else {
+        entry.held = false;
+        this.names.delete(name);
+      }
+    };
+  }
+
+  private abortError(): Error {
+    const error = new Error('Agent container name lease was aborted');
+    error.name = 'AbortError';
+    return error;
+  }
+}
+
+const agentContainerNameLeases = new AgentContainerNameLeaseRegistry();
+
+export function acquireAgentContainerNameLease(name: string, signal?: AbortSignal): Promise<() => void> {
+  return agentContainerNameLeases.acquire(name, signal);
+}
+
+function clearAgentContainerNameOwner(name: string, owner: AgentContainerNameOwner): void {
+  liveAgentContainerNames.clear(name, owner);
+}
+
+function markAgentContainerStarted(name: string, dockerId: string): void {
+  liveAgentContainerNames.markStarted(name, dockerId);
+}
 
 /**
  * Boot brings sulla-tools up after Desktop is usable, so agents wait for it
@@ -162,6 +273,36 @@ export class AgentLaunchError extends Error {
     super(message);
     this.name = 'AgentLaunchError';
   }
+}
+
+function withOperationTimeout<T>(operation: () => PromiseLike<T> | T, action: string, timeoutMs = CONTAINER_OPERATION_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new AgentLaunchError(
+      `Sulla could not ${ action } within ${ timeoutMs / 1000 } seconds. Please retry.`, true, `${ action } timed out`,
+    )), timeoutMs);
+    Promise.resolve().then(() => operation()).then(
+      value => { clearTimeout(timeout); resolve(value) },
+      error => { clearTimeout(timeout); reject(error) },
+    );
+  });
+}
+
+export function assertAgentContainerCapabilityFresh(expiresAtSeconds: number, nowMs = Date.now()): void {
+  if (!Number.isFinite(expiresAtSeconds) || expiresAtSeconds * 1000 - nowMs <= CONTAINER_CREDENTIAL_SAFETY_MARGIN_MS) {
+    throw new AgentLaunchError(
+      'Sulla could not start the assistant because its credentials are about to expire. Please retry to refresh them.',
+      true,
+      'container capability expires within the 60-second safety margin',
+    );
+  }
+}
+
+export async function startAgentContainerWithFreshCapability(
+  assertCredentialsFresh: () => void,
+  start: () => Promise<void>,
+): Promise<void> {
+  assertCredentialsFresh();
+  await start();
 }
 
 export async function toolsServiceHealthy(): Promise<boolean> {
@@ -221,28 +362,6 @@ async function lockedVaultError(): Promise<AgentLaunchError> {
   }
 }
 
-/**
- * Join the service network. A replayed connect is rejected by Docker, and a
- * lost response can hide a connect that worked, so a failure is checked
- * against the container's networks before it counts.
- */
-async function connectServiceNetwork(containerName: string): Promise<void> {
-  const connected = async() => (await guestExec([
-    'docker', 'inspect', '--format', '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}', containerName,
-  ])).stdout.split(/\s+/).includes('sulla_default');
-
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await guestExec(connectServiceNetworkCommand('sulla_default', containerName));
-
-      return;
-    } catch (error) {
-      if (await connected().catch(() => false)) return;
-      if (attempt >= 3) throw error;
-      await new Promise(resolve => setTimeout(resolve, 1_000 * attempt));
-    }
-  }
-}
 const RENEW_MS = 5 * 60_000;
 const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 interface TransportImage { image: string; version: '1' | '2' }
@@ -268,7 +387,11 @@ export interface AgentContainerRun {
   /** Explicit existing worktree used only to seed this job's isolated clone. */
   workspacePath?: string;
   state:          BaseThreadState;
+  /** In-memory parent turn whose live container may receive the soft-cap exemption. */
+  parentState?:   BaseThreadState;
   signal?:        AbortSignal;
+  onWaiting?:     (message: string) => void;
+  onQueueWait?:   (durationMs: number) => void;
 }
 
 export interface AgentContainerResult {
@@ -358,21 +481,46 @@ export async function retryWhileGuestStarting<T>(
   }
 }
 
-function guestExec(args: string[], input?: string): Promise<{ stdout: string; stderr: string }> {
+function guestExec(args: string[], input?: string, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      const error = new Error('Guest command was aborted');
+      error.name = 'AbortError';
+      reject(error);
+      return;
+    }
     const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', ...args], {
       env:   { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let forceKill: ReturnType<typeof setTimeout> | undefined;
+    let abortHandler: (() => void) | undefined;
     proc.stdout.on('data', chunk => { stdout += String(chunk) });
     proc.stderr.on('data', chunk => { stderr += String(chunk) });
     const command = args.slice(0, 4).join(' ');
-    proc.once('error', error => reject(new GuestExecError(
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      if (abortHandler) options.signal?.removeEventListener('abort', abortHandler);
+      reject(error);
+      try { proc.kill('SIGTERM') } catch { /* process may already have exited */ }
+      forceKill = setTimeout(() => { try { proc.kill('SIGKILL') } catch { /* process may already have exited */ } }, 250);
+      forceKill.unref?.();
+    };
+    proc.once('error', error => fail(new GuestExecError(
       `sulla-runtime exec ${ command } failed to start: ${ error.message }`, null, command, '',
     )));
     proc.once('close', code => {
+      if (forceKill) clearTimeout(forceKill);
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      if (abortHandler) options.signal?.removeEventListener('abort', abortHandler);
       if (code === 0) {
         resolve({ stdout, stderr });
         return;
@@ -382,13 +530,29 @@ function guestExec(args: string[], input?: string): Promise<{ stdout: string; st
         `sulla-runtime exec ${ command } exited ${ code }: ${ detail }`, code, command, stderr.trim(),
       ));
     });
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timeout = setTimeout(() => fail(new GuestExecError(
+        `sulla-runtime exec ${ command } timed out after ${ options.timeoutMs }ms`, null, command, '',
+      )), options.timeoutMs);
+    }
+    if (options.signal) {
+      abortHandler = () => {
+        const error = new Error('Guest command was aborted');
+        error.name = 'AbortError';
+        fail(error);
+      };
+      options.signal.addEventListener('abort', abortHandler, { once: true });
+      if (options.signal.aborted) abortHandler();
+    }
     if (input !== undefined) proc.stdin.end(input);
     else proc.stdin.end();
   });
 }
 
 /** Docker runtime adapter for Electron, whose Docker daemon lives in the Sulla VM. */
-class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
+export class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
+  constructor(private readonly runGuestExec = guestExec) {}
+
   async create(spec: ContainerSpec): Promise<string> {
     const args = ['docker', 'create'];
     if (spec.autoRemove) args.push('--rm');
@@ -407,13 +571,26 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
     if (spec.workingDir) args.push('--workdir', spec.workingDir);
     if (spec.user) args.push('--user', spec.user);
     args.push(spec.image, ...(spec.command ?? []));
-    return (await guestExec(args)).stdout.trim();
+    return (await withOperationTimeout(
+      () => this.runGuestExec(args, undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'create assistant container',
+    )).stdout.trim();
   }
 
-  async start(id: string): Promise<void> { await guestExec(['docker', 'start', id]) }
-  async inspect(id: string): Promise<any> { return JSON.parse((await guestExec(['docker', 'inspect', id])).stdout)[0] }
+  async start(id: string, options: ContainerRuntimeStartOptions = {}): Promise<void> {
+    const timeoutMs = Math.min(options.timeoutMs ?? CONTAINER_START_DEADLINE_MS, CONTAINER_START_DEADLINE_MS);
+    await withOperationTimeout(
+      () => this.runGuestExec(['docker', 'start', id], undefined, { timeoutMs, signal: options.signal }), 'start assistant container', timeoutMs,
+    );
+  }
+  async inspect(id: string): Promise<any> {
+    return JSON.parse((await withOperationTimeout(
+      () => this.runGuestExec(['docker', 'inspect', id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'inspect assistant container',
+    )).stdout)[0];
+  }
   async remove(id: string, force = true): Promise<void> {
-    await guestExec(['docker', 'rm', ...(force ? ['--force'] : []), id]).catch(error => {
+    await withOperationTimeout(
+      () => this.runGuestExec(['docker', 'rm', ...(force ? ['--force'] : []), id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'remove assistant container',
+    ).catch(error => {
       if (!String(error).includes('No such container')) throw error;
     });
   }
@@ -421,9 +598,38 @@ class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
   async list(label?: string): Promise<any[]> {
     const args = ['docker', 'ps', '--all', '--format', '{{json .}}'];
     if (label) args.push('--filter', `label=${ label }`);
-    const output = (await guestExec(args)).stdout.trim();
+    const output = (await this.runGuestExec(args)).stdout.trim();
     return output ? output.split('\n').map(line => JSON.parse(line)) : [];
   }
+
+  async listAgentContainerIds(): Promise<readonly string[]> {
+    const output = (await this.runGuestExec([
+      'docker', 'ps', '--quiet', '--no-trunc', '--filter', 'label=com.sulla.workload=agent',
+    ], undefined, { timeoutMs: SLOT_PROBE_TIMEOUT_MS })).stdout;
+
+    return [...new Set(output.split(/\r?\n/).map(id => id.trim()).filter(Boolean))];
+  }
+}
+
+/** One gate is shared for this guest daemon; callers pass their launch runtime only to the first construction. */
+function slotAdmissionFor(runtime: GuestDockerRuntimeDriver): AgentContainerSlotAdmission {
+  const existing = getAgentContainerSlotAdmission();
+  if (existing) return existing;
+
+  return getAgentContainerSlotAdmission(() => new AgentContainerSlotAdmission({
+    inventory: { listAgentContainerIds: () => runtime.listAgentContainerIds() },
+    capSettings: {
+      // Soft limit: verified-live children may exceed this count; the disk floor is hard for every birth.
+      readCap: () => SullaSettingsModel.getSetting(AGENT_CONTAINER_SLOT_SETTINGS.softCap.property, AGENT_CONTAINER_SLOT_SETTINGS.softCap.defaultValue),
+    },
+    diskFloorSettings: {
+      readFloorBytes: () => SullaSettingsModel.getSetting(AGENT_CONTAINER_SLOT_SETTINGS.diskFloorBytes.property, AGENT_CONTAINER_SLOT_SETTINGS.diskFloorBytes.defaultValue),
+    },
+    diskProbe: new DataDiskHealthFloorProbe(new DataDiskHealthService({
+      execCommand: async(_options: unknown, ...command: string[]) =>
+        (await guestExec(command, undefined, { timeoutMs: SLOT_PROBE_TIMEOUT_MS })).stdout,
+    } as any)),
+  }))!;
 }
 
 export interface LegacyAgentContainerIdentityResolver {
@@ -491,16 +697,23 @@ export async function removeAgentContainer(
   caller: string,
 ): Promise<void> {
   log.info(`[AgentContainer] remove name=${ safeName(name) } reason=${ safeName(reason) } caller=${ safeName(caller) }`);
+  const ownerAtRemoval = liveAgentContainerNames.get(name);
   try {
-    await runtime.remove(id);
+    await withOperationTimeout(() => runtime.remove(id), 'remove the previous assistant container');
+    await withOperationTimeout(() => getAgentContainerSlotAdmission()?.notifyRemoved(id) ?? Promise.resolve(), 'confirm assistant container removal').catch(error => {
+      log.warn(`[AgentContainer] Slot inventory did not confirm removal of ${ safeName(id) }: ${ (error as Error)?.message ?? error }`);
+    });
   } finally {
-    liveAgentContainerNames.delete(name);
+    if (ownerAtRemoval?.dockerId === id) clearAgentContainerNameOwner(name, ownerAtRemoval);
   }
 }
 
 async function revokeStaleContainerCapability(labels: Record<string, string>): Promise<void> {
   const jti = labels['com.sulla.capability-jti'];
-  if (jti) await redisClient.set(`sulla:capability:revoked:${ jti }`, '1', Math.ceil(LEASE_MS / 1000));
+  if (jti) await withOperationTimeout(
+    () => redisClient.set(`sulla:capability:revoked:${ jti }`, '1', Math.ceil(LEASE_MS / 1000)),
+    'revoke the previous assistant capability',
+  );
 }
 
 export interface RestartContainerIdentity {
@@ -515,9 +728,7 @@ export interface RestartContainerIdentity {
 
 export async function retireRestartContainer(runtime: ContainerRuntimeDriver, identity: RestartContainerIdentity): Promise<void> {
   const name = `sulla-agent-${ safeName(identity.jobId) }-${ identity.taskIndex }`;
-  if (liveAgentContainerNames.has(name)) {
-    throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'legacy container name is owned by a live lifecycle');
-  }
+  const owner = liveAgentContainerNames.get(name);
   let existing: any;
   try {
     existing = await runtime.inspect(name);
@@ -525,7 +736,17 @@ export async function retireRestartContainer(runtime: ContainerRuntimeDriver, id
     if (/no such (container|object)|not found/i.test((error as Error).message)) return;
     throw error;
   }
-  if (!existing) return;
+  if (!existing) {
+    if (owner?.state === 'started') clearAgentContainerNameOwner(name, owner);
+    return;
+  }
+  const isStopped = existing.State?.Running === false && existing.State?.Restarting !== true && existing.State?.Status !== 'created';
+  if (owner && (owner.state === 'creating' || !isStopped)) {
+    throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'legacy container name is owned by a live lifecycle');
+  }
+  if (owner?.dockerId && owner.dockerId !== existing.Id) {
+    throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'container name ownership changed during retirement');
+  }
   const labels = existing.Config?.Labels ?? {};
   const recorded = {
     'com.sulla.thread-id': identity.threadId,
@@ -566,51 +787,224 @@ export async function prepareAgentContainerWorkspace<T>(
   return await prepare();
 }
 
-export async function createAgentContainer(runtime: ContainerRuntimeDriver, spec: ContainerSpec): Promise<string> {
+export interface AgentContainerBirthAdmission {
+  admission: AgentContainerSlotAdmission;
+  state: BaseThreadState;
+  parentState?: BaseThreadState;
+  ownerKey: string;
+  signal?: AbortSignal;
+  onWaiting?: (message: string) => void;
+  onQueueWait?: (durationMs: number) => void;
+  /** A slot reserved before workspace seeding; consumed by the first create attempt. */
+  preAdmittedGrant?: SlotGrant;
+  /** Set by the lifecycle while it holds the same-name lease through Docker start. */
+  nameLeaseHeld?: boolean;
+  /** The same-task incumbent was already retired before count admission. */
+  incumbentRetired?: boolean;
+  /** Prevent a delayed conflict retry from creating or booting with stale credentials. */
+  assertCredentialsFresh?: () => void;
+  /** Allows the birth helper to release/reacquire its same-name lease around admission waits. */
+  releaseNameLease?: () => void;
+  acquireNameLease?: () => Promise<void>;
+  /** Refreshes the per-birth capability after a disk-floor queue wait. */
+  refreshCredentials?: () => Promise<void>;
+}
+
+function throwIfAgentContainerBirthAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const error = new Error('Agent container birth was aborted while waiting for a slot');
+  error.name = 'AbortError';
+  throw error;
+}
+
+async function retireConflictingContainerBeforeAdmission(runtime: ContainerRuntimeDriver, spec: ContainerSpec): Promise<string | undefined> {
+  const owner = liveAgentContainerNames.get(spec.name);
+  let existing: any;
   try {
-    const id = await runtime.create(spec);
-    liveAgentContainerNames.add(spec.name);
-    return id;
+    existing = await runtime.inspect(spec.name);
   } catch (error) {
     const message = (error as Error)?.message ?? String(error);
-    if (!/conflict|already in use/i.test(message)) throw error;
-    const trackedAsLive = liveAgentContainerNames.has(spec.name);
-    let existing: any;
+    if (/not found|no such (container|object)|does not exist/i.test(message)) return undefined;
+    throw new AgentLaunchError('Sulla could not inspect the previous assistant container before admission.', true, message);
+  }
+  if (!existing) {
+    if (owner?.state === 'started') clearAgentContainerNameOwner(spec.name, owner);
+    return undefined;
+  }
+  const isStopped = existing.State?.Running === false && existing.State?.Restarting !== true && existing.State?.Status !== 'created';
+  if (owner && (owner.state === 'creating' || !isStopped)) {
+    throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'container name is owned by a live lifecycle');
+  }
+  if (owner?.dockerId && owner.dockerId !== existing.Id) {
+    throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'container name ownership changed during replacement');
+  }
+  if (existing.Config?.Labels?.['com.sulla.workload'] !== 'agent') {
+    throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'container name is owned by another workload');
+  }
+  if (spec.labels) {
+    const actual = existing.Config?.Labels ?? {};
+    const identityLabels = ['com.sulla.job-id', 'com.sulla.task-index', 'com.sulla.thread-id', 'com.sulla.subject', 'com.sulla.org-id', 'com.sulla.device-id'] as const;
+    if (identityLabels.some(label => spec.labels![label] !== undefined && actual[label] !== spec.labels![label])) {
+      throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'container name belongs to another agent task');
+    }
+  }
+  const id = existing.Id ?? spec.name;
+  await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
+  await removeAgentContainer(runtime, id, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle');
+  if (existing.Id) await unregisterSullaFilesActor(existing.Id);
+
+  return existing.Id;
+}
+
+async function createContainerOnce(
+  runtime: ContainerRuntimeDriver,
+  spec: ContainerSpec,
+  birth: AgentContainerBirthAdmission,
+  preserveUnboundGrantForCaller: boolean,
+): Promise<string> {
+  throwIfAgentContainerBirthAborted(birth.signal);
+  const preAdmittedGrant = birth.preAdmittedGrant;
+  birth.preAdmittedGrant = undefined;
+  const grant = preAdmittedGrant ?? await birth.admission.acquire(
+    birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+  );
+  if (grant.warningReason) log.warn(`[AgentContainer] ${ grant.warningReason }`);
+  let dockerId: string | undefined;
+  let bound = false;
+  try {
+    const dispatch = () => runtime.create(spec);
+    dockerId = await birth.admission.dispatchWithDiskFloor(birth.signal, birth.assertCredentialsFresh, dispatch,
+      warning => log.warn(`[AgentContainer] ${ warning }`));
+    await birth.admission.bindContainer(grant.reservationId, dockerId);
+    bound = true;
+    throwIfAgentContainerBirthAborted(birth.signal);
+
+    return dockerId;
+  } catch (error) {
+    const retryNameConflict = !dockerId && /conflict|already in use/i.test((error as Error)?.message ?? String(error));
+    if (retryNameConflict || (preserveUnboundGrantForCaller && !dockerId)) birth.preAdmittedGrant = grant;
+    if (dockerId) {
+      await removeAgentContainer(runtime, dockerId, spec.name, 'container-birth-aborted', 'createAgentContainerLifecycle').catch(() => {});
+    }
+    if (bound && dockerId) await birth.admission.releaseContainerReservation(dockerId).catch(() => {});
+    if (!retryNameConflict && !(preserveUnboundGrantForCaller && !dockerId)) await birth.admission.release(grant.reservationId).catch(() => {});
+
+    throw error;
+  }
+}
+
+export async function createAgentContainer(
+  runtime: ContainerRuntimeDriver,
+  spec: ContainerSpec,
+  birth: AgentContainerBirthAdmission,
+): Promise<string> {
+  const ownsNameLease = !birth.nameLeaseHeld;
+  let releaseNameLease = ownsNameLease ? await agentContainerNameLeases.acquire(spec.name, birth.signal) : undefined;
+  if (ownsNameLease) birth.nameLeaseHeld = true;
+  const releaseAttemptLease = () => {
+    if (ownsNameLease) {
+      birth.nameLeaseHeld = false;
+      releaseNameLease?.();
+      releaseNameLease = undefined;
+    } else birth.releaseNameLease?.();
+  };
+  const reacquireAttemptLease = async() => {
+    if (ownsNameLease) {
+      releaseNameLease = await agentContainerNameLeases.acquire(spec.name, birth.signal);
+      birth.nameLeaseHeld = true;
+    } else if (birth.acquireNameLease) await birth.acquireNameLease();
+    else throw new Error('Agent container disk deferral cannot reacquire its name lease');
+  };
+  const owner: AgentContainerNameOwner = { generation: Symbol(spec.name), state: 'creating' };
+  const retiredDockerIds = new Set<string>();
+  // The lifecycle that supplied a pre-admitted grant owns its final release.
+  const preserveUnboundGrantForCaller = birth.preAdmittedGrant !== undefined;
+  try {
     try {
-      existing = await runtime.inspect(spec.name);
-    } catch (inspectError) {
-      const inspectMessage = (inspectError as Error)?.message ?? String(inspectError);
-      if (!/not found|no such (container|object)|does not exist/i.test(inspectMessage)) {
-        throw new AgentLaunchError('Sulla could not safely replace a stale assistant container. Please retry.', true, message);
+      if (!birth.incumbentRetired) {
+        const retiredId = await retireConflictingContainerBeforeAdmission(runtime, spec);
+        if (retiredId) retiredDockerIds.add(retiredId);
       }
-    }
-    const isStopped = existing && existing.State?.Running === false && existing.State?.Restarting !== true;
-    if (trackedAsLive && !isStopped && existing) {
-      throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'container name is owned by a live lifecycle');
-    }
-    if (existing && existing.Config?.Labels?.['com.sulla.workload'] !== 'agent') {
-      throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'container name is owned by another workload');
-    }
-    if (existing && spec.labels) {
-      const expected = spec.labels;
-      const actual = existing.Config?.Labels ?? {};
-      const identityLabels = ['com.sulla.job-id', 'com.sulla.task-index', 'com.sulla.thread-id', 'com.sulla.subject', 'com.sulla.org-id', 'com.sulla.device-id'] as const;
-      if (identityLabels.some(label => expected[label] !== undefined && actual[label] !== expected[label])) {
-        throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'container name belongs to another agent task');
-      }
-    }
-    try {
-      if (existing) {
-        await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
-        await runtime.remove(existing.Id ?? spec.name, true);
-        if (existing.Id) await unregisterSullaFilesActor(existing.Id);
-      }
-      liveAgentContainerNames.delete(spec.name);
-      const id = await runtime.create(spec);
-      liveAgentContainerNames.add(spec.name);
+      liveAgentContainerNames.set(spec.name, owner);
+      const id = await createContainerOnce(runtime, spec, birth, preserveUnboundGrantForCaller);
+      owner.dockerId = id;
+      owner.state = 'created';
       return id;
-    } catch (retryError) {
-      throw new AgentLaunchError('Sulla could not start the assistant container because its previous instance is still being removed. Please retry.', true, (retryError as Error)?.message ?? String(retryError));
+    } catch (error) {
+      const message = (error as Error)?.message ?? String(error);
+      if (!/conflict|already in use/i.test(message)) throw error;
+      let existing: any;
+      try {
+        existing = await withOperationTimeout(() => runtime.inspect(spec.name), 'inspect the previous assistant container');
+      } catch (inspectError) {
+        const inspectMessage = (inspectError as Error)?.message ?? String(inspectError);
+        if (!/not found|no such (container|object)|does not exist/i.test(inspectMessage)) {
+          throw new AgentLaunchError('Sulla could not safely replace a stale assistant container. Please retry.', true, message);
+        }
+      }
+      const currentOwner = liveAgentContainerNames.get(spec.name);
+      if (currentOwner && currentOwner !== owner) {
+        throw new AgentLaunchError('This chat is already using its assistant container. Please retry in a moment.', true, 'container name is owned by a live lifecycle');
+      }
+      if (existing && existing.Config?.Labels?.['com.sulla.workload'] !== 'agent') {
+        throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'container name is owned by another workload');
+      }
+      if (existing && spec.labels) {
+        const expected = spec.labels;
+        const actual = existing.Config?.Labels ?? {};
+        const identityLabels = ['com.sulla.job-id', 'com.sulla.task-index', 'com.sulla.thread-id', 'com.sulla.subject', 'com.sulla.org-id', 'com.sulla.device-id'] as const;
+        if (identityLabels.some(label => expected[label] !== undefined && actual[label] !== expected[label])) {
+          throw new AgentLaunchError('Sulla could not safely replace the conflicting assistant container.', false, 'container name belongs to another agent task');
+        }
+      }
+      try {
+        if (existing) {
+          // Pre-admission retirement can race with Docker's by-name conflict
+          // response. Do not repeat destructive cleanup for the same confirmed
+          // incumbent; a second ID still receives the full identity guard above.
+          if (!existing.Id || !retiredDockerIds.has(existing.Id)) {
+            await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
+            await withOperationTimeout(
+              () => removeAgentContainer(runtime, existing.Id ?? spec.name, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle'),
+              'remove the previous assistant container',
+            );
+            if (existing.Id) await withOperationTimeout(() => unregisterSullaFilesActor(existing.Id), 'remove the previous assistant Files actor');
+          }
+        }
+        const id = await createContainerOnce(runtime, spec, birth, preserveUnboundGrantForCaller);
+        owner.dockerId = id;
+        owner.state = 'created';
+        return id;
+      } catch (retryError) {
+        if (retryError instanceof ContainerSlotDiskFloorDeferred) throw retryError;
+        if ((retryError as Error)?.name === 'AbortError') throw retryError;
+        if (retryError instanceof AgentLaunchError && retryError.detail.includes('safety margin')) throw retryError;
+        throw new AgentLaunchError('Sulla could not start the assistant container because its previous instance is still being removed. Please retry.', true, (retryError as Error)?.message ?? String(retryError));
+      }
+    }
+  } catch (error) {
+    if (error instanceof ContainerSlotDiskFloorDeferred) {
+      if (!owner.dockerId) clearAgentContainerNameOwner(spec.name, owner);
+      const queuedGrant = birth.preAdmittedGrant;
+      birth.preAdmittedGrant = undefined;
+      if (queuedGrant) await birth.admission.release(queuedGrant.reservationId).catch(() => {});
+      releaseAttemptLease();
+      birth.preAdmittedGrant = await birth.admission.acquire(
+        birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+      );
+      if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+      throwIfAgentContainerBirthAborted(birth.signal);
+      await reacquireAttemptLease();
+      await birth.refreshCredentials?.();
+      birth.assertCredentialsFresh?.();
+      return await createAgentContainer(runtime, spec, birth);
+    }
+    if (!owner.dockerId) clearAgentContainerNameOwner(spec.name, owner);
+    throw error;
+  } finally {
+    if (ownsNameLease) {
+      birth.nameLeaseHeld = false;
+      releaseNameLease?.();
     }
   }
 }
@@ -1042,17 +1436,13 @@ async function removeContainerSecrets(secretDir: string): Promise<void> {
   await guestExec(['sh', '-c', 'if [ -d "$1" ]; then sudo find "$1" -maxdepth 1 -type f -delete; sudo rmdir "$1"; fi', 'sh', secretDir]);
 }
 
-async function registerSullaFilesActor(containerId: string, agentId: string | undefined, jobId: string): Promise<void> {
-  if (!agentId || /[\r\n:]/.test(agentId) || /[\r\n:]/.test(jobId) || !/^[a-f0-9]{64}$/.test(containerId)) return;
-  await guestExec(
-    ['sh', '-c', 'sudo install -d -m 0700 /var/lib/sulla/files-fuse/actors; umask 077; base64 -d | sudo tee "/var/lib/sulla/files-fuse/actors/$1" >/dev/null; sudo chmod 0400 "/var/lib/sulla/files-fuse/actors/$1"', 'sh', containerId],
-    Buffer.from(`${ agentId }:${ jobId }`).toString('base64'),
-  );
-}
-
 async function unregisterSullaFilesActor(containerId: string): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(containerId)) return;
-  await guestExec(['sh', '-c', 'sudo rm -f "/var/lib/sulla/files-fuse/actors/$1"', 'sh', containerId]);
+  await guestExec(
+    ['sh', '-c', 'sudo rm -f "/var/lib/sulla/files-fuse/actors/$1"', 'sh', containerId],
+    undefined,
+    { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS },
+  );
 }
 
 async function cleanupContainerResources(
@@ -1398,17 +1788,33 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
  * into this lifecycle; non-CLI providers retain their canonical transport.
  */
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
-  const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
-  const { image, version } = await ensureAgentImage().catch((error) => {
-    throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
-  });
-  log.info('[AgentContainer] Image ready');
-  await ensureHostRelay(image).catch((error) => {
-    throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
-  });
-  log.info('[AgentContainer] Host relay ready');
+  throwIfAgentContainerBirthAborted(run.signal);
   const runtime = new GuestDockerRuntimeDriver();
+  const admission = slotAdmissionFor(runtime);
   const containerName = `sulla-agent-${ safeName(run.jobId) }-${ run.taskIndex }`;
+  const birth: AgentContainerBirthAdmission = {
+    admission,
+    state: run.state,
+    parentState: run.parentState,
+    ownerKey: agentContainerSlotOwnerKey(run.jobId, run.taskIndex),
+    signal: run.signal,
+    onWaiting: run.onWaiting,
+    onQueueWait: run.onQueueWait,
+  };
+  let releaseNameLease: (() => void) | undefined;
+  const releaseContainerName = () => {
+    const release = releaseNameLease;
+    releaseNameLease = undefined;
+    birth.nameLeaseHeld = false;
+    release?.();
+  };
+  const acquireContainerName = async() => {
+    releaseNameLease = await acquireAgentContainerNameLease(containerName, run.signal);
+    birth.nameLeaseHeld = true;
+  };
+  birth.releaseNameLease = releaseContainerName;
+  birth.acquireNameLease = acquireContainerName;
+  const preStart = new AgentContainerPreStart(guestExec);
   const capabilityJti = crypto.randomUUID();
   const lifecycleAbort = new AbortController();
   let leases: ContainerSessionLeases | undefined;
@@ -1418,6 +1824,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   let recoveredLegacyWorkspace = false;
   let workspaceClaim: GuestWorkspaceClaim | undefined;
   let unregisterRuntime: (() => void) | undefined;
+  let slotLifecycleId: string | undefined;
   const guestRuntimePaths: string[] = [];
   let providerBridges: ProviderBridgeLeasePool | undefined;
   const providerBridgeRefs = new Set<string>();
@@ -1432,6 +1839,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   let providerFiles: ContainerProviderFileTransport | undefined;
 
   try {
+    await acquireContainerName();
     const launchStartedAt = Date.now();
     const phaseMs: Record<string, number> = {};
     const phase = async <T>(name: string, operation: () => Promise<T>): Promise<T> => {
@@ -1442,9 +1850,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         phaseMs[name] = Date.now() - startedAt;
       }
     };
-    const installationSecret = getChatCompletionsServer().getApiToken();
-    if (!installationSecret) throw new Error('Desktop tool API is not initialized');
     const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
+    // Identity resolution is read-only. Resolve it and retire only an incumbent
+    // with the same task identity before admission, otherwise a restart at the
+    // cap can wait forever while its own stale container occupies the last slot.
     const identityTask = phase('identity', async() => {
       const [identity, deviceId] = await Promise.all([
         getGuestRuntimeIdentity(),
@@ -1454,61 +1863,74 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     });
     const subjectTask = phase('vaultPrincipal', async() => {
       if (!usesContainerVaultAuthority()) return metadata.userId;
-      const signal = run.state.metadata.options?.abort?.signal;
+      const signal = run.signal;
 
       if (run.provider === 'claude-code') {
-        // Right after setup the vault unlocks a moment after the window
-        // closes; keep that grace period, but never turn a still-locked vault
-        // into a feature-level unlock prompt (one-password rule).
         if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
           throw new VaultLocked('claude-code', { cause: 'Vault not ready after the startup grace period' });
         }
-        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => { throw new VaultLocked('claude-code', { cause: error }) });
+        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => {
+          if (error instanceof Error && error.name === 'AbortError') throw error;
+          throw new VaultLocked('claude-code', { cause: error });
+        });
       }
 
-      // Other providers retain the startup grace period until their resolvers
-      // move to the same typed, no-prompt execution-auth path.
       if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
         throw await lockedVaultError();
       }
 
       return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal);
     });
-    const toolsServiceTask = phase('toolsService', () => waitForToolsService());
-    const [{ identity, deviceId }, subject, toolsReady] = await Promise.all([
-      identityTask, subjectTask, toolsServiceTask,
-    ]);
+    const [{ identity, deviceId }, subject] = await Promise.all([identityTask, subjectTask]);
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
+    const agentId = metadata.agentId ?? run.state.metadata.wsChannel;
+    if (!agentId) throw new Error('Agent container requires an agent identity');
+    const restartIdentity: RestartContainerIdentity = {
+      jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '',
+      subject, deviceId, agentId, orgId: metadata.orgId,
+    };
+    if (run.legacyConversationJobId && run.legacyConversationJobId !== run.jobId) {
+      await phase('retireLegacyIncumbent', () => retireRestartContainer(runtime, {
+        ...restartIdentity, jobId: run.legacyConversationJobId!, taskIndex: 0,
+      }));
+    }
+    await phase('retireIncumbent', () => retireRestartContainer(runtime, restartIdentity));
+    birth.incumbentRetired = true;
+
+    // Hold an admission reservation before workspace seeding, guest writes or
+    // capability/session creation. A waiter spends no finite credentials while
+    // the data disk is below its floor or the soft count cap is full.
+    releaseContainerName();
+    birth.preAdmittedGrant = await phase('slotAdmission', () =>
+      admission.acquire(birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait));
+    throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
+    const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
+    const { image, version } = await phase('image', () => ensureAgentImage().catch((error) => {
+      throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
+    }));
+    log.info('[AgentContainer] Image ready');
+    throwIfAgentContainerBirthAborted(run.signal);
+    await phase('hostRelay', () => ensureHostRelay(image).catch((error) => {
+      throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
+    }));
+    log.info('[AgentContainer] Host relay ready');
+    const toolsServiceTask = phase('toolsService', () => waitForToolsService());
+    const toolsReady = await toolsServiceTask;
     if (!toolsReady) {
       throw new AgentLaunchError('Sulla is still starting its tools', true,
         'sulla-tools is unavailable; container agents require hostname-based tool routing');
     }
-    const agentId = metadata.agentId ?? run.state.metadata.wsChannel;
-    if (!agentId) throw new Error('Agent container requires an agent identity');
     const allowed = metadata.allowedToolNames;
     const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
       taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '',
     };
-
-    const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
-      scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
-      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
-    toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
     const jobKey = `${ safeName(run.jobId) }-${ run.taskIndex }`;
     const stableKey = run.persistenceKey
       ? crypto.createHash('sha256').update(run.persistenceKey).digest('hex').slice(0, 32)
       : undefined;
-    const restartIdentity: RestartContainerIdentity = {
-      jobId:     run.jobId,
-      taskIndex: run.taskIndex,
-      threadId:  metadata.threadId ?? '',
-      subject,
-      deviceId,
-      agentId,
-      orgId:     metadata.orgId,
-    };
     const dirsTask = phase('dirs', () => prepareAgentContainerWorkspace(runtime, run.kind, restartIdentity, run.legacyConversationJobId, async() => {
       const operations = {
         createEphemeral: (key: string) => createGuestRuntimeDirectory(GUEST_AGENT_WORKSPACES_ROOT, `${ key }-`),
@@ -1548,24 +1970,20 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     ));
     const providerFilesTask = phase('providerFiles', () => ContainerProviderFileTransport.create())
       .then(files => { providerFiles = files; return files });
-    const secretsTask = phase('secrets', () => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
-      SULLA_API_TOKEN: issuer.issue(toolSession!.id), SULLA_TOOL_SESSION: toolSession!.id,
-    }, identity)).then(directory => { secretDir = directory; return directory });
     const egressTask = phase('egress', () => prepareAgentEgress());
     const chownTask = phase('chown', async() => {
       const dirs = await dirsTask;
       await chownGuestPaths([dirs.workspace], identity);
     });
     const setup = await Promise.allSettled([
-      dirsTask, memorySeedTask, providerFilesTask, secretsTask, egressTask, chownTask,
+      dirsTask, memorySeedTask, providerFilesTask, egressTask, chownTask,
     ] as const);
     const failedSetup = setup.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failedSetup) throw failedSetup.reason;
-    const [dirsResult, memorySeedResult, providerFilesResult, secretsResult, egressResult] = setup as [
+    const [dirsResult, memorySeedResult, providerFilesResult, egressResult] = setup as [
       PromiseFulfilledResult<Awaited<typeof dirsTask>>,
       PromiseFulfilledResult<Awaited<typeof memorySeedTask>>,
       PromiseFulfilledResult<Awaited<typeof providerFilesTask>>,
-      PromiseFulfilledResult<Awaited<typeof secretsTask>>,
       PromiseFulfilledResult<Awaited<typeof egressTask>>,
       PromiseFulfilledResult<Awaited<typeof chownTask>>,
     ];
@@ -1573,7 +1991,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const memorySeedPath = memorySeedResult.value;
     const egress = egressResult.value;
     providerFiles = providerFilesResult.value;
-    secretDir = secretsResult.value;
     workspacePath = dirs.workspace;
     // Resolving the directory changes no session claim. Rebinding here would invalidate the lease just provisioned.
     const binding = { ...toolBinding, workspacePath };
@@ -1589,6 +2006,26 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         '[ -x "$binary" ]',
       ].join('; '), 'sulla-cli-selection-check', pin.prefix, executable]);
     }
+    const earlyGrant = birth.preAdmittedGrant;
+    if (!earlyGrant) throw new Error('Agent container admission reservation was lost during workspace preparation');
+    releaseContainerName();
+    birth.preAdmittedGrant = await phase('slotAdmissionRecheck', () =>
+      admission.recheck(birth.ownerKey, birth.parentState ?? birth.state, earlyGrant, birth.signal, birth.onWaiting, birth.onQueueWait));
+    throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
+    if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+    throwIfAgentContainerBirthAborted(run.signal);
+    const installationSecret = getChatCompletionsServer().getApiToken();
+    if (!installationSecret) throw new Error('Desktop tool API is not initialized');
+    const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
+      scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
+      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
+    toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
+    const capability = issuer.issue(toolSession.id);
+    birth.assertCredentialsFresh = () => assertAgentContainerCapabilityFresh(issuer.expiresAt);
+    secretDir = await phase('secrets', () => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
+      SULLA_API_TOKEN: capability, SULLA_TOOL_SESSION: toolSession.id,
+    }, identity));
     const binds = [
       `${ secretDir }:/run/secrets/sulla-agent:ro`,
       `${ workspacePath }:${ workspacePath }:rw`,
@@ -1601,7 +2038,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       ...egress.binds,
       ...cliSettings.binds,
     ];
-    containerId = await phase('create', () => createAgentContainer(runtime, {
+    const containerSpec: ContainerSpec = {
       name:   containerName,
       image,
       labels: {
@@ -1641,14 +2078,82 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       memoryLimit: MEMORY,
       cpuLimit:    CPUS,
       oomScoreAdj: AGENT_OOM_SCORE_ADJ,
-    }));
-    await Promise.all([
-      phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
-      phase('network', () => connectServiceNetwork(containerName)),
-    ]);
-    await phase('start', () => retryIdempotent(
-      () => runtime.start(containerId!), STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`),
-    ));
+    };
+    let filesActorAttemptId = crypto.randomUUID();
+    const createAndPrepareContainer = async() => {
+      containerSpec.labels!['com.sulla.capability-exp'] = String(issuer.expiresAt);
+      containerId = await phase('create', () => createAgentContainer(runtime, containerSpec, birth));
+      filesActorAttemptId = crypto.randomUUID();
+      // Files publication and network membership use one abortable wall-clock budget.
+      await phase('preStart', () => preStart.prepare(containerId!, agentId, run.jobId, filesActorAttemptId, run.signal));
+    };
+    birth.refreshCredentials = async() => {
+      if (!toolSession || !leases) return;
+      await leases.renew(toolSession.id, () => getMCPServerHost().rebindSession(
+        toolSession!.id, run.state, IDLE_MS + 5 * 60_000, binding,
+      ));
+    };
+    await createAndPrepareContainer();
+    await phase('start', async() => {
+      for (;;) {
+        try {
+          await retryIdempotent(
+            remainingMs => admission.dispatchWithDiskFloor(
+              run.signal,
+              birth.assertCredentialsFresh,
+              () => runtime.start(containerId!, { timeoutMs: remainingMs, signal: run.signal }),
+              warning => log.warn(`[AgentContainer] ${ warning }`),
+            ), STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`),
+            {
+              signal: run.signal, timeoutMs: CONTAINER_START_DEADLINE_MS,
+              shouldRetry: error => !(error instanceof ContainerSlotDiskFloorDeferred),
+            },
+          );
+          return;
+        } catch (error) {
+          if (!(error instanceof ContainerSlotDiskFloorDeferred)) {
+            // A failed start has an uncertain outcome until the exact ID is reconciled.
+            const aborted = error instanceof Error && error.name === 'AbortError';
+            const observed = containerId
+              ? await withOperationTimeout(() => runtime.inspect(containerId!), 'reconcile assistant container start outcome').catch(() => undefined)
+              : undefined;
+            if (!aborted && (observed?.State?.Running === true || observed?.State?.Status === 'running')) {
+              birth.assertCredentialsFresh?.();
+              return;
+            }
+            birth.assertCredentialsFresh?.();
+            throw error;
+          }
+
+          // A disk-floor deferral is not a successful start, even if an earlier
+          // start attempt had an ambiguous response. Reconcile and remove only
+          // this immutable ID before releasing capacity and joining admission.
+          const deferredId = containerId!;
+          const observed = await withOperationTimeout(
+            () => runtime.inspect(deferredId), 'reconcile deferred assistant container start',
+          ).catch(() => undefined);
+          if (observed?.State?.Running === true || observed?.State?.Status === 'running') {
+            log.warn(`[AgentContainer] Removing ambiguous running container ${ safeName(deferredId) } before disk-floor requeue`);
+          }
+          await preStart.fenceFilesActor(deferredId, filesActorAttemptId);
+          await removeAgentContainer(runtime, deferredId, containerName, 'disk-floor-deferral', 'createAgentContainerLifecycle.start');
+          await admission.releaseContainerReservation(deferredId).catch(() => {});
+          containerId = undefined;
+          releaseContainerName();
+          birth.preAdmittedGrant = await admission.acquire(
+            birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+          );
+          if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+          throwIfAgentContainerBirthAborted(run.signal);
+          await acquireContainerName();
+          await birth.refreshCredentials?.();
+          birth.assertCredentialsFresh?.();
+          await createAndPrepareContainer();
+        }
+      }
+    });
+    markAgentContainerStarted(containerName, containerId!);
+    releaseContainerName();
     log.info(`[AgentContainer] ${ containerName } started on network ${ AGENT_NETWORK }`);
     const mcpUrl = new URL(agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl()));
     const probeMcp = () => guestExec([
@@ -1667,6 +2172,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     ].map(name => `${ name }Ms=${ phaseMs[name] ?? 0 }`).join(' ') } totalMs=${ Date.now() - launchStartedAt }`);
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
+    slotLifecycleId = admission.registerLiveLifecycle(run.state);
     const abortGraph = (reason: string) => {
       log.warn(`[AgentContainer] ${ containerName } failed: ${ reason }`);
       const graphAbort = run.state.metadata.options?.abort as { abort?: () => void } | undefined;
@@ -1823,8 +2329,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       });
     }, 15_000);
     livenessTimer.unref();
-    run.signal?.addEventListener('abort', () => lifecycleAbort.abort(), { once: true });
-
     const close = (reason = 'lifecycle-close', caller = 'createAgentContainerLifecycle.close'): Promise<AgentContainerCleanupReceipt> => {
       if (closePromise) return closePromise;
       closeRemoval = { reason, caller };
@@ -1836,6 +2340,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         if (livenessTimer) clearInterval(livenessTimer);
         unregisterRuntime?.();
         unregisterRuntime = undefined;
+        if (slotLifecycleId) admission.unregisterLiveLifecycle(run.state, slotLifecycleId);
+        slotLifecycleId = undefined;
         toolSession?.revoke();
         await leases?.close();
         const bridges = await Promise.allSettled(providerBridges?.all() ?? []);
@@ -1870,10 +2376,17 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       get closed() { return closePromise !== undefined || lifecycleAbort.signal.aborted; },
     };
   } catch (error) {
+    if (birth.preAdmittedGrant) {
+      const reservationId = birth.preAdmittedGrant.reservationId;
+      birth.preAdmittedGrant = undefined;
+      await admission.release(reservationId).catch(() => {});
+    }
     lifecycleAbort.abort();
     if (renewTimer) clearInterval(renewTimer);
     if (livenessTimer) clearInterval(livenessTimer);
     unregisterRuntime?.();
+    if (slotLifecycleId) admission.unregisterLiveLifecycle(run.state, slotLifecycleId);
+    slotLifecycleId = undefined;
     toolSession?.revoke();
     await leases?.close();
     const bridges = await Promise.allSettled(providerBridges?.all() ?? []);
@@ -1887,20 +2400,49 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       cleanupContainerResources(runtime, containerId, secretDir, providerFiles, recoveredLegacyWorkspace ? undefined : workspacePath, guestRuntimePaths, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
       }, workspaceClaim)).catch(cleanupError => {
+      if (containerId) void admission.releaseContainerReservation(containerId).catch(() => {});
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
+    if (containerId) await admission.releaseContainerReservation(containerId).catch(() => {});
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }
     throw error;
+  } finally {
+    releaseContainerName();
   }
 }
 
 export async function runAgentContainer(run: AgentContainerRun): Promise<AgentContainerResult> {
-  const { image, version } = await ensureAgentImage();
-  await ensureHostRelay(image);
+  throwIfAgentContainerBirthAborted(run.signal);
   const runtime = new GuestDockerRuntimeDriver();
+  const admission = slotAdmissionFor(runtime);
   const containerName = `sulla-agent-${ safeName(run.jobId) }-${ run.taskIndex }`;
+  const birth: AgentContainerBirthAdmission = {
+    admission,
+    state: run.state,
+    parentState: run.parentState,
+    ownerKey: agentContainerSlotOwnerKey(run.jobId, run.taskIndex),
+    signal: run.signal,
+    onWaiting: run.onWaiting,
+    onQueueWait: run.onQueueWait,
+  };
+  let releaseNameLease: (() => void) | undefined;
+  const releaseContainerName = () => {
+    const release = releaseNameLease;
+    releaseNameLease = undefined;
+    birth.nameLeaseHeld = false;
+    release?.();
+  };
+  const acquireContainerName = async() => {
+    releaseNameLease = await acquireAgentContainerNameLease(containerName, run.signal);
+    birth.nameLeaseHeld = true;
+  };
+  birth.releaseNameLease = releaseContainerName;
+  birth.acquireNameLease = acquireContainerName;
+  const preStart = new AgentContainerPreStart(guestExec);
+  let image: string;
+  let version: TransportImage['version'];
   let session: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
   let secretDir: string | undefined;
   const capabilityJti = crypto.randomUUID();
@@ -1909,17 +2451,31 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   let workspacePath: string | undefined;
   let workspaceClaim: GuestWorkspaceClaim | undefined;
   let unregisterRuntime: (() => void) | undefined;
+  let slotLifecycleId: string | undefined;
   const guestRuntimePaths: string[] = [];
   try {
+    await acquireContainerName();
     const identity = await getGuestRuntimeIdentity();
-    const installationSecret = getChatCompletionsServer().getApiToken();
-    if (!installationSecret) throw new Error('Desktop tool API is not initialized');
     const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
     const deviceId = metadata.deviceId ?? await getDesktopDeviceId();
     const subject = usesContainerVaultAuthority()
-      ? await configuredVaultBrokerProvider.getLocalVaultPrincipalId(run.state.metadata.options?.abort?.signal)
+      ? await configuredVaultBrokerProvider.getLocalVaultPrincipalId(run.signal)
       : metadata.userId;
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
+    await retireRestartContainer(runtime, {
+      jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject,
+      deviceId, agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
+    });
+    birth.incumbentRetired = true;
+    releaseContainerName();
+    birth.preAdmittedGrant = await admission.acquire(
+      birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+    );
+    if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+    throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
+    ({ image, version } = await ensureAgentImage());
+    await ensureHostRelay(image);
     const allowed = metadata.allowedToolNames;
     const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
     const toolBinding: AgentContainerRuntimeBinding = {
@@ -1927,15 +2483,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       agentId: metadata.agentId ?? run.state.metadata.wsChannel, jobId: run.jobId,
       taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '',
     };
-    const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
-      scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
-      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
-    session = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
     const toolsServiceHealthy = await waitForToolsService();
     if (!toolsServiceHealthy) throw new Error('sulla-tools is unavailable; container agents require hostname-based tool routing');
-    const configuration = containerEnvironment(
-      run, issuer.issue(session.id), session.id, 'http://sulla_tools:3000',
-    );
     const jobKey = `${ safeName(run.jobId) }-${ run.taskIndex }`;
     const checkout = await prepareCheckout(run.workspacePath, jobKey);
     workspacePath = checkout ?? await createGuestRuntimeDirectory(GUEST_AGENT_WORKSPACES_ROOT, `${ jobKey }-`);
@@ -1943,8 +2492,33 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     const memorySeedPath = await seedDirectoryIntoGuest(resolveMemorySeedDir(), `${ GUEST_RUNTIME_ROOT }/memory-seed`, `${ jobKey }-`);
     guestRuntimePaths.push(memorySeedPath);
     await chownGuestPaths([workspacePath, memorySeedPath], identity);
-    secretDir = await provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, configuration.secrets, identity);
     const egress = await prepareAgentEgress();
+    const earlyGrant = birth.preAdmittedGrant;
+    if (!earlyGrant) throw new Error('Agent container admission reservation was lost during workspace preparation');
+    releaseContainerName();
+    birth.preAdmittedGrant = await admission.recheck(
+      birth.ownerKey, birth.parentState ?? birth.state, earlyGrant, birth.signal, birth.onWaiting, birth.onQueueWait,
+    );
+    throwIfAgentContainerBirthAborted(run.signal);
+    await acquireContainerName();
+    if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+    throwIfAgentContainerBirthAborted(run.signal);
+    const installationSecret = getChatCompletionsServer().getApiToken();
+    if (!installationSecret) throw new Error('Desktop tool API is not initialized');
+    const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
+      scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
+      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
+    session = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
+    const token = issuer.issue(session.id);
+    birth.assertCredentialsFresh = () => assertAgentContainerCapabilityFresh(issuer.expiresAt);
+    birth.refreshCredentials = async() => {
+      if (!session || !leases) return;
+      await leases.renew(session.id, () => getMCPServerHost().rebindSession(
+        session!.id, run.state, IDLE_MS + 5 * 60_000, toolBinding,
+      ));
+    };
+    const configuration = containerEnvironment(run, token, session.id, 'http://sulla_tools:3000');
+    secretDir = await provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, configuration.secrets, identity);
     const binds = [
       `${ secretDir }:/run/secrets/sulla-agent:rw`,
       `${ workspacePath }:${ workspacePath }:rw`,
@@ -1952,7 +2526,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ...sullaFilesGuestBinds(),
       ...egress.binds,
     ];
-    containerId = await runtime.create({
+    const containerSpec: ContainerSpec = {
       name:   containerName,
       image,
       labels: {
@@ -1984,20 +2558,84 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       memoryLimit: MEMORY,
       cpuLimit:    CPUS,
       oomScoreAdj: AGENT_OOM_SCORE_ADJ,
-    });
-    await registerSullaFilesActor(containerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId);
-    await connectServiceNetwork(containerName);
+    };
+    let filesActorAttemptId = crypto.randomUUID();
+    const createAndPrepareContainer = async() => {
+      containerSpec.labels!['com.sulla.capability-exp'] = String(leases!.expiresAt);
+      containerId = await createAgentContainer(runtime, containerSpec, birth);
+      filesActorAttemptId = crypto.randomUUID();
+      await preStart.prepare(containerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId, filesActorAttemptId, run.signal);
+    };
+    await createAndPrepareContainer();
     const binding = { ...toolBinding, workspacePath };
-    unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
-    const startedContainerId = containerId;
+    for (;;) {
+      try {
+        // No await follows the freshness check before the attached Docker-start dispatch.
+        await admission.assertDiskFloorForDispatch(
+          run.signal, birth.assertCredentialsFresh, warning => log.warn(`[AgentContainer] ${ warning }`),
+        );
+        unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
+        slotLifecycleId = admission.registerLiveLifecycle(run.state);
+        break;
+      } catch (error) {
+        if (!(error instanceof ContainerSlotDiskFloorDeferred)) throw error;
+        const deferredId = containerId!;
+        const observed = await withOperationTimeout(
+          () => runtime.inspect(deferredId), 'reconcile deferred attached assistant start',
+        ).catch(() => undefined);
+        if (observed?.State?.Running === true || observed?.State?.Status === 'running') {
+          log.warn(`[AgentContainer] Removing ambiguous running container ${ safeName(deferredId) } before attached disk-floor requeue`);
+        }
+        unregisterRuntime?.();
+        unregisterRuntime = undefined;
+        if (slotLifecycleId) admission.unregisterLiveLifecycle(run.state, slotLifecycleId);
+        slotLifecycleId = undefined;
+        await preStart.fenceFilesActor(deferredId, filesActorAttemptId);
+        await removeAgentContainer(runtime, deferredId, containerName, 'disk-floor-deferral', 'runAgentContainer.start');
+        await admission.releaseContainerReservation(deferredId).catch(() => {});
+        containerId = undefined;
+        releaseContainerName();
+        birth.preAdmittedGrant = await admission.acquire(
+          birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
+        );
+        if (birth.preAdmittedGrant.warningReason) log.warn(`[AgentContainer] ${ birth.preAdmittedGrant.warningReason }`);
+        throwIfAgentContainerBirthAborted(run.signal);
+        await acquireContainerName();
+        await birth.refreshCredentials?.();
+        birth.assertCredentialsFresh?.();
+        await createAndPrepareContainer();
+      }
+    }
+    const startedContainerId = containerId!;
 
     return await new Promise((resolve, reject) => {
-      const args = [
-        'exec', '--', 'docker', 'start', '--attach', '--interactive', startedContainerId,
-      ];
+      const args = ['exec', '--', 'docker', 'start', '--attach', '--interactive', startedContainerId];
       const proc = childProcess.spawn(paths.sullaRuntime, args, {
         env:   { ...process.env },
         stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      proc.once('spawn', () => {
+        void retryIdempotent(async() => {
+          throwIfAgentContainerBirthAborted(run.signal);
+          const details = await withOperationTimeout(
+            () => runtime.inspect(startedContainerId), 'confirm attached assistant container start',
+          );
+          throwIfAgentContainerBirthAborted(run.signal);
+          if (details?.State?.Running !== true && details?.State?.Status !== 'running') {
+            throw new Error('Agent container has not reached the running state');
+          }
+        }, STARTUP_RETRY_DELAYS_MS, 'agent container start confirmation', message => log.warn(`[AgentContainer] ${ message }`),
+        { signal: run.signal, timeoutMs: CONTAINER_START_DEADLINE_MS })
+          .then(() => {
+            if (run.signal?.aborted || liveAgentContainerNames.get(containerName)?.dockerId !== startedContainerId) {
+              const error = new Error('Attached agent container start confirmation arrived for a stale or canceled birth');
+              error.name = run.signal?.aborted ? 'AbortError' : 'AgentContainerGenerationError';
+              throw error;
+            }
+            markAgentContainerStarted(containerName, startedContainerId);
+            releaseContainerName();
+          })
+          .catch(error => proc.emit('error', error));
       });
       let output = '';
       let providerBuffer = '';
@@ -2045,6 +2683,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         unsubscribeSteer();
         unregisterRuntime?.();
         unregisterRuntime = undefined;
+        if (slotLifecycleId) admission.unregisterLiveLifecycle(run.state, slotLifecycleId);
+        slotLifecycleId = undefined;
         session?.revoke();
         // Finalize the reply before cleanup: container removal takes seconds and
         // may throw, and neither may hold back or drop the answer's last bubble.
@@ -2206,19 +2846,30 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       proc.stdin.write(`${ JSON.stringify({ type: 'start', prompt: run.prompt }) }\n`, () => {});
     });
   } catch (error) {
+    if (birth.preAdmittedGrant) {
+      const reservationId = birth.preAdmittedGrant.reservationId;
+      birth.preAdmittedGrant = undefined;
+      await admission.release(reservationId).catch(() => {});
+    }
     unregisterRuntime?.();
+    if (slotLifecycleId) admission.unregisterLiveLifecycle(run.state, slotLifecycleId);
+    slotLifecycleId = undefined;
     session?.revoke();
     await leases?.close();
     await redisClient.set(`sulla:capability:revoked:${ capabilityJti }`, '1', Math.max(1, (leases?.expiresAt ?? 0) - Math.floor(Date.now() / 1000))).catch(() => {});
     const receipt = await cleanupContainerResources(runtime, containerId, secretDir, undefined, workspacePath, guestRuntimePaths, {
       name: containerName, reason: 'job-startup-failed', caller: 'runAgentContainer.catch',
     }, workspaceClaim).catch(cleanupError => {
+      if (containerId) void admission.releaseContainerReservation(containerId).catch(() => {});
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
+    if (containerId) await admission.releaseContainerReservation(containerId).catch(() => {});
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }
     throw error;
+  } finally {
+    releaseContainerName();
   }
 }
 
