@@ -101,6 +101,7 @@ export class SullaCloudDesktopRoutePolicy {
     [/^\/conversation-servers\/agent-dms\/messages$/, ['POST']],
     [/^\/conversation-servers\/agent-dms\/[A-Za-z0-9._~-]{1,200}\/messages$/, ['GET']],
     [/^\/conversation-servers\/agent-dms\/[A-Za-z0-9._~-]{1,200}\/human-messages$/, ['POST']],
+    [/^\/conversation-servers\/agent-dms\/[A-Za-z0-9._~-]{1,200}\/messages\/[A-Za-z0-9._~-]{1,200}\/delivered$/, ['POST']],
     // Membership and per-message actions. Workers enforces membership, invite validity and
     // channel permissions on each request. `invites/accept` is a literal path: no server-id
     // rule ends in `/accept`, so it can't be reached through a broader pattern.

@@ -40,6 +40,7 @@ function hasQuickReaction(): boolean {
         <b>{{ row.authorName }}</b>
         <span v-if="row.role" class="who" :class="row.role.tone">{{ row.role.text }}</span>
         <time v-if="row.timeLabel" :datetime="row.isoTime || undefined">{{ row.timeLabel }}</time>
+        <span v-if="row.deliveryStatus" class="who role">{{ row.deliveryStatus }}</span>
         <span v-if="row.pinned" class="who role" title="Pinned"><ConversationPaneIcon name="pin" />Pinned</span>
       </div>
       <div class="tx"><ConversationMessageText :segments="row.segments" /></div>

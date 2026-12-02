@@ -113,6 +113,8 @@ export type ConversationA2aMessage = ConversationChannelMessage & {
   originDeviceId: string;
   clientMessageId: string;
   a2aHopCount: number;
+  /** Cloud delivery receipt; omitted by older Workers builds. */
+  deliveredAt?: string | null;
   /** Agent-DM list routes distinguish human-authored rows from A2A and system rows. */
   authorKind?: 'human' | 'agent' | 'system';
   agentCard?: ConversationA2aAgentCard;
