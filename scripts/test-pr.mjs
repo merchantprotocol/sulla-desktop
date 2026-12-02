@@ -4,7 +4,6 @@
 
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
-import { ChangedFileSelector } from './changed-file-selector.mjs';
 
 class ProcessRunner {
   constructor({ spawnProcess = spawn, clock = performance, output = console } = {}) {
@@ -43,6 +42,23 @@ class ProcessRunner {
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(`${ command } exited ${ code }`)));
     });
+  }
+}
+
+class ChangedFileSelector {
+  constructor(processRunner, baseRef = process.env.TEST_PR_BASE_REF ?? 'origin/main') {
+    this.processRunner = processRunner;
+    this.baseRef = baseRef;
+  }
+
+  async select() {
+    const mergeBase = await this.processRunner.capture('git', ['merge-base', this.baseRef, 'HEAD']);
+    const outputs = await Promise.all([
+      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', mergeBase, '--']),
+      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', '--']),
+      this.processRunner.capture('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '--']),
+    ]);
+    return [...new Set(outputs.flatMap(value => value.split('\n')).filter(Boolean))].sort();
   }
 }
 
