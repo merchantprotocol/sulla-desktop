@@ -208,7 +208,7 @@ class Desktop {
       decisions:         this.db.decisions as any,
       pendingDecisions:  this.db.pending as any,
       parentFyiNotifier: { notify: async() => undefined } as any,
-      askerWaiter:       { parkQuestionAsker: async() => false },
+      askerWaiter:       { park: async() => {}, parkQuestionAsker: async() => false },
       // Agent-first routing is a separate policy; these requests wait on the human.
       routeResolver:     { resolve: async() => [] } as any,
       cardWriter:        writer,
