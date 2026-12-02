@@ -7,7 +7,7 @@ import '../../Support/TestHomeEnv';
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants as fsConstants } from 'node:fs';
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -555,9 +555,29 @@ class LoopbackIpv6RoutePolicy {
   }
 }
 
+class LoopbackInterfacePolicy {
+  assertOnlyLoopback(contents: string): void {
+    const lines = contents.split(/\r?\n/);
+    if (lines.length < 3) throw new Error('malformed network interface table');
+
+    const interfaces = lines.slice(2).flatMap(line => {
+      const row = line.trim();
+      if (!row) return [];
+      const separator = row.indexOf(':');
+      if (separator <= 0) throw new Error('malformed network interface row');
+      const name = row.slice(0, separator).trim();
+      if (!name || /\s/.test(name)) throw new Error('malformed network interface row');
+      return [name];
+    });
+
+    if (interfaces.length !== 1 || interfaces[0] !== 'lo') throw new Error('non-loopback interface detected');
+  }
+}
+
 class StartupRequestCaptureSuite {
   readonly mcp = new LoopbackMcpServer();
   readonly receiver = new LoopbackProviderReceiver();
+  private readonly interfacePolicy = new LoopbackInterfacePolicy();
   private readonly ipv6RoutePolicy = new LoopbackIpv6RoutePolicy();
   private root = '';
   private transports: SyntheticProviderTransport[] = [];
@@ -648,6 +668,7 @@ class StartupRequestCaptureSuite {
     if (message.includes('did not stop cleanly after capture')) return 'provider_abort_not_clean';
     if (message.includes('malformed IPv6 route row')) return 'malformed_ipv6_route_row';
     if (message.includes('usable IPv6 default route detected')) return 'usable_ipv6_default_route';
+    if (message.includes('malformed network interface')) return 'malformed_network_interface_table';
     if (message.includes('pinned ') && message.includes('CLI is unavailable')) return 'pinned_cli_unavailable';
     if (message.includes('non-loopback interface detected')) return 'non_loopback_interface';
     if (message.includes('non-loopback IPv4 route detected')) return 'non_loopback_ipv4_route';
@@ -715,9 +736,7 @@ class StartupRequestCaptureSuite {
 
   private async assertLoopbackOnlyNetwork(): Promise<void> {
     if (process.platform !== 'linux') throw new Error('serialized request capture requires a Linux network namespace');
-    const visibleInterfaces = Object.entries(networkInterfaces()).flatMap(([name, addresses]) =>
-      (addresses ?? []).filter(address => !address.internal || name !== 'lo').map(() => name));
-    if (visibleInterfaces.some(name => name !== 'lo')) throw new Error('non-loopback interface detected');
+    this.interfacePolicy.assertOnlyLoopback(await readFile('/proc/net/dev', 'utf8'));
     const ipv4Routes = (await readFile('/proc/net/route', 'utf8')).trim().split('\n').slice(1).filter(Boolean);
     if (ipv4Routes.some(route => {
       const fields = route.split(/\s+/);
@@ -729,6 +748,22 @@ class StartupRequestCaptureSuite {
 
 const enabled = process.env.SULLA_STARTUP_CAPTURE_ENABLED === '1';
 const suite = new StartupRequestCaptureSuite();
+
+describe('synthetic loopback interface policy', () => {
+  const table = (rows: string[]): string => ['Inter-| Receive | Transmit', ' face |bytes ...', ...rows].join('\n');
+
+  it('allows the sole loopback interface without requiring an IP address', () => {
+    // risk: network egress — checks all visible interfaces, including addressless devices.
+    expect(() => new LoopbackInterfacePolicy().assertOnlyLoopback(table(['lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0']))).not.toThrow();
+  });
+
+  it('rejects addressless non-loopback interfaces and malformed rows', () => {
+    // risk: network egress — a device without an assigned address can still expose a route.
+    const policy = new LoopbackInterfacePolicy();
+    expect(() => policy.assertOnlyLoopback(table(['lo: 0', 'dummy0: 0']))).toThrow('non-loopback interface detected');
+    expect(() => policy.assertOnlyLoopback(table(['lo: 0', 'malformed row']))).toThrow('malformed network interface row');
+  });
+});
 
 describe('synthetic loopback IPv6 route policy', () => {
   it('ignores a kernel reject sentinel while allowing a valid loopback route', () => {
