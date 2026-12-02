@@ -104,7 +104,7 @@ export class GuestProviderWorkspaceMarkerStore implements ProviderWorkspaceLayou
   async write(metadataRoot: string, sessionKey: string, marker: string): Promise<void> {
     if (!/^agent-alias-v1:[a-f0-9]{24}$/.test(marker)) throw new Error('Invalid provider workspace layout marker');
     const root = this.metadataRoot(metadataRoot);
-    await this.writeFileAtomic(path.posix.join(root, this.markerName(sessionKey)), marker);
+    await this.writeFileAtomic(path.posix.join(root, this.markerName(sessionKey)), marker, 0o600, root);
   }
 
   private metadataRoot(candidate: string): string {

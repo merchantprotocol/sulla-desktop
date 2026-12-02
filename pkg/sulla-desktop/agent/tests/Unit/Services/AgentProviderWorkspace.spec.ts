@@ -2,11 +2,18 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('../../../database/RedisClient', () => ({
+  redisClient: { get: async() => null, set: async() => undefined, del: async() => undefined },
+}));
+
+import { ProviderSessionStore } from '../../../languagemodels/providerSessionStore';
 
 import {
   AgentProviderWorkspaceLayoutPolicy,
@@ -15,7 +22,11 @@ import {
   ProviderWorkspaceSessionDetector,
   type ProviderWorkspaceLayoutMarkerStore,
 } from '../../../services/AgentProviderWorkspace';
-import { GUEST_AGENT_WORKSPACES_ROOT, GUEST_CONVERSATIONS_ROOT } from '../../../services/GuestRuntimeTransport';
+import {
+  GUEST_AGENT_WORKSPACES_ROOT,
+  GUEST_CONVERSATIONS_ROOT,
+  GuestRuntimeAtomicFileWriter,
+} from '../../../services/GuestRuntimeTransport';
 
 class MemoryWorkspaceLayoutMarkerStore implements ProviderWorkspaceLayoutMarkerStore {
   private readonly markers = new Map<string, string>();
@@ -121,6 +132,85 @@ describe('stable agent provider workspace aliases', () => {
     expect(resetSession.layout).toBe('agent-alias-v1');
   });
 
+  it('fails closed when existing-session metadata is invalid or corrupt', async() => {
+    // risk: resume safety — corrupt or cross-conversation metadata must not silently move a resumable session to a new cwd.
+    const read = vi.fn(async() => 'corrupt-marker');
+    const write = vi.fn(async() => {});
+    const onFailure = vi.fn();
+    const store: ProviderWorkspaceLayoutMarkerStore = { read, write };
+    const input = {
+      agentId: 'billing-helper',
+      storageWorkspacePath: path.posix.join(GUEST_CONVERSATIONS_ROOT, 'thread-corrupt', 'workspace'),
+      metadataRoot: path.posix.join(GUEST_CONVERSATIONS_ROOT, 'thread-corrupt'),
+      sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey('claude-code'),
+      hasExistingSession: true,
+    };
+    const policy = new AgentProviderWorkspaceLayoutPolicy(resolver, store, onFailure);
+
+    await expect(policy.resolve(input)).rejects.toThrow('does not match the persisted session');
+    expect(write).not.toHaveBeenCalled();
+    expect(onFailure).not.toHaveBeenCalled();
+
+    await expect(policy.resolve({
+      ...input,
+      metadataRoot: GUEST_CONVERSATIONS_ROOT + '-escape/thread-corrupt',
+    })).rejects.toThrow('private conversation storage');
+    expect(read).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('detects a persisted provider session after store recreation even when its workspace still exists', async() => {
+    // risk: resume safety — a crash/recreate must retain the provider session signal instead of inferring freshness from workspace existence.
+    const privateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-session-recreate-'));
+    const workspace = path.join(privateRoot, 'thread', 'workspace');
+    fs.mkdirSync(workspace, { recursive: true });
+    const filePath = path.join(privateRoot, 'provider-sessions.json');
+    const cache = {
+      get: async() => null,
+      set: async() => undefined,
+      del: async() => undefined,
+    };
+    const conversationId = 'thread-crash-recreate';
+    const persistedKey = 'claude_code_session:' + conversationId;
+
+    try {
+      await new ProviderSessionStore({ filePath, cache }).set(persistedKey, 'persisted-provider-session');
+      const recreatedStore = new ProviderSessionStore({ filePath, cache });
+      const detector = new ProviderWorkspaceSessionDetector(recreatedStore);
+      const hasPersistedSession = await detector.hasExistingSession('claude-code', conversationId);
+      expect(fs.existsSync(workspace)).toBe(true);
+      expect(hasPersistedSession).toBe(true);
+
+      const policy = new AgentProviderWorkspaceLayoutPolicy(
+        new AgentProviderWorkspaceResolver(undefined, [privateRoot]),
+        new MemoryWorkspaceLayoutMarkerStore(),
+      );
+      const resumed = await policy.resolve({
+        agentId: 'billing-helper',
+        storageWorkspacePath: workspace,
+        metadataRoot: path.posix.join(GUEST_CONVERSATIONS_ROOT, conversationId),
+        sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey('claude-code'),
+        hasExistingSession: hasPersistedSession,
+      });
+      expect(resumed.layout).toBe('legacy-session');
+      expect(resumed.providerWorkspacePath).toBe(workspace);
+
+      const freshConversationId = 'thread-with-workspace-but-no-session';
+      const hasFreshSession = await detector.hasExistingSession('claude-code', freshConversationId);
+      expect(hasFreshSession).toBe(false);
+      const fresh = await policy.resolve({
+        agentId: 'billing-helper',
+        storageWorkspacePath: workspace,
+        metadataRoot: path.posix.join(GUEST_CONVERSATIONS_ROOT, freshConversationId),
+        sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey('claude-code'),
+        hasExistingSession: hasFreshSession,
+      });
+      expect(fresh.layout).toBe('agent-alias-v1');
+    } finally {
+      fs.rmSync(privateRoot, { recursive: true, force: true });
+    }
+  });
+
   it('detects resumable provider sessions by conversation and concrete Codex model', async() => {
     // risk: resume safety — only the matching provider's stored session determines legacy cwd compatibility.
     const lookups: string[] = [];
@@ -148,10 +238,10 @@ describe('stable agent provider workspace aliases', () => {
   it('stores only a hashed layout marker under private conversation metadata', async() => {
     // risk: privacy and isolation — layout metadata must not expose session ids or enter provider-visible workspace bytes.
     const guestCommands: string[][] = [];
-    const writes: Array<{ path: string; contents: string }> = [];
+    const writes: Array<{ path: string; contents: string; expectedParent?: string }> = [];
     const markerStore = new GuestProviderWorkspaceMarkerStore(
       async(args) => { guestCommands.push(args); return '__SULLA_PROVIDER_LAYOUT_MISSING__' },
-      async(target, data) => { writes.push({ path: target, contents: String(data) }) },
+      async(target, data, _mode, expectedParent) => { writes.push({ path: target, contents: String(data), expectedParent }) },
     );
     const metadataRoot = `${ GUEST_CONVERSATIONS_ROOT }/thread-4`;
     const sessionKey = 'codex:thread-4@gpt-5.6-luna';
@@ -163,12 +253,47 @@ describe('stable agent provider workspace aliases', () => {
     expect(path.dirname(writes[0].path)).toBe(metadataRoot);
     expect(path.basename(writes[0].path)).toMatch(/^\.provider-workspace-layout-[a-f0-9]{32}\.marker$/);
     expect(writes[0].contents).toBe(marker);
+    expect(writes[0].expectedParent).toBe(metadataRoot);
     expect(guestCommands[0].slice(-1)[0]).toBe(path.basename(writes[0].path));
     expect(guestCommands[0].join(' ')).not.toContain(sessionKey);
     await expect(markerStore.write('/mnt/data/sulla/runtime/agents/workspace', sessionKey, marker))
       .rejects.toThrow('private conversation storage');
     await expect(markerStore.write(`${ metadataRoot }:ro`, sessionKey, marker)).rejects.toThrow('absolute guest path');
     await expect(markerStore.write(metadataRoot, sessionKey, 'unsafe')).rejects.toThrow('Invalid provider workspace layout marker');
+  });
+
+  it('rejects an aliased parent when writing under a trusted metadata root', async() => {
+    // risk: data isolation — a parent symlink cannot redirect one conversation marker into another private storage directory.
+    const trustedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'guest-atomic-write-'));
+    const firstConversation = path.join(trustedRoot, 'conversations', 'thread-a');
+    const secondConversation = path.join(trustedRoot, 'conversations', 'thread-b');
+    const aliasParent = path.join(trustedRoot, 'conversations', 'thread-a-alias');
+    try {
+      fs.mkdirSync(firstConversation, { recursive: true });
+      fs.mkdirSync(secondConversation, { recursive: true });
+      fs.symlinkSync(secondConversation, aliasParent);
+      const runLocal = async(args: string[], input?: string | Buffer): Promise<string> => {
+        const command = args[0];
+        if (!command) throw new Error('Missing guest command executable');
+        return childProcess.execFileSync(command, args.slice(1), { input, encoding: 'utf8' });
+      };
+      const writer = new GuestRuntimeAtomicFileWriter(runLocal, [trustedRoot]);
+      const markerName = '.provider-workspace-layout-test.marker';
+      const firstMarker = path.join(firstConversation, markerName);
+      await writer.write(firstMarker, 'agent-alias-v1:' + 'a'.repeat(24), 0o600, firstConversation);
+      expect(fs.readFileSync(firstMarker, 'utf8')).toBe('agent-alias-v1:' + 'a'.repeat(24));
+
+      await expect(writer.write(
+        path.join(aliasParent, markerName),
+        'agent-alias-v1:' + 'b'.repeat(24),
+        0o600,
+        aliasParent,
+      )).rejects.toThrow();
+      expect(fs.existsSync(path.join(secondConversation, markerName))).toBe(false);
+      expect(fs.readdirSync(firstConversation).filter(name => name.startsWith('.sulla-write.'))).toEqual([]);
+    } finally {
+      fs.rmSync(trustedRoot, { recursive: true, force: true });
+    }
   });
 
   it('fails closed for an unreadable existing-session marker and falls back safely for a new session', async() => {
