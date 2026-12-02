@@ -28,8 +28,9 @@ export class VaultErrorHandler {
       }
       if (error instanceof LocalVaultError) {
         timeline?.fail(error);
-        // Egress failures are transient path problems (network change, DNS, VPN), not policy decisions.
-        const retryable = error.code === 'upstream_failed' || error.code === 'upstream_timeout';
+        // Egress failures and memory-budget refusals are transient; callers can retry after the pressure clears.
+        const retryable = error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
+          (error.code === 'VAULT_BUSY' && error.status === 503);
         if (request.path.startsWith('/v1/broker/')) {
           response.setHeader('X-Sulla-Vault-Error', error.code);
           if (error.status === 400 || error.status === 413) response.setHeader('Connection', 'close');

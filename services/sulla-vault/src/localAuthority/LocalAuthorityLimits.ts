@@ -18,8 +18,7 @@ export const MAX_CREDENTIAL_RESPONSE_FRAME_BYTES = MAX_RESPONSE_BYTES;
 // and serialized output before its final-size check (2x): a 13x working set, rounded to 16x for allocator/GC slack.
 // Its stream scanner does not keep a duplicate chunk list, so this is a single inspection path, not two full buffers.
 export const CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER = 16;
-export const CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES =
-  MAX_CREDENTIAL_RESPONSE_FRAME_BYTES * CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER;
+export const CREDENTIAL_JSON_INSPECTION_RESERVATION_STEP_BYTES = 64 * 1024;
 export const MAX_CREDENTIAL_JSON_DEPTH = 64;
 export const MAX_CREDENTIAL_JSON_NODES = 100_000;
 export const MAX_CREDENTIAL_RESPONSE_SECRETS = 32;

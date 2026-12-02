@@ -642,7 +642,7 @@ describe('broker streaming and memory admission', () => {
     ));
     await waitForResponseCount(admitted.length);
     const peak = admission.snapshot();
-    for (const response of upstreamResponses) response.finish();
+    for (const response of upstreamResponses) if (!response.destroyed) response.finish();
     const outcomes = await Promise.all(sends);
     for (const { response } of admitted) response.emit('close');
 
@@ -744,12 +744,13 @@ describe('broker streaming and memory admission', () => {
       waitForResponseCount(upstreamResponses.length + 1).then(() => ({ opened: true as const })),
       fourth.then(result => ({ opened: false as const, result })),
     ]);
-    for (const response of upstreamResponses) response.finish();
+    for (const response of upstreamResponses) if (!response.destroyed) response.finish();
     const [secondResult, thirdResult, fourthResult] = await Promise.all([second, third, fourth]);
 
     expect(bothAdmitted).toBe(true);
     expect(peak).toMatchObject({ inFlightCount: 2, reservedBytes: 2 * perCallBudget });
     expect(thirdOutcome).toMatchObject({ opened: false, result: { status: 503 } });
+    expect(thirdResult.headers['x-sulla-vault-error']).toBe('VAULT_BUSY');
     expect(Number(thirdResult.headers['retry-after'])).toBeGreaterThan(0);
     expect(fourthOutcome).toMatchObject({ opened: true });
     expect([firstResult.status, secondResult.status, thirdResult.status, fourthResult.status]).toEqual([200, 200, 503, 200]);
@@ -826,6 +827,7 @@ describe('broker streaming and memory admission', () => {
     expect(afterFirstChunk.inFlightCount).toBe(1);
     expect(afterFirstChunk.reservedBytes).toBeGreaterThan(128 * 1024);
     expect(result.status).toBe(503);
+    expect(result.headers['x-sulla-vault-error']).toBe('VAULT_BUSY');
     expect(Number(result.headers['retry-after'])).toBeGreaterThan(0);
     expect(result.body.toString()).toContain('VAULT_BUSY');
     expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });

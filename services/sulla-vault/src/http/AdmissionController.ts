@@ -8,15 +8,17 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 
 import type { BrokerExecuteRequest } from '../contracts.js';
 import {
-  MAX_CREDENTIAL_RESPONSE_FRAME_BYTES, MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES,
+  MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES,
 } from '../localAuthority/LocalAuthorityLimits.js';
 import { LocalVaultError } from '../localAuthority/LocalVaultError.js';
 
 export const BROKER_STREAM_CONTENT_TYPE = 'application/vnd.sulla.broker-stream';
 export const BROKER_STREAM_METADATA_HEADER = 'x-sulla-broker-request';
 export const DEFAULT_MAX_BROKER_BODY_BYTES = 36 * 1024 * 1024;
-// Reserve a small base response window before the upstream response format is known; JSON inspection upgrades it on demand.
-export const DEFAULT_RESPONSE_WINDOW_BYTES = MAX_CREDENTIAL_RESPONSE_FRAME_BYTES;
+// Covers the bounded stream pipeline's read/write high-water buffers before the response format is known.
+export const STREAMING_RESPONSE_HIGH_WATER_BYTES = 128 * 1024;
+// Whole-body JSON inspection upgrades this small streaming baseline to its size-derived working-set reservation.
+export const DEFAULT_RESPONSE_WINDOW_BYTES = STREAMING_RESPONSE_HIGH_WATER_BYTES;
 export const DEFAULT_CHUNKED_STREAM_RESERVATION_BYTES = 128 * 1024;
 
 const DEFAULT_CONTAINER_MEMORY_LIMIT_BYTES = 768 * 1024 * 1024;

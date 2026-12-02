@@ -9,7 +9,8 @@ import type { BrokerExecuteRequest } from '../contracts.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import {
-  CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES, MAX_CREDENTIAL_RESPONSE_FRAME_BYTES, MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES,
+  CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER, CREDENTIAL_JSON_INSPECTION_RESERVATION_STEP_BYTES,
+  MAX_CREDENTIAL_RESPONSE_FRAME_BYTES, MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES,
 } from './LocalAuthorityLimits.js';
 import type { BrokerStreamSink, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
@@ -204,11 +205,19 @@ export class BrokerStreamSender {
             )
             : undefined);
           const bufferJsonUntilInspected = credentialFormat === 'json';
-          if (bufferJsonUntilInspected && !sink.reserveResponseBytes(CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES)) {
-            // Whole-body JSON has not sent downstream headers yet, so reject cleanly and ask the caller to retry.
-            response.resume();
-            request.destroy(new LocalVaultError('upstream_failed', 503, 'Vault is busy inspecting a credential-bearing JSON response', 'memory_budget'));
-            return;
+          const declaredJsonBytes = bufferJsonUntilInspected
+            ? this.contentLengthBytes(response.headers['content-length'])
+            : undefined;
+          let reservedInspectionBytes = 0;
+          if (bufferJsonUntilInspected && declaredJsonBytes !== undefined) {
+            // Reserve the known, bounded body working set before the first byte can enter the inspector.
+            reservedInspectionBytes = this.credentialJsonInspectionReservationBytes(declaredJsonBytes);
+            if (!sink.reserveResponseBytes(reservedInspectionBytes)) {
+              // Whole-body JSON has not sent downstream headers yet, so reject cleanly and ask the caller to retry.
+              response.destroy();
+              request.destroy(this.jsonInspectionBusyError());
+              return;
+            }
           }
           void this.responseScanner.pipe({
             response,
@@ -221,6 +230,14 @@ export class BrokerStreamSender {
             maxBufferedBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
             bufferUntilComplete: bufferJsonUntilInspected,
             guardBuffersUntilComplete: bufferJsonUntilInspected,
+            onBufferedBytes: bufferJsonUntilInspected ? bytesBuffered => {
+              const reservationBytes = this.credentialJsonInspectionReservationBytes(
+                bytesBuffered, declaredJsonBytes === undefined,
+              );
+              if (reservationBytes <= reservedInspectionBytes) return;
+              if (!sink.reserveResponseBytes(reservationBytes)) throw this.jsonInspectionBusyError();
+              reservedInspectionBytes = reservationBytes;
+            } : undefined,
             beforeFinish: () => this.host.requireGeneration(prepared.generation),
             onStarted: () => { outputStarted = true; },
           }).then(() => {
@@ -264,6 +281,29 @@ export class BrokerStreamSender {
     const accept = Object.entries(requestHeaders).find(([name]) => name.toLowerCase() === 'accept')?.[1];
     if (typeof accept === 'string' && /(?:^|,)\s*text\/event-stream\b/i.test(accept)) return true;
     return /\/responses\/?$/.test(prepared.target.pathname);
+  }
+
+  private contentLengthBytes(value: string | number | undefined): number | undefined {
+    if (value === undefined) return undefined;
+    const raw = String(value).trim();
+    if (!/^\d+$/.test(raw)) return undefined;
+    const bytes = Number(raw);
+    return Number.isSafeInteger(bytes) ? bytes : undefined;
+  }
+
+  private credentialJsonInspectionReservationBytes(bytes: number, roundUpToStep = false): number {
+    const boundedBytes = Math.min(Math.max(0, Math.floor(bytes)), MAX_CREDENTIAL_RESPONSE_FRAME_BYTES);
+    const inspectionBytes = roundUpToStep && boundedBytes > 0
+      ? Math.min(
+        Math.ceil(boundedBytes / CREDENTIAL_JSON_INSPECTION_RESERVATION_STEP_BYTES) * CREDENTIAL_JSON_INSPECTION_RESERVATION_STEP_BYTES,
+        MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
+      )
+      : boundedBytes;
+    return inspectionBytes * CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER;
+  }
+
+  private jsonInspectionBusyError(): LocalVaultError {
+    return new LocalVaultError('VAULT_BUSY', 503, 'Vault is busy inspecting a credential-bearing JSON response', 'memory_budget');
   }
 
   /** The bare media type for error messages; never echoes parameters or anything credential-shaped. */

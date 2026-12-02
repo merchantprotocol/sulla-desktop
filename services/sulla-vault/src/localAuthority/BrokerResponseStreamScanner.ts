@@ -21,6 +21,8 @@ export interface BrokerResponseStreamScanOptions {
   maxBytes: number;
   /** Whole-body inspectors may impose a smaller cap than the streaming response limit. */
   maxBufferedBytes?: number;
+  /** Lets whole-body inspectors reserve for each raw chunk before they retain it. */
+  onBufferedBytes?(bytesBuffered: number): void;
   /** Delay response headers until a whole-body inspector has approved its bounded output. */
   bufferUntilComplete?: boolean;
   /** A whole-body guard owns the raw buffer and emits only approved output at finish. */
@@ -67,7 +69,10 @@ export class BrokerResponseStreamScanner {
           return;
         }
         let safeChunks: Buffer[];
-        try { safeChunks = options.guard ? options.guard.push(chunk) : [chunk]; }
+        try {
+          options.onBufferedBytes?.(receivedBytes);
+          safeChunks = options.guard ? options.guard.push(chunk) : [chunk];
+        }
         catch (error) { callback(error as Error); return; }
         if (buffered) {
           if (options.guardBuffersUntilComplete) {
