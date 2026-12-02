@@ -530,7 +530,7 @@ export class ConversationServersA2aListener {
     const fetchRoot = this.dependencies.messageSource.getThreadRoot;
     if (!fetchRoot) throw new Error('A2A message source cannot resolve an unknown thread root');
     const root = await fetchRoot.call(this.dependencies.messageSource, serverId, channelId, threadRootId);
-    if (!root) throw new Error('Cloud did not return the referenced conversation thread root');
+    if (!root) throw new PermanentConversationServersA2aMessageError('Cloud did not return the referenced conversation thread root.', undefined, undefined, threadRootId);
     await humanRows.observeThreadRoot(serverId, channelId, threadRootId, root);
   }
 
