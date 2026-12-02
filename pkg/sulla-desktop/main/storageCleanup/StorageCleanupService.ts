@@ -416,7 +416,7 @@ export async function proveGitHubReachability(repository:GuestRepositoryState):P
 
 async function readAuthority():Promise<AuthoritySnapshot> {
   const [jobs, database, filesProjects] = await Promise.all([
-    agentJobProvider.jobs.allJobs(),
+    agentJobProvider.jobs.jobsForStorageAuthority(),
     postgresClient.transaction(async(client) => {
       const [conversationRows, projectRows, referenceRows] = await Promise.all([
         client.query(`SELECT id, thread_id, channel_id, title, last_active_at, thread_state
