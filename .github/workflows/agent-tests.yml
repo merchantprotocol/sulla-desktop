@@ -249,9 +249,17 @@ jobs:
         env:
           TEST_PR_BASE_REF: origin/${{ github.base_ref }}
         run: |
-          if git diff --name-only "$TEST_PR_BASE_REF...HEAD" -- \
+          set -euo pipefail
+          if [[ -z "$TEST_PR_BASE_REF" ]]; then
+            echo "missing pull request base ref for synthetic capture selection" >&2
+            exit 1
+          fi
+          git rev-parse --verify "${TEST_PR_BASE_REF}^{commit}" >/dev/null
+          git rev-parse --verify "HEAD^{commit}" >/dev/null
+          changed_paths="$(git diff --name-only "$TEST_PR_BASE_REF...HEAD" -- \
             pkg/sulla-desktop/agent/tests/Characterization/Startup/ProviderFirstRequestCapture.spec.ts \
-            .github/workflows/agent-tests.yml | grep -q .; then
+            .github/workflows/agent-tests.yml)"
+          if [[ -n "$changed_paths" ]]; then
             echo "required=true" >> "$GITHUB_OUTPUT"
           else
             echo "required=false" >> "$GITHUB_OUTPUT"
@@ -323,6 +331,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.0
@@ -352,7 +361,7 @@ jobs:
       - name: Capture only synthetic first provider requests in a loopback-only namespace
         run: |
           capture_home="$RUNNER_TEMP/startup-capture-home"
-          cli_bin="$RUNNER_TEMP/startup-provider-cli/bin"
+          cli_bin="$RUNNER_TEMP/startup-provider-cli/node_modules/.bin"
           yarn_bin="$(command -v yarn)"
           mkdir -p "$capture_home" "$capture_home/tmp" "$capture_home/xdg-data" "$capture_home/xdg-config" "$capture_home/xdg-cache"
           sudo /usr/bin/unshare --net --fork -- /usr/bin/env \

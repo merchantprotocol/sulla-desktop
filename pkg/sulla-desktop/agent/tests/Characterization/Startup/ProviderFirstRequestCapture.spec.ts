@@ -57,10 +57,26 @@ type CapturedComponents = {
   messages: string;
   toolSchema: string;
   toolNames: string[];
-  metadataKeys: string[];
+  metadata: string | null;
 };
 
 type SafeDiff = { provider: string; changedCategories: string[]; changedCount: number; requests: number };
+
+type CapturePhase =
+  | 'network_preflight'
+  | 'cli_preflight'
+  | 'fixture_setup'
+  | 'provider_receiver_setup'
+  | 'synthetic_mcp_setup'
+  | 'claude_service_setup'
+  | 'claude_first_request'
+  | 'claude_second_request'
+  | 'claude_compare'
+  | 'codex_service_setup'
+  | 'codex_first_request'
+  | 'codex_second_request'
+  | 'codex_compare'
+  | 'cleanup';
 
 class LoopbackMcpServer {
   private readonly app = express();
@@ -135,6 +151,8 @@ class RequestPrefixProjector {
     if (!system.includes('SYNTHETIC_AGENT_PROMPT_SENTINEL') || !messages.includes('SYNTHETIC_USER_REQUEST_SENTINEL')) {
       throw new Error('synthetic agent prompt not present in provider request');
     }
+    const metadata = request.metadata === undefined ? null : JSON.stringify(request.metadata);
+    if (metadata === undefined) throw new Error('unsupported provider metadata schema');
 
     return {
       provider,
@@ -144,35 +162,43 @@ class RequestPrefixProjector {
       messages,
       toolSchema: JSON.stringify(rawTools),
       toolNames,
-      metadataKeys: request.metadata && typeof request.metadata === 'object' && !Array.isArray(request.metadata)
-        ? Object.keys(request.metadata as Record<string, unknown>).sort()
-        : [],
+      metadata,
     };
   }
 
   compare(first: CapturedComponents, second: CapturedComponents): SafeDiff {
-    const categories: string[] = [];
-    const normalize = (value: string, cwd: string) => value.split(cwd).join('<synthetic-workspace>');
-    const firstSystem = normalize(first.system, first.cwd);
-    const secondSystem = normalize(second.system, second.cwd);
-    if (firstSystem !== secondSystem) categories.push('system_context');
-    else if (first.system !== second.system) categories.push('working_directory');
+    const categories = new Set<string>();
+    this.classifySerializedText(first.system, second.system, 'system_context', first.cwd, second.cwd, categories);
+    this.classifySerializedText(first.messages, second.messages, 'user_message_context', first.cwd, second.cwd, categories);
 
-    const firstMessages = normalize(first.messages, first.cwd);
-    const secondMessages = normalize(second.messages, second.cwd);
-    if (firstMessages !== secondMessages) categories.push('user_message_context');
-    else if (first.messages !== second.messages && !categories.includes('working_directory')) categories.push('working_directory');
-
-    if (first.model !== second.model) categories.push('model');
-    if (first.toolNames.join('\0') !== second.toolNames.join('\0')) categories.push('tool_order_or_set');
-    else if (first.toolSchema !== second.toolSchema) categories.push('tool_schema');
-    if (first.metadataKeys.join('\0') !== second.metadataKeys.join('\0')) categories.push('metadata_shape');
+    if (first.model !== second.model) categories.add('model');
+    if (first.toolNames.join('\0') !== second.toolNames.join('\0')) categories.add('tool_order_or_set');
+    else if (first.toolSchema !== second.toolSchema) categories.add('tool_schema');
+    if (first.metadata !== second.metadata) categories.add('metadata');
     return {
       provider: first.provider,
-      changedCategories: categories,
-      changedCount: categories.length,
+      changedCategories: [...categories],
+      changedCount: categories.size,
       requests: 2,
     };
+  }
+
+  private classifySerializedText(
+    firstValue: string,
+    secondValue: string,
+    generalCategory: string,
+    firstCwd: string,
+    secondCwd: string,
+    categories: Set<string>,
+  ): void {
+    if (firstValue === secondValue) return;
+
+    // Compare raw serialized text first. Only classify the difference as a
+    // synthetic cwd change when substituting each known synthetic path makes
+    // the exact strings equal; no normalized value is used as evidence.
+    const cwdOnly = firstCwd !== secondCwd && firstValue.includes(firstCwd) && secondValue.includes(secondCwd) &&
+      firstValue.split(firstCwd).join('<synthetic-workspace>') === secondValue.split(secondCwd).join('<synthetic-workspace>');
+    categories.add(cwdOnly ? 'working_directory' : generalCategory);
   }
 }
 
@@ -499,49 +525,94 @@ class StartupRequestCaptureSuite {
   readonly receiver = new LoopbackProviderReceiver();
   private root = '';
   private transports: SyntheticProviderTransport[] = [];
+  private phase: CapturePhase = 'network_preflight';
 
   async start(): Promise<void> {
-    await this.assertLoopbackOnlyNetwork();
-    await this.validateCliPaths();
-    this.root = await mkdtemp(join(tmpdir(), 'sulla-synthetic-startup-capture-'));
-    await this.receiver.start();
-    syntheticFixtures.mcpUrl = await this.mcp.start();
-    syntheticFixtures.sessionNumber = 0;
-    syntheticFixtures.host.registerSession.mockImplementation(() => {
-      const sessionNumber = ++syntheticFixtures.sessionNumber;
-      const id = `synthetic-tool-session-${ sessionNumber }`;
-      return { id, url: syntheticFixtures.mcpUrl, header: `Bearer synthetic-mcp-capability-${ sessionNumber }`, revoke: () => undefined };
-    });
+    try {
+      this.phase = 'network_preflight';
+      await this.assertLoopbackOnlyNetwork();
+      this.phase = 'cli_preflight';
+      await this.validateCliPaths();
+      this.phase = 'fixture_setup';
+      this.root = await mkdtemp(join(tmpdir(), 'sulla-synthetic-startup-capture-'));
+      this.phase = 'provider_receiver_setup';
+      await this.receiver.start();
+      this.phase = 'synthetic_mcp_setup';
+      syntheticFixtures.mcpUrl = await this.mcp.start();
+      syntheticFixtures.sessionNumber = 0;
+      syntheticFixtures.host.registerSession.mockImplementation(() => {
+        const sessionNumber = ++syntheticFixtures.sessionNumber;
+        const id = `synthetic-tool-session-${ sessionNumber }`;
+        return { id, url: syntheticFixtures.mcpUrl, header: `Bearer synthetic-mcp-capability-${ sessionNumber }`, revoke: () => undefined };
+      });
+    } catch (error) {
+      throw this.annotateFailure(error);
+    }
   }
 
   async capturePair(provider: ProviderName): Promise<SafeDiff> {
-    const cliPath = this.cliPath(provider);
-    const transport = new SyntheticProviderTransport(provider, this.root, this.receiver, syntheticFixtures.mcpUrl, cliPath);
-    this.transports.push(transport);
-    const service = provider === 'claude-code'
-      ? createClaudeCodeService('claude-sonnet-4-5') as any
-      : createCodexService('gpt-5.5') as any;
-    vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue(provider === 'claude-code' ? '' : { prefix: '', stableHash: '' });
     const consoleWarning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      return await (async() => {
-        const first = await this.captureOne(provider, service, transport, 'synthetic-session-one');
-        const second = await this.captureOne(provider, service, transport, 'synthetic-session-two');
-        return this.receiver.safeDiff(first, second);
-      })();
+      this.phase = provider === 'claude-code' ? 'claude_service_setup' : 'codex_service_setup';
+      const cliPath = this.cliPath(provider);
+      const transport = new SyntheticProviderTransport(provider, this.root, this.receiver, syntheticFixtures.mcpUrl, cliPath);
+      this.transports.push(transport);
+      const service = provider === 'claude-code'
+        ? createClaudeCodeService('claude-sonnet-4-5') as any
+        : createCodexService('gpt-5.5') as any;
+      vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue(provider === 'claude-code' ? '' : { prefix: '', stableHash: '' });
+
+      this.phase = provider === 'claude-code' ? 'claude_first_request' : 'codex_first_request';
+      const first = await this.captureOne(provider, service, transport, 'synthetic-session-one');
+      this.phase = provider === 'claude-code' ? 'claude_second_request' : 'codex_second_request';
+      const second = await this.captureOne(provider, service, transport, 'synthetic-session-two');
+      this.phase = provider === 'claude-code' ? 'claude_compare' : 'codex_compare';
+      return this.receiver.safeDiff(first, second);
+    } catch (error) {
+      throw this.annotateFailure(error);
     } finally {
       consoleWarning.mockRestore();
     }
   }
 
   async close(): Promise<void> {
-    for (const transport of this.transports) await transport.close();
-    await this.receiver.close();
-    await this.mcp.close();
-    if (this.root) await rm(this.root, { recursive: true, force: true });
-    this.root = '';
-    syntheticFixtures.mcpUrl = '';
-    syntheticFixtures.sessionNumber = 0;
+    try {
+      this.phase = 'cleanup';
+      for (const transport of this.transports) await transport.close();
+      await this.receiver.close();
+      await this.mcp.close();
+      if (this.root) await rm(this.root, { recursive: true, force: true });
+      this.root = '';
+      syntheticFixtures.mcpUrl = '';
+      syntheticFixtures.sessionNumber = 0;
+    } catch (error) {
+      throw this.annotateFailure(error);
+    }
+  }
+
+  private annotateFailure(error: unknown): Error {
+    const code = this.safeFailureCode(error);
+    process.stdout.write(`::error title=Sulla synthetic startup capture::phase=${ this.phase };failure=${ code }\n`);
+    return new Error(`synthetic startup capture failed at ${ this.phase } (${ code })`);
+  }
+
+  private safeFailureCode(error: unknown): string {
+    if (!(error instanceof Error)) return 'non_error_failure';
+    const message = error.message;
+    if (message.includes('unsupported provider request schema')) return 'unsupported_request_schema';
+    if (message.includes('unsupported provider tool schema')) return 'unsupported_tool_schema';
+    if (message.includes('unsupported provider metadata schema')) return 'unsupported_metadata_schema';
+    if (message.includes('synthetic MCP tool missing')) return 'synthetic_mcp_tool_missing';
+    if (message.includes('synthetic agent prompt not present')) return 'synthetic_prompt_missing';
+    if (message.includes('unsupported endpoint')) return 'unsupported_provider_endpoint';
+    if (message.includes('request exceeded the bounded capture size')) return 'request_size_limit';
+    if (message.includes('provider request was not JSON')) return 'request_not_json';
+    if (message.includes('loopback provider request was not captured')) return 'request_timeout';
+    if (message.includes('provider exited before the first request was captured')) return 'provider_exited_before_request';
+    if (message.includes('did not stop cleanly after capture')) return 'provider_abort_not_clean';
+    if (message.includes('pinned ') && message.includes('CLI is unavailable')) return 'pinned_cli_unavailable';
+    if (message.includes('loopback-only')) return 'network_isolation_failure';
+    return error.name === 'AbortError' ? 'abort_error' : 'unclassified_error';
   }
 
   private async captureOne(provider: ProviderName, service: any, transport: SyntheticProviderTransport, conversationId: string): Promise<CapturedComponents> {
