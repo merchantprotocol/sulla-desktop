@@ -231,6 +231,7 @@ jobs:
     outputs:
       should_run: ${{ steps.classify.outputs.should_run }}
       needs_busybox: ${{ steps.classify.outputs.needs_busybox }}
+      startup_capture: ${{ steps.capture.outputs.required }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -242,6 +243,19 @@ jobs:
         run: node scripts/agent-test-ci-gate.mjs
       - name: Selection unit tests
         run: node --test scripts/agent-test-selection.test.mjs
+      - name: Detect synthetic first-request capture changes
+        id: capture
+        if: github.event_name == 'pull_request'
+        env:
+          TEST_PR_BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          if git diff --name-only "$TEST_PR_BASE_REF...HEAD" -- \
+            pkg/sulla-desktop/agent/tests/Characterization/Startup/ProviderFirstRequestCapture.spec.ts \
+            .github/workflows/agent-tests.yml | grep -q .; then
+            echo "required=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "required=false" >> "$GITHUB_OUTPUT"
+          fi
 
   # Per-PR run: a hard 60-second test budget (enforced inside scripts/test-pr.mjs
   # itself, which exits 124 on overrun). timeout-minutes here is deliberately
@@ -294,6 +308,75 @@ jobs:
         env:
           TEST_PR_BASE_REF: origin/${{ github.base_ref }}
         run: yarn test:pr --reporter=default --reporter=github-actions
+
+  # This opt-in characterization runs the pinned provider CLIs themselves,
+  # but only against an in-memory receiver inside a loopback-only network
+  # namespace. It is deliberately separate from the bounded unit-spec job.
+  synthetic-startup-request-evidence:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.startup_capture == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - name: Install repository dependencies (without lifecycle scripts)
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Install the exact provider CLI versions shipped in the guest image
+        env:
+          HOME: ${{ runner.temp }}/startup-cli-install-home
+          NPM_CONFIG_USERCONFIG: /dev/null
+        run: |
+          mkdir -p "$HOME"
+          npm install --prefix "$RUNNER_TEMP/startup-provider-cli" --no-fund --no-audit \
+            @anthropic-ai/claude-code@2.1.329 @openai/codex@0.170.0
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const root = path.join(process.env.RUNNER_TEMP, 'startup-provider-cli', 'node_modules');
+          const expected = [['@anthropic-ai/claude-code', '2.1.329'], ['@openai/codex', '0.170.0']];
+          for (const [name, version] of expected) {
+            const actual = JSON.parse(fs.readFileSync(path.join(root, name, 'package.json'), 'utf8')).version;
+            if (actual !== version) throw new Error(`provider CLI version mismatch for ${name}`);
+            process.stdout.write(`${name}: pinned version verified\n`);
+          }
+          NODE
+      - name: Capture only synthetic first provider requests in a loopback-only namespace
+        run: |
+          capture_home="$RUNNER_TEMP/startup-capture-home"
+          cli_bin="$RUNNER_TEMP/startup-provider-cli/bin"
+          yarn_bin="$(command -v yarn)"
+          mkdir -p "$capture_home" "$capture_home/tmp" "$capture_home/xdg-data" "$capture_home/xdg-config" "$capture_home/xdg-cache"
+          sudo /usr/bin/unshare --net --fork -- /usr/bin/env \
+            PATH="$PATH" RUNNER_USER="$(id -un)" WORKSPACE="$GITHUB_WORKSPACE" \
+            CAPTURE_HOME="$capture_home" CLI_BIN="$cli_bin" YARN_BIN="$yarn_bin" \
+            /bin/bash -c '
+              set -euo pipefail
+              ip link set lo up
+              if ip route show default | grep -q . || ip -6 route show default | grep -q .; then
+                echo "capture namespace unexpectedly has a default route" >&2
+                exit 1
+              fi
+              chown -R "$RUNNER_USER:$RUNNER_USER" "$CAPTURE_HOME"
+              cd "$WORKSPACE"
+              exec runuser -u "$RUNNER_USER" -- /usr/bin/env -i \
+                PATH="$PATH" HOME="$CAPTURE_HOME" TMPDIR="$CAPTURE_HOME/tmp" \
+                XDG_DATA_HOME="$CAPTURE_HOME/xdg-data" XDG_CONFIG_HOME="$CAPTURE_HOME/xdg-config" \
+                XDG_CACHE_HOME="$CAPTURE_HOME/xdg-cache" SULLA_HOME_DIR="$CAPTURE_HOME/sulla" \
+                SULLA_STARTUP_CAPTURE_ENABLED=1 \
+                SULLA_STARTUP_CAPTURE_CLAUDE_CLI="$CLI_BIN/claude" \
+                SULLA_STARTUP_CAPTURE_CODEX_CLI="$CLI_BIN/codex" \
+                "$YARN_BIN" vitest run --config vitest.agent.config.mts \
+                pkg/sulla-desktop/agent/tests/Characterization/Startup/ProviderFirstRequestCapture.spec.ts
+            '
 
   # Full run on push to main (and manual dispatch): yarn test:agent runs the
   # whole agent-runtime suite, plus the same guaranteed cache-miss install and

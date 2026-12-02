@@ -1,0 +1,644 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import '../../Support/TestHomeEnv';
+
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+
+import express from 'express';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { createClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
+import { createCodexService } from '../../../languagemodels/CodexService';
+import { buildCodexMcpOverrides } from '../../../languagemodels/codexMcpConfig';
+import {
+  withProviderExecutionTransport,
+  type ProviderExecutionTransport,
+  type ProviderName,
+  type ProviderProcessLaunch,
+  type ProviderTerminationRequest,
+  type ProviderTransportContext,
+} from '../../../languagemodels/ProviderExecutionTransport';
+
+const syntheticFixtures = vi.hoisted(() => ({
+  mcpUrl: '',
+  sessionNumber: 0,
+  host: {
+    running: true,
+    registerSession: vi.fn(),
+    rebindSession: vi.fn(() => false),
+  },
+}));
+
+vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
+vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => syntheticFixtures.host }));
+vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: () => undefined }));
+vi.mock('../../../languagemodels/providerSessionStore', () => ({
+  providerSessionStore: { get: async() => undefined, set: async() => undefined, delete: async() => undefined },
+}));
+vi.mock('../../../services/AgentContainerRuntimeRegistry', () => ({ currentAgentContainerRuntime: () => undefined }));
+vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => prompt }));
+
+type CapturedComponents = {
+  provider: ProviderName;
+  cwd: string;
+  model: string;
+  system: string;
+  messages: string;
+  toolNames: string[];
+  metadataKeys: string[];
+};
+
+type SafeDiff = { provider: string; changedCategories: string[]; changedCount: number; requests: number };
+
+class LoopbackMcpServer {
+  private readonly app = express();
+  private readonly server: Server = createServer(this.app);
+  private started = false;
+
+  constructor() {
+    this.app.use(express.json({ limit: '64kb' }));
+    this.app.post('/mcp', async(request, response) => {
+      if (request.body?.jsonrpc === '2.0' && request.body?.method === 'notifications/initialized') {
+        response.sendStatus(202);
+        return;
+      }
+
+      const mcp = new McpServer({ name: 'sulla-native', version: '1.0.0' }, { capabilities: { tools: {} } });
+      mcp.registerTool('synthetic_probe', { description: 'Harmless synthetic startup evidence tool.' }, async() => ({
+        content: [{ type: 'text' as const, text: 'synthetic tool response' }],
+      }));
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      response.on('close', () => {
+        try { transport.close() } catch { /* already closed */ }
+        try { mcp.close() } catch { /* already closed */ }
+      });
+      await mcp.connect(transport);
+      await transport.handleRequest(request as never, response as never, request.body);
+    });
+    this.app.get('/mcp', (_request, response) => response.sendStatus(405));
+    this.app.delete('/mcp', (_request, response) => response.sendStatus(405));
+  }
+
+  async start(): Promise<string> {
+    if (this.started) throw new Error('synthetic MCP server already started');
+    await new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    this.started = true;
+    const address = this.server.address();
+    if (!address || typeof address === 'string') throw new Error('synthetic MCP listener did not bind');
+    return `http://127.0.0.1:${ address.port }/mcp`;
+  }
+
+  async close(): Promise<void> {
+    if (!this.started) return;
+    this.server.closeAllConnections();
+    await new Promise<void>(resolve => this.server.close(() => resolve()));
+    this.started = false;
+  }
+}
+
+class RequestPrefixProjector {
+  project(provider: ProviderName, cwd: string, body: unknown): CapturedComponents {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('unsupported provider request schema');
+    const request = body as Record<string, unknown>;
+    const systemField = provider === 'claude-code' ? request.system : request.instructions;
+    const messagesField = provider === 'claude-code' ? request.messages : request.input;
+    const rawTools = request.tools;
+    if (typeof request.model !== 'string' || systemField === undefined || messagesField === undefined || !Array.isArray(rawTools)) {
+      throw new Error('unsupported provider request schema');
+    }
+
+    const toolNames = rawTools.map(tool => {
+      if (!tool || typeof tool !== 'object' || typeof (tool as Record<string, unknown>).name !== 'string') {
+        throw new Error('unsupported provider tool schema');
+      }
+      return (tool as Record<string, unknown>).name as string;
+    });
+    if (!toolNames.some(name => name.includes('synthetic_probe'))) throw new Error('synthetic MCP tool missing from request');
+
+    const system = JSON.stringify(systemField);
+    const messages = JSON.stringify(messagesField);
+    if (!system.includes('SYNTHETIC_AGENT_PROMPT_SENTINEL') || !messages.includes('SYNTHETIC_USER_REQUEST_SENTINEL')) {
+      throw new Error('synthetic agent prompt not present in provider request');
+    }
+
+    return {
+      provider,
+      cwd,
+      model: request.model,
+      system,
+      messages,
+      toolNames,
+      metadataKeys: request.metadata && typeof request.metadata === 'object' && !Array.isArray(request.metadata)
+        ? Object.keys(request.metadata as Record<string, unknown>).sort()
+        : [],
+    };
+  }
+
+  compare(first: CapturedComponents, second: CapturedComponents): SafeDiff {
+    const categories: string[] = [];
+    const normalize = (value: string, cwd: string) => value.split(cwd).join('<synthetic-workspace>');
+    const firstSystem = normalize(first.system, first.cwd);
+    const secondSystem = normalize(second.system, second.cwd);
+    if (firstSystem !== secondSystem) categories.push('system_context');
+    else if (first.system !== second.system) categories.push('working_directory');
+
+    const firstMessages = normalize(first.messages, first.cwd);
+    const secondMessages = normalize(second.messages, second.cwd);
+    if (firstMessages !== secondMessages) categories.push('user_message_context');
+    else if (first.messages !== second.messages && !categories.includes('working_directory')) categories.push('working_directory');
+
+    if (first.model !== second.model) categories.push('model');
+    if (first.toolNames.join('\0') !== second.toolNames.join('\0')) categories.push('tool_order_or_set');
+    if (first.metadataKeys.join('\0') !== second.metadataKeys.join('\0')) categories.push('metadata_shape');
+    return {
+      provider: first.provider,
+      changedCategories: categories,
+      changedCount: categories.length,
+      requests: 2,
+    };
+  }
+}
+
+class LoopbackProviderReceiver {
+  private readonly server = createServer((request, response) => { void this.handleRequest(request, response) });
+  private pending: {
+    provider: ProviderName;
+    cwd: string;
+    resolve: (capture: CapturedComponents) => void;
+    reject: (error: Error) => void;
+    timer: NodeJS.Timeout;
+  } | null = null;
+  private readonly projector = new RequestPrefixProjector();
+  private started = false;
+  private port = 0;
+
+  async start(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = this.server.address();
+    if (!address || typeof address === 'string') throw new Error('synthetic provider listener did not bind');
+    this.port = address.port;
+    this.started = true;
+  }
+
+  baseUrl(provider: ProviderName): string {
+    if (!this.started) throw new Error('synthetic provider listener is not ready');
+    const origin = `http://127.0.0.1:${ this.port }`;
+    return provider === 'codex' ? `${ origin }/v1` : origin;
+  }
+
+  waitFor(provider: ProviderName, cwd: string): Promise<CapturedComponents> {
+    if (this.pending) throw new Error('only one provider capture may be active');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.settle(new Error('loopback provider request was not captured'));
+      }, 30_000);
+      this.pending = { provider, cwd, resolve, reject, timer };
+    });
+  }
+
+  safeDiff(first: CapturedComponents, second: CapturedComponents): SafeDiff {
+    return this.projector.compare(first, second);
+  }
+
+  async close(): Promise<void> {
+    if (!this.started) return;
+    if (this.pending) this.settle(new Error('capture receiver closed before request arrived'));
+    this.server.closeAllConnections();
+    await new Promise<void>(resolve => this.server.close(() => resolve()));
+    this.started = false;
+    this.port = 0;
+  }
+
+  private async handleRequest(request: import('node:http').IncomingMessage, response: import('node:http').ServerResponse): Promise<void> {
+    const capture = this.pending;
+    const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
+    const expectedPath = capture?.provider === 'claude-code' ? '/v1/messages' : '/v1/responses';
+    if (!capture || request.method !== 'POST' || path !== expectedPath) {
+      request.resume();
+      response.writeHead(403).end();
+      if (capture) this.settle(new Error('provider used an unsupported endpoint; capture refused'));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) {
+        chunks.forEach(part => part.fill(0));
+        chunks.length = 0;
+        request.resume();
+        response.writeHead(413).end();
+        this.settle(new Error('provider request exceeded the bounded capture size'));
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
+    });
+    request.on('error', () => this.settle(new Error('provider request stream failed')));
+    request.on('end', () => {
+      if (this.pending !== capture) return;
+      const bytes = Buffer.concat(chunks);
+      let body: unknown;
+      try {
+        body = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        bytes.fill(0);
+        chunks.forEach(part => part.fill(0));
+        this.settle(new Error('provider request was not JSON'));
+        response.writeHead(400).end();
+        return;
+      }
+      bytes.fill(0);
+      chunks.forEach(part => part.fill(0));
+      try {
+        const projection = this.projector.project(capture.provider, capture.cwd, body);
+        body = undefined;
+        this.settle(undefined, projection);
+        // Keep the first request open until the caller aborts its synthetic turn.
+        // No provider response is fabricated, and no request is retried upstream.
+        response.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' });
+        response.flushHeaders();
+      } catch (error) {
+        body = undefined;
+        this.settle(new Error(error instanceof Error ? error.message : 'provider request schema rejected'));
+        response.writeHead(400).end();
+      }
+    });
+  }
+
+  private settle(error?: Error, value?: CapturedComponents): void {
+    const pending = this.pending;
+    if (!pending) return;
+    this.pending = null;
+    clearTimeout(pending.timer);
+    if (error) pending.reject(error);
+    else if (value) pending.resolve(value);
+  }
+}
+
+class SyntheticProviderTransport implements ProviderExecutionTransport {
+  readonly runtime = 'container' as const;
+  readonly files = {
+    write: async(request: { context: ProviderTransportContext; suggestedName: string; data: string | Buffer; mode?: number }) => {
+      const fileDirectory = join(this.root, 'provider-files');
+      await mkdir(fileDirectory, { recursive: true, mode: 0o700 });
+      const name = `${ randomUUID() }-${ request.suggestedName.replace(/[^a-zA-Z0-9_.-]/g, '-') }`;
+      const filePath = join(fileDirectory, name);
+      await writeFile(filePath, request.data, { mode: request.mode ?? 0o600 });
+      let disposed = false;
+      return {
+        path: filePath,
+        dispose: () => {
+          if (disposed) return;
+          disposed = true;
+          void rm(filePath, { force: true });
+        },
+      };
+    },
+  };
+  private readonly processes = new Set<ChildProcessWithoutNullStreams>();
+  private readonly claudeMcpConfig: string;
+  private readonly cliHome: string;
+  private readonly homeReady: Promise<void>;
+
+  constructor(
+    private readonly provider: ProviderName,
+    private readonly root: string,
+    private readonly receiver: LoopbackProviderReceiver,
+    mcpUrl: string,
+    private readonly cliPath: string,
+  ) {
+    this.claudeMcpConfig = join(root, 'synthetic-claude-mcp.json');
+    this.cliHome = join(root, provider === 'codex' ? 'codex-home' : 'claude-home');
+    this.homeReady = this.prepareHome(mcpUrl);
+  }
+
+  private async prepareHome(mcpUrl: string): Promise<void> {
+    await mkdir(this.cliHome, { recursive: true, mode: 0o700 });
+    if (this.provider === 'codex') {
+      const codexHome = join(this.cliHome, '.codex');
+      await mkdir(codexHome, { recursive: true, mode: 0o700 });
+      await writeFile(join(codexHome, 'config.toml'), '[features]\nplugins = false\nremote_plugin = false\n', { mode: 0o600 });
+    } else {
+      await mkdir(join(this.cliHome, '.claude'), { recursive: true, mode: 0o700 });
+      await writeFile(this.claudeMcpConfig, JSON.stringify({
+        mcpServers: {
+          'sulla-native': { type: 'http', url: mcpUrl, headers: { Authorization: 'Bearer ${SULLA_MCP_SESSION_TOKEN}' } },
+        },
+      }), { mode: 0o600 });
+    }
+  }
+
+  async context(input: Parameters<ProviderExecutionTransport['context']>[0]): Promise<ProviderTransportContext> {
+    await this.homeReady;
+    const agentId = String(input.state?.metadata?.agentId ?? 'synthetic-cache-probe-agent');
+    const cwd = join(this.root, 'workspace', this.provider, agentId, input.conversationId);
+    await mkdir(cwd, { recursive: true, mode: 0o700 });
+    const opaqueProviderConfigRef = `synthetic-provider-${ this.provider }`;
+    const opaqueToolConfigRef = `synthetic-tools-${ input.conversationId }`;
+    const baseUrl = this.receiver.baseUrl(this.provider);
+    const providerEnvironment = this.provider === 'claude-code'
+      ? { ANTHROPIC_API_KEY: 'synthetic-anthropic-capability', ANTHROPIC_BASE_URL: baseUrl }
+      : { SULLA_PROVIDER_BRIDGE_TOKEN: 'synthetic-codex-capability' };
+    const providerConfig = {
+      opaqueConfigRef: opaqueProviderConfigRef,
+      baseUrl,
+      environment: providerEnvironment,
+      ...(this.provider === 'codex' ? {
+        codexConfigOverrides: [
+          'model_provider="sulla"',
+          'model_providers.sulla.name="Synthetic Loopback Receiver"',
+          `model_providers.sulla.base_url=${ JSON.stringify(baseUrl) }`,
+          'model_providers.sulla.env_key="SULLA_PROVIDER_BRIDGE_TOKEN"',
+          'model_providers.sulla.wire_api="responses"',
+          'model_providers.sulla.requires_openai_auth=false',
+        ],
+      } : {}),
+    };
+    const toolEnvironment = {
+      SULLA_MCP_SESSION_TOKEN: `synthetic-mcp-capability-${ input.conversationId }`,
+      SULLA_TOOL_SESSION: `synthetic-tool-session-${ input.conversationId }`,
+    };
+    const toolConfig = this.provider === 'claude-code'
+      ? { opaqueConfigRef: opaqueToolConfigRef, claudeConfigPath: this.claudeMcpConfig, environment: toolEnvironment }
+      : { opaqueConfigRef: opaqueToolConfigRef, codexConfigOverrides: buildCodexMcpOverrides({ url: this.mcpUrl }), environment: toolEnvironment };
+
+    return {
+      runtime: 'container',
+      provider: this.provider,
+      conversationId: input.conversationId,
+      workspaceRoot: cwd,
+      auth: { kind: 'broker', opaqueConfigRef: opaqueProviderConfigRef },
+      session: {
+        providerSessionId: input.providerSessionId,
+        toolSessionId: input.toolSessionId,
+        opaqueProviderConfigRef,
+        providerConfig,
+        opaqueToolConfigRef,
+        toolConfig,
+      },
+    } as ProviderTransportContext;
+  }
+
+  spawn(request: ProviderProcessLaunch): ChildProcessWithoutNullStreams {
+    const command = request.providerCommand;
+    const expectedName = this.provider === 'claude-code' ? 'claude' : 'codex';
+    if (command.executable !== expectedName) throw new Error('Sulla requested an unexpected provider process');
+    if ((this.provider === 'claude-code' && command.args.includes('--resume')) ||
+      (this.provider === 'codex' && command.args.includes('resume'))) {
+      throw new Error('synthetic capture did not start a fresh provider session');
+    }
+    const cwd = request.context.workspaceRoot;
+    if (!cwd || !cwd.startsWith(join(this.root, 'workspace') + '/')) throw new Error('provider workspace is outside synthetic storage');
+    const allowlistedEnvironment = this.provider === 'claude-code'
+      ? ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'SULLA_MCP_SESSION_TOKEN', 'SULLA_TOOL_SESSION']
+      : ['SULLA_PROVIDER_BRIDGE_TOKEN', 'SULLA_MCP_SESSION_TOKEN', 'SULLA_TOOL_SESSION'];
+    const env: NodeJS.ProcessEnv = {
+      PATH: `${ this.cliPath.split('/').slice(0, -1).join('/') }:${ process.env.PATH ?? '/usr/bin:/bin' }`,
+      HOME: this.cliHome,
+      CODEX_HOME: join(this.cliHome, '.codex'),
+      CLAUDE_CONFIG_DIR: join(this.cliHome, '.claude'),
+      TERM: 'dumb',
+      CI: '1',
+      NO_COLOR: '1',
+      DISABLE_TELEMETRY: '1',
+      DISABLE_ERROR_REPORTING: '1',
+      CLAUDE_CODE_DISABLE_NON_ESSENTIAL_TRAFFIC: '1',
+    };
+    for (const key of allowlistedEnvironment) {
+      const value = command.env?.[key];
+      if (value) env[key] = value;
+    }
+    if (this.provider === 'claude-code' && env.ANTHROPIC_API_KEY !== 'synthetic-anthropic-capability') {
+      throw new Error('Claude capture credential was not synthetic');
+    }
+    if (this.provider === 'codex' && env.SULLA_PROVIDER_BRIDGE_TOKEN !== 'synthetic-codex-capability') {
+      throw new Error('Codex capture credential was not synthetic');
+    }
+    if (this.provider === 'claude-code' && env.ANTHROPIC_BASE_URL !== this.receiver.baseUrl(this.provider)) {
+      throw new Error('Claude provider endpoint is not the synthetic loopback receiver');
+    }
+    if (this.provider === 'codex' && !command.args.some(arg => arg.includes(this.receiver.baseUrl(this.provider)))) {
+      throw new Error('Codex provider endpoint is not the synthetic loopback receiver');
+    }
+    const child = spawn(this.cliPath, command.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true }) as ChildProcessWithoutNullStreams;
+    child.stdout.on('data', () => undefined);
+    child.stderr.on('data', () => undefined);
+    this.processes.add(child);
+    child.once('close', () => this.processes.delete(child));
+    return child;
+  }
+
+  async terminate(request: ProviderTerminationRequest): Promise<void> {
+    const child = request.process;
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    this.signalProcessGroup(child, `SIG${ request.signal }`);
+    await this.waitForClose(child, 1_000);
+    if (child.exitCode === null && child.signalCode === null) {
+      this.signalProcessGroup(child, 'SIGKILL');
+      await this.waitForClose(child, 1_000);
+    }
+  }
+
+  async close(): Promise<void> {
+    await Promise.all([...this.processes].map(async process => {
+      if (process.exitCode === null && process.signalCode === null) this.signalProcessGroup(process, 'SIGKILL');
+      await this.waitForClose(process, 1_000);
+    }));
+    this.processes.clear();
+  }
+
+  private signalProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+    try {
+      if (process.platform === 'linux' && child.pid) process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch {
+      try { child.kill(signal) } catch { /* already exited */ }
+    }
+  }
+
+  private async waitForClose(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await Promise.race([
+      new Promise<void>(resolve => child.once('close', () => resolve())),
+      new Promise<void>(resolve => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
+
+  workspaceFor(conversationId: string): string {
+    return join(this.root, 'workspace', this.provider, 'synthetic-cache-probe-agent', conversationId);
+  }
+
+  get mcpUrl(): string {
+    return syntheticFixtures.mcpUrl;
+  }
+}
+
+class StartupRequestCaptureSuite {
+  readonly mcp = new LoopbackMcpServer();
+  readonly receiver = new LoopbackProviderReceiver();
+  private root = '';
+  private transports: SyntheticProviderTransport[] = [];
+
+  async start(): Promise<void> {
+    await this.assertLoopbackOnlyNetwork();
+    await this.validateCliPaths();
+    this.root = await mkdtemp(join(tmpdir(), 'sulla-synthetic-startup-capture-'));
+    await this.receiver.start();
+    syntheticFixtures.mcpUrl = await this.mcp.start();
+    syntheticFixtures.sessionNumber = 0;
+    syntheticFixtures.host.registerSession.mockImplementation(() => {
+      const sessionNumber = ++syntheticFixtures.sessionNumber;
+      const id = `synthetic-tool-session-${ sessionNumber }`;
+      return { id, url: syntheticFixtures.mcpUrl, header: `Bearer synthetic-mcp-capability-${ sessionNumber }`, revoke: () => undefined };
+    });
+  }
+
+  async capturePair(provider: ProviderName): Promise<SafeDiff> {
+    const cliPath = this.cliPath(provider);
+    const transport = new SyntheticProviderTransport(provider, this.root, this.receiver, syntheticFixtures.mcpUrl, cliPath);
+    this.transports.push(transport);
+    const service = provider === 'claude-code'
+      ? createClaudeCodeService('claude-sonnet-4-5') as any
+      : createCodexService('gpt-5.5') as any;
+    vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue(provider === 'claude-code' ? '' : { prefix: '', stableHash: '' });
+    const consoleWarning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      return await (async() => {
+        const first = await this.captureOne(provider, service, transport, 'synthetic-session-one');
+        const second = await this.captureOne(provider, service, transport, 'synthetic-session-two');
+        return this.receiver.safeDiff(first, second);
+      })();
+    } finally {
+      consoleWarning.mockRestore();
+    }
+  }
+
+  async close(): Promise<void> {
+    for (const transport of this.transports) await transport.close();
+    await this.receiver.close();
+    await this.mcp.close();
+    if (this.root) await rm(this.root, { recursive: true, force: true });
+    this.root = '';
+    syntheticFixtures.mcpUrl = '';
+    syntheticFixtures.sessionNumber = 0;
+  }
+
+  private async captureOne(provider: ProviderName, service: any, transport: SyntheticProviderTransport, conversationId: string): Promise<CapturedComponents> {
+    const cwd = transport.workspaceFor(conversationId);
+    const controller = new AbortController();
+    const received = this.receiver.waitFor(provider, cwd);
+    const state = {
+      metadata: {
+        agentId: 'synthetic-cache-probe-agent',
+        threadId: `synthetic-thread-${ conversationId }`,
+        conversationId,
+      },
+    };
+    const messages = [
+      { role: 'system', content: 'SYNTHETIC_AGENT_PROMPT_SENTINEL. No real user data is present.' },
+      { role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL. Return a harmless acknowledgement.' },
+    ];
+    let run: Promise<unknown> | undefined;
+    try {
+      const running = withProviderExecutionTransport(transport, () => service.chatStream(messages, {}, {
+        conversationId,
+        state,
+        signal: controller.signal,
+        disableCliRecovery: true,
+      }));
+      run = running;
+      const projection = await Promise.race([
+        received,
+        running.then(
+          () => Promise.reject(new Error('provider exited before the first request was captured')),
+          () => Promise.reject(new Error('provider exited before the first request was captured')),
+        ),
+      ]);
+      controller.abort();
+      const error = await running.then(() => undefined, cause => cause);
+      if (!(error instanceof Error) || error.name !== 'AbortError') throw new Error('synthetic provider turn did not stop cleanly after capture');
+      return projection;
+    } finally {
+      controller.abort();
+      await run?.catch(() => undefined);
+    }
+  }
+
+  private cliPath(provider: ProviderName): string {
+    const value = provider === 'claude-code'
+      ? process.env.SULLA_STARTUP_CAPTURE_CLAUDE_CLI
+      : process.env.SULLA_STARTUP_CAPTURE_CODEX_CLI;
+    if (!value?.startsWith('/')) throw new Error(`missing absolute ${ provider } CLI path`);
+    return value;
+  }
+
+  private async validateCliPaths(): Promise<void> {
+    for (const provider of ['claude-code', 'codex'] as const) {
+      await access(this.cliPath(provider), fsConstants.X_OK).catch(() => {
+        throw new Error(`pinned ${ provider } CLI is unavailable`);
+      });
+    }
+  }
+
+  private async assertLoopbackOnlyNetwork(): Promise<void> {
+    if (process.platform !== 'linux') throw new Error('serialized request capture requires a Linux network namespace');
+    const visibleInterfaces = Object.entries(networkInterfaces()).flatMap(([name, addresses]) =>
+      (addresses ?? []).filter(address => !address.internal || name !== 'lo').map(() => name));
+    if (visibleInterfaces.some(name => name !== 'lo')) throw new Error('serialized request capture requires loopback-only networking');
+    const ipv4Routes = (await readFile('/proc/net/route', 'utf8')).trim().split('\n').slice(1).filter(Boolean);
+    const ipv6Routes = (await readFile('/proc/net/ipv6_route', 'utf8')).trim().split('\n').filter(Boolean);
+    if (ipv4Routes.some(route => {
+      const fields = route.split(/\s+/);
+      return fields[0] !== 'lo' || fields[1] === '00000000';
+    }) || ipv6Routes.some(route => {
+      const fields = route.split(/\s+/);
+      return fields.at(-1) !== 'lo' || (fields[0] === '0'.repeat(32) && fields[1] === '00');
+    })) {
+      throw new Error('serialized request capture requires loopback-only routes');
+    }
+  }
+}
+
+const enabled = process.env.SULLA_STARTUP_CAPTURE_ENABLED === '1';
+const suite = new StartupRequestCaptureSuite();
+
+describe.skipIf(!enabled)('synthetic first provider request capture', () => {
+  beforeAll(async() => suite.start(), 30_000);
+  afterAll(async() => suite.close(), 10_000);
+
+  it('compares two actual Claude Code first requests for one synthetic custom agent', async() => {
+    // risk: cache-prefix evidence — launch metadata alone cannot prove what the provider CLI serialized.
+    const diff = await suite.capturePair('claude-code');
+    expect(diff.requests).toBe(2);
+    expect(diff.changedCount).toBe(diff.changedCategories.length);
+    expect(diff.changedCategories.every(category => /^[a-z_]+$/.test(category))).toBe(true);
+    process.stdout.write(`SULLA_SYNTHETIC_STARTUP_EVIDENCE ${ JSON.stringify(diff) }\n`);
+  }, 90_000);
+
+  it('compares two actual Codex first requests for one synthetic custom agent', async() => {
+    // risk: cache-prefix evidence — Codex config and stdin prompt can differ from the serialized request.
+    const diff = await suite.capturePair('codex');
+    expect(diff.requests).toBe(2);
+    expect(diff.changedCount).toBe(diff.changedCategories.length);
+    expect(diff.changedCategories.every(category => /^[a-z_]+$/.test(category))).toBe(true);
+    process.stdout.write(`SULLA_SYNTHETIC_STARTUP_EVIDENCE ${ JSON.stringify(diff) }\n`);
+  }, 90_000);
+});
