@@ -75,7 +75,8 @@ export interface ConversationServersA2aMessageSource {
 
 /** Structural match for ConversationServersCloudClient.list() and .channels(). */
 export interface ConversationServersA2aChannelSource {
-  list(orgId?: string): Promise<Array<{ id: string; visibility?: string; orgId?: string | null }>>;
+  list(orgId?: string): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>>;
+  listJoined?(): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>>;
   channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>>;
 }
 
@@ -311,12 +312,18 @@ export class ConversationServersA2aListener {
   }
 
   private async readWatchedChannels(): Promise<WatchedChannel[]> {
-    const servers = await this.dependencies.channelSource.list();
-    const perServer = await Promise.all(servers
-      .filter(server => server.visibility !== 'public')
+    const source = this.dependencies.channelSource;
+    const [servers, joinedServers] = await Promise.all([
+      source.list(),
+      source.listJoined ? source.listJoined() : Promise.resolve([]),
+    ]);
+    const accessibleServers = new Map<string, (typeof servers)[number]>();
+    for (const server of [...servers, ...joinedServers]) accessibleServers.set(server.id, server);
+    const watchedServers = [...accessibleServers.values()].filter(server => server.visibility !== 'public' || server.joined === true);
+    const perServer = await Promise.all(watchedServers
       .map(async server => {
         try {
-          return { server, channels: await this.dependencies.channelSource.channels(server.id) };
+          return { server, channels: await source.channels(server.id) };
         } catch {
           // A stale/removed server must not block channels from other servers.
           return { server, channels: [] as Array<{ id: string; kind: string }> };

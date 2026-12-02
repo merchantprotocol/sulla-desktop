@@ -164,6 +164,22 @@ describe('Human messages in agent DMs', () => {
     expect(lines).toContain('[A2A] Human message delivered (dm dm-1, h1, local-agent)');
   });
 
+  it('delivers a human DM scoped to a joined public server to the local recipient', async() => { // risk: delivery; a public-server DM addressed to a local agent must not be refused by visibility
+    const { cloud, inbox, listener } = build();
+    await listener.onConnected();
+    cloud.human('dm-1', 'h-public', localAgent.registrationId, {
+      orgId: null, serverId: 'public-server-1', scopeType: 'server', scopeId: 'public-server-1', scopeName: 'Community',
+    });
+
+    await listener.onConnected();
+    await listener.onChannelChanged('dm-1');
+
+    expect([...inbox.rows.keys()]).toEqual(['cloud-human:h-public:local-agent']);
+    expect([...inbox.rows.values()][0].envelope.ids.remoteA2a).toMatchObject({
+      authorKind: 'human', recipientLocalAgentId: 'local-agent', scope: { scopeType: 'server', scopeId: 'public-server-1' },
+    });
+  });
+
   it('does not deliver a person\'s DM addressed to a participant on another device', async() => { // risk: wrong-recipient execution
     const { cloud, inbox, listener, lines } = build();
     await listener.onConnected();

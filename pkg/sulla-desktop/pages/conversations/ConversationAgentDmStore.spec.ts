@@ -232,12 +232,12 @@ describe('ConversationAgentDmStore human send', () => {
     const { main, store } = await openedStore(owned('dm-1'));
     store.updateDraft('hello');
     const errors = new Set<string | null>();
-    for (const code of ['not_member', 'public_scope', 'body_length', 'not_owner', 'invalid_recipient'] as const) {
+    for (const code of ['not_member', 'body_length', 'not_owner', 'invalid_recipient'] as const) {
       main.sendReplies.push({ ok: false, code, httpStatus: 403, retriable: false });
       expect(await store.send('hello', 'user-jon')).toBe(false);
       errors.add(store.state.sendError);
     }
-    expect(errors.size).toBe(5);
+    expect(errors.size).toBe(4);
     expect(errors.has(null)).toBe(false);
     expect(store.draft('dm-1')).toBe('hello');
     expect(store.messagesFor('dm-1')).toEqual([]);

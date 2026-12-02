@@ -10,22 +10,28 @@ import { ConversationServersMentionMatcher, type ConversationServersMentionCandi
 
 /** Every registration a person in this channel could mean by an @mention. */
 export interface ConversationServersMentionRoster {
-  candidates(serverId: string, channelId: string, orgId: string): Promise<ConversationServersMentionCandidate[]>;
+  candidates(serverId: string, channelId: string, orgId: string | null): Promise<ConversationServersMentionCandidate[]>;
 }
 
 /**
- * This device's registrations in the org plus, when Cloud lists them, the channel's agents on other
- * devices; so a name two people's agents share (`@sulla`) is ambiguous instead of waking ours.
+ * This device's registrations in the org (or across its orgs in a joined public server) plus, when
+ * Cloud lists them, the channel's agents on other devices; so ambiguous names never wake ours.
  */
 export class ConversationServersChannelMentionRoster implements ConversationServersMentionRoster {
   constructor(
-    private readonly local: { registrationsInOrg(orgId: string): ReadonlyArray<{ registrationId: string; localAgentId: string; displayName: string }> },
+    private readonly local: {
+      registrationsInOrg(orgId: string): ReadonlyArray<{ registrationId: string; localAgentId: string; displayName: string }>;
+      registrationsAcrossOrgs?(): ReadonlyArray<{ registrationId: string; localAgentId: string; displayName: string }>;
+    },
     private readonly cloud: { listChannelAgents(serverId: string, channelId: string): Promise<ReadonlyArray<{ registrationId: string; localAgentId: string; displayName: string }>> },
   ) {}
 
-  async candidates(serverId: string, channelId: string, orgId: string): Promise<ConversationServersMentionCandidate[]> {
+  async candidates(serverId: string, channelId: string, orgId: string | null): Promise<ConversationServersMentionCandidate[]> {
     const byId = new Map<string, ConversationServersMentionCandidate>();
-    for (const registration of this.local.registrationsInOrg(orgId)) {
+    const registrations = orgId
+      ? this.local.registrationsInOrg(orgId)
+      : [...new Map((this.local.registrationsAcrossOrgs?.() ?? []).map(registration => [registration.localAgentId, registration] as const)).values()];
+    for (const registration of registrations) {
       byId.set(registration.registrationId, { registrationId: registration.registrationId, handle: registration.localAgentId, displayName: registration.displayName });
     }
     let remote: ReadonlyArray<{ registrationId: string; localAgentId: string; displayName: string }> = [];
@@ -56,7 +62,6 @@ export class ConversationServersHumanChannelRowHandler implements ConversationSe
     const { serverId, channelId, orgId, message, threadRootId } = context;
     const log = this.dependencies.log;
     if (!message.threadRootId) await this.dependencies.humanThreads.rememberHumanRoot(serverId, channelId, threadRootId);
-    if (!orgId) return log.ignored('channel is not in an organization server');
     const hopLimit = this.dependencies.delivery.hopLimitReason(context);
     if (hopLimit) return log.ignored(hopLimit);
 
@@ -79,7 +84,7 @@ export class ConversationServersHumanChannelRowHandler implements ConversationSe
   }
 
   /** Registrations to hand the row to, or why nobody on this device should get it. */
-  private async targets(context: ConversationServersHumanRowContext, orgId: string): Promise<string[] | string> {
+  private async targets(context: ConversationServersHumanRowContext, orgId: string | null): Promise<string[] | string> {
     const { serverId, channelId, message } = context;
     const candidates = await this.dependencies.roster.candidates(serverId, channelId, orgId);
     const mention = (this.dependencies.matcher ?? new ConversationServersMentionMatcher()).match(message.body, candidates);

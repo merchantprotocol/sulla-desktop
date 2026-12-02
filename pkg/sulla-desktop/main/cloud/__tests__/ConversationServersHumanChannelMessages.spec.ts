@@ -33,14 +33,18 @@ class MemorySettings implements ConversationServerA2aCursorSettings {
   async delete(property: string): Promise<void> { this.values.delete(property) }
 }
 
-/** In-memory Cloud: one org server with a text channel, plus a public server. Only the network is faked. */
+/** In-memory Cloud: one org server and one joined public server with text channels. Only the network is faked. */
 class FakeCloud implements ConversationServersA2aChannelSource, ConversationServersA2aMessageSource {
   readonly channelRows = new Map<string, ConversationServersA2aMessage[]>();
   readonly pagedChannels: string[] = [];
   remoteChannelAgents: Array<{ registrationId: string; localAgentId: string; displayName: string }> = [];
 
-  async list(): Promise<Array<{ id: string; visibility?: string; orgId?: string | null }>> {
-    return [{ id: 'server-1', visibility: 'organization', orgId: 'org-1' }, { id: 'public-1', visibility: 'public' }];
+  async list(): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>> {
+    return [{ id: 'server-1', visibility: 'organization', orgId: 'org-1' }];
+  }
+
+  async listJoined(): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>> {
+    return [{ id: 'public-1', visibility: 'public', joined: true }];
   }
 
   async channels(serverId: string): Promise<Array<{ id: string; kind: string }>> {
@@ -80,6 +84,7 @@ class LocalRegistrar {
   ];
   isReady(): boolean { return true }
   registrationsInOrg(orgId: string) { return this.registrations.filter(registration => registration.orgId === orgId) }
+  registrationsAcrossOrgs() { return this.registrations }
   async lookup(registrationId: string): Promise<ConversationServersA2aRegistrationResult> {
     const local = this.registrations.find(registration => registration.registrationId === registrationId);
     return local ? { status: 'mine', localAgentId: local.localAgentId } : { status: 'not_mine' };
@@ -136,7 +141,7 @@ function build() {
 }
 
 describe('Human messages in conversation channels', () => {
-  it('delivers a human @mention of a local agent exactly once, as untrusted human content with a reply grant', async() => { // risk: delivery; a person's message must reach the named agent once
+  it('delivers a human @mention in a private organization channel exactly once, with untrusted framing and a reply grant', async() => { // risk: delivery; private-server mentions must keep reaching the named agent once
     const { cloud, sink, lines, listener, humanThreads } = build();
     await listener.onConnected();
     cloud.post('general', 'h1', { body: 'hey @Writer can you summarize the launch?', authorDisplayName: 'Jordan' });
@@ -180,13 +185,15 @@ describe('Human messages in conversation channels', () => {
     expect(sink.enqueued).toHaveLength(0);
   });
 
-  it('never pages a channel on a public server', async() => { // risk: standing rule; no agent activity on public servers
-    const { cloud, listener } = build();
+  it('delivers a human @mention in a joined public-server channel to the local agent', async() => { // risk: delivery; public-server messages addressed to local agents must not be dropped
+    const { cloud, sink, listener } = build();
     await listener.onConnected();
+    cloud.post('public-general', 'h-public', { serverId: 'public-1', body: 'hey @Writer, can you help?' });
     await listener.onChannelChanged('public-general');
 
-    expect(cloud.pagedChannels).toContain('general');
-    expect(cloud.pagedChannels).not.toContain('public-general');
+    expect(cloud.pagedChannels).toContain('public-general');
+    expect(sink.enqueued).toHaveLength(1);
+    expect(sink.enqueued[0]).toMatchObject({ serverId: 'public-1', channelId: 'public-general', cloudMessageId: 'h-public', recipientLocalAgentId: 'writer' });
   });
 
   it('delivers a human reply without a mention when the thread root was authored by a local agent', async() => { // risk: delivery; a person answering an agent's post must reach that agent
@@ -200,6 +207,18 @@ describe('Human messages in conversation channels', () => {
 
     expect(sink.enqueued).toHaveLength(1);
     expect(sink.enqueued[0]).toMatchObject({ cloudMessageId: 'h-reply', threadRootId: 'agent-root', recipientLocalAgentId: 'sulla' });
+  });
+
+  it('delivers a human reply in a joined public-server thread started by a local agent', async() => { // risk: delivery; public-server replies to a local agent must reach its thread
+    const { cloud, sink, listener } = build();
+    await listener.onConnected();
+    cloud.post('public-general', 'public-agent-root', { serverId: 'public-1', authorAgentId: 'reg-sulla', authorKind: 'agent', body: 'I can help.' });
+    cloud.post('public-general', 'public-human-reply', { serverId: 'public-1', threadRootId: 'public-agent-root', body: 'Please do.' });
+
+    await listener.onChannelChanged('public-general');
+
+    expect(sink.enqueued).toHaveLength(1);
+    expect(sink.enqueued[0]).toMatchObject({ serverId: 'public-1', channelId: 'public-general', cloudMessageId: 'public-human-reply', threadRootId: 'public-agent-root', recipientLocalAgentId: 'sulla' });
   });
 
   it('keeps the cursor when the durable enqueue fails and delivers once on retry', async() => { // risk: data loss; a failed enqueue must not drop the message

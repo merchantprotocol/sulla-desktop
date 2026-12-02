@@ -7,7 +7,7 @@ import { ConversationServersCloudClient } from '../../../../main/ConversationSer
 import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServersHumanThreadRepository } from '../../../../main/cloud/ConversationServersHumanThreadRepository';
-import { ConversationServersReplyInChannelThreadTool } from '../../../tools/conversation_servers/ConversationServersTools';
+import { ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
 import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
 
 class NoApprovalNeededPort implements ToolDecisionPort {
@@ -33,6 +33,9 @@ function fixture(visibility: 'organization' | 'public' = 'organization') {
     if (method === 'GET' && path === '/conversation-servers') {
       return new Response(JSON.stringify({ servers: [{ id: 'server-1', name: 'Team', visibility, orgId: visibility === 'organization' ? 'org-1' : undefined }] }), { status: 200 });
     }
+    if (method === 'GET' && path === '/conversation-servers?scope=joined') {
+      return new Response(JSON.stringify({ servers: [{ id: 'server-1', name: 'Community', visibility: 'public', joined: true }] }), { status: 200 });
+    }
     if (method === 'PUT' && path === '/conversation-servers/agent-registrations') {
       return new Response(JSON.stringify({ registration: {
         registrationId: `reg-${ String(body?.localAgentId) }`, orgId: String(body?.orgId), ownerUserId: 'user-1',
@@ -50,12 +53,12 @@ function fixture(visibility: 'organization' | 'public' = 'organization') {
   const registrarProvider = new ConversationAgentRegistrarProvider();
   registrarProvider.set(registrar);
   const grants = new ConversationServersHumanThreadRepository(new MemorySettings());
-  const tool = new ConversationServersReplyInChannelThreadTool({ cloud, textReplyCloud: cloud, registrarProvider, humanReplyGrants: grants });
+  const tool = new ConversationServersSendAgentMessageTool({ cloud, textReplyCloud: cloud, registrarProvider, humanReplyGrants: grants });
   tool.setState({ metadata: { agentId: 'agent-local', threadId: 'local-thread' } } as any);
   return { calls, tool, grants };
 }
 
-describe('conversation_servers/reply_in_channel_thread', () => {
+describe('conversation_servers/send_agent_message human-thread reply', () => {
   beforeEach(() => { toolDecisionPort.register(new NoApprovalNeededPort()) });
   afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()) });
 
@@ -84,13 +87,16 @@ describe('conversation_servers/reply_in_channel_thread', () => {
     expect(calls.some(call => call.method === 'POST')).toBe(false);
   });
 
-  it('refuses public servers even with a grant', async() => { // risk: standing rule; no agent posting on public servers
+  it('posts a granted thread reply in a joined public server', async() => { // risk: delivery; an agent must be able to answer a person on a joined public server
     const { calls, tool, grants } = fixture('public');
     await grants.grant('server-1', 'general', { threadRootId: 'h1', localAgentId: 'agent-local', registrationId: 'reg-agent-local' });
 
     const result = await tool.call({ serverId: 'server-1', channelId: 'general', threadRootId: 'h1', message: 'hello' });
 
-    expect(result.success).toBe(false);
-    expect(calls.some(call => call.method === 'POST')).toBe(false);
+    expect(result.success).toBe(true);
+    expect(calls.find(call => call.method === 'POST')).toMatchObject({
+      path: '/conversation-servers/server-1/channels/general/messages/h1/thread',
+      body: { kind: 'text', body: 'hello', agentId: 'reg-agent-local' },
+    });
   });
 });

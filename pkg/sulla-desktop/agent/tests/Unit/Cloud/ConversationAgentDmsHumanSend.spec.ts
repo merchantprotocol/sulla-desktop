@@ -83,7 +83,6 @@ describe('agent DM human send (main)', () => {
   it.each([
     [403, 'not_owner'],
     [403, 'not_member'],
-    [403, 'public_scope'],
     [400, 'invalid_recipient'],
     [400, 'body_length'],
     [404, 'dm_not_found'],
@@ -93,6 +92,12 @@ describe('agent DM human send (main)', () => {
     const outcome = await bridge(cloud).invoke('conversation-agent-dms:send', send);
     expect(outcome).toEqual({ ok: false, code: error, httpStatus: status, retriable: false });
     expect(cloud.calls).toHaveLength(1);
+  });
+
+  it('does not restore the obsolete public-scope refusal from an older Cloud response', async() => { // risk: permissions; an obsolete visibility rule must not be treated as a Desktop policy
+    const cloud = new ScriptedCloud([{ status: 403, body: { error: 'public_scope' } }]);
+    const outcome = await bridge(cloud).invoke('conversation-agent-dms:send', send);
+    expect(outcome).toEqual({ ok: false, code: 'unknown', httpStatus: 403, retriable: false });
   });
 
   it('retries a Cloud 5xx with the same clientMessageId so Cloud can return the stored row', async() => {

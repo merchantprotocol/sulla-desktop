@@ -304,7 +304,7 @@ export class AgentInbox {
           : '(unknown: list the DM participants with conversation_servers/list_agents)'),
       ]
       : [
-        'Reply in this channel thread with conversation_servers/reply_in_channel_thread:',
+        'Reply in this channel thread with conversation_servers/send_agent_message (omit recipientAgentId; only the delivered thread is allowed):',
         '  serverId: ' + this.escapeRemoteSingleLine(envelope.serverId),
         '  channelId: ' + this.escapeRemoteSingleLine(envelope.channelId),
         threadRoot,

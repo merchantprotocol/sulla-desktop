@@ -333,7 +333,6 @@ export class ConversationAgentDmStore {
     switch (code) {
     case 'not_owner': return 'Only the people these two agents act for can message here.';
     case 'not_member': return "You and this agent's owner no longer share this organization or server.";
-    case 'public_scope': return "Agents in public servers can't be messaged.";
     case 'body_length': return 'Messages can be 1 to 4,000 characters.';
     case 'invalid_recipient': return "This agent can't receive messages in this conversation.";
     case 'dm_not_found': return 'This agent conversation is no longer available.';

@@ -39,7 +39,7 @@ export class AgentDmHttpErrorMapper {
     case 401: return new AgentDmCloudError('session_expired', 401);
     case 403:
       if (cloudCode === 'no_shared_scope') return new AgentDmCloudError('no_shared_scope', 403);
-      if (cloudCode === 'not_owner' || cloudCode === 'not_member' || cloudCode === 'public_scope') return new AgentDmCloudError(cloudCode, 403);
+      if (cloudCode === 'not_owner' || cloudCode === 'not_member') return new AgentDmCloudError(cloudCode, 403);
       return new AgentDmCloudError(cloudCode === 'agent_not_owned' || cloudCode === 'agent_posting_disabled' ? cloudCode : 'unknown', 403);
     case 404:
       return new AgentDmCloudError(this.notFoundCode(cloudCode), 404);
@@ -63,7 +63,6 @@ export class AgentDmHttpErrorMapper {
     case 'session_expired': return 'the Cloud session expired during a retry';
     case 'not_owner': return 'Cloud could not verify ownership of a DM participant on a retry';
     case 'not_member': return 'Cloud could not verify membership in the DM scope on a retry';
-    case 'public_scope': return 'Cloud refused a public DM scope on a retry';
     case 'invalid_recipient': return 'Cloud refused the DM recipient on a retry';
     case 'body_length': return 'Cloud rejected the message length on a retry';
     case 'rate_limited': return 'Cloud rate-limited a retry';

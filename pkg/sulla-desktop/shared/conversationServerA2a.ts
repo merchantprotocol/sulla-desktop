@@ -172,7 +172,7 @@ export type A2aErrorCode =
 /** DM refusals add codes to v1; kept separate so v1's exhaustive switches stay unchanged. */
 export type AgentDmErrorCode = A2aErrorCode | 'recipient_is_sender' | 'thread_not_found' | 'org_not_found'
   | 'no_shared_scope' | 'scope_required' | 'scope_not_found' | 'dm_not_found' | 'not_owner'
-  | 'not_member' | 'public_scope' | 'invalid_recipient' | 'body_length';
+  | 'not_member' | 'invalid_recipient' | 'body_length';
 
 export type AgentDmPostResult =
   | { ok: true; message: ConversationA2aMessage; dm: AgentDmRef; replayed: boolean }
