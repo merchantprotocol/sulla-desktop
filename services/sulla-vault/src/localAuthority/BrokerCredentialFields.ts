@@ -11,6 +11,7 @@ import {
   MAX_CREDENTIAL_JSON_DEPTH, MAX_CREDENTIAL_JSON_NODES, MAX_CREDENTIAL_RESPONSE_GUARD_BYTES,
   MAX_CREDENTIAL_RESPONSE_SECRETS, MAX_RESPONSE_BYTES,
 } from './LocalAuthorityLimits.js';
+import { LocalVaultError } from './LocalVaultError.js';
 
 /**
  * Reads credential values out of a decrypted vault item, derives routing metadata from
@@ -177,25 +178,29 @@ export class BrokerCredentialFields {
   }
 
   /** Scrub decoded JSON keys and values, then reserialize within bounded size/depth/node limits. */
-  static scrubJsonResponse(value: string, secrets: readonly string[], maxBytes = MAX_RESPONSE_BYTES): string {
+  static scrubJsonResponse(value: string, secrets: readonly string[], maxBytes = MAX_RESPONSE_BYTES, rejectEcho = false): string {
     if (Buffer.byteLength(value, 'utf8') > maxBytes) throw new Error('Credential-bearing JSON response exceeds the inspection limit');
     const variants = BrokerCredentialFields.responseCredentialVariants(secrets);
+    if (rejectEcho && variants.some(variant => value.includes(variant))) {
+      throw BrokerCredentialFields.credentialEcho();
+    }
+    const inspect = (text: string) => BrokerCredentialFields.scrubStructuredText(text, variants, rejectEcho);
     let remainingNodes = MAX_CREDENTIAL_JSON_NODES;
     const visit = (entry: unknown, depth: number): unknown => {
       if (depth > MAX_CREDENTIAL_JSON_DEPTH || --remainingNodes < 0) {
         throw new Error('Credential-bearing JSON response exceeds the inspection complexity limit');
       }
-      if (typeof entry === 'string') return BrokerCredentialFields.scrubStructuredText(entry, variants);
+      if (typeof entry === 'string') return inspect(entry);
       if (typeof entry === 'number' || typeof entry === 'boolean') {
         const scalar = String(entry);
-        const scrubbed = BrokerCredentialFields.scrubStructuredText(scalar, variants);
+        const scrubbed = inspect(scalar);
         return scrubbed === scalar ? entry : scrubbed;
       }
       if (Array.isArray(entry)) return entry.map(child => visit(child, depth + 1));
       if (entry && typeof entry === 'object') {
         const output: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
         for (const [name, child] of Object.entries(entry)) {
-          const safeName = BrokerCredentialFields.scrubStructuredText(name, variants);
+          const safeName = inspect(name);
           output[safeName] = visit(child, depth + 1);
         }
         return output;
@@ -205,6 +210,9 @@ export class BrokerCredentialFields {
     const scrubbed = JSON.stringify(visit(JSON.parse(value) as unknown, 0));
     if (typeof scrubbed !== 'string' || Buffer.byteLength(scrubbed, 'utf8') > maxBytes) {
       throw new Error('Credential-bearing JSON response exceeds the output limit');
+    }
+    if (rejectEcho && variants.some(variant => scrubbed.includes(variant))) {
+      throw BrokerCredentialFields.credentialEcho();
     }
     return scrubbed;
   }
@@ -225,16 +233,31 @@ export class BrokerCredentialFields {
     return next;
   }
 
-  private static scrubStructuredText(value: string, variants: readonly string[]): string {
-    const direct = BrokerCredentialFields.redactWithVariants(value, variants);
+  private static credentialEcho(): LocalVaultError {
+    return new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+  }
+
+  private static scrubStructuredText(value: string, variants: readonly string[], rejectEcho: boolean): string {
+    if (rejectEcho && variants.some(variant => value.includes(variant))) throw BrokerCredentialFields.credentialEcho();
+    const direct = rejectEcho ? value : BrokerCredentialFields.redactWithVariants(value, variants);
     let uriDecoded = direct;
     try { uriDecoded = decodeURIComponent(direct); } catch { /* malformed escapes remain unchanged */ }
-    if (uriDecoded !== direct && BrokerCredentialFields.redactWithVariants(uriDecoded, variants) !== uriDecoded) return '[REDACTED]';
+    if (uriDecoded !== direct && (rejectEcho
+      ? variants.some(variant => uriDecoded.includes(variant))
+      : BrokerCredentialFields.redactWithVariants(uriDecoded, variants) !== uriDecoded)) {
+      if (rejectEcho) throw BrokerCredentialFields.credentialEcho();
+      return '[REDACTED]';
+    }
     const entitiesDecoded = direct.replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi, (_match, code: string) => {
       const numeric = code[0].toLowerCase() === 'x' ? Number.parseInt(code.slice(1), 16) : Number.parseInt(code, 10);
       return Number.isFinite(numeric) && numeric <= 0x10ffff ? String.fromCodePoint(numeric) : _match;
     });
-    if (entitiesDecoded !== direct && BrokerCredentialFields.redactWithVariants(entitiesDecoded, variants) !== entitiesDecoded) return '[REDACTED]';
+    if (entitiesDecoded !== direct && (rejectEcho
+      ? variants.some(variant => entitiesDecoded.includes(variant))
+      : BrokerCredentialFields.redactWithVariants(entitiesDecoded, variants) !== entitiesDecoded)) {
+      if (rejectEcho) throw BrokerCredentialFields.credentialEcho();
+      return '[REDACTED]';
+    }
     // JSON.parse already decoded one JSON-string escape layer. Percent/entity or
     // literal backslash escapes remaining after one supported decode are outside
     // the bounded representation contract. Check after literal scrubbing too:

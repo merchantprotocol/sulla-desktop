@@ -5,7 +5,7 @@
 
 /** Marketplace kind contract shared by renderer, main, and agent tools. */
 export const MARKETPLACE_KINDS = [
-  { kind: 'package', aliases: [], label: 'Use Cases', singular: 'Use Case', icon: '📦', color: '#5096b3', desktopOnly: false, cloudInstallable: true },
+  { kind: 'package', aliases: [], label: 'Abilities', singular: 'Use Case', icon: '📦', color: '#5096b3', desktopOnly: false, cloudInstallable: true },
   { kind: 'routine', aliases: ['workflow'], label: 'Workflows', singular: 'Workflow', icon: '⛓', color: '#5096b3', desktopOnly: false, cloudInstallable: true },
   { kind: 'agent', aliases: [], label: 'Agents', singular: 'Agent', icon: '🤖', color: '#8b7cf6', desktopOnly: true, cloudInstallable: true },
   { kind: 'skill', aliases: [], label: 'Skills', singular: 'Skill', icon: '✦', color: '#e0a84a', desktopOnly: false, cloudInstallable: true },

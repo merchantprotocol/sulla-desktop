@@ -59,6 +59,55 @@ export class TypeScriptDiagnostic {
   }
 }
 
+// Lists the files a PR changed, so the gate can surface that PR's own errors before
+// pre-existing ones elsewhere: GitHub keeps only the first 10 error annotations per
+// step and truncates long annotation messages, so whatever is emitted first is all a
+// PR author reliably sees. Returns null (keep the plain sorted order) when git or the
+// base ref is unavailable.
+export class ChangedFiles {
+  constructor({ baseRef, gitRunner = (args) => spawnSync('git', args, { encoding: 'utf8', maxBuffer: 1024 * 1024 * 16 }) }) {
+    this.baseRef = baseRef;
+    this.gitRunner = gitRunner;
+  }
+
+  static forEnvironment(env, gitRunner) {
+    return new ChangedFiles({ baseRef: `origin/${env.GITHUB_BASE_REF || 'main'}`, gitRunner });
+  }
+
+  paths() {
+    const mergeBase = this.git(['merge-base', this.baseRef, 'HEAD']);
+    if (!mergeBase) return null;
+    const diff = this.git(['diff', '--name-only', mergeBase, 'HEAD']);
+    if (diff === null) return null;
+    return new Set(diff.split('\n').map((path) => ChangedFiles.normalizePath(path)).filter(Boolean));
+  }
+
+  // Stable partition: diagnostics in changed files first, each group keeping its order.
+  // changedCount is null when the changed files could not be determined.
+  prioritize(diagnostics) {
+    const changed = this.paths();
+    if (!changed) return { diagnostics, changedCount: null };
+    const inChanged = diagnostics.filter((diagnostic) => changed.has(ChangedFiles.normalizePath(diagnostic.file)));
+    const elsewhere = diagnostics.filter((diagnostic) => !changed.has(ChangedFiles.normalizePath(diagnostic.file)));
+    return { diagnostics: [...inChanged, ...elsewhere], changedCount: inChanged.length };
+  }
+
+  git(args) {
+    let result;
+    try {
+      result = this.gitRunner(args);
+    } catch {
+      return null;
+    }
+    if (!result || result.error || result.status !== 0) return null;
+    return String(result.stdout ?? '').trim();
+  }
+
+  static normalizePath(path) {
+    return path.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+}
+
 export class GitHubAnnotationReporter {
   constructor({ githubActions, summaryPath, commandWriter = (value) => process.stdout.write(value), summaryAppender = appendFileSync }) {
     this.githubActions = githubActions;
@@ -71,11 +120,13 @@ export class GitHubAnnotationReporter {
     if (this.githubActions) this.commandWriter('::remove-matcher owner=tsc::\n');
   }
 
-  report(project, diagnostics, staleFingerprints) {
+  // changedCount: how many leading diagnostics are in files changed by this PR (they are
+  // already ordered first), or null when unknown.
+  report(project, diagnostics, staleFingerprints, changedCount = null) {
     if (this.githubActions) {
       // GitHub keeps only the first 10 error annotations per step, so one list of every
       // new error goes first; per-line annotations follow for the diff view.
-      if (diagnostics.length > 0) this.commandWriter(`${this.listAnnotationFor(project, diagnostics)}\n`);
+      if (diagnostics.length > 0) this.commandWriter(`${this.listAnnotationFor(project, diagnostics, 60_000, changedCount)}\n`);
       for (const diagnostic of diagnostics) this.commandWriter(`${this.annotationFor(diagnostic)}\n`);
     }
     if (this.summaryPath) this.summaryAppender(this.summaryPath, this.summaryFor(project, diagnostics, staleFingerprints));
@@ -86,9 +137,9 @@ export class GitHubAnnotationReporter {
     return `::error file=${this.escapeProperty(diagnostic.file)},line=${diagnostic.line},title=${this.escapeProperty(title)}::${this.escapeData(diagnostic.message)}`;
   }
 
-  listAnnotationFor(project, diagnostics, maxLength = 60_000) {
+  listAnnotationFor(project, diagnostics, maxLength = 60_000, changedCount = null) {
     const title = `typecheck-gate ${diagnostics.length} new error(s) in ${project}`;
-    let list = '';
+    let list = changedCount === null ? '' : `${changedCount} in files changed by this PR\n`;
     let shown = 0;
     for (const diagnostic of diagnostics) {
       const line = `${diagnostic.file}:${diagnostic.line} ${diagnostic.code} ${diagnostic.message}\n`;
@@ -162,13 +213,14 @@ class DiagnosticBaseline {
   }
 }
 
-class TypecheckBaselineGate {
-  constructor({ project, baselinePath, extraArgs, writeBaseline, reporter }) {
+export class TypecheckBaselineGate {
+  constructor({ project, baselinePath, extraArgs, writeBaseline, reporter, changedFiles }) {
     this.project = project;
     this.baselinePath = baselinePath;
     this.extraArgs = extraArgs;
     this.writeBaseline = writeBaseline;
     this.reporter = reporter;
+    this.changedFiles = changedFiles;
   }
 
   runTsc() {
@@ -224,10 +276,12 @@ class TypecheckBaselineGate {
     }
 
     const stale = baseline.staleFingerprints(currentCounts);
-    const sortedNewDiagnostics = newDiagnostics.sort((a, b) =>
-      a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code) || a.message.localeCompare(b.message),
+    const { diagnostics: sortedNewDiagnostics, changedCount } = this.changedFiles.prioritize(
+      newDiagnostics.sort((a, b) =>
+        a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code) || a.message.localeCompare(b.message),
+      ),
     );
-    this.reporter.report(this.project, sortedNewDiagnostics, stale);
+    this.reporter.report(this.project, sortedNewDiagnostics, stale, changedCount);
 
     if (sortedNewDiagnostics.length > 0) {
       console.error(`\ntypecheck-gate: ${sortedNewDiagnostics.length} new TypeScript error(s) not in baseline ${this.baselinePath}:`);
@@ -277,6 +331,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     githubActions: process.env.GITHUB_ACTIONS === 'true',
     summaryPath: process.env.GITHUB_STEP_SUMMARY,
   });
-  const gate = new TypecheckBaselineGate({ ...options, reporter });
+  const gate = new TypecheckBaselineGate({ ...options, reporter, changedFiles: ChangedFiles.forEnvironment(process.env) });
   process.exitCode = gate.run();
 }
