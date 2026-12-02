@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-type Identified = { id: string };
+import { ReplySegmentIdentity } from './ReplySegmentIdentity';
+
+type Identified = { id: string; kind?: string; replyStreamId?: string; replySegment?: number };
 
 /** Collection item ids the live chat removed while the stored copy was unknown. */
 export interface LiveThreadRemovals {
@@ -56,13 +58,29 @@ const THREAD_FIELDS = ['title', 'providerId', 'agentId', 'runLocation', 'remote'
  * Pure: no I/O, no state beyond the removed message ids it is built with.
  */
 export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThreadState> {
+  private readonly replySegmentIdentity = new ReplySegmentIdentity();
+
   constructor(private readonly removedMessages: ReadonlySet<string> = new Set()) {}
 
   list<T extends Identified>(stored: readonly T[], live: readonly T[], removed: ReadonlySet<string> = this.removedMessages): T[] {
-    const liveById = new Map(live.map(item => [item.id, item]));
-    const kept = stored.filter(item => liveById.has(item.id) || !removed.has(item.id));
-    const storedIds = new Set(kept.map(item => item.id));
-    return [...kept.map(item => liveById.get(item.id) ?? item), ...live.filter(item => !storedIds.has(item.id))];
+    const keyOf = (item: T): string => this.replySegmentIdentity.collectionKey(item);
+    const liveByKey = new Map(live.map(item => [keyOf(item), item]));
+    const kept = stored.filter(item => liveByKey.has(keyOf(item)) ||
+      (!removed.has(item.id) && !removed.has(keyOf(item))));
+    const storedKeys = new Set(kept.map(keyOf));
+    return [
+      ...kept.map(item => {
+        const liveItem = liveByKey.get(keyOf(item));
+        return liveItem ? this.preferFinalReply(item, liveItem) : item;
+      }),
+      ...live.filter(item => !storedKeys.has(keyOf(item))),
+    ];
+  }
+
+  private preferFinalReply<T extends Identified>(stored: T, live: T): T {
+    if (stored.kind === 'sulla' && live.kind === 'streaming') return stored;
+
+    return live;
   }
 
   /** `stored` with the live chat's deliberate settings and collections merged in; `settingsPatch` is consumed. */

@@ -94,6 +94,8 @@ export interface SullaMessage extends MessageBase {
   decisionFollowUpId?: string;
   /** Stable identifier shared by completed text segments from one assistant turn. */
   replyStreamId?: string;
+  /** Exact text segment within the provider reply; paired with replyStreamId for identity. */
+  replySegment?: number;
   /** Distinguishes an interim stream segment from the turn-ending answer in Brief mode. */
   replyDisposition?: 'interim' | 'final';
   kind:            'sulla';
@@ -114,6 +116,8 @@ export interface StreamingMessage extends MessageBase {
   decisionFollowUpId?: string;
   /** Stable identifier shared by streamed text segments from one assistant turn. */
   replyStreamId?: string;
+  /** Exact text segment within the provider reply; paired with replyStreamId for identity. */
+  replySegment?: number;
   kind:      'streaming';
   text:      string;        // grows over time
   startedAt: number;
