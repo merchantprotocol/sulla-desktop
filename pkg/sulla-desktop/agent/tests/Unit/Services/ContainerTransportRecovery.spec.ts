@@ -12,7 +12,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
-import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { acquireAgentContainerNameLease, createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
 import { AgentContainerSlotAdmission, getAgentContainerSlotAdmission } from '../../../services/AgentContainerSlotAdmission';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
@@ -227,7 +227,7 @@ describe('session registration authority', () => {
 });
 
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
-function guestLauncher(version: '1' | '2') {
+function guestLauncher(version: '1' | '2', options: { hangStart?: boolean } = {}) {
   const files = new Map<string, string>();
   const commands: string[][] = [];
   let created = false;
@@ -240,6 +240,7 @@ function guestLauncher(version: '1' | '2') {
   vi.stubGlobal('fetch', () => Promise.resolve(Response.json({})));
   edges.spawn.mockImplementation((_cmd, argv: string[]) => {
     const p = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    (p as any).kill = () => { queueMicrotask(() => p.emit('close', 143)); return true };
     const args = argv.slice(2);
     commands.push(args);
     if (args.includes('sulla-container-secrets')) {
@@ -260,6 +261,7 @@ function guestLauncher(version: '1' | '2') {
       queueMicrotask(() => p.emit('spawn'));
       return p;
     }
+    if (options.hangStart && args[0] === 'docker' && args[1] === 'start') return p;
     queueMicrotask(() => {
       if (args.slice(0, 3).join(' ') === 'docker image inspect' && args[3] === 'fixture:v1') {
         p.stdout.write(JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': version } } }]));
@@ -409,6 +411,31 @@ describe('shared container birth cancellation', () => {
     } finally {
       vaultAuthority.enabled = false;
       vaultReady.mockRestore(); principal.mockRestore();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      guestPreparation.createGuestRuntimeDirectory.mockClear();
+    }
+  });
+
+  // risk: container ownership — aborting a hung docker start must preserve AbortError and release the name lease.
+  it('aborts a hung Docker start, reconciles by container ID, and releases the same-name lease', async() => {
+    const guest = guestLauncher('2', { hangStart: true });
+    const caller = new AbortController();
+    const port = host['port']; host['port'] = 1;
+    const name = 'sulla-agent-abort-hung-start-0';
+
+    try {
+      const starting = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'abort-hung-start', taskIndex: 0, state, provider: 'codex', signal: caller.signal,
+      });
+      await vi.waitFor(() => expect(guest.commands.some(args => args[0] === 'docker' && args[1] === 'start')).toBe(true));
+      caller.abort();
+
+      await expect(starting).rejects.toMatchObject({ name: 'AbortError' });
+      expect(guest.commands).toContainEqual(['docker', 'inspect', 'a'.repeat(64)]);
+      const releaseName = await acquireAgentContainerNameLease(name);
+      releaseName();
+    } finally {
       host['port'] = port;
       vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
       guestPreparation.createGuestRuntimeDirectory.mockClear();

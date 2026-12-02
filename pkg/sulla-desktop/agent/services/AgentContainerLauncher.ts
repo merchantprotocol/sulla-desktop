@@ -82,7 +82,7 @@ import { RecoveredContainerLeaseAuthority } from './RecoveredContainerLeaseAutho
 import { ContainerSessionLeases, type SessionLeaseFiles } from './ContainerSessionLeases';
 import { ToolStepRecorder } from './ToolStepRecorder';
 import { deriveCapabilitySigningKey } from '@pkg/runtime/capabilityToken';
-import type { ContainerRuntimeDriver, ContainerSpec } from '@pkg/runtime/containerRuntime';
+import type { ContainerRuntimeDriver, ContainerRuntimeStartOptions, ContainerSpec } from '@pkg/runtime/containerRuntime';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 
@@ -106,6 +106,7 @@ const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
 const CONTAINER_OPERATION_TIMEOUT_MS = 15_000;
+const CONTAINER_START_DEADLINE_MS = 30_000;
 const CONTAINER_CREDENTIAL_SAFETY_MARGIN_MS = 60_000;
 
 /** The routing half of ChannelTagExtractor that a container stream needs. */
@@ -498,8 +499,14 @@ export async function retryWhileGuestStarting<T>(
   }
 }
 
-function guestExec(args: string[], input?: string, options: { timeoutMs?: number } = {}): Promise<{ stdout: string; stderr: string }> {
+function guestExec(args: string[], input?: string, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      const error = new Error('Guest command was aborted');
+      error.name = 'AbortError';
+      reject(error);
+      return;
+    }
     const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', ...args], {
       env:   { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -509,6 +516,7 @@ function guestExec(args: string[], input?: string, options: { timeoutMs?: number
     let settled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let forceKill: ReturnType<typeof setTimeout> | undefined;
+    let abortHandler: (() => void) | undefined;
     proc.stdout.on('data', chunk => { stdout += String(chunk) });
     proc.stderr.on('data', chunk => { stderr += String(chunk) });
     const command = args.slice(0, 4).join(' ');
@@ -516,6 +524,7 @@ function guestExec(args: string[], input?: string, options: { timeoutMs?: number
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
+      if (abortHandler) options.signal?.removeEventListener('abort', abortHandler);
       reject(error);
       try { proc.kill('SIGTERM') } catch { /* process may already have exited */ }
       forceKill = setTimeout(() => { try { proc.kill('SIGKILL') } catch { /* process may already have exited */ } }, 250);
@@ -529,6 +538,7 @@ function guestExec(args: string[], input?: string, options: { timeoutMs?: number
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
+      if (abortHandler) options.signal?.removeEventListener('abort', abortHandler);
       if (code === 0) {
         resolve({ stdout, stderr });
         return;
@@ -542,6 +552,15 @@ function guestExec(args: string[], input?: string, options: { timeoutMs?: number
       timeout = setTimeout(() => fail(new GuestExecError(
         `sulla-runtime exec ${ command } timed out after ${ options.timeoutMs }ms`, null, command, '',
       )), options.timeoutMs);
+    }
+    if (options.signal) {
+      abortHandler = () => {
+        const error = new Error('Guest command was aborted');
+        error.name = 'AbortError';
+        fail(error);
+      };
+      options.signal.addEventListener('abort', abortHandler, { once: true });
+      if (options.signal.aborted) abortHandler();
     }
     if (input !== undefined) proc.stdin.end(input);
     else proc.stdin.end();
@@ -575,9 +594,10 @@ export class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
     )).stdout.trim();
   }
 
-  async start(id: string): Promise<void> {
+  async start(id: string, options: ContainerRuntimeStartOptions = {}): Promise<void> {
+    const timeoutMs = Math.min(options.timeoutMs ?? CONTAINER_START_DEADLINE_MS, CONTAINER_START_DEADLINE_MS);
     await withOperationTimeout(
-      this.runGuestExec(['docker', 'start', id], undefined, { timeoutMs: CONTAINER_OPERATION_TIMEOUT_MS }), 'start assistant container',
+      this.runGuestExec(['docker', 'start', id], undefined, { timeoutMs, signal: options.signal }), 'start assistant container', timeoutMs,
     );
   }
   async inspect(id: string): Promise<any> {
@@ -2039,16 +2059,30 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     await phase('start', async() => {
       try {
         await retryIdempotent(
-          () => {
+          remainingMs => {
             throwIfAgentContainerBirthAborted(run.signal);
             return startAgentContainerWithFreshCapability(
               birth.assertCredentialsFresh ?? (() => {}),
-              () => runtime.start(containerId!),
+              async() => {
+                await runtime.start(containerId!, { timeoutMs: remainingMs, signal: run.signal });
+                throwIfAgentContainerBirthAborted(run.signal);
+              },
             );
           }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`),
+          { signal: run.signal, timeoutMs: CONTAINER_START_DEADLINE_MS },
         );
       } catch (error) {
-        // retryIdempotent wraps exhausted errors; restore the actionable expiry reason.
+        // A failed start has an uncertain outcome until the exact container ID is reconciled.
+        const aborted = error instanceof Error && error.name === 'AbortError';
+        const observed = containerId
+          ? await withOperationTimeout(runtime.inspect(containerId), 'reconcile assistant container start outcome').catch(() => undefined)
+          : undefined;
+        if (aborted) throw error;
+        if (observed?.State?.Running === true || observed?.State?.Status === 'running') {
+          // retryIdempotent wraps exhausted errors; restore the actionable expiry reason.
+          birth.assertCredentialsFresh?.();
+          return;
+        }
         birth.assertCredentialsFresh?.();
         throw error;
       }

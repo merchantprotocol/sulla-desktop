@@ -30,6 +30,11 @@ export interface ContainerSpec {
   oomScoreAdj?: number;
 }
 
+export interface ContainerRuntimeStartOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 interface DockerResponse<T> {
   status: number;
   body:   T;
@@ -38,7 +43,7 @@ interface DockerResponse<T> {
 /** Small runtime-driver contract shared by workflow and agent workloads. */
 export interface ContainerRuntimeDriver {
   create(spec: ContainerSpec): Promise<string>;
-  start(id: string): Promise<void>;
+  start(id: string, options?: ContainerRuntimeStartOptions): Promise<void>;
   inspect(id: string): Promise<any>;
   remove(id: string, force?: boolean): Promise<void>;
   list(label?: string): Promise<any[]>;
