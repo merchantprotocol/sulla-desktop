@@ -153,7 +153,8 @@ describe('PendingDecisionRepository', () => {
 
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("jsonb_build_object('status','answered','attention','answered','answerDelivery',$9::text");
-    expect(params?.[8]).toBe('processing');
+    if (params === undefined) throw new Error('Expected direct answer query parameters');
+    expect(params[8]).toBe('processing');
     expect(sql).not.toContain('INSERT INTO agent_inbox_messages');
   });
 
