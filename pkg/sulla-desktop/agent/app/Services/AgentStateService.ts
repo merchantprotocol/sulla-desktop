@@ -101,11 +101,11 @@ export class AgentStateService {
   }
 
   private refreshLiveUnsafe(): Promise<AgentJob[]> {
-    if (this.liveSnapshot?.writeVersion === this.writeVersion) return Promise.resolve(this.cloneJobs(this.liveSnapshot.jobs));
+    if (this.liveSnapshot?.writeVersion === this.writeVersion) return Promise.resolve(this.liveSnapshot.jobs.map(job => structuredClone(job)));
     if (this.liveRefreshInFlight) return this.liveRefreshInFlight;
     const readVersion = this.writeVersion;
     const refresh = this.loadLiveJobs().then(jobs => {
-      if (this.writeVersion === readVersion) this.liveSnapshot = { writeVersion: readVersion, jobs: this.cloneJobs(jobs) };
+      if (this.writeVersion === readVersion) this.liveSnapshot = { writeVersion: readVersion, jobs: jobs.map(job => structuredClone(job)) };
       return jobs;
     }).finally(() => {
       if (this.liveRefreshInFlight === refresh) this.liveRefreshInFlight = undefined;
