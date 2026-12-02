@@ -14,6 +14,7 @@ import path from 'path';
 import Electron from 'electron';
 
 import { State, VMBackend } from '@pkg/backend/backend';
+import { DataDiskHealthParser, DataDiskHealthService, type DataDiskHealthStatus } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import { Settings } from '@pkg/config/settings';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import mainEvents from '@pkg/main/mainEvents';
@@ -42,6 +43,8 @@ export class Tray {
   private currentNetworkStatus: networkStatus = networkStatus.CHECKING;
   private static instance:      Tray;
   private networkState:         boolean | undefined;
+  private diskHealthService?:   DataDiskHealthService;
+  private readonly readDataDiskHealth = async(): Promise<DataDiskHealthStatus> => this.diskHealthService?.read() ?? DataDiskHealthParser.unknown();
 
   /**
    * @deprecated This native context menu is no longer displayed. The tray uses
@@ -194,10 +197,10 @@ export class Tray {
     }
 
     // ── Custom panel popover (replaces native context menu on left-click) ──
-    createTrayPanel();
+    createTrayPanel(this.readDataDiskHealth);
 
     this.trayMenu.on('click', (_event, bounds) => {
-      toggleTrayPanel(bounds);
+      toggleTrayPanel(bounds, this.readDataDiskHealth);
     });
 
     // Right-click still shows a minimal native fallback menu
@@ -230,6 +233,9 @@ export class Tray {
   };
 
   private k8sStateChangedEvent = (mgr: VMBackend) => {
+    this.diskHealthService = mgr.state === State.STARTED || mgr.state === State.DISABLED
+      ? new DataDiskHealthService(mgr.executor)
+      : undefined;
     this.k8sStateChanged(mgr.state);
   };
 

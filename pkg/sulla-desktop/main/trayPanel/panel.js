@@ -26,6 +26,7 @@ function selectPanel(target) {
     document.getElementById('app').classList.toggle('files-mode', target === 'files');
     if (target === 'files') refreshFilesDashboard();
     else sendPanelSize();
+    if (target === 'status') refreshDataDiskStatus();
 }
 
 // Size the window to the visible view (the Files view is wider and taller).
@@ -95,6 +96,28 @@ async function refreshFilesStatus() {
   label.title = status.lastError || '';
   document.getElementById('files-action-label').textContent = filesPaused ? 'Resume sync' : 'Pause sync';
 }
+async function refreshDataDiskStatus() {
+  const dot = document.getElementById('vm-disk-dot');
+  const label = document.getElementById('vm-disk-status');
+  try {
+    const status = await ipcRenderer.invoke('tray-panel:data-disk-health');
+    if (!status || !['ok', 'warning'].includes(status.state) || !Number.isFinite(status.freeBytes) || !Number.isFinite(status.totalBytes) || !Number.isFinite(status.percentFree) || status.totalBytes <= 0 || status.freeBytes < 0) {
+      dot.className = 'dot off';
+      label.textContent = 'Unknown';
+      label.title = 'VM data-disk free space is unavailable';
+      return;
+    }
+
+    const displayedPercent = (Math.floor(status.percentFree * 100) / 100).toFixed(2);
+    dot.className = `dot ${ status.state === 'warning' ? 'starting' : 'running' }`;
+    label.textContent = `${ (status.freeBytes / 1_000_000_000).toFixed(1) } GB free · ${ displayedPercent }% free`;
+    label.title = status.state === 'warning' ? 'Low free space on the VM data disk' : 'Free space on the VM data disk';
+  } catch {
+    dot.className = 'dot off';
+    label.textContent = 'Unknown';
+    label.title = 'VM data-disk free space is unavailable';
+  }
+}
 // This window runs with backgroundThrottling off (it hosts mic capture), so
 // document.hidden stays false while it is hidden. Main tells us when the panel
 // is actually on screen; poll and animate only then.
@@ -104,10 +127,12 @@ ipcRenderer.on('tray-panel:visibility', (_event, shown) => {
   document.body.classList.toggle('panel-hidden', !panelShown);
   if (!panelShown) return;
   refreshFilesStatus().catch(() => undefined);
+  refreshDataDiskStatus();
   if (document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard();
 });
 document.body.classList.add('panel-hidden');
 refreshFilesStatus(); setInterval(() => { if (panelShown) refreshFilesStatus().catch(() => undefined) }, 5_000);
+setInterval(() => { if (panelShown) refreshDataDiskStatus() }, 30_000);
 
 // Settings panel buttons
 document.getElementById('btn-support').addEventListener('click', () => {

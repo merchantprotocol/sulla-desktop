@@ -279,6 +279,7 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  'tray-panel:data-disk-health': () => import('@pkg/backend/sullaRuntime/DataDiskHealthService').DataDiskHealthStatus;
   // chat-heartbeat:* handlers live in main/chatHeartbeatIpc.ts (ChatHeartbeatIpcController.register).
   'chat-heartbeat:register': (input: { threadId: string; viewId: string }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
