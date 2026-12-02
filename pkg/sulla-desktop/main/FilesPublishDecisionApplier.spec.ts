@@ -12,7 +12,9 @@ import { PublishApprovalOutcomeMessage } from '@pkg/agent/tools/files/PublishApp
 import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
 import { FilesPublishDecisionApplier, FilesPublishRetryPolicy } from './FilesPublishDecisionApplier';
 
-type FilesResponse = { ok: boolean; status: number; json?: () => Promise<unknown> };
+type FilesResponse = { ok: boolean; status: number; headers?: Pick<Headers, 'get'>; json?: () => Promise<unknown> };
+
+const HISTORICAL_RECEIPT_PATH = '/v1/system/coding-manager-prompt/publication/receipt';
 
 /** In-memory human_decisions with the guarded writes HumanDecisionRepository/PendingDecisionRepository perform. */
 class DecisionTable {
@@ -108,9 +110,24 @@ class FakeFiles {
   readonly details = new Map<string, Record<string, unknown>>();
   detailFailure?: FilesResponse;
   readonly actionResults: (FilesResponse | Error)[] = [];
+  readonly receiptResults: (FilesResponse | Error)[] = [];
 
-  readonly request = vi.fn(async(path: string, options: { method: string }): Promise<FilesResponse> => {
+  receiptResponse(result: 'hit' | 'miss', receipt?: Record<string, unknown>): FilesResponse {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: name => name.toLowerCase() === 'x-sulla-publish-receipt' ? 'exact-v1' : null },
+      json: async() => ({ protocol: 'exact-v1', result, ...(receipt ? { receipt } : {}) }),
+    };
+  }
+
+  readonly request = vi.fn(async(path: string, options: { method: string; headers?: Record<string, string>; body?: string; cache?: RequestCache }): Promise<FilesResponse> => {
     this.calls.push({ path, method: options.method });
+    if (path === HISTORICAL_RECEIPT_PATH) {
+      const next = this.receiptResults.shift();
+      if (next instanceof Error) throw next;
+      return next ?? this.receiptResponse('miss');
+    }
     if (options.method === 'GET') {
       if (this.detailFailure) return this.detailFailure;
       const id = decodeURIComponent(path.replace('/v1/files/', ''));
@@ -216,6 +233,117 @@ describe('Files publish decision flow', () => {
       expect(flow.records.get(record.id)).toMatchObject({ payload: { publishApprovalStatus: 'published', publishOutcome: { state: 'published', at: expect.any(Number) } }, error: null });
       expect(flow.notifications).toHaveLength(1);
       expect(flow.errors).toEqual([]);
+      expect(flow.files.calls.some(call => call.path === HISTORICAL_RECEIPT_PATH)).toBe(false);
+    } finally { flow.dispose() }
+  });
+
+  it('fails closed when an exact approval omits its explicit nullable review base', async() => {
+    // risk: irreversible side effects — a persisted exact approval without its reviewed base must not probe or write Files.
+    const flow = new InlineApprovalFlowHarness();
+    try {
+      const { record } = await flow.ask('request/missing-baseline', 'file-canonical', 'version-approved', {
+        path: 'Use Cases/agents/coding-manager/prompt.md',
+        publicationReview: {
+          receiptCapability: 'exact-v1', collectionId: 'collection-canonical',
+          path: 'Use Cases/agents/coding-manager/prompt.md', activeOccurrenceId: 'occurrence-reviewed',
+        },
+      });
+
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('failed'));
+
+      expect(flow.files.calls).toEqual([]);
+      expect(flow.records.get(record.id)?.payload?.publishOutcome).toMatchObject({ state: 'failed', retryable: true });
+    } finally { flow.dispose() }
+  });
+
+  it('reconciles an exact receipt before checking newer-approval shortcuts', async() => {
+    // risk: irreversible side effects — an already committed exact receipt must win before any stale-approval shortcut or second write.
+    const flow = new InlineApprovalFlowHarness();
+    const path = 'Use Cases/agents/coding-manager/prompt.md';
+    const publicationReview = {
+      receiptCapability: 'exact-v1' as const, collectionId: 'collection-canonical', path,
+      publishedVersionId: null, activeOccurrenceId: 'occurrence-reviewed',
+    };
+    try {
+      const { record } = await flow.ask('request/existing-receipt', 'file-canonical', 'version-approved', {
+        path, publishedVersionId: null, publicationReview,
+      });
+      const receipt = {
+        decisionId: record.id, requestId: 'request/existing-receipt', fileId: 'file-canonical', versionId: 'version-approved',
+        collectionId: 'collection-canonical', path, reviewedPublishedVersionId: null,
+        reviewedOccurrenceId: 'occurrence-reviewed', activeOccurrenceId: 'occurrence-published',
+      };
+      flow.files.receiptResults.push(flow.files.receiptResponse('hit', receipt));
+      const newerApproval = vi.spyOn(flow.decisions, 'newerPublishApproval');
+
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
+
+      expect(newerApproval).not.toHaveBeenCalled();
+      expect(flow.files.calls.map(call => call.path)).toEqual([HISTORICAL_RECEIPT_PATH]);
+    } finally { flow.dispose() }
+  });
+
+  it('uses an exact receipt after a competing approval wins between a miss and the locked write', async() => {
+    // risk: irreversible side effects — a generic HTTP 409 is not proof; only the second exact receipt may settle this approval as published.
+    const flow = new InlineApprovalFlowHarness();
+    const path = 'Use Cases/agents/coding-manager/prompt.md';
+    const publicationReview = {
+      receiptCapability: 'exact-v1' as const, collectionId: 'collection-canonical', path,
+      publishedVersionId: null, activeOccurrenceId: 'occurrence-reviewed',
+    };
+    try {
+      const { record } = await flow.ask('request/race', 'file-canonical', 'version-approved', {
+        path, publishedVersionId: null, publicationReview,
+      });
+      const receipt = {
+        decisionId: record.id, requestId: 'request/race', fileId: 'file-canonical', versionId: 'version-approved',
+        collectionId: 'collection-canonical', path, reviewedPublishedVersionId: null,
+        reviewedOccurrenceId: 'occurrence-reviewed', activeOccurrenceId: 'occurrence-published',
+      };
+      flow.files.receiptResults.push(flow.files.receiptResponse('miss'), flow.files.receiptResponse('hit', receipt));
+      // Another exact-v1 decision committed after the first lookup. The 409 carries no receipt.
+      flow.files.actionResults.push({ ok: false, status: 409, json: async() => ({ error: 'publish request is approved' }) });
+
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
+
+      expect(flow.files.calls.filter(call => call.path === HISTORICAL_RECEIPT_PATH)).toHaveLength(2);
+      expect(flow.files.calls.filter(call => call.path.endsWith('/approve'))).toHaveLength(1);
+      expect(flow.files.calls.some(call => call.path.endsWith('/reject'))).toBe(false);
+      expect(flow.request).toHaveBeenCalledWith(HISTORICAL_RECEIPT_PATH, expect.objectContaining({
+        method: 'POST', cache: 'no-store', headers: expect.objectContaining({ 'x-sulla-publish-receipt': 'exact-v1' }),
+      }));
+    } finally { flow.dispose() }
+  });
+
+  it('recovers a committed exact publication when the write response is lost', async() => {
+    // risk: irreversible side effects — response loss after commit must reconcile by receipt and never publish a second time.
+    const flow = new InlineApprovalFlowHarness(new FilesPublishRetryPolicy([0], async() => undefined));
+    const path = 'Use Cases/agents/coding-manager/prompt.md';
+    const publicationReview = {
+      receiptCapability: 'exact-v1' as const, collectionId: 'collection-canonical', path,
+      publishedVersionId: null, activeOccurrenceId: 'occurrence-reviewed',
+    };
+    try {
+      const { record } = await flow.ask('request/lost-response', 'file-canonical', 'version-approved', {
+        path, publishedVersionId: null, publicationReview,
+      });
+      const receipt = {
+        decisionId: record.id, requestId: 'request/lost-response', fileId: 'file-canonical', versionId: 'version-approved',
+        collectionId: 'collection-canonical', path, reviewedPublishedVersionId: null,
+        reviewedOccurrenceId: 'occurrence-reviewed', activeOccurrenceId: 'occurrence-published',
+      };
+      flow.files.receiptResults.push(flow.files.receiptResponse('miss'), flow.files.receiptResponse('hit', receipt));
+      flow.files.actionResults.push(new Error('response dropped after Files committed'));
+
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
+
+      expect(flow.files.calls.filter(call => call.path === HISTORICAL_RECEIPT_PATH)).toHaveLength(2);
+      expect(flow.files.calls.filter(call => call.path.endsWith('/approve'))).toHaveLength(1);
+      expect(flow.records.get(record.id)?.status).toBe('approved');
     } finally { flow.dispose() }
   });
 

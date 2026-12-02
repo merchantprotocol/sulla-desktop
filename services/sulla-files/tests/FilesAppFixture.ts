@@ -43,7 +43,16 @@ export class FilesRoutesFixture {
   async start():Promise<void> {
     await this.admin.query(`CREATE SCHEMA "${ this.schema }"`);
     this.pool = new pg.Pool({ connectionString: databaseUrl, max: 4, options: `-csearch_path=${ this.schema },public` });
+    // FilesMigrator's unqualified ledger lookup must resolve inside this isolated schema even
+    // when the shared test database already has a public.files_schema_migrations table.
+    await this.admin.query(`CREATE TABLE "${ this.schema }".files_schema_migrations(version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
     await migrate(this.pool);
+    const schema = await this.pool.query(`SELECT
+      EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='collections' AND column_name='compatibility_state') AS has_compatibility_state,
+      EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='files_publish_requests' AND column_name='receipt_capability') AS has_receipt_capability`, [this.schema]);
+    if (!schema.rows[0]?.has_compatibility_state || !schema.rows[0]?.has_receipt_capability) {
+      throw new Error('Files route fixture migrations were not applied to its isolated schema');
+    }
     this.root = await mkdtemp(join(tmpdir(), 'sulla-files-routes-'));
     const filesRoot = join(this.root, 'files'); const chunkRoot = join(this.root, 'chunks');
     await mkdir(filesRoot, { recursive: true }); await mkdir(chunkRoot, { recursive: true });
