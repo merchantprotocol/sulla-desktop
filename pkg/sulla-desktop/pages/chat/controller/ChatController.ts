@@ -52,7 +52,6 @@ import type {
 
 import { type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 import { newHumanSendId, type HumanSendPath, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 
 // ─── Defaults ─────────────────────────────────────────────────────
 const DEFAULT_MODEL: ModelDescriptor = {
@@ -179,7 +178,6 @@ export class ChatController {
   private partialHistory = false;
   /** Message ids removed while the history was partial; an older stored copy must not bring them back. */
   private readonly removedBeforeMerge = new Set<MessageId>();
-  private readonly replySegmentIdentity = new ReplySegmentIdentity();
   /** What this chat deliberately set while the thread's stored copy is still unknown. */
   private readonly liveEdits = new LiveThreadEdits();
   private readonly channelId:  string;
@@ -589,15 +587,9 @@ export class ChatController {
 
   prependOlder(messages: Message[]): void {
     const ids = new Set(this.thread.value.messages.map(message => message.id));
-    const replySegments = new Set(this.thread.value.messages
-      .map(message => this.replySegmentIdentity.key(message))
-      .filter((key): key is string => !!key));
     const older = messages.filter(message => {
       if (ids.has(message.id)) return false;
-      const replyKey = this.replySegmentIdentity.key(message);
-      if (replyKey && replySegments.has(replyKey)) return false;
       ids.add(message.id);
-      if (replyKey) replySegments.add(replyKey);
       return true;
     });
     if (!older.length) return;
@@ -1268,13 +1260,7 @@ export class ChatController {
   }
 
   private recordRemovals(ids: readonly MessageId[]): void {
-    if (!this.partialHistory) return;
-    for (const id of ids) {
-      this.removedBeforeMerge.add(id);
-      const message = this.thread.value.messages.find(candidate => candidate.id === id);
-      const replyKey = this.replySegmentIdentity.key(message);
-      if (replyKey) this.removedBeforeMerge.add(replyKey as MessageId);
-    }
+    if (this.partialHistory) for (const id of ids) this.removedBeforeMerge.add(id);
   }
 
   hydrate(state: ThreadState): void {

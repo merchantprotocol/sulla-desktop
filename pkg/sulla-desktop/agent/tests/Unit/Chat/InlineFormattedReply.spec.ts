@@ -14,7 +14,6 @@ import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
@@ -51,7 +50,7 @@ class SyntheticChat {
       controller, ci: { messages: ref(this.ctx.messages), graphRunning: this.ctx.graphRunning },
       seen: new Set(), seenRunning: new Set(), optimisticUserMessages: new Map(), pendingA2aStatuses: new Map(),
       firstSeenAt: new Map(), firstCompletedAt: new Map(), lastMappedHash: new Map(), lastRawSignature: new Map(),
-      persistentArtifacts: new Set(), replySegmentIdentity: new ReplySegmentIdentity(),
+      persistentArtifacts: new Set(),
     });
   }
 
