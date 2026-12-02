@@ -82,7 +82,7 @@ export class ConversationAgentDmViewBuilder {
       seq: message.seq,
       authorUserId: message.authorUserId,
       authorAgentId: message.authorAgentId ?? null,
-      kind: message.kind as ConversationChannelMessage['kind'],
+      kind: message.kind === 'a2a' ? 'a2a' : 'text',
       body: message.body,
       createdAt: message.createdAt,
     }));
