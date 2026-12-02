@@ -160,9 +160,11 @@ export class DocumentLifecycleRoutes {
       };
       const result = await this.publication.decide(request.params.requestId, decision, actor,
         request.body?.comment ?? null, fileId => { request.params.id = fileId }, review);
-      if (decision === 'approve') await deps.audit(request, 'publish', {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});
-      await deps.audit(request, decision === 'approve' ? 'publish-request-approve' : 'publish-request-reject',
-        {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});
+      if (!result.replay) {
+        if (decision === 'approve') await deps.audit(request, 'publish', {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});
+        await deps.audit(request, decision === 'approve' ? 'publish-request-approve' : 'publish-request-reject',
+          {...result.file,current_version_id:result.request.version_id}, {requestId:result.request.id,versionId:result.request.version_id});
+      }
       response.json(result);
     }));
     // Compatibility endpoint retained for existing File Manager callers.

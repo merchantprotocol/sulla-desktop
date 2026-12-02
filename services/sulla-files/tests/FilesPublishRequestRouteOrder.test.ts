@@ -119,6 +119,7 @@ describe.skipIf(!databaseUrl)('publish request listing route precedence (real ap
 
 describe.skipIf(!databaseUrl)('canonical prompt receipt capability negotiation (real Files app, real Postgres)', () => {
   const fixture = new FilesRoutesFixture();
+  let canonicalCollectionId = '';
   let canonicalFileId = '';
   let canonicalVersionId = '';
   let secondCanonicalFileId = '';
@@ -142,7 +143,7 @@ describe.skipIf(!databaseUrl)('canonical prompt receipt capability negotiation (
 
   beforeAll(async() => {
     await fixture.start();
-    const systemCollectionId = randomUUID();
+    const systemCollectionId = canonicalCollectionId = randomUUID();
     await fixture.pool.query(`INSERT INTO collections(id,owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,retention_policy,
         published,legacy_source,explorer_path,system_area)
       VALUES($1,$2,'Sulla','knowledge','desktop-only','{}','{}','{}',TRUE,FALSE,$3,'sulla')`,
@@ -156,7 +157,7 @@ describe.skipIf(!databaseUrl)('canonical prompt receipt capability negotiation (
   },60_000);
   afterAll(() => fixture.stop());
 
-  it('negotiates exact-v1 separately and grants it only to the canonical Files prompt', async() => {
+  it('negotiates exact-v1 only for the canonical prompt and keeps exact approval replay receipt-only', async() => {
     const exact = await fixture.request(`/v1/files/${ canonicalFileId }/versions/${ canonicalVersionId }/publish-request`, 'POST', {
       token:fixture.token({ agent_id:'qa-agent', job_id:'job-receipt' }), body:{ reason:'exact capability' },
       headers:{ 'x-sulla-publish-review':'locked-v1', 'x-sulla-publish-receipt':'exact-v1' },
@@ -189,5 +190,33 @@ describe.skipIf(!databaseUrl)('canonical prompt receipt capability negotiation (
     expect(noReceiptSupport.status).toBe(202);
     expect(noReceiptSupport.headers['x-sulla-publish-receipt']).toBeUndefined();
     expect(noReceiptSupport.body.receipt_capability).toBeUndefined();
+
+    const expectedReview = { fileId:canonicalFileId, versionId:canonicalVersionId,
+      path:'Use Cases/agents/coding-manager/prompt.md', publishedVersionId:null, collectionId:canonicalCollectionId,
+      activeOccurrenceId:exact.body.reviewed_occurrence_id, requestId:exact.body.id,
+      decisionId:'http-decision-replay', receiptCapability:'exact-v1' };
+    const decisionPath = `/v1/files/publish-requests/${ exact.body.id }/approve`;
+    const firstDecision = await fixture.request(decisionPath, 'POST', { body:{ expectedReview },
+      headers:{ 'x-sulla-publish-receipt':'exact-v1' },
+    });
+    expect(firstDecision.status).toBe(200);
+    expect(firstDecision.body.receipt).toMatchObject({ decision_id:'http-decision-replay', request_id:exact.body.id,
+      file_id:canonicalFileId, version_id:canonicalVersionId });
+    const counts = async() => (await fixture.pool.query(`SELECT action,count(*)::int AS count FROM audit_log
+      WHERE details->>'requestId'=$1 GROUP BY action ORDER BY action`, [exact.body.id])).rows;
+    const auditsBeforeReplay = await counts();
+    const pointerBeforeReplay = (await fixture.pool.query('SELECT published_version_id,publication_occurrence_id,draft_version_id FROM files WHERE id=$1', [canonicalFileId])).rows[0];
+    const journalBeforeReplay = (await fixture.pool.query("SELECT count(*)::int AS count FROM journal WHERE file_id=$1 AND op='put'", [canonicalFileId])).rows[0].count;
+
+    const replay = await fixture.request(decisionPath, 'POST', { body:{ expectedReview },
+      headers:{ 'x-sulla-publish-receipt':'exact-v1' },
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.body.replay).toBe(true);
+    expect(replay.body.receipt).toMatchObject({ decisionId:'http-decision-replay', requestId:exact.body.id,
+      fileId:canonicalFileId, versionId:canonicalVersionId });
+    expect(await counts()).toEqual(auditsBeforeReplay);
+    expect((await fixture.pool.query('SELECT published_version_id,publication_occurrence_id,draft_version_id FROM files WHERE id=$1', [canonicalFileId])).rows[0]).toEqual(pointerBeforeReplay);
+    expect((await fixture.pool.query("SELECT count(*)::int AS count FROM journal WHERE file_id=$1 AND op='put'", [canonicalFileId])).rows[0].count).toBe(journalBeforeReplay);
   });
 });
