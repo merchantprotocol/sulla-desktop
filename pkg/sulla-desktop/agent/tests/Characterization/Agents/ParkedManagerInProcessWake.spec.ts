@@ -8,8 +8,6 @@ import { tmpdir } from 'node:os';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
-
 import { TestDatabase } from '../../Support/TestDatabase';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
@@ -88,64 +86,6 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     (instance as any).wsService = { send: vi.fn() };
     return instance;
   }
-
-  it('wakes a dormant delegated task through the ordinary decision IPC receiver as the saved agent', async() => {
-    // risk: a bus-level success can hide a stranded task or a fresh turn under the default chat persona.
-    const { IpcMessageBus } = await import('../../../services/IpcMessageBus');
-    const { DecisionFollowUpSender } = await import('../../../services/DecisionFollowUpSender');
-    const channel = 'coding-manager';
-    const threadId = 'ordinary-decision-parked-worker';
-    const agentId = 'codex-sol-worker';
-    const job = await registry.createJob(
-      [{ agentId, label: 'worker', prompt: 'work', status: 'running', threadId, depth: 1 }],
-      channel, 'ordinary-decision-parent',
-    );
-    await registry.parkJobTask(job.jobId, 0, 1);
-    expect((await registry.getJob(job.jobId))?.tasks[0].status).toBe('parked');
-    expect(agentJobLifecycle.hasLiveWaiter(threadId)).toBe(false);
-
-    vi.spyOn(AgentReadinessStatus, 'wait').mockResolvedValue(undefined);
-    vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async slug =>
-      ({ slug, enabled: true, status: 'production', run_location: 'vm' } as any));
-    const state: any = {
-      metadata: { options: {}, agent: { runLocation: 'vm' }, cycleComplete: false },
-      messages: [], llmTools: [], nodeHistory: [],
-    };
-    let statusInGraph: string | undefined;
-    const graph = { execute: vi.fn(async() => {
-      statusInGraph = (await registry.getJob(job.jobId))?.tasks[0].status;
-      state.metadata.cycleComplete = true;
-      return state;
-    }) };
-    vi.spyOn(GraphRegistry, 'get').mockReturnValue(null);
-    const getGraph = vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
-    const bus = new IpcMessageBus();
-    const service = Object.assign(bareInstance(), {
-      wsService: bus,
-      readinessWaits: new Map(),
-      dispatchedRuns: new Set(),
-      activeCompletionConsumptions: new Map(),
-    }) as any;
-    let intake: Promise<void> | undefined;
-    const unsubscribe = bus.onMessage(channel, packet => {
-      if (packet.type === 'inject_message') intake = service.handleChannelMessage(channel, 'sulla-desktop', packet);
-    });
-    const answer = '[Human decision] your human answered (decision parked-1).';
-    try {
-      await new DecisionFollowUpSender(bus).send(channel, threadId, answer);
-      expect(intake).toBeDefined();
-      await intake;
-      expect(getGraph).toHaveBeenCalledExactlyOnceWith(agentId, threadId);
-      expect(graph.execute).toHaveBeenCalledOnce();
-      expect(statusInGraph).toBe('running');
-      expect(state.metadata).toMatchObject({ agentId, delegatedJobId: job.jobId, delegatedTaskIndex: 0 });
-      expect(state.messages.filter((message: any) => message.content === answer)).toEqual([
-        expect.objectContaining({ role: 'user', metadata: expect.objectContaining({ source: 'decision_follow_up' }) }),
-      ]);
-    } finally {
-      unsubscribe?.();
-    }
-  });
 
   it('redelivers an ordinary completion after graph execution fails, then acknowledges it exactly once after success', async() => {
     // risk: ordinary dispatch acknowledges a child completion before the graph

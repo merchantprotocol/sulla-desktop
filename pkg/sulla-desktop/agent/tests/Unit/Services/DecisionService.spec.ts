@@ -323,10 +323,8 @@ describe('DecisionService', () => {
     await service.reconcileExpired();
 
     expect(pendingDecisions.recordQuestionAnswer).toHaveBeenCalledOnce();
-    expect(bus.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', {
-      type: 'inject_message', data: expect.objectContaining({ threadId: 'child-thread' }),
-    });
-    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('asker-job', 0, expect.stringContaining('Answer: A'));
+    expect(bus.send).not.toHaveBeenCalled();
     expect(pendingDecisions.markQuestionAnswerDelivered).toHaveBeenCalledWith('crash-window-answer');
     expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'delivered' }));
   });

@@ -5,6 +5,8 @@
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import { PublishApprovalOutcomeDelivery } from '../tools/files/PublishApprovalOutcomeDelivery';
+import { PublishApprovalRouter } from '../tools/files/PublishApprovalRouter';
 import { DecisionFollowUpSender } from './DecisionFollowUpSender';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 
@@ -39,14 +41,20 @@ export interface LateAnswerReceipt {
 
 /** The existing settlement CAS admits one delivery to the original asker. */
 export class LateDecisionAnswerHandler {
+  private readonly followUp: PublishApprovalOutcomeDelivery;
   private readonly answererLabels = new DecisionAnswererLabel();
 
   constructor(
     private readonly decisions: LateAnswerDecisionRepository,
     private readonly conversations: LateAnswerConversationRepository,
     private readonly sender: LateAnswerMessageSender,
-    private readonly jobMessages: LateAnswerJobMessageSender = new SullaLateAnswerJobMessageSender(),
-  ) {}
+    jobMessages?: LateAnswerJobMessageSender,
+  ) {
+    this.followUp = new PublishApprovalOutcomeDelivery(
+      new PublishApprovalRouter({ taskForThread: async threadId => (await decisions.taskForThread?.(threadId)) ?? null }),
+      jobMessages, new DecisionFollowUpSender(sender),
+    );
+  }
 
   async handle(record: DecisionRecord, response: DecisionResponse): Promise<LateAnswerReceipt> {
     if (response.action !== 'answered' || response.conversationId !== record.conversationId) throw new Error('Answer is not for this conversation');
@@ -66,12 +74,12 @@ export class LateDecisionAnswerHandler {
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
     const delegated = jobId && Number.isInteger(taskIndex) && taskIndex >= 0 ? { jobId: String(jobId), taskIndex } : undefined;
-    if (delegated && (actor.kind === 'agent' || workflowResume)) return this.handleJobAnswer(record, answers, envelope, delegated.jobId, taskIndex, asker);
-    const conversation = delegated || await this.conversations.find(record.conversationId);
+    if (delegated) return this.handleJobAnswer(record, answers, actor.kind === 'human' && !workflowResume ? undefined : envelope, delegated.jobId, taskIndex, asker);
+    const conversation = await this.conversations.find(record.conversationId);
     if (!conversation) {
       return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The original chat is no longer available. Your request is still here; dismiss it when you no longer need it.' };
     }
-    if (actor.kind === 'human' && !workflowResume) return this.handleHumanChatAnswer(record, answers, delegated, asker);
+    if (actor.kind === 'human' && !workflowResume) return this.handleHumanChatAnswer(record, answers);
     const body = actor.kind === 'human' ? `My answers to your earlier question "${ record.title }": ${ answerText }` : envelope;
     const queued = await this.decisions.queueLateAnswer(record, answers, body);
     if (!queued) {
@@ -84,8 +92,7 @@ export class LateDecisionAnswerHandler {
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the original chat.' };
   }
 
-  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>,
-    delegated: { jobId: string; taskIndex: number } | undefined, asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
+  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): Promise<LateAnswerReceipt> {
     if (!this.decisions.recordQuestionAnswer) throw new Error('Decision repository cannot record chat answers.');
     const saved = await this.decisions.recordQuestionAnswer(record, answers);
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
@@ -95,15 +102,7 @@ export class LateDecisionAnswerHandler {
         this.isSameAnswer(existing, { kind: 'human' }, answers)) return receipt;
       return { ...receipt, settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
-    if (delegated && (!asker || asker.jobId !== delegated.jobId || asker.taskIndex !== delegated.taskIndex ||
-      !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus))) {
-      await this.decisions.markQuestionAnswerUnavailable?.(record.id);
-      return { ...receipt, reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
-    }
-    // Do not clear an existing wake timer: IPC acceptance is not a receiver acknowledgement.
-    const message = this.humanMessage(saved, answers);
-    const sent = await new DecisionFollowUpSender(this.sender)
-      .send(record.channel, record.conversationId, message).catch(() => false);
+    const sent = await this.followUp.deliver({ ...record, requestedBy: undefined }, this.humanMessage(saved, answers)).catch(() => false);
     if (!sent) {
       await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { ...receipt, reason: 'The answer is recorded, but the original chat could not be reached.' };
@@ -124,7 +123,7 @@ export class LateDecisionAnswerHandler {
     return [`[Human decision] ${ who } answered (decision ${ record.id }) at ${ when }.`, ...questions].join('\n\n');
   }
 
-  private async handleJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
+  private async handleJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string | undefined,
     jobId: string, taskIndex: number, asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
     if (!this.decisions.recordQuestionAnswer) throw new Error('Decision repository cannot record delegated answers.');
     const saved = await this.decisions.recordQuestionAnswer(record, answers);
@@ -140,7 +139,8 @@ export class LateDecisionAnswerHandler {
       await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
     }
-    if (!await this.jobMessages.send(jobId, taskIndex, body)) {
+    if (!await this.followUp.deliver({ ...record, requestedBy: { ...record.requestedBy, jobId, taskIndex } },
+      body ?? this.humanMessage(saved, answers)).catch(() => false)) {
       await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the delegated task is no longer available to receive it.' };
     }
@@ -166,12 +166,5 @@ export class LateDecisionAnswerHandler {
     if (!savedActor || savedActor.kind !== actor.kind) return false;
     if (actor.kind === 'agent' && (savedActor.kind !== 'agent' || savedActor.threadId !== actor.threadId || savedActor.agentId !== actor.agentId)) return false;
     return JSON.stringify(record.answers ?? []) === JSON.stringify(answers);
-  }
-}
-
-class SullaLateAnswerJobMessageSender implements LateAnswerJobMessageSender {
-  async send(jobId: string, taskIndex: number, message: string): Promise<boolean> {
-    const { sendJobMessage } = await import('../tools/agents/send_job_message');
-    return (await sendJobMessage({ jobId, taskIndex, message })).successBoolean;
   }
 }

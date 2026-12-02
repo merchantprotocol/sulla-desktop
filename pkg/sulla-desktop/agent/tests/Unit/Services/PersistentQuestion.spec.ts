@@ -144,14 +144,14 @@ describe('persistent questions', () => {
     expect(park.mock.calls[0][1]).toBe(2);
     expect(park.mock.calls[0][2].reason).toContain(receipt.record.id);
   });
-  it.each([false, true])('sends one inbound answer to a parked delegated asker (task card: %s)', async(taskCard) => {
-    // risk: agent continuity — neither a question nor its human-only task variant may use the job mailbox or wake the parent chat.
+  it.each([false, true])('sends one Files job-task follow-up to a parked delegated asker (task card: %s)', async(taskCard) => {
+    // risk: agent continuity — neither a question nor its human-only task variant may directly inject or target the parent chat.
     const f = fixture(); let taskStatus = 'running'; let waitReason = '';
     f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: taskStatus, taskStatus, threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
     const parking = vi.fn(async(_jobId: string, _taskIndex: number, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked' });
-    const jobMessages = { send: vi.fn(async() => true) };
+    const jobMessages = { send: vi.fn(async(_jobId: string, _taskIndex: number, _message: string) => true) };
     const bus = { send: vi.fn(async() => true) };
     let claimed = false;
     const repository = {
@@ -184,11 +184,10 @@ describe('persistent questions', () => {
     await expect(service.resolveAs({ kind: 'human' }, answer)).resolves.toMatchObject({ settled: true, conversationId: 'thread-a' });
     await expect(service.resolveAs({ kind: 'human' }, answer)).resolves.toMatchObject({ settled: false });
     expect(repository.recordQuestionAnswer).toHaveBeenCalledOnce();
-    expect(bus.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', {
-      type: 'inject_message', data: expect.objectContaining({ threadId: 'thread-a',
-        content: expect.stringContaining(`${ question.question }\nOptions:\n1. ${ selected }`) }),
-    });
-    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('job-1', 2,
+      expect.stringContaining(`${ question.question }\nOptions:\n1. ${ selected }`));
+    expect(jobMessages.send.mock.calls[0][2]).toContain(`(decision ${ request.record.id })`);
+    expect(bus.send).not.toHaveBeenCalled();
     expect(repository.markQuestionAnswerDelivered).toHaveBeenCalledWith(request.record.id);
   });
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {
