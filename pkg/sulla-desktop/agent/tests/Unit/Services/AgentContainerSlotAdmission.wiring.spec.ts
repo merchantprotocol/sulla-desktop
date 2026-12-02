@@ -146,9 +146,10 @@ describe('AgentContainerLauncher slot wiring', () => {
   });
 
   // risk: replacement double-charge — a verified retired instance must be removed before its replacement reserves capacity.
-  it('retires the stopped same-task container before acquiring the replacement slot', async() => {
+  it('replaces a stale same-job incumbent at a full cap without waiting on its own slot', async() => {
     const fixture = new SlotFixture();
     fixture.runtime.ids = ['old-container'];
+    const acquire = vi.spyOn(fixture.admission, 'acquire');
 
     await expect(createAgentContainer(fixture.runtime as any, {
       name: 'sulla-agent-replacement-0', image: 'agent-image', labels: {
@@ -160,6 +161,7 @@ describe('AgentContainerLauncher slot wiring', () => {
     })).resolves.toBe('container-1');
     expect(fixture.runtime.remove).toHaveBeenCalledWith('old-container');
     expect(fixture.runtime.create).toHaveBeenCalledTimes(1);
+    expect(fixture.runtime.remove.mock.invocationCallOrder[0]).toBeLessThan(acquire.mock.invocationCallOrder[0]);
   });
 
   // risk: disk-floor behavior on the actual birth call — queue text is read-only and work is not failed.

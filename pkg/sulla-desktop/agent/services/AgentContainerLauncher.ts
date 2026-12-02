@@ -1604,6 +1604,49 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         phaseMs[name] = Date.now() - startedAt;
       }
     };
+    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
+    // Identity resolution is read-only. Resolve it and retire only an incumbent
+    // with the same task identity before admission, otherwise a restart at the
+    // cap can wait forever while its own stale container occupies the last slot.
+    const identityTask = phase('identity', async() => {
+      const [identity, deviceId] = await Promise.all([
+        getGuestRuntimeIdentity(),
+        metadata.deviceId ? Promise.resolve(metadata.deviceId) : getDesktopDeviceId(),
+      ]);
+      return { identity, deviceId };
+    });
+    const subjectTask = phase('vaultPrincipal', async() => {
+      if (!usesContainerVaultAuthority()) return metadata.userId;
+      const signal = run.signal;
+
+      if (run.provider === 'claude-code') {
+        if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
+          throw new VaultLocked('claude-code', { cause: 'Vault not ready after the startup grace period' });
+        }
+        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => { throw new VaultLocked('claude-code', { cause: error }) });
+      }
+
+      if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
+        throw await lockedVaultError();
+      }
+
+      return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal);
+    });
+    const [{ identity, deviceId }, subject] = await Promise.all([identityTask, subjectTask]);
+    if (!subject) throw new Error('Agent capability requires an authenticated user identity');
+    const agentId = metadata.agentId ?? run.state.metadata.wsChannel;
+    if (!agentId) throw new Error('Agent container requires an agent identity');
+    const restartIdentity: RestartContainerIdentity = {
+      jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '',
+      subject, deviceId, agentId, orgId: metadata.orgId,
+    };
+    if (run.legacyConversationJobId && run.legacyConversationJobId !== run.jobId) {
+      await phase('retireLegacyIncumbent', () => retireRestartContainer(runtime, {
+        ...restartIdentity, jobId: run.legacyConversationJobId!, taskIndex: 0,
+      }));
+    }
+    await phase('retireIncumbent', () => retireRestartContainer(runtime, restartIdentity));
+
     // Hold an admission reservation before workspace seeding, guest writes or
     // capability/session creation. A waiter spends no finite credentials while
     // the data disk is below its floor or the soft count cap is full.
@@ -1620,47 +1663,12 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
     }));
     log.info('[AgentContainer] Host relay ready');
-    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
-    const identityTask = phase('identity', async() => {
-      const [identity, deviceId] = await Promise.all([
-        getGuestRuntimeIdentity(),
-        metadata.deviceId ? Promise.resolve(metadata.deviceId) : getDesktopDeviceId(),
-      ]);
-      return { identity, deviceId };
-    });
-    const subjectTask = phase('vaultPrincipal', async() => {
-      if (!usesContainerVaultAuthority()) return metadata.userId;
-      const signal = run.state.metadata.options?.abort?.signal;
-
-      if (run.provider === 'claude-code') {
-        // Right after setup the vault unlocks a moment after the window
-        // closes; keep that grace period, but never turn a still-locked vault
-        // into a feature-level unlock prompt (one-password rule).
-        if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
-          throw new VaultLocked('claude-code', { cause: 'Vault not ready after the startup grace period' });
-        }
-        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => { throw new VaultLocked('claude-code', { cause: error }) });
-      }
-
-      // Other providers retain the startup grace period until their resolvers
-      // move to the same typed, no-prompt execution-auth path.
-      if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
-        throw await lockedVaultError();
-      }
-
-      return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal);
-    });
     const toolsServiceTask = phase('toolsService', () => waitForToolsService());
-    const [{ identity, deviceId }, subject, toolsReady] = await Promise.all([
-      identityTask, subjectTask, toolsServiceTask,
-    ]);
-    if (!subject) throw new Error('Agent capability requires an authenticated user identity');
+    const toolsReady = await toolsServiceTask;
     if (!toolsReady) {
       throw new AgentLaunchError('Sulla is still starting its tools', true,
         'sulla-tools is unavailable; container agents require hostname-based tool routing');
     }
-    const agentId = metadata.agentId ?? run.state.metadata.wsChannel;
-    if (!agentId) throw new Error('Agent container requires an agent identity');
     const allowed = metadata.allowedToolNames;
     const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
     const toolBinding: AgentContainerRuntimeBinding = {
@@ -1671,15 +1679,6 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const stableKey = run.persistenceKey
       ? crypto.createHash('sha256').update(run.persistenceKey).digest('hex').slice(0, 32)
       : undefined;
-    const restartIdentity: RestartContainerIdentity = {
-      jobId:     run.jobId,
-      taskIndex: run.taskIndex,
-      threadId:  metadata.threadId ?? '',
-      subject,
-      deviceId,
-      agentId,
-      orgId:     metadata.orgId,
-    };
     const dirsTask = phase('dirs', () => prepareAgentContainerWorkspace(runtime, run.kind, restartIdentity, run.legacyConversationJobId, async() => {
       const operations = {
         createEphemeral: (key: string) => createGuestRuntimeDirectory(GUEST_AGENT_WORKSPACES_ROOT, `${ key }-`),
@@ -2117,6 +2116,17 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   let slotLifecycleId: string | undefined;
   const guestRuntimePaths: string[] = [];
   try {
+    const identity = await getGuestRuntimeIdentity();
+    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
+    const deviceId = metadata.deviceId ?? await getDesktopDeviceId();
+    const subject = usesContainerVaultAuthority()
+      ? await configuredVaultBrokerProvider.getLocalVaultPrincipalId(run.signal)
+      : metadata.userId;
+    if (!subject) throw new Error('Agent capability requires an authenticated user identity');
+    await retireRestartContainer(runtime, {
+      jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject,
+      deviceId, agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
+    });
     birth.preAdmittedGrant = await admission.acquire(
       birth.ownerKey, birth.parentState ?? birth.state, birth.signal, birth.onWaiting, birth.onQueueWait,
     );
@@ -2124,13 +2134,6 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     throwIfAgentContainerBirthAborted(run.signal);
     ({ image, version } = await ensureAgentImage());
     await ensureHostRelay(image);
-    const identity = await getGuestRuntimeIdentity();
-    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
-    const deviceId = metadata.deviceId ?? await getDesktopDeviceId();
-    const subject = usesContainerVaultAuthority()
-      ? await configuredVaultBrokerProvider.getLocalVaultPrincipalId(run.state.metadata.options?.abort?.signal)
-      : metadata.userId;
-    if (!subject) throw new Error('Agent capability requires an authenticated user identity');
     const allowed = metadata.allowedToolNames;
     const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
     const toolBinding: AgentContainerRuntimeBinding = {
