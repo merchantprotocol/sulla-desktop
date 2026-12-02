@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createPublicKey } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -11,7 +12,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FakePluginPublisher, PluginTestFixtures, StaticPluginKeys } from './PluginTestFixtures';
 
 import { PluginPackageVerifier } from '@pkg/main/plugins/PluginPackageVerifier';
-import { PluginTrustPolicy, TrustedPluginPublisherKeysFile } from '@pkg/main/plugins/TrustedPluginPublisherKeys';
+import {
+  Ed25519PublicKeyNormalizer, PluginTrustPolicy, TrustedPluginPublisherKeysFile,
+} from '@pkg/main/plugins/TrustedPluginPublisherKeys';
 import { PRODUCTION_CLOUD_ORIGIN } from '@pkg/utils/cloudOrigin';
 
 const fixtures = new PluginTestFixtures();
@@ -42,10 +45,25 @@ describe('PluginPackageVerifier (fail-closed)', () => {
     expect(() => verifier.verify(publisher.signedListing(bundle) as any, bundle)).toThrow(/no trusted plugin publisher keys are pinned/);
   });
 
-  // risk: policy — the shipped keys file is empty today, so installs must refuse.
-  it('refuses with the real resources/trusted-plugin-publishers.json (zero keys) and with a missing file', () => {
-    const shipped = new TrustedPluginPublisherKeysFile(path.resolve(__dirname, '../../../../../../resources/trusted-plugin-publishers.json'));
-    expect(fs.existsSync(path.resolve(__dirname, '../../../../../../resources/trusted-plugin-publishers.json'))).toBe(true);
+  // risk: policy — staging builds can verify the pinned key, but production cannot trust it.
+  it('loads and normalizes the exact staging marketplace key without trusting it in production', () => {
+    const filePath = path.resolve(__dirname, '../../../../../../resources/trusted-plugin-publishers.json');
+    const shipped = new TrustedPluginPublisherKeysFile(filePath);
+    const keys = shipped.keys();
+    expect(fs.existsSync(filePath)).toBe(true);
+    expect(keys).toEqual([{
+      keyId: 'sulla-marketplace-v1',
+      env: 'staging',
+      publicKey: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAl28NNgYBj3Ihms+zz6F46lJSBzo6hzDheg8w3j9LnLY=\n-----END PUBLIC KEY-----\n',
+    }]);
+    const [key] = keys;
+    if (!key) throw new Error('Expected the staging marketplace key to be pinned');
+    const normalized = new Ed25519PublicKeyNormalizer().toPem(key.publicKey);
+    expect(normalized).not.toBeNull();
+    if (!normalized) throw new Error('Expected the pinned key to normalize');
+    expect(createPublicKey(normalized).asymmetricKeyType).toBe('ed25519');
+    expect(staging.trusts(key)).toBe(true);
+    expect(production.trusts(key)).toBe(false);
     expect(() => new PluginPackageVerifier(shipped, production).verify(publisher.signedListing(bundle) as any, bundle)).toThrow(/no trusted plugin publisher keys/);
     const missing = new TrustedPluginPublisherKeysFile(path.join(fixtures.tempDir(), 'nope.json'));
     expect(() => new PluginPackageVerifier(missing, production).verify(publisher.signedListing(bundle) as any, bundle)).toThrow(/no trusted plugin publisher keys/);
