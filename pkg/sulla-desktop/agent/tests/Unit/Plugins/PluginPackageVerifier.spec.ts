@@ -19,7 +19,7 @@ import { PRODUCTION_CLOUD_ORIGIN } from '@pkg/utils/cloudOrigin';
 
 const fixtures = new PluginTestFixtures();
 const production = PluginTrustPolicy.fromCloudOrigin(PRODUCTION_CLOUD_ORIGIN);
-const staging = PluginTrustPolicy.fromCloudOrigin('https://staging.example.workers.dev');
+const staging = PluginTrustPolicy.fromCloudOrigin('https://sulla-workers-staging.merchantprotocol.workers.dev');
 const bundle = Buffer.from('PK fake bundle bytes');
 
 afterEach(() => fixtures.cleanup());
@@ -115,5 +115,12 @@ describe('PluginPackageVerifier (fail-closed)', () => {
     const stagingKeys = new StaticPluginKeys([publisher.pinned('staging')]);
     expect(() => new PluginPackageVerifier(stagingKeys, production).verify(publisher.signedListing(bundle) as any, bundle)).toThrow(/no trusted plugin publisher keys/);
     expect(new PluginPackageVerifier(stagingKeys, staging).verify(publisher.signedListing(bundle) as any, bundle).keyId).toBe(publisher.keyId);
+  });
+
+  // risk: policy — arbitrary custom Cloud origins must not enable staging publisher keys.
+  it('does not trust staging keys for an unlisted custom Cloud origin', () => {
+    const custom = PluginTrustPolicy.fromCloudOrigin('https://custom-cloud.example.workers.dev');
+    const stagingKeys = new StaticPluginKeys([publisher.pinned('staging')]);
+    expect(() => new PluginPackageVerifier(stagingKeys, custom).verify(publisher.signedListing(bundle) as any, bundle)).toThrow(/no trusted plugin publisher keys/);
   });
 });
