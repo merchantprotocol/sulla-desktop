@@ -15,7 +15,7 @@ import { LocalVaultError } from '../localAuthority/LocalVaultError.js';
 export const BROKER_STREAM_CONTENT_TYPE = 'application/vnd.sulla.broker-stream';
 export const BROKER_STREAM_METADATA_HEADER = 'x-sulla-broker-request';
 export const DEFAULT_MAX_BROKER_BODY_BYTES = 36 * 1024 * 1024;
-// Reserve the complete bounded credential-JSON inspection window as well as stream high-water marks.
+// Reserve a small base response window before the upstream response format is known; JSON inspection upgrades it on demand.
 export const DEFAULT_RESPONSE_WINDOW_BYTES = MAX_CREDENTIAL_RESPONSE_FRAME_BYTES;
 export const DEFAULT_CHUNKED_STREAM_RESERVATION_BYTES = 128 * 1024;
 
@@ -61,6 +61,7 @@ export interface BrokerAdmissionController {
 
 interface AdmissionLease {
   reservedBytes: number;
+  responseBytes: number;
   released: boolean;
 }
 
@@ -159,9 +160,23 @@ export class AdmissionController implements BrokerAdmissionController {
       }
 
       const incoming = request as IncomingMessage;
-      const lease: AdmissionLease = { reservedBytes: totalReservation, released: false };
+      const lease: AdmissionLease = { reservedBytes: totalReservation, responseBytes: this.responseWindowBytes, released: false };
       this.reservedBytes += totalReservation;
       this.inFlightCount++;
+      response.locals.reserveBrokerResponseBytes = (responseBytes: number): boolean => {
+        if (lease.released || !Number.isSafeInteger(responseBytes) || responseBytes < 0) return false;
+        const additionalBytes = Math.max(0, responseBytes - lease.responseBytes);
+        if (additionalBytes === 0) return true;
+        if (this.safeRssBytes() + this.reservedBytes + additionalBytes > this.memoryBudgetBytes ||
+            this.safeEventLoopLagP99Ms() > this.eventLoopLagThresholdMs) {
+          this.rejectedCount++;
+          return false;
+        }
+        this.reservedBytes += additionalBytes;
+        lease.reservedBytes += additionalBytes;
+        lease.responseBytes = responseBytes;
+        return true;
+      };
       const release = () => this.release(lease);
       response.once('finish', release);
       response.once('close', release);

@@ -82,6 +82,8 @@ export interface BrokerStreamSink {
   start(status: number, headers: Record<string, string>): void;
   write(chunk: Buffer): boolean;
   onceDrain(callback: () => void): (() => void) | void;
+  /** Upgrade the active response-memory reservation before a bounded whole-body inspection begins. */
+  reserveResponseBytes(bytes: number): boolean;
   end(): void;
   destroy(error: Error): void;
   onAbort(callback: () => void): void;

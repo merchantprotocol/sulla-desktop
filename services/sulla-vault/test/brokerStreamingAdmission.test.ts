@@ -17,6 +17,7 @@ import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
 import { VaultRequestInput } from '../src/http/VaultRequestInput.js';
 import { VaultRequestPipeline } from '../src/http/VaultRequestPipeline.js';
 import { AdmissionController } from '../src/http/AdmissionController.js';
+import { CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES, MAX_CREDENTIAL_RESPONSE_FRAME_BYTES } from '../src/localAuthority/LocalAuthorityLimits.js';
 import { BrokerStreamSender } from '../src/localAuthority/BrokerStreamSender.js';
 import { UpstreamHttpClient, type UpstreamHttpRequestFactory } from '../src/localAuthority/UpstreamHttpClient.js';
 import type { LocalAuthorityHost } from '../src/localAuthority/LocalAuthorityHost.js';
@@ -116,6 +117,22 @@ class GatedSyntheticUpstreamResponse extends Readable {
     this.push(Buffer.from('second'));
     this.push(null);
   }
+}
+
+class GatedJsonUpstreamResponse extends Readable {
+  readonly statusCode = 200;
+  readonly headers = { 'content-type': 'application/json' };
+  private sent = false;
+
+  constructor(private readonly body: Buffer) { super(); }
+
+  _read(): void {
+    if (this.sent) return;
+    this.sent = true;
+    this.push(this.body);
+  }
+
+  finish(): void { this.push(null); }
 }
 
 class SyntheticUpstreamRequest extends Writable {
@@ -431,6 +448,80 @@ describe('broker streaming and memory admission', () => {
     release();
     expect((await first).status).toBe(200);
     expect((await post(server.origin, '/v1/broker/execute', { ...brokerHeaders, 'content-length': '0' })).status).toBe(200);
+    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 1, reservedBytes: 0 });
+  });
+
+  it('admits only the JSON inspectors that fit their expanded reservation and returns retryable 503 for the rest', async() => {
+    // risk: memory exhaustion — overlapping near-cap JSON inspections must reserve all simultaneous representations before buffering.
+    const body = Buffer.from(JSON.stringify({ value: 'x'.repeat(MAX_CREDENTIAL_RESPONSE_FRAME_BYTES - 32) }));
+    expect(body.byteLength).toBeGreaterThan(MAX_CREDENTIAL_RESPONSE_FRAME_BYTES - 64);
+    expect(body.byteLength).toBeLessThanOrEqual(MAX_CREDENTIAL_RESPONSE_FRAME_BYTES);
+    const upstreamResponses: GatedJsonUpstreamResponse[] = [];
+    let openedFirst!: (response: GatedJsonUpstreamResponse) => void;
+    const firstOpened = new Promise<GatedJsonUpstreamResponse>(resolve => { openedFirst = resolve; });
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => {
+      const response = new GatedJsonUpstreamResponse(body);
+      upstreamResponses.push(response);
+      if (upstreamResponses.length === 1) openedFirst(response);
+      return response;
+    });
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { 'content-type': 'application/octet-stream' },
+      body: undefined,
+      secrets: ['synthetic-secret-credential'],
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const authority = {
+      requireBrokerIdentity: () => undefined,
+      executeStream: async(
+        input: BrokerExecuteRequest,
+        _serviceId: string,
+        _token: string | undefined,
+        sink: BrokerStreamSink,
+        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
+        requestBody: Readable,
+        signal?: AbortSignal,
+      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
+    } as unknown as LocalVaultAuthority;
+    const admission = new AdmissionController({
+      budgetBytes: CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES + MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
+      responseWindowBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
+      rssBytes: () => 0,
+    });
+    const { app, calls } = vaultApp({ admission });
+    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
+    new VaultErrorHandler(calls).register(app);
+    const server = await start(app);
+    servers.push(server);
+
+    const headers = {
+      ...brokerHeaders,
+      'content-type': 'application/vnd.sulla.broker-stream',
+      'x-sulla-broker-request': JSON.stringify(streamMetadata()),
+      'content-length': '0',
+    };
+    const first = post(server.origin, '/v1/broker/execute-stream', headers);
+    const firstResponse = await firstOpened;
+    const second = await post(server.origin, '/v1/broker/execute-stream', headers);
+    firstResponse.finish();
+    const admitted = await first;
+
+    expect(second.status).toBe(503);
+    expect(Number(second.headers['retry-after'])).toBeGreaterThan(0);
+    expect(admitted.status).toBe(200);
     expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 1, reservedBytes: 0 });
   });
 

@@ -8,7 +8,9 @@ import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { BrokerExecuteRequest } from '../contracts.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { MAX_CREDENTIAL_RESPONSE_FRAME_BYTES, MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES } from './LocalAuthorityLimits.js';
+import {
+  CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES, MAX_CREDENTIAL_RESPONSE_FRAME_BYTES, MAX_GIT_STREAM_BYTES, MAX_STREAM_BYTES,
+} from './LocalAuthorityLimits.js';
 import type { BrokerStreamSink, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
@@ -202,6 +204,12 @@ export class BrokerStreamSender {
             )
             : undefined);
           const bufferJsonUntilInspected = credentialFormat === 'json';
+          if (bufferJsonUntilInspected && !sink.reserveResponseBytes(CREDENTIAL_JSON_INSPECTION_RESERVATION_BYTES)) {
+            // Whole-body JSON has not sent downstream headers yet, so reject cleanly and ask the caller to retry.
+            response.resume();
+            request.destroy(new LocalVaultError('upstream_failed', 503, 'Vault is busy inspecting a credential-bearing JSON response', 'memory_budget'));
+            return;
+          }
           void this.responseScanner.pipe({
             response,
             sink,

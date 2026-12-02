@@ -26,17 +26,12 @@ import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { BufferedBrokerResponseReader } from './BufferedBrokerResponseReader.js';
 import { CredentialBufferedResponseHandler } from './CredentialBufferedResponseHandler.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
+import { UpstreamPinnedAddressResolver } from './UpstreamPinnedAddressResolver.js';
+import { UpstreamTargetValidator } from './UpstreamTargetValidator.js';
+import { NodeHttpsUpstreamRequestFactory, type UpstreamHttpRequestFactory } from './UpstreamHttpRequestFactory.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 
-export interface UpstreamHttpRequestFactory {
-  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest;
-}
-
-class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
-  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest {
-    return https.request(options, callback);
-  }
-}
+export type { UpstreamHttpRequestFactory } from './UpstreamHttpRequestFactory.js';
 
 /**
  * Pinned, SSRF-checked HTTPS to broker upstreams: cached initial DNS validation, fresh DNS on
@@ -44,60 +39,35 @@ class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
  * Moved verbatim from LocalVaultAuthority (E9); in-flight requests and generation live on the host.
  */
 export class UpstreamHttpClient {
+  private readonly pinnedAddressResolver: UpstreamPinnedAddressResolver;
+  private readonly targetValidator: UpstreamTargetValidator;
+
   constructor(
     private readonly host: LocalAuthorityHost,
-    private readonly upstreamResolver = new ValidatedUpstreamResolver(),
+    upstreamResolver = new ValidatedUpstreamResolver(),
     /** Only explicit code compositions may add a private CA; production defaults to system trust. */
     private readonly trustAnchor?: string | Buffer,
-    private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsRequestFactory(),
+    private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsUpstreamRequestFactory(),
     private readonly bufferedResponseHandler = new CredentialBufferedResponseHandler(),
     private readonly bufferedResponseReader = new BufferedBrokerResponseReader(),
-  ) {}
+  ) {
+    this.pinnedAddressResolver = new UpstreamPinnedAddressResolver(upstreamResolver);
+    this.targetValidator = new UpstreamTargetValidator(this.pinnedAddressResolver);
+  }
 
   async validateTarget(
     raw: string,
     timeline?: CallTimeline,
     signal?: AbortSignal,
   ): Promise<URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses: PinnedAddress[] }> {
-    let url: URL;
-    try { url = new URL(raw); } catch { throw new LocalVaultError('invalid_destination', 400, 'Destination URL is invalid'); }
-    if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
-      throw new LocalVaultError('invalid_destination', 403, 'Destination must be HTTPS without credentials or fragments');
-    }
-    const pinnedAddresses = await this.resolvePinnedAddresses(url.hostname, {}, 1, timeline, signal);
-    return Object.assign(url, {
-      pinnedAddress: pinnedAddresses[0].address,
-      pinnedFamily: pinnedAddresses[0].family,
-      pinnedAddresses,
-    });
+    return this.targetValidator.validate(raw, timeline, signal);
   }
 
   /** Resolve validated public pins, optionally bypassing the cache for connect retries. */
   protected async resolvePinnedAddresses(
     hostname: string, options: { fresh?: boolean } = {}, attempt = 1, timeline?: CallTimeline, signal?: AbortSignal,
   ): Promise<PinnedAddress[]> {
-    signal?.throwIfAborted();
-    try {
-      const resolve = () => this.upstreamResolver.resolve(hostname, options);
-      const pins = timeline ? await timeline.measureAsync('dnsMs', resolve) : await resolve();
-      signal?.throwIfAborted();
-      return pins;
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (error instanceof LocalVaultError) throw error;
-      const detail = describeUpstreamError(error);
-      const willRetry = detail.code === 'EAI_AGAIN' && attempt < UPSTREAM_MAX_ATTEMPTS;
-      console.warn(formatUpstreamFailureLog({
-        operation: 'dns.lookup', hostname, attempt, maxAttempts: UPSTREAM_MAX_ATTEMPTS, phase: 'dns', detail,
-        families: 'none', reusedSocket: false, willRetry, callId: timeline?.callId,
-      }));
-      if (willRetry) {
-        try { await retryDelay(UPSTREAM_RETRY_DELAYS_MS[attempt - 1], undefined, { signal }); }
-        catch (error) { signal?.throwIfAborted(); throw error; }
-        return this.resolvePinnedAddresses(hostname, options, attempt + 1, timeline, signal);
-      }
-      throw new LocalVaultError('upstream_failed', 502, 'Broker upstream DNS lookup failed', upstreamFailureReason('dns', detail.code));
-    }
+    return this.pinnedAddressResolver.resolvePinnedAddresses(hostname, options, attempt, timeline, signal);
   }
 
   /**

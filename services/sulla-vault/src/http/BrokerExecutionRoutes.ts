@@ -99,6 +99,10 @@ export class BrokerExecutionRoutes {
             response.once('drain', callback);
             return () => response.removeListener('drain', callback);
           },
+          reserveResponseBytes: bytes => {
+            const reserve = response.locals.reserveBrokerResponseBytes as ((bytes: number) => boolean) | undefined;
+            return reserve?.(bytes) ?? false;
+          },
           end: () => response.end(),
           destroy: error => { serverTerminating = true; timeline?.fail(error); response.destroy(error); },
           onAbort: callback => {
