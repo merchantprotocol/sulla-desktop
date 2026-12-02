@@ -10,6 +10,7 @@ import yaml from 'yaml';
 
 import { RenamedAgentPublicationRepository, type PublishedAgentRow } from '@pkg/agent/database/repositories/RenamedAgentPublicationRepository';
 import { ProjectionRollbackProtected, PublishedAgentDefinitionProjectionBackupRepository, type ProjectionTarget } from '@pkg/agent/database/repositories/PublishedAgentDefinitionProjectionBackupRepository';
+import { PublishedAgentProjectionStateRepository } from '@pkg/agent/database/repositories/PublishedAgentProjectionStateRepository';
 import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
@@ -90,7 +91,8 @@ export class SullaUseCaseFiles {
 
   constructor(private readonly request:Request, private readonly notifier?:UseCaseChangePublisher,
     private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
-    private readonly projectionBackups = new PublishedAgentDefinitionProjectionBackupRepository(postgresClient)) {}
+    private readonly projectionBackups = new PublishedAgentDefinitionProjectionBackupRepository(postgresClient),
+    private readonly projectionState = new PublishedAgentProjectionStateRepository(postgresClient)) {}
 
   /** One lane for startup scans and approval-driven activation: a skipped overlapping scan could strand a fresh spawn on stale Postgres. */
   private serialize<T>(operation:() => Promise<T>):Promise<T> {
@@ -546,25 +548,22 @@ export class SullaUseCaseFiles {
       if (!anchor || anchor.id !== fileId || activePublishedVersion(anchor) !== versionId) return;
       if (!await this.approvedPublication(anchor)) throw new Error(`Files no longer confirms approval for agents/${ slug } version ${ versionId }`);
 
-      const state = await postgresClient.queryOne<{initial_export_completed_at:string|null}>(
-        'SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
       const renamed = await this.renamedPublications.find(slug, roots.map(row => row.id));
       if (renamed?.split) return;
-      if (!state?.initial_export_completed_at) {
+      if (!await this.projectionState.initialExportCompleted()) {
         if (renamed) return; // Preserve the canonical rename owner until the migration can resolve its full catalog context.
-        const existing = await postgresClient.queryOne<PublishedAgentRow>(
-          `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug]);
+        const existing = await this.projectionState.findAgentBySlug(slug);
         if (existing?.removed_from_editor) return;
         if (existing && !['local','user'].includes(existing.source_kind)) return;
         if (existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId) return;
         await this.activate('agents', slug, packageRows, { anchor, ...(existing ? { allowExisting:true } : {}) });
-        await postgresClient.query('UPDATE use_case_files_state SET last_error=NULL WHERE singleton=TRUE');
+        await this.projectionState.clearLastError();
         return;
       }
 
       await this.activate('agents', slug, packageRows, undefined, renamed ? { ...renamed, checkedRootId:anchor.id } : undefined);
     } catch (error) {
-      await postgresClient.query('UPDATE use_case_files_state SET last_error=$1 WHERE singleton=TRUE', [error instanceof Error ? error.message : String(error)]).catch(() => undefined);
+      await this.projectionState.recordLastError(error instanceof Error ? error.message : String(error)).catch(() => undefined);
       throw error;
     }
   }
