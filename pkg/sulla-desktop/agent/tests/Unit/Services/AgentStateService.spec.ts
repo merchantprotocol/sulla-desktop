@@ -110,7 +110,7 @@ describe('authoritative live agent state', () => {
     // risk: repeated per-turn ownership reads hit Postgres or omit dismissed jobs that are still running.
     const original = job('dismissed-roster', [task({ threadId: 'dismissed-roster-thread', dismissed: true })], { dismissedAt: 9_000 });
     const { states, store } = harness([original]);
-    const boundedRead = vi.fn(async() => [structuredClone(original)]);
+    const boundedRead = vi.fn(async() => [...store.durable.values()].map(candidate => structuredClone(candidate)));
     store.jobsForRoster = boundedRead;
     const unboundedRead = vi.spyOn(store, 'allJobs').mockRejectedValue(new Error('unfiltered job reads are forbidden'));
     const listRead = vi.spyOn(store, 'jobsForList').mockRejectedValue(new Error('dismiss-filtered list reads are forbidden'));
@@ -124,6 +124,17 @@ describe('authoritative live agent state', () => {
     await states.transition(original.jobId, 0, { status: 'parked' });
     expect((await states.jobsForRoster())[0].tasks[0].status).toBe('parked');
     expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('requests bounded result details for descendant readers that present unprocessed contracts', async() => {
+    // risk: the sub-agent directory/check_agent_jobs path drops undelivered results while bounding history reads.
+    const { states, store } = harness([]);
+    const lineageRead = vi.fn(async(_parentThreadId: string, _limit?: number, _includeReports?: boolean) => []);
+    store.lineageForParentThread = lineageRead;
+
+    await states.descendants('results-root', { includeReports: true });
+
+    expect(lineageRead).toHaveBeenCalledWith('results-root', 100, true);
   });
 
   it('uses full task records rather than compact list rows during restart recovery', async() => {

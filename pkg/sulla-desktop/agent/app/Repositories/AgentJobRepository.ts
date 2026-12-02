@@ -192,9 +192,17 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async jobsForParentThread(parentThreadId: string): Promise<AgentJob[]> {
-    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS } FROM agent_jobs
+    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS } FROM (
+      SELECT ${ JOB_SELECT_COLUMNS } FROM agent_jobs
       WHERE parent_thread_id = $1 AND dismissed_at IS NULL
-      ORDER BY created_at DESC LIMIT 100`, [parentThreadId]);
+      ORDER BY created_at DESC LIMIT 100
+    ) bounded ORDER BY created_at ASC`, [parentThreadId]);
+    return rows.map(row => this.map(row));
+  }
+
+  /** User-triggered cleanup authority must retain terminal jobs and workspace recovery receipts. */
+  async jobsForStorageAuthority(): Promise<AgentJob[]> {
+    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS } FROM agent_jobs ORDER BY created_at ASC`);
     return rows.map(row => this.map(row));
   }
 
@@ -241,7 +249,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     ) SELECT j.job_id,j.status,j.created_at,j.finished_at,j.task_count,
       CASE WHEN $3::boolean THEN j.results ELSE '[]'::jsonb END AS results,
       (SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(task.value) <> 'object' THEN task.value
-        WHEN $3::boolean THEN task.value - 'result' ELSE task.value - 'result' - 'completion' END
+        WHEN $3::boolean THEN task.value ELSE task.value - 'result' - 'completion' END
         ORDER BY task.ordinality), '[]'::jsonb)
         FROM jsonb_array_elements(j.tasks) WITH ORDINALITY task(value, ordinality)) AS tasks,
       j.error,j.parent_channel,j.parent_thread_id,j.parent_agent_id,j.visibility,j.parent_job_id,j.parent_task_index,j.project_task_ids,
@@ -292,8 +300,24 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return rows.map(row => this.map(row));
   }
 
-  /** Compact active work for operational callers that do not need durable history or result payloads. */
-  async activeJobs(): Promise<AgentJob[]> { return this.jobsForList(1, false) }
+  /** Compact active rows with only the execution/cleanup metadata its operational readers use. */
+  async activeJobs(): Promise<AgentJob[]> {
+    const rows = await this.connection.select(`SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count,
+      j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.visibility, j.parent_job_id, j.parent_task_index,
+      j.project_task_ids, j.dismissed_at, '[]'::jsonb AS orphaned_child_notices,
+      COALESCE((SELECT jsonb_agg(CASE WHEN result.value IS NULL THEN NULL
+        ELSE jsonb_build_object('cleanupReceipt', result.value->'cleanupReceipt') END ORDER BY result.ordinality)
+        FROM jsonb_array_elements(j.results) WITH ORDINALITY AS result(value, ordinality)), '[]'::jsonb) AS results,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('agentId', task.value->>'agentId', 'label', task.value->>'label',
+        'threadId', task.value->>'threadId', 'status', task.value->>'status', 'taskId', task.value->'taskId',
+        'workspacePath', task.value->'workspacePath', 'visibility', task.value->'visibility',
+        'completion', CASE WHEN task.value ? 'completion' THEN jsonb_build_object(
+          'cleanupReceipt', task.value->'completion'->'cleanupReceipt') ELSE NULL END)
+        ORDER BY task.ordinality) FROM jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)), '[]'::jsonb) AS tasks
+      FROM agent_jobs j WHERE j.status IN ('running', 'parked')
+      ORDER BY j.created_at DESC LIMIT 1000`);
+    return rows.map(row => this.map(row));
+  }
 
   /**
    * Per-turn roster ownership only needs live task identity and status. Unlike the
@@ -301,9 +325,12 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
    */
   async jobsForRoster(): Promise<AgentJob[]> {
     const rows = await this.connection.select(`SELECT j.job_id, j.status, j.created_at, j.finished_at,
-      j.task_count, j.parent_thread_id, j.parent_agent_id, j.dismissed_at, '[]'::jsonb AS results,
+      j.task_count, j.parent_thread_id, j.parent_agent_id, j.dismissed_at, j.parent_channel, j.visibility,
+      j.parent_job_id, j.parent_task_index, j.project_task_ids, '[]'::jsonb AS results,
       COALESCE((SELECT jsonb_agg(jsonb_build_object(
-        'agentId', task.agent_id, 'label', task.label, 'threadId', task.thread_id, 'status', task.task_status
+        'agentId', task.agent_id, 'label', task.label, 'threadId', task.thread_id, 'status', task.task_status,
+        'finishedAt', task.finished_at_ms,
+        'completion', CASE WHEN task.completion_status IS NULL THEN NULL ELSE jsonb_build_object('status', task.completion_status) END
       ) ORDER BY task.task_index) FROM agent_job_tasks task WHERE task.job_id = j.job_id), '[]'::jsonb) AS tasks
       FROM agent_jobs j WHERE j.status IN ('running', 'parked')
       ORDER BY j.created_at DESC LIMIT 1000`);
@@ -387,7 +414,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return rows.map(row => this.map(row));
   }
 
-  async jobsForList(limit: number, includeFinished: boolean): Promise<AgentJob[]> {
+  async jobsForList(limit: number, includeFinished: boolean, includeReports = false): Promise<AgentJob[]> {
     // An empty saved task slot passes through the trim (removing a key from a JSON null is an error).
     // The compact projection below then yields a field-less entry at the same index.
     const rows = await this.connection.select(`WITH selected AS (
@@ -395,7 +422,9 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
         parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at,
         dismissed_at, waiting_on_children, orphaned_child_notices, stopped_by, stop_reason,
         (SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(task.value) <> 'object' THEN task.value
-          ELSE task.value - 'result' - 'completion' END ORDER BY task.ordinality), '[]'::jsonb)
+          WHEN $3::boolean THEN task.value ELSE (task.value - 'result' - 'completion') ||
+            CASE WHEN task.value ? 'completion' THEN jsonb_build_object('completion', jsonb_build_object('status', task.value->'completion'->>'status')) ELSE '{}'::jsonb END
+          END ORDER BY task.ordinality), '[]'::jsonb)
           FROM jsonb_array_elements(tasks) WITH ORDINALITY task(value, ordinality)) AS tasks
        FROM agent_jobs WHERE status IN ('running', 'parked') AND dismissed_at IS NULL
        ORDER BY created_at DESC LIMIT 1000)
@@ -404,22 +433,29 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
         parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at,
         dismissed_at, waiting_on_children, orphaned_child_notices, stopped_by, stop_reason,
         (SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(task.value) <> 'object' THEN task.value
-          ELSE task.value - 'result' - 'completion' END ORDER BY task.ordinality), '[]'::jsonb)
+          WHEN $3::boolean THEN task.value ELSE (task.value - 'result' - 'completion') ||
+            CASE WHEN task.value ? 'completion' THEN jsonb_build_object('completion', jsonb_build_object('status', task.value->'completion'->>'status')) ELSE '{}'::jsonb END
+          END ORDER BY task.ordinality), '[]'::jsonb)
           FROM jsonb_array_elements(tasks) WITH ORDINALITY task(value, ordinality)) AS tasks
        FROM agent_jobs WHERE status NOT IN ('running', 'parked') AND dismissed_at IS NULL AND $2::boolean ORDER BY created_at DESC LIMIT $1)
     ) SELECT job_id, status, created_at, finished_at, task_count, error, parent_channel, parent_thread_id,
       parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at, dismissed_at, waiting_on_children,
       orphaned_child_notices, stopped_by, stop_reason, '[]'::jsonb AS results,
-      COALESCE((SELECT jsonb_agg(jsonb_build_object('agentId', task->>'agentId', 'label', task->>'label',
-      'threadId', task->>'threadId',
-      'taskId', task->>'taskId', 'status', task->>'status', 'visibility', task->>'visibility',
-      'modelDecision', task->'modelDecision', 'modelOverride', task->'modelOverride',
-      'startedAt', task->'startedAt', 'finishedAt', task->'finishedAt', 'returnedAt', task->'returnedAt',
-      'waitReason', task->>'waitReason', 'wakeAt', task->'wakeAt',
-      'completion', CASE WHEN task ? 'completion' THEN jsonb_build_object('status', task->'completion'->>'status') ELSE NULL END,
-      'contract', CASE WHEN task ? 'contract' THEN jsonb_build_object('name', task->'contract'->>'name') ELSE NULL END))
-      FROM jsonb_array_elements(selected.tasks) AS task), '[]'::jsonb) AS tasks
-      FROM selected ORDER BY created_at DESC`, [limit, includeFinished]);
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('agentId', task.value->>'agentId', 'label', task.value->>'label',
+      'threadId', task.value->>'threadId',
+      'taskId', task.value->>'taskId', 'status', task.value->>'status', 'visibility', task.value->>'visibility',
+      'modelDecision', task.value->'modelDecision', 'modelOverride', task.value->'modelOverride',
+      'startedAt', task.value->'startedAt', 'finishedAt', task.value->'finishedAt', 'returnedAt', task.value->'returnedAt',
+      'waitReason', task.value->>'waitReason', 'wakeAt', task.value->'wakeAt',
+      'completion', CASE WHEN task.value ? 'completion' THEN CASE WHEN $3::boolean THEN task.value->'completion'
+        ELSE jsonb_build_object('status', task.value->'completion'->>'status') END ELSE NULL END,
+      'contract', CASE WHEN task.value ? 'contract' THEN jsonb_build_object('name', task.value->'contract'->>'name') ELSE NULL END,
+      'completionDeliveredAt', task.value->'completionDeliveredAt', 'promotedToTab', task.value->'promotedToTab',
+      'requestedVisibility', task.value->'requestedVisibility', 'downgradeReason', task.value->'downgradeReason',
+      'followUpOf', task.value->'followUpOf', 'decisionIds', task.value->'decisionIds', 'summary', task.value->'summary')
+      || CASE WHEN $3::boolean AND task.value ? 'result' THEN jsonb_build_object('result', task.value->'result') ELSE '{}'::jsonb END
+      ORDER BY task.ordinality) FROM jsonb_array_elements(selected.tasks) WITH ORDINALITY AS task(value, ordinality)), '[]'::jsonb) AS tasks
+      FROM selected ORDER BY created_at DESC`, [limit, includeFinished, includeReports]);
     return rows.map(row => this.map(row));
   }
 

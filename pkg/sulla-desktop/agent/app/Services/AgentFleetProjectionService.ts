@@ -62,10 +62,10 @@ export class AgentFleetProjectionService {
 
   async list(request: AgentFleetRequest): Promise<FleetJobView[]> {
     const all = request.scope === 'mine'
-      ? await this.states.descendants(this.requiredCaller(request.callerThreadId))
+      ? await this.states.descendants(this.requiredCaller(request.callerThreadId), { includeReports: true })
       // The user-facing all-jobs list is a compact projection. `jobs()` hydrates the entire
       // durable table (including inline result JSON) and is reserved for reconciliation.
-      : await this.states.list(request.limit ?? 25, request.includeFinished ?? true);
+      : await this.states.list(request.limit ?? 25, request.includeFinished ?? true, true);
     const index = new AgentLineageIndex(all);
     const scoped = request.scope === 'mine'
       ? index.descendants(this.requiredCaller(request.callerThreadId))

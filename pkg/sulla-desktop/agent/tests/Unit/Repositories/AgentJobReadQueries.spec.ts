@@ -35,13 +35,18 @@ describe('AgentJobRepository read projections', () => {
 
     await repository.liveJobs();
     await repository.jobsForParentThread('parent-thread');
+    await repository.jobsForStorageAuthority();
     await repository.cascadeJobs('root-job');
 
-    const [live, parent, cascade] = capture.normalized();
+    const [live, parent, storageAuthority, cascade] = capture.normalized();
     expect(live).toMatch(/WHERE status IN \('running', 'parked'\)/);
     expect(live).toMatch(/LIMIT 1000/);
     expect(parent).toMatch(/WHERE parent_thread_id = \$1 AND dismissed_at IS NULL/);
     expect(parent).toMatch(/LIMIT 100/);
+    expect(parent).toMatch(/ORDER BY created_at DESC LIMIT 100\) bounded ORDER BY created_at ASC/);
+    expect(storageAuthority).toMatch(/SELECT job_id, status, created_at, finished_at, task_count, results, tasks/);
+    expect(storageAuthority).toMatch(/FROM agent_jobs ORDER BY created_at ASC/);
+    expect(storageAuthority).not.toMatch(/LIMIT|status IN \('running', 'parked'\)/);
     expect(cascade).toMatch(/JOIN agent_job_tasks task ON task.job_id = parent.job_id/);
     expect(cascade).toMatch(/LIMIT 1000/);
     capture.expectNoSelectStar();
@@ -102,14 +107,38 @@ describe('AgentJobRepository read projections', () => {
     const repository = new AgentJobRepository(capture.connection);
 
     await repository.jobsForRoster();
+    await repository.activeJobs();
 
-    const [roster] = capture.normalized();
+    const [roster, active] = capture.normalized();
     expect(roster).toMatch(/FROM agent_jobs j WHERE j\.status IN \('running', 'parked'\)/);
     expect(roster).toMatch(/LIMIT 1000/);
     expect(roster).toContain('agent_job_tasks task WHERE task.job_id = j.job_id');
     expect(roster).toContain("'[]'::jsonb AS results");
     expect(roster).not.toMatch(/j\.results\b/);
     expect(roster).not.toMatch(/dismissed_at\s+IS\s+NULL/i);
+    expect(active).toMatch(/WHERE j\.status IN \('running', 'parked'\)/);
+    expect(active).toMatch(/LIMIT 1000/);
+    expect(active).toContain("'cleanupReceipt'");
+    expect(active).toContain("'workspacePath'");
+    expect(active).toContain('jsonb_array_elements(j.results)');
+    expect(active).not.toContain('SELECT j.results');
+    expect(active).not.toMatch(/dismissed_at\s+IS\s+NULL/i);
+    capture.expectNoSelectStar();
+  });
+
+  it('keeps bounded task result details when a user-facing fleet list requests them', async() => {
+    // risk: check_agent_jobs and the per-turn result directory silently lose returned contract data.
+    const capture = new AgentJobSqlCapture();
+    const repository = new AgentJobRepository(capture.connection);
+
+    await repository.jobsForList(25, true, true);
+
+    const [list] = capture.normalized();
+    expect(list).toMatch(/status IN \('running', 'parked'\).*LIMIT 1000/);
+    expect(list).toMatch(/status NOT IN \('running', 'parked'\).*LIMIT \$1/);
+    expect(list).toContain('WHEN $3::boolean THEN task.value');
+    expect(list).toContain("jsonb_build_object('result', task.value->'result')");
+    expect(list).toContain("task.value->'completion'");
     capture.expectNoSelectStar();
   });
 });

@@ -128,7 +128,12 @@ dbDescribe('AgentJobRepository', () => {
       expect(rows[0].tasks).toHaveLength(2);
       expect(rows[0].tasks[0]).toBeNull();
       expect(rows[0].tasks[1]).toMatchObject({ agentId: 'worker', label: 'second' });
-      expect(rows[0].tasks[1]).not.toHaveProperty('result');
+      if (includeReports) {
+        expect(rows[0].tasks[1]).toMatchObject({ result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } });
+      } else {
+        expect(rows[0].tasks[1]).not.toHaveProperty('result');
+        expect(rows[0].tasks[1]).not.toHaveProperty('completion');
+      }
       expect(rows[0].results).toEqual(includeReports ? [null, completion] : []);
     }
   });

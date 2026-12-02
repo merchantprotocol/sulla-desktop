@@ -20,9 +20,9 @@ export interface AgentStateStore {
   /** Compact running/parked roster projection; unlike UI lists it retains dismissed live jobs. */
   jobsForRoster?(): Promise<AgentJob[]>;
   jobsForParentThread?(parentThreadId: string): Promise<AgentJob[]>;
-  lineageForParentThread?(parentThreadId: string, limit?: number): Promise<AgentJob[]>;
+  lineageForParentThread?(parentThreadId: string, limit?: number, includeReports?: boolean): Promise<AgentJob[]>;
   job(jobId: string): Promise<AgentJob | undefined>;
-  jobsForList(limit: number, includeFinished: boolean): Promise<AgentJob[]>;
+  jobsForList(limit: number, includeFinished: boolean, includeReports?: boolean): Promise<AgentJob[]>;
   jobsForProjection?(recentMs: number, options?: { liveChildren?: boolean }): Promise<AgentJob[]>;
   insertJob(job: AgentJob): Promise<void>;
   replaceState(job: AgentJob): Promise<void>;
@@ -229,20 +229,22 @@ export class AgentStateService {
    * write-version check never hit, so every poll re-ran the recursive lineage query. Callers that need
    * exact state (kill, fleet decisions) omit it and keep the strict behaviour.
    */
-  async descendants(parentThreadId: string, options?: { maxStaleMs?: number }): Promise<AgentJob[]> {
+  async descendants(parentThreadId: string, options?: { maxStaleMs?: number; includeReports?: boolean }): Promise<AgentJob[]> {
     await this.ready();
+    const includeReports = options?.includeReports === true;
     if (this.store.lineageForParentThread) {
-      const cached = this.descendantReads.get(parentThreadId);
+      const cacheKey = `${ parentThreadId }:${ includeReports }`;
+      const cached = this.descendantReads.get(cacheKey);
       if (cached && options?.maxStaleMs && this.clock() - cached.storedAt <= options.maxStaleMs) return cached.jobs;
       if (cached && cached.expiresAt > this.clock() && cached.writeVersion === this.writeVersion) return cached.jobs;
       // Single-flight: concurrent identical lineage reads share one recursive query.
-      const running = this.descendantInFlight.get(parentThreadId);
+      const running = this.descendantInFlight.get(cacheKey);
       if (running) return running;
-      const read = this.readLineage(parentThreadId).finally(() => { if (this.descendantInFlight.get(parentThreadId) === read) this.descendantInFlight.delete(parentThreadId); });
-      this.descendantInFlight.set(parentThreadId, read);
+      const read = this.readLineage(parentThreadId, includeReports).finally(() => { if (this.descendantInFlight.get(cacheKey) === read) this.descendantInFlight.delete(cacheKey); });
+      this.descendantInFlight.set(cacheKey, read);
       return read;
     }
-    const jobs = await this.store.jobsForList(100, false); const threadIds = new Set([parentThreadId]); const descendants: AgentJob[] = [];
+    const jobs = await this.store.jobsForList(100, true, includeReports); const threadIds = new Set([parentThreadId]); const descendants: AgentJob[] = [];
     let added = true;
     while (added) { added = false; for (const job of jobs) {
       if (descendants.includes(job) || !job.parentThreadId || !threadIds.has(job.parentThreadId)) continue;
@@ -251,27 +253,28 @@ export class AgentStateService {
     return descendants.sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  private async readLineage(parentThreadId: string): Promise<AgentJob[]> {
+  private async readLineage(parentThreadId: string, includeReports: boolean): Promise<AgentJob[]> {
     const startedAt = this.writeVersion;
-    const persisted = await this.store.lineageForParentThread!(parentThreadId, 100);
+    const cacheKey = `${ parentThreadId }:${ includeReports }`;
+    const persisted = await this.store.lineageForParentThread!(parentThreadId, 100, includeReports);
     const jobs = persisted.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt);
     // Always remember the read, tagged with the write version it started at: strict readers still reject
     // it once any write overtook it (version mismatch), tolerant readers may reuse it for maxStaleMs.
-    if (this.descendantReads.size >= 128 && !this.descendantReads.has(parentThreadId)) this.descendantReads.delete(this.descendantReads.keys().next().value!);
-    this.descendantReads.set(parentThreadId, { expiresAt: this.clock() + 6_000, storedAt: this.clock(), writeVersion: startedAt, jobs });
+    if (this.descendantReads.size >= 128 && !this.descendantReads.has(cacheKey)) this.descendantReads.delete(this.descendantReads.keys().next().value!);
+    this.descendantReads.set(cacheKey, { expiresAt: this.clock() + 6_000, storedAt: this.clock(), writeVersion: startedAt, jobs });
     for (const job of jobs) this.cache.jobs.set(job.jobId, job);
     this.trimTerminalCache();
     return jobs;
   }
 
-  async list(limit = 25, includeFinished = true): Promise<AgentJob[]> {
+  async list(limit = 25, includeFinished = true, includeReports = false): Promise<AgentJob[]> {
     await this.ready();
     const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit) || 25));
-    const cacheKey = `${ safeLimit }:${ includeFinished }`;
+    const cacheKey = `${ safeLimit }:${ includeFinished }:${ includeReports }`;
     const readVersion = this.writeVersion;
     const cached = this.listSnapshots.get(cacheKey);
     if (cached?.writeVersion === this.writeVersion) return this.cloneJobs(cached.jobs);
-    const compact = await this.store.jobsForList(safeLimit, includeFinished);
+    const compact = await this.store.jobsForList(safeLimit, includeFinished, includeReports);
     // Compact rows are presentation-only: never cache or persist them as whole jobs.
     const jobs = compact.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt).sort((a, b) => b.createdAt - a.createdAt);
     const active = jobs.filter(job => ['running', 'parked'].includes(job.status));
