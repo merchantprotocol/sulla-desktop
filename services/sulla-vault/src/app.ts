@@ -16,6 +16,7 @@ import { CloudVaultSyncRunner } from './browserEnvelope/syncRunner.js';
 import { DomainVaultSyncCodecProvider } from './browserEnvelope/DomainVaultSyncCodecProvider.js';
 import { FilesCloudEscrowService, registerFilesCloudEscrowRoute } from './filesCloudEscrow.js';
 import { PostgresVaultHealthRepository } from './repositories/PostgresVaultHealthRepository.js';
+import type { VaultHealthCheck } from './health/VaultHealthCheck.js';
 import { BrokerExecutionRoutes } from './http/BrokerExecutionRoutes.js';
 import { BrokerItemRoutes } from './http/BrokerItemRoutes.js';
 import { DesktopControlRoutes } from './http/DesktopControlRoutes.js';
@@ -41,6 +42,8 @@ export interface VaultApplicationOptions {
   callInstrumentation?: VaultCallInstrumentation;
   admissionController?: BrokerAdmissionController;
   buildCommitSha?: string;
+  /** What /healthz consults; production passes a started DatabaseHealthMonitor so health never waits on the pool. */
+  healthCheck?: VaultHealthCheck;
 }
 
 /**
@@ -86,7 +89,7 @@ export class VaultApplication {
     callInstrumentation.register(app);
     new VaultRequestPipeline(config, callInstrumentation, admissionController).register(app);
     new DesktopControlRoutes(
-      config, localAuthority, filesKeyBundleAuthority, new PostgresVaultHealthRepository(db), requests,
+      config, localAuthority, filesKeyBundleAuthority, this.options.healthCheck ?? new PostgresVaultHealthRepository(db), requests,
       this.options.buildCommitSha ?? 'unknown',
     ).register(app);
     const activity = new HumanActivityRoutes(localAuthority, repositories.humanActivity, new AuditMetadataSanitizer(), requests);

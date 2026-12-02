@@ -300,7 +300,7 @@ export class FilesApplication {
     // Pass the live config, never config.userId: Vault unlock re-owns Files after the app is built.
     new FuseReadRoutes(accessGate, fuseTree, new FuseTreeSnapshotCache(fuseTree, config), managers.fuseExperiment, config).register(app);
     fuseFiles.register(app);
-    new FuseContentRoutes(db, config, store, accessGate, managers, versionWriter, transactions, fuseWrites, textMerger, automergeTexts, liveText, requestAudit, contentReadFailures, core.metrics).register(app);
+    new FuseContentRoutes(db, config, store, accessGate, managers, versionWriter, transactions, fuseWrites, liveText, requestAudit, contentReadFailures, core.metrics).register(app);
     new FuseMetadataRoutes(db, accessGate, transactions, new FileMetadataRepository(db)).register(app);
     const fileLocator = new FileLocatorRepository(db);
     new FileResolveRoutes(accessGate, fileLocator).register(app);

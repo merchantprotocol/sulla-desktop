@@ -22,14 +22,19 @@ export class LiveTextRoutes {
       await this.access.visibleVersion(request,file,file.current_version_id);
       let editable=true;try{await this.access.requireFile(request,file.id,'edit')}catch(error){if((error as HttpError).status!==403)throw error;editable=false;}
       const actor=this.access.identity(request);
+      await this.live.open(request,file);
       if(editable)this.live.authorize(file.id,request);
-      if(!live.has(file.id)) await this.live.open(request,file);
       const peer=live.join(file.id,{owner:this.live.owner(request),editable,name:actor.agentId??actor.jobId??actor.userId,kind:actor.agentId||actor.jobId?'agent':'user'});
       response.json({...peer,versionId:file.current_version_id,events:`${liveBase(file.id)}/${peer.peerId}/events`});
     }catch(error){next(error)}});
     app.post('/v1/files/:id/live/:peerId/sync',async(request:RequestWithIdentity,response,next)=>{try{await this.live.peer(request);const p=live.peer(request.params.id,request.params.peerId);const message=request.body?.message;if(typeof message!=='string'||message.length>12*1024*1024)throw new HttpError(400,'Invalid sync message');
       // Live versions are attributed to the last peer that actually sent changes, not the last one to sync.
-      if(p.editable&&Automerge.decodeSyncMessage(Buffer.from(message,'base64')).changes.length){await this.access.requireFile(request,request.params.id,'edit');this.live.authorize(request.params.id,request);}response.json({message:live.receive(request.params.id,request.params.peerId,Buffer.from(message,'base64'),p.editable)});}catch(error){next(error)}});
+      const frame=Buffer.from(message,'base64');
+      const writer=p.editable&&Automerge.decodeSyncMessage(frame).changes.length>0;
+      if(writer)await this.access.requireFile(request,request.params.id,'edit');
+      const reply=live.receive(request.params.id,request.params.peerId,frame,p.editable);
+      if(writer)this.live.authorize(request.params.id,request);
+      response.json({message:reply});}catch(error){next(error)}});
     app.get('/v1/files/:id/live/:peerId/events',async(request:RequestWithIdentity,response,next)=>{try{await this.live.peer(request);response.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});response.flushHeaders();
       let delivery=Promise.resolve();
       const unsubscribe=live.subscribe(request.params.id,request.params.peerId,event=>{delivery=delivery.then(async()=>{await this.live.peer(request);response.write(`data: ${JSON.stringify(event)}\n\n`);}).catch(()=>{response.end();});});

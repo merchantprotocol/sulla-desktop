@@ -263,6 +263,7 @@ import { canContinue } from '../../models/RunState';
 import { AttachmentService } from '../../services/AttachmentService';
 import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
 import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
+import { PENDING_THREAD_RESTORE } from '../../services/ThreadDbRestore';
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import type { SuggestedUseCase, SuggestedUseCaseType, UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
@@ -303,7 +304,7 @@ const remoteTransport: RemoteChatTransport = {
 };
 const remoteChat = new RemoteChatSession(controller, remoteTransport, text => {
   if (draft.value.trim() === text) draft.value = '';
-}, () => tabActive?.value !== false);
+}, () => tabActive?.value !== false, inject(PENDING_THREAD_RESTORE, null));
 const statusRunActive = computed(() => remoteChat.remote.value ? remoteChat.running.value : controller.isRunning.value);
 // The status line, glow and typing bubble share one rule: this chat's own turn or any working sub-agent.
 const isRunActive = computed(() => ComposerGlow.isRunning(statusRunActive.value, threadActivity?.projection.value.agents ?? []));

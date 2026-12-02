@@ -10,12 +10,12 @@ export class FuseWriteRepository {
   constructor(private readonly db:Pick<pg.Pool, 'query'>) {}
 
   /** A trashed file still holding (collection, path), locked so a create can revive it. */
-  async lockTrashedAt(client:pg.PoolClient, collectionId:string, path:string):Promise<{ id:string } | undefined> {
-    return (await client.query('SELECT id FROM files WHERE collection_id=$1 AND path=$2 AND deleted_at IS NOT NULL FOR UPDATE', [collectionId, path])).rows[0];
+  async lockTrashedAt(client:pg.PoolClient, collectionId:string, path:string):Promise<{ id:string; current_version_id:string } | undefined> {
+    return (await client.query('SELECT id,current_version_id FROM files WHERE collection_id=$1 AND path=$2 AND deleted_at IS NOT NULL FOR UPDATE', [collectionId, path])).rows[0];
   }
 
   async describeNewFolders(client:pg.PoolClient, collectionId:string, paths:string[], description:string):Promise<void> {
-    await client.query(`UPDATE file_folders SET description=$3,updated_at=NOW() WHERE collection_id=$1 AND path=ANY($2::text[]) AND description IS NULL`, [collectionId, paths, description]);
+    await client.query(`UPDATE file_folders SET description=$3,metadata_revision=metadata_revision+1,updated_at=NOW() WHERE collection_id=$1 AND path=ANY($2::text[]) AND description IS NULL AND deleted_at IS NULL`, [collectionId, paths, description]);
   }
 
   async folderHasLiveFiles(client:pg.PoolClient, collectionId:string, folderPath:string):Promise<boolean> {
@@ -29,6 +29,10 @@ export class FuseWriteRepository {
   /** A live version of the file, read before a mount write (outside any transaction). */
   async liveVersion(versionId:string, fileId:string):Promise<{ id:string; parent_version_id:string | null } | undefined> {
     return (await this.db.query('SELECT id,parent_version_id FROM file_versions WHERE id=$1 AND file_id=$2 AND NOT deleted', [versionId, fileId])).rows[0];
+  }
+
+  async lockReplacementFiles(client:pg.PoolClient, fileIds:string[]):Promise<void> {
+    await client.query('SELECT id FROM files WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [fileIds]);
   }
 
   async trash(client:pg.PoolClient, fileId:string):Promise<void> {

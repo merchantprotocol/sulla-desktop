@@ -30,6 +30,10 @@ export class FileMetadataRepository {
     await client.query(`UPDATE ${table} SET metadata=$2,metadata_revision=metadata_revision+1,updated_at=NOW() WHERE id=$1`, [id, metadata]);
   }
 
+  async lockRow(client:pg.PoolClient, table:MetadataTable, id:string):Promise<void> {
+    await client.query(`SELECT id FROM ${table} WHERE id=$1 FOR UPDATE`, [id]);
+  }
+
   async row(client:pg.PoolClient, table:MetadataTable, id:string):Promise<any> {
     return (await client.query(`SELECT * FROM ${table} WHERE id=$1`, [id])).rows[0];
   }

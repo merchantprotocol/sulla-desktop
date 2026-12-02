@@ -23,7 +23,7 @@ export interface DecisionCardBackfillTargets {
  * Gives every live decision its one chat card, including decisions saved
  * before the card outbox existed whose old best-effort card send failed.
  * It writes an outbox entry only for a live decision that has none, so it is
- * safe to run on startup, every sweep, on conversation open and when an open
+ * safe to run on startup, every sweep and when an open
  * question is reused; settled history is never put back in chat. Delivery
  * then goes through the normal outbox replay, which the transcript
  * deduplicates by decision id.

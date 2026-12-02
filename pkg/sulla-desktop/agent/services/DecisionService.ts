@@ -341,9 +341,9 @@ export class DecisionService {
 
   async listForConversation(conversationId: string, before?: { at: number; id: string }): Promise<DecisionRecord[]> {
     if (!conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
-    await this.reconcileExpired();
     await this.pendingDecisions.preserveAncestry(conversationId);
-    // reconcileExpired above gave live decisions their missing cards; retry any card that has not reached this conversation yet.
+    await this.expireReadScope({ conversationId });
+    // Global recovery backfills legacy cards; opening a chat retries only its own outbox.
     await this.replayCards(conversationId);
     return this.reconcileVisibleApprovals(await this.pendingDecisions.listForConversation(conversationId, before));
   }
@@ -494,8 +494,23 @@ export class DecisionService {
   }
 
   async list(): Promise<DecisionRecord[]> {
-    await this.reconcileExpired();
+    const ranked = await this.decisions.listRecent();
+    const now = Date.now();
+    const ids = ranked.filter(record =>
+      ['pending', 'deferred'].includes(record.status) &&
+      !(record.kind === 'question' && record.payload?.answerRoute === 'inbox') &&
+      (!this.publishApprovals.isPublishApproval(record) || record.expiresAt <= now),
+    ).map(record => record.id);
+    if (ids.length === 0) return ranked;
+
+    await this.expireReadScope({ ids }, now);
+    // Expiry can reorder the list and promote an unseen row across the cap.
+    // Re-read even if our UPDATE lost a race to the sweeper or settlement.
     return this.decisions.listRecent();
+  }
+
+  private async expireReadScope(scope: NonNullable<Parameters<PendingDecisionRepository['expireOpenDecisions']>[2]>, now = Date.now()): Promise<void> {
+    for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, now, scope)) this.changed(record);
   }
 
   async resolve(response: DecisionResponse, actor: DecisionActor): Promise<{ settled: boolean; conversationId?: string; reason?: string; late?: boolean; closed?: boolean }> {

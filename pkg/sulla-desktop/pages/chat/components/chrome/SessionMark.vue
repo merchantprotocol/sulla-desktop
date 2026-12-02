@@ -32,7 +32,7 @@ const titleEl = ref<HTMLElement | null>(null);
 
 function commit(): void {
   const next = (titleEl.value?.textContent || '').trim() || 'New chat';
-  controller.renameThread(next);
+  controller.renameByHuman(next);
   titleEl.value?.blur();
 }
 </script>
