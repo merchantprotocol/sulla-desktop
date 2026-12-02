@@ -238,6 +238,7 @@ describe('BudgetWorkerAdmission', () => {
 
     expect(completed).toHaveLength(3);
     expect(parentCompleted).toBe(true);
+    expect(peak).toBe(2); // Both child slots are usable while the parent container is parked.
     expect(peak).toBeLessThanOrEqual(2);
     expect(admission.reserved('containers')).toBe(0);
   }, 3_000);
