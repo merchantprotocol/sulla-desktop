@@ -4,6 +4,8 @@
 
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
+const MAX_PROJECTION_SNAPSHOT_AGE_MS = 30_000;
+
 interface AgentStateReadStore {
   jobsForList(limit: number, includeFinished: boolean, includeReports?: boolean): Promise<AgentJob[]>;
   jobsForProjection?(recentMs: number, options?: { liveChildren?: boolean }): Promise<AgentJob[]>;
@@ -14,10 +16,12 @@ interface AgentStateReadStore {
 export class AgentStateReadSnapshots {
   private readonly listSnapshots = new Map<string, { writeVersion: number; jobs: AgentJob[] }>();
   private readonly projectionSnapshots = new Map<string, { writeVersion: number; expiresAt: number; jobs: AgentJob[] }>();
+  private readonly projectionReads = new Map<string, { writeVersion: number; promise: Promise<AgentJob[]> }>();
   private rosterSnapshot?: { writeVersion: number; jobs: AgentJob[] };
 
   constructor(private readonly store: AgentStateReadStore, private readonly clock: () => number,
-    private readonly currentWriteVersion: () => number, private readonly deriveStatus: (job: AgentJob) => AgentJob) {}
+    private readonly currentWriteVersion: () => number, private readonly deriveStatus: (job: AgentJob) => AgentJob,
+    private readonly maxProjectionAgeMs = MAX_PROJECTION_SNAPSHOT_AGE_MS) {}
 
   async jobsForProjection(recentMs: number, options: { liveChildren?: boolean } = {}): Promise<AgentJob[]> {
     const boundedRecentMs = Math.max(0, Math.trunc(recentMs) || 0);
@@ -27,14 +31,33 @@ export class AgentStateReadSnapshots {
     const version = this.currentWriteVersion();
     const cached = this.projectionSnapshots.get(key);
     if (cached?.writeVersion === version && now < cached.expiresAt) return this.clone(cached.jobs);
-    const rows = this.store.jobsForProjection
-      ? await this.store.jobsForProjection(boundedRecentMs, { liveChildren })
-      : await this.store.jobsForList(100, true);
-    const jobs = rows.map(job => this.deriveStatus(job));
-    const expiresAt = jobs.filter(job => !['running', 'parked'].includes(job.status))
-      .reduce((expiry, job) => Math.min(expiry, (job.finishedAt ?? job.createdAt) + boundedRecentMs), Number.POSITIVE_INFINITY);
-    if (this.currentWriteVersion() === version) this.rememberProjection(key, jobs, expiresAt, version);
-    return this.clone(jobs);
+    const inFlight = this.projectionReads.get(key);
+    if (inFlight?.writeVersion === version) return this.clone(await inFlight.promise);
+
+    const read = (async() => {
+      const rows = this.store.jobsForProjection
+        ? await this.store.jobsForProjection(boundedRecentMs, { liveChildren })
+        : await this.store.jobsForList(100, true);
+      const jobs = rows.map(job => this.deriveStatus(job));
+      // A write that completed during the query makes these rows stale. Return them only to
+      // callers already waiting on this read; never let them replace the newer version's cache.
+      // The publisher's queued trailing snapshot will read the current version without retrying
+      // indefinitely under sustained write traffic.
+      const refreshedAt = this.clock();
+      const terminalExpiry = jobs.filter(job => !['running', 'parked'].includes(job.status))
+        .reduce((expiry, job) => {
+          const expiresAt = (job.finishedAt ?? job.createdAt) + boundedRecentMs;
+          // Old ancestors and stranded-manager children can remain in this result because of
+          // lineage/liveChildren, not because they are still inside the recent-terminal window.
+          return expiresAt > refreshedAt ? Math.min(expiry, expiresAt) : expiry;
+        }, Number.POSITIVE_INFINITY);
+      const fallbackExpiry = refreshedAt + Math.max(0, Math.trunc(this.maxProjectionAgeMs));
+      if (this.currentWriteVersion() === version) this.rememberProjection(key, jobs, Math.min(terminalExpiry, fallbackExpiry), version);
+      return jobs;
+    })();
+    this.projectionReads.set(key, { writeVersion: version, promise: read });
+    try { return this.clone(await read) }
+    finally { if (this.projectionReads.get(key)?.promise === read) this.projectionReads.delete(key) }
   }
 
   async jobsForRoster(): Promise<AgentJob[]> {

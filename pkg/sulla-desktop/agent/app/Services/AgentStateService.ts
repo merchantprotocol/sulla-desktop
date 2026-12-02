@@ -327,6 +327,9 @@ export class AgentStateService {
     return stoppedIds;
   }
 
+  /** Publish transient derived state without invalidating the durable agent_jobs snapshots. */
+  notifyPresentationChange(): void { this.emitChange(); }
+  /** Invalidate durable reads after a direct agent_jobs write outside this service's mutation path. */
   touch(): void { this.writeVersion++; this.emitChange(); }
   async commit(job: AgentJob): Promise<void> {
     await this.mutateJob(job.jobId, () => job);

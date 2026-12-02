@@ -162,7 +162,9 @@ describe('AgentStatePublisher', () => {
     vi.setSystemTime(new Date(10_000));
     const activity = RunActivity;
     const jobId = 'meter-job-s1-test';
-    const states = new AgentStateService(new PublisherStore([makeJob(jobId, 'worker-thread')]), { jobs: new Map() });
+    const store = new PublisherStore([makeJob(jobId, 'worker-thread')]);
+    const durableReads = vi.spyOn(store, 'jobsForList');
+    const states = new AgentStateService(store, { jobs: new Map() });
     const taskActivity = new AgentTaskActivityProjector(activity, () => Date.now());
     const projector = new AgentStateProjector(states, { latest: async() => null }, () => Date.now(), {}, taskActivity);
     const publisher = new AgentStatePublisher(states, projector, 10, activity, 1_000);
@@ -204,6 +206,7 @@ describe('AgentStatePublisher', () => {
     const secondRow = send.mock.calls[1][1].rows.find((row: any) => row.jobId === jobId);
     expect(secondRow.actionCount).toBe(6);
     expect(secondRow.lastAction.label).toBe('bash');
+    expect(durableReads).toHaveBeenCalledTimes(1);
     publisher.dispose();
     activity.end(`${ jobId }#0`);
   });

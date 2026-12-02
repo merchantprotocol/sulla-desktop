@@ -58,7 +58,7 @@ export class ReportProgressWorker extends BaseTool {
     try {
       await agentJobProvider.blockerDecisions.publish(result, threadId, String((this.state as any)?.metadata?.wsChannel ?? 'sulla-desktop'));
     } catch {
-      agentJobProvider.states.touch();
+      agentJobProvider.states.notifyPresentationChange();
       return {
         successBoolean: false,
         responseString: 'Check-in recorded, but its blocker decision could not be published. Retry report_progress.',
@@ -66,7 +66,7 @@ export class ReportProgressWorker extends BaseTool {
       };
     }
 
-    agentJobProvider.states.touch();
+    agentJobProvider.states.notifyPresentationChange();
 
     return {
       successBoolean: true,

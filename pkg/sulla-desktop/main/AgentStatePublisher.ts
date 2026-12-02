@@ -40,7 +40,7 @@ export class AgentStatePublisher {
     });
     ipcMain.handle(AGENT_STATE_SNAPSHOT_CHANNEL, () => this.snapshot());
     this.unsubscribe = this.states.onChange(() => this.schedule());
-    this.unsubscribeModels = AgentModelStatusRegistry.onChange(() => this.states.touch());
+    this.unsubscribeModels = AgentModelStatusRegistry.onChange(() => this.states.notifyPresentationChange());
     this.unsubscribeActivity = this.activity.onChange(() => this.scheduleActivityTouch());
   }
 
@@ -54,7 +54,7 @@ export class AgentStatePublisher {
       if (this.disposed || !this.activityDirty) return;
       this.activityDirty = false;
       this.lastActivityTouchAt = Date.now();
-      this.states.touch();
+      this.states.notifyPresentationChange();
     }, delay);
   }
 
