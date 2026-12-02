@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import type { RequestOptions as HttpsRequestOptions } from 'node:https';
 import { gzipSync } from 'node:zlib';
 
@@ -27,6 +28,7 @@ import type { LocalAuthorityHost } from '../src/localAuthority/LocalAuthorityHos
 import type { BrokerStreamSink, PreparedBrokerRequest } from '../src/localAuthority/LocalAuthorityTypes.js';
 import { CallTimeline, VaultCallMetrics } from '../src/observability/CallTimeline.js';
 import { VaultVitals } from '../src/observability/VaultVitals.js';
+import { AdmissionController } from '../src/http/AdmissionController.js';
 
 class SyntheticSaturatedPool extends EventEmitter {
   totalCount = 1;
@@ -121,14 +123,7 @@ class SyntheticStreamHarness {
     chunks: readonly Buffer[],
   ) {
     this.chunks = chunks;
-    this.response = new EventEmitter() as IncomingMessage;
-    Object.assign(this.response, {
-      statusCode,
-      headers: responseHeaders,
-      pause: () => undefined,
-      resume: () => undefined,
-      destroy: () => this.response,
-    });
+    this.response = new SyntheticIncomingMessage(statusCode, responseHeaders, this.chunks) as unknown as IncomingMessage;
     Object.assign(this.request, {
       destroy: (error?: Error) => {
         if (error && !this.requestDestroyed) {
@@ -164,10 +159,6 @@ class SyntheticStreamHarness {
             this.onRequestError = hooks.onError;
             hooks.onRequest(this.request);
             hooks.onResponse(this.request, this.response);
-            setImmediate(() => {
-              for (const chunk of this.chunks) this.response.emit('data', chunk);
-              this.response.emit('end');
-            });
           },
         },
       },
@@ -185,6 +176,7 @@ class SyntheticStreamHarness {
       start: (status, headers) => { this.result.status = status; this.result.responseHeaders = headers; },
       write: chunk => { output.push(Buffer.from(chunk)); return true; },
       onceDrain: () => undefined,
+      reserveResponseBytes: () => true,
       end: () => undefined,
       destroy: error => { this.result.destroyError = error; },
       onAbort: () => undefined,
@@ -199,6 +191,26 @@ class SyntheticStreamHarness {
     }
     this.result.output = Buffer.concat(output);
     return this.result;
+  }
+}
+
+class SyntheticIncomingMessage extends Readable {
+  private chunkIndex = 0;
+
+  constructor(
+    public readonly statusCode: number,
+    public readonly headers: IncomingMessage['headers'],
+    private readonly chunks: readonly Buffer[],
+  ) {
+    super({ highWaterMark: 16 * 1024 });
+  }
+
+  _read(): void {
+    if (this.chunkIndex < this.chunks.length) {
+      this.push(this.chunks[this.chunkIndex++]);
+      return;
+    }
+    this.push(null);
   }
 }
 
@@ -249,7 +261,11 @@ describe('vault call observability', () => {
     await completed;
     timeline.finish(200);
 
-    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as Record<string, unknown>;
+    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as {
+      upstreamSocketAssignmentMs: number;
+      upstreamSocketAssignmentOutcomes: unknown;
+      upstreamHeadersMs: number;
+    };
     expect(payload.upstreamSocketAssignmentMs).toBeGreaterThanOrEqual(10);
     expect(payload.upstreamSocketAssignmentOutcomes).toEqual([{ attempt: 1, outcome: 'assigned' }]);
     expect(payload.upstreamHeadersMs).toBeLessThan(payload.upstreamSocketAssignmentMs);
@@ -373,16 +389,12 @@ describe('vault call observability', () => {
     // risk: availability/data integrity — compressed provider streams must reach clients intact.
     const compressedBody = gzipSync(Buffer.from('{"content":"synthetic compressed response"}'));
     let upstreamHeaders: Record<string, string> | undefined;
-    const upstreamRequest = new EventEmitter() as ClientRequest;
-    const upstreamResponse = new EventEmitter() as IncomingMessage;
-    Object.assign(upstreamResponse, {
-      statusCode: 200,
-      headers: {
-        'content-type': 'application/json',
-        'content-encoding': 'gzip',
-        'content-length': String(compressedBody.byteLength),
-      },
-    });
+    const upstreamRequest = Object.assign(new EventEmitter(), { destroy: () => upstreamRequest }) as unknown as ClientRequest;
+    const upstreamResponse = new SyntheticIncomingMessage(200, {
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': String(compressedBody.byteLength),
+    }, [compressedBody]) as unknown as IncomingMessage;
 
     const host = {
       generation: 4,
@@ -398,10 +410,6 @@ describe('vault call observability', () => {
             upstreamHeaders = options.headers;
             hooks.onRequest(upstreamRequest);
             hooks.onResponse(upstreamRequest, upstreamResponse);
-            setImmediate(() => {
-              upstreamResponse.emit('data', compressedBody);
-              upstreamResponse.emit('end');
-            });
           },
         },
       },
@@ -424,6 +432,7 @@ describe('vault call observability', () => {
       start: (_status, headers) => { responseHeaders = headers; },
       write: chunk => { outputChunks.push(Buffer.from(chunk)); return true; },
       onceDrain: () => undefined,
+      reserveResponseBytes: () => true,
       end: () => undefined,
       destroy: error => { throw error; },
       onAbort: () => undefined,
@@ -642,8 +651,14 @@ describe('vault call observability', () => {
     // risk: diagnosis — periodic telemetry must expose every resource dimension needed to locate stalls.
     const lines: string[] = [];
     const metrics = new VaultCallMetrics();
+    const admission = new AdmissionController({
+      budgetBytes: 10_000,
+      rssBytes: () => 123,
+      eventLoopLagP99Ms: () => 75,
+      eventLoopLagThresholdMs: 1_000,
+    });
     metrics.start(true);
-    const sampler = new VaultVitals({ totalCount: 3, idleCount: 2, waitingCount: 1 }, metrics, line => lines.push(line), 20).start();
+    const sampler = new VaultVitals({ totalCount: 3, idleCount: 2, waitingCount: 1 }, metrics, line => lines.push(line), 20, admission).start();
     vitals.push(sampler);
     await new Promise(resolve => setTimeout(resolve, 45));
     sampler.stop();
@@ -655,10 +670,17 @@ describe('vault call observability', () => {
     for (const key of [
       'eventLoopLagP50Ms', 'eventLoopLagP99Ms', 'eventLoopLagMaxMs', 'inFlightCalls', 'inFlightStreams',
       'pgPoolTotal', 'pgPoolIdle', 'pgPoolWaiting', 'cpuUserMs', 'cpuSystemMs', 'rssBytes', 'heapUsedBytes',
-      'openSockets', 'activeHandles',
+      'memoryBudgetBytes', 'reservedBytes', 'admissionInFlightCount', 'admissionRejectedCount',
+      'admissionEventLoopLagP99Ms', 'admissionEventLoopLagThresholdMs', 'openSockets', 'activeHandles',
     ]) expect(payload).toHaveProperty(key);
     expect(payload.inFlightCalls).toBe(1);
     expect(payload.inFlightStreams).toBe(1);
     expect(payload.pgPoolWaiting).toBe(1);
+    expect(payload).toMatchObject({
+      memoryBudgetBytes: 10_000,
+      rssBytes: 123,
+      admissionEventLoopLagP99Ms: 75,
+      admissionEventLoopLagThresholdMs: 1_000,
+    });
   });
 });

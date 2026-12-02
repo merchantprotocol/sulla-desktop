@@ -18,6 +18,8 @@ import { VaultRepositories } from './repositories/VaultRepositories.js';
 import { VaultProfileSessionFactory } from './profiles/VaultProfileSessionFactory.js';
 import { VaultCallInstrumentation } from './observability/VaultCallInstrumentation.js';
 import { VaultVitals } from './observability/VaultVitals.js';
+import { EventLoopLagMonitor } from './observability/EventLoopLagMonitor.js';
+import { AdmissionController } from './http/AdmissionController.js';
 
 class VaultStartup {
   private readonly failureReporter = new StartupFailureReporter();
@@ -42,12 +44,19 @@ class VaultStartup {
       const profileSessions = new VaultProfileSessionFactory(db, config.profileProvisioningEnabled ?? false);
       const repositories = new VaultRepositories(profileSessions.legacy());
       await untilDatabaseReady('desktop account', () => ensureDesktopAccount(db, config, repositories));
+
+      startupStage = 'startup';
       const localAuthority = new LocalVaultAuthority(db, config, undefined, repositories);
       const buildCommitSha = process.env.SULLA_VAULT_COMMIT_SHA ?? 'unknown';
       const callInstrumentation = new VaultCallInstrumentation();
+      const eventLoopLag = new EventLoopLagMonitor();
+      const admissionController = new AdmissionController({
+        budgetBytes: config.brokerMemoryBudgetBytes,
+        eventLoopLagP99Ms: () => eventLoopLag.p99Ms(),
+        eventLoopLagThresholdMs: config.brokerEventLoopLagThresholdMs,
+      });
 
-      startupStage = 'startup';
-      const app = createApp(db, config, { localAuthority, callInstrumentation, buildCommitSha });
+      const app = createApp(db, config, { localAuthority, callInstrumentation, admissionController, buildCommitSha });
       // Background, batched, lock-free sweep of legacy agent-use rows; failures retry on next start.
       void new LegacyOutboundAuditPruner(repositories.legacyAudit).prune().catch((error) => console.warn(`sulla-vault: audit row cleanup stopped (${ (error as Error).message }); it resumes on next start`));
 
@@ -61,7 +70,7 @@ class VaultStartup {
       startupStage = 'startup';
       const server = https.createServer({ cert: certificate, key: privateKey }, app);
       callInstrumentation.attach(server);
-      const vitals = new VaultVitals(db, callInstrumentation.metrics).start();
+      const vitals = new VaultVitals(db, callInstrumentation.metrics, undefined, 10_000, admissionController, eventLoopLag).start();
       console.info(`[VaultBuildIdentity] ${ JSON.stringify({ commitSha: buildCommitSha }) }`);
 
       startupStage = 'listen';
