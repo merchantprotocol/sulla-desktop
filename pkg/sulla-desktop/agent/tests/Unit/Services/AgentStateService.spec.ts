@@ -21,6 +21,7 @@ class InMemoryAgentStateStore implements AgentStateStore {
   readonly durable = new Map<string, AgentJob>();
   readonly observedActivity: Array<number | null> = [];
   liveJobs?: AgentStateStore['liveJobs'];
+  jobsForRoster?: AgentStateStore['jobsForRoster'];
   jobsForParentThread?: AgentStateStore['jobsForParentThread'];
   jobsForProjection?: (recentMs: number) => Promise<AgentJob[]>;
   lineageForParentThread?: (parentThreadId: string, limit?: number) => Promise<AgentJob[]>;
@@ -225,7 +226,7 @@ describe('authoritative live agent state', () => {
     const history = vi.spyOn(store, 'allJobs');
     expect((await states.jobsForParentThread('p')).map(item => item.jobId)).toEqual(['a']);
     expect(store.jobsForParentThread).toHaveBeenCalledWith('p');
-    expect(history).toHaveBeenCalledTimes(1); // only the fake's own filter, not a states.jobs() refresh
+    expect(history).toHaveBeenCalledTimes(1); // only the fake's own filter, not a service-level refresh
   });
 
   it('shares an outstanding history refresh and permits another after it settles', async() => {
@@ -295,12 +296,11 @@ describe('authoritative live agent state', () => {
     expect(lineage).toHaveBeenCalledTimes(2);
   });
 
-  it('bounds settled cache history while preserving complete reads and parked work', async() => {
+  it('bounds settled cache history while keeping active work in the hot cache', async() => {
     const finished = Array.from({ length: 105 }, (_, index) => job(`done-${ index }`, [], { status: 'completed', createdAt: index }));
     const parked = job('parked', [task({ status: 'parked' })], { status: 'parked' });
-    const { states, cache } = harness([...finished, parked, job('live', [task()])]);
-    const all = await states.jobs();
-    expect(all).toHaveLength(107);
+    const { states, cache } = harness([]);
+    for (const candidate of [...finished, parked, job('live', [task()])]) await states.create(candidate);
     expect(cache.jobs.size).toBe(102);
     expect(cache.jobs.has('done-0')).toBe(false);
     expect(cache.jobs.has('parked')).toBe(true);
@@ -401,7 +401,7 @@ describe('authoritative live agent state', () => {
     // risk: job and task status contradictions lie in every fleet view
     const contradictory = job('contradiction', [task({ status: 'error', summary: 'failed child' })]);
     const { store, states } = harness([contradictory]);
-    const [derived] = await states.jobs();
+    const [derived] = await states.refreshLive();
     expect(derived.status).toBe('failed');
     expect(store.durable.get('contradiction')?.status).toBe('failed');
     const snapshot = await new AgentStateProjector(states, new EmptyTelemetry(), () => 10_000).snapshot();
@@ -415,7 +415,7 @@ describe('authoritative live agent state', () => {
     const failed = job('failed-result', [task({ status: 'error', completion: failedResult })]);
     const completed = job('completed-result', [task({ status: 'error', completion: completedResult })]);
     const { states, store } = harness([failed, completed]);
-    const derived = await states.jobs();
+    const derived = await states.refreshLive();
     expect(derived.find(candidate => candidate.jobId === 'failed-result')?.status).toBe('failed');
     expect(derived.find(candidate => candidate.jobId === 'completed-result')?.status).toBe('completed');
     store.jobsForProjection = async() => [completed];
@@ -501,14 +501,14 @@ describe('authoritative live agent state', () => {
     let release!: () => void;
     states.setReadiness(new Promise<void>(resolve => { release = resolve; }));
     let settled = false;
-    const read = states.jobs().then(value => { settled = true; return value; });
+    const read = states.refreshLive().then(value => { settled = true; return value; });
     await Promise.resolve();
     expect(settled).toBe(false);
     release();
     expect((await read).map(candidate => candidate.jobId)).toEqual(['startup-gate']);
 
     states.setReadiness(Promise.reject(new Error('reconcile failed')));
-    await expect(states.jobs()).rejects.toThrow('reconcile failed');
+    await expect(states.refreshLive()).rejects.toThrow('reconcile failed');
   });
 
   it('serves the Live Agents projection from a bounded read even when runtime inventory has failed', async() => {
@@ -687,7 +687,7 @@ describe('authoritative live agent state', () => {
   it('leaves cache unchanged and emits nothing when the durable write fails', async() => {
     // risk: a failed Postgres write is advertised as live state
     const { store, cache, states } = harness([job('write-failure', [task()])]);
-    await states.jobs(); const before = structuredClone(cache.jobs.get('write-failure')); const listener = vi.fn(); states.onChange(listener);
+    await states.refreshLive(); const before = structuredClone(cache.jobs.get('write-failure')); const listener = vi.fn(); states.onChange(listener);
     vi.spyOn(store, 'replaceState').mockRejectedValueOnce(new Error('postgres unavailable'));
     await expect(states.transition('write-failure', 0, { status: 'stopped' })).rejects.toThrow('postgres unavailable');
     expect(cache.jobs.get('write-failure')).toEqual(before); expect(listener).not.toHaveBeenCalled();
@@ -695,7 +695,7 @@ describe('authoritative live agent state', () => {
 
   it('coalesces cascade stop into one committed state event', async() => {
     // risk: stop pushes duplicate or stale renderer snapshots
-    const { states, cache } = harness([job('cascade', [task()])]); await states.jobs(); const listener = vi.fn(); states.onChange(listener);
+    const { states, cache } = harness([job('cascade', [task()])]); await states.refreshLive(); const listener = vi.fn(); states.onChange(listener);
     expect(await states.stopCascade('cascade')).toEqual(['cascade']);
     expect(cache.jobs.get('cascade')).toMatchObject({ status: 'stopped', tasks: [{ status: 'stopped' }] });
     expect(listener).toHaveBeenCalledTimes(1);

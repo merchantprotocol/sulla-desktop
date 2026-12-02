@@ -41,7 +41,7 @@ class FleetTitleReader {
 }
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
-  call(input: unknown) { return this._validatedCall(input); }
+  callValidated(input: unknown) { return this._validatedCall(input); }
 }
 
 describe('AgentFleetProjectionService', () => {
@@ -188,7 +188,7 @@ describe('check_agent_jobs stall evidence', () => {
     };
     const stalled = { ...job('stalled-job', 'parent-thread', [task('stalled-thread')], 1), tasks: [{ ...task('stalled-thread'), cliStallEvidence: evidence }] };
     const fleet = new AgentFleetProjectionService(new FleetStateReader([stalled]) as any, new FleetTelemetryReader(), new FleetTitleReader() as any, () => 10_000);
-    const checked = await new CheckAgentJobsHarness(fleet).call({ jobId: 'stalled-job' });
+    const checked = await new CheckAgentJobsHarness(fleet).callValidated({ jobId: 'stalled-job' });
 
     expect(JSON.parse(checked.responseString).tasks[0].cliStallEvidence).toEqual(evidence);
   });
