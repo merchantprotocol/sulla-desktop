@@ -37,6 +37,15 @@ class FakeServersIpc implements ConversationServersIpc {
 
 const creator = () => ({ createChannel: vi.fn(async (input: { serverId: string; name: string; kind: string }) => ({ id: 'new-channel', serverId: input.serverId, name: input.name, kind: 'text' as const, private: false, memberUserIds: [] })) });
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+const publicCreateInput = (name: string) => ({
+  name,
+  visibility: 'public' as const,
+  description: '',
+  category: null,
+  discovery: 'listed' as const,
+  agentPolicy: 'off' as const,
+  a2aEnabled: false,
+});
 
 describe('ConversationServersController', () => {
   it('fills the rail with public and organization servers, once each, without opening any server', async () => {
@@ -150,8 +159,9 @@ describe('ConversationServersController', () => {
     const created: ConversationServer = { id: 'created', name: 'Created', visibility: 'public', ownerUserId: 'owner', notificationDefault: 'all' };
     ipc.servers.mockImplementation(async (orgId?: string) => (orgId ? [] : [publicServer, created]));
     const controller = new ConversationServersController(ipc, creator());
-    await expect(controller.createServer({ name: 'Open community', visibility: 'public' })).resolves.toBe(true);
-    expect(ipc.createServer).toHaveBeenCalledWith({ name: 'Open community', visibility: 'public' });
+    const input = publicCreateInput('Open community');
+    await expect(controller.createServer(input)).resolves.toBe(true);
+    expect(ipc.createServer).toHaveBeenCalledWith(input);
     await vi.waitFor(() => expect(controller.state.channels).toHaveLength(2));
     expect(controller.state.selectedServerId).toBe('created');
   });
@@ -161,10 +171,10 @@ describe('ConversationServersController', () => {
     const ipc = new FakeServersIpc();
     ipc.createServer.mockRejectedValueOnce(new Error('Server name taken'));
     const controller = new ConversationServersController(ipc, creator());
-    await expect(controller.createServer({ name: 'Taken', visibility: 'public' })).resolves.toBe(false);
+    await expect(controller.createServer(publicCreateInput('Taken'))).resolves.toBe(false);
     expect(controller.state.createServerError).toBe('Server name taken');
     expect(controller.state.creatingServer).toBe(false);
-    await expect(controller.createServer({ name: 'Free', visibility: 'public' })).resolves.toBe(true);
+    await expect(controller.createServer(publicCreateInput('Free'))).resolves.toBe(true);
   });
 
   it('creates a channel only in the selected server and only for an owner or admin', async () => {

@@ -249,7 +249,11 @@ describe('vault call observability', () => {
     await completed;
     timeline.finish(200);
 
-    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as Record<string, unknown>;
+    const payload = JSON.parse(timelineLines[0].slice('[VaultCallTiming] '.length)) as {
+      upstreamSocketAssignmentMs: number;
+      upstreamSocketAssignmentOutcomes: { attempt: number; outcome: string }[];
+      upstreamHeadersMs: number;
+    };
     expect(payload.upstreamSocketAssignmentMs).toBeGreaterThanOrEqual(10);
     expect(payload.upstreamSocketAssignmentOutcomes).toEqual([{ attempt: 1, outcome: 'assigned' }]);
     expect(payload.upstreamHeadersMs).toBeLessThan(payload.upstreamSocketAssignmentMs);
