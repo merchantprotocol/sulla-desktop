@@ -29,8 +29,10 @@ import {
 } from '@pkg/shared/plugins/PluginBridgeProtocol';
 import { PluginPartition } from '@pkg/main/plugins/PluginPartition';
 import { PluginViewRegistry, PLUGIN_VIEW_STATUS_CHANNEL, type PluginGuestContents, type PluginHostContents, type PluginViewSessions, type PluginViewScheduler } from '@pkg/main/plugins/PluginViewRegistry';
+import { PluginLifecycleService } from '@pkg/main/plugins/PluginLifecycleService';
 import type { PluginBridgeCall, PluginBridgeHandler, PluginBridgeView } from '@pkg/main/plugins/PluginBridgeHandler';
 import type { PluginSlot } from '@pkg/shared/plugins/PluginManifest';
+import { PluginBridgeHarness, PLUGIN_ID as BRIDGE_PLUGIN_ID } from './PluginBridgeHarness';
 
 const PLUGIN_ID = 'com.sulla.test-plugin';
 
@@ -292,6 +294,65 @@ describe('PluginViewRegistry', () => {
       .filter(message => message.channel === PLUGIN_BRIDGE_CHANNELS.event)
       .map(message => message.payload);
     expect(events).toEqual([{ topic: PLUGIN_BRIDGE_REVOKED_TOPIC, data: { topic: 'chat.agents' } }]);
+  });
+
+  // risk: permissions — revoking an effective grant immediately invalidates existing main-side bindings.
+  it('kills an old binding before a request can use a revoked grant', async() => {
+    const plugin = new PluginBridgeHarness();
+    let registry: PluginViewRegistry | undefined;
+    try {
+      await plugin.install(['chat.agents.read', 'chat.results.read']);
+      const binding = plugin.permissions.current(BRIDGE_PLUGIN_ID)!;
+      const sessions = new FakeSessions();
+      const host = new FakeHost();
+      const guest = new FakeGuest(sessions.createPluginSession(BRIDGE_PLUGIN_ID), host);
+      const handler = new FakeHandler();
+      registry = new PluginViewRegistry(sessions, handler, new FakeScheduler(), { warn: () => undefined }, plugin.permissions);
+      registry.bind({ viewId: 'revoked-binding', pluginId: BRIDGE_PLUGIN_ID, slot: 'chat_side_panel', threadId: 'thread-a', ...binding, guest, host });
+      await plugin.permissions.revoke(BRIDGE_PLUGIN_ID, 'chat.agents.read');
+      expect(plugin.permissions.current(BRIDGE_PLUGIN_ID)?.permissionHash).not.toBe(binding.permissionHash);
+      guest.request({ id: 'stale', method: 'chat.agents.list', params: {} });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(handler.calls).toEqual([]);
+      expect(guest.killed).toBe(true);
+    } finally {
+      registry?.closePlugin(BRIDGE_PLUGIN_ID);
+      plugin.cleanup();
+    }
+  });
+
+  // risk: permissions — an update closes the old guest and rejects any bind carrying its old version fingerprint.
+  it('closes old views and refuses their version-stale bindings after update', async() => {
+    const plugin = new PluginBridgeHarness();
+    let registry: PluginViewRegistry | undefined;
+    try {
+      await plugin.install(['chat.agents.read']);
+      const oldBinding = plugin.permissions.current(BRIDGE_PLUGIN_ID)!;
+      const sessions = new FakeSessions();
+      const host = new FakeHost();
+      const guest = new FakeGuest(sessions.createPluginSession(BRIDGE_PLUGIN_ID), host);
+      const handler = new FakeHandler();
+      registry = new PluginViewRegistry(sessions, handler, new FakeScheduler(), { warn: () => undefined }, plugin.permissions);
+      registry.bind({ viewId: 'old-version', pluginId: BRIDGE_PLUGIN_ID, slot: 'chat_side_panel', threadId: 'thread-a', ...oldBinding, guest, host });
+      const raw = plugin.fixtures.manifest({ version: '2.0.0' });
+      const files = plugin.fixtures.files(raw);
+      const manifest = plugin.validator.validate(raw, new Set(Object.keys(files)));
+      const installer = { preview: async() => { throw new Error('unused') }, install: async(_ticket: string, before?: (id: string) => void) => {
+        before?.(BRIDGE_PLUGIN_ID);
+        return plugin.store.install({ manifest, sourceDir: plugin.fixtures.writeDir(files), grants: { permHash: plugin.hasher.hash(manifest), permissions: manifest.permissions } });
+      } };
+      await new PluginLifecycleService(plugin.store, installer, plugin.permissions, registry, { changed: () => undefined }).install('ticket');
+      expect(guest.killed).toBe(true);
+      expect(plugin.permissions.current(BRIDGE_PLUGIN_ID)?.activeVersion).toBe('2.0.0');
+      expect(() => registry!.bind({ viewId: 'stale-rebind', pluginId: BRIDGE_PLUGIN_ID, slot: 'chat_side_panel', threadId: 'thread-a', ...oldBinding, guest: new FakeGuest(guest.session, host), host })).toThrow(/stale/);
+      guest.request({ id: 'old-view-request', method: 'chat.agents.list', params: {} });
+      await Promise.resolve();
+      expect(handler.calls).toEqual([]);
+    } finally {
+      registry?.closePlugin(BRIDGE_PLUGIN_ID);
+      plugin.cleanup();
+    }
   });
 
   // risk: tenant isolation — chat pushes require a source thread and global unfiltered pushes are theme-only.

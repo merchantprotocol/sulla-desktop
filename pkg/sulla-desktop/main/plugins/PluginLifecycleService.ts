@@ -23,7 +23,7 @@ export interface PluginLifecycleStore {
 
 export interface PluginInstallPort {
   preview(templateId: string): Promise<PluginInstallPreview>;
-  install(ticketId: string): Promise<PluginInstallResult>;
+  install(ticketId: string, beforeVersionChange?: (pluginId: string) => void): Promise<PluginInstallResult>;
 }
 
 /** Closes every open view of a plugin (PR2 PluginViewRegistry.closePlugin). */
@@ -76,6 +76,14 @@ export class PluginLifecycleService {
     }
   }
 
+  /** Closes and disables a plugin after its fresh integrity check fails. */
+  async reportIntegrityFailure(id: string): Promise<void> {
+    this.stop(id);
+    await this.store.setEnabled(id, false).catch(() => undefined);
+    await this.permissions.refresh(id).catch(() => this.permissions.deactivate(id));
+    this.notifier.changed();
+  }
+
   grants(id: string): Promise<PluginGrants | null> {
     return this.store.grants(id);
   }
@@ -102,17 +110,24 @@ export class PluginLifecycleService {
   }
 
   async install(ticketId: string): Promise<PluginInstallResult> {
-    const result = await this.installer.install(ticketId);
-    // A new version must not keep running the old version's pages under the new grants.
-    if (!result.alreadyInstalled) this.views.closePlugin(result.id, 'disabled');
-    await this.permissions.refresh(result.id);
-    this.notifier.changed();
-    return result;
+    let stoppedId: string | null = null;
+    try {
+      const result = await this.installer.install(ticketId, id => { stoppedId = id; this.stop(id) });
+      await this.permissions.refresh(result.id);
+      this.notifier.changed();
+      return result;
+    } catch (error) {
+      if (stoppedId) {
+        await this.permissions.refresh(stoppedId).catch(() => this.permissions.deactivate(stoppedId!));
+        this.notifier.changed();
+      }
+      throw error;
+    }
   }
 
   private stop(id: string): void {
-    this.permissions.deactivate(id);
     this.views.closePlugin(id, 'disabled');
+    this.permissions.deactivate(id);
   }
 
   private async icon(item: PluginListItem): Promise<string | null> {

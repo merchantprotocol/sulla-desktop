@@ -40,7 +40,10 @@ export interface PluginGuestLookup {
 
 /** PR2 PluginViewRegistry: bind/unbind plus the read/push slice. */
 export interface PluginViewBinder extends PluginViewPort {
-  bind(input: { viewId: string; pluginId: string; slot: PluginViewSlot; threadId: string; guest: any; host: any }): PluginBoundView;
+  bind(input: {
+    viewId: string; pluginId: string; slot: PluginViewSlot; threadId: string;
+    activeVersion: string; permissionHash: string; guest: any; host: any;
+  }): PluginBoundView;
   unbind(viewId: string): void;
 }
 
@@ -103,7 +106,9 @@ export class PluginIpcController implements IpcController {
 
     const previous = views.list(view => view.viewId === viewId)[0];
     // PR2's registry also checks the guest's session belongs to pluginId and that the guest isn't bound under another viewId.
-    const bound = views.bind({ viewId, pluginId, slot: slot as PluginViewSlot, threadId, guest, host: event.sender });
+    const binding = permissions.current(pluginId);
+    if (!binding) throw new Error('This plugin has no active binding state.');
+    const bound = views.bind({ viewId, pluginId, slot: slot as PluginViewSlot, threadId, ...binding, guest, host: event.sender });
     hosts.set(viewId, event.sender);
     if (previous && previous.threadId !== bound.threadId) events.threadChanged(bound);
     return bound;

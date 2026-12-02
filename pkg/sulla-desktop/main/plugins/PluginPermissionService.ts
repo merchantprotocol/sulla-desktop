@@ -5,6 +5,7 @@
 
 import { PluginPermissionHasher } from './PluginPermissionHasher';
 import { PluginError } from './PluginErrors';
+import type { PluginBindingSnapshot, PluginViewBindingState } from './PluginViewRegistry';
 
 import type { PluginGrants, PluginListItem } from '@pkg/shared/plugins/PluginHostIpc';
 import type { PluginManifest } from '@pkg/shared/plugins/PluginManifest';
@@ -44,7 +45,7 @@ export type PluginStateListener = (pluginId: string) => void;
  * so the service keeps an in-memory view of the store. Every narrowing (revoke, disable, uninstall)
  * updates that view BEFORE persisting, so it applies immediately and fails closed if the write fails.
  */
-export class PluginPermissionService {
+export class PluginPermissionService implements PluginViewBindingState {
   private readonly active = new Map<string, PluginActiveEntry>();
   private readonly generations = new Map<string, number>();
   private readonly revokeListeners = new Set<PluginRevokeListener>();
@@ -112,6 +113,18 @@ export class PluginPermissionService {
 
   permissions(pluginId: string): PluginPermission[] {
     return PluginPermissionCatalog.normalize([...(this.active.get(pluginId)?.permissions ?? [])]);
+  }
+
+  /** Synchronous main-process binding fingerprint over the active version and effective grants. */
+  current(pluginId: string): PluginBindingSnapshot | null {
+    const entry = this.active.get(pluginId);
+    if (!entry) return null;
+    const permissions = this.permissions(pluginId);
+    const origins = permissions.includes('network') ? entry.manifest.network.origins : [];
+    return {
+      activeVersion: entry.version,
+      permissionHash: this.hasher.hash({ permissions, network: { origins } }),
+    };
   }
 
   /** PR2 PluginNetworkGrants: declared https origins, only while `network` is granted. */

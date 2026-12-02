@@ -120,7 +120,7 @@ export class PluginInstaller {
   }
 
   /** Consumes a preview ticket once and installs its exact verified staged package. */
-  async install(ticketId: string): Promise<PluginInstallResult> {
+  async install(ticketId: string, beforeVersionChange?: (pluginId: string) => void): Promise<PluginInstallResult> {
     if (typeof ticketId !== 'string' || !ticketId.trim()) throw this.consentMismatch();
     await this.expireTickets();
     const ticket = this.previewTickets.get(ticketId);
@@ -139,6 +139,8 @@ export class PluginInstaller {
       const manifest = this.validator.validate(await this.readManifest(ticket.prepared.rootDir), new Set(files));
       if (!this.ticketMatches(ticket, manifest)) throw this.consentMismatch();
       if (ticket.expiresAt <= this.clock.now()) throw this.consentMismatch();
+      const active = await this.store.get(manifest.id);
+      if (active && active.version !== manifest.version) beforeVersionChange?.(manifest.id);
       return await this.store.install({
         manifest,
         sourceDir: ticket.prepared.rootDir,

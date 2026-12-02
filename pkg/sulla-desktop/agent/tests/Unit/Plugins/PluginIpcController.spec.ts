@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PLUGIN_ID, PluginBridgeHarness, RecordingHost, THREAD_A } from './PluginBridgeHarness';
 
 import { PluginIpcController, type PluginGuestCandidate, type PluginHostInvokeEvent } from '@pkg/main/plugins/PluginIpcController';
+import { PluginLifecycleService } from '@pkg/main/plugins/PluginLifecycleService';
 
 class FakeIpc {
   readonly handlers = new Map<string, (event: any, input: unknown) => Promise<unknown>>();
@@ -78,6 +79,20 @@ describe('PluginIpcController bind-view', () => {
     expect(harness.hosts.get('v1')).toBe(host);
   });
 
+  // risk: permissions — version and effective-grant fingerprints are trusted main-process state, never renderer input.
+  it('derives binding version and permission hash in main', async() => {
+    const { ipc, host, binds } = await setup();
+    const expected = harness.permissions.current(PLUGIN_ID)!;
+    await ipc.invoke('plugins:bind-view', { sender: host }, {
+      ...bindPayload, activeVersion: '99.0.0', permissionHash: 'sha256:renderer-forged',
+    });
+    expect(binds[0]).toMatchObject(expected);
+    expect(binds[0]).not.toMatchObject({ activeVersion: '99.0.0', permissionHash: 'sha256:renderer-forged' });
+    const beforeRevoke = (binds[0] as any).permissionHash;
+    await ipc.invoke('plugins:grants-revoke', { sender: host }, { id: PLUGIN_ID, permission: 'chat.agents.read' });
+    expect(harness.permissions.current(PLUGIN_ID)?.permissionHash).not.toBe(beforeRevoke);
+  });
+
   // risk: tenant isolation — Amendment 3 slot/thread rules
   it('requires a chat for the side panel and no chat for settings/sidebar views', async() => {
     const { ipc, host, binds } = await setup();
@@ -107,6 +122,56 @@ describe('PluginIpcController bind-view', () => {
 });
 
 describe('PluginIpcController lifecycle', () => {
+  // risk: permissions — disable closes all plugin guests before the disabled state is persisted.
+  it('closes bound views before disabling the plugin', async() => {
+    const { ipc, host } = await setup();
+    await ipc.invoke('plugins:bind-view', { sender: host }, bindPayload);
+    const order: string[] = [];
+    const close = harness.registry.closePlugin.bind(harness.registry);
+    const setEnabled = harness.store.setEnabled.bind(harness.store);
+    vi.spyOn(harness.registry, 'closePlugin').mockImplementation((id, status) => { order.push('close'); close(id, status) });
+    vi.spyOn(harness.store, 'setEnabled').mockImplementation(async(id, enabled) => {
+      if (!enabled) order.push('disable');
+      return setEnabled(id, enabled);
+    });
+    await ipc.invoke('plugins:set-enabled', { sender: host }, { id: PLUGIN_ID, enabled: false });
+    expect(order.slice(0, 2)).toEqual(['close', 'disable']);
+    expect(harness.registry.closed).toEqual([{ pluginId: PLUGIN_ID, status: 'disabled' }]);
+  });
+
+  // risk: permissions — an integrity failure immediately disables and closes every active plugin view.
+  it('disables and closes the plugin when integrity failure is reported', async() => {
+    await setup();
+    harness.bindView('integrity-view', THREAD_A);
+    await harness.lifecycle.reportIntegrityFailure(PLUGIN_ID);
+    expect((await harness.store.get(PLUGIN_ID))?.enabled).toBe(false);
+    expect(harness.permissions.isActive(PLUGIN_ID)).toBe(false);
+    expect(harness.registry.closed).toEqual([{ pluginId: PLUGIN_ID, status: 'disabled' }]);
+    expect(harness.notified).toEqual(['changed']);
+  });
+
+  // risk: permissions — update closes the previous renderer before replacing the active version.
+  it('closes old views before installing a new version', async() => {
+    await setup();
+    harness.bindView('old-version-view', THREAD_A);
+    const order: string[] = [];
+    const installer = { preview: async() => { throw new Error('unused') }, install: async(_ticket: string, before?: (id: string) => void) => {
+      before?.(PLUGIN_ID);
+      order.push('install');
+      const raw = harness.fixtures.manifest({ version: '2.0.0' });
+      const files = harness.fixtures.files(raw);
+      const manifest = harness.validator.validate(raw, new Set(Object.keys(files)));
+      return harness.store.install({ manifest, sourceDir: harness.fixtures.writeDir(files), grants: { permHash: harness.hasher.hash(manifest), permissions: manifest.permissions } });
+    } };
+    const views = { closePlugin: (id: string, status?: any) => { order.push('close'); harness.registry.closePlugin(id, status) } };
+    const lifecycle = new PluginLifecycleService(harness.store, installer, harness.permissions, views, { changed: () => undefined });
+    await lifecycle.install('valid-ticket');
+    expect(order).toEqual(['close', 'install']);
+    expect(harness.registry.list()).toEqual([]);
+    expect((await harness.store.get(PLUGIN_ID))?.version).toBe('2.0.0');
+    expect(harness.permissions.current(PLUGIN_ID)?.activeVersion).toBe('2.0.0');
+  });
+
   // risk: permissions — only a main-issued preview ticket authorizes installing the reviewed artifact.
   it('passes a preview ticket to install and refuses the former caller-supplied consent hash', async() => {
     const { ipc, host } = await setup();

@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FakePluginPublisher, PluginTestFixtures, StaticPluginKeys } from './PluginTestFixtures';
 
@@ -72,6 +72,22 @@ describe('PluginInstaller', () => {
     expect(fs.readFileSync(path.join(root, 'com.sulla.chat-drawer', '1.0.0', 'js', 'app.js'), 'utf8')).toBe('console.log(1)');
     expect((await store.grants('com.sulla.chat-drawer'))?.permHash).toBe(preview.permHash);
     expect(fs.readdirSync(tmpRoot)).toEqual([]);
+  });
+
+  // risk: permissions — an update closes the old plugin before replacing its active version.
+  it('closes the old version before persisting an update', async() => {
+    const { installer, store, marketplace } = await setup();
+    const first = await installer.preview('tpl-1');
+    await installer.install(first.ticketId);
+    const bundle = await fixtures.zip(fixtures.files(fixtures.manifest({ version: '2.0.0' })));
+    marketplace.replace({ kind: 'plugin', version: '2.0.0', manifest: publisher.signedListing(bundle, { slug: 'chat-drawer', version: '2.0.0' }) as any }, bundle);
+    const update = await installer.preview('tpl-1');
+    const order: string[] = [];
+    const persist = store.install.bind(store);
+    vi.spyOn(store, 'install').mockImplementation(async input => { order.push('persist'); return persist(input) });
+    await installer.install(update.ticketId, id => order.push(`close:${ id }`));
+    expect(order).toEqual(['close:com.sulla.chat-drawer', 'persist']);
+    expect((await store.get('com.sulla.chat-drawer'))?.version).toBe('2.0.0');
   });
 
   // risk: permissions — a preview token is single-use and cannot be borrowed from another installer.

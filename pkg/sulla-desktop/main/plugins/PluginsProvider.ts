@@ -53,6 +53,7 @@ export class PluginsProvider implements IpcController {
 
     let sandbox: PluginSandboxHost | undefined;
     let bridge: PluginBridgeController | undefined;
+    let lifecycle: PluginLifecycleService | undefined;
     const store = new PluginStore(rootDir, { clean: async id => { await sandbox?.partitions.clean(id) } });
     const permissions = new PluginPermissionService(store);
     const topics = new PluginTopicPolicy(permissions);
@@ -61,6 +62,15 @@ export class PluginsProvider implements IpcController {
       sessions:    session,
       userDataDir: app.getPath('userData'),
       versions:    permissions,
+      integrity:  {
+        verifyActive: async id => {
+          const active = await store.load(id);
+          return active ? { version: active.version, dir: active.dir } : null;
+        },
+        reportIntegrityFailure: id => {
+          void lifecycle?.reportIntegrityFailure(id).catch(error => logger.warn(`[plugins] integrity failure handling failed: ${ error instanceof Error ? error.message : String(error) }`));
+        },
+      },
       grants:      permissions,
       preloadPath: path.join(paths.resources, 'pluginGuestPreload.js'),
       // The registry calls back only after views bind, by which time the controller exists.
@@ -69,8 +79,9 @@ export class PluginsProvider implements IpcController {
         isTopicGranted: (view: PluginBridgeView, topic: PluginBridgeTopic) => topics.allows(view, topic),
       },
       scheduler,
+      bindingState: permissions,
       logger,
-    } as ConstructorParameters<typeof PluginSandboxHost>[0]);
+    });
 
     const chat = new MainPluginChatSources();
     const projection = new PluginThreadProjectionStore();
@@ -83,7 +94,7 @@ export class PluginsProvider implements IpcController {
 
     const verifier = new PluginPackageVerifier(new TrustedPluginPublisherKeysFile(), PluginTrustPolicy.fromCloudOrigin(CLOUD_API_BASE));
     const installer = new PluginInstaller(new MarketplacePluginBundleSource(), verifier, store);
-    const lifecycle = new PluginLifecycleService(store, installer, permissions, views, new ElectronPluginChangeNotifier());
+    lifecycle = new PluginLifecycleService(store, installer, permissions, sandbox, new ElectronPluginChangeNotifier());
     new PluginIpcController(this.ipc, {
       trust: new ElectronPluginHostTrust(), guests: new ElectronPluginGuestLookup(), views, hosts, events, permissions, lifecycle, projection,
     }).register();
