@@ -4,14 +4,16 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { PostgresConnection } from '@sulla/foundation/postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 describe('PendingDecisionRepository', () => {
-  it('selects spawn mode and parent job id for escalation route decisions', async() => {
+  it('narrows thread routing through indexed task rows before reading its task JSON', async() => {
     // risk: authorization — omitted persisted route fields can send a decision to a blocked sync-spawn parent or misclassify a pruned parent as a root chat.
     const task = { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', spawnMode: 'sync', parentJobId: 'missing-parent-job' };
     const query = vi.fn(async() => [task]);
@@ -19,8 +21,13 @@ describe('PendingDecisionRepository', () => {
 
     await expect(repository.taskForThread('child-thread')).resolves.toMatchObject(task);
     const [sql, params] = query.mock.calls[0];
-    expect(sql).toContain(`task.value->>'spawnMode' AS "spawnMode"`);
+    expect(sql).toContain('WITH candidate_tasks AS MATERIALIZED');
+    expect(sql).toContain('FROM agent_job_tasks');
+    expect(sql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');
+    expect(sql).toContain('(j.tasks -> candidate.task_index)->>\'spawnMode\' AS "spawnMode"');
     expect(sql).toContain('j.parent_job_id AS "parentJobId"');
+    expect(sql).toContain('ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1');
+    expect(sql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
     expect(params).toEqual(['child-thread']);
   });
 
@@ -148,10 +155,75 @@ describe('PendingDecisionRepository', () => {
 const databaseDescribe = TestDatabase.available() ? describe : describe.skip;
 databaseDescribe('PendingDecisionRepository human override delivery against PostgreSQL', () => {
   const database = new TestDatabase();
-  const repository = new PendingDecisionRepository({ query: (sql, params) => database.query(sql, params) as any });
+  const capturedQueries: string[] = [];
+  const repository = new PendingDecisionRepository({ query: async(sql, params) => {
+    capturedQueries.push(sql);
+    return database.query(sql, params) as any;
+  } });
+  let jobs: AgentJobRepository;
 
-  beforeAll(async() => { await database.initialize() });
+  beforeAll(async() => {
+    await database.initialize();
+    const connection = new PostgresConnection({ query: async(sql, bindings) => {
+      const rows = await database.query(sql, [...(bindings ?? [])]);
+      return { rows, rowCount: rows.length };
+    } });
+    jobs = new AgentJobRepository(connection);
+  }, 60_000);
   afterAll(async() => { await database.dispose() });
+
+  it('resolves live and finished tasks, picks the newest duplicate thread, and returns null when missing', async() => {
+    // risk: routing correctness — decision delivery must target the exact task row, including finished tasks, and never an older reused thread.
+    const prefix = `indexed-decision-thread-${ randomUUID() }`;
+    const liveJobId = `${ prefix }-live-job`;
+    const finishedJobId = `${ prefix }-finished-job`;
+    const olderJobId = `${ prefix }-older-job`;
+    const latestJobId = `${ prefix }-latest-job`;
+    const liveThread = `${ prefix }-live`;
+    const finishedThread = `${ prefix }-finished`;
+    const sharedThread = `${ prefix }-shared`;
+    const jobIds = [liveJobId, finishedJobId, olderJobId, latestJobId];
+    const now = Date.now();
+    const insertJob = (jobId: string, createdAt: number, tasks: any[]) => jobs.insertJob({
+      jobId, status: 'running', createdAt, finishedAt: null, taskCount: tasks.length,
+      results: [], visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: `${ prefix }-parent`, tasks,
+    } as any);
+
+    try {
+      await insertJob(liveJobId, now - 3_000, [{ agentId: 'worker', label: 'live lane', prompt: 'work', status: 'running', threadId: liveThread, spawnMode: 'async' }]);
+      await insertJob(finishedJobId, now - 2_000, [{ agentId: 'worker', label: 'finished lane', prompt: 'work', status: 'completed', threadId: finishedThread, spawnMode: 'sync' }]);
+      await database.query("UPDATE agent_jobs SET status='completed', finished_at=to_timestamp($2 / 1000.0) WHERE job_id=$1", [finishedJobId, now - 2_000]);
+      await insertJob(olderJobId, now - 1_000, [{ agentId: 'older', label: 'older lane', prompt: 'work', status: 'running', threadId: sharedThread, spawnMode: 'sync' }]);
+      await insertJob(latestJobId, now, [
+        { agentId: 'other', label: 'other lane', prompt: 'work', status: 'running', threadId: `${ prefix }-other` },
+        { agentId: 'latest', label: 'latest lane', prompt: 'work', status: 'running', threadId: sharedThread, spawnMode: 'async' },
+      ]);
+
+      capturedQueries.length = 0;
+      await expect(repository.taskForThread(liveThread)).resolves.toMatchObject({
+        jobId: liveJobId, jobStatus: 'running', taskIndex: 0, taskStatus: 'running', threadId: liveThread,
+        parentChannel: 'sulla-desktop', parentThreadId: `${ prefix }-parent`, parentJobId: null,
+        spawnMode: 'async', label: 'live lane', agentId: 'worker',
+      });
+      expect(await repository.taskForThread(finishedThread)).toMatchObject({
+        jobId: finishedJobId, jobStatus: 'completed', taskIndex: 0, taskStatus: 'completed', threadId: finishedThread,
+        spawnMode: 'sync', label: 'finished lane', agentId: 'worker',
+      });
+      expect(await repository.taskForThread(sharedThread)).toMatchObject({
+        jobId: latestJobId, taskIndex: 1, taskStatus: 'running', threadId: sharedThread,
+        spawnMode: 'async', label: 'latest lane', agentId: 'latest',
+      });
+      await expect(repository.taskForThread(`${ prefix }-missing`)).resolves.toBeNull();
+
+      const sql = capturedQueries[0];
+      expect(sql).toContain('WITH candidate_tasks AS MATERIALIZED');
+      expect(sql).toContain('FROM agent_job_tasks');
+      expect(sql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');
+      expect(sql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
+    } finally {
+      await database.query('DELETE FROM agent_jobs WHERE job_id=ANY($1::text[])', [jobIds]);
+    }
+  });
 
   it('queues the asker delivery after the human has settled the routed question', async() => {
     // risk: user communication — the PostgreSQL predicate must permit one durable delivery after the answer CAS already marked attention answered.

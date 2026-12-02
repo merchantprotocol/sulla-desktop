@@ -133,7 +133,7 @@ async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
 
 function commitTitle(): void {
   const next = (titleEl.value?.textContent || '').trim() || 'New chat';
-  if (next !== controller.thread.value.title) controller.renameThread(next);
+  if (next !== controller.thread.value.title) controller.renameByHuman(next);
   if (titleEl.value) titleEl.value.textContent = next;
   titleEl.value?.blur();
 }
