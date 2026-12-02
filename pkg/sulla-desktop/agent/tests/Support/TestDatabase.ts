@@ -33,15 +33,16 @@ export class TestDatabase {
     await this.pool.query(`CREATE TABLE IF NOT EXISTS sulla_migrations (id SERIAL PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL, executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
     const executed = new Set((await this.pool.query<{ name: string }>('SELECT name FROM sulla_migrations')).rows.map(row => row.name));
     for (const migration of migrationsRegistry) {
+      const transactional = !('transactional' in migration && migration.transactional === false);
       if (executed.has(migration.name)) continue;
       const client = await this.pool.connect();
       try {
-        await client.query('BEGIN');
+        if (transactional) await client.query('BEGIN');
         if (typeof migration.up === 'function') await migration.up(client as PoolClient);
         else await client.query(migration.up);
-        await client.query('COMMIT');
+        if (transactional) await client.query('COMMIT');
       } catch (error) {
-        await client.query('ROLLBACK');
+        if (transactional) await client.query('ROLLBACK');
         throw error;
       } finally { client.release() }
       await this.pool.query('INSERT INTO sulla_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING', [migration.name]);

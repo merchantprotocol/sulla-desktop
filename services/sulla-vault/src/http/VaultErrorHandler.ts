@@ -22,12 +22,18 @@ export class VaultErrorHandler {
   register(app: express.Express): void {
     app.use((error: unknown, request: Request, response: Response, _next: NextFunction) => {
       const timeline = this.calls?.timelineFor(request);
+      if (response.headersSent || response.destroyed) {
+        if (!response.writableEnded && !response.destroyed) response.destroy();
+        return;
+      }
       if (error instanceof LocalVaultError) {
         timeline?.fail(error);
-        // Egress failures are transient path problems (network change, DNS, VPN), not policy decisions.
-        const retryable = error.code === 'upstream_failed' || error.code === 'upstream_timeout';
+        // Egress failures and memory-budget refusals are transient; callers can retry after the pressure clears.
+        const retryable = error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
+          (error.code === 'VAULT_BUSY' && error.status === 503);
         if (request.path.startsWith('/v1/broker/')) {
           response.setHeader('X-Sulla-Vault-Error', error.code);
+          if (error.status === 400 || error.status === 413) response.setHeader('Connection', 'close');
           if (error.reason) response.setHeader('X-Sulla-Vault-Error-Reason', error.reason);
           if (retryable && error.status !== 499) response.setHeader('Retry-After', String(error.retryAfterSeconds ?? UPSTREAM_RETRY_AFTER_SECONDS));
         }
@@ -44,6 +50,19 @@ export class VaultErrorHandler {
       if (error instanceof VaultHttpError) {
         timeline?.fail(error);
         response.status(error.status).json({ error: error.message });
+        return;
+      }
+      if (typeof error === 'object' && error !== null && 'type' in error &&
+          ['entity.parse.failed', 'entity.too.large', 'request.size.invalid'].includes(String(error.type))) {
+        const tooLarge = error.type === 'entity.too.large';
+        const status = tooLarge ? 413 : 400;
+        const code = tooLarge ? 'request_too_large' : 'invalid_request_body';
+        timeline?.fail(new LocalVaultError(code, status, tooLarge ? 'Request body is too large' : 'Request body is malformed'));
+        if (request.path.startsWith('/v1/broker/')) {
+          response.setHeader('X-Sulla-Vault-Error', code);
+          response.setHeader('Connection', 'close');
+        }
+        response.status(status).json({ error: code, code });
         return;
       }
       if (typeof error === 'object' && error && 'code' in error && error.code === '23505') {

@@ -28,10 +28,7 @@ export class GetPageSnapshotWorker extends BaseTool {
       if (mode === 'dehydrated') {
         const title = await result.bridge.getPageTitle();
         const url = await result.bridge.getPageUrl();
-        const raw = await result.bridge.execInPage(
-          'window.__sulla ? window.__sulla.dehydrate() : { tree: "runtime not loaded", stats: {} }',
-        );
-        const dehydrated = (raw && typeof raw === 'object' ? raw : { tree: '', stats: {} }) as { tree?: string; stats?: Record<string, unknown> };
+        const dehydrated = await result.bridge.getDehydratedSnapshot() ?? { tree: '', stats: {} };
         const stats = dehydrated.stats || {};
         const parts: string[] = [];
         parts.push(`[asset: ${ result.assetId }]`);

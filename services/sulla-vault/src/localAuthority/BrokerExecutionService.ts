@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomBytes } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
@@ -128,7 +129,10 @@ export class BrokerExecutionService {
     token: string | undefined,
     sink: BrokerStreamSink,
     timeline?: CallTimeline,
+    requestBody?: IncomingMessage,
+    signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted) return;
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
     else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
     const streamInput = {
@@ -136,8 +140,15 @@ export class BrokerExecutionService {
       responseType: input.responseType === 'binary-stream' ? 'binary-stream' as const : 'stream' as const,
     };
     try {
+      if (requestBody && input.injections.some(injection => injection.target === 'json' || injection.target === 'form')) {
+        throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot use JSON or form credential injection');
+      }
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline);
-      await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline);
+      if (signal?.aborted) return;
+      if (requestBody && prepared.body !== undefined) {
+        throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
+      }
+      await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline, requestBody, signal);
       if (prepared.item) await this.host.parts.brokerAudit.audit(streamInput, prepared.item, false, null);
     } catch (error) {
       timeline?.fail(error);

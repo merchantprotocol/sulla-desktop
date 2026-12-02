@@ -71,8 +71,6 @@ async stoppedTaskResult(jobId: string, taskIndex: number, label: string, threadI
 
 async getJob(jobId: string): Promise<AgentJob | undefined> { return this.states.job(jobId); }
 
-async getAllJobs(): Promise<AgentJob[]> { return this.states.jobs(); }
-
 /**
  * Keep every live job, plus only the newest bounded slice of terminal this.runtime.jobs.
  * Exported so the list contract can be checked without a database fixture.
@@ -91,10 +89,13 @@ boundJobList(allJobs: AgentJob[], limit: number, includeFinished: boolean): Agen
 }
 
 /**
- * Lightweight list read. Unlike getAllJobs(), this never loads the unbounded
- * durable history (including prompts and result payloads) into memory.
+ * Lightweight list read. It returns a compact live window and bounded terminal
+ * history, never the unbounded durable table.
  */
 async getJobsForList(limit = 25, includeFinished = true): Promise<AgentJob[]> { return this.states.list(limit, includeFinished); }
+async getLiveJobsForRoster(): Promise<AgentJob[]> { return this.states.jobsForRoster(); }
+async runningWorkerCount(): Promise<number> { return this.repository.countRunningNonTabTasks(); }
+async budgetWorkerCount(): Promise<number> { return this.repository.countBudgetWorkers(); }
 
 /**
  * Task status is the source of truth; job.status is a rollup of its
@@ -193,6 +194,10 @@ async releaseTaskCompletion(jobId: string, taskIndex: number): Promise<void> {
     return { ...job, completionDeliveredAt: undefined };
   });
 }
+/** Invalidate presentation snapshots when the durable delivery marker changes. */
+async markTaskCompletionFirstDelivered(jobId: string, taskIndex: number, deliveredAt: number): Promise<void> {
+  if (await this.repository.markTaskCompletionFirstDelivered(jobId, taskIndex, deliveredAt)) this.states.touch();
+}
 /** Mark a persisted completion delivered only after the graph wake was sent. */
 async markCompletionDelivered(jobId: string): Promise<void> {
   await this.states.update(jobId, source => source.completionDeliveredAt ? source : { ...source, completionDeliveredAt: this.clock.now().getTime() });
@@ -273,7 +278,7 @@ async failJob(jobId: string, error: string): Promise<void> {
 /** Persist and mirror one deduplicated late-child notice on its terminal owner. */
 async appendOrphanNotice(jobId: string, notice: OrphanedChildNotice): Promise<boolean> {
   const recorded = await this.repository.appendOrphanNotice(jobId, notice);
-  if (recorded) await this.states.refreshLive();
+  if (recorded) { this.states.touch(); await this.states.refreshLive(); }
   return recorded;
 }
 

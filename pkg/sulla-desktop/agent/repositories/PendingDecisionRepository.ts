@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
@@ -14,7 +15,11 @@ interface DecisionQueryClient {
 }
 
 export class PendingDecisionRepository {
-  constructor(private readonly client: DecisionQueryClient, private readonly transitions = new DecisionRouteTransitionSqlBuilder()) {}
+  constructor(
+    private readonly client: DecisionQueryClient,
+    private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
+    private readonly expiry = new DecisionExpiryRepository(client),
+  ) {}
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
     const query = this.transitions.claimHolder('question', id, expectedHolderIndex, actor, routePatch);
@@ -191,16 +196,8 @@ export class PendingDecisionRepository {
     return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;
   }
 
-  /** Persist expiry transitions and return the authoritative records to every subscribed consumer. */
-  async expireOpenDecisions(sessionId: string, now: number): Promise<DecisionRecord[]> {
-    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status = 'expired',
-      record = jsonb_set(CASE WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb ELSE record END, '{status}', '"expired"'), updated_at = NOW()
-      WHERE status IN ('pending', 'deferred') AND NOT (record->>'kind'='question' AND COALESCE(record#>>'{payload,answerRoute}','')='inbox')
-        AND ((record->>'kind'='approval' AND (NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL OR record#>'{payload,publishBatch}' IS NOT NULL) AND (record->>'expiresAt')::bigint <= $2)
-          OR (NOT (record->>'kind'='approval' AND (NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL OR record#>'{payload,publishBatch}' IS NOT NULL))
-            AND (session_id <> $1 OR (record->>'expiresAt')::bigint <= $2)))
-      RETURNING record`, [sessionId, now]);
-    return rows.map(row => row.record);
+  async expireOpenDecisions(sessionId: string, now: number, scope?: DecisionExpiryScope): Promise<DecisionRecord[]> {
+    return this.expiry.expireOpenDecisions(sessionId, now, scope);
   }
 
   /** Snapshot proven links for existing records before normal job retention removes them. */

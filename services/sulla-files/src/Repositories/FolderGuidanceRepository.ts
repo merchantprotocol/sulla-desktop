@@ -42,17 +42,24 @@ export class FolderGuidanceRepository {
     return (await this.db.query('SELECT * FROM file_folders WHERE id=$1 AND deleted_at IS NULL', [folderId])).rows[0];
   }
 
-  async describeFolder(folderId:string, description:string | null, namingHint:string | null):Promise<any> {
-    return (await this.db.query('UPDATE file_folders SET description=$2,naming_hint=$3,updated_at=NOW() WHERE id=$1 RETURNING id AS "folderId",collection_id AS "collectionId",path,operation_revision::text AS revision,description,naming_hint AS "namingHint"', [folderId, description, namingHint])).rows[0];
+  async describeFolder(client:Queryable, folderId:string, collectionId:string, path:string, expectedRevision:string, description:string | null, namingHint:string | null):Promise<any> {
+    return (await client.query(`UPDATE file_folders SET description=$5,naming_hint=$6,metadata_revision=metadata_revision+1,updated_at=NOW()
+      WHERE id=$1 AND collection_id=$2 AND path=$3 AND operation_revision::text=$4 AND deleted_at IS NULL
+      RETURNING id AS "folderId",collection_id AS "collectionId",path,operation_revision::text AS revision,description,naming_hint AS "namingHint"`,
+    [folderId, collectionId, path, expectedRevision, description, namingHint])).rows[0];
+  }
+
+  async liveFolderExistsAt(client:Queryable, collectionId:string, folderPath:string):Promise<boolean> {
+    return Boolean((await client.query('SELECT 1 FROM file_folders WHERE collection_id=$1 AND path=$2 AND deleted_at IS NULL', [collectionId, folderPath])).rowCount);
   }
 
   /** Inside the create-folder transaction: sets the new folder's guidance. */
   async describeFolderAt(client:Queryable, collectionId:string, folderPath:string, description:string, namingHint:string | null):Promise<void> {
-    await client.query('UPDATE file_folders SET description=$3,naming_hint=$4,updated_at=NOW() WHERE collection_id=$1 AND path=$2', [collectionId, folderPath, description, namingHint]);
+    await client.query('UPDATE file_folders SET description=$3,naming_hint=$4,metadata_revision=metadata_revision+1,updated_at=NOW() WHERE collection_id=$1 AND path=$2 AND deleted_at IS NULL', [collectionId, folderPath, description, namingHint]);
   }
 
   /** Inside the create-folder transaction: marks undescribed folders on the path as needing a description. */
   async markUndescribed(client:Queryable, collectionId:string, paths:string[], fallback:string):Promise<void> {
-    await client.query(`UPDATE file_folders SET description=$3,updated_at=NOW() WHERE collection_id=$1 AND path=ANY($2::text[]) AND description IS NULL`, [collectionId, paths, fallback]);
+    await client.query(`UPDATE file_folders SET description=$3,metadata_revision=metadata_revision+1,updated_at=NOW() WHERE collection_id=$1 AND path=ANY($2::text[]) AND description IS NULL AND deleted_at IS NULL`, [collectionId, paths, fallback]);
   }
 }

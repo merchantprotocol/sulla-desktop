@@ -35,6 +35,7 @@ export const workflowToolManifests: ToolManifest[] = [
     category:    'workflow',
     schemaDef:   {
       slug:   { type: 'string', description: 'The workflow slug / id.' },
+      expected_versions: { type: 'object', optional: true, description: 'Relative filename to version ID read before editing. Required for each existing file; use files/history to identify its version.' },
       yaml:   { type: 'string', description: 'The complete workflow definition as YAML.' },
       status: { type: 'string', optional: true, description: 'Workflow status: draft | production | archive. Defaults to "production".' },
     },

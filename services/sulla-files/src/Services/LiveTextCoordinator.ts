@@ -6,7 +6,7 @@
 import * as Automerge from '@automerge/automerge';
 import type pg from 'pg';
 
-import { loadTextDocument, newTextDocument, saveTextDocument, textDocumentHeads, utf8Text, type TextDocument } from '../automergeText.js';
+import { newTextDocument, saveTextDocument, textDocumentHeads, utf8Text, type TextDocument } from '../automergeText.js';
 import type { Config } from '../config.js';
 import type { TransactionRunner } from '../FilesTransaction.js';
 import type { FilesAccessGate, RequestWithIdentity, Right } from '../Http/FilesAccessGate.js';
@@ -19,6 +19,10 @@ import type { Store } from '../store.js';
 import { lockStoredNamespace } from '../storedNamespace.js';
 import type { AutomergeTextStore } from './AutomergeTextStore.js';
 import type { VersionWriter } from './VersionWriter.js';
+
+class LiveBaseChanged extends HttpError {
+  constructor() { super(409, 'Files content was replaced; reopen the live editor'); }
+}
 
 /**
  * Live text sessions and their authorized writers (moved from app.ts). A session's document is
@@ -62,33 +66,49 @@ export class LiveTextCoordinator {
   async open(request:RequestWithIdentity, file:any):Promise<void> {
     const loaded=await loadFileContent(this.db,this.config,this.store,file.id,file.current_version_id);const text=loaded&&utf8Text(loaded.buffer);
     if(typeof text!=='string'||loaded!.buffer.length>8*1024*1024)throw new HttpError(415,'Live editing requires UTF-8 text up to 8 MiB');
-    const saved=await this.texts.current(this.db,file.id,file.current_version_id);
+    const stamp=await this.documents.latest(file.id);
+    const saved=await this.texts.current(this.db,file.id,file.current_version_id,text);
+    if (saved && this.sessions.compatible(file.id, saved)) return;
     const document=saved??newTextDocument(text);
     await this.transactions.run('live-open',async client=>{
       await lockStoredNamespace(client,file.collection_id,file.path);
+      await this.documents.lockFile(client,file.id);
       const current=await this.access.requireFile(request,file.id,'view',client);
-      if(current.current_version_id!==file.current_version_id||current.path!==file.path) throw new HttpError(409,'Files changed concurrently or are busy; retry');
+      if(current.current_version_id!==file.current_version_id||current.path!==file.path||current.collection_id!==file.collection_id||await this.documents.stamp(client,file.id)!==stamp?.stamp) throw new HttpError(409,'Files changed concurrently or are busy; retry');
       await this.texts.save(client,file.id,file.current_version_id,document);
     });
-    // Reauthorize on each durable write; revoked rights and protected paths fail closed.
-    if(!this.sessions.has(file.id)) this.sessions.open(file.id,document,snapshot=>this.flush(file.id,snapshot));
+    // A competing opener may have already installed the new durable lineage.
+    if (this.sessions.compatible(file.id, document)) return;
+    this.sessions.invalidate(file.id, 'Files content was replaced. Preserve unsaved edits and reopen the document.');
+    this.sessions.open(file.id,document,snapshot=>this.flush(file.id,snapshot,Automerge.getHeads(document)));
+  }
+
+  /** A conflicting editor must not block reading the currently committed file. */
+  async flushForRead(fileId:string):Promise<void> {
+    try { await this.sessions.flush(fileId); }
+    catch (error) { if (!(error instanceof LiveBaseChanged)) throw error; }
   }
 
   /** Persists a live document. A concurrent writer in between makes the snapshot stale: redo (bounded). */
-  async flush(fileId:string, snapshot:Automerge.Doc<TextDocument>):Promise<void> {
+  async flush(fileId:string, snapshot:Automerge.Doc<TextDocument>, anchor:string[]):Promise<void> {
     const request=this.writers.get(fileId);if(!request)throw new HttpError(403,'No authorized live writer');const actor=this.access.identity(request);
     for(let attempt=1;;attempt++){
       const current=await this.access.requireFile(request,fileId,'edit');
       const latest=await this.documents.latest(fileId);
-      if(latest)snapshot=Automerge.merge(snapshot,loadTextDocument(latest.document));
-      const bytes=Buffer.from(snapshot.text);const existing=await loadFileContent(this.db,this.config,this.store,fileId,current.current_version_id);
+      const existing=await loadFileContent(this.db,this.config,this.store,fileId,current.current_version_id);
+      const currentText=existing&&utf8Text(existing.buffer);
+      const backing=typeof currentText==='string' ? await this.texts.current(this.db,fileId,current.current_version_id,currentText) : undefined;
+      if (!backing || !Automerge.hasHeads(backing,anchor)) throw new LiveBaseChanged();
+      snapshot=Automerge.merge(Automerge.clone(snapshot),backing);
+      const bytes=Buffer.from(snapshot.text);
       const changed=!existing?.buffer.equals(bytes);
       const staged=changed?await this.versions.stage(current.collection_id,bytes):undefined;
       const outcome=await this.transactions.run('live-flush',async tx=>{
         await lockStoredNamespace(tx,current.collection_id,current.path);
+        await this.documents.lockFile(tx,fileId);
         const locked=await this.access.requireFile(request,fileId,'edit',tx);
         const stamp=await this.documents.stamp(tx,fileId);
-        if(locked.current_version_id!==current.current_version_id||locked.path!==current.path||stamp!==latest?.stamp) return undefined;
+        if(locked.current_version_id!==current.current_version_id||locked.path!==current.path||locked.collection_id!==current.collection_id||stamp!==latest?.stamp) return undefined;
         if(!changed){await this.documents.replaceDocument(tx,fileId,saveTextDocument(snapshot),JSON.stringify(textDocumentHeads(snapshot)));return {};}
         const result=await this.versions.insert(tx,{collectionId:current.collection_id,fileId:current.id,path:current.path,mime:current.mime,bytes,staged:staged!,actor,message:'Live document edit',baseVersionId:current.current_version_id});
         await this.texts.save(tx,current.id,result.current_version_id,snapshot);

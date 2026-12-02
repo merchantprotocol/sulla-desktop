@@ -81,9 +81,10 @@ describe('DecideAnswerPanelController', () => {
 
   it('sends exactly one resolve when the same question is submitted twice while busy', async() => {
     // risk: irreversible side effect — a double click must not submit a human answer twice.
-    let settle!: (value: { settled: boolean }) => void;
+    type ResolveResult = Awaited<ReturnType<DecisionResolveIpc['invoke']>>;
+    let settle!: (value: ResolveResult) => void;
     const ipc: DecisionResolveIpc = {
-      invoke: vi.fn(() => new Promise(resolve => { settle = resolve; })),
+      invoke: vi.fn(() => new Promise<ResolveResult>(resolve => { settle = resolve; })),
     };
     const panel = controller(ipc);
 
