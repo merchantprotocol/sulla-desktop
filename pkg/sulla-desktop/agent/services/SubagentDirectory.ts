@@ -46,9 +46,7 @@ export class SubagentDirectoryBuilder {
     const visibility = task.promotedToTab ? 'hidden→tab' : String(task.visibility ?? 'hidden');
     const descendants = task.descendantsRunning ?? 0;
     const descendantLabel = `${ descendants } running descendant${ descendants === 1 ? '' : 's' }`;
-    const openState = task.state === 'queued' && task.queuePosition
-      ? `queued at position ${ task.queuePosition }`
-      : task.state === 'parked' ? `parked, waiting on ${ job.waitingOnChildren ?? 0 } children` : task.state;
+    const openState = task.state === 'parked' ? `parked, waiting on ${ job.waitingOnChildren ?? 0 } children` : task.state;
     const parts = [task.agentId, visibility, open ? `${ openState } ${ this.span(this.now() - Date.parse(task.startedAt)) }` : `${ task.returned ? 'returned' : task.status }`, `contract ${ String(task.contract ?? 'result') }`];
     if (task.latestCheckin) parts.push(`last check-in ${ this.ago(this.now() - Date.parse(task.latestCheckin.time)) } ${ this.quote(task.latestCheckin.summary) }`);
     else if (open) parts.push('no check-in yet');

@@ -339,7 +339,6 @@ function initials(row: AgentStateRow): string {
 }
 function age(at: number): string { return Number.isFinite(at) ? activityAge(Math.max(0, now.value - at)) : '' }
 function timeText(row: AgentStateRow): string {
-  if (row.state === 'queued' && row.queuePosition) return `queue #${ row.queuePosition }`;
   // A timer wait shows when it looks again; that says "scheduled, not stuck" better than a running clock.
   if (row.state === 'parked' && row.wakeAt) return LineTimes.shortTime(Date.parse(row.wakeAt)).replace(/\s?[AP]M$/i, '');
   if (row.state === 'parked' && row.stateReason === 'scheduled wake-up') return 'scheduled';
