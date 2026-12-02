@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { BaseTool, ToolResponse } from '../base';
 
@@ -12,11 +13,12 @@ export class ListTabsWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
-    const all = tabRegistry.list();
+    const caller = TabCaller.fromToolState(this.state);
+    const all = tabRegistry.list(caller);
     const activeId = tabRegistry.getActiveAssetId();
 
     if (all.length === 0) {
-      return { successBoolean: true, responseString: 'No browser tabs open.' };
+      return { successBoolean: true, responseString: 'No browser tabs are available to this caller.' };
     }
 
     const lines: string[] = [`${ all.length } tab(s) open:\n`];

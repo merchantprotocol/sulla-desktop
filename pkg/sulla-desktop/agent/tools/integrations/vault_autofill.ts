@@ -5,6 +5,9 @@
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
+import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
@@ -72,6 +75,12 @@ export class VaultAutofillWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const assetId = typeof input?.assetId === 'string' ? input.assetId.trim() : '';
     if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');
+
+    try {
+      tabRegistry.assertCanAccess(assetId, TabCaller.fromToolState(this.state));
+    } catch {
+      return { successBoolean: false, responseString: TabAccessPolicy.refusalMessage };
+    }
 
     try {
       const service = this.serviceProvider();

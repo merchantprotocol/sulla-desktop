@@ -5,6 +5,7 @@
 
 import type { AgentViewport } from '../browserTabs/AgentViewportPolicy';
 import type { CapturedScreenshot, CaptureOptions } from '../browserTabs/AgentScreenshotCapture';
+import type { TabCaller } from '../browserTabs/TabCaller';
 
 /**
  * TypeScript interfaces for the chrome.* API layer.
@@ -201,6 +202,8 @@ export interface WebRequestDetails {
   method:    string;
   frameId?:  number;
   tabId?:    string;
+  /** Electron's originating WebContents; used to scope process-wide request events to caller-owned tabs. */
+  webContentsId?: number;
   type?:     string;
   timeStamp: number;
 }
@@ -448,25 +451,25 @@ export interface RuntimeMessage {
 
 export interface ChromeApi {
   /** Capture a hidden tab without exposing it through the visible tab registry. */
-  captureHiddenTabScreenshot(tabId: string, options?: CaptureOptions): Promise<CapturedScreenshot | null>;
+  captureHiddenTabScreenshot(tabId: string, options?: CaptureOptions, caller?: TabCaller): Promise<CapturedScreenshot | null>;
 
   tabs: {
-    get(tabId: string): Promise<ChromeTab | null>;
-    query(queryInfo: TabQueryInfo): Promise<ChromeTab[]>;
-    create(props: TabCreateProperties): Promise<ChromeTab>;
-    remove(tabId: string): Promise<void>;
-    update(tabId: string, props: TabUpdateProperties): Promise<ChromeTab | null>;
-    reload(tabId: string): Promise<void>;
-    goBack(tabId: string): Promise<void>;
-    goForward(tabId: string): Promise<void>;
+    get(tabId: string, caller?: TabCaller): Promise<ChromeTab | null>;
+    query(queryInfo: TabQueryInfo, caller?: TabCaller): Promise<ChromeTab[]>;
+    create(props: TabCreateProperties, caller?: TabCaller): Promise<ChromeTab>;
+    remove(tabId: string, caller?: TabCaller): Promise<void>;
+    update(tabId: string, props: TabUpdateProperties, caller?: TabCaller): Promise<ChromeTab | null>;
+    reload(tabId: string, caller?: TabCaller): Promise<void>;
+    goBack(tabId: string, caller?: TabCaller): Promise<void>;
+    goForward(tabId: string, caller?: TabCaller): Promise<void>;
     onCreated: ChromeEvent<[ChromeTab]>;
     onRemoved: ChromeEvent<[string]>;
     onUpdated: ChromeEvent<[string, TabChangeInfo, ChromeTab]>;
   };
 
   scripting: {
-    executeScript(injection: ScriptInjection): Promise<InjectionResult[]>;
-    insertCSS(injection: CSSInjection): Promise<void>;
+    executeScript(injection: ScriptInjection, caller?: TabCaller): Promise<InjectionResult[]>;
+    insertCSS(injection: CSSInjection, caller?: TabCaller): Promise<void>;
   };
 
   cookies: {
