@@ -105,7 +105,7 @@ describe('Password Vault page when the vault UI load stalls', () => {
     page = mount(VaultPage);
     await flushPromises();
     expect(renderers[0].view.webContents.loadURL).toHaveBeenCalledOnce();
-    expect(page.get('[role=status]').exists()).toBe(true);
+    expect(page.find('[role=status]').exists()).toBe(true);
 
     await vi.advanceTimersByTimeAsync(10_000);
     await flushPromises();
