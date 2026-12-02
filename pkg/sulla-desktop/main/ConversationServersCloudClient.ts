@@ -6,6 +6,7 @@ import type { cloudRequest } from './cloud/cloudFetch';
 import { ConversationServerIdRule } from '../shared/conversationDiscoveryContract';
 import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
+import { ConversationServerThreadRootCloudClient } from './ConversationServerThreadRootCloudClient';
 import { ConversationDiscoverRowProjector } from './ConversationDiscoverRowProjector';
 import type {
   ConversationA2aPostResult,
@@ -51,6 +52,7 @@ export class ConversationServersCloudClient {
   private static readonly INVITE_TOKEN = /^[0-9a-f-]{72}$/;
   private static readonly SERVER_IDS = new ConversationServerIdRule();
   private readonly loggedA2aCauses = new Set<string>();
+  private readonly threadRootClient: ConversationServerThreadRootCloudClient;
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
@@ -58,7 +60,9 @@ export class ConversationServersCloudClient {
     private readonly delay: Delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
     private readonly logger: Pick<Console, 'warn'> = console,
     private readonly discoverRows: ConversationDiscoverRowProjector = new ConversationDiscoverRowProjector(),
-  ) {}
+  ) {
+    this.threadRootClient = new ConversationServerThreadRootCloudClient(path => this.request('GET', path));
+  }
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
     return this.fetchServers(orgId ? `?orgId=${encodeURIComponent(orgId)}` : '');
@@ -166,16 +170,7 @@ export class ConversationServersCloudClient {
   }
 
   /** Fetches the thread root by its Cloud id; the route returns the root alongside its paged replies. */
-  async threadRoot(serverId: string, channelId: string, threadRootId: string): Promise<ConversationChannelMessage | null> {
-    const path = `/conversation-servers/${encodeURIComponent(serverId)}/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(threadRootId)}/thread?limit=1`;
-    const result = await this.request('GET', path);
-    const root = result.root;
-    if (root === null || root === undefined) return null;
-    if (typeof root !== 'object' || Array.isArray(root) || typeof (root as Record<string, unknown>).id !== 'string' || typeof (root as Record<string, unknown>).seq !== 'number') {
-      throw new Error('Cloud returned an invalid conversation thread root');
-    }
-    return root as ConversationChannelMessage;
-  }
+  threadRoot(serverId: string, channelId: string, threadRootId: string): Promise<ConversationChannelMessage | null> { return this.threadRootClient.get(serverId, channelId, threadRootId); }
 
   /** Registers one local agent for an org. Cloud upserts on (user, org, device, localAgentId). */
   async registerAgent(orgId: string, localAgentId: string, displayName: string): Promise<AgentRegistration> {
