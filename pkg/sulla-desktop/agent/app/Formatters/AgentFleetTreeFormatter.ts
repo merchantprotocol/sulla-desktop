@@ -10,6 +10,7 @@ export interface FleetTreeLine {
   parent: string | null;
   depth: number;
   state: string;
+  statusText?: string;
   activityAge: string;
   step?: string;
   blockers: number;
@@ -58,6 +59,7 @@ export class AgentFleetTreeFormatter {
       parent: job.parentJobId === null ? null : `${ job.parentJobId }#${ job.parentTaskIndex }`,
       depth,
       state: task.stranded ? 'stranded' : task.state,
+      ...(task.statusText ? { statusText: task.statusText } : {}),
       activityAge: this.age(task.lastActivityAt),
       step: task.latestCheckin?.step || undefined,
       blockers,

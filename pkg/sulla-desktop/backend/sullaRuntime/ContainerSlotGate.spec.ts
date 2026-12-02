@@ -16,9 +16,12 @@ import type { DataDiskHealthStatus } from './DataDiskHealthService';
 class FakeDockerInventory implements DockerInventory {
   ids: readonly string[] = [];
   fail = false;
+  failAttempts = 0;
+  calls = 0;
 
   listAgentContainerIds(): Promise<readonly string[]> {
-    if (this.fail) return Promise.reject(new Error('Docker unavailable'));
+    this.calls++;
+    if (this.fail || this.calls <= this.failAttempts) return Promise.reject(new Error('Docker unavailable'));
 
     return Promise.resolve(this.ids);
   }
@@ -48,7 +51,7 @@ class FakeDiskFloorSettings implements DiskFloorSettings {
 
 class FakeLiveParentVerifier implements LiveParentVerifier {
   live = new Set(['parent-live']);
-  isLive = vi.fn((lifecycleId: string) => Promise.resolve(this.live.has(lifecycleId)));
+  isLive = vi.fn((lifecycleId: string) => this.live.has(lifecycleId));
 }
 
 class FakeDiskProbe implements DiskFloorProbe {
@@ -116,6 +119,34 @@ class GateFixture {
 }
 
 describe('ContainerSlotGate', () => {
+  // risk: startup liveness — a temporarily late Docker inventory is retried before admission is decided.
+  it('retries an initially unavailable Docker inventory and starts once it answers', async() => {
+    const fixture = new GateFixture({ cap: 1 });
+    fixture.inventory.failAttempts = 2;
+
+    await expect(fixture.gate.acquire({ ownerKey: 'cold-start' })).resolves.toHaveProperty('reservationId');
+    expect(fixture.inventory.calls).toBe(3);
+  });
+
+  // risk: permanent startup failure — unreachable Docker must surface instead of leaving an unbounded count-cap waiter.
+  it('surfaces a permanently unavailable cold Docker inventory without retaining a waiter', async() => {
+    const fixture = new GateFixture({ cap: 1 });
+    fixture.inventory.fail = true;
+
+    await expect(fixture.gate.acquire({ ownerKey: 'docker-offline' })).rejects.toThrow('Docker must be reachable');
+    expect(fixture.gate.positionOf('docker-offline')).toBeUndefined();
+  });
+
+  // risk: fail-closed inventory — even an exempt child must surface a cold-start Docker outage.
+  it('does not bypass an unknown Docker inventory for a live child', async() => {
+    const fixture = new GateFixture({ cap: 1 });
+    fixture.inventory.fail = true;
+
+    await expect(fixture.gate.acquire({ ownerKey: 'offline-child', parentLiveLifecycleId: 'parent-live' }))
+      .rejects.toThrow('Docker must be reachable');
+    expect(fixture.gate.positionOf('offline-child')).toBeUndefined();
+  });
+
   // risk: concurrency isolation — aborting a later request must unlink only that waiter while FIFO preserves the earlier owner.
   it('preserves FIFO order and aborts only the selected queued owner', async() => {
     const fixture = new GateFixture({ cap: 1 });
@@ -137,6 +168,32 @@ describe('ContainerSlotGate', () => {
     expect(fixture.gate.positionOf('later')).toMatchObject({ position: 1, of: 1 });
     await fixture.gate.release(earlierGrant.reservationId);
     await expect(later).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: parent-child deadlock — a verified-live parent can start its child even when an ordinary waiter arrived first.
+  it('lets a live child bypass an earlier count-blocked waiter without changing ordinary FIFO order', async() => {
+    const fixture = new GateFixture({ ids: ['already-live'], cap: 1 });
+    const { promise: ordinary } = await fixture.enqueue('ordinary-first');
+
+    const child = fixture.gate.acquire({ ownerKey: 'live-child', parentLiveLifecycleId: 'parent-live' });
+    await expect(child).resolves.toHaveProperty('reservationId');
+    expect(fixture.gate.positionOf('ordinary-first')).toMatchObject({ position: 1, of: 1, reason: 'count_cap' });
+
+    fixture.inventory.ids = [];
+    await fixture.gate.reconcile();
+    await expect(ordinary).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: shutdown liveness — stopping the process-local gate must unlink and reject every queued waiter.
+  it('rejects and unlinks queued waiters when the gate stops', async() => {
+    const fixture = new GateFixture({ ids: ['already-live'], cap: 1 });
+    await fixture.gate.start();
+    const { promise: waiter } = await fixture.enqueue('stopped-waiter');
+
+    fixture.gate.stop();
+    await expect(waiter).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fixture.gate.positionOf('stopped-waiter')).toBeUndefined();
+    expect(fixture.timer.cleared).toBe(true);
   });
 
   // risk: over-admission — Docker failure must retain the last successful occupancy snapshot instead of treating it as empty.
@@ -277,6 +334,22 @@ describe('ContainerSlotGate', () => {
     fixture.disk.status = { state: 'ok', totalBytes: 8 * 1024 ** 3, freeBytes: 4 * 1024 ** 3, percentFree: 50 };
     await fixture.gate.reconcile();
     await expect(normal).resolves.toHaveProperty('reservationId');
+    await expect(child).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: stale child exemption — a child queued on disk pressure must lose the bypass if its parent parks before admission.
+  it('rechecks a queued child parent when the disk floor recovers', async() => {
+    const fixture = new GateFixture({ ids: ['already-live'], cap: 1, diskFreeBytes: 2 * 1024 ** 3 });
+    const { promise: child } = await fixture.enqueue('queued-child', 'parent-live');
+    expect(fixture.gate.positionOf('queued-child')).toMatchObject({ reason: 'disk_floor' });
+
+    fixture.parentVerifier.live.clear();
+    fixture.disk.status = { state: 'ok', totalBytes: 8 * 1024 ** 3, freeBytes: 4 * 1024 ** 3, percentFree: 50 };
+    await fixture.gate.reconcile();
+    expect(fixture.gate.positionOf('queued-child')).toMatchObject({ reason: 'count_cap' });
+
+    fixture.cap.value = 2;
+    await fixture.gate.reconcile();
     await expect(child).resolves.toHaveProperty('reservationId');
   });
 

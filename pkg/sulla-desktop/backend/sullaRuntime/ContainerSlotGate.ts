@@ -23,7 +23,8 @@ export interface DiskFloorSettings {
 }
 
 export interface LiveParentVerifier {
-  isLive(lifecycleId: string): Promise<boolean>;
+  /** Current in-memory lifecycle identity; synchronous so the check is adjacent to admission. */
+  isLive(lifecycleId: string): boolean;
 }
 
 export interface DiskFloorProbe {
@@ -99,7 +100,7 @@ interface Deferred<T> {
 interface Waiter {
   request:       ContainerSlotRequest;
   deferred:      Deferred<SlotGrant>;
-  state:         'queued' | 'granted' | 'aborted';
+  state:         'queued' | 'granted' | 'aborted' | 'failed';
   block?:        ContainerSlotPosition;
   abortHandler?: () => void;
 }
@@ -141,10 +142,16 @@ export class ContainerSlotGate {
   }
 
   stop(): void {
-    if (!this.#started) return;
-    this.#started = false;
-    this.timer.clearInterval(this.#timerHandle);
-    this.#timerHandle = undefined;
+    if (this.#started) {
+      this.#started = false;
+      this.timer.clearInterval(this.#timerHandle);
+      this.#timerHandle = undefined;
+    }
+    for (const waiter of this.#waiters.splice(0)) {
+      waiter.state = 'aborted';
+      this.cleanupAbortListener(waiter);
+      waiter.deferred.reject(this.createAbortError());
+    }
   }
 
   async acquire(request: ContainerSlotRequest): Promise<SlotGrant> {
@@ -159,6 +166,19 @@ export class ContainerSlotGate {
       request.signal?.addEventListener('abort', waiter.abortHandler, { once: true });
       this.#waiters.push(waiter);
       await this.refreshAndDrain();
+
+      // A cold-start inventory error is not a capacity wait: Docker must answer
+      // before this launcher could create a container. Retry briefly, then
+      // surface the runtime failure instead of leaving every waiter queued forever.
+      if (!this.#inventoryKnown) {
+        const error = new Error('Agent container inventory is unavailable; Docker must be reachable before a container can start.');
+        const failed = this.#waiters.splice(0);
+        for (const queued of failed) {
+          queued.state = 'failed';
+          this.cleanupAbortListener(queued);
+          queued.deferred.reject(error);
+        }
+      }
     });
 
     return waiter.deferred.promise;
@@ -188,11 +208,18 @@ export class ContainerSlotGate {
   async notifyRemoved(dockerId: string): Promise<boolean> {
     return this.serialize(async() => {
       const wasPresent = this.#liveContainerIds.has(dockerId);
+      const hadReservation = Array.from(this.#reservations.values()).some(reservation => reservation.dockerId === dockerId);
 
       await this.refreshInputs();
+      const confirmedAbsent = this.#inventoryKnown && !this.#liveContainerIds.has(dockerId);
+      if (confirmedAbsent) {
+        for (const [reservationId, reservation] of this.#reservations) {
+          if (reservation.dockerId === dockerId) this.#reservations.delete(reservationId);
+        }
+      }
       await this.drainWaiters();
 
-      return wasPresent && this.#inventoryKnown && !this.#liveContainerIds.has(dockerId);
+      return confirmedAbsent && (wasPresent || hadReservation);
     });
   }
 
@@ -246,7 +273,7 @@ export class ContainerSlotGate {
 
   private async refreshInputs(): Promise<void> {
     const [containerIds, rawCap, rawDiskFloorBytes, diskStatus] = await Promise.all([
-      this.inventory.listAgentContainerIds().catch(() => undefined),
+      this.listInventoryWithRetry(),
       this.capSettings.readCap().catch(() => undefined),
       this.diskFloorSettings.readFloorBytes().catch(() => undefined),
       this.diskProbe.read().catch(() => DataDiskHealthParser.unknown()),
@@ -280,9 +307,25 @@ export class ContainerSlotGate {
     }
   }
 
+  private async listInventoryWithRetry(): Promise<readonly string[] | undefined> {
+    let delayMs = 100;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await this.inventory.listAgentContainerIds();
+      } catch {
+        if (attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+          delayMs *= 2;
+        }
+      }
+    }
+
+    return undefined;
+  }
+
   private async drainWaiters(): Promise<void> {
     while (this.#waiters.length > 0) {
-      const waiter = this.#waiters[0];
+      let waiter = this.#waiters[0];
 
       if (waiter.request.signal?.aborted) {
         this.removeWaiter(waiter);
@@ -292,9 +335,10 @@ export class ContainerSlotGate {
         continue;
       }
 
-      const exempt = await this.isVerifiedLiveChild(waiter.request.parentLiveLifecycleId);
+      let exempt = this.isVerifiedLiveChild(waiter.request.parentLiveLifecycleId);
 
-      // Parent verification is asynchronous; honor an abort that happened during the check.
+      // The lifecycle verifier is in-memory and synchronous, so the liveness
+      // check remains adjacent to the admission decision.
       if (waiter.request.signal?.aborted) {
         this.removeWaiter(waiter);
         waiter.state = 'aborted';
@@ -305,9 +349,23 @@ export class ContainerSlotGate {
 
       const blocked = this.blockReason(exempt);
       if (blocked) {
-        for (const remaining of this.#waiters) remaining.block = blocked;
+        // A verified-live parent must be able to start its child at a full pool
+        // even if an ordinary waiter arrived first. Keep FIFO for ordinary work,
+        // but let the first currently-live child bypass a count-only block.
+        const bypassIndex = blocked.reason === 'count_cap'
+          ? this.#waiters.findIndex((candidate, index) => index > 0
+            && !candidate.request.signal?.aborted
+            && this.isVerifiedLiveChild(candidate.request.parentLiveLifecycleId))
+          : -1;
+        if (bypassIndex >= 0) {
+          waiter = this.#waiters[bypassIndex];
+          exempt = this.isVerifiedLiveChild(waiter.request.parentLiveLifecycleId);
+          if (waiter.request.signal?.aborted || !exempt || this.blockReason(exempt)) continue;
+        } else {
+          for (const remaining of this.#waiters) remaining.block = blocked;
 
-        return;
+          return;
+        }
       }
 
       // This final check is adjacent to reservation creation: a canceled waiter never steals a grant.
@@ -333,10 +391,10 @@ export class ContainerSlotGate {
     }
   }
 
-  private async isVerifiedLiveChild(parentLiveLifecycleId?: string): Promise<boolean> {
+  private isVerifiedLiveChild(parentLiveLifecycleId?: string): boolean {
     if (!parentLiveLifecycleId) return false;
     try {
-      return await this.parentVerifier.isLive(parentLiveLifecycleId);
+      return this.parentVerifier.isLive(parentLiveLifecycleId);
     } catch {
       return false;
     }
@@ -346,7 +404,7 @@ export class ContainerSlotGate {
     if (this.#diskAvailability === 'below_floor') {
       return { position: 0, of: this.#waiters.length, reason: 'disk_floor', detail: this.#diskBlockDetail };
     }
-    if (!exempt && (!this.#inventoryKnown || this.occupancy() >= this.#cap)) {
+    if (!this.#inventoryKnown || (!exempt && this.occupancy() >= this.#cap)) {
       return {
         position: 0,
         of:       this.#waiters.length,
