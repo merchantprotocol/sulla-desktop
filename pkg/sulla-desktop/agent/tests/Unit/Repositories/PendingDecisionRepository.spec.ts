@@ -144,6 +144,18 @@ describe('PendingDecisionRepository', () => {
     expect(jobSql).toContain('$5::integer IS NOT NULL');
   });
 
+  it('claims a direct human answer as processing without creating an answer-mailbox row', async() => {
+    // risk: duplicate agent input — one CAS winner sends a direct chat message; it must not also enqueue a mailbox copy.
+    const query = new QueryRecorder(() => [{ record: { id: 'direct-answer' } }]);
+    const record = { id: 'direct-answer', conversationId: 'original-chat', kind: 'question', status: 'pending', answeredBy: { kind: 'human' } } as any;
+    await new PendingDecisionRepository(query).recordQuestionAnswer(record, [{ question: 'Where?', selected: ['Staging'] }], 'processing');
+
+    const { sql, params } = query.calls[0];
+    expect(sql).toContain("jsonb_build_object('status','answered','attention','answered','answerDelivery',$9::text");
+    expect(params[8]).toBe('processing');
+    expect(sql).not.toContain('INSERT INTO agent_inbox_messages');
+  });
+
   it('admits one human retry of an answered row whose delivery was interrupted', async() => {
     // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
     const query = new QueryRecorder();
@@ -154,15 +166,15 @@ describe('PendingDecisionRepository', () => {
     expect(sql).toContain("jsonb_build_object('attention','answered','answerDelivery','queued'");
   });
 
-  it('marks a successfully sent delegated answer delivered only while queued', async() => {
-    // risk: user communication — a successful job-mailbox send must not leave a permanently queued decision receipt.
+  it('marks a successfully sent answer delivered while queued or direct-processing', async() => {
+    // risk: user communication — neither direct chat nor the unchanged mailbox path should leave a sent answer pending.
     const query = new QueryRecorder(() => [{ id: 'decision-1' }]);
     const repository = new PendingDecisionRepository(query);
     await expect(repository.markQuestionAnswerDelivered('decision-1')).resolves.toBe(true);
     expect(query.calls).toHaveLength(1);
     const { sql, params } = query.calls[0];
     expect(sql).toContain("jsonb_set(record,'{answerDelivery}','\"delivered\"')");
-    expect(sql).toContain("record->>'answerDelivery'='queued'");
+    expect(sql).toContain("record->>'answerDelivery' IN ('queued','processing')");
     expect(params).toEqual(['decision-1']);
   });
 });

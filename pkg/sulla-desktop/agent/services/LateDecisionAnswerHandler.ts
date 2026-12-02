@@ -26,7 +26,7 @@ interface LateAnswerDecisionRepository {
   queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
   taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
-  recordQuestionAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined>;
+  recordQuestionAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[], delivery?: 'queued' | 'processing'): Promise<DecisionRecord | undefined>;
   markQuestionAnswerUnavailable?(id: string): Promise<void>;
   markQuestionAnswerDelivered(id: string): Promise<boolean>;
 }
@@ -43,6 +43,7 @@ export interface LateAnswerReceipt {
 export class LateDecisionAnswerHandler {
   private readonly followUp: PublishApprovalOutcomeDelivery;
   private readonly answererLabels = new DecisionAnswererLabel();
+  private readonly directFollowUp: DecisionFollowUpSender;
 
   constructor(
     private readonly decisions: LateAnswerDecisionRepository,
@@ -50,6 +51,7 @@ export class LateDecisionAnswerHandler {
     private readonly sender: LateAnswerMessageSender,
     jobMessages?: LateAnswerJobMessageSender,
   ) {
+    this.directFollowUp = new DecisionFollowUpSender(sender);
     this.followUp = new PublishApprovalOutcomeDelivery(
       new PublishApprovalRouter({ taskForThread: async threadId => (await decisions.taskForThread?.(threadId)) ?? null }),
       jobMessages, new DecisionFollowUpSender(sender),
@@ -70,6 +72,11 @@ export class LateDecisionAnswerHandler {
     const workflowResume = Boolean(record.payload?.workflowHumanInput && typeof workflowExecutionId === 'string' && workflowExecutionId);
     const answerText = answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ');
     const envelope = `[Decision answered by ${ this.answererLabels.label(actor) ?? 'agent' }]\n${ record.title }\n${ answerText }`;
+    // Active non-workflow human question cards settle through the durable CAS, then go straight to the
+    // original chat. In particular, a delegated asker is not redirected to its job mailbox.
+    if (actor.kind === 'human' && !record.payload?.workflowHumanInput && ['pending', 'deferred'].includes(record.status)) {
+      return this.handleHumanChatAnswer(record, answers);
+    }
     const asker = await this.decisions.taskForThread?.(record.conversationId);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
@@ -94,7 +101,8 @@ export class LateDecisionAnswerHandler {
 
   private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): Promise<LateAnswerReceipt> {
     if (!this.decisions.recordQuestionAnswer) throw new Error('Decision repository cannot record chat answers.');
-    const saved = await this.decisions.recordQuestionAnswer(record, answers);
+    const direct = ['pending', 'deferred'].includes(record.status) && !record.payload?.workflowHumanInput;
+    const saved = await this.decisions.recordQuestionAnswer(record, answers, direct ? 'processing' : 'queued');
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
@@ -102,13 +110,26 @@ export class LateDecisionAnswerHandler {
         this.isSameAnswer(existing, { kind: 'human' }, answers)) return receipt;
       return { ...receipt, settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
-    const sent = await this.followUp.deliver({ ...record, requestedBy: undefined }, this.humanMessage(saved, answers)).catch(() => false);
+    const sent = direct
+      ? await this.directFollowUp.sendUserMessage(record.channel, record.conversationId, this.humanMessage(saved, answers)).catch(() => false)
+      : await this.followUp.deliver({ ...record, requestedBy: undefined }, this.humanMessage(saved, answers)).catch(() => false);
     if (!sent) {
       await this.decisions.markQuestionAnswerUnavailable?.(record.id);
       return { ...receipt, reason: 'The answer is recorded, but the original chat could not be reached.' };
     }
     await this.decisions.markQuestionAnswerDelivered(record.id);
     return receipt;
+  }
+
+  /** Deliver a human answer after another entry point already won the settlement CAS. */
+  async deliverHumanAnswer(record: DecisionRecord): Promise<boolean> {
+    const answers = record.answers ?? [];
+    const sent = await this.directFollowUp.sendUserMessage(record.channel, record.conversationId, this.humanMessage(record, answers)).catch(() => false);
+    if (record.answerDelivery === 'processing') {
+      if (sent) await this.decisions.markQuestionAnswerDelivered(record.id);
+      else await this.decisions.markQuestionAnswerUnavailable?.(record.id);
+    }
+    return sent;
   }
 
   private humanMessage(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): string {

@@ -348,15 +348,15 @@ export class PendingDecisionRepository {
     return rows[0]?.record;
   }
 
-  /** Claim the answer once before delivering it through the normal chat or job message path. */
-  async recordQuestionAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
+  /** Claim the answer once before delivering it. Live human answers use `processing` for direct chat, not the mailbox queue. */
+  async recordQuestionAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], delivery: 'queued' | 'processing' = 'queued'): Promise<DecisionRecord | undefined> {
     const actor = record.answeredBy ?? { kind: 'human' as const };
     const history = [{ threadId: actor.kind === 'agent' ? actor.threadId : record.route?.chain.at(-1)?.threadId ?? record.conversationId,
       agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human', action: 'answered', at: Date.now(),
       ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}) }];
     const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status='answered',
-      record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery','queued','answers',$2::jsonb,'answeredBy',$3::jsonb,'settledAt',
+      record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery',$9::text,'answers',$2::jsonb,'answeredBy',$3::jsonb,'settledAt',
         CASE WHEN status='answered' AND record->>'answerDelivery' IS NULL THEN COALESCE((record->>'settledAt')::bigint,$8::bigint) ELSE $8::bigint END) ||
         CASE WHEN record ? 'route' AND status <> 'answered' THEN jsonb_build_object('route',
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $6::jsonb)) ELSE '{}'::jsonb END,updated_at=NOW()
@@ -367,16 +367,16 @@ export class PendingDecisionRepository {
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed')) AND COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'
         AND ($3::jsonb->>'kind'='human' OR ($5::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$5 AND record#>>ARRAY['route','chain',$5::text,'threadId']=$7)) RETURNING record`,
-    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', history[0].at]);
+    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', history[0].at, delivery]);
     return rows[0]?.record;
   }
   async markQuestionAnswerUnavailable(id: string): Promise<void> {
     await this.client.query(`UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','"unavailable"'),updated_at=NOW()
-      WHERE id=$1 AND status='answered' AND record->>'answerDelivery'='queued'`, [id]);
+      WHERE id=$1 AND status='answered' AND record->>'answerDelivery' IN ('queued','processing')`, [id]);
   }
   async markQuestionAnswerDelivered(id: string): Promise<boolean> {
     const rows = await this.client.query<{ id: string }>(`UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','"delivered"'),updated_at=NOW()
-      WHERE id=$1 AND status='answered' AND record->>'answerDelivery'='queued' RETURNING id`, [id]);
+      WHERE id=$1 AND status='answered' AND record->>'answerDelivery' IN ('queued','processing') RETURNING id`, [id]);
     return rows.length > 0;
   }
 

@@ -80,7 +80,7 @@ class MemoryDecisionStore {
   async find(conversationId: string): Promise<{ id: string } | null> { return { id: conversationId } }
   async markQuestionAnswerDelivered(id: string): Promise<boolean> {
     const current = this.records.get(id);
-    if (!current || current.answerDelivery !== 'queued') return false;
+    if (!current || !['queued', 'processing'].includes(current.answerDelivery ?? '')) return false;
     this.put({ ...current, answerDelivery: 'delivered' });
     return true;
   }
@@ -167,7 +167,7 @@ class EscalationHarness {
   readonly escalation: DecisionEscalationService;
   readonly decisions: DecisionService;
   readonly askerMessages: Array<{ jobId: string; taskIndex: number; message: string }> = [];
-  readonly chatAnswerWakes: Array<{ channel: string; type: string }> = [];
+  readonly chatAnswerWakes: Array<{ channel: string; type: string; threadId: string; content: string }> = [];
   now = 100;
 
   constructor(routes: any) {
@@ -175,7 +175,7 @@ class EscalationHarness {
     this.escalation = new DecisionEscalationService(this.store as any, routes, this.authority, this.notifier,
       (actor, response) => this.decisions.resolveAs(actor, response), () => undefined, () => this.now);
     const lateAnswers = new LateDecisionAnswerHandler(this.store as any, this.store as any, { send: async(channel, message) => {
-      this.chatAnswerWakes.push({ channel, type: message.type }); return true;
+      this.chatAnswerWakes.push({ channel, type: message.type, threadId: String(message.data.threadId), content: String(message.data.content) }); return true;
     } }, {
       send: async(jobId, taskIndex, message) => { this.askerMessages.push({ jobId, taskIndex, message }); return true },
     });
@@ -487,8 +487,8 @@ describe('DecisionEscalationService', () => {
     await expect(passed.result).resolves.toMatchObject({ status: 'answered', answeredBy: { kind: 'human' } });
   });
 
-  it('lets the human override an agent-held persistent question and delivers it once to the delegated asker', async() => {
-    // risk: concurrency — a human answer must win the durable holder CAS, wake the original asker once, and reject a stale agent answer.
+  it('lets the human override an agent-held question and sends one direct message to the original delegated chat', async() => {
+    // risk: duplicate agent input — a human answer wins the holder CAS and reaches the exact asker chat without a job mailbox copy.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
     harness.store.askerTask = { jobId: 'asker-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'asker',
@@ -503,13 +503,16 @@ describe('DecisionEscalationService', () => {
     expect(answered).toMatchObject({ status: 'answered', answeredBy: { kind: 'human' }, answerDelivery: 'delivered', answers: [{ question: 'Which?', selected: ['A'] }] });
     expect(answered.route?.history).toEqual([expect.objectContaining({ threadId: 'root-chat', agentId: 'human', action: 'answered' })]);
     expect(harness.store.settleCalls).toEqual([{ id: requested.record.id, actor: { kind: 'human' }, status: 'answered' }]);
-    expect(harness.askerMessages).toEqual([{ jobId: 'asker-job', taskIndex: 2, message: expect.stringContaining('Options:\n1. A\n2. B\nAnswer: A') }]);
-    expect(harness.chatAnswerWakes).toEqual([]);
+    expect(harness.askerMessages).toEqual([]);
+    expect(harness.chatAnswerWakes).toEqual([{
+      channel: 'chat', type: 'user_message', threadId: 'asker',
+      content: expect.stringContaining('Options:\n1. A\n2. B\nAnswer: A'),
+    }]);
 
     await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: false });
-    expect(harness.chatAnswerWakes).toHaveLength(0);
-    expect(harness.askerMessages).toHaveLength(1);
+    expect(harness.chatAnswerWakes).toHaveLength(1);
+    expect(harness.askerMessages).toHaveLength(0);
     expect(harness.store.settleCalls).toHaveLength(1);
   });
 
@@ -544,7 +547,7 @@ describe('DecisionEscalationService', () => {
     expect((await harness.store.findById(requested.record.id))?.route).toMatchObject({ holderIndex: 1 });
     expect(harness.store.settleCalls).toEqual([]);
     expect(harness.store.lateChatAnswers).toHaveLength(0);
-    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'inject_message' }]);
+    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'user_message' }]);
   });
 
   it('answers a legacy inbox question with no route through the existing chat path', async() => {

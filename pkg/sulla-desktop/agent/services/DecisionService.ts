@@ -526,7 +526,16 @@ export class DecisionService {
       return { settled: false, reason: 'Only the authorized holder may take that action.' };
     }
     if (!entry && actor.kind === 'human' && agentHolder && response.action === 'answered') {
-      return this.escalation.answerAsHuman(record, response, answered => this.lateAnswerHandler.handle(answered, response));
+      return this.escalation.answerAsHuman(record, response, async answered => {
+        if (answered.payload?.workflowHumanInput) return this.lateAnswerHandler.handle(answered, response);
+        const delivered = await this.lateAnswerHandler.deliverHumanAnswer(answered);
+        const updated = await this.pendingDecisions.findById?.(answered.id);
+        if (updated) this.changed(updated);
+        return {
+          settled: true, conversationId: answered.conversationId, late: true,
+          ...(!delivered ? { reason: 'The answer is recorded, but the original chat could not be reached.' } : {}),
+        };
+      });
     }
     if (response.action === 'passed') {
       if (entry?.busy) return { settled: false, reason: 'Already answered or unavailable.' };
@@ -595,6 +604,7 @@ export class DecisionService {
         ...entry.record, status: action,
         ...(action !== 'deferred' ? { attention: 'answered' as const, answeredBy: actor } : {}),
         ...(answers.length ? { answers } : {}),
+        ...(action === 'answered' && actor.kind === 'human' && entry.record.kind === 'question' && entry.record.route && !entry.record.payload?.workflowHumanInput ? { answerDelivery: 'processing' as const } : {}),
         ...(routeHistory.length && entry.record.route ? { route: { ...entry.record.route, history: [...entry.record.route.history, ...routeHistory] } } : {}),
       };
       const { route: _route, ...patch } = next;
@@ -609,6 +619,15 @@ export class DecisionService {
         clearTimeout(entry.timer);
         this.waiting.delete(response.id);
         entry.settle({ status: action, answers, answeredBy: actor, ...(actor.kind === 'agent' && actor.note ? { note: actor.note } : {}) });
+      }
+      if (action === 'answered' && actor.kind === 'human' && entry.record.kind === 'question' && !entry.record.payload?.workflowHumanInput) {
+        const delivered = await this.lateAnswerHandler.deliverHumanAnswer(entry.record);
+        const updated = await this.pendingDecisions.findById?.(entry.record.id);
+        if (updated) { entry.record = updated; this.changed(updated) }
+        return {
+          settled: true, conversationId: entry.record.conversationId,
+          ...(!delivered ? { reason: 'The answer is recorded, but the original chat could not be reached.' } : {}),
+        };
       }
       return { settled: true, conversationId: entry.record.conversationId };
     } finally { entry.busy = false }

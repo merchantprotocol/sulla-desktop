@@ -98,8 +98,10 @@ class InMemoryDecisionDatabase {
   readonly rows = new Map<string, DecisionRecord>();
   readonly cards = new Map<string, DecisionChatCard & { delivered: boolean }>();
   readonly jobs = new Map<string, JobThread>();
-  /** Answers handed to a delegated asker's job mailbox. */
+  /** Legacy workflow/agent answers handed to a delegated asker's job mailbox. */
   readonly mailbox: { jobId: string; taskIndex: number; body: string }[] = [];
+  /** Direct inbound messages sent to the record's original asking chat. */
+  readonly directMessages: { channel: string; message: any }[] = [];
 
   readonly decisions = {
     insert: async(record: DecisionRecord, _session: string, card: DecisionChatCard) => {
@@ -147,10 +149,10 @@ class InMemoryDecisionDatabase {
     listDescendantTranscriptHistory: async() => [],
     dismiss: async() => undefined,
     queueLateAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
-    recordQuestionAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
+    recordQuestionAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers'], delivery?: 'queued' | 'processing') => this.answer(record, answers, delivery),
     markQuestionAnswerDelivered: async(id: string) => {
       const row = this.rows.get(id);
-      if (!row || row.answerDelivery !== 'queued') return false;
+      if (!row || !['queued', 'processing'].includes(row.answerDelivery ?? '')) return false;
       this.rows.set(id, { ...row, answerDelivery: 'delivered' });
       return true;
     },
@@ -174,10 +176,10 @@ class InMemoryDecisionDatabase {
     return threads;
   }
 
-  private answer(record: DecisionRecord, answers: DecisionRecord['answers']): DecisionRecord | undefined {
+  private answer(record: DecisionRecord, answers: DecisionRecord['answers'], delivery: 'queued' | 'processing' = 'queued'): DecisionRecord | undefined {
     const row = this.rows.get(record.id);
     if (!row || row.attention === 'answered' || !['pending', 'deferred', 'expired'].includes(row.status)) return undefined;
-    const next: DecisionRecord = { ...row, status: 'answered', attention: 'answered', answers, answeredBy: record.answeredBy ?? { kind: 'human' }, answerDelivery: 'queued' };
+    const next: DecisionRecord = { ...row, status: 'answered', attention: 'answered', answers, answeredBy: record.answeredBy ?? { kind: 'human' }, answerDelivery: delivery };
     this.rows.set(record.id, next);
     return structuredClone(next);
   }
@@ -202,7 +204,9 @@ class Desktop {
     const writer = new DecisionChatCardWriter(this.db.outbox, async() => ({
       send: async(channel: string, message: unknown) => { this.sent.push({ channel, message }); return true },
     }));
-    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true },
+    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async(channel, message) => {
+      this.db.directMessages.push({ channel, message }); return true;
+    } },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
@@ -522,6 +526,26 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
   return { chat, other, row, card: cards[0], asked };
 }
 
+function expectQuestionAnswerDelivery(kind: Kind, requester: Requester, row: DecisionRecord): void {
+  if (row.kind !== 'question') return;
+  // Workflow asks retain their existing execution/mailbox behavior; other human question cards go to the original chat.
+  if (kind.name === 'workflow open-text question' && requester.asker !== 'root') {
+    expect(world.desktop.db.mailbox).toHaveLength(1);
+    expect(world.desktop.db.directMessages).toHaveLength(0);
+    return;
+  }
+  expect(world.desktop.db.mailbox).toHaveLength(0);
+  expect(world.desktop.db.directMessages).toHaveLength(1);
+  const delivery = world.desktop.db.directMessages[0];
+  expect(delivery).toMatchObject({
+    channel: DESKTOP,
+    message: { type: kind.name === 'workflow open-text question' ? 'inject_message' : 'user_message', data: { threadId: requester.asker } },
+  });
+  expect(delivery.message.data.content).toContain(`(decision ${ row.id })`);
+  expect(delivery.message.data.content).toContain(row.questions?.[0]?.question);
+  if (kind.name !== 'workflow open-text question') expect(world.desktop.db.rows.get(row.id)?.answerDelivery).toBe('delivered');
+}
+
 describe('every request is an answerable chat card and a Decide row', () => {
   for (const kind of KINDS) {
     for (const requester of REQUESTERS) {
@@ -538,8 +562,7 @@ describe('every request is an answerable chat card and a Decide row', () => {
         const [after] = chat.cards(row.id);
         expect(chat.cards(row.id)).toHaveLength(1);
         expect(kind.open(after)).toBe(false);
-        // A delegated asker hears the answer through its own job mailbox, once.
-        if (requester.asker !== 'root' && kind.component !== ToolApproval) expect(world.desktop.db.mailbox).toHaveLength(1);
+        expectQuestionAnswerDelivery(kind, requester, row);
       });
 
       it(`${ kind.name } from a ${ requester.name }: settling on Decide settles the chat card live`, async() => {
@@ -556,6 +579,7 @@ describe('every request is an answerable chat card and a Decide row', () => {
         expect(cards).toHaveLength(1);
         expect(kind.open(cards[0])).toBe(false);
         expect(decide.errorFor(row)).toBeUndefined();
+        expectQuestionAnswerDelivery(kind, requester, row);
       });
     }
   }

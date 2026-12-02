@@ -144,26 +144,31 @@ describe('persistent questions', () => {
     expect(park.mock.calls[0][1]).toBe(2);
     expect(park.mock.calls[0][2].reason).toContain(receipt.record.id);
   });
-  it.each([false, true])('sends one Files job-task follow-up to a parked delegated asker (task card: %s)', async(taskCard) => {
-    // risk: agent continuity — neither a question nor its human-only task variant may directly inject or target the parent chat.
+  it.each([false, true])('sends one direct message to the parked delegated asker’s original chat (task card: %s)', async(taskCard) => {
+    // risk: duplicate agent input — both question and task answers must bypass the job mailbox and target the asking thread, not its parent card chat.
     const f = fixture(); let taskStatus = 'running'; let waitReason = '';
     f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: taskStatus, taskStatus, threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
     const parking = vi.fn(async(_jobId: string, _taskIndex: number, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked' });
     const jobMessages = { send: vi.fn(async(_jobId: string, _taskIndex: number, _message: string) => true) };
-    const bus = { send: vi.fn(async() => true) };
+    const bus = { send: vi.fn(async(_channel: string, _message: { type: string; data: Record<string, unknown> }) => true) };
     let claimed = false;
     const repository = {
       ...f.pending,
-      recordQuestionAnswer: vi.fn(async(record: any, answers: any[]) => {
+      recordQuestionAnswer: vi.fn(async(record: any, answers: any[], delivery: 'queued' | 'processing' = 'queued') => {
         if (claimed) return undefined;
         claimed = true;
         const stored = f.records.find(item => item.id === record.id)!;
-        Object.assign(stored, { status: 'answered', attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy });
+        Object.assign(stored, { status: 'answered', attention: 'answered', answerDelivery: delivery, answers, answeredBy: record.answeredBy });
         return stored;
       }),
-      markQuestionAnswerDelivered: vi.fn(async() => true),
+      markQuestionAnswerDelivered: vi.fn(async(id: string) => {
+        const stored = f.records.find(item => item.id === id);
+        if (!stored || !['queued', 'processing'].includes(stored.answerDelivery)) return false;
+        stored.answerDelivery = 'delivered';
+        return true;
+      }),
       markQuestionAnswerUnavailable: vi.fn(async() => undefined),
     };
     const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, bus, jobMessages);
@@ -177,17 +182,24 @@ describe('persistent questions', () => {
 
     expect(request.record.route).toBeUndefined();
     expect(waitReason).toContain(request.record.id);
+    repository.taskForThread.mockClear();
     const selected = taskCard ? 'Done' : 'A';
     const answer = { id: request.record.id, conversationId: 'thread-a', action: 'answered' as const,
       answers: [{ question: question.question, selected: [selected] }] };
     if (taskCard) await expect(service.resolveAs({ kind: 'agent', threadId: 'root' }, answer)).resolves.toMatchObject({ settled: false });
     await expect(service.resolveAs({ kind: 'human' }, answer)).resolves.toMatchObject({ settled: true, conversationId: 'thread-a' });
     await expect(service.resolveAs({ kind: 'human' }, answer)).resolves.toMatchObject({ settled: false });
-    expect(repository.recordQuestionAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('job-1', 2,
-      expect.stringContaining(`${ question.question }\nOptions:\n1. ${ selected }`));
-    expect(jobMessages.send.mock.calls[0][2]).toContain(`(decision ${ request.record.id })`);
-    expect(bus.send).not.toHaveBeenCalled();
+    expect(repository.recordQuestionAnswer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: request.record.id }), answer.answers, 'processing');
+    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(bus.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', {
+      type: 'user_message', data: expect.objectContaining({
+        role: 'user', threadId: 'thread-a', humanSend: expect.objectContaining({ sendId: expect.stringMatching(/^hs_/), route: 'steer' }),
+        content: expect.stringContaining(`${ question.question }\nOptions:\n1. ${ selected }\nAnswer: ${ selected }`),
+      }),
+      timestamp: expect.any(Number),
+    });
+    expect(bus.send.mock.calls[0][1].data.content).toContain(`(decision ${ request.record.id })`);
+    expect(repository.taskForThread).not.toHaveBeenCalled();
     expect(repository.markQuestionAnswerDelivered).toHaveBeenCalledWith(request.record.id);
   });
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {

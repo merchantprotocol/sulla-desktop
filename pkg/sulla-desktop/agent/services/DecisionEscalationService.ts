@@ -80,7 +80,11 @@ export class DecisionEscalationService {
     });
     const actor: DecisionActor = { kind: 'human' };
     const history = this.historyForAction(record, actor, 'answered', response.note);
-    const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers, settledAt: history[0]?.at ?? this.clock() };
+    const patch: Partial<Omit<DecisionRecord, 'route'>> = {
+      status: 'answered', attention: 'answered', ...(!record.payload?.workflowHumanInput ? { answerDelivery: 'processing' as const } : {}),
+      answeredBy: actor, answers,
+      settledAt: history[0]?.at ?? this.clock(),
+    };
     if (!await this.records.settleAs(record.id, route.holderIndex, actor, 'answered', patch, history)) {
       return { settled: false, reason: 'This question was already answered or dismissed.' };
     }

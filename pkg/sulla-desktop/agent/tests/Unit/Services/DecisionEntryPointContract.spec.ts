@@ -293,9 +293,18 @@ class DecisionStore {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))),
     latestBlockerForTask: vi.fn(async() => undefined),
     findConversation: vi.fn(async(id: string) => ({ id })),
-    recordQuestionAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.recordAnswer(record, answers)),
+    recordQuestionAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers'], delivery?: 'queued' | 'processing') => this.recordAnswer(record, answers, delivery)),
     queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.recordAnswer(record, answers)),
-    markQuestionAnswerDelivered: vi.fn(async() => true),
+    markQuestionAnswerDelivered: vi.fn(async(id: string) => {
+      const row = this.rows.get(id);
+      if (!row || !['queued', 'processing'].includes(row.answerDelivery ?? '')) return false;
+      this.rows.set(id, { ...row, answerDelivery: 'delivered' });
+      return true;
+    }),
+    markQuestionAnswerUnavailable: vi.fn(async(id: string) => {
+      const row = this.rows.get(id);
+      if (row && ['queued', 'processing'].includes(row.answerDelivery ?? '')) this.rows.set(id, { ...row, answerDelivery: 'unavailable' });
+    }),
   };
 
   readonly outbox: DecisionCardOutbox = {
@@ -341,10 +350,10 @@ class DecisionStore {
     cardBackfillStore: this.backfillStore,
   });
 
-  private recordAnswer(record: DecisionRecord, answers: DecisionRecord['answers']): DecisionRecord | undefined {
+  private recordAnswer(record: DecisionRecord, answers: DecisionRecord['answers'], delivery: 'queued' | 'processing' = 'queued'): DecisionRecord | undefined {
     const row = this.rows.get(record.id);
     if (!row || row.attention === 'answered') return undefined;
-    const next = { ...row, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
+    const next = { ...row, status: 'answered' as const, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: delivery };
     this.rows.set(record.id, next);
     return next;
   }
@@ -680,6 +689,69 @@ describe('decision entry-point contract — (c) answering in either place settle
     expect(chatAnswer.settled).toBe(true);
     expect(decideAnswer.settled).toBe(false);
     expect(store.rows.get(id)?.answers).toEqual([{ question: plain[0].question, selected: ['Blue'] }]);
+    expect(store.rows.get(id)?.answerDelivery).toBe('delivered');
+    expect(store.pending.recordQuestionAnswer).toHaveBeenCalledWith(expect.objectContaining({ id }), [{ question: plain[0].question, selected: ['Blue'] }], 'processing');
+    expect(store.pending.queueLateAnswer).not.toHaveBeenCalled();
+    expect(store.answerBus.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', expect.objectContaining({
+      type: 'user_message', data: expect.objectContaining({
+        role: 'user', threadId: 'root-chat', content: expect.stringContaining('decision '),
+        humanSend: expect.objectContaining({ sendId: expect.stringMatching(/^hs_/), route: 'steer' }),
+      }), timestamp: expect.any(Number),
+    }));
+  });
+
+  it('answers first from Decide into a delegated asker’s exact original chat, then refuses a chat duplicate', async() => {
+    // risk: duplicate agent input — delegated human answers must bypass both answer queues and the Files job/task mailbox.
+    const delegated: DecisionRecord = {
+      id: 'delegated-question', conversationId: 'original-worker-thread', channel: 'worker-channel', title: 'Where to deploy?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      requestedBy: { agentId: 'worker', label: 'Worker', jobId: 'job-7', taskIndex: 4 },
+      payload: { answerRoute: 'inbox', askerJobId: 'job-7', askerTaskIndex: '4' },
+      questions: [{ question: 'Where to deploy?', options: [{ label: 'Staging', description: 'Test first' }, { label: 'Production' }] }],
+    };
+    store.rows.set(delegated.id, structuredClone(delegated));
+    const answers = [{ question: delegated.questions![0].question, selected: ['Staging'] }];
+
+    const fromDecide = await store.service.resolve({ id: delegated.id, conversationId: delegated.conversationId, action: 'answered', answers }, { kind: 'human' });
+    const fromChat = await store.service.resolve({ id: delegated.id, conversationId: delegated.conversationId, action: 'answered', answers: [{ ...answers[0], selected: ['Production'] }] }, { kind: 'human' });
+
+    expect(fromDecide.settled).toBe(true);
+    expect(fromChat.settled).toBe(false);
+    expect(store.rows.get(delegated.id)).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'delivered', answers });
+    expect(store.answerBus.send).toHaveBeenCalledExactlyOnceWith('worker-channel', {
+      type: 'user_message', data: {
+        role: 'user',
+        threadId: 'original-worker-thread', metadata: { source: 'decision_follow_up', inputSource: 'system' },
+        humanSend: expect.objectContaining({ sendId: expect.stringMatching(/^hs_/), route: 'steer' }),
+        content: expect.stringContaining('Where to deploy?\nOptions:\n1. Staging — Test first\n2. Production\nAnswer: Staging'),
+      },
+      timestamp: expect.any(Number),
+    });
+    const deliveredContent = store.answerBus.send.mock.calls[0][1].data.content;
+    expect(deliveredContent).toContain('[Human decision] your human answered (decision delegated-question) at ');
+    expect(store.pending.recordQuestionAnswer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: delegated.id }), answers, 'processing');
+    expect(store.pending.queueLateAnswer).not.toHaveBeenCalled();
+    expect(store.pending.taskForThread).not.toHaveBeenCalled();
+  });
+
+  it('keeps the settled answer out of queues when the direct chat connection is unavailable', async() => {
+    // risk: duplicate agent input — a failed direct send must not fall back to a second mailbox delivery.
+    const record: DecisionRecord = {
+      id: 'direct-send-failure', conversationId: 'original-chat', channel: 'original-channel', title: 'Pick a color',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      payload: { answerRoute: 'inbox' }, questions: [{ question: 'Pick a color', options: [{ label: 'Blue' }] }],
+    };
+    store.rows.set(record.id, structuredClone(record));
+    store.answerBus.send.mockResolvedValue(false);
+
+    const result = await store.service.resolve({ id: record.id, conversationId: record.conversationId, action: 'answered',
+      answers: [{ question: 'Pick a color', selected: ['Blue'] }] }, { kind: 'human' });
+
+    expect(result).toMatchObject({ settled: true, reason: expect.stringContaining('original chat could not be reached') });
+    expect(store.rows.get(record.id)).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'unavailable' });
+    expect(store.answerBus.send).toHaveBeenCalledOnce();
+    expect(store.pending.queueLateAnswer).not.toHaveBeenCalled();
+    expect(store.pending.taskForThread).not.toHaveBeenCalled();
   });
 
   it('refuses the duplicate when an approval is answered twice', async() => {
