@@ -297,7 +297,12 @@ describe('IpcController delegation', () => {
   it('usage: falls back to the default profile when no contractor is signed in', async() => {
     const ipc = new FakeIpc();
     const summary = vi.fn(async() => 'ok');
-    new UsageIpcController(ipc, { summary, activeContractorId: async() => { throw new Error('offline') } }).register();
+    const agentThreadSummary = vi.fn(async() => ({
+      threadId: 'agent-thread', provider: null, turns: 0, inputTokens: 0, freshInputTokens: 0,
+      cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0,
+      estimatedCostUsd: 0, cacheHitRate: 0, newSessions: 0, resumedSessions: 0,
+    }));
+    new UsageIpcController(ipc, { summary, agentThreadSummary, activeContractorId: async() => { throw new Error('offline') } }).register();
     expect(await ipc.invoke('usage:summary', {}, { hours: 24 })).toBe('ok');
     expect(summary).toHaveBeenCalledWith(24, 'default');
   });
