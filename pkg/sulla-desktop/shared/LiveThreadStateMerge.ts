@@ -5,7 +5,14 @@
 
 import { ReplySegmentIdentity } from './ReplySegmentIdentity';
 
-type Identified = { id: string; kind?: string; replyStreamId?: string; replySegment?: number };
+type Identified = {
+  id: string;
+  kind?: string;
+  replyStreamId?: string;
+  replySegment?: number;
+  replyDisposition?: 'interim' | 'final';
+  _completed?: boolean;
+};
 
 /** Collection item ids the live chat removed while the stored copy was unknown. */
 export interface LiveThreadRemovals {
@@ -63,24 +70,96 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
   constructor(private readonly removedMessages: ReadonlySet<string> = new Set()) {}
 
   list<T extends Identified>(stored: readonly T[], live: readonly T[], removed: ReadonlySet<string> = this.removedMessages): T[] {
-    const keyOf = (item: T): string => this.replySegmentIdentity.collectionKey(item);
-    const liveByKey = new Map(live.map(item => [keyOf(item), item]));
-    const kept = stored.filter(item => liveByKey.has(keyOf(item)) ||
-      (!removed.has(item.id) && !removed.has(keyOf(item))));
-    const storedKeys = new Set(kept.map(keyOf));
-    return [
-      ...kept.map(item => {
-        const liveItem = liveByKey.get(keyOf(item));
-        return liveItem ? this.preferFinalReply(item, liveItem) : item;
-      }),
-      ...live.filter(item => !storedKeys.has(keyOf(item))),
-    ];
+    const liveById = new Map(live.map(item => [item.id, item]));
+    const storedById = new Map(stored.map(item => [item.id, item]));
+    const keyOf = (item: T, sameId?: T): string => this.mergeKey(item, sameId);
+    const liveByKey = new Map<string, T[]>();
+    const liveKeyOrder: string[] = [];
+    for (const item of live) {
+      const key = keyOf(item, storedById.get(item.id));
+      const aliases = liveByKey.get(key);
+      if (aliases) aliases.push(item);
+      else {
+        liveKeyOrder.push(key);
+        liveByKey.set(key, [item]);
+      }
+    }
+
+    const storedByKey = new Map<string, T[]>();
+    for (const item of stored) {
+      const key = keyOf(item, liveById.get(item.id));
+      const hasLive = liveByKey.has(key);
+      if (!hasLive && (removed.has(item.id) || removed.has(key))) continue;
+      const aliases = storedByKey.get(key);
+      if (aliases) aliases.push(item);
+      else storedByKey.set(key, [item]);
+    }
+
+    const merged: T[] = [];
+    for (const [key, aliases] of storedByKey) {
+      const liveAliases = liveByKey.get(key) ?? [];
+      const candidates = [...aliases, ...liveAliases];
+      const chosen = this.preferredReplyPayload(aliases, liveAliases);
+      const firstPersisted = aliases.find(item => !removed.has(item.id) && !removed.has(key));
+      const payload = this.preserveReplyMetadata(chosen, candidates);
+      const id = firstPersisted?.id ?? payload.id;
+      merged.push(payload.id === id ? payload : { ...payload, id } as T);
+    }
+
+    const storedKeys = new Set(storedByKey.keys());
+    for (const key of liveKeyOrder) {
+      if (storedKeys.has(key)) continue;
+      const aliases = liveByKey.get(key);
+      if (!aliases) continue;
+      const payload = this.preferredReplyPayload([], aliases);
+      merged.push(this.preserveReplyMetadata(payload, aliases));
+    }
+    return merged;
   }
 
-  private preferFinalReply<T extends Identified>(stored: T, live: T): T {
-    if (stored.kind === 'sulla' && live.kind === 'streaming') return stored;
+  /** Exact ids bridge a legacy row to a newly tagged segment, but never infer identity from text. */
+  private mergeKey<T extends Identified>(item: T, sameId?: T): string {
+    const itemKey = this.replySegmentIdentity.key(item);
+    const sameIdKey = sameId ? this.replySegmentIdentity.key(sameId) : undefined;
+    if (sameId && sameId.id === item.id && (!itemKey || !sameIdKey)) {
+      return itemKey ?? sameIdKey ?? this.replySegmentIdentity.collectionKey(item);
+    }
+    return this.replySegmentIdentity.collectionKey(item);
+  }
 
-    return live;
+  /** Prefer final disposition, then a completed payload; live ties still win over stored copies. */
+  private preferredReplyPayload<T extends Identified>(stored: readonly T[], live: readonly T[]): T {
+    let chosen = stored[0] ?? live[0];
+    if (!chosen) throw new Error('Cannot select a payload from an empty reply segment group');
+
+    for (const item of stored.slice(1)) {
+      if (this.compareReplyFinality(item, chosen) > 0) chosen = item;
+    }
+    for (const item of live) {
+      if (this.compareReplyFinality(item, chosen) >= 0) chosen = item;
+    }
+    return chosen;
+  }
+
+  private compareReplyFinality(left: Identified, right: Identified): number {
+    if (left.replyDisposition && right.replyDisposition && left.replyDisposition !== right.replyDisposition) {
+      return left.replyDisposition === 'final' ? 1 : -1;
+    }
+    const leftCompleted = left.kind === 'sulla' || left._completed === true;
+    const rightCompleted = right.kind === 'sulla' || right._completed === true;
+    return Number(leftCompleted) - Number(rightCompleted);
+  }
+
+  /** A legacy final can win payload selection while its same-ID live row supplies exact segment identity. */
+  private preserveReplyMetadata<T extends Identified>(chosen: T, candidates: readonly T[]): T {
+    if (this.replySegmentIdentity.key(chosen) || (chosen.kind !== 'sulla' && chosen.kind !== 'streaming')) return chosen;
+    const identified = candidates.find(item => this.replySegmentIdentity.key(item));
+    if (!identified) return chosen;
+    return {
+      ...chosen,
+      replyStreamId: identified.replyStreamId,
+      replySegment: identified.replySegment,
+    } as T;
   }
 
   /** `stored` with the live chat's deliberate settings and collections merged in; `settingsPatch` is consumed. */

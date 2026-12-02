@@ -52,6 +52,42 @@ describe('RestoredThreadMerger', () => {
     ]);
     expect(merged[1]).toMatchObject({ replyDisposition: 'final' });
   });
+
+  // risk: duplicate replies — an exact legacy id must bridge missing stored metadata to a tagged live segment.
+  it('matches a same-id legacy stored reply when the live row has segment metadata', () => {
+    const stored = [{ id: asMessageId('legacy-reply'), kind: 'sulla', createdAt: 1, text: 'Persisted final.' }] as any[];
+    const live = [{ id: asMessageId('legacy-reply'), kind: 'streaming', createdAt: 1,
+      replyStreamId: 'provider-reply', replySegment: 0, text: 'Live draft.' }] as any[];
+
+    const merged = new RestoredThreadMerger().list(stored, live);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ id: asMessageId('legacy-reply'), kind: 'sulla', text: 'Persisted final.',
+      replyStreamId: 'provider-reply', replySegment: 0 });
+  });
+
+  // risk: duplicate replies — mixed aliases must keep the first persisted identity while selecting the final payload.
+  it('collapses mixed stored and live aliases without letting a late stream replace the final payload', () => {
+    const replyStreamId = 'provider-reply';
+    const stored = [message('before'),
+      { id: asMessageId('db-first'), kind: 'streaming', replyStreamId, replySegment: 0,
+        createdAt: 1, text: 'Stored stream.' },
+      { id: asMessageId('db-interim'), kind: 'sulla', replyStreamId, replySegment: 0,
+        replyDisposition: 'interim', createdAt: 1, text: 'Stored interim.' },
+      message('after'),
+    ] as any[];
+    const live = [
+      { id: asMessageId('live-final'), kind: 'sulla', replyStreamId, replySegment: 0,
+        replyDisposition: 'final', createdAt: 1, text: 'The final answer.' },
+      { id: asMessageId('live-last-stream'), kind: 'streaming', replyStreamId, replySegment: 0,
+        createdAt: 1, text: 'Late streaming draft.' },
+      message('live-only') as any,
+    ];
+
+    const merged = new RestoredThreadMerger().list(stored, live);
+    expect(ids(merged)).toEqual(['before', 'db-first', 'after', 'live-only']);
+    expect(merged[1]).toMatchObject({ id: asMessageId('db-first'), kind: 'sulla', replyDisposition: 'final',
+      text: 'The final answer.' });
+  });
 });
 
 describe('a chat opened under an existing thread id', () => {
