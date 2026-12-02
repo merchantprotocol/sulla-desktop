@@ -242,9 +242,15 @@ class TranscriptBinding {
     // fresh candidate set and never switch to a different, unlocked header.
     const current = await this.find(db, key);
     if (!current || current === 'blocked' || current.id !== candidate.id ||
-        current.thread_id !== candidate.thread_id || current.ui_id !== candidate.ui_id ||
-        current.backend_id !== candidate.backend_id) return 'blocked';
+        current.thread_id !== candidate.thread_id || current.backend_id !== candidate.backend_id ||
+        this.additionalUiKey(current) !== this.additionalUiKey(candidate)) return 'blocked';
     return current;
+  }
+
+  private static additionalUiKey(header: TranscriptHeader): string | null {
+    // Adoption can fill thread_state with an ID already named by the header.
+    // That is not a relink; a distinct UI alias still has to remain unchanged.
+    return header.ui_id === header.id || header.ui_id === header.thread_id ? null : header.ui_id;
   }
 
   private static placeholderKeys(header: TranscriptHeader): string[] {

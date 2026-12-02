@@ -91,11 +91,18 @@ dbDescribe('decision answer transcript append on migrated PostgreSQL', () => {
       VALUES ($1, $2, 'chat', 'Actual tab', 'active', 'desktop')
     `, [tab, fixture.thread]);
 
-    const [first, second] = await Promise.all([
-      fixture.append(), fixture.append(),
-      fixture.save([{ id: 'unrelated', kind: 'user', text: 'Unrelated' }], tab),
-    ]);
-    expect([first, second].sort()).toEqual(['appended', 'existing']);
+    let appends: string[] | undefined;
+    await fixture.transaction(tx => saveThreadStateWith({
+      async query(sql, params) {
+        if (!appends && sql.includes('FOR UPDATE') && params?.[0] === tab) {
+          // Both retries run after the tab save's lookup but before its lock.
+          // Adoption fills the tab snapshot with the placeholder's UI ID.
+          appends = await Promise.all([fixture.append(), fixture.append()]);
+        }
+        return tx.query(sql, params);
+      },
+    }, tab, { thread: { id: tab, messages: [{ id: 'unrelated', kind: 'user', text: 'Unrelated' }] } }));
+    expect(appends?.sort()).toEqual(['appended', 'existing']);
     await expect(fixture.append({ ...answer, createdAt: answer.createdAt + 100 })).resolves.toBe('existing');
     await expect(fixture.append({ ...answer, text: 'Red' })).rejects.toThrow('Conflicting decision answer');
     const beforeStale = await fixture.rows(tab);
