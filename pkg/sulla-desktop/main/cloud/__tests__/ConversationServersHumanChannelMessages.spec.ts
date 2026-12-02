@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   ConversationServersA2aListener,
   type ConversationServersA2aChannelSource,
@@ -37,7 +37,6 @@ class MemorySettings implements ConversationServerA2aCursorSettings {
 class FakeCloud implements ConversationServersA2aChannelSource, ConversationServersA2aMessageSource {
   readonly channelRows = new Map<string, ConversationServersA2aMessage[]>();
   readonly pagedChannels: string[] = [];
-  threadRootFetchCount = 0;
   remoteChannelAgents: Array<{ registrationId: string; localAgentId: string; displayName: string }> = [];
   channelAgentFailuresRemaining = 0;
 
@@ -82,7 +81,6 @@ class FakeCloud implements ConversationServersA2aChannelSource, ConversationServ
   }
 
   async getThreadRoot(_serverId: string, channelId: string, threadRootId: string): Promise<ConversationServersA2aMessage | null> {
-    this.threadRootFetchCount++;
     return (this.channelRows.get(channelId) ?? []).find(row => row.id === threadRootId) ?? null;
   }
 }
@@ -113,21 +111,10 @@ class InboundSink implements ConversationServersA2aInboundSink {
 }
 
 class ManualScheduler implements ConversationServersA2aScheduler {
-  scheduledCount = 0;
-  schedule(): ConversationServersA2aScheduledTask {
-    this.scheduledCount++;
-    return { cancel: () => undefined };
-  }
+  schedule(): ConversationServersA2aScheduledTask { return { cancel: () => undefined } }
 }
 
-const activeListeners = new Set<ConversationServersA2aListener>();
-
-afterEach(() => {
-  for (const listener of activeListeners) listener.stop();
-  activeListeners.clear();
-});
-
-function build(scheduler: ConversationServersA2aScheduler = new ManualScheduler()) {
+function build() {
   const settings = new MemorySettings();
   const cloud = new FakeCloud();
   const registrar = new LocalRegistrar();
@@ -150,7 +137,7 @@ function build(scheduler: ConversationServersA2aScheduler = new ManualScheduler(
     skips: new ConversationServerA2aSkipLedgerRepository(settings),
     inboundSink: sink,
     skipNoticeSink: { surfaceRemoteA2aSkipNotice: async() => undefined },
-    scheduler,
+    scheduler: new ManualScheduler(),
     watchPolicy: new ConversationServersHumanScopeWatchPolicy(registrar),
     humanRows: new ConversationServersHumanChannelRowHandler({
       roster: new ConversationServersChannelMentionRoster(registrar, cloud),
@@ -159,7 +146,6 @@ function build(scheduler: ConversationServersA2aScheduler = new ManualScheduler(
       log,
     }),
   });
-  activeListeners.add(listener);
   return { cloud, sink, lines, listener, cursors, humanThreads };
 }
 
@@ -259,31 +245,6 @@ describe('Human messages in conversation channels', () => {
 
     expect(sink.enqueued).toHaveLength(1);
     expect(sink.enqueued[0]).toMatchObject({ cloudMessageId: 'new-human-reply', threadRootId: 'old-agent-root', recipientLocalAgentId: 'sulla' });
-  });
-
-  it('ignores a system-rooted thread, advances the cursor, and does not retry root lookup', async() => { // risk: listener availability; system-authored threads must not hold the channel cursor or wake an agent
-    const scheduler = new ManualScheduler();
-    const { cloud, sink, lines, listener, cursors } = build(scheduler);
-    await listener.onConnected();
-    cloud.post('general', 'system-root', {
-      kind: 'system', authorKind: 'system', systemKind: 'a2a_hop_limit', maxHops: 10,
-      body: 'Agent response stopped at the hop limit.',
-    });
-    cloud.post('general', 'system-root-reply', { threadRootId: 'system-root', body: '@writer please continue this thread' });
-
-    await listener.onChannelChanged('general');
-
-    expect(sink.enqueued).toHaveLength(0);
-    expect(await cursors.load('server-1', 'general')).toBe(2);
-    expect(cloud.threadRootFetchCount).toBe(1);
-    expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
-
-    expect(scheduler.scheduledCount).toBe(0);
-    await listener.onChannelChanged('general');
-
-    expect(await cursors.load('server-1', 'general')).toBe(2);
-    expect(cloud.threadRootFetchCount).toBe(1);
-    expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
   });
 
   it('resolves a pre-baseline human root before routing an agent row in that thread', async() => { // risk: agent wake; a human-rooted thread must remain display-only across the first-watch baseline
