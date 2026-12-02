@@ -2,15 +2,20 @@
 -- Copyright (c) 2025-2026 Merchant Protocol LLC.
 -- SPDX-License-Identifier: GPL-2.0-or-later
 --
--- Run only in an isolated, disposable PostgreSQL database:
+-- Run only in an isolated, disposable PostgreSQL database with pg_stat_statements preloaded:
 --   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f pkg/sulla-desktop/agent/tests/benchmarks/agent-jobs-roster-load.sql
--- Every relation is TEMP and session-scoped. No application tables are read or written.
--- Dataset: 100,000 old terminal jobs, 50 live jobs plus recent/family/cycle/stranded/null-time
--- edge rows. Historical rows carry one synthetic task with 160-char prompt and 120-char result;
--- live rows carry one task each. This is a repeatable plan fixture, not a production-traffic measurement.
+-- Fixture relations are TEMP/session-scoped. No application relations are read or written;
+-- pg_stat_statements is enabled only in the disposable benchmark database.
+-- Dataset: 100,000 old terminal jobs, 50 live jobs plus recent/family/cycle/stranded/null-time/
+-- dismissal edge rows. Historical rows carry one synthetic task with a 160-char prompt and
+-- 120-char result; live jobs carry one task each. It is a repeatable synthetic benchmark, not
+-- production traffic. The one-minute workloads below replay the specified request counts quickly;
+-- pg_stat_statements reports real execution/planning totals from PostgreSQL, not EXPLAIN estimates.
 
 \pset pager off
 \timing on
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+SET pg_stat_statements.track_planning = on;
 
 CREATE TEMP TABLE agent_jobs (
   job_id TEXT PRIMARY KEY,
@@ -24,7 +29,7 @@ CREATE TEMP TABLE agent_jobs (
   parent_agent_id TEXT,
   parent_job_id TEXT,
   parent_task_index INTEGER,
-  visibility TEXT DEFAULT 'hidden',
+  visibility TEXT NOT NULL DEFAULT 'hidden',
   project_task_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
   completion_delivered_at TIMESTAMPTZ,
   waiting_on_children INTEGER NOT NULL DEFAULT 0,
@@ -34,22 +39,23 @@ CREATE TEMP TABLE agent_jobs (
   stop_reason TEXT,
   orphaned_child_notices JSONB NOT NULL DEFAULT '[]'::jsonb,
   tasks JSONB NOT NULL DEFAULT '[]'::jsonb,
-  results JSONB NOT NULL DEFAULT '[]'::jsonb
+  results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  CHECK ((parent_job_id IS NULL) = (parent_task_index IS NULL))
 ) ON COMMIT PRESERVE ROWS;
 
 CREATE TEMP TABLE agent_job_tasks (
-  job_id TEXT NOT NULL,
+  job_id TEXT NOT NULL REFERENCES agent_jobs(job_id) ON DELETE CASCADE,
   task_index INTEGER NOT NULL,
-  task_status TEXT NOT NULL,
+  task_status TEXT NOT NULL CHECK (task_status IN ('queued', 'running', 'parked', 'lost', 'completed', 'blocked', 'error', 'stopped')),
   thread_id TEXT,
   agent_id TEXT,
   label TEXT,
+  visibility TEXT,
   started_at_ms BIGINT,
   finished_at_ms BIGINT,
   returned_at_ms BIGINT,
   wake_at_ms BIGINT,
   dismissed BOOLEAN NOT NULL DEFAULT FALSE,
-  visibility TEXT,
   summary TEXT,
   wait_reason TEXT,
   stopped_by JSONB,
@@ -60,9 +66,17 @@ CREATE TEMP TABLE agent_job_tasks (
 
 CREATE INDEX idx_agent_jobs_projection_active_created
   ON agent_jobs (created_at DESC, job_id DESC) WHERE status IN ('running', 'parked');
+CREATE INDEX idx_agent_jobs_projection_active
+  ON agent_jobs (job_id) WHERE status IN ('running', 'parked');
 CREATE INDEX idx_agent_jobs_projection_finished ON agent_jobs (finished_at DESC);
+CREATE INDEX idx_agent_jobs_projection_created ON agent_jobs (created_at DESC);
+CREATE INDEX idx_agent_jobs_status_created ON agent_jobs (status, created_at DESC);
 CREATE INDEX idx_agent_jobs_parent_task ON agent_jobs (parent_job_id, parent_task_index) WHERE parent_job_id IS NOT NULL;
 CREATE INDEX idx_agent_jobs_parent_thread_all ON agent_jobs (parent_thread_id, created_at DESC) WHERE parent_thread_id IS NOT NULL;
+CREATE INDEX idx_agent_jobs_parent_thread_visible ON agent_jobs (parent_thread_id, created_at DESC)
+  WHERE parent_thread_id IS NOT NULL AND dismissed_at IS NULL;
+CREATE INDEX idx_agent_jobs_open_tabs ON agent_jobs (parent_thread_id)
+  WHERE visibility = 'tab' AND status = 'running';
 CREATE INDEX idx_agent_job_tasks_thread ON agent_job_tasks (thread_id) WHERE thread_id IS NOT NULL;
 CREATE INDEX idx_agent_job_tasks_status ON agent_job_tasks (task_status, job_id);
 
@@ -83,7 +97,7 @@ SELECT 'recent-' || lpad(g::text, 3, '0'), 'completed', now() - g * interval '1 
   jsonb_build_array(jsonb_build_object('agentId', 'bench-worker', 'label', 'recent task', 'status', 'completed'))
 FROM generate_series(1, 24) AS g;
 
--- 45 generated live jobs plus the edge rows below make exactly 50. active-001 is also a
+-- 44 generated live jobs plus the edge rows below make exactly 50. active-001 is also a
 -- duplicate seed (live + recent-created with NULL finished_at), matching the query's OR paths.
 INSERT INTO agent_jobs (job_id, status, created_at, finished_at, parent_thread_id, tasks)
 SELECT 'active-' || lpad(g::text, 3, '0'), CASE WHEN g = 1 THEN 'parked' ELSE 'running' END,
@@ -92,11 +106,11 @@ SELECT 'active-' || lpad(g::text, 3, '0'), CASE WHEN g = 1 THEN 'parked' ELSE 'r
   jsonb_build_array(jsonb_build_object('agentId', 'bench-worker', 'label', 'active task',
     'threadId', 'worker-thread-' || g, 'status', CASE WHEN g = 1 THEN 'parked' ELSE 'running' END,
     'startedAt', (extract(epoch FROM now() - g * interval '1 minute') * 1000)::bigint))
-FROM generate_series(1, 45) AS g;
+FROM generate_series(1, 44) AS g;
 
 -- NULL-finished edge rows: one qualifies on recent creation, while one is too old and must not seed.
 INSERT INTO agent_jobs (job_id, status, created_at, finished_at, tasks) VALUES
-  ('recent-null-finished', 'completed', now() - interval '10 minutes', NULL,
+  ('recent-null-finished', 'completed', now() - interval '5 minutes', NULL,
     '[{"agentId":"bench-worker","label":"null finish recent","status":"completed"}]'::jsonb),
   ('old-null-finished', 'completed', now() - interval '3 days', NULL,
     '[{"agentId":"bench-worker","label":"null finish old","status":"completed"}]'::jsonb);
@@ -112,7 +126,7 @@ INSERT INTO agent_jobs (job_id, status, created_at, finished_at, parent_thread_i
 
 -- A two-job parent cycle verifies UNION-based ancestor closure terminates and de-duplicates.
 INSERT INTO agent_jobs (job_id, status, created_at, finished_at, parent_job_id, parent_task_index, tasks) VALUES
-  ('cycle-a', 'completed', now() - interval '12 minutes', now() - interval '10 minutes', 'cycle-b', 0,
+  ('cycle-a', 'completed', now() - interval '12 minutes', now() - interval '5 minutes', 'cycle-b', 0,
     '[{"agentId":"bench-worker","label":"cycle a","status":"completed"}]'::jsonb),
   ('cycle-b', 'completed', now() - interval '20 days', now() - interval '19 days', 'cycle-a', 0,
     '[{"agentId":"bench-worker","label":"cycle b","status":"completed"}]'::jsonb);
@@ -135,7 +149,10 @@ INSERT INTO agent_jobs (job_id, status, created_at, finished_at, parent_thread_i
       'finishedAt', (extract(epoch FROM now()) * 1000)::bigint))),
   ('live-open-child', 'running', now() - interval '1 minute', NULL,
     'worker-thread-1', 'active-001', 0,
-    '[{"agentId":"bench-worker","label":"open child","status":"running"}]'::jsonb);
+    '[{"agentId":"bench-worker","label":"open child","status":"running"}]'::jsonb),
+  ('dismissed-active', 'running', now() - interval '1 minute', NULL, NULL, NULL, NULL,
+    '[{"agentId":"bench-worker","label":"dismissed live task","status":"running","dismissed":true}]'::jsonb);
+UPDATE agent_jobs SET dismissed_at = now() - interval '30 seconds' WHERE job_id = 'dismissed-active';
 
 INSERT INTO agent_job_tasks (job_id, task_index, task_status, thread_id, agent_id, label, started_at_ms,
   finished_at_ms, returned_at_ms, wake_at_ms, dismissed, summary, wait_reason, stopped_by, stop_reason, completion_status)
@@ -157,17 +174,17 @@ SELECT count(*) AS total_jobs,
   count(*) FILTER (WHERE job_id IN ('cycle-a', 'cycle-b', 'family-root-old', 'family-recent', 'family-live', 'stranded-old-child')) AS edge_jobs
 FROM agent_jobs;
 
-\echo '1/7 AgentFleetProjectionService.supervisionCandidates (30-second scheduler) -> jobsForProjection(liveChildren=true):'
+\echo '1/7 AgentStateProjector.snapshot (10-minute Desktop window; production jobsForProjection(recentMs=600000, liveChildren=false)):'
 EXPLAIN (ANALYZE, BUFFERS, TIMING, SUMMARY)
 WITH RECURSIVE seeds AS (
   SELECT job_id FROM agent_jobs WHERE status IN ('running', 'parked')
   UNION
   SELECT job_id FROM agent_jobs
-  WHERE finished_at > now() - (86400000::bigint * interval '1 millisecond')
-    OR (finished_at IS NULL AND created_at > now() - (86400000::bigint * interval '1 millisecond'))
+  WHERE finished_at > now() - (600000::bigint * interval '1 millisecond')
+    OR (finished_at IS NULL AND created_at > now() - (600000::bigint * interval '1 millisecond'))
   UNION
   SELECT child.job_id FROM agent_jobs parent JOIN agent_jobs child ON child.parent_job_id = parent.job_id
-  WHERE TRUE AND parent.status IN ('running', 'parked')
+  WHERE FALSE AND parent.status IN ('running', 'parked')
 ), related(job_id) AS (
   SELECT job_id FROM seeds
   UNION
@@ -304,33 +321,55 @@ WHERE child.parent_thread_id = 'worker-thread-1'
   AND child.status IN ('running', 'parked')
   AND task.task_status IN ('queued', 'running', 'parked');
 
-\echo 'Expected correctness probes: projection edge cases and JSONB-vs-normalized child-path equivalence.'
-WITH RECURSIVE seeds AS (
+\echo 'Targeted behavioral parity probes (Desktop 10m vs Fleet 5m liveChildren and JSONB/normalized child semantics):'
+CREATE TEMP TABLE agent_roster_parity_probes AS
+WITH RECURSIVE desktop_seeds(job_id) AS (
   SELECT job_id FROM agent_jobs WHERE status IN ('running', 'parked')
   UNION
-  SELECT job_id FROM agent_jobs WHERE finished_at > now() - interval '24 hours'
-    OR (finished_at IS NULL AND created_at > now() - interval '24 hours')
+  SELECT job_id FROM agent_jobs WHERE finished_at > now() - interval '10 minutes'
+    OR (finished_at IS NULL AND created_at > now() - interval '10 minutes')
+), desktop_related(job_id) AS (
+  SELECT job_id FROM desktop_seeds
+  UNION
+  SELECT parent.parent_job_id FROM desktop_related related
+  JOIN agent_jobs parent ON parent.job_id = related.job_id
+  WHERE parent.parent_job_id IS NOT NULL
+), fleet_seeds(job_id) AS (
+  SELECT job_id FROM desktop_seeds
   UNION
   SELECT child.job_id FROM agent_jobs parent JOIN agent_jobs child ON child.parent_job_id = parent.job_id
   WHERE parent.status IN ('running', 'parked')
-), related(job_id) AS (
-  SELECT job_id FROM seeds
+), fleet_related(job_id) AS (
+  SELECT job_id FROM fleet_seeds
   UNION
-  SELECT j.parent_job_id FROM related r JOIN agent_jobs j ON j.job_id = r.job_id WHERE j.parent_job_id IS NOT NULL
+  SELECT parent.parent_job_id FROM fleet_related related
+  JOIN agent_jobs parent ON parent.job_id = related.job_id
+  WHERE parent.parent_job_id IS NOT NULL
 )
-SELECT 'old-null-finished-excluded' AS probe, NOT EXISTS (SELECT 1 FROM related WHERE job_id = 'old-null-finished') AS passed
-UNION ALL SELECT 'recent-null-finished-included', EXISTS (SELECT 1 FROM related WHERE job_id = 'recent-null-finished')
-UNION ALL SELECT 'duplicate-live-recent-seed-deduped', (SELECT count(*) = 1 FROM related WHERE job_id = 'active-001')
-UNION ALL SELECT 'cycle-a-included', EXISTS (SELECT 1 FROM related WHERE job_id = 'cycle-a')
-UNION ALL SELECT 'cycle-b-ancestor-included', EXISTS (SELECT 1 FROM related WHERE job_id = 'cycle-b')
-UNION ALL SELECT 'family-root-included', EXISTS (SELECT 1 FROM related WHERE job_id = 'family-root-old')
-UNION ALL SELECT 'stranded-child-included', EXISTS (SELECT 1 FROM related WHERE job_id = 'stranded-old-child')
-UNION ALL SELECT 'open-blocker-counts', EXISTS (SELECT 1 FROM agent_jobs child
+SELECT 'old-null-finished-excluded' AS probe, NOT EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'old-null-finished') AS passed
+UNION ALL SELECT 'recent-null-finished-included', EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'recent-null-finished')
+UNION ALL SELECT 'duplicate-live-recent-seed-deduped', (SELECT count(*) = 1 FROM desktop_related WHERE job_id = 'active-001')
+UNION ALL SELECT 'cycle-a-included', EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'cycle-a')
+UNION ALL SELECT 'cycle-b-ancestor-included', EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'cycle-b')
+UNION ALL SELECT 'family-root-included', EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'family-root-old')
+UNION ALL SELECT 'stranded-child-excluded-from-desktop', NOT EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'stranded-old-child')
+UNION ALL SELECT 'stranded-child-included-for-livechildren', EXISTS (SELECT 1 FROM fleet_related WHERE job_id = 'stranded-old-child')
+UNION ALL SELECT 'dismissed-live-retained-in-desktop', EXISTS (SELECT 1 FROM desktop_related WHERE job_id = 'dismissed-active')
+UNION ALL SELECT 'dismissed-live-retained-in-fleet', EXISTS (SELECT 1 FROM fleet_related WHERE job_id = 'dismissed-active')
+UNION ALL SELECT 'dismissed-live-retained-in-compact-roster', EXISTS (SELECT 1 FROM agent_jobs WHERE job_id = 'dismissed-active' AND status IN ('running', 'parked'))
+UNION ALL SELECT 'dismissed-live-excluded-from-user-list', NOT EXISTS (SELECT 1 FROM agent_jobs WHERE job_id = 'dismissed-active' AND dismissed_at IS NULL)
+UNION ALL SELECT 'open-blocker-counts-jsonb', EXISTS (SELECT 1 FROM agent_jobs child
   CROSS JOIN LATERAL jsonb_array_elements(child.tasks) AS task(value)
   WHERE child.parent_job_id = 'blocked-open-parent' AND child.parent_task_index = 0
     AND child.status IN ('running', 'parked')
     AND (task.value->>'status' IN ('queued', 'running', 'parked') OR
       (task.value->>'status' = 'blocked' AND task.value->>'returnedAt' IS NULL AND task.value->>'finishedAt' IS NULL)))
+UNION ALL SELECT 'open-blocker-counts-normalized', EXISTS (SELECT 1 FROM agent_jobs child
+  JOIN agent_job_tasks task ON task.job_id = child.job_id
+  WHERE child.parent_job_id = 'blocked-open-parent' AND child.parent_task_index = 0
+    AND child.status IN ('running', 'parked')
+    AND (task.task_status IN ('queued', 'running', 'parked') OR
+      (task.task_status = 'blocked' AND task.returned_at_ms IS NULL AND task.finished_at_ms IS NULL)))
 UNION ALL SELECT 'returned-blocker-excluded', NOT EXISTS (SELECT 1 FROM agent_jobs child
   CROSS JOIN LATERAL jsonb_array_elements(child.tasks) AS task(value)
   WHERE child.parent_job_id = 'blocked-returned-parent' AND child.parent_task_index = 0
@@ -348,3 +387,296 @@ UNION ALL SELECT 'child-open-count-matches-normalized',
   (SELECT count(*) FROM agent_jobs child JOIN agent_job_tasks task ON task.job_id = child.job_id
     WHERE child.parent_thread_id = 'worker-thread-1' AND child.status IN ('running', 'parked')
       AND task.task_status IN ('queued', 'running', 'parked'));
+
+SELECT * FROM agent_roster_parity_probes ORDER BY probe;
+DO $parity$
+BEGIN
+  IF EXISTS (SELECT 1 FROM agent_roster_parity_probes WHERE NOT passed) THEN
+    RAISE EXCEPTION 'Agent-job roster parity probe failed: %',
+      (SELECT string_agg(probe, ', ' ORDER BY probe) FROM agent_roster_parity_probes WHERE NOT passed);
+  END IF;
+END
+$parity$;
+
+-- Repeatable workload views match the production projection/list SQL above. Selecting the views
+-- keeps each one-minute-equivalent call as a top-level statement for pg_stat_statements while
+-- leaving every fixture relation TEMP and session-scoped.
+CREATE TEMP VIEW bench_projection_desktop_10m AS
+WITH RECURSIVE seeds AS (
+  SELECT job_id FROM agent_jobs WHERE status IN ('running', 'parked')
+  UNION
+  SELECT job_id FROM agent_jobs
+  WHERE finished_at > now() - (600000::bigint * interval '1 millisecond')
+    OR (finished_at IS NULL AND created_at > now() - (600000::bigint * interval '1 millisecond'))
+), related(job_id) AS (
+  SELECT job_id FROM seeds
+  UNION
+  SELECT ancestor.parent_job_id FROM related descendant
+  JOIN agent_jobs ancestor ON ancestor.job_id = descendant.job_id
+  WHERE ancestor.parent_job_id IS NOT NULL
+)
+SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count, j.error,
+  j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.parent_job_id, j.parent_task_index,
+  j.visibility, j.project_task_ids, j.completion_delivered_at, j.waiting_on_children,
+  j.restart_resume_count, j.dismissed_at, j.stopped_by, j.stop_reason, j.orphaned_child_notices,
+  '[]'::jsonb AS results,
+  COALESCE((SELECT jsonb_agg(jsonb_build_object(
+    'agentId', t.agent_id, 'label', t.label, 'status', t.task_status,
+    'taskId', j.tasks -> t.task_index -> 'taskId',
+    'followUpOf', j.tasks -> t.task_index -> 'followUpOf',
+    'workflowStep', j.tasks -> t.task_index -> 'workflowStep',
+    'decisionIds', j.tasks -> t.task_index -> 'decisionIds',
+    'responseModels', j.tasks -> t.task_index -> 'responseModels',
+    'model', j.tasks -> t.task_index -> 'model', 'provider', j.tasks -> t.task_index -> 'provider',
+    'effort', j.tasks -> t.task_index -> 'effort',
+    'modelDecision', j.tasks -> t.task_index -> 'modelDecision',
+    'modelOverride', j.tasks -> t.task_index -> 'modelOverride',
+    'workerModelRoute', j.tasks -> t.task_index -> 'workerModelRoute',
+    'threadId', t.thread_id, 'startedAt', t.started_at_ms, 'finishedAt', t.finished_at_ms,
+    'returnedAt', t.returned_at_ms, 'wakeAt', t.wake_at_ms, 'dismissed', t.dismissed,
+    'visibility', t.visibility, 'summary', t.summary, 'waitReason', t.wait_reason,
+    'stoppedBy', t.stopped_by, 'stopReason', t.stop_reason,
+    'completion', CASE WHEN t.completion_status IS NULL THEN NULL
+      ELSE jsonb_build_object('status', t.completion_status) END
+  ) ORDER BY t.task_index) FROM agent_job_tasks t WHERE t.job_id = j.job_id), '[]'::jsonb) AS tasks
+FROM agent_jobs j JOIN related r ON r.job_id = j.job_id
+ORDER BY j.created_at, j.job_id LIMIT 2000;
+
+CREATE TEMP VIEW bench_projection_fleet_5m AS
+WITH RECURSIVE seeds AS (
+  SELECT job_id FROM agent_jobs WHERE status IN ('running', 'parked')
+  UNION
+  SELECT job_id FROM agent_jobs
+  WHERE finished_at > now() - (300000::bigint * interval '1 millisecond')
+    OR (finished_at IS NULL AND created_at > now() - (300000::bigint * interval '1 millisecond'))
+  UNION
+  SELECT child.job_id FROM agent_jobs parent JOIN agent_jobs child ON child.parent_job_id = parent.job_id
+  WHERE TRUE AND parent.status IN ('running', 'parked')
+), related(job_id) AS (
+  SELECT job_id FROM seeds
+  UNION
+  SELECT ancestor.parent_job_id FROM related descendant
+  JOIN agent_jobs ancestor ON ancestor.job_id = descendant.job_id
+  WHERE ancestor.parent_job_id IS NOT NULL
+)
+SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count, j.error,
+  j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.parent_job_id, j.parent_task_index,
+  j.visibility, j.project_task_ids, j.completion_delivered_at, j.waiting_on_children,
+  j.restart_resume_count, j.dismissed_at, j.stopped_by, j.stop_reason, j.orphaned_child_notices,
+  '[]'::jsonb AS results,
+  COALESCE((SELECT jsonb_agg(jsonb_build_object(
+    'agentId', t.agent_id, 'label', t.label, 'status', t.task_status,
+    'taskId', j.tasks -> t.task_index -> 'taskId',
+    'followUpOf', j.tasks -> t.task_index -> 'followUpOf',
+    'workflowStep', j.tasks -> t.task_index -> 'workflowStep',
+    'decisionIds', j.tasks -> t.task_index -> 'decisionIds',
+    'responseModels', j.tasks -> t.task_index -> 'responseModels',
+    'model', j.tasks -> t.task_index -> 'model', 'provider', j.tasks -> t.task_index -> 'provider',
+    'effort', j.tasks -> t.task_index -> 'effort',
+    'modelDecision', j.tasks -> t.task_index -> 'modelDecision',
+    'modelOverride', j.tasks -> t.task_index -> 'modelOverride',
+    'workerModelRoute', j.tasks -> t.task_index -> 'workerModelRoute',
+    'threadId', t.thread_id, 'startedAt', t.started_at_ms, 'finishedAt', t.finished_at_ms,
+    'returnedAt', t.returned_at_ms, 'wakeAt', t.wake_at_ms, 'dismissed', t.dismissed,
+    'visibility', t.visibility, 'summary', t.summary, 'waitReason', t.wait_reason,
+    'stoppedBy', t.stopped_by, 'stopReason', t.stop_reason,
+    'completion', CASE WHEN t.completion_status IS NULL THEN NULL
+      ELSE jsonb_build_object('status', t.completion_status) END
+  ) ORDER BY t.task_index) FROM agent_job_tasks t WHERE t.job_id = j.job_id), '[]'::jsonb) AS tasks
+FROM agent_jobs j JOIN related r ON r.job_id = j.job_id
+ORDER BY j.created_at, j.job_id LIMIT 2000;
+
+CREATE TEMP VIEW bench_compact_roster AS
+SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count, j.parent_thread_id,
+  j.parent_agent_id, j.dismissed_at, j.parent_channel, j.visibility, j.parent_job_id,
+  j.parent_task_index, j.project_task_ids, '[]'::jsonb AS results,
+  COALESCE((SELECT jsonb_agg(jsonb_build_object(
+    'agentId', task.agent_id, 'label', task.label, 'threadId', task.thread_id,
+    'status', task.task_status, 'finishedAt', task.finished_at_ms,
+    'completion', CASE WHEN task.completion_status IS NULL THEN NULL ELSE jsonb_build_object('status', task.completion_status) END
+  ) ORDER BY task.task_index) FROM agent_job_tasks task WHERE task.job_id = j.job_id), '[]'::jsonb) AS tasks
+FROM agent_jobs j WHERE j.status IN ('running', 'parked')
+ORDER BY j.created_at DESC LIMIT 1000;
+
+CREATE TEMP VIEW bench_has_running_children_json AS
+SELECT EXISTS (
+  SELECT 1 FROM agent_jobs child
+  WHERE child.parent_job_id = 'blocked-open-parent' AND child.parent_task_index = 0
+    AND child.status IN ('running', 'parked')
+    AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements(child.tasks) AS child_task(value)
+      WHERE child_task.value->>'status' IN ('queued', 'running', 'parked')
+        OR (child_task.value->>'status' = 'blocked'
+          AND child_task.value->>'returnedAt' IS NULL AND child_task.value->>'finishedAt' IS NULL)
+    )
+) AS has_running_children;
+
+CREATE TEMP VIEW bench_has_running_children_normalized AS
+SELECT EXISTS (
+  SELECT 1 FROM agent_jobs child
+  WHERE child.parent_job_id = 'blocked-open-parent' AND child.parent_task_index = 0
+    AND child.status IN ('running', 'parked')
+    AND EXISTS (
+      SELECT 1 FROM agent_job_tasks task
+      WHERE task.job_id = child.job_id
+        AND (task.task_status IN ('queued', 'running', 'parked')
+          OR (task.task_status = 'blocked' AND task.returned_at_ms IS NULL AND task.finished_at_ms IS NULL))
+    )
+) AS has_running_children;
+
+CREATE TEMP VIEW bench_open_children_json AS
+SELECT count(*)::int AS count
+FROM agent_jobs child CROSS JOIN LATERAL jsonb_array_elements(child.tasks) AS task
+WHERE child.parent_thread_id = 'worker-thread-1'
+  AND child.status IN ('running', 'parked')
+  AND task->>'status' IN ('queued', 'running', 'parked');
+
+CREATE TEMP VIEW bench_open_children_normalized AS
+SELECT count(*)::int AS count
+FROM agent_jobs child JOIN agent_job_tasks task ON task.job_id = child.job_id
+WHERE child.parent_thread_id = 'worker-thread-1'
+  AND child.status IN ('running', 'parked')
+  AND task.task_status IN ('queued', 'running', 'parked');
+
+\echo 'EXPLAIN ANALYZE: Fleet scheduler jobsForProjection(recentMs=300000, liveChildren=true), 30-second interval:'
+EXPLAIN (ANALYZE, BUFFERS, TIMING, SUMMARY)
+SELECT * FROM bench_projection_fleet_5m ORDER BY created_at, job_id;
+
+\echo 'One-minute-equivalent workloads. Counts are explicit request-rate assumptions; pg_stat_statements is the measured database work.'
+CREATE TEMP TABLE agent_roster_benchmark_stats (
+  workload TEXT PRIMARY KEY,
+  modeled_requests_per_minute INTEGER NOT NULL,
+  modeled_durable_writes_per_minute INTEGER NOT NULL,
+  expected_db_calls INTEGER NOT NULL,
+  actual_db_calls BIGINT NOT NULL,
+  returned_rows BIGINT NOT NULL,
+  total_plan_ms DOUBLE PRECISION NOT NULL,
+  total_exec_ms DOUBLE PRECISION NOT NULL
+);
+\o /dev/null
+
+-- Existing Desktop behavior: ~61 snapshot requests/min all reach SQL. The focused cache test
+-- proves same-version hits and expires the projection at 30,001ms: two SQL misses/minute without writes.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id' FROM generate_series(1, 61);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'desktop-old-61-reads', 61, 0, 61, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_desktop_10m%';
+
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id' FROM generate_series(1, 2);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'desktop-new-idle-2-reads', 61, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_desktop_10m%';
+
+-- Stress invalidation with actual UPDATEs to the isolated TEMP fixture: one initial snapshot plus
+-- one read after each modeled durable write. These UPDATE timings are not production write timings.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id';
+\gexec
+SELECT 'UPDATE agent_jobs SET waiting_on_children = waiting_on_children + 1 WHERE job_id = ''active-001''; SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id'
+FROM generate_series(1, 10);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'desktop-new-10-writes', 61, 10, 11, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_desktop_10m%';
+
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id';
+\gexec
+SELECT 'UPDATE agent_jobs SET waiting_on_children = waiting_on_children + 1 WHERE job_id = ''active-001''; SELECT * FROM bench_projection_desktop_10m ORDER BY created_at, job_id'
+FROM generate_series(1, 60);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'desktop-new-60-writes', 61, 60, 61, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_desktop_10m%';
+
+-- Fleet's scheduler interval is 30 seconds (2 calls/min); a write between ticks makes that tick a miss.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_projection_fleet_5m ORDER BY created_at, job_id' FROM generate_series(1, 2);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'fleet-live-children-2-reads', 2, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_projection_fleet_5m%';
+
+-- Compact roster assumption: 60 turn lookups/min, write-version cache gives one read while stable.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_compact_roster ORDER BY created_at DESC LIMIT 1000';
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'compact-roster-60-turns-1-read', 60, 0, 1, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_compact_roster%';
+
+-- Compact roster invalidation sensitivity: one initial read plus a read per simulated durable write.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_compact_roster ORDER BY created_at DESC LIMIT 1000';
+\gexec
+SELECT 'UPDATE agent_jobs SET waiting_on_children = waiting_on_children + 1 WHERE job_id = ''active-001''; SELECT * FROM bench_compact_roster ORDER BY created_at DESC LIMIT 1000'
+FROM generate_series(1, 10);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'compact-roster-10-writes', 60, 10, 11, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_compact_roster%';
+
+-- Both child expansions are event-driven; 2/minute is a comparison load, not a claimed production rate.
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_has_running_children_json' FROM generate_series(1, 2);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'has-running-children-jsonb-2', 2, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_has_running_children_json%';
+
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_has_running_children_normalized' FROM generate_series(1, 2);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'has-running-children-typed-2', 2, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_has_running_children_normalized%';
+
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_open_children_json' FROM generate_series(1, 2);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'open-children-jsonb-2', 2, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_open_children_json%';
+
+SELECT pg_stat_statements_reset(0::oid, (SELECT oid FROM pg_database WHERE datname = current_database()), 0::bigint);
+SELECT 'SELECT * FROM bench_open_children_normalized' FROM generate_series(1, 2);
+\gexec
+INSERT INTO agent_roster_benchmark_stats
+SELECT 'open-children-typed-2', 2, 0, 2, calls, rows, total_plan_time, total_exec_time
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND query LIKE 'SELECT * FROM bench_open_children_normalized%';
+
+\o
+DO $stats$
+BEGIN
+  IF (SELECT count(*) FROM agent_roster_benchmark_stats) <> 11 THEN
+    RAISE EXCEPTION 'Expected 11 measured workload rows, got %', (SELECT count(*) FROM agent_roster_benchmark_stats);
+  END IF;
+  IF EXISTS (SELECT 1 FROM agent_roster_benchmark_stats WHERE actual_db_calls <> expected_db_calls) THEN
+    RAISE EXCEPTION 'pg_stat_statements call count mismatch: %',
+      (SELECT string_agg(workload || '=' || actual_db_calls || '/' || expected_db_calls, ', ')
+       FROM agent_roster_benchmark_stats WHERE actual_db_calls <> expected_db_calls);
+  END IF;
+END
+$stats$;
+
+\echo 'Measured PostgreSQL totals (planning/execution milliseconds; no EXPLAIN estimates):'
+SELECT workload, modeled_requests_per_minute, modeled_durable_writes_per_minute,
+  actual_db_calls, returned_rows, round(total_plan_ms::numeric, 3) AS plan_ms,
+  round(total_exec_ms::numeric, 3) AS exec_ms,
+  round((total_exec_ms / actual_db_calls)::numeric, 3) AS mean_exec_ms
+FROM agent_roster_benchmark_stats ORDER BY workload;
