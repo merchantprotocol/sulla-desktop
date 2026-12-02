@@ -227,4 +227,32 @@ describe('Vault /healthz under CPU starvation', () => {
       vi.useRealTimers();
     }
   });
+
+  it('retries on the next scheduled tick after a synchronous probe failure', async() => {
+    // risk: availability — a synchronous adapter exception must not leave pingPending stuck and suppress every future health probe.
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const probe = {
+        ping: (): Promise<void> => {
+          calls += 1;
+          if (calls === 1) throw new Error('synchronous database probe failure');
+          return Promise.resolve();
+        },
+      };
+      monitor = new DatabaseHealthMonitor(probe, { intervalMs: 1_000, timeoutMs: 100, stalenessMs: 30_000 });
+      const started = monitor.start();
+      await started;
+
+      expect(calls).toBe(1);
+      await expect(monitor.check()).rejects.toThrow('synchronous database probe failure');
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(calls).toBe(2);
+      await expect(monitor.check()).resolves.toBeUndefined();
+    } finally {
+      monitor?.stop();
+      vi.useRealTimers();
+    }
+  });
 });
