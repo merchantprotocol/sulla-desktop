@@ -6,7 +6,6 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const POSTGRES_IMAGE = 'postgres:16-alpine';
-export const SYNTHETIC_POSTGRES_PORT = 55432;
 
 /** CLI options intentionally contain no database URL or target-host setting. */
 export class BenchmarkOptions {
@@ -133,7 +132,7 @@ export class SullaDockerRuntime {
       throw new Error(`sulla docker/${ name } failed${ firstLine ? `: ${ firstLine }` : ''}`);
     }
     const result = JSON.parse(raw);
-    if (!result.success) throw new Error(`sulla docker/${ name } failed: ${ String(result.error?.message ?? 'unknown').split('\n')[0] }`);
+    if (!result.success) throw new Error(`sulla docker/${ name } failed: ${ String(result.error?.message ?? 'unknown').replace(/POSTGRES_PASSWORD=\S+/g, 'POSTGRES_PASSWORD=[redacted]').trim() }`);
     return String(result.result ?? '');
   }
 
@@ -162,7 +161,7 @@ export class SullaDockerRuntime {
       image: POSTGRES_IMAGE,
       name,
       options: this.options(args),
-      command: `postgres -c port=${ port } -c max_connections=80`,
+      command: `postgres -c listen_addresses=127.0.0.1 -c port=${ port } -c max_connections=80`,
     });
   }
 
@@ -172,11 +171,12 @@ export class SullaDockerRuntime {
 
 /** A disposable PostgreSQL-only fixture. No caller-supplied database target is accepted. */
 export class DisposablePostgres {
-  constructor({ runtime, Client, port = SYNTHETIC_POSTGRES_PORT, random = randomBytes }) {
+  constructor({ runtime, Client, random = randomBytes }) {
     this.runtime = runtime;
     this.Client = Client;
-    this.port = port;
-    this.suffix = random(6).toString('hex');
+    const nonce = random(6);
+    this.suffix = nonce.toString('hex');
+    this.port = 49_152 + (nonce.readUInt16BE() % 16_384);
     this.name = `decisions-seqscan-${ this.suffix }`;
     this.user = `synth_${ this.suffix }`;
     this.database = `synth_decisions_${ this.suffix }`;
@@ -294,7 +294,7 @@ export class DecisionStatsCollector {
 
   async snapshot() {
     await this.client.query('SELECT pg_stat_clear_snapshot()');
-    const database = await this.client.query(`SELECT seq_tup_read::text, tup_returned::text, tup_fetched::text,
+    const database = await this.client.query(`SELECT tup_returned::text, tup_fetched::text,
       blks_hit::text, blks_read::text, xact_commit::text
       FROM pg_stat_database WHERE datname = current_database()`);
     const table = await this.client.query(`SELECT seq_scan::text, seq_tup_read::text, idx_scan::text,
@@ -313,7 +313,8 @@ export class DecisionStatsCollector {
     while (this.now() < deadline) {
       const current = await this.snapshot();
       polls++;
-      if (previous && JSON.stringify(current) === JSON.stringify(previous)) {
+      // Collector traffic moves database-wide counters; only the fixture relation must settle.
+      if (previous && JSON.stringify(current.table) === JSON.stringify(previous.table)) {
         equalSamples++;
         if (equalSamples >= this.stableSamples) {
           return { snapshot: current, polls, lagMs: Math.max(0, this.now() - startedAt), stable: true };
@@ -439,13 +440,12 @@ export class BenchmarkReport {
       statsLagMs,
       counters: {
         database: {
-          seq_tup_read: database.seq_tup_read,
           tup_returned: database.tup_returned,
           tup_fetched: database.tup_fetched,
           blks_hit: database.blks_hit,
           blks_read: database.blks_read,
           xact_commit: database.xact_commit,
-          seq_tup_read_per_minute: perMinute(database.seq_tup_read),
+          tup_returned_per_minute: perMinute(database.tup_returned),
         },
         human_decisions: {
           seq_scan: table.seq_scan,
@@ -493,11 +493,6 @@ export class BenchmarkReport {
         seq_tup_read_reduction_percent: reduction(baseline.counters.human_decisions.seq_tup_read, candidate.counters.human_decisions.seq_tup_read),
         seq_tup_read_per_minute_before: baseline.counters.human_decisions.seq_tup_read_per_minute,
         seq_tup_read_per_minute_after: candidate.counters.human_decisions.seq_tup_read_per_minute,
-      },
-      database: {
-        seq_tup_read_reduction_percent: reduction(baseline.counters.database.seq_tup_read, candidate.counters.database.seq_tup_read),
-        seq_tup_read_per_minute_before: baseline.counters.database.seq_tup_read_per_minute,
-        seq_tup_read_per_minute_after: candidate.counters.database.seq_tup_read_per_minute,
       },
       durationMs: { baseline: baseline.durationMs, candidate: candidate.durationMs },
       latencyMs: { baseline: baseline.latencyMs, candidate: candidate.latencyMs },

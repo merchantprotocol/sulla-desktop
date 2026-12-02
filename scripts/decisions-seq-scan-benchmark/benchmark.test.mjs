@@ -135,7 +135,7 @@ test('SQL replay opens 50 isolated read-only sessions and issues 50 timed reads'
 // risk: stale PostgreSQL statistics can make scan reductions look better than they are.
 test('stats collector waits for lagged counters to become stable before publishing', async() => {
   const snapshot = seq => ({
-    database: { seq_tup_read: String(seq), tup_returned: '0' },
+    database: { tup_returned: String(seq) },
     table: { seq_scan: String(seq ? 1 : 0), seq_tup_read: String(seq), idx_scan: '0' },
   });
   const client = new SequencedStatsClient([snapshot(0), snapshot(7), snapshot(7), snapshot(7)]);
@@ -158,22 +158,29 @@ test('stats collector waits for lagged counters to become stable before publishi
 test('result comparison refuses changed synthetic results and computes scan reduction', () => {
   assert.equal(ResultFingerprint.rows([{ record: { b: 2, a: 1 } }]), ResultFingerprint.rows([{ record: { a: 1, b: 2 } }]));
   const before = {
-    dataset: { rows: 50_000, md5: 'same' }, cadence: { agents: 50, intervalMs: 60_000 }, requests: 50,
+    dataset: { rows: 50_000, md5: 'same' }, cadence: { agents: 50, intervalMs: 3_000, windowMs: 60_000 }, requests: 1_000,
+    querySha256: 'same-query',
     resultRows: 500, resultSha256: 'same-result', durationMs: 60_000,
     counters: {
-      database: { seq_tup_read: 2_500_010, seq_tup_read_per_minute: 2_500_010 },
+      database: { tup_returned: 2_500_010 },
       human_decisions: { seq_scan: 50, seq_tup_read: 2_500_000, seq_tup_read_per_minute: 2_500_000 },
     },
     latencyMs: { median: 10 },
   };
   const after = structuredClone(before);
+  after.cadence.intervalMs = 30_000;
+  after.requests = 100;
   after.counters.human_decisions.seq_scan = 0;
   after.counters.human_decisions.seq_tup_read = 0;
   after.counters.human_decisions.seq_tup_read_per_minute = 0;
-  after.counters.database.seq_tup_read = 10;
   after.counters.database.seq_tup_read_per_minute = 10;
   assert.equal(BenchmarkReport.compare(before, after).human_decisions.seq_tup_read_reduction_percent, 100);
-  assert.equal(BenchmarkReport.compare(before, after).database.seq_tup_read_reduction_percent, 100);
+  after.cadence.windowMs = 30_000;
+  assert.throws(() => BenchmarkReport.compare(before, after), /measurement window/);
+  after.cadence.windowMs = 60_000;
+  after.querySha256 = 'different-query';
+  assert.throws(() => BenchmarkReport.compare(before, after), /SQL differed/);
+  after.querySha256 = before.querySha256;
   after.dataset.md5 = 'different';
   assert.throws(() => BenchmarkReport.compare(before, after), /same seeded dataset/);
 });
