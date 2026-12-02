@@ -21,8 +21,10 @@ export class LiveDocument {
   private closed=false;
   private retry?:ReturnType<typeof setTimeout>;
   private initialized=false;
+  private replacing=false;
   private ready?:()=>void;
-  constructor(private source:FilesDataSource,private fileId:string,private text:(value:string)=>void,private status:(value:'live'|'syncing'|'offline')=>void,private presence:(peers:{id:string;name:string;kind:string}[])=>void,private recovery:LiveDocumentRecoveryStore=LiveDocumentRecoveryStore.shared,private recovered:(drafts:readonly string[])=>void=()=>{}){
+  constructor(private source:FilesDataSource,private fileId:string,private text:(value:string)=>void,private status:(value:'live'|'syncing'|'offline')=>void,private presence:(peers:{id:string;name:string;kind:string}[])=>void,private recovery:LiveDocumentRecoveryStore=LiveDocumentRecoveryStore.shared,private recovered:(drafts:readonly string[])=>void=()=>{},
+    private editingBlocked:(blocked:boolean)=>void=()=>{}){
     // Preserve disconnected edits when switching editor tabs; reconnect uses the same CRDT history.
     const saved=this.recovery.get(fileId);
     this.bridge=new AutomergeYjsBridge(saved?A.load<TextDoc>(saved):A.init<TextDoc>(),()=>{this.status('syncing');void this.pump();});
@@ -55,6 +57,9 @@ export class LiveDocument {
     // ordinary writes; the initial change hash instead survives persistence and restart.
     const root=A.getHistory(this.bridge.doc)[0]?.change.hash;
     if(root&&root!==connection.join.lineage){
+      this.replacing=true;
+      this.bridge.blockEditing(true);
+      this.editingBlocked(true);
       this.recovery.quarantine(this.fileId,this.bridge.text);
       this.recovered(this.recovery.drafts(this.fileId));
       this.initialized=false;
@@ -78,7 +83,13 @@ export class LiveDocument {
         this.state=state;return next;
       });
       if(!this.initialized&&typeof this.bridge.doc.text==='string'){
-        this.initialized=true;this.text(this.bridge.text);this.ready?.();this.ready=undefined;
+        this.initialized=true;this.text(this.bridge.text);
+        if(this.replacing){
+          this.replacing=false;
+          this.bridge.blockEditing(false);
+          this.editingBlocked(false);
+        }
+        this.ready?.();this.ready=undefined;
       }
       void this.pump();
     }catch{this.offline();}

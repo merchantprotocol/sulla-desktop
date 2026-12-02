@@ -23,10 +23,19 @@ vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class
 class ReconnectTransport {
   private disconnect?:()=>void;
   join?:FilesLiveJoin;
+  waitingForRelease=false;
+  private hold?:Promise<void>;
+  private release?:()=>void;
 
   constructor(private readonly fixture:FilesRoutesFixture) {}
 
   drop():void { this.disconnect?.() }
+
+  holdNextFrame():void {
+    this.hold=new Promise(resolve=>{this.release=resolve;});
+  }
+
+  releaseFrame():void { this.release?.() }
 
   openLive:NonNullable<FilesDataSource['openLive']> = async(fileId,onEvent)=>{
     const path=`/v1/files/${ fileId }/live`;
@@ -43,6 +52,13 @@ class ReconnectTransport {
         if(down)throw new Error('Transport closed');
         const reply=await this.fixture.request(`${ peer }/sync`,'POST',{body:{message}});
         if(reply.status!==200)throw new Error(JSON.stringify(reply.body));
+        if(reply.body.message&&this.hold){
+          const hold=this.hold;
+          this.hold=undefined;
+          this.waitingForRelease=true;
+          await hold;
+          this.waitingForRelease=false;
+        }
         return reply.body;
       },
       close:async()=>{await this.fixture.request(peer,'DELETE');},
@@ -150,15 +166,19 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     const offlineText=`offline ${ original }`;
     const transport=new ReconnectTransport(fixture);
     const store=new LiveDocumentRecoveryStore();
-    let status:string|undefined;
-    const client=new LiveDocument({openLive:transport.openLive} as FilesDataSource,fileId,()=>{},next=>{status=next;},()=>{},store);
+    let status:string|undefined,blocked=false;
+    const client=new LiveDocument({openLive:transport.openLive} as FilesDataSource,fileId,()=>{},next=>{status=next;},
+      ()=>{},store,undefined,value=>{blocked=value;});
     const contentUrl=`/v1/fuse/files/${ fileId }/content`;
     try{
       await client.start();
       const originalJoin=transport.join!;
       expect(client.ytext.toString()).toBe(original);
       transport.drop();
-      client.edit(offlineText);
+      if(replace)transport.holdNextFrame();
+      expect(blocked).toBe(false);
+      client.ytext.insert(0,'offline ');
+      expect(client.ytext.toString()).toBe(offlineText);
       const payload=replace?'replacement':`${ original } + online`;
       const write=replace
         ? await fixture.request(contentUrl,'PUT',{body:Buffer.from(payload),headers:{
@@ -169,6 +189,16 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
           body:{baseVersionId:originalJoin.versionId,content:payload},
         });
       expect(write.status).toBe(200);
+      if(replace){
+        await vi.waitFor(()=>expect(transport.waitingForRelease).toBe(true),{timeout:4_000});
+        expect(blocked).toBe(true);
+        const hydratedSoFar=client.ytext.toString();
+        client.ytext.insert(0,'must not edit the unhydrated document');
+        client.edit('nor through the programmatic route');
+        expect(client.ytext.toString()).toBe(hydratedSoFar);
+        expect(store.drafts(fileId)).toEqual([offlineText]);
+        transport.releaseFrame();
+      }
       const expected=replace?payload:`${ offlineText } + online`;
       await vi.waitFor(()=>{
         expect(transport.join?.peerId).not.toBe(originalJoin.peerId);
@@ -176,11 +206,12 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
         expect(client.ytext.toString()).toBe(expected);
       },{timeout:4_000});
       expect(transport.join?.versionId).not.toBe(originalJoin.versionId);
+      expect(blocked).toBe(false);
       if(replace)expect(store.drafts(fileId)).toEqual([offlineText]);
       else expect(store.drafts(fileId)).toEqual([]);
       await client.close();
       expect((await fixture.request(contentUrl)).body).toBe(expected);
-    }finally{await client.close();}
+    }finally{transport.releaseFrame();await client.close();}
   },8_000);
 
   it('refuses an independent document root even from a newly joined peer',async()=>{
