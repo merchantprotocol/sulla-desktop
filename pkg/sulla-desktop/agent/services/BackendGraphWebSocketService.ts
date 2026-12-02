@@ -47,6 +47,7 @@ import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { AgentQueuePositionProjector } from '../app/Services/AgentQueuePositionProjector';
+import { QueuedContainerTaskRecovery } from '../app/Services/QueuedContainerTaskRecovery';
 import { agentQueuedTaskPacket, agentRestartResumePacket } from './AgentRestartResumePacket';
 import { budgetPolicyService } from './BudgetPolicyService';
 import { budgetWorkerAdmission, type AdmissionLimitSnapshot } from './BudgetWorkerAdmission';
@@ -1504,16 +1505,34 @@ export class BackendGraphWebSocketService {
     type Job = import('../tools/agents/jobRegistry').AgentJob;
     const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId ?? null, task.generation ?? 1]);
     const resumableKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>
-      ['queued', 'running'].includes(task.status) && !task.returnedAt && (task.status === 'queued' || task.threadId) ? [keyOf(task, index)] : []));
+      ['queued', 'running'].includes(task.status) && !task.returnedAt
+        && !(task.status === 'queued' && !task.startedAt && task.runLocation !== 'vm')
+        && (task.status === 'queued' || task.threadId) ? [keyOf(task, index)] : []));
     // Undefined until the durable job claim succeeds. A claim consumes one restart
     // attempt for the whole job, not one per sibling or decision recheck.
     const pending = new Map<string, Set<string> | undefined>((await agentJobProvider.jobs.jobsForList(1000, false))
       .filter(job => job.createdAt <= this.recoveryCutoff && job.status === 'running' && job.visibility !== 'tab')
       .sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId))
       .map(job => [job.jobId, resumableKeys(job)]));
+    const queuedContainerRecovery = new QueuedContainerTaskRecovery(
+      { queuedNeverStartedContainerTasksPage: (after, limit, createdBefore) => agentJobProvider.service.queuedNeverStartedContainerTasksPage(after, limit, createdBefore) },
+      {
+        job: jobId => agentJobProvider.jobs.job(jobId),
+        isTaskDispatchClaimed: (jobId, taskIndex) => agentJobProvider.service.isTaskDispatchClaimed(jobId, taskIndex),
+      },
+      (job, taskIndex) => { void this.resumeInterruptedTask(job, taskIndex); },
+      identity => {
+        const remaining = pending.get(identity.jobId);
+        if (!remaining) return;
+        const prefix = `[${ identity.taskIndex },`;
+        for (const key of remaining) if (key.startsWith(prefix)) remaining.delete(key);
+      },
+    );
+    await queuedContainerRecovery.run(this.recoveryCutoff, 128, this.recoveryAbort.signal);
     const eligibleTask = async(job: Job, taskIndex: number): Promise<boolean> => {
       const task = job.tasks[taskIndex];
       if (!task || !['queued', 'running'].includes(task.status) || (task.status === 'running' && !task.threadId) || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
+      if (task.status === 'queued' && !task.startedAt && task.runLocation !== 'vm') return false;
       const remaining = pending.get(job.jobId);
       const key = keyOf(task, taskIndex);
       if (remaining && !remaining.has(key)) return false;
@@ -1671,7 +1690,9 @@ export class BackendGraphWebSocketService {
         if (!dispatchJob || !latest || !['queued', 'running'].includes(latest.status)
             || latest.threadId !== threadId || latest.returnedAt) return false;
         initialQueuedDispatch = latest.status === 'queued' || (latest.status === 'running' && !latest.startedAt);
-        dispatchJob = await agentJobProvider.service.claimRecoverableTask(job.jobId, taskIndex, threadId);
+        dispatchJob = latest.status === 'queued'
+          ? await agentJobProvider.service.claimQueuedTask(job.jobId, taskIndex, threadId)
+          : await agentJobProvider.service.claimRecoverableTask(job.jobId, taskIndex, threadId);
         if (!dispatchJob) return false; // Fresh spawn or another recovery already owns this task's dispatch.
         await budgetWorkerAdmission.slotMayHaveFreed();
         try {

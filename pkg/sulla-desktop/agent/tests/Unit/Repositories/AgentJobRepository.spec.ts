@@ -7,6 +7,7 @@ import { PostgresConnection } from '@sulla/foundation/postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
+import type { QueuedAgentTaskIdentity } from '../../../app/ValueObjects/AgentTaskQueueOrder';
 import { AgentJobChildrenQuery } from '../../../app/Repositories/AgentJobChildrenQuery';
 import { AgentJobRetentionRepository } from '../../../app/Repositories/AgentJobRetentionRepository';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
@@ -80,6 +81,49 @@ dbDescribe('AgentJobRepository', () => {
     ]);
     expect(await repository.countRunningContainerTasks()).toBe(1);
     expect((await repository.job(old.jobId))?.tasks[0]).toMatchObject({ status: 'queued', runLocation: 'container' });
+  });
+
+  it('keyset-pages every queued never-started container task in durable FIFO order', async() => {
+    // risk: restart recovery silently strands queued container jobs after the first bounded job-list page.
+    const makeQueued = (jobId: string, taskCount = 1, runLocation: 'vm' | 'container' = 'container', startedAt?: number): AgentJob => {
+      const base = job(jobId, 100);
+      return {
+        ...base,
+        taskCount,
+        tasks: Array.from({ length: taskCount }, (_, index) => ({
+          ...base.tasks[0], label: `${ jobId }-${ index }`, status: 'queued' as const, runLocation,
+          ...(startedAt !== undefined ? { startedAt } : {}),
+        })),
+      };
+    };
+    const values = [
+      makeQueued('queued-batch', 2),
+      makeQueued('queued-c'),
+      makeQueued('queued-d'),
+      makeQueued('queued-vm', 1, 'vm'),
+      makeQueued('queued-started', 1, 'container', 90),
+    ];
+    await Promise.all(values.map(value => repository.insertJob(value)));
+
+    const recovered: QueuedAgentTaskIdentity[] = [];
+    let after: QueuedAgentTaskIdentity | undefined;
+    let pages = 0;
+    for (;;) {
+      const page = await repository.queuedNeverStartedContainerTasksPage(after, 2, 200);
+      if (!page.length) break;
+      pages++;
+      recovered.push(...page);
+      after = page[page.length - 1];
+      if (page.length < 2) break;
+    }
+
+    expect(pages).toBe(2);
+    expect(recovered.map(task => `${ task.jobId }#${ task.taskIndex }`)).toEqual([
+      'queued-batch#0',
+      'queued-c#0',
+      'queued-d#0',
+      'queued-batch#1',
+    ]);
   });
 
   it('reports open child work, including a child blocked on an unanswered question, and ignores settled children', async() => {

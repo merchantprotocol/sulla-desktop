@@ -11,6 +11,7 @@ import { JobRuntimeRegistry } from './JobRuntimeRegistry';
 import { JobTaskLocator } from './JobTaskLocator';
 import { JobAbortScope } from './JobAbortScope';
 import type { StopPrincipalValue } from '../ValueObjects/StopPrincipal';
+import type { QueuedAgentTaskIdentity } from '../ValueObjects/AgentTaskQueueOrder';
 import { JobStopService } from './JobStopService';
 import { JobWrapUpService } from './JobWrapUpService';
 import { SpawnDedupeGuard } from './SpawnDedupeGuard';
@@ -100,6 +101,9 @@ async runningWorkerCount(): Promise<number> { return this.repository.countRunnin
 async budgetWorkerCount(): Promise<number> { return this.repository.countBudgetWorkers(); }
 async runningContainerWorkerCount(): Promise<number> { return this.repository.countRunningContainerTasks(); }
 async queuedAgentTasks(): Promise<Array<{ jobId: string; taskIndex: number; createdAt: number }>> { return this.repository.queuedAgentTasks(); }
+async queuedNeverStartedContainerTasksPage(after: QueuedAgentTaskIdentity | undefined, limit: number, createdBefore: number): Promise<QueuedAgentTaskIdentity[]> {
+  return this.repository.queuedNeverStartedContainerTasksPage(after, limit, createdBefore);
+}
 
 /** Atomic in-process claim used when durable queued tasks are rehydrated after restart. */
 async claimQueuedTask(jobId: string, taskIndex: number, threadId: string): Promise<AgentJob | undefined> {
