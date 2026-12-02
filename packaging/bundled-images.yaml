@@ -1,1 +1,28 @@
-IyBTdWxsYSBEZXNrdG9wIMK3IGh0dHBzOi8vc3VsbGFkZXNrdG9wLmNvbQojIENvcHlyaWdodCAoYykgMjAyNS0yMDI2IE1lcmNoYW50IFByb3RvY29sIExMQy4KIyBTUERYLUxpY2Vuc2UtSWRlbnRpZmllcjogR1BMLTIuMC1vci1sYXRlcgojICJTdWxsYSIgaXMgYSB0cmFkZW1hcmsuIFNlZSBUUkFERU1BUksubWQuCgojIEV2ZXJ5IGNvbnRhaW5lciBpbWFnZSBEZXNrdG9wIGNhbiBzdGFydCwgZW1iZWRkZWQgaW4gdGhlIGFwcCBzbyBub3RoaW5nIGlzCiMgcHVsbGVkIGFmdGVyIGluc3RhbGwuIHNjcmlwdHMvZmV0Y2gtYnVuZGxlZC1hc3NldHMudHMgcmVzb2x2ZXMgZWFjaCBgc291cmNlYAojIHRvIGEgZGlnZXN0IGZvciB0aGUgYnVpbGQncyBhcmNoaXRlY3R1cmUsIHByZWZlcnMgdGhlIGltYWdlJ3MgaW1tdXRhYmxlCiMgYHNoYS08Y29tbWl0PmAgdGFnIChwdWJsaXNoZWQgYnkgdGhlIHN1bGxhLSotaW1hZ2Ugd29ya2Zsb3dzKSBhcyB0aGUKIyByZWZlcmVuY2UgRGVza3RvcCBydW5zLCBhbmQgd3JpdGVzIHJlc291cmNlcy9kYXJ3aW4vaW1hZ2VzL2ltYWdlcy5sb2NrLmpzb24uCiMKIyBBZGRpbmcgYW4gaW1hZ2UgaXMgb25lIGxpbmUuIGBvbkRlbWFuZDogdHJ1ZWAgaW1hZ2VzIGxvYWQgdGhlIGZpcnN0IHRpbWUKIyB0aGV5IGFyZSBuZWVkZWQgaW5zdGVhZCBvZiBiZWZvcmUgdGhlIHNlcnZpY2VzIHN0YXJ0LgppbWFnZXM6CiAgLSB7IG5hbWU6IHN1bGxhLXBvc3RncmVzLCBzb3VyY2U6IGdoY3IuaW8vbWVyY2hhbnRwcm90b2NvbC9zdWxsYS1wb3N0Z3JlczpzaGEtMGQzYjhiNTU2MGM3MDZmYjFjMWU4MGI0Nzk4OTFlMzE4M2EwZjExYSB9CiAgLSB7IG5hbWU6IHJlZGlzLCBzb3VyY2U6IHJlZGlzOjctYWxwaW5lIH0KICAtIHsgbmFtZTogc3VsbGEtYWNjb3VudHMsIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLWFjY291bnRzOnNoYS01OWYyZDA2ZjRlMTUyYjlmZWI4N2NiZTlkYmU0MzI1YzQzYTU5Nzg1IH0KICAtIHsgbmFtZTogc3VsbGEtdmF1bHQsIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLXZhdWx0OnNoYS1iMmQwY2IzNjExMzVmMTY3Y2IxYzM1Y2IzNjEyNWUyMThkNDRjMWJiIH0KICAtIHsgbmFtZTogc3VsbGEtcmVsYXksIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLXJlbGF5OnNoYS1mNzFkNWU3YTY1Njc2NDE3NzhjYTZlYzg5ZTM4ZGM3NGE0M2FhNjMwIH0KICAtIHsgbmFtZTogc3VsbGEtZmlsZXMsIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLWZpbGVzOnNoYS1jNWY1YWNjYmQ2MGVjYzM5MTFkNGJhYzE0MDJmMGE1ZWMwZWYzNzE1IH0KICAtIHsgbmFtZTogc3VsbGEtZmlsZXMtZnVzZSwgc291cmNlOiBnaGNyLmlvL21lcmNoYW50cHJvdG9jb2wvc3VsbGEtZmlsZXMtZnVzZTpzaGEtYzVmNWFjY2JkNjBlY2MzOTExZDRiYWMxNDAyZjBhNWVjMGVmMzcxNSB9CiAgLSB7IG5hbWU6IHN1bGxhLXRvb2xzLCBzb3VyY2U6IGdoY3IuaW8vbWVyY2hhbnRwcm90b2NvbC9zdWxsYS10b29sczpzaGEtMTg3NmRmNDA2MzU5NDc2OTc4Mjc4OTFmMjk0ZTY1NGM4ZmVkM2E3YiB9CiAgLSB7IG5hbWU6IHN1bGxhLXdvcmtmbG93cywgc291cmNlOiBnaGNyLmlvL21lcmNoYW50cHJvdG9jb2wvc3VsbGEtd29ya2Zsb3dzOmxhdGVzdCB9CiAgLSB7IG5hbWU6IHN1bGxhLXRocmVhdC1wcm94eSwgc291cmNlOiBnaGNyLmlvL21lcmNoYW50cHJvdG9jb2wvc3VsbGEtdGhyZWF0LXByb3h5OnNoYS1lMjYyOGViM2MwNzM1Y2I5MmUxNWQ0YzhmY2IwYzM5NGI2NDBmNjYxIH0KICAtIHsgbmFtZTogc3VsbGEtcHl0aG9uLXJ1bnRpbWUsIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLXB5dGhvbi1ydW50aW1lOmxhdGVzdCB9CiAgLSB7IG5hbWU6IHN1bGxhLXNoZWxsLXJ1bnRpbWUsIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLXNoZWxsLXJ1bnRpbWU6bGF0ZXN0IH0KICAtIHsgbmFtZTogc3VsbGEtbm9kZS1ydW50aW1lLCBzb3VyY2U6IGdoY3IuaW8vbWVyY2hhbnRwcm90b2NvbC9zdWxsYS1ub2RlLXJ1bnRpbWU6bGF0ZXN0IH0KICAtIHsgbmFtZTogc3VsbGEtYWdlbnQsIHNvdXJjZTogZ2hjci5pby9tZXJjaGFudHByb3RvY29sL3N1bGxhLWFnZW50OnNoYS0yODc0NjBhNTM2N2M3Njc2Yzc2MzI4NDkwYjk2MDBhMzE1OWM0MzQwLCBvbkRlbWFuZDogdHJ1ZSB9Cg==
+# Sulla Desktop · https://sulladesktop.com
+# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# "Sulla" is a trademark. See TRADEMARK.md.
+
+# Every container image Desktop can start, embedded in the app so nothing is
+# pulled after install. scripts/fetch-bundled-assets.ts resolves each `source`
+# to a digest for the build's architecture, prefers the image's immutable
+# `sha-<commit>` tag (published by the sulla-*-image workflows) as the
+# reference Desktop runs, and writes resources/darwin/images/images.lock.json.
+#
+# Adding an image is one line. `onDemand: true` images load the first time
+# they are needed instead of before the services start.
+images:
+  - { name: sulla-postgres, source: ghcr.io/merchantprotocol/sulla-postgres:sha-0d3b8b5560c706fb1c1e80b479891e3183a0f11a }
+  - { name: redis, source: redis:7-alpine }
+  - { name: sulla-accounts, source: ghcr.io/merchantprotocol/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
+  - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-b2d0cb361135f167cb1c35cb36125e218d44c1bb }
+  - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-f71d5e7a6567641778ca6ec89e38dc74a43aa630 }
+  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-c5f5accbd60ecc3911d4bac1402f0a5ec0ef3715 }
+  - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-c5f5accbd60ecc3911d4bac1402f0a5ec0ef3715 }
+  - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-1876df40635947697827891f294e654c8fed3a7b }
+  - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:latest }
+  - { name: sulla-threat-proxy, source: ghcr.io/merchantprotocol/sulla-threat-proxy:sha-e2628eb3c0735cb92e15d4c8fcb0c394b640f661 }
+  - { name: sulla-python-runtime, source: ghcr.io/merchantprotocol/sulla-python-runtime:latest }
+  - { name: sulla-shell-runtime, source: ghcr.io/merchantprotocol/sulla-shell-runtime:latest }
+  - { name: sulla-node-runtime, source: ghcr.io/merchantprotocol/sulla-node-runtime:latest }
+  - { name: sulla-agent, source: ghcr.io/merchantprotocol/sulla-agent:sha-287460a5367c7676c76328490b9600a3159c4340, onDemand: true }
