@@ -16,7 +16,7 @@
 }
 .team-title, .filters, .notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
 .team-title { justify-content: space-between; margin-bottom: 16px; }
-.team-title h1 { font-size: 20px; margin: 0; }
+.team-title h1 { font-size: 22px; font-weight: 600; line-height: 1.2; margin: 0; }
 .team-title p { margin: 4px 0 0; color: var(--uc-muted); }
 .segment { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--uc-line); border-radius: 9px; padding: 2px; background: var(--uc-paper); }
 button, select { font: inherit; color: var(--uc-text); background: var(--uc-card); border: 1px solid var(--uc-line-strong); border-radius: 8px; min-height: 30px; max-width: 100%; }
@@ -25,8 +25,8 @@ select { padding: 3px 8px; }
 .segment button { border: 0; background: transparent; min-height: 26px; }
 .segment button[aria-pressed="true"] { background: var(--uc-accent-soft); color: var(--uc-accent); font-weight: 600; }
 .notice { padding: 8px 10px; border: 1px solid var(--uc-line); border-radius: 9px; background: var(--uc-card); }
-.attention { background: var(--status-warning-bg, var(--status-warning-soft)); border-color: var(--status-warning-line, var(--uc-line)); }
-.attention strong { color: var(--status-danger); }
+.attention { background: var(--status-warning-soft); border-color: var(--border-warning); }
+.attention strong { color: var(--status-error); }
 .attention span { flex: 1 1 180px; }
 .team-layout { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 16px; }
 .has-drawer { grid-template-columns: minmax(0, 1fr) 320px; }
@@ -44,3 +44,4 @@ select { padding: 3px 8px; }
   .teams-page :deep(.studio-topbar .search input) { width: 0; }
   .teams-page :deep(.studio-topbar .actions) { display: none; }
 }
+.teams-page :deep(.studio-topbar) { height: 56px; }

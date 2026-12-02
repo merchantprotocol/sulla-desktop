@@ -6,6 +6,8 @@ export interface TeamsGraphAgent {
   enabled: boolean;
   /** Resolved model label; omit only when truly unset. */
   modelLabel?: string;
+  /** Compact model name shown on the node; the full label remains in its tooltip and accessible name. */
+  modelChipLabel?: string;
 }
 
 export interface TeamsGraphMembership {

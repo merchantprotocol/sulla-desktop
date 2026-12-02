@@ -26,7 +26,7 @@
           <path class="arrow active" d="M0 0L8 4L0 8Z" />
         </marker>
         <clipPath :id="`${uid}-name`"><rect x="12" width="166" height="39" /></clipPath>
-        <clipPath :id="`${uid}-model`"><rect x="18" y="42" width="88" height="17" /></clipPath>
+        <clipPath :id="`${uid}-model`"><rect x="18" y="42" width="104" height="17" /></clipPath>
       </defs>
       <g :transform="`translate(${viewport.x} ${viewport.y}) scale(${viewport.scale})`">
         <g aria-hidden="true">
@@ -48,7 +48,7 @@
           tabindex="0"
           role="button"
           :aria-pressed="selectedId === node.id"
-          :aria-label="`${node.name}, ${node.missing ? 'missing' : node.enabled ? 'on' : 'off'}, ${node.modelLabel || 'default'}`"
+          :aria-label="`${node.name}, ${node.missing ? 'missing' : node.enabled ? 'on' : 'off'}, ${node.modelLabel || (node.missing ? 'missing agent' : 'Default')}`"
           @pointerenter="hoveredId = node.id"
           @pointerleave="hoveredId = null"
           @focus="focusedId = node.id; reveal(node)"
@@ -57,14 +57,14 @@
           @keydown.enter.prevent="emit('select', node.id)"
           @keydown.space.prevent="emit('select', node.id)"
         >
-          <title>{{ node.name }} ({{ node.id }}) · {{ node.modelLabel || 'default' }}</title>
+          <title>{{ node.name }} ({{ node.id }}) · {{ node.modelLabel || (node.missing ? 'Missing agent' : 'Default') }}</title>
           <rect class="card" :width="NODE_WIDTH" :height="NODE_HEIGHT" rx="10" />
           <g :clip-path="`url(#${uid}-name)`">
             <text class="name" x="12" y="22">{{ node.name }}</text>
             <text v-if="node.id !== node.name" class="slug" x="12" y="36">{{ node.id }}</text>
           </g>
-          <rect class="model-chip" :class="{ placeholder: !node.modelLabel }" x="12" y="42" width="102" height="17" rx="8" />
-          <text class="model-label" x="18" y="54" :clip-path="`url(#${uid}-model)`">{{ node.modelLabel || 'default' }}</text>
+          <rect class="model-chip" :class="{ placeholder: !node.modelLabel }" x="12" y="42" width="118" height="17" rx="8" />
+          <text class="model-label" x="18" y="54" :clip-path="`url(#${uid}-model)`">{{ node.modelChipLabel || node.modelLabel || (node.missing ? 'Missing' : 'Default') }}</text>
           <text class="status" x="178" y="54" text-anchor="end">{{ node.missing ? '● Missing' : node.enabled ? '● On' : '● Off' }}</text>
         </g>
       </g>
@@ -236,7 +236,7 @@ onUnmounted(() => observer?.disconnect());
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
-  background-color: var(--bg-muted);
+  background-color: var(--bg-surface-alt);
   background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
   background-size: 20px 20px;
   cursor: grab;
@@ -247,23 +247,23 @@ onUnmounted(() => observer?.disconnect());
 .node { cursor: pointer; }
 .card { fill: var(--bg-elevated); stroke: var(--border-subtle); }
 .lead .card { stroke: var(--border-strong); }
-.off .card { fill: var(--bg-muted); stroke: var(--status-danger); stroke-dasharray: 5 4; }
+.off .card { fill: var(--bg-surface-alt); stroke: var(--status-error); stroke-dasharray: 5 4; }
 .node:hover .card, .node:focus-visible .card, .selected .card { stroke: var(--accent); stroke-width: 2; }
 .name { fill: var(--text-primary); font-size: 13px; font-weight: 600; }
-.slug { fill: var(--text-faint); font: 10px monospace; }
+.slug { fill: var(--text-muted); font: 10px monospace; }
 .model-chip { fill: var(--bg-hover); stroke: var(--border-subtle); }
 .model-chip.placeholder { stroke-dasharray: 2 2; }
 .model-label { fill: var(--text-secondary); font-size: 10.5px; }
 .status { fill: var(--status-success); font-size: 11px; }
-.off .status { fill: var(--status-danger); }
-.edge { fill: none; stroke: var(--text-faint); stroke-width: 1.25; opacity: .52; }
+.off .status { fill: var(--status-error); }
+.edge { fill: none; stroke: var(--text-muted); stroke-width: 1.25; opacity: .65; }
 .edge.active { stroke: var(--accent); stroke-width: 2; opacity: 1; }
-.edge.problem { stroke: var(--status-danger); stroke-dasharray: 5 4; }
+.edge.problem { stroke: var(--status-error); stroke-dasharray: 5 4; opacity: .9; }
 .edge.dim { opacity: .12; }
 .node.dim { opacity: .3; }
-.arrow { fill: var(--text-faint); }
+.arrow { fill: var(--text-muted); }
 .arrow.active { fill: var(--accent); }
-.arrow.problem { fill: var(--status-danger); }
+.arrow.problem { fill: var(--status-error); }
 .zoom, .legend {
   position: absolute;
   display: flex;
@@ -281,7 +281,7 @@ onUnmounted(() => observer?.disconnect());
 .zoom span { min-width: 38px; text-align: center; font-variant-numeric: tabular-nums; }
 .legend { bottom: 10px; left: 10px; right: 10px; width: fit-content; max-width: calc(100% - 20px); box-sizing: border-box; flex-wrap: wrap; gap: 4px 12px; padding: 6px 8px; pointer-events: none; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
-.legend i { width: 18px; border-top: 2px solid var(--text-faint); }
-.legend i.problem { border-top: 2px dashed var(--status-danger); }
+.legend i { width: 18px; border-top: 2px solid var(--text-muted); }
+.legend i.problem { border-top: 2px dashed var(--status-error); }
 .empty { position: absolute; top: 50%; left: 0; right: 0; margin: 0; text-align: center; color: var(--text-secondary); pointer-events: none; }
 </style>

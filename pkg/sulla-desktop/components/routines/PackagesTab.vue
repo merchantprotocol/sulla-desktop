@@ -39,7 +39,7 @@
           <b v-else>{{ view === 'browse' ? 'Abilities' : view === 'library' ? 'My Library' : 'Updates' }}</b>
         </div>
         <div class="search-wrap">
-          <UseCaseIcon name="search" /><input v-model="query" type="search" placeholder="Search use cases — try “estimate” or “inbox”" @focus="searchFocused = true" @blur="onSearchBlur"><kbd>⌘K</kbd>
+          <UseCaseIcon name="search" /><input v-model="query" type="search" placeholder="Search abilities — try “estimate” or “inbox”" @focus="searchFocused = true" @blur="onSearchBlur"><kbd>⌘K</kbd>
           <div v-if="showSuggestions" class="suggestions">
             <button v-for="item in suggestions" :key="item.id" @mousedown.prevent="openPackage(item)">
               <span class="feature-icon" :class="topicTone(item.topic)"><UseCaseIcon :name="packageIcon(item)" /></span>
@@ -47,7 +47,7 @@
             </button>
           </div>
         </div>
-        <button class="button publish" @click="publishUseCase"><UseCaseIcon name="up" /> Publish a use case</button>
+        <button class="button publish" @click="publishUseCase"><UseCaseIcon name="up" /> Publish an ability</button>
       </header>
 
       <main class="content">
@@ -57,15 +57,15 @@
         <div v-if="feedback" class="banner" :class="feedback.kind"><span class="banner-icon"><UseCaseIcon :name="feedback.kind === 'error' ? 'info' : 'check'" /></span><div><b>{{ feedback.message }}</b></div><button class="icon-button" @click="feedback = null"><UseCaseIcon name="close" /></button></div>
 
         <PackageDetail v-if="pk.detail.value" :detail="pk.detail.value" :installed="pk.installedSlugs.value.has(pk.detail.value.row.slug)" :busy="pk.busySlug.value === pk.detail.value.row.slug" @close="pk.clearDetail()" @get="onGet(pk.detail.value.row)" @open-library="openInstalled(pk.detail.value.row.slug)" />
-        <div v-else-if="pk.detailLoading.value" class="empty">Loading use case…</div>
-        <div v-else-if="pk.detailError.value" class="empty"><b>Couldn't open that use case</b><p>{{ pk.detailError.value }}</p><button class="button" @click="pk.clearDetail()">Back</button></div>
+        <div v-else-if="pk.detailLoading.value" class="empty">Loading ability…</div>
+        <div v-else-if="pk.detailError.value" class="empty"><b>Couldn't open that ability</b><p>{{ pk.detailError.value }}</p><button class="button" @click="pk.clearDetail()">Back</button></div>
 
         <template v-else-if="view === 'browse'">
           <div class="toolbar"><h1>{{ selectedTopic ? topicLabel(selectedTopic) : 'Abilities' }}</h1><span>{{ browseSubtitle }}</span></div>
-          <div v-if="pk.error.value" class="empty"><b>Couldn't load use cases</b><p>{{ pk.error.value }}</p><button class="button" @click="pk.load()">Try again</button></div>
-          <div v-else-if="pk.isLoading.value" class="empty">Loading use cases…</div>
-          <div v-else-if="filtered.length === 0" class="empty"><b>No use cases found</b><p>Try different words or another topic.</p></div>
-          <div v-else class="card table-card"><table><thead><tr><th>Use case</th><th>Includes</th><th>By</th><th /></tr></thead><tbody>
+          <div v-if="pk.error.value" class="empty"><b>Couldn't load abilities</b><p>{{ pk.error.value }}</p><button class="button" @click="pk.load()">Try again</button></div>
+          <div v-else-if="pk.isLoading.value" class="empty">Loading abilities…</div>
+          <div v-else-if="filtered.length === 0" class="empty"><b>No abilities found</b><p>Try different words or another topic.</p></div>
+          <div v-else class="card table-card"><table><thead><tr><th>Ability</th><th>Includes</th><th>By</th><th /></tr></thead><tbody>
             <template v-for="group in browseGroups" :key="group.label">
               <tr class="section-row"><td colspan="4">{{ group.label }} <span>{{ group.items.length }}</span></td></tr>
               <tr v-for="item in group.items" :key="item.id" class="item-row" @click="openPackage(item)">
@@ -79,18 +79,18 @@
         </template>
 
         <template v-else-if="view === 'updates'">
-          <div class="toolbar"><h1>Updates</h1><span>Use cases with a newer version in Abilities.</span><div class="toolbar-actions"><button v-if="updateCount" class="button primary" :disabled="Boolean(pk.busySlug.value)" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button></div></div>
+          <div class="toolbar"><h1>Updates</h1><span>Abilities with a newer version available.</span><div class="toolbar-actions"><button v-if="updateCount" class="button primary" :disabled="Boolean(pk.busySlug.value)" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button></div></div>
           <div v-if="libraryRows.length === 0" class="empty card"><b>Everything is up to date</b><p>Updating keeps your settings and data.</p></div>
-          <div v-else class="card table-card"><table><thead><tr><th>Use case</th><th>Installed</th><th>Available</th><th>Updated</th><th /></tr></thead><tbody>
+          <div v-else class="card table-card"><table><thead><tr><th>Ability</th><th>Installed</th><th>Available</th><th>Updated</th><th /></tr></thead><tbody>
             <tr v-for="item in libraryRows" :key="item.slug" class="item-row" @click="openInstalled(item.slug)"><td><div class="name-cell"><span class="feature-icon" :class="topicTone(marketplaceRow(item.slug)?.topic || '')"><UseCaseIcon :name="marketplaceRow(item.slug) ? packageIcon(marketplaceRow(item.slug)!) : 'box'" /></span><span><b>{{ item.title }}</b><small>{{ marketplaceRow(item.slug)?.publisher || 'Sulla' }}</small></span></div></td><td><code>{{ item.version }}</code></td><td><code class="available">{{ marketplaceRow(item.slug)?.version }}</code></td><td>{{ dateLabel(marketplaceRow(item.slug)?.updatedAt || '') }}</td><td class="row-action"><button class="button small" :disabled="Boolean(pk.busySlug.value)" @click.stop="onUpdate(item)"><UseCaseIcon name="up" /> Update</button></td></tr>
           </tbody></table></div>
         </template>
         <template v-else>
-          <div class="toolbar"><h1>{{ view === 'updates' ? 'Updates' : 'My Library' }}</h1><span>Use cases installed on this Desktop. Only active ones run.</span><div class="toolbar-actions"><button v-if="updateCount" class="button" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button><button class="button" @click="showBrowse"><UseCaseIcon name="grid" /> Browse Abilities</button></div></div>
+          <div class="toolbar"><h1>{{ view === 'updates' ? 'Updates' : 'My Library' }}</h1><span>Abilities installed on this Desktop. Only active ones run.</span><div class="toolbar-actions"><button v-if="updateCount" class="button" @click="updateAll"><UseCaseIcon name="up" /> Update all ({{ updateCount }})</button><button class="button" @click="showBrowse"><UseCaseIcon name="grid" /> Browse Abilities</button></div></div>
           <div v-if="pk.installedError.value" class="empty card"><b>Couldn't load your library</b><p>{{ pk.installedError.value }}</p><button class="button" @click="pk.loadInstalled()">Try again</button></div>
           <div v-else-if="libraryRows.length === 0" class="empty card"><b>{{ view === 'updates' ? 'Everything is up to date' : 'Your library is empty' }}</b><p v-if="view !== 'updates'">Browse Abilities and pull one down.</p></div>
           <div v-else class="library-panes">
-            <div class="card table-card"><table><thead><tr><th>Use case</th><th>Version</th><th>Source</th><th>Status</th></tr></thead><tbody>
+            <div class="card table-card"><table><thead><tr><th>Ability</th><th>Version</th><th>Source</th><th>Status</th></tr></thead><tbody>
               <template v-if="activeRows.length"><tr class="section-row"><td colspan="4">Active <span>{{ activeRows.length }}</span></td></tr><tr v-for="item in activeRows" :key="item.slug" class="item-row" :class="{ selected: selectedSlug === item.slug }" @click="selectedSlug = item.slug"><td><div class="name-cell"><span class="feature-icon" :class="topicTone(marketplaceRow(item.slug)?.topic || '')"><UseCaseIcon :name="marketplaceRow(item.slug) ? packageIcon(marketplaceRow(item.slug)!) : 'box'" /></span><div><b>{{ item.title }}</b><small>{{ marketplaceRow(item.slug) ? includesLine(marketplaceRow(item.slug)!) : item.name }}</small></div></div></td><td><code>{{ item.version }}</code></td><td><span>Installed package</span><small>{{ marketplaceRow(item.slug)?.publisher }}</small></td><td><span class="state" :class="{ active: item.active }"><i />{{ item.active ? 'Active' : 'Off' }}</span></td></tr></template>
               <template v-if="offRows.length"><tr class="section-row"><td colspan="4">Off <span>{{ offRows.length }}</span></td></tr><tr v-for="item in offRows" :key="item.slug" class="item-row" :class="{ selected: selectedSlug === item.slug }" @click="selectedSlug = item.slug"><td><div class="name-cell"><span class="feature-icon" :class="topicTone(marketplaceRow(item.slug)?.topic || '')"><UseCaseIcon :name="marketplaceRow(item.slug) ? packageIcon(marketplaceRow(item.slug)!) : 'box'" /></span><div><b>{{ item.title }}</b><small>{{ marketplaceRow(item.slug) ? includesLine(marketplaceRow(item.slug)!) : item.name }}</small></div></div></td><td><code>{{ item.version }}</code></td><td><span>Installed package</span><small>{{ marketplaceRow(item.slug)?.publisher }}</small></td><td><span class="state" :class="{ active: item.active }"><i />{{ item.active ? 'Active' : 'Off' }}</span></td></tr></template>
             </tbody></table></div>
@@ -110,8 +110,8 @@
     <div v-if="activateTarget" class="scrim" @click.self="closeActivate"><div class="dialog">
       <header class="dialog-head"><span class="feature-icon red"><UseCaseIcon :name="selectedMarketplace ? packageIcon(selectedMarketplace) : 'box'" /></span><div><h2>Make {{ activateTarget.title }} active</h2><small>Version {{ activateTarget.version }}</small></div><button class="icon-button" @click="closeActivate"><UseCaseIcon name="close" /></button></header>
       <div class="wizard-tabs"><span v-for="(label, index) in ['Connect', 'Allow', 'Start']" :key="label" :class="{ current: activateStep === index + 1, done: activateStep > index + 1 }"><UseCaseIcon v-if="activateStep > index + 1" name="check" />{{ index + 1 }} · {{ label }}</span></div>
-      <section v-if="activateStep === 1" class="dialog-body"><p>{{ activateTarget.title }} uses these accounts. Credentials stay in your Vault. Open Vault to add or review them; this screen does not claim whether they are ready.</p><div v-if="integrationItems.length" class="connections"><div v-for="item in integrationItems" :key="item.slug" class="connection"><span class="feature-icon amber"><UseCaseIcon name="key" /></span><div><b>{{ item.name || item.slug }}</b><small>Credential access is managed in Vault.</small></div><button class="button" @click="openVault(item.slug)"><UseCaseIcon name="key" /> Open Vault</button></div></div><div v-else class="honest">Nothing to connect. This use case doesn’t need any accounts.</div></section>
-      <section v-else-if="activateStep === 2" class="dialog-body"><p>Here’s what switching this on lets your agents do. You can change it later in My Library.</p><div class="permissions"><div v-for="permission in permissions" :key="permission.title"><UseCaseIcon :name="permission.icon" /><span><b>{{ permission.title }}</b><small>{{ permission.description }}</small></span></div></div><label v-if="needsNetworkConsent" class="choice"><input v-model="networkConsent" type="checkbox"><span><b>I trust this network. Scan it.</b><small>This use case only scans after you approve the current trusted network.</small></span></label></section>
+      <section v-if="activateStep === 1" class="dialog-body"><p>{{ activateTarget.title }} uses these accounts. Credentials stay in your Vault. Open Vault to add or review them; this screen does not claim whether they are ready.</p><div v-if="integrationItems.length" class="connections"><div v-for="item in integrationItems" :key="item.slug" class="connection"><span class="feature-icon amber"><UseCaseIcon name="key" /></span><div><b>{{ item.name || item.slug }}</b><small>Credential access is managed in Vault.</small></div><button class="button" @click="openVault(item.slug)"><UseCaseIcon name="key" /> Open Vault</button></div></div><div v-else class="honest">Nothing to connect. This ability doesn’t need any accounts.</div></section>
+      <section v-else-if="activateStep === 2" class="dialog-body"><p>Here’s what switching this on lets your agents do. You can change it later in My Library.</p><div class="permissions"><div v-for="permission in permissions" :key="permission.title"><UseCaseIcon :name="permission.icon" /><span><b>{{ permission.title }}</b><small>{{ permission.description }}</small></span></div></div><label v-if="needsNetworkConsent" class="choice"><input v-model="networkConsent" type="checkbox"><span><b>I trust this network. Scan it.</b><small>This ability only scans after you approve the current trusted network.</small></span></label></section>
       <section v-else class="dialog-body"><div v-if="startError" class="banner error"><span class="banner-icon"><UseCaseIcon name="info" /></span><div><b>Couldn't start {{ activateTarget.title }}</b><small>{{ startError }}</small></div></div><div v-else class="starting-card" :class="{ complete: activationComplete }"><span :class="activationComplete ? 'complete-mark' : 'spinner'"><UseCaseIcon v-if="activationComplete" name="check" /></span><div><b>{{ activationComplete ? `${activateTarget.title} is active` : `Starting ${activateTarget.title}…` }}</b><small>{{ activationComplete ? activeSummary : 'Sulla is applying the package and starting its declared services.' }}</small></div></div><ul class="start-list"><li v-for="line in startLines" :key="line"><span :class="{ checked: activationComplete }"><UseCaseIcon v-if="activationComplete" name="check" /></span>{{ line }}<small v-if="activationComplete">ok</small></li></ul></section>
       <footer class="dialog-foot"><button v-if="activateStep > 1 && !starting && !activationComplete" class="button ghost" @click="activateStep--"><UseCaseIcon name="back" /> Back</button><span class="spacer" /><button v-if="!starting && !activationComplete" class="button" @click="closeActivate">Cancel</button><button v-if="activateStep < 3" class="button primary" :disabled="activateStep === 2 && needsNetworkConsent && !networkConsent" @click="activateStep++">{{ activateStep === 1 ? 'Continue' : 'Make active' }}</button><button v-else-if="!starting && !activationComplete" class="button primary" @click="startPackage"><UseCaseIcon name="play" /> Start</button><button v-else-if="activationComplete" class="button primary" @click="closeActivate">Done</button><span v-else class="working-label">Starting…</span></footer>
     </div></div>
@@ -169,7 +169,7 @@ const browseGroups = computed(() => {
     if (items.length) { groups.push({ label: `More in ${topic.label}`, items }); items.forEach(item => used.add(item.id)); }
   });
   const rest = filtered.value.filter(item => !used.has(item.id));
-  if (rest.length) groups.push({ label: 'More use cases', items: rest });
+  if (rest.length) groups.push({ label: 'More abilities', items: rest });
   return groups;
 });
 // Only a package still listed in Use Cases with a different version has an update; one

@@ -7,6 +7,7 @@ export interface TeamsListAgent {
   enabled: boolean;
   modelId?: string | null;
   modelLabel?: string | null;
+  modelChipLabel?: string | null;
   costTier?: string | null;
   isCodex?: boolean;
 }

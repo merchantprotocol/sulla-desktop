@@ -25,7 +25,7 @@
         type="button"
         @click="$emit('apply')"
       >
-        Show {{ resultCount }} use cases
+        Show {{ resultCount }} {{ resultCount === 1 ? 'ability' : 'abilities' }}
       </button>
     </div>
   </Transition>
