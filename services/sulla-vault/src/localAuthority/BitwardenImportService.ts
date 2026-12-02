@@ -27,7 +27,16 @@ export class BitwardenImportService {
   async importBitwarden(sessionId: string|undefined, csrf: string|undefined, input: { content:string; format:'json'|'csv'|'zip'; password?:string }): Promise<BitwardenImportPreview & { duplicates:number; importable:number; imported:number }> {
     return this.host.runSecurityOperation(async()=>{
       const prepared=await this.prepareBitwardenImport(sessionId,csrf,input);
-      await this.host.runTransaction(async client => { for(const item of prepared.items){ const id=randomUUID(); const encrypted=await this.host.sealItem(JSON.stringify(item),prepared.keys.userKey,{itemId:id,ownerId:prepared.keys.userId}); await this.host.itemRepository.insertImportedItem([id,prepared.keys.userId,item.type,encrypted.ciphertext,encrypted.encryptedItemKey,item.agentPolicy], client); } });
+      const rows: Array<{ values: unknown[] }> = [];
+      for (const item of prepared.items) {
+        const id = randomUUID();
+        const encrypted = await this.host.sealItem(JSON.stringify(item), prepared.keys.userKey, { itemId: id, ownerId: prepared.keys.userId });
+        rows.push({ values: [id, prepared.keys.userId, item.type, encrypted.ciphertext, encrypted.encryptedItemKey, item.agentPolicy] });
+      }
+      this.host.requireGeneration(prepared.generation);
+      await this.host.runTransaction(async client => {
+        for (const row of rows) await this.host.itemRepository.insertImportedItem(row.values, client);
+      });
       this.host.requireGeneration(prepared.generation);
       await this.host.auditHumanAction(this.host.db,prepared.keys.userId,'human_bitwarden_import');
       return {...prepared.preview,imported:prepared.items.length};

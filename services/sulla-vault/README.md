@@ -42,6 +42,32 @@ docker compose \
 
 The service creates only the `sulla_vault` database through the admin connection, runs its migrations there, and listens on `127.0.0.1:30135`.
 
+## Startup failures and Docker logs
+
+Fatal startup failures write one JSON line to stdout before exiting with status 1. Docker captures
+that line in `docker logs`. The `code` is stable and the `stage` identifies where startup stopped.
+The `message` is generic; the cause is in `detail`:
+
+- `config`: `detail.message` is the configuration error text (authored strings that name the
+  variable, e.g. `SULLA_VAULT_PORT must be an integer between 1 and 65535`), with URL credentials
+  (`scheme://user:pass@`) and token-like runs of 24+ base64/hex characters replaced by `[REDACTED]`.
+- every other stage: only the error's machine fields `detail.code` (e.g. `ECONNREFUSED`, `28P01`,
+  `ENOENT`, `EADDRINUSE`), `detail.errno` and `detail.syscall`. The error message is never printed.
+
+| Code | Stage | Meaning |
+| --- | --- | --- |
+| `VAULT_START_CONFIG_INVALID` | `config` | Configuration is missing or invalid. |
+| `VAULT_START_DB_UNREACHABLE` | `database` | The startup database connection failed. |
+| `VAULT_START_MIGRATION_FAILED` | `migrations` | Database migrations failed. |
+| `VAULT_START_KEY_MATERIAL` | `key-material` | Required key or TLS material is missing or invalid. |
+| `VAULT_START_PORT_IN_USE` | `listen` | Another process owns the configured port. |
+| `VAULT_START_UNCAUGHT` | `startup` or `listen` | An unexpected startup failure occurred. |
+
+Once the Vault is listening, an uncaught exception or unhandled rejection is a runtime crash, not a
+startup failure. It writes one line with `code` `VAULT_RUNTIME_FATAL`, the `reason`
+(`uncaught exception` / `unhandled rejection`), the `errorName`, the `stack` frames (the message
+line is dropped) and the same machine-only `detail`, then exits with status 1 so Docker restarts it.
+
 ## Server mode moved to Sulla Server
 
 This service runs only in Desktop mode. `loadConfig()` accepts `SULLA_VAULT_MODE=desktop` (the
