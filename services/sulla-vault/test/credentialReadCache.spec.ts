@@ -33,7 +33,15 @@ class SyntheticItemDatabase extends EventEmitter {
     collection_id: null,
     ciphertext: { marker: 'synthetic-original' } as never,
     encrypted_item_key: { marker: 'synthetic-key' } as never,
-    agent_policy: { mode: 'agents', level: 'autofill', agents: ['synthetic-agent'], sites: [] },
+    agent_policy: {
+      mode: 'agents',
+      level: 'autofill',
+      agents: ['synthetic-agent'],
+      sites: [],
+      expiresAt: null,
+      askFirst: false,
+      allowServerAgents: false,
+    },
     revision: 1,
     item_type: 'login',
     integration_ref: 'synthetic-integration/synthetic-account',
@@ -121,6 +129,7 @@ class BrokerCredentialHarness {
   readonly authority: LocalVaultAuthority;
   readonly input: BrokerExecuteRequest = {
     operation: 'provider.cli',
+    method: 'POST',
     claims: {
       sub: USER_ID,
       agent_id: 'synthetic-agent',
@@ -136,6 +145,10 @@ class BrokerCredentialHarness {
     const session = new VaultProfileSession({ profileId: 'synthetic-profile', generation: new ProfileGeneration(1) }, this.database as unknown as Database);
     const repositories = new VaultRepositories(session);
     this.authority = new LocalVaultAuthority(this.database as unknown as Database, {
+      mode: 'desktop',
+      port: 8787,
+      databaseUrl: 'postgres://synthetic/vault',
+      extensionOrigins: [],
       bootstrapServiceToken: 'synthetic-bootstrap-token-00000000000000',
       controlServiceToken: 'synthetic-control-token-000000000000000',
       approvalServiceToken: 'synthetic-approval-token-00000000000000',
@@ -229,7 +242,7 @@ describe('broker credential read cache', () => {
     await cache.getOrLoad('synthetic-row', async() => original);
     original.policy.agents.push('synthetic-after-miss');
 
-    const firstHit = await cache.getOrLoad('synthetic-row', async() => ({ revision: 0, policy: { agents: [] } }));
+    const firstHit = await cache.getOrLoad('synthetic-row', async() => ({ revision: 0, policy: { agents: [] as string[] } }));
     firstHit.value.policy.agents.push('synthetic-after-hit');
     const secondHit = await cache.getOrLoad('synthetic-row', async() => ({ revision: 0, policy: { agents: [] } }));
 
