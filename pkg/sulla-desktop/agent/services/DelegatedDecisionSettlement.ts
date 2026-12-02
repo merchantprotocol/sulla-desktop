@@ -6,6 +6,7 @@ import type { DecisionAskerCustody, DecisionRecord } from '@pkg/shared/decisions
 import type { PoolClient } from 'pg';
 
 import type { AgentJobMessagingRepository } from '../app/Repositories/AgentJobMessagingRepository';
+import { appendDecisionAnswerWith } from '../database/models/ConversationThreadStore';
 import type { PostgresClient } from '../database/PostgresClient';
 import type { DelegatedDecisionWakeAdapter } from './DelegatedDecisionWakeAdapter';
 
@@ -29,7 +30,8 @@ export interface DelegatedDecisionAnswer {
 export interface DelegatedDecisionAnswerCAS {
   /**
    * Fence by question ID, conversation, exact persisted custody and the applicable
-   * decision status/attempt/answerer authority. Persist the answer as queued.
+   * decision status/attempt/answerer authority, channel and requestedBy identity.
+   * Persist the answer as queued.
    * Only return duplicate for a matching, already-settled delegated answer.
    */
   recordQueued(tx: Transaction, input: DelegatedDecisionAnswer, custody: DecisionAskerCustody): Promise<
@@ -40,13 +42,24 @@ export interface DelegatedDecisionAnswerCAS {
   markUnavailable(tx: Transaction, decisionId: string, custody: DecisionAskerCustody): Promise<boolean>;
 }
 
-/** Settles an authorized delegated answer without using the generic task mailbox. */
+/**
+ * Settles an authorized delegated answer without using the generic task mailbox.
+ *
+ * Cutover (after the delegated custody/authority work lands): in
+ * LateDecisionAnswerHandler.handle, replace the taskForThread/payload lookup and
+ * handleJobAnswer dispatch before queueLateAnswer. Send only verified delegated
+ * records here with normalized answers and the LateDecisionAnswerEnvelope body.
+ * Supply a production CAS fencing the persisted askerCustody and recipient,
+ * status/attempt and verified answerer authority, plus the exact-custody wake
+ * adapter. Legacy/ambiguous delegated records must not fall through to chat mail.
+ */
 export class DelegatedDecisionSettlement {
   constructor(
     private readonly database: Pick<PostgresClient, 'transaction'>,
     private readonly decisions: DelegatedDecisionAnswerCAS,
     private readonly mailbox: Pick<AgentJobMessagingRepository, 'enqueueDecisionMessage'>,
     private readonly wake: Pick<DelegatedDecisionWakeAdapter, 'wake'>,
+    private readonly appendTranscript = appendDecisionAnswerWith,
   ) {}
 
   async settle(input: DelegatedDecisionAnswer): Promise<DelegatedDecisionSettlementResult> {
@@ -54,17 +67,40 @@ export class DelegatedDecisionSettlement {
     if (!custody) return { outcome: 'unproven-custody' };
 
     const result = await this.database.transaction<DelegatedDecisionSettlementResult>(async tx => {
-      // Lock order: decision CAS, then owning job and decision mail.
+      // Lock order: decision CAS, owning job and private mail, then transcript.
       const decision = await this.decisions.recordQueued(tx, input, custody);
       if (decision.outcome !== 'applied') return decision;
 
-      const mail = await this.mailbox.enqueueDecisionMessage(tx, input.record.id, custody, input.body);
-      if (mail.state === 'pending') return { outcome: 'queued', mailId: mail.id };
-      // Unavailable custody is a durable outcome, not an enqueue error.
-      // Query failures propagate out of the transaction and roll back the CAS.
-      // An already-claimed or consumed key cannot belong to this new winner.
-      // Roll back instead of mutating the decision around an inconsistent key.
-      if (mail.state !== 'unavailable' || !await this.decisions.markUnavailable(tx, input.record.id, custody)) {
+      const { record, answers } = input;
+      const { requestedBy, channel } = record;
+      if (typeof requestedBy?.agentId === 'string' && requestedBy.agentId.trim() && channel &&
+          requestedBy.jobId === custody.jobId && requestedBy.taskIndex === custody.taskIndex) {
+        // Keep the answer on an unavailable route, but never commit a partial
+        // delivery (including private mail for a missing or relinked transcript).
+        await tx.query('SAVEPOINT delegated_answer_delivery');
+        const mail = await this.mailbox.enqueueDecisionMessage(tx, record.id, custody, input.body);
+        if (mail.state === 'pending') {
+          const append = await this.appendTranscript(tx, custody.threadId, {
+            decisionId: record.id,
+            kind: 'notice',
+            text: `Answer to "${ record.title }": ${ answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ') }`,
+            createdAt: record.settledAt ?? record.route?.history?.findLast(event => event.action === 'answered')?.at ?? Date.now(),
+          }, (agentId, channelId) => agentId === requestedBy.agentId && (channelId === null || channelId === channel));
+          if (append !== 'unavailable') {
+            await tx.query('RELEASE SAVEPOINT delegated_answer_delivery');
+            return { outcome: 'queued', mailId: mail.id };
+          }
+        } else if (mail.state !== 'unavailable') {
+          // A claimed or consumed key cannot belong to this new CAS winner.
+          throw new Error('Delegated decision settlement could not establish a durable receipt');
+        }
+        await tx.query('ROLLBACK TO SAVEPOINT delegated_answer_delivery');
+        await tx.query('RELEASE SAVEPOINT delegated_answer_delivery');
+      }
+
+      // Unavailability is a durable answer without delivery. Query errors
+      // instead escape the outer transaction and roll back all three writes.
+      if (!await this.decisions.markUnavailable(tx, record.id, custody)) {
         throw new Error('Delegated decision settlement could not establish a durable receipt');
       }
       return { outcome: 'unavailable' };

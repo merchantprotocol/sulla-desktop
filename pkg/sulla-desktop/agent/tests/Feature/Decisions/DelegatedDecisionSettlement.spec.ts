@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { AgentJobMessagingRepository } from '../../../app/Repositories/AgentJobMessagingRepository';
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
+import { appendDecisionAnswerWith } from '../../../database/models/ConversationThreadStore';
 import { DelegatedDecisionSettlement, type DelegatedDecisionAnswer, type DelegatedDecisionAnswerCAS } from '../../../services/DelegatedDecisionSettlement';
 import { TestDatabase } from '../../Support/TestDatabase';
 
@@ -20,16 +21,19 @@ const dbDescribe = TestDatabase.available() || process.env.CI ? describe : descr
 /** This SQL fixture only models the injected CAS seam; production authority belongs to its caller. */
 class DecisionCASFixture implements DelegatedDecisionAnswerCAS {
   async recordQueued(tx: Query, { record, answers }: DelegatedDecisionAnswer, custody: DecisionAskerCustody) {
-    const params = [record.id, record.conversationId, JSON.stringify(custody), JSON.stringify(answers)];
+    const params = [record.id, record.conversationId, JSON.stringify(custody), JSON.stringify(answers),
+      record.channel, JSON.stringify(record.requestedBy ?? null)];
     const changed = await tx.query(`
       UPDATE human_decisions SET status='answered',
         record=record || jsonb_build_object('status','answered','answerDelivery','queued','answers',$4::jsonb)
       WHERE id=$1 AND record->>'conversationId'=$2 AND record->'askerCustody'=$3::jsonb
+        AND record->>'channel'=$5 AND COALESCE(record->'requestedBy','null'::jsonb)=$6::jsonb
         AND record->>'kind'='question' AND status='pending' RETURNING id`, params);
     if (changed.rowCount === 1) return { outcome: 'applied' } as const;
     const { rows: [existing] } = await tx.query<{ delivery: 'queued' | 'unavailable' }>(`
       SELECT record->>'answerDelivery' AS delivery FROM human_decisions
       WHERE id=$1 AND record->>'conversationId'=$2 AND record->'askerCustody'=$3::jsonb
+        AND record->>'channel'=$5 AND COALESCE(record->'requestedBy','null'::jsonb)=$6::jsonb
         AND record->'answers'=$4::jsonb AND status='answered'
         AND record->>'answerDelivery' IN ('queued','unavailable')`, params);
     return existing ? { outcome: 'duplicate', delivery: existing.delivery } as const : { outcome: 'conflict' } as const;
@@ -80,16 +84,24 @@ class SettlementFixture {
     }
   }
 
-  settlement(wake: ConstructorParameters<typeof DelegatedDecisionSettlement>[3]) {
-    return new DelegatedDecisionSettlement(this, this.decisions, this.mailbox, wake);
+  settlement(wake: ConstructorParameters<typeof DelegatedDecisionSettlement>[3], append = appendDecisionAnswerWith) {
+    return new DelegatedDecisionSettlement(this, this.decisions, this.mailbox, wake, append);
   }
 
-  async seed(liveGeneration = 2) {
+  async seed({
+    liveGeneration = 2,
+    transcript = 'exact',
+    recipient = 'worker',
+    transcriptChannel = 'worker',
+    knownAsker = true,
+  }: { liveGeneration?: number; transcript?: 'exact' | 'alias' | 'relinked' | 'missing';
+    recipient?: string; transcriptChannel?: string; knownAsker?: boolean } = {}) {
     const id = randomUUID();
     const custody = { jobId: `job-${ id }`, taskIndex: 0, threadId: `thread-${ id }`, generation: 2 };
     const record: DecisionRecord = {
       id, conversationId: custody.threadId, channel: 'worker', title: 'Which schema?',
-      kind: 'question', status: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 60_000, askerCustody: custody,
+      ...(knownAsker ? { requestedBy: { agentId: 'worker', jobId: custody.jobId, taskIndex: custody.taskIndex } } : {}),
+      kind: 'question', status: 'pending', settledAt: 1_795_000_000_000, createdAt: Date.now(), expiresAt: Date.now() + 60_000, askerCustody: custody,
     };
     await this.jobs.insertJob({
       jobId: custody.jobId, status: 'running', createdAt: Date.now(), finishedAt: null, taskCount: 1, results: [],
@@ -99,12 +111,25 @@ class SettlementFixture {
     await this.database.query("INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, 'pending', $3::jsonb)",
       [id, custody.threadId, JSON.stringify(record)]);
     const input: DelegatedDecisionAnswer = { record, answers: [{ question: record.title, selected: ['compatible'] }], body: 'Use the compatible schema' };
-    return { input, custody, mailId: `decision-answer:${ id }` };
+    const headerId = transcript === 'alias' ? `tab-${ id }` : custody.threadId;
+    if (transcript !== 'missing') {
+      const backendThreadId = transcript === 'relinked' ? `replacement-${ id }` : custody.threadId;
+      await this.database.query(`INSERT INTO conversation_history
+        (id, thread_id, type, title, status, source, agent_id, channel_id, thread_state)
+        VALUES ($1,$1,'chat','Original conversation','active','desktop',$2,$3,$4::jsonb)`,
+      [headerId, recipient, transcriptChannel, JSON.stringify({ thread: { id: headerId, backendThreadId, messages: [] } })]);
+    }
+    return { input, custody, headerId, mailId: `decision-answer:${ id }` };
   }
 
   decision(id: string) {
     return this.database.query(`SELECT status, record->>'answerDelivery' AS delivery, record->'answers' AS answers
       FROM human_decisions WHERE id=$1`, [id]);
+  }
+
+  notice(id: string) {
+    return this.database.query(`SELECT id, conversation_id, payload FROM conversation_messages
+      WHERE payload->>'id'=$1`, [id]);
   }
 
   mail(id: string) {
@@ -127,17 +152,20 @@ dbDescribe('DelegatedDecisionSettlement against PostgreSQL', () => {
     await expect(settlement.settle({ ...input, body: 'invalid\0mail' })).rejects.toMatchObject({ code: '22021' });
     expect(await fixture.decision(input.record.id)).toEqual([{ status: 'pending', delivery: null, answers: null }]);
     expect(await fixture.mail(mailId)).toEqual([]);
+    expect(await fixture.notice(mailId)).toEqual([]);
     expect(wake).not.toHaveBeenCalled();
     await expect(settlement.settle(input)).resolves.toEqual({ outcome: 'queued', mailId });
     expect(await fixture.mailbox.pendingDecisionMessageIds(custody)).toEqual([mailId]);
     expect(wake).toHaveBeenCalledExactlyOnceWith(mailId, custody);
   });
 
-  it('settles once under a race and wakes only when both committed writes are visible', async() => {
+  it('settles once under a race and wakes only when all three committed writes are visible', async() => {
     // risk: duplicate wake, overwritten first mail, or wake before the receiver can read its answer
-    const { input, custody, mailId } = await fixture.seed();
+    const { input, custody, headerId, mailId } = await fixture.seed({ transcript: 'alias' });
     const wake = vi.fn(async(id: string) => {
-      const observation = { decision: await fixture.decision(input.record.id), mail: await fixture.mail(id) };
+      const observation = {
+        decision: await fixture.decision(input.record.id), mail: await fixture.mail(id), notice: await fixture.notice(id),
+      };
       return observation;
     });
     const settlement = fixture.settlement({ wake: async(id, original) => {
@@ -156,6 +184,9 @@ dbDescribe('DelegatedDecisionSettlement against PostgreSQL', () => {
       decision: [{ status: 'answered', delivery: 'queued', answers: winner.answers }],
       mail: [{ id: mailId, job_id: custody.jobId, task_index: custody.taskIndex, thread_id: custody.threadId,
         generation: custody.generation, message: winner.body }],
+      notice: [{ id: `${ custody.threadId }:${ mailId }`, conversation_id: headerId, payload: {
+        id: mailId, kind: 'notice', text: 'Answer to "Which schema?": Which schema?: compatible', createdAt: input.record.settledAt,
+      } }],
     });
     await expect(settlement.settle({ ...input, answers: [{ question: input.record.title, selected: ['different'] }] }))
       .resolves.toEqual({ outcome: 'conflict' });
@@ -163,9 +194,45 @@ dbDescribe('DelegatedDecisionSettlement against PostgreSQL', () => {
     expect(wake).toHaveBeenCalledTimes(1);
   });
 
+  it('rolls back all three writes on an error after a real transcript append', async() => {
+    // risk: a failed transaction leaves a visible answer or a consumable private message
+    const { input, mailId } = await fixture.seed();
+    const wake = vi.fn(async() => 'deferred' as const);
+    const settlement = fixture.settlement({ wake }, async(...args) => {
+      expect(await appendDecisionAnswerWith(...args)).toBe('appended');
+      throw new Error('after append');
+    });
+    await expect(settlement.settle(input)).rejects.toThrow('after append');
+    expect(await fixture.decision(input.record.id)).toEqual([{ status: 'pending', delivery: null, answers: null }]);
+    expect(await fixture.mail(mailId)).toEqual([]);
+    expect(await fixture.notice(mailId)).toEqual([]);
+    expect(wake).not.toHaveBeenCalled();
+    await expect(fixture.settlement({ wake }).settle(input)).resolves.toEqual({ outcome: 'queued', mailId });
+  });
+
+  it.each([
+    ['missing transcript', { transcript: 'missing' }],
+    ['relinked alias', { transcript: 'relinked' }],
+    ['different agent', { recipient: 'replacement' }],
+    ['different channel', { transcriptChannel: 'replacement' }],
+    ['unknown original asker', { knownAsker: false }],
+  ] as const)('keeps the answer private on %s', async(_scenario, options) => {
+    // risk: leaking answer content to a different transcript, private mailbox, or generic fallback
+    const { input, custody, mailId } = await fixture.seed(options);
+    const wake = vi.fn(async() => 'deferred' as const);
+    const settlement = fixture.settlement({ wake });
+    await expect(settlement.settle(input)).resolves.toEqual({ outcome: 'unavailable' });
+    await expect(settlement.settle(input)).resolves.toEqual({ outcome: 'duplicate', delivery: 'unavailable' });
+    expect(await fixture.decision(input.record.id)).toEqual([{ status: 'answered', delivery: 'unavailable', answers: input.answers }]);
+    expect(await fixture.mail(mailId)).toEqual([]);
+    expect(await fixture.notice(mailId)).toEqual([]);
+    expect(await fixture.mailbox.pendingMessagesForThread(custody.threadId)).toEqual([]);
+    expect(wake).not.toHaveBeenCalled();
+  });
+
   it('records unavailable for a replacement generation without routing to it', async() => {
     // risk: an answer escapes to a successor that reused the same slot and thread
-    const { input, custody, mailId } = await fixture.seed(3);
+    const { input, custody, mailId } = await fixture.seed({ liveGeneration: 3 });
     const wake = vi.fn(async() => 'deferred' as const);
     const settlement = fixture.settlement({ wake });
     await expect(settlement.settle({ ...input, record: { ...input.record, askerCustody: undefined } }))
@@ -175,6 +242,7 @@ dbDescribe('DelegatedDecisionSettlement against PostgreSQL', () => {
     await expect(settlement.settle(input)).resolves.toEqual({ outcome: 'duplicate', delivery: 'unavailable' });
     expect(await fixture.decision(input.record.id)).toEqual([{ status: 'answered', delivery: 'unavailable', answers: input.answers }]);
     expect(await fixture.mail(mailId)).toEqual([]);
+    expect(await fixture.notice(mailId)).toEqual([]);
     expect(await fixture.mailbox.pendingMessagesForThread(custody.threadId)).toEqual([]);
     expect(wake).not.toHaveBeenCalled();
   });
