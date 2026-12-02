@@ -611,7 +611,10 @@ class StartupRequestCaptureSuite {
     if (message.includes('provider exited before the first request was captured')) return 'provider_exited_before_request';
     if (message.includes('did not stop cleanly after capture')) return 'provider_abort_not_clean';
     if (message.includes('pinned ') && message.includes('CLI is unavailable')) return 'pinned_cli_unavailable';
-    if (message.includes('loopback-only')) return 'network_isolation_failure';
+    if (message.includes('non-loopback interface detected')) return 'non_loopback_interface';
+    if (message.includes('non-loopback IPv4 route detected')) return 'non_loopback_ipv4_route';
+    if (message.includes('non-loopback IPv6 route detected')) return 'non_loopback_ipv6_route';
+    if (message.includes('Linux network namespace')) return 'linux_namespace_required';
     return error.name === 'AbortError' ? 'abort_error' : 'unclassified_error';
   }
 
@@ -676,18 +679,17 @@ class StartupRequestCaptureSuite {
     if (process.platform !== 'linux') throw new Error('serialized request capture requires a Linux network namespace');
     const visibleInterfaces = Object.entries(networkInterfaces()).flatMap(([name, addresses]) =>
       (addresses ?? []).filter(address => !address.internal || name !== 'lo').map(() => name));
-    if (visibleInterfaces.some(name => name !== 'lo')) throw new Error('serialized request capture requires loopback-only networking');
+    if (visibleInterfaces.some(name => name !== 'lo')) throw new Error('non-loopback interface detected');
     const ipv4Routes = (await readFile('/proc/net/route', 'utf8')).trim().split('\n').slice(1).filter(Boolean);
     const ipv6Routes = (await readFile('/proc/net/ipv6_route', 'utf8')).trim().split('\n').filter(Boolean);
     if (ipv4Routes.some(route => {
       const fields = route.split(/\s+/);
       return fields[0] !== 'lo' || fields[1] === '00000000';
-    }) || ipv6Routes.some(route => {
+    })) throw new Error('non-loopback IPv4 route detected');
+    if (ipv6Routes.some(route => {
       const fields = route.split(/\s+/);
       return fields.at(-1) !== 'lo' || (fields[0] === '0'.repeat(32) && fields[1] === '00');
-    })) {
-      throw new Error('serialized request capture requires loopback-only routes');
-    }
+    })) throw new Error('non-loopback IPv6 route detected');
   }
 }
 
