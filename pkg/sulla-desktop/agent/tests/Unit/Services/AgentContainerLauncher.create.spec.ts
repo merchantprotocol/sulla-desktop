@@ -18,7 +18,7 @@ vi.mock('node:child_process', async(importActual) => {
     },
   };
 });
-import { createAgentContainer, GuestDockerRuntimeDriver, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
+import { acquireAgentContainerNameLease, createAgentContainer, GuestDockerRuntimeDriver, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
 
 const spec = { name: 'sulla-agent-chat-test-0', image: 'agent-image' } as any;
 const oldId = 'a'.repeat(64);
@@ -132,6 +132,55 @@ describe('createAgentContainer', () => {
     } as any;
 
     await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).rejects.toBe(abort);
+  });
+
+  // risk: lifecycle ownership — a concurrent birth must not remove a same-name container between create and start.
+  it('holds the same-name lease through start and does not treat an owned created container as abandoned', async() => {
+    const name = 'sulla-agent-chat-created-owner-0';
+    const releaseName = await acquireAgentContainerNameLease(name);
+    let finishCreate!: (id: string) => void;
+    const runtime = {
+      create: vi.fn(() => new Promise<string>(resolve => { finishCreate = resolve })),
+      inspect: vi.fn().mockResolvedValue({ Id: 'first-id', Name: `/${ name }`, State: { Running: false, Status: 'created' }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    } as any;
+    const firstBirth = { ...birthForTest(), nameLeaseHeld: true, incumbentRetired: true };
+    const first = createAgentContainer(runtime, { ...spec, name }, firstBirth);
+    await vi.waitFor(() => expect(runtime.create).toHaveBeenCalledOnce());
+    const second = createAgentContainer(runtime, { ...spec, name }, birthForTest());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(runtime.inspect).not.toHaveBeenCalled();
+    expect(runtime.remove).not.toHaveBeenCalled();
+
+    finishCreate('first-id');
+    await expect(first).resolves.toBe('first-id');
+    releaseName();
+    await expect(second).rejects.toMatchObject({ name: 'AgentLaunchError' });
+    expect(runtime.remove).not.toHaveBeenCalled();
+  });
+
+  // risk: stale cleanup ownership — cleanup for an old Docker ID must not erase its same-name replacement.
+  it('does not let old cleanup clear a newer same-name owner', async() => {
+    const name = 'sulla-agent-chat-generation-owner-0';
+    let finishRemove!: () => void;
+    let createNumber = 0;
+    const runtime = {
+      create: vi.fn(async() => `container-${ ++createNumber }`),
+      inspect: vi.fn()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ Id: 'container-2', Name: `/${ name }`, State: { Running: true, Status: 'running' }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      remove: vi.fn(() => new Promise<void>(resolve => { finishRemove = resolve })),
+    } as any;
+    await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).resolves.toBe('container-1');
+    const oldCleanup = removeAgentContainer(runtime, 'container-1', name, 'test-old-cleanup', 'test');
+    await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).resolves.toBe('container-2');
+    finishRemove();
+    await oldCleanup;
+
+    await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest()))
+      .rejects.toMatchObject({ name: 'AgentLaunchError', message: expect.stringMatching(/already using/) });
+    expect(runtime.remove).toHaveBeenCalledExactlyOnceWith('container-1');
   });
 });
 
