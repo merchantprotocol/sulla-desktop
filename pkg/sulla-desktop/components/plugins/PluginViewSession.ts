@@ -11,15 +11,8 @@ import type { PluginSlot } from '@pkg/shared/plugins/PluginManifest';
 /** What the host shows over a plugin view. */
 export type PluginViewDisplayState = 'loading' | 'ok' | 'unresponsive' | 'crashed' | 'disabled';
 
-/**
- * Contract Amendment 2: bind-view carries the guest's webContentsId.
- * TODO(contract Amendment 2): PR3 adds `webContentsId` to PluginBindViewPayload in
- * shared/plugins/PluginHostIpc.ts; drop this local extension once that lands.
- */
-export type PluginBindViewRequest = PluginBindViewPayload & { webContentsId: number };
-
 export interface PluginViewIpc {
-  invoke(channel: 'plugins:bind-view', payload: PluginBindViewRequest): Promise<unknown>;
+  invoke(channel: 'plugins:bind-view', payload: PluginBindViewPayload): Promise<unknown>;
   invoke(channel: 'plugins:unbind-view', payload: PluginUnbindViewPayload): Promise<unknown>;
   on(channel: 'plugins:view-status', listener: (event: unknown, payload: PluginViewStatusEvent) => void): unknown;
   removeListener(channel: 'plugins:view-status', listener: (event: unknown, payload: PluginViewStatusEvent) => void): unknown;

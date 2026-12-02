@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { PluginSettingsController, type PluginSettingsIpc } from '@pkg/components/plugins/settings/PluginSettingsController';
-import type { PluginGrantRevokePayload, PluginGrants, PluginListItem, PluginSetEnabledPayload, PluginViewStatusEvent } from '@pkg/shared/plugins/PluginHostIpc';
+import type { PluginGrantRestorePayload, PluginGrantRevokePayload, PluginGrants, PluginListItem, PluginSetEnabledPayload, PluginViewStatusEvent } from '@pkg/shared/plugins/PluginHostIpc';
 import type { PluginPermission } from '@pkg/shared/plugins/PluginPermissions';
 
 class PluginSettingsIpcProbe implements PluginSettingsIpc {
@@ -31,7 +31,8 @@ class PluginSettingsIpcProbe implements PluginSettingsIpc {
   async invoke(channel: 'plugins:set-enabled', input: PluginSetEnabledPayload): Promise<PluginListItem>;
   async invoke(channel: 'plugins:uninstall', input: { id: string }): Promise<void>;
   async invoke(channel: 'plugins:grants-get', input: { id: string }): Promise<PluginGrants | null>;
-  async invoke(channel: 'plugins:grants-revoke' | 'plugins:grants-restore', input: PluginGrantRevokePayload): Promise<PluginGrants | null>;
+  async invoke(channel: 'plugins:grants-revoke', input: PluginGrantRevokePayload): Promise<PluginGrants | null>;
+  async invoke(channel: 'plugins:grants-restore', input: PluginGrantRestorePayload): Promise<PluginGrants>;
   async invoke(channel: string, input?: any): Promise<any> {
     this.calls.push({ channel, input });
     const item = this.rows.find(row => row.id === input?.id);

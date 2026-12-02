@@ -6,20 +6,18 @@
 import { ref } from 'vue';
 
 import type {
-  PluginGrantRevokePayload, PluginGrants, PluginListItem, PluginSetEnabledPayload, PluginViewStatusEvent,
+  PluginGrantRestorePayload, PluginGrantRevokePayload, PluginGrants, PluginListItem, PluginSetEnabledPayload, PluginViewStatusEvent,
 } from '@pkg/shared/plugins/PluginHostIpc';
 import type { PluginPermission } from '@pkg/shared/plugins/PluginPermissions';
 
-export type PluginListItemWithIcon = PluginListItem & { iconDataUrl?: string | null };
-
-/** Narrow host-IPC port; the restore channel is supplied by the PR3 Amendment 4 fix round. */
+/** Narrow host-IPC port for plugin lifecycle and permission controls. */
 export interface PluginSettingsIpc {
-  invoke(channel: 'plugins:list'): Promise<PluginListItemWithIcon[]>;
-  invoke(channel: 'plugins:set-enabled', input: PluginSetEnabledPayload): Promise<PluginListItemWithIcon>;
+  invoke(channel: 'plugins:list'): Promise<PluginListItem[]>;
+  invoke(channel: 'plugins:set-enabled', input: PluginSetEnabledPayload): Promise<PluginListItem>;
   invoke(channel: 'plugins:uninstall', input: { id: string }): Promise<void>;
   invoke(channel: 'plugins:grants-get', input: { id: string }): Promise<PluginGrants | null>;
   invoke(channel: 'plugins:grants-revoke', input: PluginGrantRevokePayload): Promise<PluginGrants | null>;
-  invoke(channel: 'plugins:grants-restore', input: PluginGrantRevokePayload): Promise<PluginGrants | null>;
+  invoke(channel: 'plugins:grants-restore', input: PluginGrantRestorePayload): Promise<PluginGrants>;
   on(channel: 'plugins:changed', listener: () => void): unknown;
   on(channel: 'plugins:view-status', listener: (event: unknown, status: PluginViewStatusEvent) => void): unknown;
   removeListener(channel: 'plugins:changed', listener: () => void): unknown;
@@ -28,7 +26,7 @@ export interface PluginSettingsIpc {
 
 /** Settings view model for plugin lifecycle and permission controls. Main remains authoritative. */
 export class PluginSettingsController {
-  readonly plugins = ref<PluginListItemWithIcon[]>([]);
+  readonly plugins = ref<PluginListItem[]>([]);
   readonly selectedPluginId = ref<string | null>(null);
   readonly viewStatuses = ref<PluginViewStatusEvent[]>([]);
   readonly busyPluginIds = ref<Set<string>>(new Set());
@@ -162,7 +160,7 @@ export class PluginSettingsController {
     finally { this.setBusy(pluginId, false) }
   }
 
-  private patch(pluginId: string, update: (plugin: PluginListItemWithIcon) => PluginListItemWithIcon): void {
+  private patch(pluginId: string, update: (plugin: PluginListItem) => PluginListItem): void {
     this.plugins.value = this.plugins.value.map(plugin => plugin.id === pluginId ? update(plugin) : plugin);
   }
 

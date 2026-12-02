@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { PluginMarketplaceInstallFlow, type PluginMarketplaceInstallIpc } from '@pkg/components/plugins/install/PluginMarketplaceInstallFlow';
 import type { PluginInstallPreview, PluginInstallResult } from '@pkg/shared/plugins/PluginHostIpc';
+import type { PluginPermission } from '@pkg/shared/plugins/PluginPermissions';
 
 class InstallIpcProbe implements PluginMarketplaceInstallIpc {
   readonly calls: { channel: string; input: unknown }[] = [];
@@ -15,8 +16,8 @@ class InstallIpcProbe implements PluginMarketplaceInstallIpc {
   readonly installErrors: Error[] = [];
 
   async invoke(channel: 'plugins:install-preview', input: { templateId: string }): Promise<PluginInstallPreview>;
-  async invoke(channel: 'plugins:install', input: { templateId: string; consentPermHash: string }): Promise<PluginInstallResult>;
-  async invoke(channel: 'plugins:install-preview' | 'plugins:install', input: { templateId: string; consentPermHash?: string }): Promise<PluginInstallPreview | PluginInstallResult> {
+  async invoke(channel: 'plugins:install', input: { ticketId: string }): Promise<PluginInstallResult>;
+  async invoke(channel: 'plugins:install-preview' | 'plugins:install', input: { templateId?: string; ticketId?: string }): Promise<PluginInstallPreview | PluginInstallResult> {
     this.calls.push({ channel, input });
     if (channel === 'plugins:install-preview') {
       const preview = this.previews.shift();
@@ -31,14 +32,15 @@ class InstallIpcProbe implements PluginMarketplaceInstallIpc {
 
 const online = { isOnline: () => true };
 
-function preview(permHash: string, permissions = ['chat.agents.read']): PluginInstallPreview {
+function preview(permHash: string, permissions: PluginPermission[] = ['chat.agents.read']): PluginInstallPreview {
   return {
+    ticketId: `ticket:${ permHash }`,
     manifest: {
       apiVersion: 'sulla-plugin/v1', id: 'com.example.plugin', name: 'Example plugin', version: '1.0.0',
-      author: { name: 'Example publisher' }, sullaApi: '^1.0.0', permissions: permissions as any,
+      author: { name: 'Example publisher' }, sullaApi: '^1.0.0', permissions,
       network: { origins: [] }, contributions: { sidebar_entry: { title: 'Example', entry: 'index.html' } },
     },
-    permissions: permissions as any,
+    permissions,
     permHash,
     signedBy: 'publisher-key',
     version: '1.0.0',
@@ -59,8 +61,8 @@ describe('PluginMarketplaceInstallFlow', () => {
     expect(flow.phase.value).toBe('idle');
   });
 
-  // risk: permissions/consent — only the hash from the verified review can authorize an install.
-  it('installs only with the hash shown in main-process preview', async() => {
+  // risk: permissions/consent — only the one-use ticket bound to the verified review can install.
+  it('installs only with the ticket from the main-process preview', async() => {
     const ipc = new InstallIpcProbe();
     ipc.previews.push(preview('sha256:verified'));
     const flow = new PluginMarketplaceInstallFlow(ipc, online);
@@ -70,7 +72,7 @@ describe('PluginMarketplaceInstallFlow', () => {
 
     expect(ipc.calls).toEqual([
       { channel: 'plugins:install-preview', input: { templateId: 'template-1' } },
-      { channel: 'plugins:install', input: { templateId: 'template-1', consentPermHash: 'sha256:verified' } },
+      { channel: 'plugins:install', input: { ticketId: 'ticket:sha256:verified' } },
     ]);
     expect(ipc.calls.some(call => call.channel.includes('grant'))).toBe(false);
   });

@@ -55,7 +55,7 @@
             <div v-if="controller.statusFor(plugin.id)" class="plugins-failure" role="alert">
               <b>{{ statusLabel(controller.statusFor(plugin.id)) }}</b>
               <small>{{ statusDescription(controller.statusFor(plugin.id)) }}</small>
-              <small class="plugins-limits">Sandbox limits: 50 requests/second (burst 100); more than 500 in 5 seconds or 5 seconds without a response closes the view.</small>
+              <small class="plugins-limits">Sandbox limits: 50 requests/second (burst 100); a view is killed if unresponsive for 5 seconds or if it sends more than 500 requests in 5 seconds.</small>
             </div>
           </li>
         </ul>
@@ -81,7 +81,7 @@
           <div v-if="selectedStatus" class="plugins-detail-failure" role="alert">
             <b>{{ statusLabel(selectedStatus) }}</b>
             <p>{{ statusDescription(selectedStatus) }}</p>
-            <small>Sandbox limits: 50 requests/second (burst 100); more than 500 in 5 seconds or 5 seconds without a response closes the view.</small>
+            <small>Sandbox limits: 50 requests/second (burst 100); a view is killed if unresponsive for 5 seconds or if it sends more than 500 requests in 5 seconds.</small>
           </div>
 
           <div class="plugins-detail-grid">
@@ -172,9 +172,8 @@ import { PluginPermissionPresenter } from '@pkg/components/plugins/PluginPermiss
 import PluginSettingsPageHost from '@pkg/components/plugins/PluginSettingsPageHost.vue';
 import { PluginListingPresenter } from '@pkg/components/plugins/install/PluginListingPresenter';
 import { PluginSettingsController, type PluginSettingsIpc } from '@pkg/components/plugins/settings/PluginSettingsController';
-import type { PluginListItemWithIcon } from '@pkg/components/plugins/settings/PluginSettingsController';
 import { PluginPermissionCatalog, type PluginPermission } from '@pkg/shared/plugins/PluginPermissions';
-import type { PluginViewStatusEvent } from '@pkg/shared/plugins/PluginHostIpc';
+import type { PluginListItem, PluginViewStatusEvent } from '@pkg/shared/plugins/PluginHostIpc';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const controller = new PluginSettingsController(ipcRenderer as unknown as PluginSettingsIpc);
@@ -182,12 +181,16 @@ const presenter = new PluginPermissionPresenter();
 const selected = computed(() => controller.plugins.value.find(plugin => plugin.id === controller.selectedPluginId.value) ?? null);
 const selectedStatus = computed(() => selected.value ? controller.statusFor(selected.value.id) : null);
 const confirmUninstall = ref(false);
-const permissionRows = computed(() => selected.value ? selected.value.manifest.permissions.map(permission => {
-  const copy = PluginPermissionCatalog.isPermission(permission)
-    ? presenter.describe(permission as PluginPermission)
-    : { label: String(permission), description: 'Unsupported permission.' };
-  return { permission: permission as PluginPermission, ...copy, granted: controller.isGranted(selected.value as PluginListItemWithIcon, permission as PluginPermission) };
-}) : []);
+const permissionRows = computed(() => {
+  const plugin = selected.value;
+  if (!plugin) return [];
+  return plugin.manifest.permissions.map(permission => {
+    const copy = PluginPermissionCatalog.isPermission(permission)
+      ? presenter.describe(permission)
+      : { label: String(permission), description: 'Unsupported permission.' };
+    return { permission, ...copy, granted: controller.isGranted(plugin, permission) };
+  });
+});
 const slotRows = computed(() => {
   const contributions = selected.value?.manifest.contributions;
   return Object.keys(contributions ?? {}).map(value => {
@@ -209,7 +212,7 @@ function selectPlugin(pluginId: string): void {
   confirmUninstall.value = false;
   void controller.loadGrants(pluginId).catch(error => { controller.error.value = error instanceof Error ? error.message : 'Could not load plugin permissions.' });
 }
-function toggle(plugin: PluginListItemWithIcon): void { void controller.setEnabled(plugin.id, !plugin.enabled) }
+function toggle(plugin: PluginListItem): void { void controller.setEnabled(plugin.id, !plugin.enabled) }
 function revoke(permission: PluginPermission): void { if (selected.value) void controller.revoke(selected.value.id, permission) }
 function restore(permission: PluginPermission): void { if (selected.value) void controller.restore(selected.value.id, permission) }
 async function uninstall(): Promise<void> {
@@ -230,7 +233,7 @@ function statusLabel(status: PluginViewStatusEvent['status'] | null): string {
 }
 function statusDescription(status: PluginViewStatusEvent['status'] | null): string {
   switch (status) {
-  case 'unresponsive': return 'The sandbox closed this plugin view after 5 seconds without a response.';
+  case 'unresponsive': return 'The sandbox killed this plugin view after it was unresponsive for 5 seconds.';
   case 'crashed': return 'The plugin process crashed. Sulla stayed available.';
   case 'flooded': return 'The sandbox closed this view after a request flood.';
   default: return '';

@@ -5,14 +5,16 @@
 
 import { ref } from 'vue';
 
-import type { PluginInstallPreview, PluginInstallResult } from '@pkg/shared/plugins/PluginHostIpc';
+import type {
+  PluginInstallPayload, PluginInstallPreview, PluginInstallPreviewPayload, PluginInstallResult,
+} from '@pkg/shared/plugins/PluginHostIpc';
 
 export type PluginInstallPhase = 'idle' | 'previewing' | 'consent' | 'installing' | 'installed' | 'error';
 
-/** Renderer may send only the listing id and the exact permission hash shown by main preview. */
+/** Renderer sends the listing id for preview and only its one-use ticket to install. */
 export interface PluginMarketplaceInstallIpc {
-  invoke(channel: 'plugins:install-preview', input: { templateId: string }): Promise<PluginInstallPreview>;
-  invoke(channel: 'plugins:install', input: { templateId: string; consentPermHash: string }): Promise<PluginInstallResult>;
+  invoke(channel: 'plugins:install-preview', input: PluginInstallPreviewPayload): Promise<PluginInstallPreview>;
+  invoke(channel: 'plugins:install', input: PluginInstallPayload): Promise<PluginInstallResult>;
 }
 
 export interface PluginMarketplaceNetwork {
@@ -37,7 +39,7 @@ export class PluginMarketplaceInstallFlow {
     this.phase.value = 'previewing';
     try {
       const preview = await this.ipc.invoke('plugins:install-preview', { templateId });
-      if (!preview?.manifest || !preview.permHash || !Array.isArray(preview.permissions)) {
+      if (!preview?.ticketId || !preview.manifest || !preview.permHash || !Array.isArray(preview.permissions)) {
         throw new Error('Marketplace preview did not return a verified plugin manifest.');
       }
       this.preview.value = preview;
@@ -50,12 +52,12 @@ export class PluginMarketplaceInstallFlow {
 
   async approve(templateId: string): Promise<PluginInstallResult | null> {
     const shown = this.preview.value;
-    if (!shown?.permHash || this.phase.value !== 'consent') return null;
+    if (!shown?.ticketId || this.phase.value !== 'consent') return null;
     if (!this.network.isOnline()) return this.fail('You’re offline. Connect to the internet to verify and install this plugin.');
     this.phase.value = 'installing';
     this.error.value = '';
     try {
-      const result = await this.ipc.invoke('plugins:install', { templateId, consentPermHash: shown.permHash });
+      const result = await this.ipc.invoke('plugins:install', { ticketId: shown.ticketId });
       this.phase.value = 'installed';
       return result;
     } catch (error) {
