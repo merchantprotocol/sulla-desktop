@@ -172,6 +172,10 @@ export class ConversationServersToolSupport {
     case 'no_shared_scope': return this.failure('Not sent: both agents\' owners must share an organization or server, and you and this agent\'s owner share none. Direct messages always go through an organization or server you both belong to.');
     case 'scope_required': return this.failure('Not sent: you and this agent\'s owner share more than one organization or server, so name the one this message belongs to (scopeType and scopeId from conversation_servers/list_agents).');
     case 'scope_not_found': return this.failure('Not sent: that organization or server is not one both agents\' owners belong to. Use a scope this agent is listed under in conversation_servers/list_agents.');
+    case 'not_owner': return this.failure('Not sent: only the DM\'s participants or their owners can do this.');
+    case 'not_member': return this.failure('Not sent: you are not a member of that organization or server.');
+    case 'invalid_recipient': return this.failure('Not sent: that recipient is not a valid agent for a direct message; list current agents with conversation_servers/list_agents.');
+    case 'body_length': return this.failure('Not sent: message must be 1 to 4000 characters long.');
     case 'dm_not_found':
     case 'not_found': return this.failure(scope === 'dm'
       ? 'Not sent: this direct conversation was not found, or you are not one of its agents.'
@@ -185,6 +189,8 @@ export class ConversationServersToolSupport {
         : 'Cloud is unreachable; the request was NOT confirmed. Try again after Cloud reconnects.');
     case 'unknown': return this.failure(`Not sent: Cloud refused the agent message${ httpStatus ? ` (HTTP ${ httpStatus })` : '' }.`);
     }
+    const unhandled: never = code;
+    return this.failure(`Not sent: Cloud refused the agent message${ httpStatus ? ` (HTTP ${ httpStatus })` : '' } (unhandled code: ${ unhandled }).`);
   }
 
   failure(responseString: string): ToolResponse {
