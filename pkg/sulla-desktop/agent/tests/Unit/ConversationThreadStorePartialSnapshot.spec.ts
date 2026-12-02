@@ -254,7 +254,7 @@ describe('reply segment ids remain stable through partial saves and reload (real
         firstSeenAt: new Map(), firstCompletedAt: new Map(), lastMappedHash: new Map(), lastRawSignature: new Map(),
         persistentArtifacts: new Set(), decisionStatus: new Map(), decisionExpiry: new Map(),
         replySegmentIdentity: new ReplySegmentIdentity(),
-      }) as PersonaAdapter & { syncMessages(): void };
+      }) as unknown as { syncMessages(): void };
       const deliver = (id: string, data: Record<string, unknown>) => {
         dispatcher.dispatch(context as any, 'fixture-agent', threadId, { type: 'assistant_message', id, data } as any);
         adapter.syncMessages();
