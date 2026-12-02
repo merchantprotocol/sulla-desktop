@@ -6,8 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { FilesPublishDecisionApplier, FilesPublishRetryPolicy } from '../../../main/FilesPublishDecisionApplier';
 
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {}, Notification: { isSupported: () => false } }));
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), listPacks: async() => [], uninstallPack: vi.fn() }));
@@ -31,7 +33,9 @@ dbDescribe('published agent activation on real Postgres', () => {
   const failFunction = `published_agent_fail_fn_${ run }`;
   const failTrigger = `published_agent_fail_tr_${ run }`;
   const fileId = randomUUID(), existingFileId = randomUUID(), v1 = randomUUID(), v2 = randomUUID();
-  let rows: { id: string; path: string; published_version_id: string }[] = [];
+  let rows: { id: string; path: string; published_version_id: string | null }[] = [];
+  let approvals: { status:string; file_id:string; version_id:string; path:string }[] = [];
+  let previewReads:string[] = [];
   let contents = new Map<string, string>();
   let refuseConflictAudit = false;
   let audits: Array<{ action: string; fileId: string; versionId: string; details: { message: string } }>;
@@ -51,11 +55,19 @@ dbDescribe('published agent activation on real Postgres', () => {
     rows = [...rows.filter(row => row.id !== fileId), { id: fileId, path: `Use Cases/agents/${ name }/agent.yaml`, published_version_id: versionId }];
     contents.set(`${ fileId }:${ versionId }`, body);
   };
+  const approveVersion = (fileId: string, name: string, versionId: string) => {
+    approvals.push({ status:'approved', file_id:fileId, version_id:versionId, path:`Use Cases/agents/${ name }/agent.yaml` });
+  };
   const files = async(endpoint: string, init?: RequestInit): Promise<Response> => {
     if (endpoint === '/v1/local/system-areas') return Response.json([{ id: 'home', systemArea: 'sulla' }]);
     if (endpoint.startsWith('/v1/files?')) return Response.json(rows);
+    if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: approvals });
     const preview = /^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/.exec(endpoint);
-    if (preview) return new Response(contents.get(`${ decodeURIComponent(preview[1]) }:${ decodeURIComponent(preview[2]) }`) ?? '', { status: 200 });
+    if (preview) {
+      const versionId = decodeURIComponent(preview[2]);
+      previewReads.push(versionId);
+      return new Response(contents.get(`${ decodeURIComponent(preview[1]) }:${ versionId }`) ?? '', { status: 200 });
+    }
     const metadata = /^\/v1\/files\/([^/]+)$/.exec(endpoint);
     if (metadata) {
       const row = rows.find(item => item.id === decodeURIComponent(metadata[1]));
@@ -115,7 +127,7 @@ dbDescribe('published agent activation on real Postgres', () => {
     await database.dispose();
   });
 
-  beforeEach(() => { rows = []; contents = new Map(); audits = []; currentVersion = undefined; refuseConflictAudit = false; accounts.codex = 'approved-codex' });
+  beforeEach(() => { rows = []; approvals = []; contents = new Map(); audits = []; currentVersion = undefined; refuseConflictAudit = false; accounts.codex = 'approved-codex' });
 
   it('rolls back a failed first registration, then activates with the routed id and keeps it on later versions', async() => {
     publish(fileId, slug, v1, manifest(slug, 'grok-4.7', 'Review the approved pull request head.'));
@@ -151,6 +163,109 @@ dbDescribe('published agent activation on real Postgres', () => {
     await new SullaUseCaseFiles(files).scan();
     expect(await agent(existingSlug)).toMatchObject({ id: `agent-existing-${ run }`, enabled: true, status: 'production', use_case_version_id: v1 });
     expect(await readBinding(existingSlug)).toMatchObject({ agentId: `agent-existing-${ run }`, candidates: [grok] });
+  });
+
+  it('projects a human-approved root before a fresh spawn reads the Postgres agent row', async() => {
+    // risk: data accuracy — the first fresh runtime read after approval must see the exact approved root version.
+    const name = `approved-root-${ run }`, publishedFileId = randomUUID(), publishedVersionId = randomUUID(), agentId = `legacy-${ run }`;
+    const approvedPrompt = 'Use the newly approved runtime instructions.';
+    await database.query('UPDATE use_case_files_state SET initial_export_completed_at=NULL,last_scan_at=NULL WHERE singleton=TRUE');
+    await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,prompt_content)
+      VALUES($1,$2,'Legacy reviewer','local','draft',FALSE,'Old runtime prompt','Old runtime prompt')`, [agentId, name]);
+    rows = [{ id:publishedFileId, path:`Use Cases/agents/${ name }/agent.yaml`, published_version_id:null }];
+    contents.set(`${ publishedFileId }:${ publishedVersionId }`, manifest(name, 'grok-4.7', approvedPrompt));
+    let publishedVersion:string|null = null;
+    const service = new SullaUseCaseFiles(files);
+    const phases:string[] = [];
+    const record:DecisionRecord = {
+      id:'approved-root-decision', conversationId:'test-thread', channel:'test', kind:'approval', status:'approved',
+      title:'Publish agent root', toolName:'files_request_publish', createdAt:1, expiresAt:Date.now() + 60_000,
+      payload:{ filesPublishRequestId:'publish-root-request', fileId:publishedFileId, versionId:publishedVersionId,
+        publishedVersionId:null, publishApprovalStatus:'pending' }, answeredBy:{ kind:'human' },
+    };
+    const decisions:ConstructorParameters<typeof FilesPublishDecisionApplier>[0] = {
+      subscribe:() => () => undefined,
+      find:async() => record,
+      publishApprovalsToApply:async() => [record],
+      newerPublishApproval:async() => undefined,
+      supersedeStalePublishApproval:async() => false,
+      recordPublishOutcome:async() => {
+        phases.push('outcome');
+        expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:approvedPrompt, use_case_version_id:publishedVersionId });
+        return true;
+      },
+      markPublishRejectedInFiles:async() => true,
+    };
+    const client = { request:async(path:string, options:{method:string}) => {
+      if (options.method === 'GET') return { ok:true, status:200, json:async() => ({
+        id:publishedFileId, path:`Use Cases/agents/${ name }/agent.yaml`, deleted_at:null, published_version_id:publishedVersion,
+      }) };
+      publishedVersion = publishedVersionId;
+      rows = [{ id:publishedFileId, path:`Use Cases/agents/${ name }/agent.yaml`, published_version_id:publishedVersionId }];
+      approveVersion(publishedFileId, name, publishedVersionId);
+      phases.push('files-published');
+      return { ok:true, status:200 };
+    } };
+    try {
+      const applier = new FilesPublishDecisionApplier(decisions, async() => client, () => undefined,
+        new FilesPublishRetryPolicy([]), undefined, service);
+      await applier.replayPending();
+      expect(phases).toEqual(['files-published','outcome']);
+      const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
+      const nextSpawnDefinition = await agentDefinitionService.findBySlug(name);
+      expect(nextSpawnDefinition).toMatchObject({ id:agentId, system_prompt:approvedPrompt, use_case_version_id:publishedVersionId });
+      expect(await database.queryOne('SELECT initial_export_completed_at,last_scan_at FROM use_case_files_state WHERE singleton=TRUE'))
+        .toMatchObject({ initial_export_completed_at:null, last_scan_at:null });
+    } finally {
+      await database.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_scan_at=NULL WHERE singleton=TRUE');
+    }
+  });
+
+  it('ignores an unpublished draft version and an independently published sibling file', async() => {
+    // risk: data accuracy — an agent manifest draft or sibling file must never become its runtime prompt.
+    const name = `draft-excluded-${ run }`, fileId = randomUUID(), siblingId = randomUUID(), agentId = `draft-local-${ run }`;
+    const publishedVersionId = randomUUID(), draftVersionId = randomUUID();
+    await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,prompt_content)
+      VALUES($1,$2,'Existing reviewer','local','production',TRUE,'Keep this prompt','Keep this prompt')`, [agentId, name]);
+    publish(fileId, name, publishedVersionId, manifest(name, 'grok-4.7', 'Only the published root prompt.'));
+    contents.set(`${ fileId }:${ draftVersionId }`, manifest(name, 'grok-4.7', 'Draft prompt must not leak.'));
+    rows.push({ id:siblingId, path:`Use Cases/agents/${ name }/prompt.md`, published_version_id:draftVersionId });
+    contents.set(`${ siblingId }:${ draftVersionId }`, 'Sibling prompt must not leak.');
+    previewReads = [];
+
+    const service = new SullaUseCaseFiles(files);
+    await service.projectApprovedAgent(fileId, draftVersionId);
+    await service.projectApprovedAgent(siblingId, draftVersionId);
+
+    expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:'Keep this prompt' });
+    expect(previewReads).toEqual([]);
+  });
+
+  it('backs up and idempotently backfills an eligible legacy row while initial export and last scan are pending', async() => {
+    // risk: data accuracy — startup repair must preserve the exact before-image and never duplicate projection state.
+    const name = `startup-backfill-${ run }`, fileId = randomUUID(), versionId = randomUUID(), agentId = `legacy-backfill-${ run }`;
+    const oldPrompt = 'Before the approved package existed.';
+    publish(fileId, name, versionId, manifest(name, 'grok-4.7', 'After startup repair.'));
+    approveVersion(fileId, name, versionId);
+    await database.query('UPDATE use_case_files_state SET initial_export_completed_at=NULL,last_scan_at=NULL WHERE singleton=TRUE');
+    await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,prompt_content)
+      VALUES($1,$2,'Legacy reviewer','user','draft',FALSE,$3,$3)`, [agentId, name, oldPrompt]);
+
+    try {
+      await new SullaUseCaseFiles(files).scan();
+      await new SullaUseCaseFiles(files).scan(); // Fresh service instance models retry after a process restart.
+      expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:'After startup repair.', use_case_version_id:versionId });
+      const backups = await database.query<{ before_image:Record<string,unknown>; projected_updated_at:string|null }>(
+        `SELECT before_image,projected_updated_at FROM agent_definition_projection_backups
+          WHERE agent_definition_id=$1 AND projected_file_id=$2 AND projected_version_id=$3`, [agentId,fileId,versionId]);
+      expect(backups).toHaveLength(1);
+      expect(backups[0].before_image).toMatchObject({ id:agentId, system_prompt:oldPrompt, prompt_content:oldPrompt, use_case_file_id:null, use_case_version_id:null });
+      expect(backups[0].projected_updated_at).toBeTruthy();
+      expect(await database.queryOne('SELECT initial_export_completed_at,last_scan_at FROM use_case_files_state WHERE singleton=TRUE'))
+        .toMatchObject({ initial_export_completed_at:null, last_scan_at:null });
+    } finally {
+      await database.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_scan_at=NULL WHERE singleton=TRUE');
+    }
   });
 
   it('keeps an editor-removed agent out after a fresh scan while retaining its Files package', async() => {

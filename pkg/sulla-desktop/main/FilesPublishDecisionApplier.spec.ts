@@ -10,7 +10,7 @@ import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper
 import { PublishApprovalCoordinator } from '@pkg/agent/tools/files/PublishApprovalCoordinator';
 import { PublishApprovalOutcomeMessage } from '@pkg/agent/tools/files/PublishApprovalOutcomeMessage';
 import { PublishApprovalViewBuilder } from '@pkg/shared/publishApproval';
-import { FilesPublishDecisionApplier, FilesPublishRetryPolicy } from './FilesPublishDecisionApplier';
+import { FilesPublishDecisionApplier, FilesPublishRetryPolicy, type PublishedAgentProjection } from './FilesPublishDecisionApplier';
 
 type FilesResponse = { ok: boolean; status: number; json?: () => Promise<unknown> };
 
@@ -142,8 +142,8 @@ class InlineApprovalFlowHarness {
   get request() { return this.files.request }
   get successfulDurableSettles() { return this.table.successfulDurableSettles }
 
-  constructor(retry = new FilesPublishRetryPolicy([])) {
-    this.publisher = new FilesPublishDecisionApplier(this.decisions, async() => ({ request: this.files.request }), message => this.errors.push(message), retry);
+  constructor(retry = new FilesPublishRetryPolicy([]), publishedAgents?: PublishedAgentProjection) {
+    this.publisher = new FilesPublishDecisionApplier(this.decisions, async() => ({ request: this.files.request }), message => this.errors.push(message), retry, undefined, publishedAgents);
     this.publisher.start();
     this.coordinator.start();
   }
