@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ConversationServersA2aListener,
   type ConversationServersA2aChannelSource,
@@ -13,6 +13,7 @@ import {
   type ConversationServersA2aRegistrationResult,
   type ConversationServersA2aScheduledTask,
   type ConversationServersA2aScheduler,
+  TimeoutConversationServersA2aScheduler,
 } from '../ConversationServersA2aListener';
 import {
   ConversationServerA2aCursorRepository,
@@ -116,7 +117,16 @@ class ManualScheduler implements ConversationServersA2aScheduler {
   schedule(): ConversationServersA2aScheduledTask { return { cancel: () => undefined } }
 }
 
-function build() {
+const activeListeners = new Set<ConversationServersA2aListener>();
+
+afterEach(() => {
+  for (const listener of activeListeners) listener.stop();
+  activeListeners.clear();
+  vi.clearAllTimers();
+  vi.useRealTimers();
+});
+
+function build(scheduler: ConversationServersA2aScheduler = new ManualScheduler()) {
   const settings = new MemorySettings();
   const cloud = new FakeCloud();
   const registrar = new LocalRegistrar();
@@ -139,7 +149,7 @@ function build() {
     skips: new ConversationServerA2aSkipLedgerRepository(settings),
     inboundSink: sink,
     skipNoticeSink: { surfaceRemoteA2aSkipNotice: async() => undefined },
-    scheduler: new ManualScheduler(),
+    scheduler,
     watchPolicy: new ConversationServersHumanScopeWatchPolicy(registrar),
     humanRows: new ConversationServersHumanChannelRowHandler({
       roster: new ConversationServersChannelMentionRoster(registrar, cloud),
@@ -148,6 +158,7 @@ function build() {
       log,
     }),
   });
+  activeListeners.add(listener);
   return { cloud, sink, lines, listener, cursors, humanThreads };
 }
 
@@ -250,7 +261,8 @@ describe('Human messages in conversation channels', () => {
   });
 
   it('ignores a system-rooted thread, advances the cursor, and does not retry root lookup', async() => { // risk: listener availability; system-authored threads must not hold the channel cursor or wake an agent
-    const { cloud, sink, lines, listener, cursors } = build();
+    vi.useFakeTimers();
+    const { cloud, sink, lines, listener, cursors } = build(new TimeoutConversationServersA2aScheduler());
     await listener.onConnected();
     cloud.post('general', 'system-root', {
       kind: 'system', authorKind: 'system', systemKind: 'a2a_hop_limit', maxHops: 10,
@@ -264,6 +276,9 @@ describe('Human messages in conversation channels', () => {
     expect(await cursors.load('server-1', 'general')).toBe(2);
     expect(cloud.threadRootFetchCount).toBe(1);
     expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
 
     await listener.onChannelChanged('general');
 
