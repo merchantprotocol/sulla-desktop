@@ -56,14 +56,15 @@ describe('AgentStateProjector concurrent reads', () => {
     // risk: a durable write can land while the first query waits and old rows can be labeled current.
     const pending = deferred<AgentJob[]>();
     const jobs = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue([]);
-    const states = { jobsForProjection: jobs, version: 1 } as unknown as AgentStateService;
+    let generation = 1;
+    const states = { jobsForProjection: jobs, get version() { return generation; } } as unknown as AgentStateService;
     const projector = new AgentStateProjector(states, { latest: async() => null });
 
     const first = projector.snapshot();
     const joiner = projector.snapshot();
     expect(joiner).toBe(first);
     expect(jobs).toHaveBeenCalledTimes(1);
-    states.version = 2;
+    generation = 2;
     pending.resolve([]);
 
     const [joinedSnapshot, firstSnapshot] = await Promise.all([joiner, first]);
