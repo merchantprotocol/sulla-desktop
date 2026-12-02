@@ -367,6 +367,7 @@ export class SullaUseCaseFiles {
       }
     };
     let projected = false;
+    let verifyVersion:(() => Promise<void>) | undefined;
     try {
       if (kind === 'agent' && agentId) {
         const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
@@ -375,7 +376,7 @@ export class SullaUseCaseFiles {
         // A same-version read cannot undo or warn on a subsequent owner edit.
         if (observedAgent?.use_case_file_id !== anchor.id || observedAgent.use_case_version_id !== versionId) {
           const declared = agentPackageModels(manifest);
-          const verifyVersion = async() => {
+          verifyVersion = async() => {
             const response = await this.requestFiles(`/v1/files/${ encodeURIComponent(anchor.id) }`);
             if (!response.ok) throw new Error(`Files could not confirm the current publication (${ response.status })`);
             const current = await response.json() as FilesRow;
@@ -396,7 +397,12 @@ export class SullaUseCaseFiles {
           }
         }
       }
-      if (!projected) await postgresClient.transaction(project);
+      if (!projected) {
+        // Reconciliation may return unchanged/conflict without running its write-time callback.
+        // Recheck the exact approved root on every fallback path immediately before projection.
+        await verifyVersion?.();
+        await postgresClient.transaction(project);
+      }
     } catch (error) {
       if (createdAgentBinding && agentId) {
         const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');

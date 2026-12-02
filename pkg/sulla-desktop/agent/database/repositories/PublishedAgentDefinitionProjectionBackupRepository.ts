@@ -77,7 +77,12 @@ export class PublishedAgentDefinitionProjectionBackupRepository {
     );
   }
 
-  /** Restore only if this projection is still the current row revision; later owner edits win. */
+  /**
+   * Restore only if this projection is still the current row revision; later owner edits win.
+   * This is intentionally row-only: modelRouting worker bindings live separately and remain
+   * unchanged. Owners can edit that binding in Studio → Agents → [agent] → Model; Preferences →
+   * AI Models changes shared defaults, not an individual worker binding.
+   */
   async restoreProjection(agentId: string, fileId: string, versionId: string): Promise<boolean> {
     return this.database.transaction(async(client) => {
       // Lock in the same order as captureBeforeProjection: agent first, backup second.

@@ -11,6 +11,7 @@ const f = vi.hoisted(() => ({
   insertSql: [] as string[],
   initializedRoutes: [] as any[][],
   routeCreated: false,
+  afterUnchanged: null as null | (() => void),
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
@@ -32,6 +33,13 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
     return db.query(sql, params);
   } })),
 } }));
+vi.mock('@pkg/agent/database/repositories/PublishedAgentDefinitionProjectionBackupRepository', () => ({
+  ProjectionRollbackProtected: class extends Error {},
+  PublishedAgentDefinitionProjectionBackupRepository: class {
+    async captureBeforeProjection() { return true }
+    async markProjected() {}
+  },
+}));
 vi.mock('@pkg/agent/database/repositories/UseCaseRemovalRepository', () => ({
   UseCaseRemovalRepository: class { async listRemoved() { return [] } },
 }));
@@ -41,7 +49,7 @@ vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: 
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
   reconcilePublishedPackageBinding: vi.fn(async(...args: any[]) => {
     f.initializedRoutes.push(args);
-    if (f.routeCreated) return { outcome: 'unchanged' };
+    if (f.routeCreated) { f.afterUnchanged?.(); return { outcome: 'unchanged' } }
     const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
     await postgresClient.transaction(args[4].project);
     f.routeCreated = true;
@@ -100,6 +108,7 @@ describe('published legacy agent registration retry', () => {
     packageRows[0].published_version_id = 'published-v1';
     f.initializedRoutes = [];
     f.routeCreated = false;
+    f.afterUnchanged = null;
   });
 
   it('routes the exact approved model before registration and retries a failed projection without caching success', async() => {
@@ -160,6 +169,25 @@ describe('published legacy agent registration retry', () => {
     f.disableBeforeWrite = true;
     await new SullaUseCaseFiles(request).scan();
     expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
+  });
+
+  it('rejects a stale root swap after unchanged model reconciliation before the fallback write', async() => {
+    // risk: data accuracy — an unchanged route must not let an older published manifest overwrite a newer root.
+    f.failRegistrations = 0;
+    await db.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,
+      use_case_file_id,use_case_version_id,updated_at)
+      VALUES('existing-reviewer','grok-pr-reviewer','Existing reviewer','user','production',TRUE,'Owner prompt',
+        'earlier-file','earlier-version',NOW())`);
+    f.routeCreated = true;
+    f.afterUnchanged = () => { packageRows[0].published_version_id = 'published-v2' };
+
+    const service = new SullaUseCaseFiles(request);
+    await expect((service as any).activate('agents', 'grok-pr-reviewer', packageRows))
+      .rejects.toThrow('newer file publication');
+
+    expect(f.insertParams).toHaveLength(0);
+    expect((await db.query('SELECT system_prompt,use_case_version_id FROM agent_definitions WHERE slug=$1', ['grok-pr-reviewer'])).rows)
+      .toEqual([{ system_prompt: 'Owner prompt', use_case_version_id: 'earlier-version' }]);
   });
 
   it('projects explicit false on insert and explicit true on a later approved version, not a draft', async() => {

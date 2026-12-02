@@ -28,6 +28,8 @@ dbDescribe('published agent activation on real Postgres', () => {
   const run = randomUUID().slice(0, 8);
   const slug = `grok-pr-reviewer-${ run }`;
   const existingSlug = `local-reviewer-${ run }`;
+  const projectionRollbackSlug = `rollback-row-${ run }`;
+  const projectionOwnerEditSlug = `rollback-owner-edit-${ run }`;
   const removedSlug = `removed-reviewer-${ run }`;
   const failSequence = `published_agent_fail_${ run }`;
   const failFunction = `published_agent_fail_fn_${ run }`;
@@ -123,7 +125,7 @@ dbDescribe('published agent activation on real Postgres', () => {
     await database.query(`DROP TRIGGER IF EXISTS "${ failTrigger }" ON agent_definitions`).catch(() => undefined);
     await database.query(`DROP FUNCTION IF EXISTS "${ failFunction }"()`).catch(() => undefined);
     await database.query(`DROP SEQUENCE IF EXISTS "${ failSequence }"`).catch(() => undefined);
-    await database.query('DELETE FROM agent_definitions WHERE slug = ANY($1::text[])', [[slug, existingSlug, removedSlug]]).catch(() => undefined);
+    await database.query('DELETE FROM agent_definitions WHERE slug = ANY($1::text[])', [[slug, existingSlug, removedSlug, projectionRollbackSlug, projectionOwnerEditSlug]]).catch(() => undefined);
     await database.dispose();
   });
 
@@ -163,6 +165,48 @@ dbDescribe('published agent activation on real Postgres', () => {
     await new SullaUseCaseFiles(files).scan();
     expect(await agent(existingSlug)).toMatchObject({ id: `agent-existing-${ run }`, enabled: true, status: 'production', use_case_version_id: v1 });
     expect(await readBinding(existingSlug)).toMatchObject({ agentId: `agent-existing-${ run }`, candidates: [grok] });
+  });
+
+  it('restores only the projected row and fences its Files version while leaving the model binding separate', async() => {
+    // risk: data accuracy — rollback must restore the before-image, reject reapplication of that version, and not erase routing state.
+    const name = projectionRollbackSlug, agentId = `rollback-agent-${ run }`, publishedFileId = randomUUID(), versionId = randomUUID();
+    const previousPrompt = 'The pre-publication owner prompt.';
+    await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,prompt_content)
+      VALUES($1,$2,'Legacy reviewer','user','draft',FALSE,$3,$3)`, [agentId, name, previousPrompt]);
+    publish(publishedFileId, name, versionId, manifest(name, 'grok-4.7', 'The approved published prompt.'));
+    await new SullaUseCaseFiles(files).scan();
+    expect(await agent(name)).toMatchObject({ id:agentId, source_kind:'user', system_prompt:'The approved published prompt.', use_case_version_id:versionId });
+    const projectedBinding = await readBinding(name);
+    expect(projectedBinding).toMatchObject({ agentId, candidates:[grok], filePublication:{ fileId:publishedFileId, versionId } });
+
+    const { PublishedAgentDefinitionProjectionBackupRepository } = await import('../../../database/repositories/PublishedAgentDefinitionProjectionBackupRepository');
+    const backups = new PublishedAgentDefinitionProjectionBackupRepository();
+    expect(await backups.restoreProjection(agentId, publishedFileId, versionId)).toBe(true);
+    expect(await agent(name)).toMatchObject({ id:agentId, source_kind:'user', status:'draft', enabled:false, system_prompt:previousPrompt, use_case_version_id:null });
+    // Worker bindings are not included in the row before-image; owners can edit/clear them separately through Studio → Agents → Model.
+    expect(await readBinding(name)).toEqual(projectedBinding);
+
+    // A fresh scanner models a retry after restart: the restored row's exact publication stays fenced.
+    await new SullaUseCaseFiles(files).scan();
+    expect(await agent(name)).toMatchObject({ id:agentId, source_kind:'user', system_prompt:previousPrompt, use_case_version_id:null });
+    expect(await readBinding(name)).toEqual(projectedBinding);
+  });
+
+  it('refuses row rollback after an owner edits the projected definition', async() => {
+    // risk: data accuracy — a post-projection owner edit must win over the captured before-image.
+    const name = projectionOwnerEditSlug, agentId = `rollback-owner-agent-${ run }`, publishedFileId = randomUUID(), versionId = randomUUID();
+    await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,prompt_content)
+      VALUES($1,$2,'Legacy reviewer','user','draft',FALSE,'Before projection','Before projection')`, [agentId, name]);
+    publish(publishedFileId, name, versionId, manifest(name, 'grok-4.7', 'The approved published prompt.'));
+    await new SullaUseCaseFiles(files).scan();
+    expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:'The approved published prompt.', use_case_version_id:versionId });
+
+    const ownerPrompt = 'The owner edited this after projection.';
+    await database.query(`UPDATE agent_definitions SET system_prompt=$2,prompt_content=$2,updated_at=updated_at+INTERVAL '1 second' WHERE id=$1`, [agentId, ownerPrompt]);
+    const { PublishedAgentDefinitionProjectionBackupRepository } = await import('../../../database/repositories/PublishedAgentDefinitionProjectionBackupRepository');
+    const backups = new PublishedAgentDefinitionProjectionBackupRepository();
+    expect(await backups.restoreProjection(agentId, publishedFileId, versionId)).toBe(false);
+    expect(await agent(name)).toMatchObject({ id:agentId, system_prompt:ownerPrompt, use_case_version_id:versionId });
   });
 
   it('projects a human-approved root before a fresh spawn reads the Postgres agent row', async() => {
