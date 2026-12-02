@@ -50,6 +50,62 @@ function harness(jobs: AgentJob[], now = 10_000) {
 }
 
 describe('authoritative live agent state', () => {
+  it('reuses an unchanged liveness poll and refreshes after the existing write event', async() => {
+    // risk: the 30-second liveness sweep repeatedly hydrates unchanged live task/results JSON.
+    const original = job('cached-live', [task({ threadId: 'cached-live-thread' })]);
+    const { states, store } = harness([original]);
+    const liveRead = vi.fn(async() => [...store.durable.values()].map(candidate => structuredClone(candidate)));
+    store.liveJobs = liveRead;
+    const unboundedRead = vi.spyOn(store, 'allJobs').mockRejectedValue(new Error('unfiltered job reads are forbidden'));
+
+    const first = await states.jobsBeforeReady();
+    first[0].tasks[0].status = 'stopped';
+    expect((await states.jobsBeforeReady())[0].tasks[0].status).toBe('running');
+    expect(liveRead).toHaveBeenCalledTimes(1);
+    expect(unboundedRead).not.toHaveBeenCalled();
+
+    await states.transition(original.jobId, 0, { status: 'parked' });
+    expect((await states.refreshLive())[0].tasks[0].status).toBe('parked');
+    expect(liveRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses an unchanged list poll and refreshes it after the existing write event', async() => {
+    // risk: the three-second agents rail re-reads agent_jobs despite no durable job change.
+    const original = job('cached-list', [task({ threadId: 'cached-list-thread' })]);
+    const { states, store } = harness([original]);
+    const boundedRead = vi.spyOn(store, 'jobsForList').mockImplementation(async() =>
+      [...store.durable.values()].map(candidate => structuredClone(candidate)));
+    const unboundedRead = vi.spyOn(store, 'allJobs').mockRejectedValue(new Error('unfiltered job reads are forbidden'));
+
+    const first = await states.list(25, true);
+    first[0].tasks[0].status = 'stopped';
+    expect((await states.list(25, true))[0].tasks[0].status).toBe('running');
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+    expect(unboundedRead).not.toHaveBeenCalled();
+
+    await states.transition(original.jobId, 0, { status: 'parked' });
+    expect((await states.list(25, true))[0].tasks[0].status).toBe('parked');
+    expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses an unchanged projection poll and refreshes after a durable job write', async() => {
+    // risk: projection/liveness polls repeatedly hydrate the same recent/live rows.
+    const original = job('cached-projection', [task({ threadId: 'cached-projection-thread' })]);
+    const { states, store } = harness([original]);
+    const boundedRead = vi.fn(async() => [...store.durable.values()].map(candidate => structuredClone(candidate)));
+    store.jobsForProjection = boundedRead;
+    const unboundedRead = vi.spyOn(store, 'allJobs').mockRejectedValue(new Error('unfiltered job reads are forbidden'));
+
+    await states.jobsForProjection(120_000);
+    await states.jobsForProjection(120_000);
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+    expect(unboundedRead).not.toHaveBeenCalled();
+
+    await states.transition(original.jobId, 0, { status: 'parked' });
+    await states.jobsForProjection(120_000);
+    expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
   it('uses full task records rather than compact list rows during restart recovery', async() => {
     const original = job('recover-full', [task({ threadId: 'recover-thread' })]);
     const { states, store } = harness([original]);
