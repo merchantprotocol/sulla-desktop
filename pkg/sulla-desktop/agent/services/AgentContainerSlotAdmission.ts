@@ -130,15 +130,23 @@ export class AgentContainerSlotAdmission {
   }
 }
 
-/** One admission owner per Desktop process / guest Docker daemon. */
-let sharedAdmission: AgentContainerSlotAdmission | undefined;
+/** Owns the single admission instance for this Desktop process / guest Docker daemon. */
+class AgentContainerSlotAdmissionRegistry {
+  private admission?: AgentContainerSlotAdmission;
+
+  get(create?: () => AgentContainerSlotAdmission): AgentContainerSlotAdmission | undefined {
+    if (!this.admission && create) this.admission = create();
+
+    return this.admission;
+  }
+}
+
+const admissionRegistry = new AgentContainerSlotAdmissionRegistry();
 
 export function getAgentContainerSlotAdmission(
   create?: () => AgentContainerSlotAdmission,
 ): AgentContainerSlotAdmission | undefined {
-  if (!sharedAdmission && create) sharedAdmission = create();
-
-  return sharedAdmission;
+  return admissionRegistry.get(create);
 }
 
 export function agentContainerSlotOwnerKey(jobId: string, taskIndex: number): string {

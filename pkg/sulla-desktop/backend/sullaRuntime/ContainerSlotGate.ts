@@ -3,87 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { DataDiskHealthParser, type DataDiskHealthService, type DataDiskHealthStatus } from './DataDiskHealthService';
+import { DataDiskHealthParser } from './DataDiskHealthService';
+import {
+  DEFAULT_AGENT_CONTAINER_CAP, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES, DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
+  SystemContainerGateTimer,
+  type CapSettings, type ContainerGateTimer, type ContainerSlotPosition, type ContainerSlotRequest,
+  type DiskFloorProbe, type DiskFloorSettings, type DockerInventory, type LiveParentVerifier, type SlotGrant,
+} from './ContainerSlotGateContracts';
 
-export const DEFAULT_AGENT_CONTAINER_CAP = 24;
-export const DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES = 3 * 1024 ** 3;
-export const DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS = 5_000;
-
-export interface DockerInventory {
-  /** IDs of distinct live containers carrying com.sulla.workload=agent. */
-  listAgentContainerIds(): Promise<readonly string[]>;
-}
-
-export interface CapSettings {
-  readCap(): Promise<unknown>;
-}
-
-export interface DiskFloorSettings {
-  readFloorBytes(): Promise<unknown>;
-}
-
-export interface LiveParentVerifier {
-  /** Current in-memory lifecycle identity; synchronous so the check is adjacent to admission. */
-  isLive(lifecycleId: string): boolean;
-}
-
-export interface DiskFloorProbe {
-  read(): Promise<DataDiskHealthStatus>;
-}
-
-export interface ContainerGateTimer {
-  setInterval(callback: () => Promise<void>, intervalMs: number): unknown;
-  clearInterval(handle: unknown): void;
-}
-
-export interface ContainerSlotRequest {
-  ownerKey:               string;
-  parentLiveLifecycleId?: string;
-  signal?:                AbortSignal;
-}
-
-export interface SlotGrant {
-  reservationId:  string;
-  /** Set when free space was unknown and admission therefore failed open. */
-  warningReason?: string;
-}
-
-export type ContainerSlotBlockCode = 'count_cap' | 'disk_floor';
-
-export interface ContainerSlotPosition {
-  position: number;
-  of:       number;
-  reason:   ContainerSlotBlockCode;
-  detail?:  string;
-}
-
-/** Adapts the existing VM data-disk health reader without coupling the gate to its executor. */
-export class DataDiskHealthFloorProbe implements DiskFloorProbe {
-  constructor(private readonly health: Pick<DataDiskHealthService, 'read'>) {}
-
-  read(): Promise<DataDiskHealthStatus> {
-    return this.health.read();
-  }
-}
-
-/** The default timer owns only this gate's reconcile callback. */
-export class SystemContainerGateTimer implements ContainerGateTimer {
-  setInterval(callback: () => Promise<void>, intervalMs: number): unknown {
-    const handle = globalThis.setInterval(() => {
-      callback().catch(error => console.warn('[Sulla] Agent container gate reconcile failed:', (error as Error)?.message));
-    }, intervalMs);
-
-    if (typeof handle === 'object' && handle !== null && 'unref' in handle) {
-      (handle as { unref?: () => void }).unref?.();
-    }
-
-    return handle;
-  }
-
-  clearInterval(handle: unknown): void {
-    globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>);
-  }
-}
+export {
+  DEFAULT_AGENT_CONTAINER_CAP, DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES, DEFAULT_CONTAINER_SLOT_RECONCILE_INTERVAL_MS,
+  DataDiskHealthFloorProbe, SystemContainerGateTimer,
+  type CapSettings, type ContainerGateTimer, type ContainerSlotBlockCode, type ContainerSlotPosition,
+  type ContainerSlotRequest, type DiskFloorProbe, type DiskFloorSettings, type DockerInventory,
+  type LiveParentVerifier, type SlotGrant,
+} from './ContainerSlotGateContracts';
 
 type DiskAvailability = 'available' | 'unknown' | 'below_floor';
 
