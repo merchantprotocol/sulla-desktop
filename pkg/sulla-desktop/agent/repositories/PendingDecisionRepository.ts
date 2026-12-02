@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
@@ -14,7 +15,11 @@ interface DecisionQueryClient {
 }
 
 export class PendingDecisionRepository {
-  constructor(private readonly client: DecisionQueryClient, private readonly transitions = new DecisionRouteTransitionSqlBuilder()) {}
+  constructor(
+    private readonly client: DecisionQueryClient,
+    private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
+    private readonly expiry = new DecisionExpiryRepository(client),
+  ) {}
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
     const query = this.transitions.claimHolder('question', id, expectedHolderIndex, actor, routePatch);
@@ -114,11 +119,14 @@ export class PendingDecisionRepository {
    */
   async publishApprovalsToApply(limit: number): Promise<DecisionRecord[]> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
-      WHERE record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+      WHERE record->>'kind'='approval' AND ((NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
         AND record#>>'{payload,publishApprovalStatus}' IS NOT NULL
         AND ((status = 'approved' AND (record#>>'{payload,publishApprovalStatus}' = 'pending'
               OR (record#>>'{payload,publishApprovalStatus}' = 'failed' AND record#>>'{payload,publishOutcome,retryable}' = 'true')))
-          OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL))
+          OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL)))
+        OR (status = 'approved' AND record#>>'{answeredBy,kind}' = 'human' AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(record#>'{payload,publishBatch,items}') item
+          WHERE record#>'{payload,publishBatch,results}'->(item->>'fileId') IS NULL)))
       ORDER BY (record->>'createdAt')::bigint ASC, id ASC LIMIT $1`, [limit]);
     return rows.map(row => row.record);
   }
@@ -151,8 +159,10 @@ export class PendingDecisionRepository {
 
   async ancestry(conversationId: string): Promise<string[]> {
     const rows = await this.client.query<{ id: string }>(`WITH RECURSIVE ancestors(id) AS (
-      SELECT $1::text UNION SELECT job.parent_thread_id FROM agent_jobs job
-      CROSS JOIN LATERAL jsonb_array_elements(job.tasks) task JOIN ancestors child ON task->>'threadId'=child.id
+      SELECT $1::text UNION SELECT job.parent_thread_id
+      FROM ancestors child
+      JOIN agent_job_tasks task ON task.thread_id = child.id AND task.thread_id IS NOT NULL
+      JOIN agent_jobs job ON job.job_id = task.job_id
       WHERE job.parent_thread_id IS NOT NULL
     ) SELECT id FROM ancestors`, [conversationId]);
     return rows.map(row => row.id);
@@ -160,44 +170,43 @@ export class PendingDecisionRepository {
 
   /** One ancestry step for card placement: whether this delegated thread has its own visible tab, and its parent chat. */
   async cardHop(threadId: string): Promise<DecisionCardHop | null> {
-    const rows = await this.client.query<DecisionCardHop>(`SELECT j.parent_thread_id AS "parentThreadId", j.parent_channel AS "parentChannel",
-        (j.visibility = 'tab' OR task.value->>'visibility' = 'tab' OR COALESCE((task.value->>'promotedToTab')::boolean, FALSE)) AS visible
-      FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) AS task(value)
-      WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
+    const rows = await this.client.query<DecisionCardHop>(`WITH candidate_tasks AS MATERIALIZED (
+        SELECT job_id, task_index, visibility FROM agent_job_tasks
+        WHERE thread_id = $1 AND thread_id IS NOT NULL
+      )
+      SELECT j.parent_thread_id AS "parentThreadId", j.parent_channel AS "parentChannel",
+        (j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible
+      FROM candidate_tasks candidate JOIN agent_jobs j ON j.job_id = candidate.job_id
+      ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1`, [threadId]);
     return rows[0] ?? null;
   }
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
-    const rows = await this.client.query<AgentJobTaskTarget>(`SELECT j.job_id AS "jobId", j.status AS "jobStatus",
-        (task.ordinality - 1)::int AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
+    const rows = await this.client.query<AgentJobTaskTarget>(`WITH candidate_tasks AS MATERIALIZED (
+        SELECT job_id, task_index, thread_id, label, agent_id FROM agent_job_tasks
+        WHERE thread_id = $1 AND thread_id IS NOT NULL
+      )
+      SELECT j.job_id AS "jobId", j.status AS "jobStatus", candidate.task_index AS "taskIndex",
+        (j.tasks -> candidate.task_index)->>'status' AS "taskStatus", candidate.thread_id AS "threadId",
         j.parent_channel AS "parentChannel", j.parent_thread_id AS "parentThreadId",
-        j.parent_job_id AS "parentJobId", task.value->>'spawnMode' AS "spawnMode",
-        task.value->>'label' AS label, task.value->>'agentId' AS "agentId"
-      FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
-      WHERE task.value->>'threadId'=$1 LIMIT 1`, [threadId]);
-    // WITH ORDINALITY is bigint, which the driver returns as a string; routing compares task indexes strictly.
+        j.parent_job_id AS "parentJobId", (j.tasks -> candidate.task_index)->>'spawnMode' AS "spawnMode",
+        candidate.label AS label, candidate.agent_id AS "agentId"
+      FROM candidate_tasks candidate JOIN agent_jobs j ON j.job_id = candidate.job_id
+      ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1`, [threadId]);
     return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;
   }
 
-  /** Persist expiry transitions and return the authoritative records to every subscribed consumer. */
-  async expireOpenDecisions(sessionId: string, now: number): Promise<DecisionRecord[]> {
-    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status = 'expired',
-      record = jsonb_set(CASE WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb ELSE record END, '{status}', '"expired"'), updated_at = NOW()
-      WHERE status IN ('pending', 'deferred') AND NOT (record->>'kind'='question' AND COALESCE(record#>>'{payload,answerRoute}','')='inbox')
-        AND ((record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL AND (record->>'expiresAt')::bigint <= $2)
-          OR (NOT (record->>'kind'='approval' AND NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL)
-            AND (session_id <> $1 OR (record->>'expiresAt')::bigint <= $2)))
-      RETURNING record`, [sessionId, now]);
-    return rows.map(row => row.record);
+  async expireOpenDecisions(sessionId: string, now: number, scope?: DecisionExpiryScope): Promise<DecisionRecord[]> {
+    return this.expiry.expireOpenDecisions(sessionId, now, scope);
   }
 
   /** Snapshot proven links for existing records before normal job retention removes them. */
   async preserveAncestry(conversationId: string): Promise<void> {
     await this.client.query(`WITH RECURSIVE family(id,path) AS (
       SELECT $1::text, ARRAY[$1::text] UNION ALL
-      SELECT task->>'threadId',parent.path || (task->>'threadId') FROM agent_jobs job JOIN family parent ON job.parent_thread_id=parent.id
-      CROSS JOIN LATERAL jsonb_array_elements(job.tasks) task
-      WHERE task->>'threadId' IS NOT NULL AND NOT (task->>'threadId')=ANY(parent.path)
+      SELECT task.thread_id,parent.path || task.thread_id FROM agent_jobs job JOIN family parent ON job.parent_thread_id=parent.id
+      JOIN agent_job_tasks task ON task.job_id=job.job_id
+      WHERE task.thread_id IS NOT NULL AND NOT task.thread_id=ANY(parent.path)
     ) UPDATE human_decisions decision SET record=jsonb_set(record,'{relatedConversationIds}',COALESCE(record->'relatedConversationIds','[]'::jsonb) || to_jsonb(family.path))
       FROM family WHERE decision.record->>'conversationId'=family.id AND NOT COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, [conversationId]);
   }
@@ -248,8 +257,8 @@ export class PendingDecisionRepository {
   async listForConversation(conversationId: string, before?: { at: number; id: string }, limit = 100): Promise<DecisionRecord[]> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH RECURSIVE threads(id) AS (
       SELECT $1::text UNION
-      SELECT task->>'threadId' FROM agent_jobs job JOIN threads parent ON job.parent_thread_id = parent.id
-      CROSS JOIN LATERAL jsonb_array_elements(job.tasks) task WHERE task->>'threadId' IS NOT NULL
+      SELECT task.thread_id FROM agent_jobs job JOIN threads parent ON job.parent_thread_id = parent.id
+      JOIN agent_job_tasks task ON task.job_id=job.job_id WHERE task.thread_id IS NOT NULL
     ), scoped AS (
       SELECT id,record, (status NOT IN ('answered','approved','denied') AND COALESCE(record->>'attention','') NOT IN ('dismissed','answered') AND
         ((record->>'kind'='question' AND (record->>'attention'='active' OR status IN ('pending','deferred'))) OR

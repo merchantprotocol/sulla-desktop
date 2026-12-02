@@ -14,8 +14,9 @@ export type CredentialStreamFormat = 'json' | 'text' | 'ndjson' | 'event-stream'
 /** Decodes only bounded UTF-8 response forms and scrubs structured values before output. */
 export class CredentialStreamResponseGuard {
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
-  private readonly matcher: CredentialTextMatcher;
-  private readonly bodyChunks: string[] = [];
+  private readonly matcher?: CredentialTextMatcher;
+  private jsonBuffer?: Buffer;
+  private jsonLength = 0;
   private pendingFrame = '';
   private inspectedBytes = 0;
 
@@ -25,20 +26,25 @@ export class CredentialStreamResponseGuard {
     private readonly maxBytes: number,
     private readonly maxFrameBytes = MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
   ) {
-    this.matcher = new CredentialTextMatcher(secrets);
+    if (format === 'json') this.jsonBuffer = Buffer.allocUnsafe(maxBytes);
+    else this.matcher = new CredentialTextMatcher(secrets);
   }
 
   push(chunk: Buffer): Buffer[] {
     this.inspectedBytes += chunk.byteLength;
     if (this.inspectedBytes > this.maxBytes) throw this.unsupported('Credential-bearing response exceeded the inspection bound');
+    if (this.format === 'json') {
+      if (!this.jsonBuffer || this.jsonLength + chunk.byteLength > this.jsonBuffer.byteLength) {
+        throw this.unsupported('Credential-bearing response exceeded the inspection bound');
+      }
+      chunk.copy(this.jsonBuffer, this.jsonLength);
+      this.jsonLength += chunk.byteLength;
+      return [];
+    }
     let decoded: string;
     try { decoded = this.decoder.decode(chunk, { stream: true }); }
     catch { throw this.unsupported('Credential-bearing response is not valid UTF-8'); }
     if (!decoded) return [];
-    if (this.format === 'json') {
-      this.bodyChunks.push(decoded);
-      return [];
-    }
     if (this.format === 'text') return this.scan(decoded);
     this.pendingFrame += decoded;
     const output = this.format === 'ndjson' ? this.consumeNdjson(false) : this.consumeEventStream(false);
@@ -49,16 +55,22 @@ export class CredentialStreamResponseGuard {
   }
 
   finish(): Buffer[] {
-    let finalText: string;
-    try { finalText = this.decoder.decode(); }
-    catch { throw this.unsupported('Credential-bearing response ended with invalid UTF-8'); }
     if (this.format === 'json') {
-      const raw = this.bodyChunks.join('') + finalText;
+      let raw: string;
+      try { raw = this.decoder.decode(this.jsonBuffer?.subarray(0, this.jsonLength)); }
+      catch { this.releaseJsonBuffer(); throw this.unsupported('Credential-bearing response is not valid UTF-8'); }
+      this.releaseJsonBuffer();
+      if (!raw) return [];
       let scrubbed: string;
       try { scrubbed = BrokerCredentialFields.scrubJsonResponse(raw, this.secrets, this.maxBytes); }
       catch { throw this.unsupported('Credential-bearing JSON response could not be inspected safely'); }
-      return [...this.scan(scrubbed, false), ...this.flushMatcher()];
+      // The complete bounded body is decoded and scrubbed once, so chunk boundaries are immaterial.
+      // BrokerResponseStreamScanner relays this approved buffer directly without retaining a second copy.
+      return [Buffer.from(scrubbed, 'utf8')];
     }
+    let finalText: string;
+    try { finalText = this.decoder.decode(); }
+    catch { throw this.unsupported('Credential-bearing response ended with invalid UTF-8'); }
     if (this.format === 'text') return [...this.scan(finalText), ...this.flushMatcher()];
     this.pendingFrame += finalText;
     const frames = this.format === 'ndjson' ? this.consumeNdjson(true) : this.consumeEventStream(true);
@@ -161,13 +173,18 @@ export class CredentialStreamResponseGuard {
     if (rejectUnsupportedEncoding && BrokerCredentialFields.hasUnsupportedTextEncoding(value)) {
       throw this.unsupported('Credential-bearing text uses an unsupported escape representation');
     }
-    const safe = this.matcher.push(value, rejectUnsupportedEncoding);
+    const safe = this.matcher?.push(value, rejectUnsupportedEncoding) ?? '';
     return safe ? [Buffer.from(safe, 'utf8')] : [];
   }
 
   private flushMatcher(): Buffer[] {
-    const safe = this.matcher.finish();
+    const safe = this.matcher?.finish() ?? '';
     return safe ? [Buffer.from(safe, 'utf8')] : [];
+  }
+
+  private releaseJsonBuffer(): void {
+    this.jsonBuffer = undefined;
+    this.jsonLength = 0;
   }
 
   private unsupported(message: string): LocalVaultError {

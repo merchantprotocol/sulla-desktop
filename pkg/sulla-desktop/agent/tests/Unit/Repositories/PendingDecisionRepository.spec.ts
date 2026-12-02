@@ -4,23 +4,45 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { PostgresConnection } from '@sulla/foundation/postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
+type DecisionQuery = ConstructorParameters<typeof PendingDecisionRepository>[0]['query'];
+
+class DecisionQueryFixture {
+  readonly spy;
+
+  constructor(implementation: (...args: Parameters<DecisionQuery>) => Promise<unknown[]>) {
+    this.spy = vi.fn(implementation);
+  }
+
+  async query<T>(...args: Parameters<DecisionQuery>): Promise<T[]> {
+    // Fixtures supply the rows for the repository's expected SQL projection.
+    return await this.spy(...args) as T[];
+  }
+}
+
 describe('PendingDecisionRepository', () => {
-  it('selects spawn mode and parent job id for escalation route decisions', async() => {
+  it('narrows thread routing through indexed task rows before reading its task JSON', async() => {
     // risk: authorization — omitted persisted route fields can send a decision to a blocked sync-spawn parent or misclassify a pruned parent as a root chat.
     const task = { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', spawnMode: 'sync', parentJobId: 'missing-parent-job' };
-    const query = vi.fn(async() => [task]);
-    const repository = new PendingDecisionRepository({ query });
+    const client = new DecisionQueryFixture(async() => [task]);
+    const repository = new PendingDecisionRepository(client);
 
     await expect(repository.taskForThread('child-thread')).resolves.toMatchObject(task);
-    const [sql, params] = query.mock.calls[0];
-    expect(sql).toContain(`task.value->>'spawnMode' AS "spawnMode"`);
+    const [sql, params] = client.spy.mock.calls[0];
+    expect(sql).toContain('WITH candidate_tasks AS MATERIALIZED');
+    expect(sql).toContain('FROM agent_job_tasks');
+    expect(sql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');
+    expect(sql).toContain('(j.tasks -> candidate.task_index)->>\'spawnMode\' AS "spawnMode"');
     expect(sql).toContain('j.parent_job_id AS "parentJobId"');
+    expect(sql).toContain('ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1');
+    expect(sql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
     expect(params).toEqual(['child-thread']);
   });
 
@@ -39,23 +61,23 @@ describe('PendingDecisionRepository', () => {
       id: 'child-approval', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
       kind: 'approval', status: 'pending',
     } as any;
-    const query = vi.fn(async(sql: string, params: unknown[] = []) =>
+    const client = new DecisionQueryFixture(async(sql, params = []) =>
       sql.includes("COALESCE(record->'relatedConversationIds'") && params[0] === 'root-thread' && Array.isArray(params[1]) && params[1].includes('child-approval')
         ? [{ record }] : []);
-    const repository = new PendingDecisionRepository({ query });
+    const repository = new PendingDecisionRepository(client);
 
     await expect(repository.listTranscriptDecisions('root-thread', ['child-approval'])).resolves.toEqual([record]);
-    expect(query).toHaveBeenCalledWith(expect.stringContaining("COALESCE(record->'relatedConversationIds'"), ['root-thread', ['child-approval']]);
+    expect(client.spy).toHaveBeenCalledWith(expect.stringContaining("COALESCE(record->'relatedConversationIds'"), ['root-thread', ['child-approval']]);
   });
 
   it('loads bounded past descendant decisions by exact root ancestry without changing Files history', async() => {
     // risk: consent integrity — old descendant outcomes must return after reload without pulling unrelated chats or Files-publish history.
     const record = { id: 'old-child-decision', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'], kind: 'approval', status: 'approved' } as any;
-    const query = vi.fn(async() => [{ record }]);
-    const repository = new PendingDecisionRepository({ query });
+    const client = new DecisionQueryFixture(async() => [{ record }]);
+    const repository = new PendingDecisionRepository(client);
 
     await expect(repository.listDescendantTranscriptHistory('root-thread', 5_000)).resolves.toEqual([record]);
-    const [sql, params] = query.mock.calls[0];
+    const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("record->>'conversationId'<>$1");
     expect(sql).toContain("COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1");
     expect(sql).toContain("NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NULL");
@@ -67,11 +89,11 @@ describe('PendingDecisionRepository', () => {
   it('expires durable Files approvals and returns the changed decision for subscribers', async() => {
     // risk: irreversible side effects — a publish approval that expires after restart must transition to expired so Files rejects it.
     const expired = { id: 'files-expired', kind: 'approval', status: 'expired', payload: { filesPublishRequestId: 'request-1' } } as any;
-    const query = vi.fn(async() => [{ record: expired }]);
-    const repository = new PendingDecisionRepository({ query });
+    const client = new DecisionQueryFixture(async() => [{ record: expired }]);
+    const repository = new PendingDecisionRepository(client);
 
     await expect(repository.expireOpenDecisions('new-session', 500)).resolves.toEqual([expired]);
-    const [sql, params] = query.mock.calls[0];
+    const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL");
     expect(sql).toContain('RETURNING record');
     expect(params).toEqual(['new-session', 500]);
@@ -92,10 +114,10 @@ describe('PendingDecisionRepository', () => {
   it('stores a non-human answer as a named system decision envelope, never as you/human', async() => {
     // risk: identity integrity — an agent's answer must not be laundered into human keyboard input.
     const record = { id: 'question-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'pending', answeredBy: { kind: 'agent', agentId: 'coding-manager', label: 'Coding Manager' } } as any;
-    const query = vi.fn(async() => [{ record }]);
-    const repository = new PendingDecisionRepository({ query });
+    const client = new DecisionQueryFixture(async() => [{ record }]);
+    const repository = new PendingDecisionRepository(client);
     await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
-    const [sql, params] = query.mock.calls[0];
+    const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("SELECT $4,record->>'channel',record->>'conversationId',$9,$10");
     expect(params?.[8]).toBe('system:decision');
     expect(params?.[9]).toBe('decision');
@@ -108,14 +130,14 @@ describe('PendingDecisionRepository', () => {
     // risk: authorization — route-less legacy questions remain human-only even if a caller reaches the repository directly.
     const record = { id: 'legacy-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'expired',
       answeredBy: { kind: 'agent', threadId: 'parent-thread' } } as any;
-    const query = vi.fn(async() => []);
-    const repository = new PendingDecisionRepository({ query });
+    const client = new DecisionQueryFixture(async() => []);
+    const repository = new PendingDecisionRepository(client);
     await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer');
     await repository.recordJobAnswer(record, [{ question: 'Color?', selected: ['Blue'] }]);
 
-    expect(query).toHaveBeenCalledTimes(2);
-    const [chatSql] = query.mock.calls[0];
-    const [jobSql] = query.mock.calls[1];
+    expect(client.spy).toHaveBeenCalledTimes(2);
+    const [chatSql] = client.spy.mock.calls[0];
+    const [jobSql] = client.spy.mock.calls[1];
     expect(chatSql).toContain("$8::jsonb->>'kind'='human'");
     expect(chatSql).toContain('$11::integer IS NOT NULL');
     expect(jobSql).toContain("$3::jsonb->>'kind'='human'");
@@ -124,21 +146,21 @@ describe('PendingDecisionRepository', () => {
 
   it('admits one human retry of an answered row whose delivery was interrupted', async() => {
     // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
-    const query = vi.fn(async() => []);
-    await new PendingDecisionRepository({ query }).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
+    const client = new DecisionQueryFixture(async() => []);
+    await new PendingDecisionRepository(client).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
       [{ question: 'Q', selected: ['A'] }], 'retry');
-    const [sql] = query.mock.calls[0] as unknown as [string];
+    const [sql] = client.spy.mock.calls[0];
     expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
     expect(sql).toContain("jsonb_build_object('attention','answered','answerDelivery','queued'");
   });
 
   it('marks a successfully sent delegated answer delivered only while queued', async() => {
     // risk: user communication — a successful job-mailbox send must not leave a permanently queued decision receipt.
-    const query = vi.fn(async() => [{ id: 'decision-1' }]);
-    const repository = new PendingDecisionRepository({ query });
+    const client = new DecisionQueryFixture(async() => [{ id: 'decision-1' }]);
+    const repository = new PendingDecisionRepository(client);
     await expect(repository.markJobAnswerDelivered('decision-1')).resolves.toBe(true);
-    expect(query).toHaveBeenCalledOnce();
-    const [sql, params] = query.mock.calls[0];
+    expect(client.spy).toHaveBeenCalledOnce();
+    const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("jsonb_set(record,'{answerDelivery}','\"delivered\"')");
     expect(sql).toContain("record->>'answerDelivery'='queued'");
     expect(params).toEqual(['decision-1']);
@@ -148,10 +170,106 @@ describe('PendingDecisionRepository', () => {
 const databaseDescribe = TestDatabase.available() ? describe : describe.skip;
 databaseDescribe('PendingDecisionRepository human override delivery against PostgreSQL', () => {
   const database = new TestDatabase();
-  const repository = new PendingDecisionRepository({ query: (sql, params) => database.query(sql, params) as any });
+  const capturedQueries: string[] = [];
+  const repository = new PendingDecisionRepository({ query: async(sql, params) => {
+    capturedQueries.push(sql);
+    return database.query(sql, params) as any;
+  } });
+  let jobs: AgentJobRepository;
 
-  beforeAll(async() => { await database.initialize() });
+  beforeAll(async() => {
+    await database.initialize();
+    const connection = new PostgresConnection({ async query<T>(sql: string, bindings?: readonly unknown[]) {
+      const rows = await database.query<T & Record<string, unknown>>(sql, [...(bindings ?? [])]);
+      return { rows, rowCount: rows.length };
+    } });
+    jobs = new AgentJobRepository(connection);
+  }, 60_000);
   afterAll(async() => { await database.dispose() });
+
+  it('expires only the selected conversation or ranked IDs, without expiring live durable approvals or inbox questions', async() => {
+    // risk: authorization and Files side effects — reading one chat must not close another chat's request.
+    const root = `expiry-${ randomUUID() }`;
+    const makeRow = (id: string, conversationId: string, patch: Partial<DecisionRecord> = {}): DecisionRecord => ({
+      id: `${ root }-${ id }`, conversationId, kind: 'approval', status: 'pending', title: 'Request', channel: 'sulla-desktop',
+      createdAt: 100, expiresAt: 200, ...patch,
+    });
+    const direct = makeRow('direct', root);
+    const descendant = makeRow('descendant', `${ root }-child`, { relatedConversationIds: [root, `${ root }-child`] });
+    const unrelated = makeRow('unrelated', `${ root }-other`);
+    const durable = makeRow('durable', root, { expiresAt: 1_000, payload: { filesPublishRequestId: 'request-1' } });
+    const inbox = makeRow('inbox', root, { kind: 'question', payload: { answerRoute: 'inbox' } });
+    const records = [direct, descendant, unrelated, durable, inbox];
+
+    try {
+      for (const row of records) {
+        await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+          [row.id, 'previous-session', row.status, JSON.stringify(row)]);
+      }
+      const expired = await repository.expireOpenDecisions('current-session', 500, { conversationId: root });
+      expect(expired.map(row => row.id).sort()).toEqual([descendant.id, direct.id]);
+      await expect(repository.findById(unrelated.id)).resolves.toMatchObject({ status: 'pending' });
+      await expect(repository.expireOpenDecisions('current-session', 500, { ids: [unrelated.id, durable.id, inbox.id] }))
+        .resolves.toEqual([{ ...unrelated, status: 'expired' }]);
+      await expect(repository.findById(durable.id)).resolves.toMatchObject({ status: 'pending' });
+      await expect(repository.findById(inbox.id)).resolves.toMatchObject({ status: 'pending' });
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [records.map(row => row.id)]);
+    }
+  });
+
+  it('resolves live and finished tasks, picks the newest duplicate thread, and returns null when missing', async() => {
+    // risk: routing correctness — decision delivery must target the exact task row, including finished tasks, and never an older reused thread.
+    const prefix = `indexed-decision-thread-${ randomUUID() }`;
+    const liveJobId = `${ prefix }-live-job`;
+    const finishedJobId = `${ prefix }-finished-job`;
+    const olderJobId = `${ prefix }-older-job`;
+    const latestJobId = `${ prefix }-latest-job`;
+    const liveThread = `${ prefix }-live`;
+    const finishedThread = `${ prefix }-finished`;
+    const sharedThread = `${ prefix }-shared`;
+    const jobIds = [liveJobId, finishedJobId, olderJobId, latestJobId];
+    const now = Date.now();
+    const insertJob = (jobId: string, createdAt: number, tasks: any[]) => jobs.insertJob({
+      jobId, status: 'running', createdAt, finishedAt: null, taskCount: tasks.length,
+      results: [], visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: `${ prefix }-parent`, tasks,
+    } as any);
+
+    try {
+      await insertJob(liveJobId, now - 3_000, [{ agentId: 'worker', label: 'live lane', prompt: 'work', status: 'running', threadId: liveThread, spawnMode: 'async' }]);
+      await insertJob(finishedJobId, now - 2_000, [{ agentId: 'worker', label: 'finished lane', prompt: 'work', status: 'completed', threadId: finishedThread, spawnMode: 'sync' }]);
+      await database.query("UPDATE agent_jobs SET status='completed', finished_at=to_timestamp($2 / 1000.0) WHERE job_id=$1", [finishedJobId, now - 2_000]);
+      await insertJob(olderJobId, now - 1_000, [{ agentId: 'older', label: 'older lane', prompt: 'work', status: 'running', threadId: sharedThread, spawnMode: 'sync' }]);
+      await insertJob(latestJobId, now, [
+        { agentId: 'other', label: 'other lane', prompt: 'work', status: 'running', threadId: `${ prefix }-other` },
+        { agentId: 'latest', label: 'latest lane', prompt: 'work', status: 'running', threadId: sharedThread, spawnMode: 'async' },
+      ]);
+
+      capturedQueries.length = 0;
+      await expect(repository.taskForThread(liveThread)).resolves.toMatchObject({
+        jobId: liveJobId, jobStatus: 'running', taskIndex: 0, taskStatus: 'running', threadId: liveThread,
+        parentChannel: 'sulla-desktop', parentThreadId: `${ prefix }-parent`, parentJobId: null,
+        spawnMode: 'async', label: 'live lane', agentId: 'worker',
+      });
+      expect(await repository.taskForThread(finishedThread)).toMatchObject({
+        jobId: finishedJobId, jobStatus: 'completed', taskIndex: 0, taskStatus: 'completed', threadId: finishedThread,
+        spawnMode: 'sync', label: 'finished lane', agentId: 'worker',
+      });
+      expect(await repository.taskForThread(sharedThread)).toMatchObject({
+        jobId: latestJobId, taskIndex: 1, taskStatus: 'running', threadId: sharedThread,
+        spawnMode: 'async', label: 'latest lane', agentId: 'latest',
+      });
+      await expect(repository.taskForThread(`${ prefix }-missing`)).resolves.toBeNull();
+
+      const sql = capturedQueries[0];
+      expect(sql).toContain('WITH candidate_tasks AS MATERIALIZED');
+      expect(sql).toContain('FROM agent_job_tasks');
+      expect(sql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');
+      expect(sql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
+    } finally {
+      await database.query('DELETE FROM agent_jobs WHERE job_id=ANY($1::text[])', [jobIds]);
+    }
+  });
 
   it('queues the asker delivery after the human has settled the routed question', async() => {
     // risk: user communication — the PostgreSQL predicate must permit one durable delivery after the answer CAS already marked attention answered.

@@ -54,7 +54,8 @@ export class AgentKeepRoutes {
       await this.access.requirePath(request,targetCollectionId,targetPath,'edit',client);
       await lockStoredNamespace(client, targetCollectionId);
       const lockedExisting = await this.keeps.lockTarget(client, targetCollectionId, targetPath);
-      const kept = await this.versions.insert(client, { collectionId: targetCollectionId, fileId: lockedExisting?.id, path: targetPath, mime: source.mime, bytes: content.buffer, staged, actor, createdByType: source.created_by_type, createdById: source.created_by_id, message: `Kept from agent run ${ source.created_by_id }` });
+      if (lockedExisting) throw new HttpError(409, 'A file already exists at the keep destination');
+      const kept = await this.versions.insert(client, { collectionId: targetCollectionId, path: targetPath, mime: source.mime, bytes: content.buffer, staged, actor, createdByType: source.created_by_type, createdById: source.created_by_id, message: `Kept from agent run ${ source.created_by_id }` });
       await this.keeps.trash(client, source.id);
       await this.keeps.recordProvenance(client, kept.id, source.created_by_id, JSON.stringify({ keptFromCollectionId: source.collection_id, sourceFileId: source.id }), actor.userId);
       await this.audit.record(request,'keep-agent-file',kept,{},client);
@@ -84,7 +85,8 @@ export class AgentKeepRoutes {
         if(current.current_version_id!==item.file.current_version_id||current.path!==item.file.path||current.collection_id!==item.file.collection_id)throw new HttpError(409,'Source changed while preparing keep');
         await this.access.requirePath(request,targetCollectionId,item.file.path,'edit',client);
         const existing = await this.keeps.lockTarget(client, targetCollectionId, item.file.path);
-        const kept = await this.versions.insert(client, { collectionId: targetCollectionId, fileId: existing?.id, path: item.file.path, mime: item.file.mime, bytes: item.content.buffer, staged:item.staged, actor, createdByType: item.file.created_by_type, createdById: item.file.created_by_id, message: `Kept from agent run ${ request.params.runId }` });
+        if (existing) throw new HttpError(409, 'A file already exists at the keep destination');
+        const kept = await this.versions.insert(client, { collectionId: targetCollectionId, path: item.file.path, mime: item.file.mime, bytes: item.content.buffer, staged:item.staged, actor, createdByType: item.file.created_by_type, createdById: item.file.created_by_id, message: `Kept from agent run ${ request.params.runId }` });
         await this.keeps.trash(client, item.file.id);
         await this.keeps.recordProvenance(client, kept.id, request.params.runId, JSON.stringify({ keptFromCollectionId: source.id, sourceFileId: item.file.id }), actor.userId); count++;
       }

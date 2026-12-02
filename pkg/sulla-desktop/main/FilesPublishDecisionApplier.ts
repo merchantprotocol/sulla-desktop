@@ -69,6 +69,7 @@ export class FilesPublishDecisionApplier {
     private readonly client: () => Promise<FilesPublishClient>,
     private readonly reportFailure: (message: string, error?: unknown) => void,
     private readonly retry: FilesPublishRetryPolicy = new FilesPublishRetryPolicy(),
+    private readonly batches?: { apply(id: string): Promise<void> },
   ) {}
 
   start(): void {
@@ -88,6 +89,12 @@ export class FilesPublishDecisionApplier {
   }
 
   private async apply(announced: DecisionRecord): Promise<void> {
+    if (announced.payload?.publishBatch) {
+      if (announced.status === 'approved') {
+        await this.batches?.apply(announced.id).catch(error => this.reportFailure('Could not settle a Teams publish batch.', error));
+      }
+      return;
+    }
     if (!this.owesFilesAction(announced) || this.handled.has(announced.id) || this.inFlight.has(announced.id)) return;
     this.inFlight.add(announced.id);
     try {

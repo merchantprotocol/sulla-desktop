@@ -104,7 +104,22 @@
         :class="`decision-${legacyStatus(item)}`"
       >
         <header><h2>{{ item.title }}</h2><span>{{ legacyStatus(item) }}</span></header>
-        <p>Conversation {{ item.conversationId }} · {{ new Date(item.createdAt).toLocaleString() }}</p>
+        <template v-if="item.payload?.publishBatch">
+          <ul aria-label="Reviewed Teams agent drafts">
+            <li v-for="file in item.payload.publishBatch.items" :key="file.fileId" style="overflow-wrap:anywhere">
+              <code>{{ file.path }}</code> <small>Version {{ file.versionId }}</small>
+              <template v-if="item.status === 'approved'">
+                <template v-if="item.payload.publishBatch.results[file.fileId]?.state === 'published'"> — Published</template>
+                <template v-else-if="item.payload.publishBatch.results[file.fileId]?.state === 'failed'">
+                  — Failed: {{ batchFailure(item, file.fileId) }}
+                </template>
+                <template v-else> — Awaiting publication</template>
+              </template>
+            </li>
+          </ul>
+          <button v-if="canRetryBatch(item)" type="button" :disabled="!!busy" @click="retryBatch(item)">Retry failed drafts</button>
+        </template>
+        <p v-else>Conversation {{ item.conversationId }} · {{ new Date(item.createdAt).toLocaleString() }}</p>
         <button
           type="button"
           :class="{ 'decision-primary': answerPanel.canAnswer(item) }"
@@ -163,6 +178,26 @@ const policies = ref<Policy[]>([]);
 const filtered = computed(() => policies.value.filter(p => `${ p.category } ${ p.name } ${ p.description }`.toLowerCase().includes(search.value.toLowerCase())));
 const categories = computed(() => [...new Set(filtered.value.map(p => p.category))].sort());
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+function batchFailure(record: DecisionRecord, fileId: string): string {
+  const result = record.payload?.publishBatch?.results[fileId];
+  return result?.state === 'failed' ? result.error : '';
+}
+function canRetryBatch(record: DecisionRecord): boolean {
+  return record.status === 'approved' && Object.values(record.payload?.publishBatch?.results ?? {})
+    .some(result => result.state === 'failed' && result.retryable);
+}
+async function retryBatch(record: DecisionRecord) {
+  busy.value = record.id;
+  actionError.value = '';
+  try {
+    await ipcRenderer.invoke('decisions:retry-publish-batch', record.id);
+    await refresh();
+  } catch (error) {
+    actionError.value = `Could not retry publication: ${ reason(error) }`;
+  } finally {
+    busy.value = '';
+  }
+}
 async function openSettings() {
   try { policies.value = await ipcRenderer.invoke('decisions:policies'); settings.value = true; actionError.value = '' } catch (e) { actionError.value = `Could not load approval settings: ${ reason(e) }` }
 }

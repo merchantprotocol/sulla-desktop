@@ -38,6 +38,7 @@ import type { SullaCloudSessionManager } from '../sullaCloudSession/SullaCloudSe
 import type { LocalAuthorityCollaborators } from './LocalAuthorityCollaborators.js';
 import type { Challenge, HumanSession, StagedCacheUpdate, UnlockedKeys } from './LocalAuthorityTypes.js';
 import type { ProfileContext } from '../profiles/VaultProfileSession.js';
+import type { CredentialReadCachePort } from './CredentialReadCache.js';
 
 /**
  * Key material and the grants that unlock it. LocalVaultAuthority keeps these `private`: only
@@ -77,6 +78,7 @@ export interface LocalAuthoritySeam {
   agentMailboxCloudLane:    AgentMailboxCloudLane | null;
   readonly oauthRefreshQueues: Map<string, Promise<void>>;
   readonly profileContext: ProfileContext;
+  readonly credentialReadCache: CredentialReadCachePort;
   assertProfileCurrent(profileId: string, generation: ProfileContext['generation']): void;
   readonly inFlight:         Set<ClientRequest>;
 

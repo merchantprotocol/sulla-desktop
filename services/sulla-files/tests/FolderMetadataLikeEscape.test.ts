@@ -27,8 +27,8 @@ describe.skipIf(!databaseUrl)('folder metadata listing with LIKE wildcards in fo
   const fixture = new FilesRoutesFixture();
 
   const tag = async(path:string, owner:string) => {
-    await fixture.createFile(path);
-    const put = await fixture.request('/v1/fuse/metadata', 'PUT', { body: { collectionId: fixture.collectionId, path, set: { owner } } });
+    const targetId = await fixture.createFile(path);
+    const put = await fixture.request('/v1/fuse/metadata', 'PUT', { body: { collectionId: fixture.collectionId, path, targetId, baseRevision: 0, set: { owner } } });
     if (put.status !== 200) throw new Error(`metadata ${ path }: ${ put.status } ${ JSON.stringify(put.body) }`);
   };
   const listing = (folder:string) => fixture.request(`/v1/fuse/folder-metadata?collectionId=${ fixture.collectionId }&path=${ encodeURIComponent(folder) }`);

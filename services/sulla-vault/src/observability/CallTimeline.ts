@@ -77,6 +77,8 @@ export class CallTimeline {
   }> = [];
   private responseStatus: number | null = null;
   private sentStatus: number | null = null;
+  private credentialCacheHit = 0;
+  private credentialCacheMiss = 0;
   private endReason: CallEndReason | null = null;
   private finished = false;
 
@@ -126,6 +128,12 @@ export class CallTimeline {
     if (!Number.isFinite(elapsedMs) || this.finished) return;
     const previous = this.stages[stage] ?? 0;
     this.stages[stage] = this.round(previous + Math.max(0, elapsedMs));
+  }
+
+  recordCredentialCacheOutcome(hit: boolean): void {
+    if (this.finished) return;
+    if (hit) this.credentialCacheHit++;
+    else this.credentialCacheMiss++;
   }
 
   setRequestBytes(bytes: number): void {
@@ -193,6 +201,8 @@ export class CallTimeline {
     const line = {
       callId: this.callId,
       ...this.stages,
+      credentialCacheHit: this.credentialCacheHit,
+      credentialCacheMiss: this.credentialCacheMiss,
       totalMs,
       upstreamSocketAssignmentOutcomes: this.upstreamSocketAssignmentOutcomes,
       preDispatchQueueMs: null,

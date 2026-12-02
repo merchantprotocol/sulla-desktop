@@ -26,6 +26,7 @@ import { DecisionChatCardWriter } from './DecisionChatCardWriter';
 import { DecisionCardBackfill, type DecisionCardBackfillStore } from './DecisionCardBackfill';
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
 import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type PublishOutcomeReport } from './PublishApprovalSettlement';
+import type { PublishBatch, PublishBatchResult } from '@pkg/shared/publishBatch';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
 
@@ -340,9 +341,9 @@ export class DecisionService {
 
   async listForConversation(conversationId: string, before?: { at: number; id: string }): Promise<DecisionRecord[]> {
     if (!conversationId || conversationId.length > 300) throw new Error('A conversation is required.');
-    await this.reconcileExpired();
     await this.pendingDecisions.preserveAncestry(conversationId);
-    // reconcileExpired above gave live decisions their missing cards; retry any card that has not reached this conversation yet.
+    await this.expireReadScope({ conversationId });
+    // Global recovery backfills legacy cards; opening a chat retries only its own outbox.
     await this.replayCards(conversationId);
     return this.reconcileVisibleApprovals(await this.pendingDecisions.listForConversation(conversationId, before));
   }
@@ -357,7 +358,7 @@ export class DecisionService {
   }
 
   private async reconcileVisibleApprovals(records: DecisionRecord[]): Promise<DecisionRecord[]> {
-    const approvals = records.filter(record => record.kind === 'approval' && !record.payload?.filesPublishRequestId &&
+    const approvals = records.filter(record => record.kind === 'approval' && !this.publishApprovals.isPublishApproval(record) &&
       ['pending', 'deferred'].includes(record.status));
     if (approvals.length === 0) return records;
     return this.withApprovalLifecycle(async() => {
@@ -415,6 +416,34 @@ export class DecisionService {
     return this.pendingDecisions.findApproval(this.session, key, value, Date.now());
   }
 
+  /** The trusted Desktop Teams flow creates an inbox-only approval, without fabricating a chat. */
+  async requestPublishBatch(id: string, batch: PublishBatch): Promise<DecisionRecord> {
+    const now = Date.now();
+    const record: DecisionRecord = {
+      id, kind: 'approval', status: 'pending', attention: 'active', channel: 'sulla-desktop',
+      conversationId: id, createdAt: now, expiresAt: now + 7 * 24 * 60 * 60_000,
+      title: `Publish ${ batch.items.length } Teams agent ${ batch.items.length === 1 ? 'draft' : 'drafts' }?`,
+      payload: { publishBatch: batch },
+    };
+    if (await this.decisions.insertPublishBatch(record, this.session)) {
+      this.changed(record);
+      return record;
+    }
+    const existing = await this.pendingDecisions.findById(id);
+    if (existing?.payload?.publishBatch?.authorityId !== batch.authorityId) throw new Error('Could not reuse the Teams publish approval.');
+    return existing;
+  }
+
+  async expirePublishBatch(id: string, now: number): Promise<void> {
+    const record = await this.decisions.expirePublishBatch(id, now);
+    if (record) this.changed(record);
+  }
+
+  async recordPublishBatchItem(id: string, fileId: string, result: PublishBatchResult): Promise<void> {
+    const record = await this.decisions.updatePublishBatchItem(id, fileId, result);
+    if (record) this.changed(record);
+  }
+
   /** Create a durable publish approval and supersede older unpublished drafts for that file. */
   async requestPublishApproval(input: Omit<DecisionRecord, 'id' | 'status' | 'createdAt' | 'expiresAt'>, timeoutMs = 7 * 24 * 60 * 60_000, signal?: AbortSignal) {
     return this.publishApprovals.request(input, timeoutMs, signal);
@@ -465,8 +494,23 @@ export class DecisionService {
   }
 
   async list(): Promise<DecisionRecord[]> {
-    await this.reconcileExpired();
+    const ranked = await this.decisions.listRecent();
+    const now = Date.now();
+    const ids = ranked.filter(record =>
+      ['pending', 'deferred'].includes(record.status) &&
+      !(record.kind === 'question' && record.payload?.answerRoute === 'inbox') &&
+      (!this.publishApprovals.isPublishApproval(record) || record.expiresAt <= now),
+    ).map(record => record.id);
+    if (ids.length === 0) return ranked;
+
+    await this.expireReadScope({ ids }, now);
+    // Expiry can reorder the list and promote an unseen row across the cap.
+    // Re-read even if our UPDATE lost a race to the sweeper or settlement.
     return this.decisions.listRecent();
+  }
+
+  private async expireReadScope(scope: NonNullable<Parameters<PendingDecisionRepository['expireOpenDecisions']>[2]>, now = Date.now()): Promise<void> {
+    for (const record of await this.pendingDecisions.expireOpenDecisions(this.session, now, scope)) this.changed(record);
   }
 
   async resolve(response: DecisionResponse, actor: DecisionActor): Promise<{ settled: boolean; conversationId?: string; reason?: string; late?: boolean; closed?: boolean }> {

@@ -14,6 +14,7 @@ export class ImportWorkflowWorker extends FilesTool {
   schemaDef = {
     slug: { type: 'string' as const, description: 'The workflow slug / id.' },
     yaml: { type: 'string' as const, description: 'The complete workflow definition as YAML.' },
+    expected_versions: { type: 'object' as const, optional: true, description: 'Original Files version by relative filename for existing drafts.' },
     status: { type: 'string' as const, optional: true, description: 'Retained in the draft manifest for compatibility; publication controls activation.' },
   };
 

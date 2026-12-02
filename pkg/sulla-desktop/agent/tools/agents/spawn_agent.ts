@@ -21,7 +21,8 @@ import {
   createJob,
   failJob,
   findTaskByThread,
-  getAllJobs,
+  getBudgetWorkerCount,
+  getRunningWorkerCount,
   getJob,
   getTaskAbortSignal,
   markCompletionDelivered,
@@ -61,7 +62,7 @@ import { FailedManagerCompletionRerouter } from '../../services/FailedManagerCom
 import { trackHiddenAgentRun } from '../../services/HiddenAgentRuns';
 import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
-import { budgetWorkerAdmission, countBudgetWorkers } from '../../services/BudgetWorkerAdmission';
+import { budgetWorkerAdmission } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
 import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
@@ -470,8 +471,7 @@ export class SpawnAgentWorker extends BaseTool {
 
     if (hiddenTasks.length === 0) {
       const policy = await budgetPolicyService.read();
-      const liveJobs = await getAllJobs();
-      const running = countBudgetWorkers(liveJobs);
+      const running = await getBudgetWorkerCount();
       return this.withTaskVisibility(this.response({
           mode:          'tab',
           jobId:         tabs[0].jobId,
@@ -1122,8 +1122,7 @@ export class SpawnAgentWorker extends BaseTool {
       try {
         const result = await budgetWorkerAdmission.run(async() => {
           const policy = await budgetPolicyService.read();
-          const liveJobs = await getAllJobs();
-          const liveRunning = countBudgetWorkers(liveJobs);
+          const liveRunning = await getBudgetWorkerCount();
           return {
             allowance: policy?.machine?.max_concurrent_workers ?? null,
             // Running tasks held by this gate have reserved a slot but may not
@@ -1226,8 +1225,7 @@ export class SpawnAgentWorker extends BaseTool {
       trackHiddenAgentRun(backgroundRun);
 
       const policy = await budgetPolicyService.read();
-      const jobs = await getAllJobs();
-      const running = jobs.filter(item => item.visibility !== 'tab').reduce((total, item) => total + item.tasks.filter(child => child.status === 'running').length, 0);
+      const running = await getRunningWorkerCount();
       const providerPaces = await Promise.all(tasks.map(async task => {
         const definition = taskAgentSelector(task) ? await agentDefinitionService.findBySlug(taskAgentSelector(task)!) : null;
         const provider = task.provider?.trim() || definition?.provider || undefined;
@@ -1280,8 +1278,7 @@ export class SpawnAgentWorker extends BaseTool {
 
     const allSuccess = results.every(r => r.status === 'completed');
     const policy = await budgetPolicyService.read();
-    const liveJobs = await getAllJobs();
-    const running = countBudgetWorkers(liveJobs);
+    const running = await getBudgetWorkerCount();
     const providerPaces = await Promise.all(tasks.map(async task => {
       const definition = taskAgentSelector(task) ? await agentDefinitionService.findBySlug(taskAgentSelector(task)!) : null;
       const provider = task.provider?.trim() || definition?.provider || undefined;

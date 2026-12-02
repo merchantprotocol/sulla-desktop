@@ -10,6 +10,8 @@ const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.f
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+// This suite covers vault policy/fill behavior; caller-scoped tab access is exercised with the real registry in VaultAutofillTabAccess.spec.ts.
+vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 
@@ -20,6 +22,7 @@ import { integrationsToolManifests } from '../../../tools/integrations/manifests
 import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
+import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
 
 interface LoginFixture {
   accountId: string;
@@ -47,7 +50,8 @@ class InMemoryWebsiteLoginService {
   }
 
   async getIntegrationValue(_integrationId: string, property: string, accountId?: string): Promise<IntegrationValue | null> {
-    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId) ?? this.fixtures[0];
+    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId);
+    if (!fixture) return null;
     const value = fixture?.values[property];
     return value === undefined ? null : this.value(fixture.accountId, property, value);
   }
@@ -66,6 +70,24 @@ class InMemoryWebsiteLoginService {
   }
 }
 
+/** Reuse one synthetic page key across this spec; RSA key generation is not the behavior under test. */
+class CachedWebsiteLoginPageCrypto {
+  private readonly rsaKeyPair = webcrypto.subtle.generateKey({
+    name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+  }, false, ['encrypt', 'decrypt']) as Promise<CryptoKeyPair>;
+
+  readonly crypto = {
+    subtle: {
+      generateKey: async() => this.rsaKeyPair,
+      exportKey: (format: any, key: any) => webcrypto.subtle.exportKey(format, key),
+      importKey: (...args: any[]) => (webcrypto.subtle.importKey as any)(...args),
+      decrypt: (...args: any[]) => (webcrypto.subtle.decrypt as any)(...args),
+    },
+  };
+}
+
+const cachedWebsiteLoginPageCrypto = new CachedWebsiteLoginPageCrypto();
+
 class FakeTabViewManager {
   readonly scripts: Array<{ tabId: string; script: string }> = [];
   readonly filledFields = { username: '', password: '' };
@@ -81,7 +103,7 @@ class FakeTabViewManager {
     const location = new URL(targetUrl);
     this.pageWindow = {
       // Plain-http pages are not secure contexts, so the page has no WebCrypto.
-      crypto: secureContext ? webcrypto : undefined,
+      crypto: secureContext ? cachedWebsiteLoginPageCrypto.crypto : undefined,
       atob: globalThis.atob,
       location: {
         origin: location.origin,
@@ -92,6 +114,7 @@ class FakeTabViewManager {
       },
       sullaBridge: {
         detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
+        markCredentialField: () => true,
         setValue: (handle: string, value: string) => {
           if (handle === 'username') this.filledFields.username = value;
           if (handle === 'password') this.filledFields.password = value;
@@ -121,12 +144,17 @@ class InMemoryWebsiteLoginFillBroker {
   readonly requests: Array<{ accountId: string; tabOrigin: string; displayNameCandidate?: string }> = [];
   private readonly cipher = new WebsiteLoginFillEnvelopeCipher();
 
+  constructor(private readonly fixtures: readonly LoginFixture[]) {}
+
   async prepareWebsiteLoginFill(accountId: string, publicKey: unknown, tabOrigin: string, displayNameCandidate?: string) {
     this.requests.push({ accountId, tabOrigin, displayNameCandidate });
-    if (accountId !== 'account-17') throw new Error('Website login unavailable');
-    const encrypted = this.cipher.prepare(publicKey, username, password);
+    const fixture = this.fixtures.find(candidate => candidate.accountId === accountId);
+    if (!fixture?.values.username || !fixture.values.password) throw new Error('Website login unavailable');
+    const loginUsername = fixture.values.username;
+    const loginPassword = fixture.values.password;
+    const encrypted = this.cipher.prepare(publicKey, loginUsername, loginPassword);
     const label = displayNameCandidate?.trim() ?? '';
-    const accountNameSafe = Boolean(label && label.toLowerCase() !== accountId.toLowerCase() && !label.toLowerCase().includes(username.toLowerCase()));
+    const accountNameSafe = Boolean(label && label.toLowerCase() !== accountId.toLowerCase() && !label.toLowerCase().includes(loginUsername.toLowerCase()));
     return { ...encrypted, accountNameSafe };
   }
 }
@@ -161,8 +189,9 @@ function createWorker(options: {
   executeResult?: unknown;
   secureContext?: boolean;
   extraLogins?: LoginFixture[];
+  primaryLogin?: LoginFixture;
 } = {}) {
-  const service = new InMemoryWebsiteLoginService({
+  const primaryLogin = options.primaryLogin ?? {
     accountId: 'account-17',
     label: options.label ?? 'Personal mail',
     values: {
@@ -172,14 +201,13 @@ function createWorker(options: {
       username,
       password,
     },
-  });
-  const loginService = options.extraLogins
-    ? new InMemoryWebsiteLoginService(...options.extraLogins, ...(service as any).fixtures)
-    : service;
+  };
+  const loginFixtures = [...(options.extraLogins ?? []), primaryLogin];
+  const loginService = new InMemoryWebsiteLoginService(...loginFixtures);
   const tabs = new FakeTabViewManager(options.targetUrl, 'tab-one', options.secureContext ?? true);
   if (options.executeResult !== undefined) tabs.executeResult = options.executeResult;
   const access = new AgentCredentialAccess();
-  const broker = new InMemoryWebsiteLoginFillBroker();
+  const broker = new InMemoryWebsiteLoginFillBroker(loginFixtures);
   const handlerFactory = (websiteService: any, credentialAccess: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
     () => websiteService,
     tabs as any,
@@ -187,7 +215,7 @@ function createWorker(options: {
     credentialAccess,
     () => broker,
   );
-  const worker = new TestVaultAutofillWorker(() => loginService as any, handlerFactory, access);
+  const worker = new TestVaultAutofillWorker(() => loginService as any, handlerFactory, access, undefined, undefined, tabs as any);
 
   return { worker, service: loginService, tabs, broker };
 }
@@ -239,6 +267,78 @@ describe('VaultAutofillWorker', () => {
     expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(tabs.scripts).toHaveLength(2);
     expect(tabs.filledFields).toEqual({ username, password });
+  });
+
+  // risk: sign-in — create_password's public item ID must select the saved website account.
+  it('fills a website login using the item ID returned by vault/create_password', async() => {
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create();
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
+
+    expect(created.successBoolean).toBe(true);
+    expect(created.receipt).toContain(`item ${ created.itemId }`);
+    expect(created.receipt).not.toContain(created.fixture.values.username);
+    expect(created.receipt).not.toContain(created.fixture.values.password);
+    expect(created.integrationAccountId).toBe(created.itemId);
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId });
+
+    expect(result.successBoolean).toBe(true);
+    expect(broker.requests.map(request => request.accountId)).toEqual([created.itemId]);
+    expect(tabs.filledFields).toEqual({ username: created.fixture.values.username, password: created.fixture.values.password });
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.username);
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.password);
+  });
+
+  // risk: sign-in — creator-owned logins must win over earlier shared logins on the same host.
+  it('prefers the calling agent\'s own login when account_id is omitted', async() => {
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create('qa-agent');
+    const sharedLogin: LoginFixture = {
+      accountId: 'shared-login',
+      label: 'Shared login',
+      values: {
+        website_url: 'https://login.example.test/sign-in',
+        llm_access: 'autofill',
+        agents: JSON.stringify([]),
+        username: 'synthetic-shared@example.test',
+        password: 'synthetic-shared-password',
+      },
+    };
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture, extraLogins: [sharedLogin] });
+
+    const result = await worker.fill({ assetId: 'tab-one' }, 'qa-agent');
+
+    expect(result.successBoolean).toBe(true);
+    expect(broker.requests.map(request => request.accountId)).toEqual([created.itemId]);
+    expect(tabs.filledFields).toEqual({ username: created.fixture.values.username, password: created.fixture.values.password });
+  });
+
+  // risk: permissions/RBAC and credential egress — an item's creator-only gate must survive ID resolution.
+  it('refuses another agent\'s creator-only login without filling or disclosing its ID', async() => {
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create('other-agent');
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId }, 'qa-agent');
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.result).toMatchObject({ filled: false, reason: 'policy_denied' });
+    expect(broker.requests).toHaveLength(0);
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(JSON.stringify(result)).not.toContain(created.itemId);
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.username);
+    expect(JSON.stringify(result)).not.toContain(created.fixture.values.password);
+  });
+
+  // risk: sign-in — a valid item ID still cannot be used on a different host.
+  it('refuses a valid item ID when the page host differs from its saved host', async() => {
+    const created = await new AgentWebsiteLoginTestFixtureBuilder().create();
+    const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture, targetUrl: 'https://other.example.test/sign-in' });
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId });
+
+    expect(result.successBoolean).toBe(false);
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(broker.requests).toHaveLength(0);
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(JSON.stringify(result)).not.toContain(created.itemId);
   });
 
   // risk: permissions/RBAC and credential egress
@@ -318,8 +418,8 @@ describe('VaultAutofillWorker', () => {
       const result = await handler.handle({ accountId, tabId: 'tab-one', agentId: 'qa-agent', origin: 'https://login.example.test' });
       expect(result.filled).toBe(false);
     }
-    expect(tabs.scripts).toHaveLength(2);
-    expect(broker.requests).toEqual([{ accountId: 'missing-account', tabOrigin: 'https://login.example.test', displayNameCandidate: undefined }]);
+    expect(tabs.scripts).toHaveLength(0);
+    expect(broker.requests).toEqual([]);
   });
 
   // risk: duplicate sign-in and credential egress

@@ -7,24 +7,28 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 import { AgentFleetProjectionService } from '../../../app/Services/AgentFleetProjectionService';
 import { AgentLineageIndex } from '../../../app/Services/AgentLineageIndex';
-import type { AgentJob } from '../../../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobTask } from '../../../tools/agents/jobRegistry';
 import { AgentTaskActivityProjector } from '../../../app/Services/AgentTaskActivityProjector';
 import { CheckAgentJobsWorker } from '../../../tools/agents/check_agent_jobs';
 
-const task = (threadId: string, agentId = 'worker') => ({ agentId, label: agentId, prompt: 'work', status: 'running' as const, threadId });
-const job = (jobId: string, parentThreadId: string, tasks: ReturnType<typeof task>[], createdAt: number, parentAgentId = 'sulla'): AgentJob => ({
+const task = (threadId: string, agentId = 'worker'): AgentJobTask => ({ agentId, label: agentId, prompt: 'work', status: 'running', threadId });
+const job = (jobId: string, parentThreadId: string, tasks: AgentJobTask[], createdAt: number, parentAgentId = 'sulla'): AgentJob => ({
   jobId, parentThreadId, parentAgentId, tasks, createdAt, status: 'running', finishedAt: null, taskCount: tasks.length, results: [],
 });
 
 class FleetStateReader {
   fullReads = 0;
-  listReads: Array<[number, boolean]> = [];
+  listReads: Array<[number, boolean, boolean]> = [];
+  lineageReadOptions: Array<{ maxStaleMs?: number; includeReports?: boolean } | undefined> = [];
   constructor(private readonly values: AgentJob[]) {}
   async jobs() { this.fullReads++; return this.values; }
   async jobsForProjection() { return this.values; }
-  async list(limit = 25, includeFinished = true) { this.listReads.push([limit, includeFinished]); return this.values; }
+  async list(limit = 25, includeFinished = true, includeReports = false) { this.listReads.push([limit, includeFinished, includeReports]); return this.values; }
   // Mirrors AgentStateService.descendants(): the lineage of one parent thread, resolved by the real index.
-  async descendants(parentThreadId: string) { return new AgentLineageIndex(this.values).descendants(parentThreadId); }
+  async descendants(parentThreadId: string, options?: { maxStaleMs?: number; includeReports?: boolean }) {
+    this.lineageReadOptions.push(options);
+    return new AgentLineageIndex(this.values).descendants(parentThreadId);
+  }
   async job(jobId: string) { return this.values.find(value => value.jobId === jobId); }
 }
 class FleetTelemetryReader {
@@ -37,10 +41,25 @@ class FleetTitleReader {
 }
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
-  call(input: unknown) { return this._validatedCall(input); }
+  callValidated(input: unknown) { return this._validatedCall(input); }
 }
 
 describe('AgentFleetProjectionService', () => {
+  it('retains returned results in the bounded user-facing fleet list', async() => {
+    // risk: check_agent_jobs and the result directory hide contracts that returned but were not consumed.
+    const completion = { label: 'worker', status: 'completed' as const, output: 'report text', threadId: 'result-thread', result: { value: 7 } };
+    const resultTask = { ...task('result-thread'), status: 'completed' as const, returnedAt: 2_000,
+      finishedAt: 2_000, result: { value: 7 }, completion };
+    const completed = { ...job('result-job', 'result-root', [resultTask], 1_000), status: 'completed' as const, finishedAt: 2_000 };
+    const stateReader = new FleetStateReader([completed]);
+    const fleet = new AgentFleetProjectionService(stateReader as any, new FleetTelemetryReader(), new FleetTitleReader() as any, () => 3_000);
+
+    const [projected] = await fleet.list({ scope: 'all' });
+
+    expect(projected.tasks[0]).toMatchObject({ result: { value: 7 }, completion });
+    expect(stateReader.listReads).toEqual([[25, true, true]]);
+  });
+
   it('isolates recursive descendants by calling thread and enriches every job and task from one bulk title read', async() => {
     // risk: policy / cross-chat data exposure
     const values = [
@@ -65,7 +84,8 @@ describe('AgentFleetProjectionService', () => {
     expect(all.map(value => value.jobId)).toEqual([...values].reverse().map(value => value.jobId));
     expect(titles.calls[1].sort()).toEqual(['root-a', 'root-b']);
     expect(stateReader.fullReads).toBe(0);
-    expect(stateReader.listReads).toEqual([[25, true]]);
+    expect(stateReader.listReads).toEqual([[25, true, true]]);
+    expect(stateReader.lineageReadOptions).toEqual([{ includeReports: true }]);
   });
 
   it('bounds malformed orphan and cyclic ancestry without leaking unrelated jobs', () => {
@@ -168,7 +188,7 @@ describe('check_agent_jobs stall evidence', () => {
     };
     const stalled = { ...job('stalled-job', 'parent-thread', [task('stalled-thread')], 1), tasks: [{ ...task('stalled-thread'), cliStallEvidence: evidence }] };
     const fleet = new AgentFleetProjectionService(new FleetStateReader([stalled]) as any, new FleetTelemetryReader(), new FleetTitleReader() as any, () => 10_000);
-    const checked = await new CheckAgentJobsHarness(fleet).call({ jobId: 'stalled-job' });
+    const checked = await new CheckAgentJobsHarness(fleet).callValidated({ jobId: 'stalled-job' });
 
     expect(JSON.parse(checked.responseString).tasks[0].cliStallEvidence).toEqual(evidence);
   });

@@ -22,6 +22,8 @@ export interface ProcessGuardOptions {
   /** Injectable for tests. */
   host?: Pick<NodeJS.Process, 'on' | 'once' | 'exit'>;
   log?: Pick<Console, 'error' | 'warn'>;
+  /** Lets a service emit its own sanitized structured fatal event. */
+  onFatal?: (reason: string, error?: unknown) => void;
 }
 
 export class ProcessGuard {
@@ -29,6 +31,7 @@ export class ProcessGuard {
   readonly #shutdownTimeoutMs: number;
   readonly #host: Pick<NodeJS.Process, 'on' | 'once' | 'exit'>;
   readonly #log: Pick<Console, 'error' | 'warn'>;
+  readonly #onFatal?: (reason: string, error?: unknown) => void;
   #exiting = false;
 
   constructor(options: ProcessGuardOptions) {
@@ -37,6 +40,7 @@ export class ProcessGuard {
     this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 8_000;
     this.#host = options.host ?? process;
     this.#log = options.log ?? console;
+    this.#onFatal = options.onFatal;
   }
 
   /** Exit non-zero on any crash so Docker restarts the container. */
@@ -60,6 +64,11 @@ export class ProcessGuard {
   fatal(reason: string, error?: unknown): void {
     if (this.#exiting) return;
     this.#exiting = true;
+    if (this.#onFatal) {
+      this.#onFatal(reason, error);
+      this.#host.exit(1);
+      return;
+    }
     this.#log.error(`[${ this.#name }] fatal: ${ reason }; exiting so the container restarts`, error ?? '');
     this.#host.exit(1);
   }

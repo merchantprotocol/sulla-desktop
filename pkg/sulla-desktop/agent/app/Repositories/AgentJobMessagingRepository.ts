@@ -25,16 +25,18 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
     const rows = await this.connection.select<any>(
-      `SELECT j.job_id, j.status AS job_status, j.parent_channel, j.parent_thread_id, j.parent_job_id,
-              task.ordinality - 1 AS task_index,
-              task.value->>'status' AS task_status,
-              task.value->>'threadId' AS thread_id,
-              task.value->>'label' AS label,
-              task.value->>'agentId' AS agent_id,
-              task.value->>'spawnMode' AS spawn_mode
-         FROM agent_jobs j
-         CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
-        WHERE task.value->>'threadId' = $1
+      `WITH candidate_tasks AS MATERIALIZED (
+         SELECT job_id, task_index, thread_id, label, agent_id
+           FROM agent_job_tasks
+          WHERE thread_id = $1 AND thread_id IS NOT NULL
+       )
+       SELECT j.job_id, j.status AS job_status, j.parent_channel, j.parent_thread_id, j.parent_job_id,
+              candidate.task_index AS task_index, (j.tasks -> candidate.task_index)->>'status' AS task_status,
+              candidate.thread_id AS thread_id, candidate.label AS label, candidate.agent_id AS agent_id,
+              (j.tasks -> candidate.task_index)->>'spawnMode' AS spawn_mode
+         FROM candidate_tasks candidate
+         JOIN agent_jobs j ON j.job_id = candidate.job_id
+        ORDER BY j.created_at DESC, candidate.task_index ASC
         LIMIT 1`,
       [threadId],
     );
@@ -80,15 +82,18 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
 
   async pendingMessagesForThread(threadId: string): Promise<AgentJobMessage[]> {
     const rows = await this.connection.select<any>(
-      `SELECT m.*
-         FROM agent_job_messages m
-         JOIN agent_jobs j ON j.job_id = m.job_id
-         CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
-        WHERE task.value->>'threadId' = $1
-          AND m.task_index = task.ordinality - 1
-          AND m.delivered_at IS NULL
+      `WITH candidate_tasks AS MATERIALIZED (
+         SELECT job_id, task_index
+           FROM agent_job_tasks
+          WHERE thread_id = $1 AND thread_id IS NOT NULL
+       )
+       SELECT m.*
+         FROM candidate_tasks candidate
+         JOIN agent_job_messages m ON m.job_id = candidate.job_id AND m.task_index = candidate.task_index
+         JOIN agent_jobs j ON j.job_id = candidate.job_id
+        WHERE m.delivered_at IS NULL
           AND j.status IN ('running', 'parked')
-          AND task.value->>'status' IN ('queued', 'running', 'parked')
+          AND (j.tasks -> candidate.task_index)->>'status' IN ('queued', 'running', 'parked')
         ORDER BY m.created_at ASC`,
       [threadId],
     );

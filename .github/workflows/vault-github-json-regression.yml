@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Vault GitHub JSON regression
+
+on:
+  pull_request:
+    paths:
+      - 'services/sulla-vault/src/http/BrokerExecutionRoutes.ts'
+      - 'services/sulla-vault/src/http/BufferedGitHubAdmission.ts'
+      - 'services/sulla-vault/src/localAuthority/BrokerCredentialFields.ts'
+      - 'services/sulla-vault/src/localAuthority/BrokerExecutionService.ts'
+      - 'services/sulla-vault/src/localAuthority/BrokerRequestPreparer.ts'
+      - 'services/sulla-vault/src/localAuthority/BufferedBrokerResponseReader.ts'
+      - 'services/sulla-vault/src/localAuthority/CredentialBufferedResponseHandler.ts'
+      - 'services/sulla-vault/src/localAuthority/UpstreamHttpClient.ts'
+      - 'pkg/sulla-desktop/agent/tests/Characterization/Vault/E9LocalAuthorityScenarios.spec.ts'
+      - 'pkg/sulla-desktop/agent/tests/Support/E9Legacy/E9TestDoubles.ts'
+      - '.github/workflows/vault-github-json-regression.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  github-json-regression:
+    name: GitHub JSON — complete, inspected, and cancellable
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install test dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run named broker regression on the exact PR head
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FOCUSED_TEST: delivers bounded GitHub JSON intact and blocks unsafe responses before returning a body
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
+          yarn vitest run --config vitest.agent.config.mts \
+            pkg/sulla-desktop/agent/tests/Characterization/Vault/E9LocalAuthorityScenarios.spec.ts \
+            --testNamePattern "$FOCUSED_TEST" --reporter=default --reporter=github-actions \
+            --reporter=json --outputFile.json="$RUNNER_TEMP/vault-github-json-result.json"
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          const results = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/vault-github-json-result.json', 'utf8'));
+          const checks = results.testResults.flatMap(file => file.assertionResults).filter(test =>
+            test.title === process.env.FOCUSED_TEST && test.status === 'passed');
+          if (checks.length !== 1) throw new Error('The named broker regression did not pass exactly once');
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Passed: ' + checks[0].title + '\n\nPR head: ' + process.env.PR_HEAD_SHA + '\n');
+          JS

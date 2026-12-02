@@ -6,6 +6,11 @@
 import { BaseTool, ToolResponse } from '../base';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
+import { tabRegistry, type TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+
+interface TabWebContents { id: number }
 
 /**
  * Monitor Network Tool — subscribe to webRequest events and collect results.
@@ -14,11 +19,26 @@ export class MonitorNetworkWorker extends BaseTool {
   name = '';
   description = '';
 
-  protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const chrome = getChromeApi();
-    const action = input.action as string;
+  constructor(
+    private readonly chromeProvider: typeof getChromeApi = getChromeApi,
+    private readonly tabs: Pick<TabRegistry, 'list'> = tabRegistry,
+    private readonly webContentsForTab: (assetId: string) => TabWebContents | null = assetId =>
+      BrowserTabViewManager.getInstance().getWebContents(assetId),
+  ) {
+    super();
+  }
 
+  protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
+      const chrome = this.chromeProvider();
+      const caller = TabCaller.fromToolState(this.state);
+      const accessibleWebContentsIds = new Set<number>();
+      for (const tab of this.tabs.list(caller)) {
+        const webContents = this.webContentsForTab(tab.assetId);
+        if (webContents) accessibleWebContentsIds.add(webContents.id);
+      }
+      const action = input.action as string;
+
       switch (action) {
       case 'capture': {
         const durationMs = (input.durationSeconds || 5) * 1000;
@@ -26,6 +46,7 @@ export class MonitorNetworkWorker extends BaseTool {
         const collected: any[] = [];
 
         const onCompleted = (details: any) => {
+          if (typeof details.webContentsId !== 'number' || !accessibleWebContentsIds.has(details.webContentsId)) return;
           if (!urlFilter || details.url.includes(urlFilter)) {
             collected.push({
               url:    details.url,
@@ -37,6 +58,7 @@ export class MonitorNetworkWorker extends BaseTool {
         };
 
         const onError = (details: any) => {
+          if (typeof details.webContentsId !== 'number' || !accessibleWebContentsIds.has(details.webContentsId)) return;
           if (!urlFilter || details.url.includes(urlFilter)) {
             collected.push({
               url:    details.url,
@@ -79,11 +101,12 @@ export class MonitorNetworkWorker extends BaseTool {
         const errors: any[] = [];
 
         const onError = (details: any) => {
+          if (typeof details.webContentsId !== 'number' || !accessibleWebContentsIds.has(details.webContentsId)) return;
           errors.push({ url: details.url, method: details.method, error: details.error, type: details.type });
         };
 
         const onFailed = (details: any) => {
-          if (details.statusCode >= 400) {
+          if (typeof details.webContentsId === 'number' && accessibleWebContentsIds.has(details.webContentsId) && details.statusCode >= 400) {
             errors.push({ url: details.url, method: details.method, status: details.statusCode, type: details.type });
           }
         };

@@ -383,7 +383,11 @@ describe('Files publish decision flow', () => {
       payload: { filesPublishRequestId: 'request/8' },
       requestedBy: { agentId: 'codex-luna-worker', label: 'Publish the agent', jobId: 'job-1', taskIndex: 0 },
     };
-    flow.pending.expireOpenDecisions.mockResolvedValue([expired]);
+    flow.table.records.set(expired.id, { ...expired, status: 'pending' });
+    flow.pending.expireOpenDecisions.mockImplementationOnce(async() => {
+      flow.table.records.set(expired.id, expired);
+      return [expired];
+    });
     try {
       await flow.decisions.list();
       await vi.waitFor(() => expect(flow.request).toHaveBeenCalledWith('/v1/files/publish-requests/request%2F8/reject', expect.any(Object)));

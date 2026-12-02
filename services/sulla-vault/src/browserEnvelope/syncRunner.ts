@@ -53,6 +53,7 @@ export interface UnlockedUserKey {
 /** What the runner needs from LocalVaultAuthority (wired in app.ts; see browserEnvelope/README.md). */
 export interface CloudSyncAuthority {
   withUnlockedUserKey<T>(operation: (keys: UnlockedUserKey) => Promise<T>): Promise<T>;
+  invalidateCredentialReads?: () => void;
   sullaCloudRequest(input: {
     method: string; path: string; headers?: Record<string, string>; body?: string; bodyEncoding?: 'base64'; responseType?: 'json';
   }): Promise<{ status: number; headers: Record<string, string>; body: unknown }>;
@@ -259,7 +260,8 @@ export class CloudVaultSyncRunner {
         assertCurrent();
         let applied = 0;
         let conflictCopies = 0;
-        await this.transaction(async client => {
+        if (deltas.length) this.authority.invalidateCredentialReads?.();
+        try { await this.transaction(async client => {
           if (remoteBundle && remoteBundle.bundleGeneration > num(state.bundle_generation)) {
             // Cloud's bundle is a password-wrapped copy for other devices. This
             // Desktop must retain its locally authoritative user-key wrapping.
@@ -274,7 +276,7 @@ export class CloudVaultSyncRunner {
           }
           await this.repos.state.advancePulledHead(client, userId, head!.seq, head!.mac);
           assertCurrent();
-        });
+        }); } finally { if (deltas.length) this.authority.invalidateCredentialReads?.(); }
         this.stateVersion += 1;
         return { applied, conflictCopies, headSeq: head.seq, syncPaused };
       });
@@ -357,30 +359,28 @@ export class CloudVaultSyncRunner {
 
   /** Apply the held Cloud version of one item. */
   async heldApprove(recordId: string): Promise<{ ok: true }> {
-    await this.heldWork((client, held, ctx) => held.approve(client, ctx, recordId));
+    await this.heldWork((client, held, ctx) => held.approve(client, ctx, recordId), true);
     return { ok: true };
   }
 
   /** Discard the held Cloud version of one item; the local version is kept and pushed on the next commit. */
   async heldReject(recordId: string): Promise<{ ok: true }> {
-    await this.heldWork((client, held, ctx) => held.reject(client, ctx, recordId));
+    await this.heldWork((client, held, ctx) => held.reject(client, ctx, recordId), true);
     return { ok: true };
   }
 
-  private heldWork<T>(work: (client: Queryable, held: HeldRecordService, ctx: { userId: string; userKey: Uint8Array; vaultId: string }) => Promise<T>): Promise<T> {
+  private heldWork<T>(work: (client: Queryable, held: HeldRecordService, ctx: { userId: string; userKey: Uint8Array; vaultId: string }) => Promise<T>, mutatesCredentialRows = false): Promise<T> {
     return this.exclusive(async() => {
       await ensureSyncSchema(this.db);
       const envelope = await this.env();
       return this.authority.withUnlockedUserKey(async({ userId, userKey, assertCurrent }) => {
         const state = await this.state(userId);
         if (!state) throw new CloudSyncError('sync_not_configured', 409, 'Cloud sync is not turned on');
-        const result = await this.transaction(async client => {
+        if (mutatesCredentialRows) this.authority.invalidateCredentialReads?.(); try { const result = await this.transaction(async client => {
           const out = await work(client, new HeldRecordService(envelope), { userId, userKey, vaultId: state.vault_id });
           assertCurrent();
           return out;
-        });
-        this.stateVersion += 1;
-        return result;
+        }); this.stateVersion += 1; return result; } finally { if (mutatesCredentialRows) this.authority.invalidateCredentialReads?.(); }
       });
     });
   }

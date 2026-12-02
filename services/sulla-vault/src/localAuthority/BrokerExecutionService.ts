@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomBytes } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
@@ -69,17 +70,20 @@ export class BrokerExecutionService {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);
       }
       if (AgentMailboxCloudLane.handles(input.operation)) return await this.host.parts.sullaCloud.agentMailboxes().execute(input);
-      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
+      const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline, signal);
+      signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
         input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
+        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline, signal,
       );
+      signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
+      signal?.throwIfAborted();
       return result;
     } catch (error) {
       timeline?.fail(error);
-      if (error instanceof LocalVaultError) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
+      if (error instanceof LocalVaultError && error !== signal?.reason) await this.host.parts.brokerAudit.auditBrokerDenial(input, error.code);
       throw error;
     }
   }
@@ -125,7 +129,10 @@ export class BrokerExecutionService {
     token: string | undefined,
     sink: BrokerStreamSink,
     timeline?: CallTimeline,
+    requestBody?: IncomingMessage,
+    signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted) return;
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
     else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
     const streamInput = {
@@ -133,8 +140,15 @@ export class BrokerExecutionService {
       responseType: input.responseType === 'binary-stream' ? 'binary-stream' as const : 'stream' as const,
     };
     try {
+      if (requestBody && input.injections.some(injection => injection.target === 'json' || injection.target === 'form')) {
+        throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot use JSON or form credential injection');
+      }
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(streamInput, serviceId, token, timeline);
-      await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline);
+      if (signal?.aborted) return;
+      if (requestBody && prepared.body !== undefined) {
+        throw new LocalVaultError('invalid_operation', 400, 'A streamed request body cannot be rewritten by this operation');
+      }
+      await this.host.parts.streams.sendStream(prepared, streamInput, sink, timeline, requestBody, signal);
       if (prepared.item) await this.host.parts.brokerAudit.audit(streamInput, prepared.item, false, null);
     } catch (error) {
       timeline?.fail(error);

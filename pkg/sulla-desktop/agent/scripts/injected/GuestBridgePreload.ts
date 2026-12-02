@@ -92,10 +92,100 @@ export function buildGuestBridgeScript(): string {
     return document.querySelector('[data-sulla-handle="' + handle + '"]');
   }
 
+  // Remember password inputs for the lifetime of this document. Sites often
+  // switch a login input to type="text" after filling it, which must not turn
+  // its value into agent-readable page content.
+  var knownPasswordFields = new WeakSet();
+  var knownCredentialFields = new WeakSet();
+  function rememberPasswordField(el) {
+    if (!el || String(el.tagName || '').toUpperCase() !== 'INPUT') return;
+    knownPasswordFields.add(el);
+    try { el.setAttribute('data-sulla-password-field', '1'); } catch (_) {}
+  }
+  function rememberCredentialField(el) {
+    if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(String(el.tagName || '').toUpperCase())) return;
+    knownCredentialFields.add(el);
+    try { el.setAttribute('data-sulla-credential-field', '1'); } catch (_) {}
+  }
+  function isPasswordField(el) {
+    if (!el || String(el.tagName || '').toUpperCase() !== 'INPUT') return false;
+    var type = String(el.type || el.getAttribute('type') || 'text').toLowerCase();
+    if (type === 'password') rememberPasswordField(el);
+    return type === 'password' || knownPasswordFields.has(el) || el.hasAttribute('data-sulla-password-field');
+  }
+  function isCredentialField(el) {
+    if (!el) return false;
+    if (el.hasAttribute('data-sulla-credential-field')) knownCredentialFields.add(el);
+    return knownCredentialFields.has(el);
+  }
+  try {
+    var passwordFieldObserver = new MutationObserver(function (records) {
+      for (var mi = 0; mi < records.length; mi++) {
+        var record = records[mi];
+        if (record.attributeName === 'data-sulla-password-field') {
+          if (knownPasswordFields.has(record.target) && !record.target.hasAttribute('data-sulla-password-field')) {
+            rememberPasswordField(record.target);
+          }
+          continue;
+        }
+        if (record.attributeName === 'data-sulla-credential-field') {
+          if (record.target.hasAttribute('data-sulla-credential-field') || record.oldValue || knownCredentialFields.has(record.target)) {
+            rememberCredentialField(record.target);
+          }
+          continue;
+        }
+        if (record.attributeName !== 'type') continue;
+        var oldType = String(record.oldValue || '').toLowerCase();
+        var currentType = String(record.target.getAttribute('type') || 'text').toLowerCase();
+        if (oldType === 'password' || currentType === 'password') rememberPasswordField(record.target);
+      }
+    });
+    passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field', 'data-sulla-credential-field'], subtree: true });
+  } catch (_) {}
+
+  function sensitiveFieldValues(redactAllFields) {
+    var values = [];
+    var fields = document.querySelectorAll('input, textarea, select');
+    for (var si = 0; si < fields.length; si++) {
+      var field = fields[si];
+      var value = String(field.value || '');
+      if (value && (redactAllFields || isPasswordField(field) || isCredentialField(field))) values.push(value);
+    }
+    return values.sort(function (a, b) { return b.length - a.length; });
+  }
+
+  function redactSensitiveText(value, redactAllFields) {
+    var text = String(value || '');
+    var values = sensitiveFieldValues(redactAllFields === true);
+    for (var ri = 0; ri < values.length; ri++) {
+      text = text.split(values[ri]).join('[hidden]');
+    }
+    return text;
+  }
+
+  function safeFieldValue(field, redactAllFields) {
+    return redactAllFields === true || isPasswordField(field) || isCredentialField(field) ? '[hidden]' : (field.value || '');
+  }
+
   /* ------------------------------------------------------------------ */
   /*  Public bridge API — window.sullaBridge                            */
   /* ------------------------------------------------------------------ */
   var bridge = {};
+
+  bridge.markCredentialField = function (handle) {
+    var el = findByHandle(handle);
+    if (!el) return false;
+    rememberCredentialField(el);
+    return isCredentialField(el);
+  };
+
+  bridge.getPageTitle = function (redactAllFields) {
+    return redactSensitiveText(document.title || '', redactAllFields === true);
+  };
+
+  bridge.getPageUrl = function (redactAllFields) {
+    return redactSensitiveText(location.href || '', redactAllFields === true);
+  };
 
   /**
    * getActionableMarkdown()
@@ -103,7 +193,7 @@ export function buildGuestBridgeScript(): string {
    * visible buttons, and form fields — everything the model needs to
    * decide what to do next.
    */
-  bridge.getActionableMarkdown = function () {
+  bridge.getActionableMarkdown = function (redactAllFields) {
     var lines = [];
     var usedHandles = {};
 
@@ -202,11 +292,11 @@ export function buildGuestBridgeScript(): string {
       label = label || el.placeholder || el.name || el.id || 'Field';
       var fieldHandle = uniqueHandle('@field-' + (el.id || el.name || 'idx-' + k));
       stampHandle(el, fieldHandle);
-      lines.push('- **' + fieldHandle + '** (' + (el.type || el.tagName.toLowerCase()) + ') = "' + (el.value || '') + '"' + (label ? ' label="' + label + '"' : ''));
+      lines.push('- **' + fieldHandle + '** (' + (el.type || el.tagName.toLowerCase()) + ') = "' + safeFieldValue(el, redactAllFields) + '"' + (label ? ' label="' + label + '"' : ''));
     }
 
     console.log('[SULLA_GUEST] getActionableMarkdown: stamped handles', Object.keys(usedHandles));
-    return lines.join('\\n');
+    return redactSensitiveText(lines.join('\\n'), redactAllFields === true);
   };
 
   /**
@@ -454,14 +544,14 @@ export function buildGuestBridgeScript(): string {
    * getFormValues()
    * Returns a map of all visible form field values.
    */
-  bridge.getFormValues = function () {
+  bridge.getFormValues = function (redactAllFields) {
     var result = {};
     var fields = document.querySelectorAll('input, textarea, select');
     for (var i = 0; i < fields.length; i++) {
       var el = fields[i];
       if (!isVisible(el)) continue;
       var key = el.id || el.name || ('idx-' + i);
-      result[key] = el.value || '';
+      result[key] = safeFieldValue(el, redactAllFields);
     }
     return result;
   };
@@ -509,8 +599,34 @@ export function buildGuestBridgeScript(): string {
    * getPageText()
    * Returns the visible innerText of the page body.
    */
-  bridge.getPageText = function () {
-    return (document.body.innerText || '').slice(0, 50000);
+  bridge.getPageText = function (redactAllFields) {
+    return redactSensitiveText((document.body.innerText || ''), redactAllFields === true).slice(0, 50000);
+  };
+
+  /** Returns serialized page HTML with sensitive live field values removed. */
+  bridge.getPageHtml = function (redactAllFields) {
+    if (!document.documentElement) return '';
+    var clone = document.documentElement.cloneNode(true);
+    var originals = document.querySelectorAll('input, textarea, select');
+    var clones = clone.querySelectorAll('input, textarea, select');
+    for (var hi = 0; hi < originals.length && hi < clones.length; hi++) {
+      if (!redactAllFields && !isPasswordField(originals[hi]) && !isCredentialField(originals[hi])) continue;
+      var copy = clones[hi];
+      if (String(copy.tagName).toUpperCase() === 'INPUT') {
+        copy.value = '[hidden]';
+        copy.setAttribute('value', '[hidden]');
+      } else if (String(copy.tagName).toUpperCase() === 'TEXTAREA') {
+        copy.value = '[hidden]';
+        copy.textContent = '[hidden]';
+      } else {
+        for (var oi = 0; oi < copy.options.length; oi++) {
+          copy.options[oi].removeAttribute('selected');
+          copy.options[oi].removeAttribute('value');
+          copy.options[oi].textContent = '[hidden]';
+        }
+      }
+    }
+    return redactSensitiveText(clone.outerHTML || '', redactAllFields === true);
   };
 
   /**
@@ -520,7 +636,7 @@ export function buildGuestBridgeScript(): string {
    * Strips nav, ads, sidebars, footers, and boilerplate.
    * Returns { title, url, content, contentLength, truncated }
    */
-  bridge.getReaderContent = function (maxChars) {
+  bridge.getReaderContent = function (maxChars, redactAllFields) {
     maxChars = maxChars || 12000;
 
     // --- Find main content container ---
@@ -682,11 +798,11 @@ export function buildGuestBridgeScript(): string {
     walkNode(clone);
 
     // Clean up: collapse excessive blank lines
-    var content = output.join('\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+    var content = redactSensitiveText(output.join('\\n').replace(/\\n{3,}/g, '\\n\\n').trim(), redactAllFields === true);
 
     return {
-      title: document.title || '',
-      url: location.href,
+      title: redactSensitiveText(document.title || '', redactAllFields === true),
+      url: redactSensitiveText(location.href || '', redactAllFields === true),
       content: content,
       contentLength: content.length,
       truncated: truncated,
@@ -738,7 +854,7 @@ export function buildGuestBridgeScript(): string {
    * to settle, then extracts only NEW content that hasn't been sent before.
    * Returns { newContent, scrollInfo, noNewContent }
    */
-  bridge.scrollAndCapture = function (direction) {
+  bridge.scrollAndCapture = function (direction, redactAllFields) {
     direction = direction || 'down';
     scrollOpCount++;
 
@@ -751,7 +867,7 @@ export function buildGuestBridgeScript(): string {
       // Wait for scroll animation + lazy content to load
       setTimeout(function () {
         // Extract reader content from current viewport area
-        var content = bridge.getReaderContent(4000);
+        var content = bridge.getReaderContent(4000, redactAllFields === true);
         if (!content || !content.content) {
           resolve({ newContent: '', scrollInfo: bridge.getScrollInfo(), noNewContent: true });
           return;
@@ -800,10 +916,10 @@ export function buildGuestBridgeScript(): string {
    * Searches for text within the page content.
    * Returns up to 3 matches with surrounding context.
    */
-  bridge.searchInPage = function (query) {
+  bridge.searchInPage = function (query, redactAllFields) {
     if (!query) return { matches: [], total: 0 };
 
-    var text = (document.body.innerText || '');
+    var text = redactSensitiveText((document.body.innerText || ''), redactAllFields === true);
     var lowerText = text.toLowerCase();
     var lowerQuery = query.toLowerCase();
     var matches = [];

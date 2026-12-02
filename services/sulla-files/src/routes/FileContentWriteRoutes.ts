@@ -83,21 +83,23 @@ export class FileContentWriteRoutes {
         if (row) { await assertUnprotectedFile(client, row); try { await this.access.requirePath(request, collectionId, path, 'edit',client) } catch (error:any) { if (error.status !== 403) throw error; await this.access.requireFile(request, row.id, 'edit',client) } }
         else await this.access.requirePath(request, collectionId, path, 'edit',client);
       };
-      await beginUploadIntent(this.db, uploadId, collectionId);
+      if (request.query.baseVersionId !== undefined && (!baseVersionId || !UUID.test(baseVersionId))) throw new HttpError(400, 'valid baseVersionId required');
       // Authorize and fail fast BEFORE reading the body. The body is streamed into chunks with no
       // transaction open: a slow client must never hold BEGIN or the namespace lock (Postgres kills
       // idle-in-transaction sessions after 60 s, and the lock would block every other writer).
       const before = await this.writes.fileAt(collectionId, path);
       await authorize(before);
-      if (baseVersionId !== undefined && (!UUID.test(baseVersionId) || before?.current_version_id !== baseVersionId || before?.deleted_at)) return conflict(before);
+      if (before && !baseVersionId) throw new HttpError(428, 'An existing Files document requires baseVersionId from the version being edited');
+      if (baseVersionId && (before?.current_version_id !== baseVersionId || before?.deleted_at)) return conflict(before);
+      await beginUploadIntent(this.db, uploadId, collectionId);
       const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, body: request, intentDb: this.db });
       // Short metadata transaction: re-read under the lock and re-check what may have changed while streaming.
       const outcome=await this.transactions.run('upload',async client=>{
       await lockStoredNamespace(client, collectionId);
       const existing = await this.writes.lockFileAt(client, collectionId, path);
       if (existing?.id !== before?.id) await authorize(existing,client); else if (existing) await assertUnprotectedFile(client, existing);
-      if (baseVersionId !== undefined && (existing?.current_version_id !== baseVersionId || existing?.deleted_at)) { return {conflict:existing} }
-      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: existing.current_version_id } : undefined, message: 'Uploaded' }, streamed);
+      if (existing?.id !== before?.id || (existing && (!baseVersionId || existing.current_version_id !== baseVersionId || existing.deleted_at))) { return {conflict:existing} }
+      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId! } : undefined, message: 'Uploaded' }, streamed);
       await this.audit.record(request,'upload',file,{},client);
       return {file}; });
       if(!outcome.file)return conflict(outcome.conflict); const file=outcome.file;

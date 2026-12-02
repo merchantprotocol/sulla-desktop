@@ -33,6 +33,35 @@ export class HumanDecisionRepository {
     [record.id, sessionId, record.status, JSON.stringify(record), card.channel, card.threadId, card.kind, JSON.stringify(card.card)]);
   }
 
+  /** Decide-only approval: a deterministic primary key arbitrates requests across windows/processes. */
+  async insertPublishBatch(record: DecisionRecord, sessionId: string): Promise<boolean> {
+    const rows = await this.client.query(`INSERT INTO human_decisions (id, session_id, status, record)
+      VALUES ($1, $2, $3, $4::jsonb) ON CONFLICT (id) DO NOTHING RETURNING id`,
+    [record.id, sessionId, record.status, JSON.stringify(record)]);
+    return rows.length > 0;
+  }
+
+  /** Atomically close an overdue Teams approval without replacing any other decision state. */
+  async expirePublishBatch(id: string, now: number): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
+      SET status = 'expired', record = jsonb_set(record, '{status}', '"expired"'), updated_at = NOW()
+      WHERE id = $1 AND status IN ('pending', 'deferred') AND record->>'kind' = 'approval'
+        AND record#>'{payload,publishBatch}' IS NOT NULL AND (record->>'expiresAt')::bigint <= $2
+      RETURNING record`, [id, now]);
+    return rows[0]?.record;
+  }
+
+  /** Persist each result separately; a confirmed publish always wins over a concurrent failure. */
+  async updatePublishBatchItem(id: string, fileId: string, result: import('@pkg/shared/publishBatch').PublishBatchResult): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
+      SET record = jsonb_set(record, ARRAY['payload','publishBatch','results',$2], $3::jsonb), updated_at = NOW()
+      WHERE id = $1 AND status = 'approved' AND record#>>'{answeredBy,kind}' = 'human'
+        AND EXISTS (SELECT 1 FROM jsonb_array_elements(record#>'{payload,publishBatch,items}') item WHERE item->>'fileId' = $2)
+        AND (record#>>ARRAY['payload','publishBatch','results',$2,'state']) IS DISTINCT FROM 'published'
+      RETURNING record`, [id, fileId, JSON.stringify(result)]);
+    return rows[0]?.record;
+  }
+
   /** Rows from another process session, or past their deadline, are expired as evidence. */
   async expireForeignOrOverdue(sessionId: string, now: number): Promise<void> {
     await this.client.query(`UPDATE human_decisions SET status = 'expired',
@@ -79,7 +108,7 @@ export class HumanDecisionRepository {
   async settleDurablePublish(id: string, status: string, next: DecisionRecord, now: number): Promise<boolean> {
     const rows = await this.client.query(`UPDATE human_decisions SET status = $2, record = $3::jsonb, updated_at = NOW()
         WHERE id = $1 AND status IN ('pending', 'deferred') AND record->>'kind' = 'approval'
-          AND NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL
+          AND (NULLIF(record#>>'{payload,filesPublishRequestId}', '') IS NOT NULL OR record#>'{payload,publishBatch}' IS NOT NULL)
           AND (record->>'expiresAt')::bigint > $4 AND record->>'conversationId' = $5 RETURNING id`,
     [id, status, JSON.stringify(next), now, next.conversationId]);
     return rows.length > 0;

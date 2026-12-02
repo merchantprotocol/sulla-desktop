@@ -41,8 +41,17 @@ export class FolderGuidanceRoutes {
     app.patch('/v1/folders/:id/description', async(request:RequestWithIdentity,response,next)=>{ try {
       const current=await this.folders.liveFolder(request.params.id); if(!current) throw new HttpError(404,'folder not found');
       await requirePath(request,current.collection_id,current.path,'edit'); const description=folderGuidance(request.body.description,'description'); const namingHint=folderGuidance(request.body.namingHint,'namingHint');
-      const updated=await this.folders.describeFolder(current.id,description,namingHint);
-      await audit(request,'change-folder-description',undefined,{collectionId:current.collection_id,folderPath:current.path,description,namingHint}); response.json({...updated,needsDescription:false});
+      const expectedRevision = request.body.expectedRevision;
+      if (typeof expectedRevision !== 'string' || !/^\d{1,19}$/.test(expectedRevision)) throw new HttpError(428,'Folder guidance requires the displayed revision');
+      const updated = await this.transactions.run('folder-guidance', async client => {
+        await lockStoredNamespace(client, current.collection_id, current.path);
+        await requirePath(request,current.collection_id,current.path,'edit',client);
+        const updated = await this.folders.describeFolder(client,current.id,current.collection_id,current.path,expectedRevision,description,namingHint);
+        if (!updated) throw new HttpError(409,'Folder guidance changed; reopen the folder and reapply your changes');
+        await audit(request,'change-folder-description',undefined,{collectionId:current.collection_id,folderPath:current.path,description,namingHint},client);
+        return updated;
+      });
+      response.json({...updated,needsDescription:false});
     } catch(error){next(error)} });
     app.patch('/v1/collections/:id/description', async(request:RequestWithIdentity,response,next)=>{ try {
       await requireCollection(request,request.params.id,'manage'); const description=folderGuidance(request.body.description,'description'); const namingHint=folderGuidance(request.body.namingHint,'namingHint');
@@ -108,6 +117,8 @@ export class FolderGuidanceRoutes {
     await this.transactions.run('create-folder',async client=>{
       await this.access.requirePath(request,collectionId,folderPath,'edit',client);
       await lockStoredNamespace(client, collectionId);
+      if (description && await this.folders.liveFolderExistsAt(client,collectionId,folderPath))
+        throw new HttpError(409,'Folder already exists; edit its guidance with the displayed revision');
       await ensureStoredFolder(client, collectionId, folderPath, actor);
       if (description) await this.folders.describeFolderAt(client,collectionId,folderPath,description,namingHint);
       if (agentCreated) { const fallback=`Created by ${actor.agentId??actor.jobId} on ${new Date().toISOString().slice(0,10)} — needs description`; await this.folders.markUndescribed(client,collectionId,storedParentPaths(folderPath),fallback); }

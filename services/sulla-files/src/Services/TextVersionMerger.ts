@@ -49,7 +49,7 @@ export class TextVersionMerger {
     let document:Automerge.Doc<TextDocument>;
     if(stale){
       const savedBase=await this.documents.versionHeads(queryable,baseVersionId,file.id);
-      const savedCurrent=await this.texts.current(queryable,file.id,file.current_version_id);
+      const savedCurrent=await this.texts.current(queryable,file.id,file.current_version_id,currentText);
       let baseDocument:Automerge.Doc<TextDocument>|undefined,currentDocument:Automerge.Doc<TextDocument>|undefined;
       if(savedCurrent){currentDocument=savedCurrent;if(savedBase){try{baseDocument=Automerge.view(currentDocument,Array.isArray(savedBase.heads)?savedBase.heads:JSON.parse(savedBase.heads));}catch{/* A pre-reset head is rebuilt from the plain version below. */}}}
       if(baseDocument&&currentDocument) {
@@ -60,11 +60,12 @@ export class TextVersionMerger {
         document=Automerge.merge(rebuiltCurrent,this.edit(baseDocument,submittedText));
       }
     } else {
-      const saved=await this.texts.current(queryable,file.id,file.current_version_id);
+      const saved=await this.texts.current(queryable,file.id,file.current_version_id,currentText);
       document=this.edit(saved??newTextDocument(currentText),submittedText);
     }
-    const active=this.live.document(file.id);
+    const active=this.live.compatible(file.id, document);
     if(active) document=Automerge.merge(Automerge.clone(active),document);
-    return {bytes:Buffer.from(document.text,'utf8'),document,merged:stale};
+    const bytes = Buffer.from(document.text,'utf8');
+    return {bytes,document,merged:stale||!bytes.equals(submitted)};
   };
 }
