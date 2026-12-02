@@ -100,10 +100,13 @@ export interface DecisionRecord {
   relatedConversationIds?: string[];
   /** The human-visible chat that shows this decision's one card (nearest visible chat above the asker). Omitted by legacy records. */
   cardConversationId?:     string;
+  cardChannel?:            string;
   /** Durable identity of an agent that requested an approval from a delegated thread. */
   requestedBy?: { agentId?: string; label?: string; jobId?: string; taskIndex?: number };
   /** Verified original execution of the delegated asker, separate from card placement. */
   askerCustody?: DecisionAskerCustody;
+  /** New inbox questions explicitly distinguish a chat from a delegated execution. */
+  questionOrigin?: 'ordinary' | 'delegated';
   /** Trusted card copy persisted with the decision, never recovered from transcript text. */
   approvalPresentation?: { reason: string; command: string; origin: { kind: string } };
   /** Parent-first authority snapshot and current holder; omitted by legacy records. */

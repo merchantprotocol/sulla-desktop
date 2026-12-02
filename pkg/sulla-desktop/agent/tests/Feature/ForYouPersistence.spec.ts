@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { PostgresAgentInboxRepository } from '../../app/Repositories/PostgresAgentInboxRepository';
+import { AgentTaskWaitRepository } from '../../app/Repositories/AgentTaskWaitRepository';
+import { DecisionParentFyiNotifier } from '../../services/DecisionParentFyiNotifier';
 import { HumanDecisionRepository } from '../../app/Repositories/HumanDecisionRepository';
 import { DecisionService } from '../../services/DecisionService';
 import { LateDecisionAnswerHandler } from '../../services/LateDecisionAnswerHandler';
@@ -29,6 +31,70 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   }
   beforeAll(async() => { await db.initialize() });
   afterAll(async() => { await db.dispose() });
+  it('does not change the timer or state when the observed asker generation has rolled over', async() => {
+    // risk: custody — a delayed park must not suspend a replacement or overwrite its timer.
+    const waits = new AgentTaskWaitRepository({ query: db.query.bind(db) } as any);
+    const custody = { jobId: 'park-rollover', taskIndex: 0, threadId: 'park-thread', generation: 1 };
+    const original = [{ threadId: custody.threadId, status: 'running', generation: 1 }];
+    const replacement = [{ ...original[0], generation: 2 }];
+    await db.query(`INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES($1,'running',1,$2::jsonb)`,
+      [custody.jobId, JSON.stringify(original)]);
+    expect(await decisions.taskForCustody(custody)).toMatchObject({ threadId: custody.threadId });
+    const timer = { jobId: custody.jobId, taskIndex: 0, wakeAt: new Date(200_000), reason: 'replacement timer', state: 'scheduled' as const };
+    await db.query('UPDATE agent_jobs SET tasks=$2::jsonb WHERE job_id=$1', [custody.jobId, JSON.stringify(replacement)]);
+    await waits.schedule(timer);
+    // Supply the fresh row as the state mutation would, but retain the stale verified caller.
+    const parked = [{ ...replacement[0], status: 'parked' }];
+    const request = { ...timer, reason: 'stale original' };
+    expect(await waits.scheduleWithCustody(request, custody, replacement, parked, 'parked')).toBe(false);
+    expect(await waits.pending(custody.jobId, 0)).toEqual(timer);
+    expect(await db.query('SELECT status,tasks FROM agent_jobs WHERE job_id=$1', [custody.jobId])).toEqual([{ status: 'running', tasks: replacement }]);
+    expect(await waits.scheduleWithCustody({ ...timer, reason: 'verified replacement' }, { ...custody, generation: 2 }, replacement, parked, 'parked')).toBe(true);
+    expect((await waits.pending(custody.jobId, 0))?.reason).toBe('verified replacement');
+    expect(await db.query('SELECT status,tasks FROM agent_jobs WHERE job_id=$1', [custody.jobId])).toEqual([{ status: 'parked', tasks: parked }]);
+  });
+  it('keeps each question and FYI with its exact original parent, while an ordinary answer stays in the shared chat', async() => {
+    // risk: privacy — two delegated executions and an ordinary turn can share a thread ID.
+    const threadId = 'aliased-question-chat';
+    for (const [jobId, parent] of [['alias-a', 'parent-a'], ['alias-b', 'parent-b']]) {
+      await db.query(`INSERT INTO agent_jobs(job_id,status,task_count,parent_thread_id,parent_channel,tasks)
+        VALUES($1,'running',1,$2,$3,$4::jsonb)`, [jobId, parent, `${ parent }-channel`, JSON.stringify([{ threadId, status: 'running', generation: 1 }])]);
+    }
+    const queueFyi = vi.fn(async(_channel: string, _threadId: string, _entry: unknown) => true);
+    const jobSend = vi.fn(async() => true);
+    const sender = { send: vi.fn(async() => true) };
+    const fyi = new DecisionParentFyiNotifier({
+      askerForThread: async() => { throw new Error('A new request must not get its asker by thread') },
+      parentMailbox: async(asker) => ({ threadId: asker.parentThreadId!, channel: asker.parentChannel!, seesOtherAgents: true }),
+      queueAgentMessage: async() => { throw new Error('unexpected delegated parent mailbox') },
+      enqueueChatQuietly: queueFyi,
+    });
+    const service = new DecisionService(new LateDecisionAnswerHandler(decisions, sender, { send: jobSend }), {
+      pendingDecisions: decisions, decisions: new HumanDecisionRepository({ query: db.query.bind(db), transaction: db.transaction.bind(db) } as any),
+      parentFyiNotifier: fyi, cardWriter: { deliver: async() => true } as any,
+    });
+    const input = { conversationId: threadId, channel: 'shared-channel', title: 'Share?', questions: [{ question: 'Continue?', task: true, options: [{ label: 'Yes' }] }] };
+    const a = (await service.requestQuestion({ ...input, askerCustody: { jobId: 'alias-a', taskIndex: 0, threadId, generation: 1 } }, undefined, { parkAsker: false })).record;
+    const b = (await service.requestQuestion({ ...input, askerCustody: { jobId: 'alias-b', taskIndex: 0, threadId, generation: 1 } }, undefined, { parkAsker: false })).record;
+    const ordinary = (await service.requestQuestion(input)).record;
+    expect(a).toMatchObject({ questionOrigin: 'delegated', cardConversationId: 'parent-a', cardChannel: 'parent-a-channel', relatedConversationIds: [threadId, 'parent-a'] });
+    expect(b).toMatchObject({ questionOrigin: 'delegated', cardConversationId: 'parent-b', cardChannel: 'parent-b-channel', relatedConversationIds: [threadId, 'parent-b'] });
+    expect(ordinary).toMatchObject({ questionOrigin: 'ordinary', cardConversationId: threadId, relatedConversationIds: [threadId] });
+    expect(queueFyi.mock.calls).toEqual([['parent-a-channel', 'parent-a', expect.any(Object)], ['parent-b-channel', 'parent-b', expect.any(Object)]]);
+    await decisions.preserveAncestry('parent-a');
+    expect((await decisions.listForConversation('parent-a')).map(row => row.id)).toEqual([a.id]);
+    expect((await decisions.listForConversation('parent-b')).map(row => row.id)).toEqual([b.id]);
+    const header = await transcript(ordinary);
+    const answers = [{ question: 'Continue?', selected: ['Yes'] }];
+    await expect(service.resolve({ id: ordinary.id, conversationId: threadId, action: 'answered', answers }, { kind: 'human' }))
+      .resolves.toMatchObject({ settled: true, late: true });
+    expect((await decisions.findById(ordinary.id))?.answerDelivery).toBe('queued');
+    expect(await notices(header, ordinary.id)).toHaveLength(1);
+    expect(await db.query('SELECT receiver_thread_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ ordinary.id }`]))
+      .toEqual([{ receiver_thread_id: threadId }]);
+    expect(jobSend).not.toHaveBeenCalled();
+    expect(sender.send).toHaveBeenCalledExactlyOnceWith('shared-channel', { type: 'decision_answer_queued', data: { decisionId: ordinary.id } });
+  });
   it('loads every old active request plus a paged history, isolated from other chats', async() => {
     await insert(question('old-active', 'history-root'));
     for (let n = 0; n < 130; n++) await insert(question(`past-${ n }`, 'history-root', { status: 'answered', attention: 'answered', createdAt: n + 10 }));

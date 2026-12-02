@@ -22,7 +22,7 @@ export interface DecisionCardTargetWarnings {
   warn(message: string): void;
 }
 
-type ResolvableRecord = Pick<DecisionRecord, 'conversationId' | 'channel'> & Partial<Pick<DecisionRecord, 'relatedConversationIds'>>;
+type ResolvableRecord = Pick<DecisionRecord, 'conversationId' | 'channel'> & Partial<Pick<DecisionRecord, 'relatedConversationIds' | 'questionOrigin' | 'cardConversationId' | 'cardChannel'>>;
 
 /**
  * Picks the nearest human-visible conversation for a decision's card: the
@@ -43,6 +43,7 @@ export class DecisionCardTargetResolver {
 
   async resolve(record: ResolvableRecord): Promise<DecisionCardTarget> {
     let target: DecisionCardTarget = { threadId: record.conversationId, channel: record.channel };
+    if (record.questionOrigin) return { threadId: record.cardConversationId ?? target.threadId, channel: record.cardChannel ?? target.channel };
     const hidden = new Set<string>();
     const channels = new Map<string, string>([[target.threadId, target.channel]]);
     for (;;) {

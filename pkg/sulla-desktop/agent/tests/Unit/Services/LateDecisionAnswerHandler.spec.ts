@@ -89,11 +89,11 @@ describe('durable late answers', () => {
     await expect(f.handler.handle(record, response)).rejects.toThrow('store unavailable'); expect(f.send).not.toHaveBeenCalled();
   });
   it('records and sends a delegated answer through the job mailbox with the answerer named', async() => {
-    const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'agent' as const, agentId: 'coding-manager', label: 'Coding Manager' } };
+    const delegated = { ...record, askerCustody: { jobId: 'job-1', taskIndex: 2, threadId: record.conversationId, generation: 1 }, answeredBy: { kind: 'agent' as const, agentId: 'coding-manager', label: 'Coding Manager' } };
     const decisions = {
       recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, answerDelivery: 'queued' as const })),
       findById: vi.fn(),
-      taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
+      taskForCustody: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
       markJobAnswerDelivered: vi.fn(async() => true),
     };
     const jobMessages = { send: vi.fn(async() => true) };
@@ -107,19 +107,22 @@ describe('durable late answers', () => {
     expect(jobMessages.send.mock.invocationCallOrder[0]).toBeLessThan(decisions.markJobAnswerDelivered.mock.invocationCallOrder[0]);
     expect(sender.send).not.toHaveBeenCalled();
   });
-  it('keeps a finished or stopped asker answer recorded and reports that it could not be woken', async() => {
-    const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
+  it('records a stopped or ambiguous legacy asker answer as unavailable without sending job mail', async() => {
+    const delegated = { ...record, askerCustody: { jobId: 'job-1', taskIndex: 2, threadId: record.conversationId, generation: 1 }, answeredBy: { kind: 'human' as const } };
     const decisions = {
       recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, answerDelivery: 'queued' as const })),
-      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'stopped', taskStatus: 'stopped' })),
+      findById: vi.fn(), taskForCustody: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'stopped', taskStatus: 'stopped' })),
       markJobAnswerUnavailable: vi.fn(async() => undefined),
     };
     const jobMessages = { send: vi.fn(async() => true) };
     const handler = new LateDecisionAnswerHandler(decisions as any, { send: vi.fn() }, jobMessages);
 
-    await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: expect.stringContaining('finished or stopped') });
-    expect(decisions.recordJobAnswer).toHaveBeenCalledOnce();
-    expect(decisions.markJobAnswerUnavailable).toHaveBeenCalledWith(record.id);
+    for (const candidate of [delegated, { ...delegated, askerCustody: undefined, payload: { askerJobId: 'job-1', askerTaskIndex: '2' } }]) {
+      await expect(handler.handle(candidate, response)).resolves.toMatchObject({ settled: true, closed: true });
+      expect(decisions.recordJobAnswer).toHaveBeenLastCalledWith(expect.objectContaining({ id: candidate.id }), response.answers, true);
+    }
+    expect(decisions.taskForCustody).toHaveBeenCalledOnce();
+    expect(decisions.markJobAnswerUnavailable).not.toHaveBeenCalled();
     expect(jobMessages.send).not.toHaveBeenCalled();
   });
 });

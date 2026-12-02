@@ -22,7 +22,8 @@ interface LateAnswerDecisionRepository {
   queueLateAnswer(record: DecisionRecord, answers: DecisionAnswerItem[], body: string): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
   taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
-  recordJobAnswer?(record: DecisionRecord, answers: DecisionAnswerItem[]): Promise<DecisionRecord | undefined>;
+  taskForCustody?(custody: NonNullable<DecisionRecord['askerCustody']>): Promise<AgentJobTaskTarget | null>;
+  recordJobAnswer?(record: DecisionRecord, answers: DecisionAnswerItem[], unavailable?: boolean): Promise<DecisionRecord | undefined>;
   markJobAnswerUnavailable?(id: string): Promise<void>;
   markJobAnswerDelivered(id: string): Promise<boolean>;
 }
@@ -60,10 +61,17 @@ export class LateDecisionAnswerHandler {
     const settlement = firstAfterInterruption || (record.settledAt === undefined && record.status !== 'answered' && record.answerDelivery !== 'interrupted')
       ? { ...record, settledAt: this.clock() }
       : record;
-    const asker = await this.decisions.taskForThread?.(record.conversationId);
-    const jobId = record.payload?.askerJobId ?? asker?.jobId;
-    const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
-    if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(settlement, answers, jobId, taskIndex, asker);
+    if (record.questionOrigin !== 'ordinary') {
+      const custody = record.askerCustody;
+      if (custody || record.questionOrigin === 'delegated' || record.requestedBy?.jobId ||
+          record.payload?.askerJobId || record.payload?.askerTaskIndex != null ||
+          record.relatedConversationIds?.some(id => id !== record.conversationId) ||
+          await this.decisions.taskForThread?.(record.conversationId)) {
+        // A legacy thread match (even a unique current task) does not prove which generation asked.
+        const asker = custody?.threadId === record.conversationId ? await this.decisions.taskForCustody?.(custody) : null;
+        return this.handleJobAnswer(settlement, answers, asker);
+      }
+    }
     const queued = await this.decisions.queueLateAnswer(settlement, answers, this.envelopes.format(settlement, answers));
     if (!queued) {
       const existing = await this.decisions.findById(record.id);
@@ -89,9 +97,10 @@ export class LateDecisionAnswerHandler {
   }
 
   private async handleJobAnswer(record: DecisionRecord, answers: DecisionAnswerItem[],
-    jobId: string, taskIndex: number, asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
+    asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
     if (!this.decisions.recordJobAnswer) throw new Error('Decision repository cannot record delegated answers.');
-    const saved = await this.decisions.recordJobAnswer(record, answers);
+    const available = asker && ['running', 'parked'].includes(asker.jobStatus) && ['running', 'parked'].includes(asker.taskStatus);
+    const saved = available ? await this.decisions.recordJobAnswer(record, answers) : await this.decisions.recordJobAnswer(record, answers, true);
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
       const actor = record.answeredBy ?? { kind: 'human' as const };
@@ -100,11 +109,10 @@ export class LateDecisionAnswerHandler {
       }
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
-    if (asker && (asker.jobId !== jobId || asker.taskIndex !== taskIndex || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus))) {
-      await this.decisions.markJobAnswerUnavailable?.(record.id);
-      return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
+    if (!available || !asker) {
+      return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The answer is recorded, but its original asker is no longer available.' };
     }
-    if (!await this.jobMessages.send(jobId, taskIndex, this.envelopes.format(record, answers))) {
+    if (!await this.jobMessages.send(asker.jobId, asker.taskIndex, this.envelopes.format(record, answers))) {
       await this.decisions.markJobAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the delegated task is no longer available to receive it.' };
     }

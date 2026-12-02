@@ -210,7 +210,7 @@ export class DecisionEscalationService {
     if (this.delivering.has(key)) return;
     this.delivering.add(key);
     try {
-      if (await this.routes.liveness(holder, current.conversationId) !== 'available' || !await this.notifier.canAnswer(current, holder) ||
+      if (await this.holderLiveness(current, holder) !== 'available' || !await this.notifier.canAnswer(current, holder) ||
           !await this.notifier.deliver(current, holder)) await this.advance(current.id, 'unavailable');
     } finally { this.delivering.delete(key) }
   }
@@ -223,7 +223,7 @@ export class DecisionEscalationService {
   }
 
   private holderLiveness(record: DecisionRecord, holder: DecisionRouteEntry): Promise<'available' | 'unavailable'> {
-    return this.routes.liveness(holder, record.conversationId, record.route?.chain, record.route?.holderIndex);
+    return this.routes.liveness(holder, record.conversationId, record.route?.chain, record.route?.holderIndex, record.questionOrigin, record.askerCustody);
   }
 
   private history(holder: DecisionRouteEntry, action: DecisionRouteHistoryEntry['action'], at: number, note?: string): DecisionRouteHistoryEntry {

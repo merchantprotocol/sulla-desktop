@@ -38,6 +38,9 @@ vi.mock('@pkg/agent/services/DecisionService', async(importOriginal) => {
   } });
   return { ...actual, decisionService };
 });
+vi.mock('@pkg/agent/tools/meta/QuestionAskerCustodyResolver', () => ({ QuestionAskerCustodyResolver: class {
+  async capture(metadata: { modelDecisionTask?: unknown }) { return metadata.modelDecisionTask }
+} }));
 vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: {
   publishApprovalCoordinator: { start: () => undefined },
   publishApprovalRouter:      { requester: async() => undefined },
@@ -60,6 +63,7 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
+import { DecisionAuthorityPolicy } from '@pkg/agent/services/DecisionAuthorityPolicy';
 import { DecisionService } from '@pkg/agent/services/DecisionService';
 import { DecisionChatCardWriter, type DecisionCardOutbox } from '@pkg/agent/services/DecisionChatCardWriter';
 import type { DecisionCardBackfillStore } from '@pkg/agent/services/DecisionCardBackfill';
@@ -127,8 +131,13 @@ class InMemoryDecisionDatabase {
     taskForThread: async(threadId: string): Promise<AgentJobTaskTarget | null> => {
       const job = this.jobs.get(threadId);
       return job ? { jobId: job.jobId, jobStatus: 'running', taskIndex: 0, taskStatus: 'running', threadId, parentChannel: DESKTOP,
-        parentThreadId: job.parent, label: job.label, agentId: job.label } as AgentJobTaskTarget : null;
+        parentThreadId: job.parent, parentJobId: this.jobs.get(job.parent)?.jobId ?? null, parentTaskIndex: 0, visible: job.visible, label: job.label, agentId: job.label } as AgentJobTaskTarget : null;
     },
+    taskForCustody: async(owner: { jobId: string; threadId: string; taskIndex: number }): Promise<AgentJobTaskTarget | null> => {
+      const task = await this.pending.taskForThread(owner.threadId);
+      return task?.jobId === owner.jobId && task.taskIndex === owner.taskIndex ? task : null;
+    },
+    parentForDecision: async(owner: { jobId: string; threadId: string; taskIndex: number }): Promise<AgentJobTaskTarget | null> => this.pending.taskForCustody(owner),
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
@@ -204,13 +213,15 @@ class Desktop {
     }));
     const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { send: async() => true },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
+    const authorityPolicy = new DecisionAuthorityPolicy();
+    vi.spyOn(authorityPolicy, 'classify').mockReturnValue('human');
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
       pendingDecisions:  this.db.pending as any,
       parentFyiNotifier: { notify: async() => undefined } as any,
       askerWaiter:       { parkQuestionAsker: async() => false },
-      // Agent-first routing is a separate policy; these requests wait on the human.
-      routeResolver:     { resolve: async() => [] } as any,
+      // The matrix only tests human settlement; retain the exact ancestry for card placement.
+      authorityPolicy,
       cardWriter:        writer,
       cardBackfillStore: this.db.backfill,
     });
@@ -379,7 +390,9 @@ interface Kind {
 
 function askWorker(threadId: string): AskUserQuestionWorker {
   const worker = new AskUserQuestionWorker();
-  worker.setState({ metadata: { threadId, wsChannel: DESKTOP } } as any);
+  const job = world.desktop.db.jobs.get(threadId);
+  const modelDecisionTask = job ? { jobId: job.jobId, taskIndex: 0, threadId, generation: 1 } : undefined;
+  worker.setState({ metadata: { threadId, wsChannel: DESKTOP, modelDecisionTask } } as any);
   worker.sendChatMessage = vi.fn(async() => true);
   return worker;
 }
@@ -524,7 +537,9 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
 
 describe('every request is an answerable chat card and a Decide row', () => {
   for (const kind of KINDS) {
-    for (const requester of REQUESTERS) {
+    const requesters = kind.name === 'workflow open-text question'
+      ? [REQUESTERS[0], { name: 'workflow in a visible tab', asker: 'tab', cardChat: 'tab' } as const] : REQUESTERS;
+    for (const requester of requesters) {
       it(`${ kind.name } from a ${ requester.name }: answering the chat card settles its Decide row`, async() => {
         // risk: data accuracy — a request answered in chat must settle the same Decide row exactly once, with no stale or second card.
         const { chat, row, card, asked } = await askAndFindCard(kind, requester);
@@ -539,7 +554,7 @@ describe('every request is an answerable chat card and a Decide row', () => {
         expect(chat.cards(row.id)).toHaveLength(1);
         expect(kind.open(after)).toBe(false);
         // A delegated asker hears the answer through its own job mailbox, once.
-        if (requester.asker !== 'root' && kind.component !== ToolApproval) expect(world.desktop.db.mailbox).toHaveLength(1);
+        if (requester.asker !== 'root' && kind.component !== ToolApproval && row.questionOrigin === 'delegated') expect(world.desktop.db.mailbox).toHaveLength(1);
       });
 
       it(`${ kind.name } from a ${ requester.name }: settling on Decide settles the chat card live`, async() => {
@@ -567,7 +582,7 @@ describe('request cards stay in Brief, Standard and Detailed', () => {
     for (const [view, level] of LEVELS) {
       it(`shows an open ${ kind.name } card in ${ view }`, async() => {
         // risk: data accuracy — a request waiting on the human must be visible and answerable in every reporting view.
-        const { card } = await askAndFindCard(kind, REQUESTERS[2], level);
+        const { card } = await askAndFindCard(kind, kind.name === 'workflow open-text question' ? REQUESTERS[0] : REQUESTERS[2], level);
         expect(kind.open(card)).toBe(true);
         await kind.answerInChat(card);
         await world.settle();

@@ -5,16 +5,16 @@
 
 import { AgentWaitRequest } from './AgentWaitRequest';
 import type { AgentTaskParkingService } from './AgentTaskParkingService';
-import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import type { DelegatedDecisionCustody } from '../database/models/AgentJobMessagingModel';
 
 export interface DecisionQuestionAskerWaiter {
-  park(jobId: string, taskIndex: number, decisionId: string): Promise<void>;
-  parkQuestionAsker(asker: AgentJobTaskTarget | null | undefined, decisionId: string): Promise<boolean>;
+  park?(jobId: string, taskIndex: number, decisionId: string): Promise<void>;
+  parkQuestionAsker(asker: DelegatedDecisionCustody, decisionId: string): Promise<boolean>;
 }
 
 /** Parks a delegated asker durably; the decision id survives beyond this tool call. */
 export class DecisionAskerWaiter implements DecisionQuestionAskerWaiter {
-  constructor(private readonly parking: Pick<AgentTaskParkingService, 'park'> | (() => Promise<Pick<AgentTaskParkingService, 'park'>>) =
+  constructor(private readonly parking: Pick<AgentTaskParkingService, 'park' | 'parkVerified'> | (() => Promise<Pick<AgentTaskParkingService, 'park' | 'parkVerified'>>) =
     async() => (await import('./AgentWaitServices')).agentWaitProvider.parking) {}
 
   async park(jobId: string, taskIndex: number, decisionId: string): Promise<void> {
@@ -23,9 +23,9 @@ export class DecisionAskerWaiter implements DecisionQuestionAskerWaiter {
     await parking.park(jobId, taskIndex, request);
   }
 
-  async parkQuestionAsker(asker: AgentJobTaskTarget | null | undefined, decisionId: string): Promise<boolean> {
-    if (!asker || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus)) return false;
-    try { await this.park(asker.jobId, asker.taskIndex, decisionId); return true }
-    catch (error) { console.warn('[DecisionAskerWaiter] Could not park asker for question:', error); return false }
+  async parkQuestionAsker(asker: DelegatedDecisionCustody, decisionId: string): Promise<boolean> {
+    const parking = typeof this.parking === 'function' ? await this.parking() : this.parking;
+    const request = AgentWaitRequest.create(AgentWaitRequest.MAX_SECONDS, `Waiting for decision ${ decisionId }`);
+    return parking.parkVerified(asker, request);
   }
 }

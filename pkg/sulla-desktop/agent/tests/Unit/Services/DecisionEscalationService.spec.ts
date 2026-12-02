@@ -286,10 +286,14 @@ describe('DecisionEscalationService', () => {
     // risk: availability — finished or deadlocked parents must not consume a five-minute holder window.
     for (const [id, status, spawnMode] of [['finished', 'completed', 'async'], ['sync-child', 'running', 'sync']] as const) {
       const tasks = new Map<string, AgentJobTaskTarget>([
-        ['child', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', parentThreadId: 'parent', parentChannel: 'chat', spawnMode }],
+        ['child', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', parentThreadId: 'parent', parentChannel: 'chat', parentJobId: 'parent-job', parentTaskIndex: 0, spawnMode }],
         ['parent', { jobId: 'parent-job', taskIndex: 0, jobStatus: status, taskStatus: status, parentThreadId: 'root-chat', parentChannel: 'chat', parentJobId: null }],
       ]);
-      const resolver = new DecisionRouteResolver({ taskForThread: async(threadId: string) => tasks.get(threadId) ?? null });
+      const resolver = new DecisionRouteResolver({
+        taskForThread: async(threadId: string) => tasks.get(threadId) ?? null,
+        parentForDecision: async({ threadId }) => tasks.get(threadId) ?? null,
+        taskForCustody: async({ threadId }) => tasks.get(threadId) ?? null,
+      });
       const harness = new EscalationHarness(resolver);
       harness.store.askerTask = { ...tasks.get('child')!, threadId: 'child' };
       const requested = await harness.decisions.requestQuestion({
@@ -308,7 +312,7 @@ describe('DecisionEscalationService', () => {
     // risk: identity and delivery — a child must not ask as the root chat, and its parent answer must reach the exact child job/task.
     const childTask: AgentJobTaskTarget = {
       jobId: 'child-job', taskIndex: 3, jobStatus: 'running', taskStatus: 'running', threadId: 'child-thread',
-      parentThreadId: 'parent-thread', parentChannel: 'parent-channel', agentId: 'codex-sol-worker', spawnMode: 'async',
+      parentThreadId: 'parent-thread', parentChannel: 'parent-channel', parentJobId: 'parent-job', parentTaskIndex: 1, agentId: 'codex-sol-worker', spawnMode: 'async',
     };
     const parentTask: AgentJobTaskTarget = {
       jobId: 'parent-job', taskIndex: 1, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread',
@@ -318,7 +322,11 @@ describe('DecisionEscalationService', () => {
       ['child-thread', childTask],
       ['parent-thread', parentTask],
     ]);
-    const routes = new DecisionRouteResolver({ taskForThread: async(threadId) => tasks.get(threadId) ?? null });
+    const routes = new DecisionRouteResolver({
+      taskForThread: async(threadId) => tasks.get(threadId) ?? null,
+      parentForDecision: async({ threadId }) => tasks.get(threadId) ?? null,
+      taskForCustody: async({ threadId }) => tasks.get(threadId) ?? null,
+    });
     const harness = new EscalationHarness(routes);
     harness.store.askerTask = childTask;
 

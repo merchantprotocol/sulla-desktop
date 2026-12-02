@@ -63,7 +63,7 @@ describe('decision route creation', () => {
     expect(task.record.route).toBeUndefined();
     expect(chatQuestion.record.route).toBeUndefined();
     expect(consent.record.route).toBeUndefined();
-    expect(parentFyiNotifier.notify.mock.calls.some(([record]) => record.kind === 'question' && !record.route)).toBe(true);
+    expect(parentFyiNotifier.notify.mock.calls.some(([record]) => record.id === task.record.id)).toBe(false);
     expect(routeResolver.resolve).toHaveBeenCalledOnce();
     expect(escalation.start).toHaveBeenCalledOnce();
 

@@ -29,7 +29,13 @@ export class AgentWaitServiceProvider {
         `[Wait complete]\n${ wait.reason }`, task.agentId, { jobId: wait.jobId, taskIndex: wait.taskIndex, source: 'agent_wait_timer' });
     }, () => Date.now(), waitForAutomaticAgentExecution);
     this.parking = new AgentTaskParkingService(this.repository, async(wait) => Boolean(await agentJobProvider.states.mutateJob(wait.jobId, current =>
-      AgentTaskParkingService.parkedJob(current, wait))), this.scheduler);
+      AgentTaskParkingService.parkedJob(current, wait))), this.scheduler, async(wait, custody) => {
+      let previousTasks: unknown[] = [];
+      return Boolean(await agentJobProvider.states.mutateJob(wait.jobId, current => {
+        previousTasks = current.tasks;
+        return AgentTaskParkingService.parkedJob(current, wait);
+      }, next => this.repository.scheduleWithCustody(wait, custody, previousTasks, next.tasks, next.status)));
+    });
   }
 
   async cancel(jobId: string, taskIndex: number): Promise<boolean> {

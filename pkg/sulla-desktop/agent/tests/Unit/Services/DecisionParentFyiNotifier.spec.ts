@@ -45,7 +45,7 @@ class FyiDelivery implements DecisionParentFyiDelivery {
 function serviceWith(delivery: DecisionParentFyiDelivery) {
   const decisions = { insert: vi.fn(async() => undefined) };
   const pendingDecisions = {
-    taskForThread: vi.fn(async() => asker), ancestry: vi.fn(async() => []), findOpenQuestion: vi.fn(async() => undefined),
+    taskForThread: vi.fn(async() => asker), taskForCustody: vi.fn(async() => asker), ancestry: vi.fn(async() => []), findOpenQuestion: vi.fn(async() => undefined),
   };
   const notifier = new DecisionParentFyiNotifier(delivery);
   const service = new DecisionService(undefined, {
@@ -80,6 +80,7 @@ describe('DecisionParentFyiNotifier', () => {
     const { record: approvalRecord } = await decisionService.request({ kind: 'approval', title: 'Run an action?', toolName: 'shell', conversationId: 'child-thread', channel: 'sulla-desktop' }, 60_000);
     await decisionService.requestQuestion({
       conversationId: 'child-thread', channel: 'sulla-desktop', title: 'Need action?',
+      askerCustody: { jobId: asker.jobId, taskIndex: asker.taskIndex, threadId: 'child-thread', generation: 1 },
       questions: [{ question: 'Need action?', task: true, options: [{ label: 'Done' }] }],
     });
     await decisionService.request({

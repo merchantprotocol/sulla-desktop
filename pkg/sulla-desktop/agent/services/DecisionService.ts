@@ -144,9 +144,10 @@ export class DecisionService {
    * conversation. The record keeps that chat's id, so every chat (and Decide)
    * agrees on where the card lives and no other chat rebuilds a second copy.
    */
-  private async cardFor(record: DecisionRecord): Promise<DecisionChatCard> {
-    const card = this.cardComposer.compose(record, await this.cardTargets.resolve(record));
+  private async cardFor(record: DecisionRecord, target?: { threadId: string; channel: string }): Promise<DecisionChatCard> {
+    const card = this.cardComposer.compose(record, target ?? await this.cardTargets.resolve(record));
     record.cardConversationId = card.threadId;
+    if (record.questionOrigin) record.cardChannel = card.channel;
     return card;
   }
 
@@ -247,7 +248,8 @@ export class DecisionService {
     if (!custody) return false;
     try {
       const asker = await this.pendingDecisions.taskForCustody(custody);
-      return !!asker && await this.askerWaiter.parkQuestionAsker(asker, id);
+      return !!asker && ['running', 'parked'].includes(asker.jobStatus) && ['running', 'parked'].includes(asker.taskStatus)
+        && await this.askerWaiter.parkQuestionAsker(custody, id);
     } catch (error) {
       console.warn('[DecisionService] Could not park the original question asker:', error);
       return false;
@@ -266,7 +268,7 @@ export class DecisionService {
       }
       const custody = input.askerCustody;
       if (custody && custody.threadId !== input.conversationId) throw new Error('Question custody must match the original conversation.');
-      const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion(input);
+      const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion({ ...input, questionOrigin: custody ? 'delegated' : 'ordinary' });
       if (existing) {
         const parked = options.parkAsker !== false && existing.attention !== 'answered' && await this.parkVerifiedAsker(custody, existing.id);
         const startEscalation = existing.kind === 'question' && existing.route?.authority === 'any' && existing.route.chain[existing.route.holderIndex]?.kind === 'agent';
@@ -274,14 +276,18 @@ export class DecisionService {
         const card = await this.ensureCard(existing);
         return { record: existing, reused: true, startEscalation, ...(card ? { card } : {}), ...(parked ? { parked: true } : {}) };
       }
-      const relatedConversationIds = await this.pendingDecisions.ancestry(input.conversationId);
       if (signal?.aborted) throw new Error('Request cancelled');
       const owner = custody ?? (options.blockerAsker && { ...options.blockerAsker, threadId: input.conversationId });
       const asker = owner ? await this.pendingDecisions.taskForCustody(owner) : null;
       const now = Date.now();
       const candidate = { ...input, kind: 'question' as const };
       const authority = this.authorityPolicy.classify(candidate);
-      const chain = authority === 'any' && asker ? await this.routeResolver.resolve(input.conversationId, input.channel, asker) : [];
+      const lineage = asker ? await this.routeResolver.resolve(input.conversationId, input.channel, asker) : [];
+      const relatedConversationIds = [...new Set([input.conversationId, ...lineage.map(entry => entry.threadId)])];
+      const chain = lineage.map(({ visible: _visible, ...entry }) => entry);
+      const visibleParent = asker && asker.visible !== true
+        ? lineage.find(entry => entry.visible === true || (entry.kind === 'human' && entry.threadId !== input.conversationId))
+        : undefined;
       const route = authority === 'any' && chain.some(entry => entry.kind === 'agent')
         ? { authority, chain, holderIndex: 0, holderSince: now, history: [] }
         : undefined;
@@ -290,6 +296,8 @@ export class DecisionService {
       delete payload.askerTaskIndex;
       const record: DecisionRecord = {
         ...input,
+        questionOrigin: owner ? 'delegated' : 'ordinary',
+        ...(options.blockerAsker && owner && asker?.generation !== undefined ? { askerCustody: { ...owner, generation: asker.generation } } : {}),
         ...(owner ? { requestedBy: { agentId: asker?.agentId || asker?.label || 'agent', label: asker?.label, jobId: owner.jobId, taskIndex: owner.taskIndex } } : {}),
         relatedConversationIds,
         ...(route ? { route } : {}),
@@ -300,9 +308,9 @@ export class DecisionService {
           answerRoute: 'inbox',
         },
       };
-      const card = await this.cardFor(record);
+      const card = await this.cardFor(record, visibleParent ?? { threadId: input.conversationId, channel: input.channel });
       await this.decisions.insert(record, this.session, card);
-      await this.parentFyiNotifier.notify(record);
+      if (asker) await this.parentFyiNotifier.notify(record, asker);
       const parked = options.parkAsker === false ? false : await this.parkVerifiedAsker(custody, record.id);
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
       return { record, reused: false, startEscalation, card, ...(parked ? { parked: true } : {}) };

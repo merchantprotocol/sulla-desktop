@@ -135,11 +135,11 @@ describe('persistent questions', () => {
   it('keeps identical asks independent across two generations and an ordinary caller', async() => {
     // risk: custody — identical questions in a shared thread cannot park or reuse on behalf of a different caller.
     const f = fixture();
-    const park = vi.fn(async(..._args: any[]) => undefined);
+    const park = vi.fn(async(..._args: any[]) => true);
     const asker = { jobId: custody.jobId, taskIndex: custody.taskIndex, threadId: custody.threadId, jobStatus: 'running', taskStatus: 'running' };
     f.pending.taskForThread.mockResolvedValue(asker);
     f.pending.taskForCustody.mockResolvedValue(asker);
-    const service = f.make(new DecisionAskerWaiter({ park } as any));
+    const service = f.make(new DecisionAskerWaiter({ parkVerified: park } as any));
     const first = await service.requestQuestion({ ...input, askerCustody: custody });
     const next = { ...custody, generation: 2 };
     const second = await service.requestQuestion({ ...input, askerCustody: next });
@@ -164,27 +164,26 @@ describe('persistent questions', () => {
     expect(park).toHaveBeenCalledTimes(3);
   });
   it('parks a delegated asker on a durable wait tied to its decision id', async() => {
-    const f = fixture(); const park = vi.fn(async(..._args: any[]) => undefined);
+    const f = fixture(); const park = vi.fn(async(..._args: any[]) => true);
     f.pending.taskForCustody.mockImplementation(async({ threadId }) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
-    const service = f.make(new DecisionAskerWaiter({ park } as any));
+    const service = f.make(new DecisionAskerWaiter({ parkVerified: park } as any));
     const receipt = await service.requestQuestion({ ...input, askerCustody: custody });
     expect(receipt.parked).toBe(true);
     expect(receipt.record.route).toBeUndefined();
     expect(f.pending.findById).not.toHaveBeenCalled();
     expect(receipt.record.payload).toMatchObject({ askerJobId: 'job-1', askerTaskIndex: '2' });
     expect(park).toHaveBeenCalledOnce();
-    expect(park.mock.calls[0][0]).toBe('job-1');
-    expect(park.mock.calls[0][1]).toBe(2);
-    expect(park.mock.calls[0][2].reason).toContain(receipt.record.id);
+    expect(park.mock.calls[0][0]).toEqual(custody);
+    expect(park.mock.calls[0][1].reason).toContain(receipt.record.id);
   });
   it('wakes a parked ask_user_question task through its durable job mailbox after an answer', async() => {
     const f = fixture(); let taskStatus = 'running'; let waitReason = '';
     f.pending.taskForCustody.mockImplementation(async({ threadId }) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: taskStatus, taskStatus, threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
-    const parking = vi.fn(async(_jobId: string, _taskIndex: number, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked' });
+    const parking = vi.fn(async(_custody: typeof custody, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked'; return true });
     const jobMessages = { send: vi.fn(async() => true) };
     const repository = {
       ...f.pending,
@@ -198,7 +197,7 @@ describe('persistent questions', () => {
     };
     const handler = new LateDecisionAnswerHandler(repository as any, { send: vi.fn() }, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
-      askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
+      askerWaiter: new DecisionAskerWaiter({ parkVerified: parking } as any) });
     const request = await service.requestQuestion({ ...input, askerCustody: custody });
 
     expect(request.record.route).toBeUndefined();
@@ -216,7 +215,7 @@ describe('persistent questions', () => {
       jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } as any);
     const park = vi.fn(async() => { throw new Error('task already ended') });
-    const service = f.make(new DecisionAskerWaiter({ park } as any));
+    const service = f.make(new DecisionAskerWaiter({ parkVerified: park } as any));
     const changed: any[] = [];
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     service.subscribe(record => changed.push(record));

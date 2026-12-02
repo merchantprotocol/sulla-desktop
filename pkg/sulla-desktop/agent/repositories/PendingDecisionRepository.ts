@@ -45,18 +45,19 @@ export class PendingDecisionRepository {
   }
 
   /** Only an exact open question with the same original custody (or no delegated owner) can be reused. */
-  async findOpenQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions' | 'askerCustody'>): Promise<DecisionRecord | undefined> {
+  async findOpenQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions' | 'askerCustody' | 'questionOrigin'>): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`SELECT record FROM human_decisions
       WHERE record->>'kind'='question' AND record#>>'{payload,answerRoute}'='inbox'
         AND record->>'conversationId'=$1 AND record->>'channel'=$2 AND record->>'title'=$3 AND record->'questions'=$4::jsonb
         AND (record->'askerCustody'=$5::jsonb OR ($5::jsonb IS NULL
           AND record->>'askerCustody' IS NULL AND record#>>'{requestedBy,jobId}' IS NULL
           AND record#>>'{payload,askerJobId}' IS NULL AND record#>>'{payload,askerTaskIndex}' IS NULL
-          AND record#>>'{payload,blockerDecision}' IS DISTINCT FROM 'true'))
+          AND record#>>'{payload,blockerDecision}' IS DISTINCT FROM 'true'
+          AND ($6::text IS NULL OR record->>'questionOrigin'='ordinary')))
         AND COALESCE(record->>'attention','') <> 'dismissed'
         AND (COALESCE(record->>'attention','active')='active' OR record->>'answerDelivery' IN ('queued','processing'))
       ORDER BY (record->>'createdAt')::bigint DESC,id DESC LIMIT 1`, [input.conversationId, input.channel, input.title, JSON.stringify(input.questions),
-      input.askerCustody ? JSON.stringify(input.askerCustody) : null]);
+      input.askerCustody ? JSON.stringify(input.askerCustody) : null, input.questionOrigin ?? null]);
     return rows[0]?.record;
   }
 
@@ -186,11 +187,20 @@ export class PendingDecisionRepository {
       [custody.jobId, custody.taskIndex, custody.threadId, custody.generation === undefined ? null : String(custody.generation)]);
   }
 
+  /** Parent pointers are inferred by the job projection; they are proof only for a unique owner. */
+  async parentForDecision(parent: Omit<DecisionAskerCustody, 'generation'>): Promise<AgentJobTaskTarget | null> {
+    return this.findTask(`j.job_id=$1 AND task.ordinality=$2::bigint + 1 AND task.value->>'threadId'=$3
+      AND NOT EXISTS (SELECT 1 FROM agent_job_tasks other WHERE other.thread_id=$3
+        AND (other.job_id, other.task_index) <> ($1, $2::int))`, [parent.jobId, parent.taskIndex, parent.threadId]);
+  }
+
   private async findTask(predicate: string, params: unknown[]): Promise<AgentJobTaskTarget | null> {
     const rows = await this.client.query<AgentJobTaskTarget>(`SELECT j.job_id AS "jobId", j.status AS "jobStatus",
         (task.ordinality - 1)::int AS "taskIndex", task.value->>'status' AS "taskStatus", task.value->>'threadId' AS "threadId",
         j.parent_channel AS "parentChannel", j.parent_thread_id AS "parentThreadId",
-        j.parent_job_id AS "parentJobId", task.value->>'spawnMode' AS "spawnMode",
+        j.parent_job_id AS "parentJobId", j.parent_task_index AS "parentTaskIndex",
+        (j.visibility = 'tab' OR task.value->>'visibility' = 'tab' OR task.value->>'promotedToTab' = 'true') AS visible,
+        (COALESCE(task.value->>'generation','1'))::int AS generation, task.value->>'spawnMode' AS "spawnMode",
         task.value->>'label' AS label, task.value->>'agentId' AS "agentId"
       FROM agent_jobs j CROSS JOIN LATERAL jsonb_array_elements(j.tasks) WITH ORDINALITY AS task(value, ordinality)
       WHERE ${ predicate } LIMIT 1`, params);
@@ -218,7 +228,7 @@ export class PendingDecisionRepository {
       CROSS JOIN LATERAL jsonb_array_elements(job.tasks) task
       WHERE task->>'threadId' IS NOT NULL AND NOT (task->>'threadId')=ANY(parent.path)
     ) UPDATE human_decisions decision SET record=jsonb_set(record,'{relatedConversationIds}',COALESCE(record->'relatedConversationIds','[]'::jsonb) || to_jsonb(family.path))
-      FROM family WHERE decision.record->>'conversationId'=family.id AND NOT COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, [conversationId]);
+      FROM family WHERE decision.record->>'conversationId'=family.id AND NOT decision.record ? 'questionOrigin' AND NOT COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, [conversationId]);
   }
 
   async pendingAnswerTargets(): Promise<{ channel: string; threadId: string }[]> {
@@ -268,7 +278,8 @@ export class PendingDecisionRepository {
       SELECT id,record, (status NOT IN ('answered','approved','denied') AND COALESCE(record->>'attention','') NOT IN ('dismissed','answered') AND
         ((record->>'kind'='question' AND (record->>'attention'='active' OR status IN ('pending','deferred'))) OR
          (record->>'kind'='approval' AND status IN ('pending','deferred') AND (record->>'expiresAt')::bigint > $5))) AS active
-      FROM human_decisions WHERE record->>'conversationId' IN (SELECT id FROM threads) OR COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1
+      FROM human_decisions WHERE record->>'conversationId'=$1
+        OR (NOT record ? 'questionOrigin' AND record->>'conversationId' IN (SELECT id FROM threads)) OR COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1
     ), past AS (
       SELECT id,record FROM scoped WHERE NOT COALESCE(active,false)
         AND ($2::bigint IS NULL OR ((record->>'createdAt')::bigint,id) < ($2::bigint,$3::text))
@@ -317,14 +328,14 @@ export class PendingDecisionRepository {
   }
 
   /** A job answer is saved before the mailbox is touched, so a stopped asker never loses the decision. */
-  async recordJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
+  async recordJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], unavailable = false): Promise<DecisionRecord | undefined> {
     const actor = record.answeredBy ?? { kind: 'human' as const };
     const history = [{ threadId: actor.kind === 'agent' ? actor.threadId : record.route?.chain.at(-1)?.threadId ?? record.conversationId,
       agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human', action: 'answered', at: Date.now(),
       ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}) }];
     const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status='answered',
-      record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery','queued','answers',$2::jsonb,'answeredBy',$3::jsonb) ||
+      record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery',CASE WHEN $9::boolean THEN 'unavailable' ELSE 'queued' END,'answers',$2::jsonb,'answeredBy',$3::jsonb) ||
         CASE WHEN $8::bigint IS NOT NULL THEN jsonb_build_object('settledAt',$8::bigint) ELSE '{}'::jsonb END ||
         CASE WHEN record ? 'route' AND status <> 'answered' THEN jsonb_build_object('route',
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $6::jsonb)) ELSE '{}'::jsonb END,updated_at=NOW()
@@ -334,7 +345,7 @@ export class PendingDecisionRepository {
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($3::jsonb->>'kind'='human' OR ($5::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$5 AND record#>>ARRAY['route','chain',$5::text,'threadId']=$7)) RETURNING record`,
-    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null]);
+    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', record.settledAt ?? null, unavailable]);
     return rows[0]?.record;
   }
 

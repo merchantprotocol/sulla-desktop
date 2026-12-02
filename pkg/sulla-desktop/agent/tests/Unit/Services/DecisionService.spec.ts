@@ -301,6 +301,7 @@ describe('DecisionService', () => {
       status: 'answered', attention: 'answered', createdAt: 1, expiresAt: 10,
       answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
       questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+      askerCustody: { jobId: 'asker-job', taskIndex: 0, threadId: 'child-thread', generation: 1 },
       payload: { answerRoute: 'inbox', askerJobId: 'asker-job', askerTaskIndex: '0' },
       route: { authority: 'any', holderIndex: 0, chain: [{ threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' }, { threadId: 'root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' }], history: [] },
     };
@@ -309,7 +310,7 @@ describe('DecisionService', () => {
       expireOpenDecisions: vi.fn(async() => []),
       answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [stored]),
       recordJobAnswer: vi.fn(async() => { stored = { ...stored, answerDelivery: 'queued' }; return stored }),
-      taskForThread: vi.fn(async() => null),
+      taskForCustody: vi.fn(async() => ({ jobId: 'asker-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked' })),
       markJobAnswerDelivered: vi.fn(async() => { stored = { ...stored, answerDelivery: 'delivered' }; return true }),
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
