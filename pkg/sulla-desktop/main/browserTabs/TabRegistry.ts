@@ -92,16 +92,27 @@ export class TabRegistry {
     return best?.assetId ?? null;
   }
 
-  /** Close oldest agent tabs until we're under the cap. No-op if under. */
-  private enforceCap(): void {
+  /** Plan safe evictions before creating a tab so a refused open has no side effects. */
+  private planAgentTabEvictions(caller?: TabCaller): TabRecord[] {
     const agentTabs = [...this.records.values()]
       .filter(t => t.origin === 'agent')
-      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
-    const overflow = agentTabs.length - MAX_AGENT_TABS;
-    if (overflow <= 0) return;
-    for (const t of agentTabs.slice(0, overflow)) {
+      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt || a.createdAt - b.createdAt);
+    const overflow = agentTabs.length + 1 - MAX_AGENT_TABS;
+    if (overflow <= 0) return [];
+
+    const accessible = agentTabs.filter(tab =>
+      this.accessPolicy.canAccess(tab, caller, this.tabOpeners.get(tab.assetId) ?? new Set<string>()),
+    );
+    if (accessible.length < overflow) {
+      throw new Error('Cannot open another browser tab: no tab owned by this caller can be safely evicted. Close one of your tabs and retry.');
+    }
+    return accessible.slice(0, overflow);
+  }
+
+  private enforceCap(evictions: TabRecord[], caller?: TabCaller): void {
+    for (const t of evictions) {
       console.log(`[TabRegistry] evicting agent tab ${ t.assetId } (oldest, over cap ${ MAX_AGENT_TABS })`);
-      this.close(t.assetId);
+      this.close(t.assetId, caller);
     }
   }
 
@@ -191,6 +202,8 @@ export class TabRegistry {
       return existing;
     }
 
+    const evictions = (input.origin ?? 'agent') === 'agent' ? this.planAgentTabEvictions(input.caller) : [];
+
     // Create a new WebContentsView keyed by the SAME assetId as the map.
     // No human-pane layout exists yet: pass an empty rectangle and let the
     // manager fall back to this tab's agent viewport. Until focused, the
@@ -207,11 +220,12 @@ export class TabRegistry {
       createdAt:      Date.now(),
       lastAccessedAt: Date.now(),
     };
+
     if (input.owner) this.owners.set(input.assetId, { ...input.owner });
     this.records.set(input.assetId, record);
     if (activate) this.activeAssetId = input.assetId;
     this.rememberCallerTab(input.caller, input.assetId);
-    if (record.origin === 'agent') this.enforceCap();
+    if (record.origin === 'agent') this.enforceCap(evictions, input.caller);
     this.notify();
     return record;
   }

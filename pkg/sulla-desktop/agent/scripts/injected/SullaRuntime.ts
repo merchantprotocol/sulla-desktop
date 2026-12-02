@@ -37,6 +37,28 @@ export function buildSullaRuntimeScript(): string {
     if (inp.hasAttribute('data-sulla-credential-field')) knownCredentialFields.add(inp);
     return knownCredentialFields.has(inp);
   }
+  function isSensitiveField(field, redactAllFields) {
+    return redactAllFields === true || isPasswordField(field) || isCredentialField(field);
+  }
+  function sensitiveFieldValues(redactAllFields) {
+    var values = [];
+    var fields = document.querySelectorAll('input, textarea, select');
+    for (var i = 0; i < fields.length; i++) {
+      var field = fields[i];
+      var value = String(field.value || '');
+      if (value && isSensitiveField(field, redactAllFields)) values.push(value);
+    }
+    return values.sort(function(a, b) { return b.length - a.length; });
+  }
+  function redactSensitiveText(value, redactAllFields) {
+    var text = String(value || '');
+    var values = sensitiveFieldValues(redactAllFields);
+    for (var i = 0; i < values.length; i++) text = text.split(values[i]).join('[hidden]');
+    return text;
+  }
+  function safeFieldValue(field, redactAllFields) {
+    return isSensitiveField(field, redactAllFields) ? '[hidden]' : (field.value || '');
+  }
   try {
     var passwordFieldObserver = new MutationObserver(function(records) {
       for (var i = 0; i < records.length; i++) {
@@ -517,12 +539,10 @@ export function buildSullaRuntimeScript(): string {
         }
         if (!label) label = inp.getAttribute('placeholder') || inp.getAttribute('aria-label') || '';
         var fieldType = String(inp.type || inp.tagName.toLowerCase()).toLowerCase();
-        var passwordField = isPasswordField(inp);
-        var credentialField = isCredentialField(inp);
         fields.push({
           name: inp.name || inp.id || '',
           type: fieldType,
-          value: passwordField || credentialField ? '[hidden]' : (inp.value || ''),
+          value: safeFieldValue(inp, false),
           label: label.substring(0, 100),
           required: inp.required,
           handle: inp.getAttribute('data-sulla-handle') || null
@@ -556,6 +576,7 @@ export function buildSullaRuntimeScript(): string {
     var maxTokens = opts.maxTokens || 5000;
     var interactiveOnly = opts.interactiveOnly || false;
     var includeText = opts.includeText !== false;
+    var redactAllFields = opts.redactAllFields === true;
 
     var SKIP = { SCRIPT:1, STYLE:1, NOSCRIPT:1, SVG:1, PATH:1, BR:1 };
     var LANDMARK = { NAV:1, MAIN:1, HEADER:1, FOOTER:1, ASIDE:1, SECTION:1, ARTICLE:1 };
@@ -567,7 +588,7 @@ export function buildSullaRuntimeScript(): string {
     function walk(node, depth) {
       if (tokens >= maxTokens) return;
       if (node.nodeType === 3) {
-        var txt = (node.textContent || '').trim();
+        var txt = redactSensitiveText(node.textContent || '', redactAllFields).trim();
         if (txt.length > 2 && includeText) {
           var line = indent(depth) + '"' + txt.substring(0, 80) + '"';
           addLine(line, depth);
@@ -580,6 +601,7 @@ export function buildSullaRuntimeScript(): string {
       if (SKIP[tag]) return;
       if (!isVisible(node)) return;
       if (node.getAttribute('aria-hidden') === 'true') return;
+      var sensitiveField = /^(INPUT|TEXTAREA|SELECT)$/.test(tag) && isSensitiveField(node, redactAllFields);
 
       var isInteractive = INTERACTIVE[tag] || node.getAttribute('role') === 'button' || node.getAttribute('tabindex') != null || node.getAttribute('onclick') != null;
       var isLandmark = LANDMARK[tag] || tag === 'FORM' || tag.charAt(0) === 'H' && tag.length === 2;
@@ -595,7 +617,9 @@ export function buildSullaRuntimeScript(): string {
       var id = node.id ? '#' + node.id : '';
       var text = '';
       if (isInteractive || isLandmark) {
-        text = (node.innerText || '').trim().substring(0, 60);
+        text = sensitiveField
+          ? '[hidden]'
+          : redactSensitiveText(node.innerText || '', redactAllFields).trim().substring(0, 60);
       }
       var extra = '';
       if (tag === 'INPUT') extra = ' type=' + (node.type || 'text') + (node.placeholder ? ' placeholder="' + node.placeholder.substring(0, 30) + '"' : '');
@@ -605,6 +629,9 @@ export function buildSullaRuntimeScript(): string {
       if (isInteractive) { stats.interactiveCount++; line += ' {i}'; }
       addLine(line, depth);
 
+      // A textarea/select can expose its current value as descendant text.
+      // Preserve the control in the tree, but never serialize sensitive child text.
+      if (sensitiveField) return;
       var kids2 = node.children;
       for (var j = 0; j < kids2.length; j++) walk(kids2[j], depth + 1);
     }

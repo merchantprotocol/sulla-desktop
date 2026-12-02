@@ -40,11 +40,8 @@ export class ClickElementWorker extends BaseTool {
       let tree = '';
       let stats: any = {};
       try {
-        const raw = await result.bridge.execInPage(
-          'window.__sulla ? window.__sulla.dehydrate({ maxTokens: 4000 }) : null',
-        );
-        if (raw && typeof raw === 'object') {
-          const d = raw as any;
+        const d = await result.bridge.getDehydratedSnapshot(4000);
+        if (d) {
           tree = d.tree || '';
           stats = d.stats || {};
         }

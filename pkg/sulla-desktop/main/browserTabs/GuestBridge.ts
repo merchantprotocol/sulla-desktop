@@ -122,6 +122,19 @@ export class GuestBridge {
     return String((await this.call('getActionableMarkdown', this.credentialGuard.isCredentialFilledDocument())) || '');
   }
 
+  async getDehydratedSnapshot(maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
+    const options = {
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      redactAllFields: this.credentialGuard.isCredentialFilledDocument(),
+    };
+    const result = await this.execInPage(
+      `window.__sulla ? window.__sulla.dehydrate(${ JSON.stringify(options) }) : null`,
+    );
+    return result && typeof result === 'object' && !Array.isArray(result)
+      ? result as { tree?: string; stats?: Record<string, unknown> }
+      : null;
+  }
+
   async getPageText(): Promise<string> {
     return String((await this.call('getPageText', this.credentialGuard.isCredentialFilledDocument())) || '');
   }

@@ -83,7 +83,11 @@ export class BrowserTabWorker extends BaseTool {
     const active = input.active === true;
     // Remember the tab as this caller's own: browser tools called without an
     // assetId act here, not on whatever the human has in front of them.
-    tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
+    try {
+      tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
+    } catch (error) {
+      return { successBoolean: false, responseString: (error as Error).message };
+    }
     if (active) tabRegistry.requestActivation(assetId, caller);
 
     return await this.readPageState(assetId, title, url, caller);
@@ -107,11 +111,8 @@ export class BrowserTabWorker extends BaseTool {
       // Try to get a dehydrated DOM tree (the agent's preferred format).
       let tree = '';
       let stats: any = {};
-      const raw = await bridge.execInPage(
-        'window.__sulla ? window.__sulla.dehydrate({ maxTokens: 4000 }) : null',
-      );
-      if (raw && typeof raw === 'object') {
-        const d = raw as any;
+      const d = await bridge.getDehydratedSnapshot(4000);
+      if (d) {
         tree = d.tree || '';
         stats = d.stats || {};
       }

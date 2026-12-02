@@ -13,8 +13,12 @@ import { GetFormValuesWorker } from '../../../tools/browser/form';
 import { ExecInPageWorker } from '../../../tools/browser/exec';
 import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
 import { GetPageTextWorker } from '../../../tools/browser/text';
+import { BrowserTabWorker } from '../../../tools/browser/tab';
+import { ClickElementWorker } from '../../../tools/browser/click';
+import { SetFieldWorker } from '../../../tools/browser/fill';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
+import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
 import { TabFillSingleFlight } from '../../../../main/startup/TabFillSingleFlight';
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
@@ -22,9 +26,11 @@ import { buildGuestBridgeScript } from '../../../scripts/injected/GuestBridgePre
 
 const SYNTHETIC_USERNAME = 'synthetic-user-49f5@example.test';
 const SYNTHETIC_PASSWORD = 'synthetic-password-83cd-never-transcript';
+const SYNTHETIC_OTHER_FIELD = 'synthetic-other-field-39ba-never-transcript';
 const TAB_ID = 'credential-egress-test';
 
 const bridgeSlot = vi.hoisted(() => ({ bridge: null as GuestBridge | null }));
+const tabViewSlot = vi.hoisted(() => ({ webContents: null as any, views: new Map<string, any>() }));
 vi.mock('../../../tools/browser/resolve_bridge', () => ({
   resolveBridge: async(_assetId: string, _caller: unknown) => ({ bridge: bridgeSlot.bridge, assetId: TAB_ID }),
   isBridgeResolved: (result: unknown) => !!result && typeof result === 'object' && 'bridge' in result,
@@ -33,6 +39,14 @@ vi.mock('../../../tools/browser/screenshot_store', () => ({
   LIVE_VIEW_NOTE: '',
   saveScreenshot: vi.fn(),
 }));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
+  createView: (assetId: string) => tabViewSlot.views.set(assetId, tabViewSlot.webContents),
+  destroyView: (assetId: string) => tabViewSlot.views.delete(assetId),
+  getWebContents: (assetId: string) => tabViewSlot.views.get(assetId) ?? null,
+  wakeView: vi.fn(),
+  agentScreenshots: { capture: vi.fn() },
+  beginTabCapture: vi.fn(),
+}) } }));
 
 class SyntheticWebContents extends EventEmitter {
   readonly window: any;
@@ -43,7 +57,7 @@ class SyntheticWebContents extends EventEmitter {
   constructor(url = 'http://example.test/login') {
     super();
     this.currentUrl = new URL(url);
-    const parsed = parseHTML('<html><head><title>Test sign in</title></head><body><form><label for="username">Email</label><input id="username" name="username" type="email"><label for="password">Password</label><input id="password" name="password" type="password"><button type="submit">Sign in</button></form></body></html>');
+    const parsed = parseHTML(`<html><head><title>Test sign in</title></head><body><form><label for="username">Email</label><input id="username" name="username" type="email"><label for="password">Password</label><input id="password" name="password" type="password"><textarea id="credential-textarea">${ SYNTHETIC_OTHER_FIELD }</textarea><button type="submit">Sign in</button></form></body></html>`);
     this.window = parsed.window;
     this.document = parsed.document;
     this.window.window = this.window;
@@ -149,14 +163,20 @@ describe('credential-filled browser tool egress', () => {
   let bridge: GuestBridge;
 
   beforeEach(() => {
+    for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
+    tabViewSlot.views.clear();
     webContents = new SyntheticWebContents();
+    tabViewSlot.webContents = webContents;
     bridge = createBridge(webContents);
     bridgeSlot.bridge = bridge;
   });
 
   afterEach(() => {
+    for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     webContents?.removeAllListeners();
     bridgeSlot.bridge = null;
+    tabViewSlot.webContents = null;
+    tabViewSlot.views.clear();
   });
 
   // risk: sign-in — vault-filled values must never appear in agent tool output.
@@ -168,22 +188,30 @@ describe('credential-filled browser tool egress', () => {
     expect(fill).toMatchObject({ allowed: true, filled: true });
     expect(webContents.document.querySelector('#username').value).toBe(SYNTHETIC_USERNAME);
     expect(webContents.document.querySelector('#password').value).toBe(SYNTHETIC_PASSWORD);
+    const runtimeForms = await webContents.executeJavaScript('window.__sulla.forms()');
+    const runtimeLoginFields = runtimeForms[0].fields.filter((field: any) => ['username', 'password'].includes(field.name));
 
     const form = await callWorker(new GetFormValuesWorker(), {});
     const snapshot = await callWorker(new GetPageSnapshotWorker(), { mode: 'full' });
     const dehydrated = await callWorker(new GetPageSnapshotWorker(), { mode: 'dehydrated' });
+    const tabState = await callWorker(new BrowserTabWorker(), { action: 'upsert', url: 'http://example.test/login', active: false });
+    const markdown = await bridge.getActionableMarkdown();
+    const buttonHandle = markdown.match(/\*\*(@btn-[^*]+)\*\*/)![1];
+    const clicked = await callWorker(new ClickElementWorker(), { handle: buttonHandle });
+    const fieldSet = await callWorker(new SetFieldWorker(), { handle: '@field-username', value: 'synthetic-safe-value', submit: true });
     const text = await callWorker(new GetPageTextWorker(), {});
     const html = await bridge.getPageHtml();
     const reader = await bridge.getReaderContent();
-    const runtimeForms = await webContents.executeJavaScript('window.__sulla.forms()');
     const evalJs = await callWorker(new ExecInPageWorker(), { code: "document.querySelector('input[type=password]').value" });
-    const outputs = JSON.stringify({ form, snapshot, dehydrated, text, html, reader, runtimeForms, evalJs });
+    const outputs = JSON.stringify({ form, snapshot, dehydrated, tabState, clicked, fieldSet, text, html, reader, evalJs });
 
     expect(outputs).not.toContain(SYNTHETIC_PASSWORD);
     expect(outputs).not.toContain(SYNTHETIC_USERNAME);
+    expect(outputs).not.toContain(SYNTHETIC_OTHER_FIELD);
     expect(form.responseString).toContain('[hidden]');
     expect(html).toContain('value="[hidden]"');
-    expect(JSON.stringify(runtimeForms)).not.toContain(SYNTHETIC_PASSWORD);
+    expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_PASSWORD);
+    expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_USERNAME);
     expect(reader?.title).not.toContain(SYNTHETIC_USERNAME);
     expect(evalJs.responseString).toContain('blocked for a document filled by the vault');
     expect(evalJs.successBoolean).toBe(false);

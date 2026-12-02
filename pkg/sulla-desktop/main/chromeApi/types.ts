@@ -202,6 +202,8 @@ export interface WebRequestDetails {
   method:    string;
   frameId?:  number;
   tabId?:    string;
+  /** Electron's originating WebContents; used to scope process-wide request events to caller-owned tabs. */
+  webContentsId?: number;
   type?:     string;
   timeStamp: number;
 }
