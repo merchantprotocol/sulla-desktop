@@ -4,6 +4,7 @@
 
 import type { AgentJobCheckin } from '../database/models/AgentJobMessagingModel';
 import type { AgentJob, AgentJobTask } from '../tools/agents/jobRegistry';
+import { contractFooter, normalizeContract } from '../tools/agents/contract';
 
 const compact = (value: string | undefined, limit: number): string | undefined => {
   if (!value) return undefined;
@@ -49,4 +50,15 @@ export function agentRestartResumePacket(job: AgentJob, task: AgentJobTask, task
   }
   lines.push('Preserve the original contract and call return_result exactly once when finished.');
   return lines.join('\n');
+}
+
+/** Original assignment for a durable queued task that had no runner before restart. */
+export function agentQueuedTaskPacket(job: AgentJob, task: AgentJobTask, taskIndex: number): string {
+  return [
+    '[Queued agent task recovery]',
+    `Start the original queued job ${ job.jobId }, task ${ taskIndex } (${ compact(task.label, 180) ?? task.agentId }).`,
+    'This task had not started before the app restarted. Use its original assignment below; do not assume any prior work or completion.',
+    task.prompt,
+    contractFooter({ jobId: job.jobId, contract: normalizeContract(task.contract), visibility: 'hidden' }),
+  ].join('\n\n');
 }

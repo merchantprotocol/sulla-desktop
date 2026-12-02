@@ -7,6 +7,7 @@ import { PostgresConnection } from '@sulla/foundation/postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
+import type { QueuedAgentTaskIdentity } from '../../../app/ValueObjects/AgentTaskQueueOrder';
 import { AgentJobChildrenQuery } from '../../../app/Repositories/AgentJobChildrenQuery';
 import { AgentJobRetentionRepository } from '../../../app/Repositories/AgentJobRetentionRepository';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
@@ -57,6 +58,72 @@ dbDescribe('AgentJobRepository', () => {
     expect(claims.find(Boolean)).toMatchObject({ generation: 2 });
     expect(await database.query(`SELECT generation, result, completion FROM agent_job_result_history WHERE job_id = $1`, [input.jobId]))
       .toEqual([expect.objectContaining({ generation: 1, result: { answer: 1 }, completion: expect.objectContaining({ output: 'first' }) })]);
+  });
+
+  it('persists the container FIFO across repository reads and excludes VM tasks from its container count', async() => {
+    // risk: restart/liveness — a process-local queue must not erase accepted work or count VM tasks as containers.
+    const makeQueued = (jobId: string, createdAt: number, runLocation: 'vm' | 'container'): AgentJob => ({
+      ...job(jobId, createdAt), tasks: [{ agentId: 'worker', label: jobId, prompt: 'work', status: 'queued', runLocation }],
+    });
+    const old = makeQueued('cap-queue-old', 100, 'container');
+    const newest = makeQueued('cap-queue-new', 300, 'container');
+    const vm = makeQueued('cap-queue-vm', 200, 'vm');
+    const runningContainer = job('cap-running-container', 400);
+    runningContainer.tasks[0] = { ...runningContainer.tasks[0], runLocation: 'container' };
+    const runningVm = job('cap-running-vm', 500);
+    runningVm.tasks[0] = { ...runningVm.tasks[0], runLocation: 'vm' };
+    await Promise.all([old, newest, vm, runningContainer, runningVm].map(value => repository.insertJob(value)));
+
+    expect(await repository.queuedAgentTasks()).toEqual([
+      { jobId: old.jobId, taskIndex: 0, createdAt: 100 },
+      { jobId: vm.jobId, taskIndex: 0, createdAt: 200 },
+      { jobId: newest.jobId, taskIndex: 0, createdAt: 300 },
+    ]);
+    expect(await repository.countRunningContainerTasks()).toBe(1);
+    expect((await repository.job(old.jobId))?.tasks[0]).toMatchObject({ status: 'queued', runLocation: 'container' });
+  });
+
+  it('keyset-pages every queued never-started container task in durable FIFO order', async() => {
+    // risk: restart recovery silently strands queued container jobs after the first bounded job-list page.
+    const makeQueued = (jobId: string, taskCount = 1, runLocation: 'vm' | 'container' = 'container', startedAt?: number): AgentJob => {
+      const base = job(jobId, 100);
+      return {
+        ...base,
+        taskCount,
+        tasks: Array.from({ length: taskCount }, (_, index) => ({
+          ...base.tasks[0], label: `${ jobId }-${ index }`, status: 'queued' as const, runLocation,
+          ...(startedAt !== undefined ? { startedAt } : {}),
+        })),
+      };
+    };
+    const values = [
+      makeQueued('queued-batch', 2),
+      makeQueued('queued-c'),
+      makeQueued('queued-d'),
+      makeQueued('queued-vm', 1, 'vm'),
+      makeQueued('queued-started', 1, 'container', 90),
+    ];
+    await Promise.all(values.map(value => repository.insertJob(value)));
+
+    const recovered: QueuedAgentTaskIdentity[] = [];
+    let after: QueuedAgentTaskIdentity | undefined;
+    let pages = 0;
+    for (;;) {
+      const page = await repository.queuedNeverStartedContainerTasksPage(after, 2, 200);
+      if (!page.length) break;
+      pages++;
+      recovered.push(...page);
+      after = page[page.length - 1];
+      if (page.length < 2) break;
+    }
+
+    expect(pages).toBe(2);
+    expect(recovered.map(task => `${ task.jobId }#${ task.taskIndex }`)).toEqual([
+      'queued-batch#0',
+      'queued-c#0',
+      'queued-d#0',
+      'queued-batch#1',
+    ]);
   });
 
   it('reports open child work, including a child blocked on an unanswered question, and ignores settled children', async() => {
@@ -147,7 +214,7 @@ dbDescribe('AgentJobRepository', () => {
     const healthy = job('list-sparse-healthy', base - 2_000);
     for (const input of [live, done, healthy]) await repository.insertJob(input);
     await repository.complete({ ...done, status: 'completed', finishedAt: Date.now() });
-    const kept = { agentId: 'worker', label: 'second', prompt: 'work', status: 'running', result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } };
+    const kept = { agentId: 'worker', label: 'second', prompt: 'work', threadId: 'list-live-thread', status: 'running', result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } };
     await database.query('UPDATE agent_jobs SET tasks = $2::jsonb, task_count = 2 WHERE job_id = ANY($1::text[])',
       [[live.jobId, done.jobId], JSON.stringify([null, kept])]);
 
@@ -155,16 +222,16 @@ dbDescribe('AgentJobRepository', () => {
     expect(listed.map(row => row.jobId)).toEqual([live.jobId, done.jobId, healthy.jobId]);
     for (const row of listed.slice(0, 2)) {
       expect(row.tasks).toHaveLength(2);
-      // The gap stays at index 0 as an entry without fields; the real task stays at index 1.
-      expect(row.tasks[0]).toMatchObject({ agentId: null, label: null, status: null });
-      expect(row.tasks[1]).toMatchObject({ agentId: 'worker', label: 'second', status: 'running' });
+      // A JSON null stays a sparse slot; the real task and its thread stay at index 1.
+      expect(row.tasks[0]).toBeNull();
+      expect(row.tasks[1]).toMatchObject({ agentId: 'worker', label: 'second', threadId: 'list-live-thread', status: 'running' });
       expect(row.tasks[1]).not.toHaveProperty('result');
     }
     expect(listed[2].tasks).toEqual([expect.objectContaining({ agentId: 'worker', label: 'lane', status: 'running' })]);
     // Startup recovery and the active-work readers use the same query without finished jobs.
     const active = await repository.activeJobs();
     expect(active.map(row => row.jobId)).toEqual([live.jobId, healthy.jobId]);
-    expect(active.find(row => row.jobId === live.jobId)?.tasks[0].threadId).toBe('list-live-thread');
+    expect(active.find(row => row.jobId === live.jobId)?.tasks[1].threadId).toBe('list-live-thread');
   });
 
   it('loads only the requested thread lineage for the subagent directory', async() => {

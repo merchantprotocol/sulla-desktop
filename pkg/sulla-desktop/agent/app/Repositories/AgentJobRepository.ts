@@ -8,6 +8,7 @@ import { Repository } from '@sulla/foundation';
 
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 import { AgentJob as AgentJobModel } from '../Models/AgentJob';
+import { AgentTaskQueueOrder, type QueuedAgentTaskIdentity } from '../ValueObjects/AgentTaskQueueOrder';
 import type { AgentJob, AgentJobResult, AgentJobTask, OrphanedChildNotice } from '../../tools/agents/jobRegistry';
 
 const JOB_SELECT_COLUMNS = `job_id, status, created_at, finished_at, task_count, results, tasks, error,
@@ -17,6 +18,7 @@ const JOB_SELECT_COLUMNS = `job_id, status, created_at, finished_at, task_count,
 
 export class AgentJobRepository extends Repository<AgentJobModel> {
   protected readonly model = AgentJobModel;
+  private readonly taskQueueOrder = new AgentTaskQueueOrder();
 
   map(row: Record<string, any>): AgentJob {
     return {
@@ -360,6 +362,59 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
             AND (child.parent_task_index IS NULL OR child.parent_task_index = task.task_index)
         )`);
     return Number(row?.count) || 0;
+  }
+
+  /** Live container-backed hidden tasks; VM tasks are intentionally outside the container cap. */
+  async countRunningContainerTasks(): Promise<number> {
+    const row = await this.connection.first(`SELECT count(*)::int AS count
+      FROM agent_job_tasks task
+      JOIN agent_jobs job ON job.job_id = task.job_id
+      WHERE task.task_status = 'running'
+        AND COALESCE(job.visibility, 'hidden') <> 'tab'
+        AND task.run_location = 'container'`);
+    return Number(row?.count) || 0;
+  }
+
+  /** Durable admission queue order, independent of in-memory admission waiters. */
+  async queuedAgentTasks(): Promise<Array<{ jobId: string; taskIndex: number; createdAt: number }>> {
+    const rows = await this.connection.select(`SELECT task.job_id, task.task_index,
+        floor(extract(epoch from job.created_at) * 1000)::bigint AS created_at_ms
+      FROM agent_job_tasks task
+      JOIN agent_jobs job ON job.job_id = task.job_id
+      WHERE task.task_status = 'queued'
+        AND job.status IN ('running', 'parked')
+        AND COALESCE(job.visibility, 'hidden') <> 'tab'
+      ORDER BY created_at_ms ASC, task.task_index ASC, task.job_id ASC`);
+    return rows.map(row => ({ jobId: String(row.job_id), taskIndex: Number(row.task_index), createdAt: Number(row.created_at_ms) || 0 }));
+  }
+
+  /** Keyset page for startup recovery; reads normalized task columns, never the job tasks JSON. */
+  async queuedNeverStartedContainerTasksPage(
+    after: QueuedAgentTaskIdentity | undefined,
+    limit: number,
+    createdBefore: number,
+  ): Promise<QueuedAgentTaskIdentity[]> {
+    const pageSize = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 128;
+    const rows = await this.connection.select(`SELECT task.job_id, task.task_index,
+        floor(extract(epoch from job.created_at) * 1000)::bigint AS created_at_ms
+      FROM agent_job_tasks task
+      JOIN agent_jobs job ON job.job_id = task.job_id
+      WHERE task.task_status = 'queued'
+        AND task.started_at_ms IS NULL
+        AND task.run_location = 'container'
+        AND job.status IN ('running', 'parked')
+        AND COALESCE(job.visibility, 'hidden') <> 'tab'
+        AND job.created_at <= to_timestamp($4::double precision / 1000.0)
+        AND ($1::bigint IS NULL OR
+          (floor(extract(epoch from job.created_at) * 1000)::bigint, task.task_index, task.job_id)
+            > ($1::bigint, $2::integer, $3::text))
+      ORDER BY created_at_ms ASC, task.task_index ASC, task.job_id ASC
+      LIMIT $5::integer`, [after?.createdAt ?? null, after?.taskIndex ?? null, after?.jobId ?? null, createdBefore, pageSize]);
+    return this.taskQueueOrder.sort(rows.map(row => ({
+      jobId: String(row.job_id),
+      taskIndex: Number(row.task_index),
+      createdAt: Number(row.created_at_ms) || 0,
+    })));
   }
 
   /**

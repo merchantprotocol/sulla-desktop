@@ -205,6 +205,7 @@ export const getJobsForList = (...args: Parameters<typeof agentJobProvider.servi
 export const getLiveJobsForRoster = (...args: Parameters<typeof agentJobProvider.service.getLiveJobsForRoster>) => agentJobProvider.service.getLiveJobsForRoster(...args);
 export const getRunningWorkerCount = () => agentJobProvider.service.runningWorkerCount();
 export const getBudgetWorkerCount = () => agentJobProvider.service.budgetWorkerCount();
+export const getRunningContainerWorkerCount = () => agentJobProvider.service.runningContainerWorkerCount();
 export const parkJobTask = (...args: Parameters<typeof agentJobProvider.service.parkJobTask>) => agentJobProvider.service.parkJobTask(...args);
 export const resumeParkedJob = (...args: Parameters<typeof agentJobProvider.service.resumeParkedJob>) => agentJobProvider.service.resumeParkedJob(...args);
 export const completeJob = (...args: Parameters<typeof agentJobProvider.service.completeJob>) => agentJobProvider.service.completeJob(...args);
