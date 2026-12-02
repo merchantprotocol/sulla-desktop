@@ -37,6 +37,7 @@ class MemorySettings implements ConversationServerA2aCursorSettings {
 class FakeCloud implements ConversationServersA2aChannelSource, ConversationServersA2aMessageSource {
   readonly channelRows = new Map<string, ConversationServersA2aMessage[]>();
   readonly pagedChannels: string[] = [];
+  threadRootFetchCount = 0;
   remoteChannelAgents: Array<{ registrationId: string; localAgentId: string; displayName: string }> = [];
   channelAgentFailuresRemaining = 0;
 
@@ -81,6 +82,7 @@ class FakeCloud implements ConversationServersA2aChannelSource, ConversationServ
   }
 
   async getThreadRoot(_serverId: string, channelId: string, threadRootId: string): Promise<ConversationServersA2aMessage | null> {
+    this.threadRootFetchCount++;
     return (this.channelRows.get(channelId) ?? []).find(row => row.id === threadRootId) ?? null;
   }
 }
@@ -245,6 +247,29 @@ describe('Human messages in conversation channels', () => {
 
     expect(sink.enqueued).toHaveLength(1);
     expect(sink.enqueued[0]).toMatchObject({ cloudMessageId: 'new-human-reply', threadRootId: 'old-agent-root', recipientLocalAgentId: 'sulla' });
+  });
+
+  it('ignores a system-rooted thread, advances the cursor, and does not retry root lookup', async() => { // risk: listener availability; system-authored threads must not hold the channel cursor or wake an agent
+    const { cloud, sink, lines, listener, cursors } = build();
+    await listener.onConnected();
+    cloud.post('general', 'system-root', {
+      kind: 'system', authorKind: 'system', systemKind: 'a2a_hop_limit', maxHops: 10,
+      body: 'Agent response stopped at the hop limit.',
+    });
+    cloud.post('general', 'system-root-reply', { threadRootId: 'system-root', body: '@writer please continue this thread' });
+
+    await listener.onChannelChanged('general');
+
+    expect(sink.enqueued).toHaveLength(0);
+    expect(await cursors.load('server-1', 'general')).toBe(2);
+    expect(cloud.threadRootFetchCount).toBe(1);
+    expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
+
+    await listener.onChannelChanged('general');
+
+    expect(await cursors.load('server-1', 'general')).toBe(2);
+    expect(cloud.threadRootFetchCount).toBe(1);
+    expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
   });
 
   it('resolves a pre-baseline human root before routing an agent row in that thread', async() => { // risk: agent wake; a human-rooted thread must remain display-only across the first-watch baseline

@@ -18,6 +18,8 @@ interface HumanThreadState {
   agentRoots: Array<{ threadRootId: string; registrationId: string }>;
   /** Thread roots a person authored; agent rows in them are display-only. */
   humanRoots: string[];
+  /** Roots whose author is neither a person nor a dispatchable agent; every reply stays display-only. */
+  nonDispatchingRoots: string[];
 }
 
 const PREFIX = 'conversationServersHumanThreads';
@@ -25,11 +27,11 @@ const DEFAULT_MAX_ENTRIES = 512;
 
 /**
  * Persists, per Cloud channel or agent DM, what the human-message path must remember across restarts:
- * reply grants (agent may answer only in a thread it was delivered), agent-authored roots, and
- * human-authored roots. Each list is a bounded most-recent window.
+ * reply grants (agent may answer only in a thread it was delivered), agent-authored roots,
+ * human-authored roots, and non-dispatching roots. Each list is a bounded most-recent window.
  */
 export class ConversationServersHumanThreadRepository {
-  private readonly locks = new Map<string, Promise<void>>();
+  private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly settings: ConversationServerA2aCursorSettings = SullaSettingsModel,
@@ -74,29 +76,44 @@ export class ConversationServersHumanThreadRepository {
     return (await this.load(serverId, channelId)).humanRoots.includes(threadRootId);
   }
 
-  private async update(serverId: string, channelId: string, change: (state: HumanThreadState) => void): Promise<void> {
+  /** Remember a root as display-only, returning true only when it was newly recorded. */
+  async rememberNonDispatchingRoot(serverId: string, channelId: string, threadRootId: string): Promise<boolean> {
+    return this.update(serverId, channelId, state => {
+      if (state.nonDispatchingRoots.includes(threadRootId)) return false;
+      state.nonDispatchingRoots = [...state.nonDispatchingRoots, threadRootId];
+      return true;
+    });
+  }
+
+  async isNonDispatchingRoot(serverId: string, channelId: string, threadRootId: string): Promise<boolean> {
+    return (await this.load(serverId, channelId)).nonDispatchingRoots.includes(threadRootId);
+  }
+
+  private async update<T>(serverId: string, channelId: string, change: (state: HumanThreadState) => T): Promise<T> {
     const key = this.key(serverId, channelId);
     const previous = this.locks.get(key) ?? Promise.resolve();
     const next = previous.then(async() => {
       const state = await this.load(serverId, channelId);
-      change(state);
+      const result = change(state);
       const limit = Math.max(1, Math.floor(this.maxEntries));
       await this.settings.set(key, {
         grants: state.grants.slice(-limit),
         agentRoots: state.agentRoots.slice(-limit),
         humanRoots: state.humanRoots.slice(-limit),
+        nonDispatchingRoots: state.nonDispatchingRoots.slice(-limit),
       }, 'json');
+      return result;
     });
     const settled = next.catch(() => undefined);
     this.locks.set(key, settled);
-    try { await next } finally {
+    try { return await next } finally {
       if (this.locks.get(key) === settled) this.locks.delete(key);
     }
   }
 
   private async load(serverId: string, channelId: string): Promise<HumanThreadState> {
     let raw = await this.settings.get(this.key(serverId, channelId), null);
-    if (raw === null || raw === undefined) return { grants: [], agentRoots: [], humanRoots: [] };
+    if (raw === null || raw === undefined) return { grants: [], agentRoots: [], humanRoots: [], nonDispatchingRoots: [] };
     if (typeof raw === 'string') {
       try { raw = JSON.parse(raw) } catch { throw new Error('Invalid persisted human thread state') }
     }
@@ -111,7 +128,8 @@ export class ConversationServersHumanThreadRepository {
       return !!root && text(root.threadRootId) && text(root.registrationId);
     }) : [];
     const humanRoots = Array.isArray(value.humanRoots) ? value.humanRoots.filter(text) : [];
-    return { grants, agentRoots, humanRoots };
+    const nonDispatchingRoots = Array.isArray(value.nonDispatchingRoots) ? value.nonDispatchingRoots.filter(text) : [];
+    return { grants, agentRoots, humanRoots, nonDispatchingRoots };
   }
 
   private key(serverId: string, channelId: string): string {
