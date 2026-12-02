@@ -255,6 +255,9 @@ function guestLauncher(version: '1' | '2') {
     if (args.includes('--attach')) {
       p.stdin.once('data', notifyAttached);
       detach = () => p.emit('close', 0);
+      // Match Node's ChildProcess contract so the launcher can confirm start
+      // and release its same-name birth lease before the attached run ends.
+      queueMicrotask(() => p.emit('spawn'));
       return p;
     }
     queueMicrotask(() => {
@@ -317,7 +320,10 @@ describe('early slot admission', () => {
     expect(guestPreparation.seedGitWorktreeIntoGuest).not.toHaveBeenCalled();
     expect(guest.files.has('SULLA_API_TOKEN')).toBe(false);
     expect(guest.commands.some(args => args.includes('sulla-container-secrets'))).toBe(false);
-    expect(guest.commands).toEqual([]);
+    // M1 resolves identity before admission; the only allowed pre-admission
+    // guest command is the read-only by-name inspect used to retire an exact
+    // stale incumbent. No disk-heavy preparation or secrets may precede grant.
+    expect(guest.commands).toEqual([['docker', 'inspect', 'sulla-agent-disk-wait-0']]);
 
     freeDisk.freeBytes = 4 * 1024 ** 3;
     freeDisk.percentFree = 50;

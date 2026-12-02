@@ -764,19 +764,19 @@ function throwIfAgentContainerBirthAborted(signal?: AbortSignal): void {
   throw error;
 }
 
-async function retireConflictingContainerBeforeAdmission(runtime: ContainerRuntimeDriver, spec: ContainerSpec): Promise<void> {
+async function retireConflictingContainerBeforeAdmission(runtime: ContainerRuntimeDriver, spec: ContainerSpec): Promise<string | undefined> {
   const owner = liveAgentContainerNames.get(spec.name);
   let existing: any;
   try {
     existing = await runtime.inspect(spec.name);
   } catch (error) {
     const message = (error as Error)?.message ?? String(error);
-    if (/not found|no such (container|object)|does not exist/i.test(message)) return;
+    if (/not found|no such (container|object)|does not exist/i.test(message)) return undefined;
     throw new AgentLaunchError('Sulla could not inspect the previous assistant container before admission.', true, message);
   }
   if (!existing) {
     if (owner?.state === 'started') clearAgentContainerNameOwner(spec.name, owner);
-    return;
+    return undefined;
   }
   const isStopped = existing.State?.Running === false && existing.State?.Restarting !== true && existing.State?.Status !== 'created';
   if (owner && (owner.state === 'creating' || !isStopped)) {
@@ -799,6 +799,8 @@ async function retireConflictingContainerBeforeAdmission(runtime: ContainerRunti
   await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
   await removeAgentContainer(runtime, id, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle');
   if (existing.Id) await unregisterSullaFilesActor(existing.Id);
+
+  return existing.Id;
 }
 
 async function createContainerOnce(
@@ -845,9 +847,13 @@ export async function createAgentContainer(
   const releaseNameLease = ownsNameLease ? await agentContainerNameLeases.acquire(spec.name, birth.signal) : undefined;
   if (ownsNameLease) birth.nameLeaseHeld = true;
   const owner: AgentContainerNameOwner = { generation: Symbol(spec.name), state: 'creating' };
+  const retiredDockerIds = new Set<string>();
   try {
     try {
-      if (!birth.incumbentRetired) await retireConflictingContainerBeforeAdmission(runtime, spec);
+      if (!birth.incumbentRetired) {
+        const retiredId = await retireConflictingContainerBeforeAdmission(runtime, spec);
+        if (retiredId) retiredDockerIds.add(retiredId);
+      }
       liveAgentContainerNames.set(spec.name, owner);
       const id = await createContainerOnce(runtime, spec, birth);
       owner.dockerId = id;
@@ -882,9 +888,14 @@ export async function createAgentContainer(
       }
       try {
         if (existing) {
-          await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
-          await removeAgentContainer(runtime, existing.Id ?? spec.name, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle');
-          if (existing.Id) await unregisterSullaFilesActor(existing.Id);
+          // Pre-admission retirement can race with Docker's by-name conflict
+          // response. Do not repeat destructive cleanup for the same confirmed
+          // incumbent; a second ID still receives the full identity guard above.
+          if (!existing.Id || !retiredDockerIds.has(existing.Id)) {
+            await revokeStaleContainerCapability(existing.Config?.Labels ?? {});
+            await removeAgentContainer(runtime, existing.Id ?? spec.name, spec.name, 'stale-container-replacement', 'createAgentContainerLifecycle');
+            if (existing.Id) await unregisterSullaFilesActor(existing.Id);
+          }
         }
         const id = await createContainerOnce(runtime, spec, birth);
         owner.dockerId = id;
