@@ -61,7 +61,7 @@ export interface PersonaAdapterOptions {
 }
 
 export class PersonaAdapter {
-  private readonly replySegmentIdentity?: ReplySegmentIdentity = new ReplySegmentIdentity();
+  private readonly replySegmentIdentity = new ReplySegmentIdentity();
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
@@ -784,7 +784,7 @@ export class PersonaAdapter {
 
   private syncMessages(): void {
     this.reconcileOptimisticUserMessages();
-    const replySegmentIdentity = this.replySegmentIdentity ?? new ReplySegmentIdentity();
+    const replySegmentIdentity = this.replySegmentIdentity;
     const backend = this.ci.messages.value;
     let transcript = this.controller.thread.value.messages;
     const indexById = new Map(transcript.map((message, index) => [message.id, index]));
@@ -836,7 +836,10 @@ export class PersonaAdapter {
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
-        const updated = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
+        const updated = {
+          ...this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)),
+          id: existing?.id ?? mapped.id,
+        };
         this.controller.updateMessage(existing?.id ?? mapped.id, updated as Partial<Message>, existingIndex);
         if (existingIndex !== undefined) {
           if (existing) indexById.delete(existing.id);

@@ -109,7 +109,7 @@ export interface DispatchContext {
   registry:             AgentPersonaRegistry;
   toolRunIdToMessageId: Map<string, string>;
   speakListeners:       SpeakListener[];
-  /** Per-dispatcher segment identity rules for stable live reply row ids. */
+  /** Stable identity rules shared by a dispatcher and its per-event contexts. */
   replySegmentIdentity?: ReplySegmentIdentity;
 
   setThreadId(threadId: string): void;
@@ -203,7 +203,7 @@ export class MessageDispatcher {
   private readonly handlers = new Map<string, MessageHandler>();
   private readonly recentChatEvents = new Set<string>();
   private restoredChatEvents = false;
-  private readonly replySegmentIdentity = new ReplySegmentIdentity();
+  readonly replySegmentIdentity = new ReplySegmentIdentity();
 
   constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
 
@@ -224,7 +224,6 @@ export class MessageDispatcher {
 
     const handler = this.handlers.get(msg.type);
     if (handler) {
-      if (handler === handleChatMessage) ctx.replySegmentIdentity = this.replySegmentIdentity;
       if (handler === handleChatMessage && msg.id && this.isRepeatedChatEvent(ctx, agentId, threadId, msg)) return;
       handler(ctx, agentId, threadId, msg);
       const data = msg.data as any;
@@ -839,7 +838,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ctx.messages[existingIdx] = {
         ...current,
         ...(replyStreamId && replySegment !== undefined
-          ? { id: replyIdentity.messageId(agentId, msgThreadId, replyStreamId, replySegment), replyStreamId, replySegment }
+          ? { replyStreamId, replySegment }
           : {}),
         content: finalContent,
         ...referenceUpdate,

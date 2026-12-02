@@ -21,6 +21,7 @@ import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolG
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import type { Message } from '@pkg/pages/chat/models/Message';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
+import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
@@ -138,6 +139,7 @@ class TranscriptFixture {
     persistentArtifacts: new Set(),
     decisionStatus: new Map(),
     decisionExpiry: new Map(),
+    replySegmentIdentity: new ReplySegmentIdentity(),
   }) as PersonaAdapter & { syncMessages(): void };
   readonly reporting = new TranscriptReporting();
   readonly emitted: Record<string, unknown>[] = [];
@@ -332,6 +334,7 @@ it('carries the producer segment identity through a real BaseNode stream and rel
     replySegment: 0,
     text: 'One finished provider reply.',
   });
+  expect(live?.id).toBe('stale-local-cache-envelope');
 
   const reopened = new TranscriptFixture();
   reopened.chat.hydrate(JSON.parse(JSON.stringify(fixture.chat.serialize())));
@@ -361,6 +364,7 @@ it('carries the producer segment identity through a real ContainerReplyStream an
     replySegment: 0,
     text: 'One finished container reply.',
   });
+  expect(live?.id).toBe('stale-local-cache-envelope');
 
   const reopened = new TranscriptFixture();
   reopened.chat.hydrate(JSON.parse(JSON.stringify(fixture.chat.serialize())));
@@ -389,6 +393,7 @@ it('shows one cached reply in Standard and Detailed and keeps the final pending 
   } });
 
   fixture.expectVisibleReplies(['Narration before the question.']);
+  expect(fixture.chat.messages.value.find(message => message.kind === 'sulla')?.id).toBe('stale-local-cache-envelope');
   expect(fixture.visibleCardKinds('info')).toContain('tool_question');
   expect(fixture.visibleCardKinds('debug')).toContain('tool_question');
   expect(fixture.chat.messages.value.at(-1)?.kind).toBe('tool_question');

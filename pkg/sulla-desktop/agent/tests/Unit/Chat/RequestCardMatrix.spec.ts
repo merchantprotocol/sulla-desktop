@@ -84,6 +84,7 @@ import { ChatDecisionScope, type ChatDecisionScopeInput } from '@pkg/pages/chat/
 import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
+import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 import type { AgentJobTaskTarget } from '@pkg/agent/database/models/AgentJobMessagingModel';
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
@@ -272,6 +273,7 @@ class ChatTab {
       seen: new Set(), seenRunning: new Set(), optimisticUserMessages: new Map(), pendingA2aStatuses: new Map(),
       firstSeenAt: new Map(), firstCompletedAt: new Map(), lastMappedHash: new Map(), lastRawSignature: new Map(),
       persistentArtifacts: new Set(), decisionStatus: new Map(), decisionExpiry: new Map(),
+      replySegmentIdentity: new ReplySegmentIdentity(),
       voiceTranscriptTagger: { userText: (text: string) => text },
     });
   }
