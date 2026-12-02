@@ -55,6 +55,7 @@ type CapturedComponents = {
   model: string;
   system: string;
   messages: string;
+  toolSchema: string;
   toolNames: string[];
   metadataKeys: string[];
 };
@@ -141,6 +142,7 @@ class RequestPrefixProjector {
       model: request.model,
       system,
       messages,
+      toolSchema: JSON.stringify(rawTools),
       toolNames,
       metadataKeys: request.metadata && typeof request.metadata === 'object' && !Array.isArray(request.metadata)
         ? Object.keys(request.metadata as Record<string, unknown>).sort()
@@ -163,6 +165,7 @@ class RequestPrefixProjector {
 
     if (first.model !== second.model) categories.push('model');
     if (first.toolNames.join('\0') !== second.toolNames.join('\0')) categories.push('tool_order_or_set');
+    else if (first.toolSchema !== second.toolSchema) categories.push('tool_schema');
     if (first.metadataKeys.join('\0') !== second.metadataKeys.join('\0')) categories.push('metadata_shape');
     return {
       provider: first.provider,
