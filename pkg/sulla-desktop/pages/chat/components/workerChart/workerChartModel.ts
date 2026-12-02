@@ -22,6 +22,8 @@ export interface WorkerChartCheckIn {
 /** Presentation-only structure; IDs and hierarchy still come from the live thread-scoped presenter. */
 export interface WorkerChartAgent {
   id: string;
+  /** Actual graph conversation thread; distinct from row IDs such as jobId:taskIndex. */
+  usageThreadId?: string | null;
   name: string;
   initials: string;
   role?: WorkerChartRole;

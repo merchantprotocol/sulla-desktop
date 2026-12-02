@@ -4,9 +4,12 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
+import { AGENT_THREAD_TOKEN_USAGE_CHANNEL } from '@pkg/shared/agentThreadTokenUsage';
+import type { AgentThreadTokenUsageSummary } from '@pkg/shared/agentThreadTokenUsage';
 
 export interface UsageEventsDependencies {
   summary(hours: number | undefined, profileId: string): Promise<unknown>;
+  agentThreadSummary(threadId: string): Promise<AgentThreadTokenUsageSummary>;
   /** The signed-in contractor id; throws on local/offline installs. */
   activeContractorId(): Promise<string>;
 }
@@ -26,5 +29,7 @@ export class UsageIpcController implements IpcController {
 
       return this.deps.summary(options?.hours, profileId || 'default');
     });
+    this.ipc.handle(AGENT_THREAD_TOKEN_USAGE_CHANNEL, async(_event: unknown, threadId: string) =>
+      this.deps.agentThreadSummary(threadId));
   }
 }

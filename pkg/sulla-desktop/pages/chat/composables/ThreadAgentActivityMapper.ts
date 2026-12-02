@@ -152,6 +152,7 @@ export class ThreadAgentActivityMapper {
     // scoped tree visible under the chat's virtual root instead of dropping siblings.
     return {
       id: `chat:${threadId}`,
+      usageThreadId: threadId,
       name: 'Sulla',
       initials: 'S',
       role: 'main',
@@ -261,6 +262,7 @@ export class ThreadAgentActivityMapper {
     const latestCheckin = agent.checkins[agent.checkins.length - 1];
     return {
       id: row.key,
+      usageThreadId: row.threadId,
       name: row.label?.trim() || row.agentId || 'Agent',
       initials: agent.initials,
       role: this.chartRole(agent, node.children.length > 0),
