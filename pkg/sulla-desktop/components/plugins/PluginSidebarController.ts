@@ -13,6 +13,7 @@ export interface PluginRailItem {
   id:          string;
   label:       string;
   icon?:       string;
+  iconDataUrl?: string;
   component:   string;
   tooltip?:    string;
 }
@@ -44,6 +45,7 @@ export class PluginSidebarController {
       extensionId: `${ PLUGIN_RAIL_PREFIX }${ item.pluginId }`,
       id:          'sidebar_entry',
       label:       item.contribution.title,
+      iconDataUrl: item.iconDataUrl,
       component:   item.contribution.entry,
       tooltip:     `${ item.contribution.title } · ${ item.pluginName }`,
     })));

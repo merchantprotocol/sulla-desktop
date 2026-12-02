@@ -26,12 +26,6 @@ export interface PluginSlotContribution<S extends PluginSlot = PluginSlot> {
   iconDataUrl?: string;
 }
 
-/**
- * TODO(contract Amendment 3): PR3 adds `iconDataUrl` to PluginListItem in
- * shared/plugins/PluginHostIpc.ts; drop this local extension once that lands.
- */
-type PluginListRow = PluginListItem & { iconDataUrl?: unknown };
-
 /** PNG or SVG data URLs only (main caps the file at 64 KB; encoding can roughly double that). */
 const ICON_DATA_URL = /^data:image\/(?:png|svg\+xml)[;,]/;
 const ICON_MAX_LENGTH = 192 * 1024;
@@ -131,7 +125,7 @@ export class PluginContributionStore {
     return this.forSlot(slot).find(item => item.pluginId === pluginId);
   }
 
-  private iconOf(plugin: PluginListRow): string | undefined {
+  private iconOf(plugin: PluginListItem): string | undefined {
     const icon = plugin.iconDataUrl;
     return typeof icon === 'string' && icon.length <= ICON_MAX_LENGTH && ICON_DATA_URL.test(icon) ? icon : undefined;
   }

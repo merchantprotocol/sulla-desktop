@@ -174,6 +174,7 @@ import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
 import PluginSidePanel   from './plugins/PluginSidePanel.vue';
+import { PluginDecisionNavigation } from './plugins/PluginNavigationHandler';
 import { PLUGIN_THREAD_ID_KEY, PluginPanelState } from './plugins/PluginPanelState';
 import { PluginContributionStore, type PluginContributionIpc } from '@pkg/composables/plugins/PluginContributionStore';
 import { ChatDecisions } from './composables/useChatDecisions';
@@ -973,11 +974,15 @@ function selectDrawerTab(tab: ChatDrawerTab): void {
   chatFiles.set(drawerState.visible.value && tab === 'files');
 }
 
-// A plugin's jump to a decision with no transcript card lands on the drawer's For You card.
-function showForYou(): void {
-  if (!drawerSetting.value) return;
-  drawerState.openAt('for-you');
-  chatFiles.set(false);
+// A plugin's jump to a decision with no transcript card uses For You only when the optional
+// drawer is enabled; otherwise it switches to the app's real Decide screen.
+const pluginDecisionNavigation = new PluginDecisionNavigation({
+  drawerEnabled: () => drawerSetting.value,
+  showForYou: () => { drawerState.openAt('for-you'); chatFiles.set(false) },
+  openDecide: () => window.dispatchEvent(new CustomEvent('sulla:mode-rail-select', { detail: { mode: 'decide' } })),
+});
+function showForYou(decisionId: string): void {
+  pluginDecisionNavigation.open(decisionId);
 }
 
 function resizeDrawer(width: number): void {

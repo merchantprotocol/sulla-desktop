@@ -12,6 +12,7 @@ export const MARKETPLACE_KINDS = [
   { kind: 'function', aliases: [], label: 'Functions', singular: 'Function', icon: 'ƒ', color: '#4fb39a', desktopOnly: true, cloudInstallable: false },
   { kind: 'integration', aliases: [], label: 'Integrations', singular: 'Integration', icon: '🔌', color: '#d0708a', desktopOnly: true, cloudInstallable: false },
   { kind: 'recipe', aliases: [], label: 'Recipes', singular: 'Recipe', icon: '📦', color: '#8a94a6', desktopOnly: true, cloudInstallable: false },
+  { kind: 'plugin', aliases: [], label: 'Plugins', singular: 'Plugin', icon: '◈', color: '#0ea5e9', desktopOnly: true, cloudInstallable: true },
 ] as const;
 
 export type MarketplaceKind = typeof MARKETPLACE_KINDS[number]['kind'];
