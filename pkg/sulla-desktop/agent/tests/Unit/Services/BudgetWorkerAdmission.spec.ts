@@ -198,6 +198,9 @@ describe('BudgetWorkerAdmission', () => {
     ];
     let queuedChildren = [...children];
     let active = 1; // The parent owns one container before it waits.
+    let activeChildren = 0;
+    let releaseChildren!: () => void;
+    const bothChildrenRunning = new Promise<void>(resolve => { releaseChildren = resolve; });
     let liveContainers = 0;
     let peak = 1;
     const completed: string[] = [];
@@ -219,12 +222,16 @@ describe('BudgetWorkerAdmission', () => {
           }, async() => {
             queuedChildren = queuedChildren.filter(item => item.jobId !== child.jobId);
             active++;
+            activeChildren++;
             liveContainers++;
             peak = Math.max(peak, active);
             expect(admission.reserved('containers')).toBeLessThanOrEqual(2);
             await admission.slotMayHaveFreed();
+            if (activeChildren === 2) releaseChildren();
+            await bothChildrenRunning; // Prove the parent gave both cap slots to children while it waits.
             await new Promise(resolve => setTimeout(resolve, 0));
             active--;
+            activeChildren--;
             liveContainers--;
             completed.push(child.jobId);
           }, undefined, true, `${ child.jobId }#${ child.taskIndex }`, child, 'parent#0')));
@@ -322,7 +329,7 @@ describe('BudgetWorkerAdmission', () => {
           await childRun;
         }, 1);
         order.push('parent-resumed');
-    }, undefined, true, 'parent#0', { jobId: 'parent', taskIndex: 0, createdAt: 100 });
+    }, undefined, true, 'parent#0', { jobId: 'parent', taskIndex: 0, createdAt: 400 });
     if (!neverStarted) throw new Error('never-started task was not queued');
     await neverStarted;
     expect(order).toEqual(['child-started', 'child-finished', 'parent-resumed', 'never-started']);
