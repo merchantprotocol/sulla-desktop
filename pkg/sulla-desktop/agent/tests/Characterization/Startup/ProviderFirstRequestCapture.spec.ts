@@ -520,9 +520,45 @@ class SyntheticProviderTransport implements ProviderExecutionTransport {
   }
 }
 
+class LoopbackIpv6RoutePolicy {
+  private readonly rejectRouteFlag = 0x0200;
+  private readonly zeroAddress = '0'.repeat(32);
+
+  assertIpv6RouteTable(contents: string): void {
+    for (const row of contents.split(/\r?\n/)) {
+      const trimmed = row.trim();
+      if (!trimmed) continue;
+
+      const fields = trimmed.split(/\s+/);
+      if (fields.length !== 10) throw new Error('malformed IPv6 route row');
+      const [destination = '', destinationPrefix = '', source = '', sourcePrefix = '', gateway = '', metric = '', refCount = '', use = '', flags = '', device = ''] = fields;
+      if (!/^[0-9a-f]{32}$/i.test(destination) || !/^[0-9a-f]{2}$/i.test(destinationPrefix) ||
+          !/^[0-9a-f]{32}$/i.test(source) || !/^[0-9a-f]{2}$/i.test(sourcePrefix) ||
+          !/^[0-9a-f]{32}$/i.test(gateway) || !/^[0-9a-f]{8}$/i.test(metric) ||
+          !/^[0-9a-f]{8}$/i.test(refCount) || !/^[0-9a-f]{8}$/i.test(use) || !/^[0-9a-f]{8}$/i.test(flags) ||
+          !device) {
+        throw new Error('malformed IPv6 route row');
+      }
+
+      const destinationPrefixLength = Number.parseInt(destinationPrefix, 16);
+      const sourcePrefixLength = Number.parseInt(sourcePrefix, 16);
+      if (destinationPrefixLength > 128 || sourcePrefixLength > 128) throw new Error('malformed IPv6 route row');
+
+      // Linux exposes the null/unreachable route with RTF_REJECT (0x0200).
+      // It is a kernel no-route sentinel, not an egress path.
+      if ((Number.parseInt(flags, 16) & this.rejectRouteFlag) !== 0) continue;
+      if (device !== 'lo') throw new Error('non-loopback IPv6 route detected');
+      if (destination === this.zeroAddress && destinationPrefixLength === 0) {
+        throw new Error('usable IPv6 default route detected');
+      }
+    }
+  }
+}
+
 class StartupRequestCaptureSuite {
   readonly mcp = new LoopbackMcpServer();
   readonly receiver = new LoopbackProviderReceiver();
+  private readonly ipv6RoutePolicy = new LoopbackIpv6RoutePolicy();
   private root = '';
   private transports: SyntheticProviderTransport[] = [];
   private phase: CapturePhase = 'network_preflight';
@@ -610,6 +646,8 @@ class StartupRequestCaptureSuite {
     if (message.includes('loopback provider request was not captured')) return 'request_timeout';
     if (message.includes('provider exited before the first request was captured')) return 'provider_exited_before_request';
     if (message.includes('did not stop cleanly after capture')) return 'provider_abort_not_clean';
+    if (message.includes('malformed IPv6 route row')) return 'malformed_ipv6_route_row';
+    if (message.includes('usable IPv6 default route detected')) return 'usable_ipv6_default_route';
     if (message.includes('pinned ') && message.includes('CLI is unavailable')) return 'pinned_cli_unavailable';
     if (message.includes('non-loopback interface detected')) return 'non_loopback_interface';
     if (message.includes('non-loopback IPv4 route detected')) return 'non_loopback_ipv4_route';
@@ -681,20 +719,39 @@ class StartupRequestCaptureSuite {
       (addresses ?? []).filter(address => !address.internal || name !== 'lo').map(() => name));
     if (visibleInterfaces.some(name => name !== 'lo')) throw new Error('non-loopback interface detected');
     const ipv4Routes = (await readFile('/proc/net/route', 'utf8')).trim().split('\n').slice(1).filter(Boolean);
-    const ipv6Routes = (await readFile('/proc/net/ipv6_route', 'utf8')).trim().split('\n').filter(Boolean);
     if (ipv4Routes.some(route => {
       const fields = route.split(/\s+/);
       return fields[0] !== 'lo' || fields[1] === '00000000';
     })) throw new Error('non-loopback IPv4 route detected');
-    if (ipv6Routes.some(route => {
-      const fields = route.split(/\s+/);
-      return fields.at(-1) !== 'lo' || (fields[0] === '0'.repeat(32) && fields[1] === '00');
-    })) throw new Error('non-loopback IPv6 route detected');
+    this.ipv6RoutePolicy.assertIpv6RouteTable(await readFile('/proc/net/ipv6_route', 'utf8'));
   }
 }
 
 const enabled = process.env.SULLA_STARTUP_CAPTURE_ENABLED === '1';
 const suite = new StartupRequestCaptureSuite();
+
+describe('synthetic loopback IPv6 route policy', () => {
+  it('ignores a kernel reject sentinel while allowing a valid loopback route', () => {
+    // risk: network egress — only explicit RTF_REJECT no-route sentinels are ignored.
+    const zeroAddress = '0'.repeat(32);
+    const rejectedNoRoute = [zeroAddress, '00', zeroAddress, '00', zeroAddress, 'ffffffff', '00000001', '00000000', '00200200', 'lo'].join(' ');
+    const loopbackHostRoute = [`${ '0'.repeat(31) }1`, '80', zeroAddress, '00', zeroAddress, '00000400', '00000001', '00000000', '80000000', 'lo'].join(' ');
+
+    expect(() => new LoopbackIpv6RoutePolicy().assertIpv6RouteTable(`${ rejectedNoRoute }\n${ loopbackHostRoute }`)).not.toThrow();
+  });
+
+  it('rejects usable default or non-loopback routes and malformed rows', () => {
+    // risk: network egress — malformed route tables and any usable egress path must fail closed.
+    const zeroAddress = '0'.repeat(32);
+    const policy = new LoopbackIpv6RoutePolicy();
+    const usableDefault = [zeroAddress, '00', zeroAddress, '00', zeroAddress, '00000400', '00000001', '00000000', '00000000', 'lo'].join(' ');
+    const nonLoopback = ['20010db8000000000000000000000000', '40', zeroAddress, '00', zeroAddress, '00000400', '00000001', '00000000', '00000000', 'synthetic0'].join(' ');
+
+    expect(() => policy.assertIpv6RouteTable(usableDefault)).toThrow('usable IPv6 default route detected');
+    expect(() => policy.assertIpv6RouteTable(nonLoopback)).toThrow('non-loopback IPv6 route detected');
+    expect(() => policy.assertIpv6RouteTable('malformed route row')).toThrow('malformed IPv6 route row');
+  });
+});
 
 describe.skipIf(!enabled)('synthetic first provider request capture', () => {
   beforeAll(async() => suite.start(), 30_000);
