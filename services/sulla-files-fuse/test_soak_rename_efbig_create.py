@@ -36,7 +36,7 @@ class Api:
         self.create_conflicts = set()
 
     def add(self, path, file_id, content=b"", kind="file"):
-        self.rows[path] = {"id": file_id, "kind": kind, "size": len(content), "collection_id": "home"}
+        self.rows[path] = {"id": file_id, "kind": kind, "size": len(content), "versionId": "v1", "collection_id": "home"}
         self.contents[file_id] = content
 
     async def directory_page(self, collection_id, path, cursor=None, etag=None):
@@ -137,25 +137,18 @@ class SoakRegressionTests(unittest.TestCase):
         self.assertEqual(self.ops.nodes[child]["filesPath"], "new/f.txt")
         self.assertEqual(self.ops.nodes[folder]["path"], "new")
 
-    # risk: data loss — rename-over-existing (editor save) left the source path pointing at a deleted id.
-    def test_save_over_an_existing_file_forgets_the_source_path(self):
+    # risk: an editor's temporary file must not replace a destination without its edit base.
+    def test_save_over_an_existing_file_fails_closed_and_keeps_both_paths(self):
         self.api.add("tmp.swp", "file-tmp", b"new")
         self.api.add("doc.txt", "file-doc", b"old")
-        self.lookup(self.root, "tmp.swp")
+        source = self.lookup(self.root, "tmp.swp")
         target = self.lookup(self.root, "doc.txt")
-        replaced = []
 
-        async def replace(target_id, source_id):
-            replaced.append((target_id, source_id))
-            self.api.rows.pop("tmp.swp")
-            return {}
-        self.api.replace = replace
+        self.assert_fuse_errno(errno.EAGAIN, self.ops.rename(self.root, b"tmp.swp", self.root, b"doc.txt", 0, self.ctx))
 
-        self.run_op(self.ops.rename(self.root, b"tmp.swp", self.root, b"doc.txt", 0, self.ctx))
-
-        self.assertEqual(replaced, [("file-doc", "file-tmp")])
-        self.assert_fuse_errno(errno.ENOENT, self.ops.lookup(self.root, b"tmp.swp", self.ctx))
+        self.assertEqual(self.lookup(self.root, "tmp.swp"), source)
         self.assertEqual(self.lookup(self.root, "doc.txt"), target)
+        self.assertEqual(self.api.contents["file-doc"], b"old")
 
     # risk: data corruption — a failed oversize write left a truncated 64 MiB file in Files.
     def test_write_past_the_limit_fails_the_file_and_commits_nothing(self):

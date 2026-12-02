@@ -58,9 +58,21 @@ export class FilesRoutesFixture {
       await this.pool.query(`INSERT INTO collections(id,owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,retention_policy,published,legacy_source,explorer_path)
         VALUES($1,$2,'Files','knowledge','desktop-only','{}','{}','{}',$3,FALSE,$4)`, [id, this.userId, published, `spec-${ id }`]);
     }
+    await this.bind();
+  }
+
+  async restart():Promise<void> {
+    await new Promise<void>((done, reject) => this.server!.close(error => error ? reject(error) : done()));
+    await this.pool.end();
+    this.pool = new pg.Pool({ connectionString: databaseUrl, max: 4, options: `-csearch_path=${ this.schema },public` });
+    await this.bind();
+  }
+
+  private async bind():Promise<void> {
+    const config = this.config;
     const rootCollections = new Map<string, string>([['default', this.collectionId]]);
     const manager = new LocalFilesManager(this.pool, config, undefined, undefined, undefined, undefined, undefined, rootCollections);
-    this.store = new Store(chunkRoot);
+    this.store = new Store(config.chunkRoot);
     this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store));
     await new Promise<void>(done => this.server!.listen(0, '127.0.0.1', done));
     const address = this.server.address(); if (!address || typeof address === 'string') throw new Error('test server did not bind');

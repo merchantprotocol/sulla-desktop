@@ -404,3 +404,38 @@ Validation: source/SQL/caller review and git diff --check only. No production bu
 lint, typechecks, tests, installs, migrations, service changes, host commands or
 private-data reads. Runtime PostgreSQL and integrated adapter/browser acceptance
 remain parent verification work.
+
+## Version-checked content writes
+
+An ordinary replacement needs the version that the replacement was based on,
+not the version visible when the request is sent. Send `baseVersionId` with
+`PUT /v1/files/upload` and `expectedVersionId` with `POST /v1/agent-files`.
+Omit the field for a new path. If an existing-file write has no base, it is
+refused (428); an obsolete base is a conflict (409). Reopen or reread the new
+version and reapply the intended change. Do not resend the old bytes with a
+fresh token. Use the File Manager's explicit Replace or Restore for those
+operations; they are not ordinary uploads.
+
+For appending notes, use `sulla files/append '{"path":"Projects/example/NOTES.md","text":"New note\n"}'`.
+It adds exactly the supplied text, including any newline, to the current UTF-8
+content under the same CAS. It rereads and reapplies the suffix on conflicts.
+A lost response after an ambiguous network error is not a receipt: check the
+file before issuing another append. If the server loses its commit response, it returns `APPEND_OUTCOME_UNKNOWN`; the tool explicitly warns against a blind retry. The append API does not yet offer request deduplication. Do not use a read-plus-full-write or shell
+redirection for shared-file appends.
+
+The mount pins the base for each open handle. Configure editors that save via
+temporary file + rename-over to save in place on the mount, or use the Files
+editor (open the document in Files and use its version-aware Save or live editor): a POSIX rename does not provide the destination edit base, so the
+mount refuses it and leaves the temporary file intact. Changes that depend on
+a prior read must keep their original editing session or use a version-checked
+API; a separate new open alone cannot carry that intent.
+
+Release both Files API and FUSE revisions together. Verify the API SHA and FUSE
+SHA independently in `packaging/bundled-images.yaml` and in the running image
+identities after integration. Do not infer deployed behavior from a Desktop
+commit alone. The new mount checks for `strictContentCas` before writable opens and commits
+only to CAS-specific URLs an old service does not accept. An old mount against
+the corrected API can receive 428 on replace, truncate or metadata updates.
+Old mount + old API remain unprotected: roll out the server first, then the mount.
+Virtual folder metadata YAML is read-only until aggregate edits can commit as one
+revision-checked transaction. Single xattr changes still use per-row CAS.

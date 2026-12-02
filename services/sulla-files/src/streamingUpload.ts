@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 
 import { defaultChunkCrypto, type ChunkCrypto } from './crypto.js';
+import { HttpError } from './Http/HttpError.js';
 import { UploadIntentService } from './uploadCleanup.js';
 import { PublicationLifecyclePolicy, type PublicationCollection } from './publicationLifecyclePolicy.js';
 import { PlaintextChunkReader } from './plaintextChunkReader.js';
@@ -117,17 +118,18 @@ export class StreamingUploadService {
   async commit(client:pg.PoolClient, input:StreamingUploadInput, streamed:StreamedUpload):Promise<any> {
     const { chunkIds, chunks, totalSize } = streamed;
     const manifestHash = createHash('sha256').update(JSON.stringify({ ids: chunkIds, size: totalSize })).digest('hex');
-    await this.assertManifestMetadata(client, manifestHash, chunkIds, totalSize);
-    for (const chunk of chunks) await this.assertChunkMetadata(client, input.collectionId, chunk);
-    await this.registry.assertRegistered(client, input.collectionId, chunkIds);
     const agentWrite = Boolean(input.actor.agentId || input.actor.jobId || input.actor.threadId);
     const collection = await this.collections.findPublicationPolicy(client, input.collectionId);
     const createdByType = agentWrite ? 'agent-run' : 'user';
     const createdById = input.actor.jobId ?? input.actor.agentId ?? input.actor.userId;
     const publicationStatus = this.publication.statusForWrite({ collection: collection as PublicationCollection, path:input.path, createdByType });
     const file = input.existingFile
-      ? await this.uploads.updateFile(client, input.existingFile.id, input.mime, totalSize)
+      ? await this.uploads.updateFile(client, input.existingFile.id, input.collectionId, input.path, input.existingFile.current_version_id, input.mime, totalSize)
       : await this.uploads.insertFile(client, { collectionId: input.collectionId, path: input.path, createdByType, createdById, mime: input.mime, size: totalSize });
+    if (!file) throw new HttpError(409, 'Files version changed while committing upload');
+    await this.assertManifestMetadata(client, manifestHash, chunkIds, totalSize);
+    for (const chunk of chunks) await this.assertChunkMetadata(client, input.collectionId, chunk);
+    await this.registry.assertRegistered(client, input.collectionId, chunkIds);
     const version = await this.uploads.insertVersion(client, {
       fileId: file.id, collectionId: input.collectionId, parentVersionId: input.existingFile?.current_version_id ?? null, manifestHash, size: totalSize,
       createdByType, createdById, message: input.message ?? 'Imported into Files', deviceId: input.actor.deviceId || 'server-web', publicationStatus,

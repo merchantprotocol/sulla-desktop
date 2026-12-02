@@ -40,9 +40,9 @@ export class StreamedUploadRepository {
     return (await client.query('SELECT size,stored_size,location FROM chunks WHERE collection_id=$1 AND id=$2', [collectionId, id])).rows[0];
   }
 
-  async updateFile(client:Queryable, fileId:string, mime:string, size:number):Promise<any> {
-    return (await client.query(`UPDATE files SET mime=$2,size=$3,updated_at=NOW() WHERE id=$1 RETURNING *`,
-      [fileId, mime, size])).rows[0];
+  async updateFile(client:Queryable, fileId:string, collectionId:string, path:string, expectedVersionId:string, mime:string, size:number):Promise<any> {
+    return (await client.query(`UPDATE files SET mime=$5,size=$6,updated_at=NOW() WHERE id=$1 AND collection_id=$2 AND path=$3 AND current_version_id=$4 AND deleted_at IS NULL RETURNING *`,
+      [fileId, collectionId, path, expectedVersionId, mime, size])).rows[0];
   }
 
   async insertFile(client:Queryable, row:NewFileRow):Promise<any> {
@@ -52,7 +52,7 @@ export class StreamedUploadRepository {
 
   async insertVersion(client:Queryable, row:NewVersionRow):Promise<any> {
     return (await client.query(`INSERT INTO file_versions(file_id,chunk_collection_id,parent_version_id,manifest_hash,size,created_by_type,created_by_id,message,device_id,base_server_version_id,publication_status)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10) RETURNING *`, [row.fileId, row.collectionId, row.parentVersionId, row.manifestHash, row.size, row.createdByType, row.createdById, row.message, row.deviceId, row.publicationStatus])).rows[0];
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$3,$10) RETURNING *`, [row.fileId, row.collectionId, row.parentVersionId, row.manifestHash, row.size, row.createdByType, row.createdById, row.message, row.deviceId, row.publicationStatus])).rows[0];
   }
 
   async setCurrentVersion(client:Queryable, fileId:string, versionId:string):Promise<void> {

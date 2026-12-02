@@ -41,6 +41,7 @@ export const skillsToolManifests: ToolManifest[] = [
     description: 'Create or update a skill as a draft in Files from SKILL.md text: a YAML frontmatter block (slug, title, tags, triggers, ...) followed by the markdown body. Optionally pass files (relative path -> text) to store extra files such as templates/ or scripts/. The draft is invisible to runtime until a human approves files_request_publish; only published Files versions are active.',
     category:    'skills',
     schemaDef:   {
+      expected_versions: { type: 'object', optional: true, description: 'Relative filename to version ID read before editing. Required for each existing file; use files/history to identify its version.' },
       markdown: { type: 'string', description: 'The full SKILL.md text, starting with the --- frontmatter block.' },
       slug:     { type: 'string', optional: true, description: 'Expected slug. Must match the frontmatter slug when both are given.' },
       files:    { type: 'object', optional: true, description: 'Extra files, relative path -> text content. Replaces the stored files when given; omit to keep them.' },
