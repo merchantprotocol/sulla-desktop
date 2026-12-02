@@ -320,7 +320,7 @@ describe.skipIf(!databaseUrl)('Files mount write routes (real app, real Postgres
 
   it('admits only one concurrent write of the same metadata row revision', async() => {
     // risk: stale metadata changes must not replace unrelated values or advance revision.
-    const path='meta/race.txt';
+    const path='metadata-race/doc.txt';
     const targetId=await fixture.createFile(path);
     const replies=await Promise.all(['a','b'].map(key=>fixture.request('/v1/fuse/metadata/cas','PUT',{
       body:{ collectionId:fixture.collectionId, path, targetId, baseRevision:0, set:{ [key]:true } },

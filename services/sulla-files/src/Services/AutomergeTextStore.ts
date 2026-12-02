@@ -36,6 +36,6 @@ export class AutomergeTextStore {
     const heads = Array.isArray(version.heads) ? version.heads : JSON.parse(version.heads);
     if (!Automerge.hasHeads(document, heads)) return;
     const snapshot = Automerge.view(document, heads);
-    return snapshot.text === expectedText ? snapshot : undefined;
+    return snapshot.text === expectedText ? Automerge.clone(snapshot) : undefined;
   }
 }

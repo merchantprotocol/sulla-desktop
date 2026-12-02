@@ -24,7 +24,7 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
       const [nextState, outgoing] = Automerge.generateSyncMessage(doc, state); state = nextState;
       if (!outgoing) break;
       const reply = await fixture.request(`/v1/files/${ fileId }/live/${ peerId }/sync`, 'POST', { body: { message: Buffer.from(outgoing).toString('base64') } });
-      expect(reply.status).toBe(200);
+      expect(reply.status, JSON.stringify(reply.body)).toBe(200);
       if (reply.body.message) [doc, state] = Automerge.receiveSyncMessage(doc, state, Buffer.from(reply.body.message, 'base64'));
     }
     return { doc, state };

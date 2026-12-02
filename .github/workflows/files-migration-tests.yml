@@ -40,6 +40,8 @@ jobs:
         run: yarn vitest run services/sulla-files/tests/SullaCollectionMigrationRepository.test.ts
       - name: Verify Files replacements and appends against PostgreSQL
         run: yarn vitest run --no-file-parallelism services/sulla-files/tests/FilesFuseWriteRoutes.test.ts services/sulla-files/tests/FilesLiveTextAndAuditRoutes.test.ts services/sulla-files/tests/FolderMetadataLikeEscape.test.ts
+      - name: Verify stale writes across Files service process restart
+        run: yarn vitest run services/sulla-files/tests/FilesServiceRestart.test.ts
       - name: Verify mount conflict, truncate and rename behavior
         if: always()
         working-directory: services/sulla-files-fuse
