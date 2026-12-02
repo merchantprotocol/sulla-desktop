@@ -19,6 +19,8 @@ import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClie
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
 import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
 import { ConversationAgentDmCatchUpPoller } from './ConversationAgentDmCatchUpPoller';
+import { AgentDmDeliveryReceiptReporter } from './AgentDmDeliveryReceiptReporter';
+import { ConversationAgentDmDeliveryReceiptSink } from './ConversationAgentDmDeliveryReceiptSink';
 import { ConversationAgentDmDeliveryLog } from './ConversationServersA2aDeliveryObserver';
 import { ConversationAgentDmSameDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 import {
@@ -66,7 +68,7 @@ export class ConversationServersA2aListenerFactory {
 
   constructor(private readonly dependencies: {
     cloud: ConversationServersCloudClient;
-    dmCloud?: ConversationAgentDmReader;
+    dmCloud?: ConversationAgentDmReader & Pick<ConversationAgentDmsCloudClient, 'markDelivered'>;
     deviceId(): Promise<string>;
     createThreadLedger(): ConversationServerA2aThreadLedgerRepository;
     threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'set'>;
@@ -120,13 +122,26 @@ export class ConversationServersA2aListenerFactory {
       }),
     });
     const dmCloud = this.dependencies.dmCloud ?? new ConversationAgentDmsCloudClient();
+    const deliveryReceiptReporter = new AgentDmDeliveryReceiptReporter(dmCloud, {
+      info: message => logger.log(message),
+      warn: message => logger.warn(message),
+    });
+    const dmInboundSink = new ConversationAgentDmDeliveryReceiptSink(shared.inboundSink, deliveryReceiptReporter, deviceId);
+    const dmHumanDelivery = new ConversationServersHumanMessageDelivery({
+      localRegistrations: registrar,
+      threads,
+      humanThreads,
+      inboundSink: dmInboundSink,
+      log: humanLog,
+    });
     const dmCursors = new ConversationAgentDmCursorRepository();
     const dmParticipants = new ConversationAgentDmParticipantDirectory();
     const dms = new ConversationServersA2aListener({
       ...shared,
+      inboundSink: dmInboundSink,
       messageSource: new ConversationAgentDmMessageSource(dmCloud, dmCursors),
       channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors, dmParticipants),
-      humanRows: new ConversationAgentDmHumanRowHandler({ participants: dmParticipants, humanThreads, delivery: humanDelivery, log: humanLog }),
+      humanRows: new ConversationAgentDmHumanRowHandler({ participants: dmParticipants, humanThreads, delivery: dmHumanDelivery, log: humanLog }),
       cursors: dmCursors,
       ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
       scheduler: new TimeoutConversationServersA2aScheduler(),
