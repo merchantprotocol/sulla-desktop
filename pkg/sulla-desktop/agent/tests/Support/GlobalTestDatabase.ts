@@ -21,15 +21,16 @@ class GlobalTestDatabase {
     await this.pool.query(`CREATE SCHEMA "${ this.schema }"`);
     await this.pool.query('CREATE TABLE sulla_migrations (id SERIAL PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL, executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)');
     for (const migration of migrationsRegistry) {
+      const transactional = !('transactional' in migration && migration.transactional === false);
       const client = await this.pool.connect();
       try {
-        await client.query('BEGIN');
+        if (transactional) await client.query('BEGIN');
         if (typeof migration.up === 'function') await migration.up(client as PoolClient);
         else await client.query(migration.up);
         await client.query('INSERT INTO sulla_migrations (name) VALUES ($1)', [migration.name]);
-        await client.query('COMMIT');
+        if (transactional) await client.query('COMMIT');
       } catch (error) {
-        await client.query('ROLLBACK');
+        if (transactional) await client.query('ROLLBACK');
         throw error;
       } finally { client.release() }
     }
