@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { TestOnlyEgressPolicy } from '../../../../../../services/sulla-vault/scripts/load/TestOnlyEgressPolicy.mjs';
 import { TestOnlyEgressLoader } from '../../../../../../services/sulla-vault/scripts/load/TestOnlyEgressLoader.mjs';
 import { DerivedVaultTestImage } from '../../../../../../services/sulla-vault/scripts/load/DerivedVaultTestImage.mjs';
+import { LoadContainerRuntime } from '../../../../../../services/sulla-vault/scripts/load/LoadContainerRuntime.mjs';
 import { ValidatedUpstreamResolver } from '../../../../../../services/sulla-vault/src/localAuthority/ValidatedUpstreamResolver.js';
 
 describe('derived-image Vault load harness', () => {
@@ -18,12 +19,16 @@ describe('derived-image Vault load harness', () => {
       lookup: async hostname => [{ address: hostname === '10.2.3.4' ? hostname : '127.0.0.1', family: 4 }],
     });
     const validateUnlisted = (url: string) => allowlist.resolveTarget(new URL(url), hostname => resolver.resolve(hostname));
-    const transformed = new TestOnlyEgressLoader().transformUpstreamClientSource(
+    const transformed = new TestOnlyEgressLoader().transformUpstreamClientSource([
       'const pinnedAddresses = await this.resolvePinnedAddresses(url.hostname, {}, 1, timeline);',
-    );
+      'this.resolvePinnedAddresses(target.hostname, { fresh: true }, 1, options.timeline).then(fresh => {',
+    ].join('\n'));
 
-    expect(transformed).toContain('TestOnlyEgressPolicy(process.env.LOADTEST_SYNTHETIC_UPSTREAM)');
+    expect(transformed).toContain('.resolveTarget(url, hostname => this.resolvePinnedAddresses(hostname, {}, 1, timeline))');
+    expect(transformed).toContain('.resolveTarget(target, hostname => this.resolvePinnedAddresses(hostname, { fresh: true }, 1, options.timeline))');
     await expect(validateUnlisted('https://api.openai.com:45123/v1/models'))
+      .resolves.toEqual([{ address: '127.0.0.1', family: 4 }]);
+    await expect(allowlist.resolveTarget(new URL('https://api.openai.com:45123/v1/models'), async hostname => resolver.resolve(hostname)))
       .resolves.toEqual([{ address: '127.0.0.1', family: 4 }]);
     for (const url of [
       'https://api.openai.com:45124/v1/models',
@@ -33,6 +38,8 @@ describe('derived-image Vault load harness', () => {
       'https://10.2.3.4:45123/',
     ]) {
       await expect(validateUnlisted(url)).rejects.toMatchObject({ code: 'destination_denied', status: 403 });
+      await expect(allowlist.resolveTarget(new URL(url), async hostname => resolver.resolve(hostname)))
+        .rejects.toMatchObject({ code: 'destination_denied', status: 403 });
     }
   });
 
@@ -52,6 +59,7 @@ describe('derived-image Vault load harness', () => {
     const base = 'ghcr.io/merchantprotocol/sulla-vault:sha-3d8725dbe68f8e629f81bad04f9747d00a3d0bfc';
     const dockerfile = image.renderDockerfile(base);
     const tag = image.tag('3d8725dbe68f8e629f81bad04f9747d00a3d0bfc', 'vcp2-smoke-job1');
+    const cleanup = new LoadContainerRuntime('vcp2-smoke-job1').cleanupCommandList(tag);
 
     expect(dockerfile).toContain(`FROM ${ base }`);
     expect(dockerfile).toContain('TestOnlyEgressPreload.mjs');
@@ -59,5 +67,11 @@ describe('derived-image Vault load harness', () => {
     expect(tag).toBe('sulla-vault-loadtest:3d8725dbe68f-vcp2-smoke-job1');
     expect(tag).not.toMatch(/(?:^|:)latest$/i);
     expect(dockerfile).not.toContain('bundled-images.yaml');
+    expect(cleanup).toEqual([
+      'sulla docker/ps --all --format {{.Names}}; sulla docker/rm --force <only vcp2-smoke-job1-* containers>',
+      'docker network ls --format {{.Name}}; docker network rm <only vcp2-smoke-job1-* networks>',
+      'docker volume ls --format {{.Name}}; docker volume rm <only vcp2-smoke-job1-* volumes>',
+      'docker rmi -f sulla-vault-loadtest:3d8725dbe68f-vcp2-smoke-job1',
+    ]);
   });
 });
