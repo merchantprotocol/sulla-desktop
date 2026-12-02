@@ -13,7 +13,6 @@ import {
   type ConversationServersA2aRegistrationResult,
   type ConversationServersA2aScheduledTask,
   type ConversationServersA2aScheduler,
-  TimeoutConversationServersA2aScheduler,
 } from '../ConversationServersA2aListener';
 import {
   ConversationServerA2aCursorRepository,
@@ -114,7 +113,11 @@ class InboundSink implements ConversationServersA2aInboundSink {
 }
 
 class ManualScheduler implements ConversationServersA2aScheduler {
-  schedule(): ConversationServersA2aScheduledTask { return { cancel: () => undefined } }
+  scheduledCount = 0;
+  schedule(): ConversationServersA2aScheduledTask {
+    this.scheduledCount++;
+    return { cancel: () => undefined };
+  }
 }
 
 const activeListeners = new Set<ConversationServersA2aListener>();
@@ -122,7 +125,6 @@ const activeListeners = new Set<ConversationServersA2aListener>();
 afterEach(() => {
   for (const listener of activeListeners) listener.stop();
   activeListeners.clear();
-  vi.clearAllTimers();
   vi.useRealTimers();
 });
 
@@ -262,7 +264,8 @@ describe('Human messages in conversation channels', () => {
 
   it('ignores a system-rooted thread, advances the cursor, and does not retry root lookup', async() => { // risk: listener availability; system-authored threads must not hold the channel cursor or wake an agent
     vi.useFakeTimers();
-    const { cloud, sink, lines, listener, cursors } = build(new TimeoutConversationServersA2aScheduler());
+    const scheduler = new ManualScheduler();
+    const { cloud, sink, lines, listener, cursors } = build(scheduler);
     await listener.onConnected();
     cloud.post('general', 'system-root', {
       kind: 'system', authorKind: 'system', systemKind: 'a2a_hop_limit', maxHops: 10,
@@ -277,6 +280,7 @@ describe('Human messages in conversation channels', () => {
     expect(cloud.threadRootFetchCount).toBe(1);
     expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
 
+    expect(scheduler.scheduledCount).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(1_000);
 
