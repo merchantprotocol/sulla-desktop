@@ -214,7 +214,7 @@ dbDescribe('published agent activation on real Postgres', () => {
       const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
       const nextSpawnDefinition = await agentDefinitionService.findBySlug(name);
       expect(nextSpawnDefinition).toMatchObject({ id:agentId, system_prompt:approvedPrompt, use_case_version_id:publishedVersionId });
-      expect(await database.queryOne('SELECT initial_export_completed_at,last_scan_at FROM use_case_files_state WHERE singleton=TRUE'))
+      expect((await database.query('SELECT initial_export_completed_at,last_scan_at FROM use_case_files_state WHERE singleton=TRUE'))[0])
         .toMatchObject({ initial_export_completed_at:null, last_scan_at:null });
     } finally {
       await database.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_scan_at=NULL WHERE singleton=TRUE');
@@ -261,7 +261,7 @@ dbDescribe('published agent activation on real Postgres', () => {
       expect(backups).toHaveLength(1);
       expect(backups[0].before_image).toMatchObject({ id:agentId, system_prompt:oldPrompt, prompt_content:oldPrompt, use_case_file_id:null, use_case_version_id:null });
       expect(backups[0].projected_updated_at).toBeTruthy();
-      expect(await database.queryOne('SELECT initial_export_completed_at,last_scan_at FROM use_case_files_state WHERE singleton=TRUE'))
+      expect((await database.query('SELECT initial_export_completed_at,last_scan_at FROM use_case_files_state WHERE singleton=TRUE'))[0])
         .toMatchObject({ initial_export_completed_at:null, last_scan_at:null });
     } finally {
       await database.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_scan_at=NULL WHERE singleton=TRUE');
