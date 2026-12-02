@@ -449,7 +449,10 @@ export class ContainerSlotGate {
     if (this.#diskAvailability === 'below_floor') {
       return { position: 0, of: this.#waiters.length, reason: 'disk_floor', detail: this.#diskBlockDetail };
     }
-    if (!this.#inventoryFresh || (!exempt && this.occupancy(excludingReservationId) >= this.#cap)) {
+    // A prepared birth already owns a count grant. Cap decreases only stop
+    // future grants; revalidation still requires current inventory and disk.
+    const retainedGrant = excludingReservationId !== undefined && this.#reservations.has(excludingReservationId);
+    if (!this.#inventoryFresh || (!exempt && !retainedGrant && this.occupancy(excludingReservationId) >= this.#cap)) {
       return {
         position: 0,
         of:       this.#waiters.length,

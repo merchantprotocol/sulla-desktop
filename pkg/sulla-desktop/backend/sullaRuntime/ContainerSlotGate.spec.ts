@@ -370,6 +370,22 @@ describe('ContainerSlotGate', () => {
     await expect(third).resolves.toHaveProperty('reservationId');
   });
 
+  // risk: admission deadlock — two births granted at the old cap must both finish revalidation after a cap decrease.
+  it('grandfathers both retained grants across a cap decrease while revalidating fresh inventory', async() => {
+    const fixture = new GateFixture({ cap: 2 });
+    const first = await fixture.gate.acquire({ ownerKey: 'birth-a' });
+    const second = await fixture.gate.acquire({ ownerKey: 'birth-b' });
+
+    fixture.cap.value = 1;
+    const [firstRecheck, secondRecheck] = await Promise.all([
+      fixture.gate.revalidate(first.reservationId, { ownerKey: 'birth-a' }),
+      fixture.gate.revalidate(second.reservationId, { ownerKey: 'birth-b' }),
+    ]);
+
+    expect(firstRecheck.reservationId).toBe(first.reservationId);
+    expect(secondRecheck.reservationId).toBe(second.reservationId);
+  });
+
   // risk: over-admission — bad or unavailable cap settings must retain the last valid integer.
   it('caches the last valid cap and rejects non-integers and values below one', async() => {
     const fixture = new GateFixture({ cap: 1 });
