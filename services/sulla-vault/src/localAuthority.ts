@@ -56,6 +56,7 @@ import type { UnlockedKeys } from './localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultError } from './localAuthority/LocalVaultError.js';
 import { SullaCloudDesktopRoutePolicy } from './localAuthority/SullaCloudDesktopRoutePolicy.js';
 import { ProfileScopedMap } from './profiles/ProfileScopedMap.js';
+import { CredentialReadCache } from './localAuthority/CredentialReadCache.js';
 
 export { LocalVaultError } from './localAuthority/LocalVaultError.js';
 export type { BrokerStreamSink } from './localAuthority/LocalAuthorityTypes.js';
@@ -88,6 +89,7 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   readonly filesTransport = new FilesTransportEnvelopeService();
   private readonly keysByProfile = new Map<string, NonNullable<LocalAuthorityVaultSecrets['keys']>>();
   generation = 0;
+  readonly credentialReadCache: CredentialReadCache;
   readonly inFlight = new Set<ReturnType<typeof https.request>>();
   private readonly challenges!: LocalAuthorityVaultSecrets['challenges'];
   private readonly cacheChallenges!: LocalAuthorityVaultSecrets['cacheChallenges'];
@@ -158,6 +160,7 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
     private readonly upstreamHttpClientFactory?: UpstreamHttpClientFactory,
   ) {
     this.repositories = repositories;
+    this.credentialReadCache = new CredentialReadCache({ enabled: config.credentialReadCacheEnabled ?? true });
     const profileId = repositories.session.context.profileId;
     this.challenges = new ProfileScopedMap(profileId);
     this.cacheChallenges = new ProfileScopedMap(profileId);
@@ -196,12 +199,16 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
 
   assertProfileCurrent(profileId: string, generation: this['profileContext']['generation']): void {
     const active = this.repositories.session.context;
-    if (active.profileId !== profileId || active.generation.value !== generation.value) throw new LocalVaultError('vault_locked', 423, 'Vault profile changed during operation');
+    if (active.profileId !== profileId || active.generation.value !== generation.value) {
+      this.credentialReadCache.invalidateAll();
+      throw new LocalVaultError('vault_locked', 423, 'Vault profile changed during operation');
+    }
     this.repositories.session.assertCurrent();
   }
 
   /** Erase this profile's in-memory secrets on lock without retiring its query fence. */
   lockProfileSecrets(profileId: string): void {
+    this.credentialReadCache.invalidateAll();
     if (this.repositories.session.context.profileId !== profileId) return;
     this.keys?.userKey.fill(0);
     this.keys?.privateKey.fill(0);
@@ -229,7 +236,10 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
 
   /** Retire a profile's query session during an explicit profile switch. */
   retireProfileSession(profileId: string): void {
-    if (this.repositories.session.context.profileId !== profileId) return;
+    if (this.repositories.session.context.profileId !== profileId) {
+      this.credentialReadCache.invalidateAll();
+      return;
+    }
     this.lockProfileSecrets(profileId);
     this.repositories.session.invalidate();
   }
@@ -402,7 +412,42 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   }
 
   async runTransaction<T>(operation: (client: pg.PoolClient) => Promise<T>): Promise<T> {
-    return this.localStore.transaction(operation);
+    try {
+      return await this.localStore.transaction(client => {
+        const trackedClient = new Proxy(client, {
+          get: (target, property) => {
+            if (property !== 'query') {
+              const value = Reflect.get(target, property, target);
+              return typeof value === 'function' ? value.bind(target) : value;
+            }
+            return (...args: unknown[]) => {
+              if (this.isCredentialPolicyMutation(args[0])) {
+                this.credentialReadCache.invalidateAll();
+              }
+              const query = Reflect.get(target, property, target) as (...queryArgs: unknown[]) => unknown;
+              return Reflect.apply(query, target, args);
+            };
+          },
+        });
+        return operation(trackedClient);
+      });
+    } finally {
+      // SQL mutation detection above is only an early optimization: wrappers,
+      // comments and alternative PostgreSQL syntax must fail closed at commit.
+      this.credentialReadCache.invalidateAll();
+    }
+  }
+
+  private isCredentialPolicyMutation(statement: unknown): boolean {
+    if (typeof statement !== 'string') {
+      if (typeof statement !== 'object' || statement === null || !('text' in statement)) return false;
+      const text = (statement as { text?: unknown }).text;
+      if (typeof text !== 'string') return false;
+      statement = text;
+    }
+    const mutation = /^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:ONLY\s+)?((?:"[^\"]+"|[a-z_][\w$]*)(?:\.(?:"[^\"]+"|[a-z_][\w$]*))?)/i.exec(statement as string);
+    const table = mutation?.[1].split('.').at(-1)?.replaceAll('"', '').toLowerCase();
+    return ['items', 'collections', 'org_members', 'collection_members', 'group_members', 'collection_group_members'].includes(table ?? '');
   }
 }
 
